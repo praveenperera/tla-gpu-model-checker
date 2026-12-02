@@ -624,8 +624,10 @@ fn rename_local_clashes(modules: &mut [Module], locals: &HashMap<String, Locals>
                 }
                 _ => continue,
             };
-            // a natively computed operator is bound by its module and name, which renaming loses
+            // a natively computed operator is bound by its module and name, which renaming loses;
+            // an infix or prefix operator is applied by its symbol, which renaming cannot reach
             if bundled::has_native(&om, &on)
+                || !on.chars().all(|c| c.is_alphanumeric() || c == '_')
                 || m.defs[scope.clone()]
                     .iter()
                     .filter(|e| e.name == *x)
@@ -3330,6 +3332,22 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                 ],
                 "",
                 "Step is defined twice in Main",
+            ),
+            // TLC: true; Lib's LOCAL ++ is applied by its symbol, which a rename cannot reach
+            (
+                "infix",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals, Lib\na ++ b == a + b\nASSUME Val = 13 /\\ 1 ++ 2 = 3",
+                    ),
+                    (
+                        "Lib",
+                        "EXTENDS Naturals\nLOCAL a ++ b == a + b + 10\nVal == 1 ++ 2",
+                    ),
+                ],
+                "",
+                "++ is defined in both Lib and Main",
             ),
         ];
         for (case, files, cfg, want) in cases {
