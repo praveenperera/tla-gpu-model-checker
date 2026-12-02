@@ -47,8 +47,9 @@ pub enum Outcome {
     /// failed
     EvalError { exit: u8, message: String },
     /// warpspec's `encoding_overflow`: a successor value outside the state encoding, or an
-    /// action whose evaluation failed, which warpspec does not tell apart. It is no verdict
-    /// TLC could match, so it stays out of FuzzTLA's comparison
+    /// action whose evaluation failed, which warpspec does not tell apart. Also a generation
+    /// stop on an initial value outside the encoding, the same stop in the first state. It
+    /// is no verdict TLC could match, so it stays out of FuzzTLA's comparison
     EncodingStop { message: String },
     /// warpspec declined the spec: a construct it does not support, or a full table
     Refused { reason: Refusal, message: String },
@@ -191,6 +192,9 @@ impl Outcome {
                     kind: "generator".into(),
                     message: message(),
                 },
+                "generation" if init_outside_encoding(&message()) => {
+                    Self::EncodingStop { message: message() }
+                }
                 "generation" => Self::Refused {
                     reason: Refusal::Unsupported,
                     message: message(),
@@ -273,10 +277,12 @@ pub fn parse_tag(diagnostic: &str) -> Option<Tagged> {
         .trim();
     if let Some(rest) = line.strip_prefix("refused ") {
         let (label, message) = rest.split_once(':').unwrap_or((rest, ""));
-        return Some(Tagged::Refused(
-            Refusal::parse(label.trim())?,
-            message.trim().to_string(),
-        ));
+        let (reason, message) = (Refusal::parse(label.trim())?, message.trim().to_string());
+        // an earlier adapter filed this stop as a refusal
+        if reason == Refusal::Unsupported && init_outside_encoding(&message) {
+            return Some(Tagged::EncodingStop(message));
+        }
+        return Some(Tagged::Refused(reason, message));
     }
     if let Some(rest) = line.strip_prefix("encoding:") {
         return Some(Tagged::EncodingStop(rest.trim().to_string()));
@@ -322,6 +328,13 @@ struct ReportError {
 /// writes "no error message" for a generator that died with nothing on stderr
 fn generator_crashed(message: &str) -> bool {
     message.is_empty() || message == "no error message" || message.contains("panicked at")
+}
+
+/// A generation stop on an initial value outside the range or shape warpspec inferred for its
+/// variable. Init itself produced the value, so the inferred encoding is wrong rather than the
+/// spec unsupported, and treating it as a refusal would hide that
+fn init_outside_encoding(message: &str) -> bool {
+    message.contains("initial value ") && message.contains(" does not fit ")
 }
 
 fn one_line(text: &str) -> String {
@@ -528,6 +541,25 @@ mod tests {
         assert_eq!(
             parse_tag(&diagnostic),
             Some(Tagged::EncodingStop("Encoding overflow".into()))
+        );
+        // the same stop in the first state, which warpspec reports as a generation stop
+        let init = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"unsupported:\n  initial value 7 does not fit Int { lo: Some(0), hi: Some(1), lo_c: false, hi_c: false }","hint":null}}"#,
+            Some(1),
+        );
+        assert!(
+            matches!(&init, Outcome::EncodingStop { message } if message.contains("initial value 7")),
+            "{init:?}"
+        );
+        assert_eq!(init.exit_code(), EXIT_ENCODING);
+        // as an earlier adapter tagged it
+        assert_eq!(
+            parse_tag(
+                "warpspec-fuzz: refused unsupported: initial value 7 does not fit Int { lo: Some(0), hi: Some(1) }"
+            ),
+            Some(Tagged::EncodingStop(
+                "initial value 7 does not fit Int { lo: Some(0), hi: Some(1) }".into()
+            ))
         );
         // an invariant that fails to evaluate stays TLC's 76
         let inv = Outcome::from_report(
