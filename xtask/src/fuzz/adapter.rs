@@ -1,0 +1,423 @@
+//! The generic-checker shim FuzzTLA runs in place of a TLC-compatible tool: it checks the
+//! generated module with `warpspec check` on the CPU and turns warpspec's JSON report into
+//! TLC's exit status and statistics line, which FuzzTLA classifies (its ADR 0033)
+//!
+//! FuzzTLA files every exit status outside TLC's table as a crash and compares no crash, so
+//! a refusal, a warpspec fault and a timeout leave the entry out of the comparison. The first
+//! line of the output names which one it was, and `fuzz report` reads it back
+
+use std::fmt;
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
+
+use color_eyre::eyre::{Context, Result};
+use serde::Deserialize;
+
+use crate::util::{self, Waited};
+
+/// The prefix of the adapter's first output line, which `fuzz report` parses
+pub const TAG: &str = "warpspec-fuzz:";
+
+/// Exit status for a refusal, outside TLC's table so FuzzTLA files it as a crash
+pub const EXIT_REFUSED: u8 = 1;
+/// Exit status for a warpspec fault: a failed build, an unexpected runner failure or
+/// unreadable output
+pub const EXIT_FAULT: u8 = 3;
+/// Exit status when warpspec ran past the adapter's limit
+pub const EXIT_TIMEOUT: u8 = 4;
+
+/// How one warpspec check ended, in the terms FuzzTLA compares
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Outcome {
+    /// The search completed with no violation
+    Passed { generated: u64, distinct: u64 },
+    /// A violation TLC reports with a counterexample: an assumption (10), a deadlock (11), a
+    /// safety (12) or a liveness (13) violation
+    Counterexample { exit: TlcViolation, what: String },
+    /// An error TLC reports as a failed evaluation (75 to 77). warpspec's `encoding_overflow`
+    /// lands here too: it stands for an action whose evaluation failed as well as for a value
+    /// outside the state encoding, and FuzzTLA keeps no detail to tell them apart, so a
+    /// mismatch with TLC is triaged by hand rather than filed as a refusal
+    EvalError { exit: u8, message: String },
+    /// warpspec declined the spec: a construct it does not support, or a full table
+    Refused { reason: Refusal, message: String },
+    /// warpspec failed in a way that is a bug in warpspec itself
+    Fault { kind: String, message: String },
+    /// The check ran past the adapter's limit
+    Timeout { seconds: u64 },
+}
+
+/// TLC's exit statuses for a counterexample
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TlcViolation {
+    Assumption = 10,
+    Deadlock = 11,
+    Safety = 12,
+    Liveness = 13,
+}
+
+/// Why warpspec declined a spec
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refusal {
+    /// The generator rejected a construct
+    Unsupported,
+    /// The fingerprint table or frontier filled up
+    Capacity,
+}
+
+impl Refusal {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Unsupported => "unsupported",
+            Self::Capacity => "capacity",
+        }
+    }
+
+    pub fn parse(label: &str) -> Option<Self> {
+        [Self::Unsupported, Self::Capacity]
+            .into_iter()
+            .find(|r| r.label() == label)
+    }
+}
+
+impl Outcome {
+    /// The exit status FuzzTLA classifies, TLC's for every verdict TLC can give
+    pub fn exit_code(&self) -> u8 {
+        match self {
+            Self::Passed { .. } => 0,
+            Self::Counterexample { exit, .. } => *exit as u8,
+            Self::EvalError { exit, .. } => *exit,
+            Self::Refused { .. } => EXIT_REFUSED,
+            Self::Fault { .. } => EXIT_FAULT,
+            Self::Timeout { .. } => EXIT_TIMEOUT,
+        }
+    }
+
+    /// The adapter's output: the tag line, then, for a pass, TLC's statistics line, which
+    /// FuzzTLA reads into the entry's distinct-state count
+    pub fn render(&self) -> String {
+        let mut out = format!("{TAG} {self}\n");
+        if let Self::Passed {
+            generated,
+            distinct,
+        } = self
+        {
+            out.push_str(&format!(
+                "{generated} states generated, {distinct} distinct states found, 0 states left on queue.\n"
+            ));
+        }
+        out
+    }
+
+    /// Parses warpspec's `--json` report, given its exit status
+    pub fn from_report(json: &str) -> Self {
+        let report: Report = match serde_json::from_str(json.trim()) {
+            Ok(r) => r,
+            Err(e) => {
+                return Self::Fault {
+                    kind: "output".into(),
+                    message: format!("warpspec's output is not its JSON report: {e}"),
+                };
+            }
+        };
+        let error = report.error.unwrap_or_default();
+        let message = || one_line(error.message.as_deref().unwrap_or(""));
+        match report.result.as_str() {
+            "ok" => match report.stats {
+                Some(s) => Self::Passed {
+                    generated: s.generated,
+                    distinct: s.distinct,
+                },
+                None => Self::Fault {
+                    kind: "output".into(),
+                    message: "a pass without statistics".into(),
+                },
+            },
+            "violation" => {
+                let v = report.violation.unwrap_or_default();
+                let exit = if v.kind.as_deref() == Some("temporal") {
+                    TlcViolation::Liveness
+                } else {
+                    TlcViolation::Safety
+                };
+                Self::Counterexample {
+                    exit,
+                    what: v.property.unwrap_or_default(),
+                }
+            }
+            "deadlock" => Self::Counterexample {
+                exit: TlcViolation::Deadlock,
+                what: "deadlock".into(),
+            },
+            "error" => match error.kind.as_str() {
+                "assumption" => Self::Counterexample {
+                    exit: TlcViolation::Assumption,
+                    what: message(),
+                },
+                _ => Self::EvalError {
+                    exit: report.exit_code,
+                    message: message(),
+                },
+            },
+            "stopped" => match error.kind.as_str() {
+                "generation" => Self::Refused {
+                    reason: Refusal::Unsupported,
+                    message: message(),
+                },
+                "capacity" => Self::Refused {
+                    reason: Refusal::Capacity,
+                    message: message(),
+                },
+                kind => Self::Fault {
+                    kind: kind.to_string(),
+                    message: message(),
+                },
+            },
+            other => Self::Fault {
+                kind: "output".into(),
+                message: format!("unknown result {other:?}"),
+            },
+        }
+    }
+}
+
+impl Outcome {
+    /// The outcome with `prefix` removed from its message
+    fn without_prefix(self, prefix: &str) -> Self {
+        let strip = |m: String| m.replace(prefix, "");
+        match self {
+            Self::Refused { reason, message } => Self::Refused {
+                reason,
+                message: strip(message),
+            },
+            Self::Fault { kind, message } => Self::Fault {
+                kind,
+                message: strip(message),
+            },
+            Self::EvalError { exit, message } => Self::EvalError {
+                exit,
+                message: strip(message),
+            },
+            other => other,
+        }
+    }
+}
+
+impl fmt::Display for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Passed { distinct, .. } => write!(f, "pass distinct={distinct}"),
+            Self::Counterexample { exit, what } => {
+                write!(f, "counterexample exit={} {what}", *exit as u8)
+            }
+            Self::EvalError { exit, message } => write!(f, "error exit={exit} {message}"),
+            Self::Refused { reason, message } => {
+                write!(f, "refused {}: {message}", reason.label())
+            }
+            Self::Fault { kind, message } => write!(f, "fault {kind}: {message}"),
+            Self::Timeout { seconds } => write!(f, "timeout after {seconds}s"),
+        }
+    }
+}
+
+/// The adapter's first output line, read back from a crash diagnostic
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Tagged {
+    Refused(Refusal, String),
+    Fault(String),
+    Timeout,
+}
+
+/// Finds the adapter's tag line in a diagnostic and parses the outcomes FuzzTLA files as a
+/// crash; `None` when the text holds no such line, as for a crash of the adapter itself
+pub fn parse_tag(diagnostic: &str) -> Option<Tagged> {
+    let line = diagnostic
+        .lines()
+        .find_map(|l| l.trim().strip_prefix(TAG))?
+        .trim();
+    if let Some(rest) = line.strip_prefix("refused ") {
+        let (label, message) = rest.split_once(':').unwrap_or((rest, ""));
+        return Some(Tagged::Refused(
+            Refusal::parse(label.trim())?,
+            message.trim().to_string(),
+        ));
+    }
+    if let Some(rest) = line.strip_prefix("fault ") {
+        return Some(Tagged::Fault(rest.to_string()));
+    }
+    if line.starts_with("timeout") {
+        return Some(Tagged::Timeout);
+    }
+    None
+}
+
+#[derive(Deserialize)]
+struct Report {
+    result: String,
+    exit_code: u8,
+    stats: Option<ReportStats>,
+    violation: Option<ReportViolation>,
+    error: Option<ReportError>,
+}
+
+#[derive(Deserialize)]
+struct ReportStats {
+    generated: u64,
+    distinct: u64,
+}
+
+#[derive(Default, Deserialize)]
+struct ReportViolation {
+    kind: Option<String>,
+    property: Option<String>,
+}
+
+#[derive(Default, Deserialize)]
+struct ReportError {
+    #[serde(default)]
+    kind: String,
+    message: Option<String>,
+}
+
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// What the adapter runs
+#[derive(Clone, Debug)]
+pub struct AdapterOpts {
+    /// The warpspec binary; `tla-gpu-gen` sits next to it
+    pub warpspec: PathBuf,
+    /// warpspec's cache, whose shared build directory every invocation reuses
+    pub cache_dir: PathBuf,
+    /// The limit on one check, below FuzzTLA's own timeout so warpspec's builds are stopped
+    pub timeout: Duration,
+}
+
+/// The cfg FuzzTLA wrote, with deadlock checking off: FuzzTLA runs TLC with `-deadlock`,
+/// which overrides the cfg, and a generic checker gets the cfg TLC reads
+pub fn without_deadlock(cfg: &str) -> String {
+    let mut out: String = cfg
+        .lines()
+        .filter(|l| !l.trim_start().starts_with("CHECK_DEADLOCK"))
+        .flat_map(|l| [l, "\n"])
+        .collect();
+    out.push_str("CHECK_DEADLOCK FALSE\n");
+    out
+}
+
+/// Checks `module` under `cfg` with warpspec on one CPU thread
+pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
+    let cfg = &util::absolute(cfg)?;
+    let module = &util::absolute(module)?;
+    let text = fs::read_to_string(cfg).wrap_err_with(|| format!("read {}", cfg.display()))?;
+    let ours = cfg.with_extension("warpspec.cfg");
+    fs::write(&ours, without_deadlock(&text))
+        .wrap_err_with(|| format!("write {}", ours.display()))?;
+
+    let mut cmd = Command::new(&opts.warpspec);
+    cmd.arg("check")
+        .arg(module)
+        .arg(&ours)
+        .args([
+            "--cpu",
+            "--threads",
+            "1",
+            "--json",
+            "--no-trace",
+            "--no-cache",
+        ])
+        // 128 MB of fingerprint table: a generated module's steps are bounded, and a full
+        // table is a refusal, not a wrong answer
+        .args(["--slots", "2^24"])
+        .arg("--cache-dir")
+        .arg(&opts.cache_dir)
+        .env_remove("WARPSPEC_CACHE_DIR");
+    if let Some(dir) = module.parent() {
+        cmd.current_dir(dir);
+    }
+    // FuzzTLA's scratch directory is gone once the check ends; messages name the file alone
+    let dir = module
+        .parent()
+        .map(|d| format!("{}/", d.display()))
+        .unwrap_or_default();
+    let outcome = match util::capture(&mut cmd, Some(opts.timeout))? {
+        Waited::TimedOut => Outcome::Timeout {
+            seconds: opts.timeout.as_secs(),
+        },
+        Waited::Done(c) => {
+            let outcome = Outcome::from_report(&c.stdout);
+            match (&outcome, c.status.code()) {
+                // a signal or a panic leaves no report
+                (Outcome::Fault { .. }, code) => Outcome::Fault {
+                    kind: "process".into(),
+                    message: format!(
+                        "warpspec exited with {}: {}",
+                        code.map_or_else(|| c.status.to_string(), |c| format!("status {c}")),
+                        one_line(&util::tail_lines(&c.stderr, 5))
+                    ),
+                },
+                _ => outcome,
+            }
+        }
+    };
+    Ok(outcome.without_prefix(&dir))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pass_prints_tlc_statistics() {
+        let o = Outcome::from_report(
+            r#"{"result":"ok","exit_code":0,"stats":{"init":1,"distinct":7,"generated":12,"depth":3,"widest_level":2,"seconds":0.1,"distinct_per_s":1.0,"generated_per_s":1.0}}"#,
+        );
+        assert_eq!(
+            o,
+            Outcome::Passed {
+                generated: 12,
+                distinct: 7
+            }
+        );
+        assert_eq!(o.exit_code(), 0);
+        assert_eq!(
+            o.render(),
+            "warpspec-fuzz: pass distinct=7\n12 states generated, 7 distinct states found, 0 states left on queue.\n"
+        );
+    }
+
+    #[test]
+    fn refusals_round_trip_through_the_tag_line() {
+        let o = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"unsupported:\n  RandomElement","hint":null}}"#,
+        );
+        assert_eq!(o.exit_code(), EXIT_REFUSED);
+        let diagnostic = format!("warpspec exited with status 1\n{}", o.render());
+        assert_eq!(
+            parse_tag(&diagnostic),
+            Some(Tagged::Refused(
+                Refusal::Unsupported,
+                "unsupported: RandomElement".into()
+            ))
+        );
+    }
+
+    #[test]
+    fn temporal_violation_is_tlc_liveness() {
+        let o = Outcome::from_report(
+            r#"{"result":"violation","exit_code":13,"violation":{"kind":"temporal","property":"Liveness","lasso":null}}"#,
+        );
+        assert_eq!(o.exit_code(), 13);
+    }
+
+    #[test]
+    fn deadlock_checking_is_always_off() {
+        assert_eq!(
+            without_deadlock("SPECIFICATION Spec\nCHECK_DEADLOCK TRUE\n"),
+            "SPECIFICATION Spec\nCHECK_DEADLOCK FALSE\n"
+        );
+    }
+}

@@ -1,0 +1,167 @@
+//! The FuzzTLA adapter end to end: real `warpspec check` runs on small specs whose TLC
+//! results are known, and the classification of a corpus FuzzTLA wrote
+
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::sync::OnceLock;
+use std::time::Duration;
+
+use xtask::fuzz::adapter::{self, AdapterOpts, Outcome, Refusal, TlcViolation};
+use xtask::fuzz::corpus::{Class, Corpus, Mismatch, Verdict, classify};
+
+fn fixtures() -> PathBuf {
+    Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fuzz")
+}
+
+/// A release warpspec and tla-gpu-gen from this checkout, or `$WARPSPEC_BIN` with the
+/// generator next to it
+fn warpspec() -> &'static Path {
+    static BIN: OnceLock<PathBuf> = OnceLock::new();
+    BIN.get_or_init(|| {
+        if let Some(bin) = std::env::var_os("WARPSPEC_BIN") {
+            return PathBuf::from(bin);
+        }
+        let repo = Path::new(env!("CARGO_MANIFEST_DIR")).parent().unwrap();
+        let target = xtask::util::cache_dir().unwrap().join("target-fuzz");
+        let status = Command::new(std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
+            .args([
+                "build",
+                "--release",
+                "--quiet",
+                "-p",
+                "warpspec",
+                "-p",
+                "tla-gpu-gen",
+            ])
+            .arg("--manifest-path")
+            .arg(repo.join("Cargo.toml"))
+            .env("CARGO_TARGET_DIR", &target)
+            .status()
+            .expect("run cargo build for warpspec");
+        assert!(status.success(), "building warpspec failed");
+        target.join("release/warpspec")
+    })
+}
+
+/// Runs the adapter on a copy of `<dir>/<name>.tla` and its cfg, as FuzzTLA would on its
+/// scratch copy
+fn check(dir: &str, name: &str) -> Outcome {
+    let scratch = tempfile::tempdir().unwrap();
+    for ext in ["tla", "cfg"] {
+        std::fs::copy(
+            fixtures().join(dir).join(format!("{name}.{ext}")),
+            scratch.path().join(format!("{name}.{ext}")),
+        )
+        .unwrap();
+    }
+    let opts = AdapterOpts {
+        warpspec: warpspec().to_path_buf(),
+        cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
+        timeout: Duration::from_secs(300),
+    };
+    let module = scratch.path().join(format!("{name}.tla"));
+    adapter::check(&opts, &module.with_extension("cfg"), &module).unwrap()
+}
+
+#[test]
+fn adapter_gives_tlc_verdicts() {
+    // TLC (tools/tla2tools.jar, -deadlock): 4 generated, 4 distinct
+    let pass = check("specs", "Counter");
+    assert_eq!(
+        pass,
+        Outcome::Passed {
+            generated: 4,
+            distinct: 4
+        }
+    );
+    assert_eq!(pass.exit_code(), 0);
+    assert!(
+        pass.render()
+            .contains("\n4 states generated, 4 distinct states found, 0 states left on queue.\n")
+    );
+
+    let safety = check("specs", "Safety");
+    assert!(
+        matches!(&safety, Outcome::Counterexample { exit: TlcViolation::Safety, what } if what == "Inv"),
+        "{safety:?}"
+    );
+    assert_eq!(safety.exit_code(), 12);
+
+    let liveness = check("specs", "Liveness");
+    assert!(
+        matches!(
+            liveness,
+            Outcome::Counterexample {
+                exit: TlcViolation::Liveness,
+                ..
+            }
+        ),
+        "{liveness:?}"
+    );
+    assert_eq!(liveness.exit_code(), 13);
+
+    // TLC's command line exits 255 here, and FuzzTLA records TLC's in-process code 75
+    let eval = check("specs", "EvalError");
+    assert!(
+        matches!(eval, Outcome::EvalError { exit: 75, .. }),
+        "{eval:?}"
+    );
+
+    let assume = check("specs", "Assume");
+    assert!(
+        matches!(
+            assume,
+            Outcome::Counterexample {
+                exit: TlcViolation::Assumption,
+                ..
+            }
+        ),
+        "{assume:?}"
+    );
+    assert_eq!(assume.exit_code(), 10);
+
+    // TLC passes; warpspec's parser declines the label, which must stay a refusal
+    let label = check("specs", "Label");
+    assert!(
+        matches!(&label, Outcome::Refused { reason: Refusal::Unsupported, message } if message.contains("Label.tla: line 9")),
+        "{label:?}"
+    );
+    assert_eq!(label.exit_code(), adapter::EXIT_REFUSED);
+    assert!(!label.render().contains("states found"));
+
+    // a module FuzzTLA generated, on which TLC found 15 generated and 7 distinct states
+    assert_eq!(
+        check("generated", "FuzzInput"),
+        Outcome::Passed {
+            generated: 15,
+            distinct: 7
+        }
+    );
+}
+
+#[test]
+fn corpus_entries_classify_against_tlc() {
+    let corpus = Corpus::read(&fixtures().join("corpus")).unwrap();
+    let class = |prefix: &str| {
+        let e = corpus
+            .entries
+            .iter()
+            .find(|e| e.hash.starts_with(prefix))
+            .unwrap_or_else(|| panic!("no entry {prefix}"));
+        classify(e)
+    };
+    assert_eq!(corpus.entries.len(), 3);
+    // TLC and warpspec pass with 7 distinct states each
+    assert_eq!(class("effe6efb"), Class::Agree);
+    // warpspec's refusal sits in 02gen-crash, with TLC's fail in 02tlc-fail
+    assert_eq!(class("357e227b"), Class::Refused(Refusal::Unsupported));
+    // TLC rejects `Prop == FALSE` where warpspec reports the violation
+    assert_eq!(
+        class("6a93c60e"),
+        Class::Disagree(Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Counterexample,
+            tlc_says: "150 The property of Prop is equal to FALSE".into(),
+        })
+    );
+}
