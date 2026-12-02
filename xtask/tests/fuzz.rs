@@ -46,6 +46,10 @@ fn warpspec() -> &'static Path {
 /// Runs the adapter on a copy of `<dir>/<name>.tla` and its cfg, as FuzzTLA would on its
 /// scratch copy
 fn check(dir: &str, name: &str) -> Outcome {
+    check_archived(dir, name, None)
+}
+
+fn check_archived(dir: &str, name: &str, archive: Option<&Path>) -> Outcome {
     let scratch = tempfile::tempdir().unwrap();
     for ext in ["tla", "cfg"] {
         std::fs::copy(
@@ -58,6 +62,7 @@ fn check(dir: &str, name: &str) -> Outcome {
         warpspec: warpspec().to_path_buf(),
         cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
         timeout: Duration::from_secs(300),
+        archive: archive.map(Path::to_path_buf),
     };
     let module = scratch.path().join(format!("{name}.tla"));
     adapter::check(&opts, &module.with_extension("cfg"), &module).unwrap()
@@ -100,11 +105,18 @@ fn adapter_gives_tlc_verdicts() {
     );
     assert_eq!(liveness.exit_code(), 13);
 
-    // TLC's command line exits 255 here, and FuzzTLA records TLC's in-process code 75
+    // TLC fails evaluating Next (its command line exits 255, FuzzTLA's in-process run 75).
+    // warpspec reports a failed action as encoding_overflow, which it also raises for a value
+    // outside its encoding, so the adapter keeps it out of FuzzTLA's comparison
     let eval = check("specs", "EvalError");
+    assert!(matches!(eval, Outcome::EncodingStop { .. }), "{eval:?}");
+    assert_eq!(eval.exit_code(), adapter::EXIT_ENCODING);
+
+    // TLC exits 76: an invariant whose evaluation fails is TLC's failure
+    let inv = check("specs", "InvError");
     assert!(
-        matches!(eval, Outcome::EvalError { exit: 75, .. }),
-        "{eval:?}"
+        matches!(inv, Outcome::EvalError { exit: 76, .. }),
+        "{inv:?}"
     );
 
     let assume = check("specs", "Assume");
@@ -129,13 +141,33 @@ fn adapter_gives_tlc_verdicts() {
     assert_eq!(label.exit_code(), adapter::EXIT_REFUSED);
     assert!(!label.render().contains("states found"));
 
+    // TLC passes with 2 distinct states; warpspec's encoding stop is no TLC failure
+    let encoding = check("specs", "Encoding");
+    assert!(
+        matches!(encoding, Outcome::EncodingStop { .. }),
+        "{encoding:?}"
+    );
+    assert_eq!(encoding.exit_code(), adapter::EXIT_ENCODING);
+
     // a module FuzzTLA generated, on which TLC found 15 generated and 7 distinct states
+    let archive = tempfile::tempdir().unwrap();
     assert_eq!(
-        check("generated", "FuzzInput"),
+        check_archived("generated", "FuzzInput", Some(archive.path())),
         Outcome::Passed {
             generated: 15,
             distinct: 7
         }
+    );
+    // the archive keeps the module and the cfg warpspec checked, under the module's digest
+    let module = std::fs::read_to_string(fixtures().join("generated/FuzzInput.tla")).unwrap();
+    let kept = archive.path().join(adapter::archive_key(&module));
+    assert_eq!(
+        std::fs::read_to_string(kept.join("FuzzInput.tla")).unwrap(),
+        module
+    );
+    assert_eq!(
+        std::fs::read_to_string(kept.join("FuzzInput.cfg")).unwrap(),
+        "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"
     );
 }
 

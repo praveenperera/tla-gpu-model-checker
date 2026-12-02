@@ -10,15 +10,17 @@ use std::collections::BTreeMap;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::time::Duration;
 
 use color_eyre::eyre::{Context, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::Tools;
-use super::adapter::{self, Refusal, Tagged};
+use super::adapter::{self, AdapterOpts, Outcome, Refusal, Tagged};
 use super::setup::FUZZTLA_REV;
-use crate::util;
+use super::{Tools, archive_dir};
+use crate::util::{self, Waited};
 
 /// A checker's verdict, as FuzzTLA records it
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
@@ -130,13 +132,20 @@ pub enum Class {
     Agree,
     /// warpspec declined the entry; never counted as agreement
     Refused(Refusal),
+    /// warpspec stopped on `encoding_overflow` where TLC's evaluation failed. warpspec raises
+    /// it for a failed action as well as for a value outside its encoding, so this may be the
+    /// same error or an encoding limit; never counted as agreement
+    EncodingUnconfirmed,
+    /// TLC rejected a constantly FALSE invariant, and warpspec's counterexample is matched by
+    /// Apalache's, which confirms the module has a state violating it
+    Settled(Mismatch),
     /// warpspec ran past the adapter's limit
     Timeout,
     /// TLC crashed or timed out, so there is nothing to compare against
     TlcInconclusive,
-    /// warpspec and TLC answer differently: a bug in warpspec or in TLC
+    /// warpspec and TLC answer differently, or TLC gave no verdict to compare: a candidate bug
     Disagree(Mismatch),
-    /// warpspec itself failed: a build failure, a runner crash, unreadable output
+    /// warpspec itself failed: a build failure, a runner or generator crash, unreadable output
     Fault(String),
 }
 
@@ -159,6 +168,12 @@ pub enum Mismatch {
         warpspec: Failure,
         tlc_says: String,
     },
+    /// warpspec stopped on `encoding_overflow` where TLC passed, found a counterexample or
+    /// rejected the spec
+    EncodingStop {
+        tlc: Verdict,
+        tlc_says: String,
+    },
 }
 
 impl Class {
@@ -167,6 +182,8 @@ impl Class {
             Self::Unchecked => "unchecked".into(),
             Self::Agree => "agree".into(),
             Self::Refused(r) => format!("refused/{}", r.label()),
+            Self::EncodingUnconfirmed => "encoding_unconfirmed".into(),
+            Self::Settled(_) => "settled".into(),
             Self::Timeout => "timeout".into(),
             Self::TlcInconclusive => "tlc_inconclusive".into(),
             Self::Disagree(_) => "disagree".into(),
@@ -174,20 +191,15 @@ impl Class {
         }
     }
 
-    /// A candidate bug: a disagreement whose warpspec answer is not known right without TLC,
-    /// or a failure of warpspec itself
+    /// A candidate bug: any disagreement, or a failure of warpspec itself
     pub fn is_bug(&self) -> bool {
-        match self {
-            Self::Disagree(m) => !m.triage().settled(),
-            Self::Fault(_) => true,
-            _ => false,
-        }
+        matches!(self, Self::Disagree(_) | Self::Fault(_))
     }
 
     /// The disagreement's triage label, empty for other classes
     pub fn triage(&self) -> &'static str {
         match self {
-            Self::Disagree(m) => m.triage().label(),
+            Self::Disagree(m) | Self::Settled(m) => m.triage().label(),
             _ => "",
         }
     }
@@ -196,16 +208,19 @@ impl Class {
 /// A disagreement's known cause
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Triage {
-    /// TLC rejects an invariant that is constantly FALSE (code 150) before the search, and
-    /// warpspec reports a counterexample, which every reachable state is
+    /// TLC rejects an invariant that is constantly FALSE (code 150) before the search, where
+    /// warpspec reports a counterexample, an evaluation error or an encoding stop; `fuzz
+    /// recheck` compares the two without that invariant
     TlcRejectsFalseInvariant,
-    /// TLC rejects a property that is constantly FALSE, so it gives no verdict on the rest
-    /// of the spec, and which property warpspec's counterexample names is not recorded
+    /// The same for a constantly FALSE property, which also leaves TLC no verdict on the
+    /// invariant
     TlcRejectsFalseProperty,
     /// TLC's 32-bit integers overflowed, so it gives no verdict to compare with
     TlcIntegerLimit,
     /// Both failed, one rejecting the spec where the other's evaluation failed
     FailureKind,
+    /// warpspec stopped on `encoding_overflow` where TLC gave a verdict
+    EncodingStop,
     /// Any other verdict mismatch
     Verdict,
     /// Both passed with different distinct-state counts
@@ -219,30 +234,19 @@ impl Triage {
             Self::TlcRejectsFalseProperty => "tlc_rejects_false_property",
             Self::TlcIntegerLimit => "tlc_integer_limit",
             Self::FailureKind => "failure_kind",
+            Self::EncodingStop => "encoding_stop",
             Self::Verdict => "verdict",
             Self::StateCount => "state_count",
         }
     }
-
-    /// warpspec's answer is right without a verdict from TLC, so the entry is no candidate
-    /// bug; every other disagreement is one, including those TLC gave no verdict on
-    pub fn settled(self) -> bool {
-        matches!(self, Self::TlcRejectsFalseInvariant)
-    }
 }
 
 impl Mismatch {
-    /// Sorts a disagreement by its known cause
-    pub fn triage(&self) -> Triage {
-        match self {
-            Self::StateCount { .. } => Triage::StateCount,
-            Self::Verdict {
-                tlc: Verdict::Fail,
-                warpspec: Verdict::Counterexample,
-                tlc_says,
-            } if rejects_false(tlc_says) == Some(Rejected::Invariant) => {
-                Triage::TlcRejectsFalseInvariant
-            }
+    /// What TLC rejected as constantly FALSE, when warpspec's answer may come from the rest of
+    /// the spec: a counterexample, an evaluation error or an encoding stop. A warpspec pass
+    /// against a FALSE invariant or property is wrong outright, so it is no such case
+    pub fn rejected_false(&self) -> Option<Rejected> {
+        let tlc_says = match self {
             Self::Verdict {
                 tlc: Verdict::Fail,
                 warpspec: Verdict::Counterexample,
@@ -252,10 +256,27 @@ impl Mismatch {
                 tlc: Failure::Rejected,
                 warpspec: Failure::Evaluation,
                 tlc_says,
-            } if rejects_false(tlc_says) == Some(Rejected::Property) => {
-                Triage::TlcRejectsFalseProperty
             }
+            | Self::EncodingStop {
+                tlc: Verdict::Fail,
+                tlc_says,
+            } => tlc_says,
+            _ => return None,
+        };
+        rejects_false(tlc_says)
+    }
+
+    /// Sorts a disagreement by its known cause
+    pub fn triage(&self) -> Triage {
+        match self.rejected_false() {
+            Some(Rejected::Invariant(_)) => return Triage::TlcRejectsFalseInvariant,
+            Some(Rejected::Property(_)) => return Triage::TlcRejectsFalseProperty,
+            None => {}
+        }
+        match self {
+            Self::StateCount { .. } => Triage::StateCount,
             Self::Failure { .. } => Triage::FailureKind,
+            Self::EncodingStop { .. } => Triage::EncodingStop,
             Self::Verdict {
                 tlc: Verdict::Fail,
                 tlc_says,
@@ -266,11 +287,29 @@ impl Mismatch {
     }
 }
 
-/// What TLC's code 150 says is constantly FALSE
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Rejected {
-    Invariant,
-    Property,
+/// What TLC's code 150 says is constantly FALSE: the invariant or property it names, or, for
+/// "The spec is trivially false because FALSE is false.", an unnamed property
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Rejected {
+    Invariant(String),
+    Property(Option<String>),
+}
+
+impl Rejected {
+    /// The cfg without what TLC rejected; every PROPERTY line for an unnamed property
+    pub fn remove_from(&self, cfg: &str) -> String {
+        cfg.lines()
+            .filter(|l| {
+                let words: Vec<&str> = l.split_whitespace().collect();
+                !match self {
+                    Self::Invariant(name) => words == ["INVARIANT", name.as_str()],
+                    Self::Property(Some(name)) => words == ["PROPERTY", name.as_str()],
+                    Self::Property(None) => words.first() == Some(&"PROPERTY"),
+                }
+            })
+            .flat_map(|l| [l, "\n"])
+            .collect()
+    }
 }
 
 /// Reads TLC's code 150 for a constantly FALSE invariant ("The invariant of Inv is equal to
@@ -278,12 +317,17 @@ enum Rejected {
 /// false because FALSE is false." for one TLC reduces to FALSE)
 fn rejects_false(tlc_says: &str) -> Option<Rejected> {
     let what = tlc_says.strip_prefix("150 ")?;
-    if what.starts_with("The invariant of ") && what.ends_with(" is equal to FALSE") {
-        Some(Rejected::Invariant)
-    } else if (what.starts_with("The property of ") && what.ends_with(" is equal to FALSE"))
-        || what == "The spec is trivially false because FALSE is false."
-    {
-        Some(Rejected::Property)
+    let named = |kind: &str| {
+        what.strip_prefix(kind)?
+            .strip_suffix(" is equal to FALSE")
+            .map(str::to_string)
+    };
+    if let Some(name) = named("The invariant of ") {
+        Some(Rejected::Invariant(name))
+    } else if let Some(name) = named("The property of ") {
+        Some(Rejected::Property(Some(name)))
+    } else if what == "The spec is trivially false because FALSE is false." {
+        Some(Rejected::Property(None))
     } else {
         None
     }
@@ -314,6 +358,17 @@ impl fmt::Display for Mismatch {
                 f,
                 "TLC failed ({tlc:?}) but warpspec failed ({warpspec:?}) (TLC: {tlc_says})"
             ),
+            Self::EncodingStop { tlc, tlc_says } => {
+                write!(
+                    f,
+                    "TLC {} but warpspec stopped on encoding_overflow",
+                    tlc.label()
+                )?;
+                if !tlc_says.is_empty() {
+                    write!(f, " (TLC: {tlc_says})")?;
+                }
+                Ok(())
+            }
         }
     }
 }
@@ -323,12 +378,21 @@ pub fn classify(e: &Entry) -> Class {
     let Some(w) = &e.warpspec else {
         return Class::Unchecked;
     };
+    let tlc = e.tlc.as_ref().filter(|t| t.verdict != Verdict::Crashed);
     if w.verdict == Verdict::Crashed {
         let diagnostic = e.warpspec_crash.as_deref().unwrap_or("");
         return match adapter::parse_tag(diagnostic) {
             Some(Tagged::Refused(r, _)) => Class::Refused(r),
             Some(Tagged::Timeout) => Class::Timeout,
             Some(Tagged::Fault(m)) => Class::Fault(m),
+            Some(Tagged::EncodingStop(_)) => match tlc {
+                None => Class::TlcInconclusive,
+                Some(t) if Failure::of(t.code) == Failure::Evaluation => Class::EncodingUnconfirmed,
+                Some(t) => Class::Disagree(Mismatch::EncodingStop {
+                    tlc: t.verdict,
+                    tlc_says: t.says(),
+                }),
+            },
             // FuzzTLA's own limit, or the memory scope, stopped the adapter
             None if diagnostic.contains("timed out") => Class::Timeout,
             None => Class::Fault(format!(
@@ -337,15 +401,23 @@ pub fn classify(e: &Entry) -> Class {
             )),
         };
     }
-    let Some(t) = e.tlc.as_ref().filter(|t| t.verdict != Verdict::Crashed) else {
+    let Some(t) = tlc else {
         return Class::TlcInconclusive;
     };
     if t.verdict != w.verdict {
-        return Class::Disagree(Mismatch::Verdict {
+        let m = Mismatch::Verdict {
             tlc: t.verdict,
             warpspec: w.verdict,
             tlc_says: t.says(),
-        });
+        };
+        let apalache_agrees = e
+            .apalache
+            .as_ref()
+            .is_some_and(|a| a.verdict == Verdict::Counterexample);
+        if matches!(m.rejected_false(), Some(Rejected::Invariant(_))) && apalache_agrees {
+            return Class::Settled(m);
+        }
+        return Class::Disagree(m);
     }
     if t.verdict == Verdict::Fail {
         let (tlc, warpspec) = (Failure::of(t.code), Failure::of(w.code));
@@ -443,8 +515,9 @@ impl Corpus {
     }
 }
 
-/// The module and cfg warpspec checked for `entry`: the module without the Apalache modules,
-/// which a generic checker without them gets, and the cfg FuzzTLA writes for TLC
+/// The module and cfg warpspec checked for `entry`, from the adapter's archive: FuzzTLA
+/// keeps no cfg, and whether it names a property follows its generator's state, which the
+/// module does not show
 pub fn extract(tools: &Tools, corpus: &Path, entry: &Entry, out: &Path) -> Result<()> {
     let mut cmd = tools.fuzztla();
     cmd.arg("print")
@@ -455,57 +528,20 @@ pub fn extract(tools: &Tools, corpus: &Path, entry: &Entry, out: &Path) -> Resul
     if !printed.status.success() {
         bail!("fuzztla print {}: {}", entry.hash, printed.stderr);
     }
-    let module = without_apalache(&printed.stdout);
-    fs::create_dir_all(out)?;
-    fs::write(out.join("FuzzInput.tla"), &module)?;
-    fs::write(out.join("FuzzInput.cfg"), tlc_cfg(&module))?;
-    Ok(())
-}
-
-/// The module with `Apalache` and `Variants` dropped from EXTENDS, as FuzzTLA renders it for
-/// a generic checker that reads neither
-pub fn without_apalache(module: &str) -> String {
-    module
-        .lines()
-        .map(|l| match l.strip_prefix("EXTENDS ") {
-            Some(list) => {
-                let kept: Vec<&str> = list
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|m| !matches!(*m, "Apalache" | "Variants"))
-                    .collect();
-                format!("EXTENDS {}", kept.join(", "))
-            }
-            None => l.to_string(),
-        })
-        .collect::<Vec<_>>()
-        .join("\n")
-        + "\n"
-}
-
-/// TLC's cfg for a pbt module: the specification and invariant, and the property when the
-/// module has one (FuzzTLA writes `Prop == TRUE` for a module without one)
-pub fn tlc_cfg(module: &str) -> String {
-    let mut cfg = String::from("SPECIFICATION Spec\nINVARIANT Inv\n");
-    let mut lines = module.lines().skip_while(|l| !l.starts_with("Prop =="));
-    let body: String = lines
-        .next()
-        .map(|first| {
-            std::iter::once(first.trim_start_matches("Prop ==").to_string())
-                .chain(
-                    lines
-                        .take_while(|l| l.starts_with(char::is_whitespace) || l.is_empty())
-                        .map(str::to_string),
-                )
-                .collect::<Vec<_>>()
-                .join(" ")
-        })
-        .unwrap_or_default();
-    let body = body.split("(*").next().unwrap_or("").trim().to_string();
-    if !body.is_empty() && body != "TRUE" {
-        cfg.push_str("PROPERTY Prop\n");
+    let checked = archive_dir(corpus).join(adapter::archive_key(&printed.stdout));
+    if !checked.join("FuzzInput.cfg").is_file() {
+        bail!(
+            "{} has no archived check in {}; the adapter archives with --archive, which `fuzz init` sets",
+            entry.hash,
+            checked.display()
+        );
     }
-    cfg
+    fs::create_dir_all(out)?;
+    for file in ["FuzzInput.tla", "FuzzInput.cfg"] {
+        fs::copy(checked.join(file), out.join(file))
+            .wrap_err_with(|| format!("copy {}", checked.join(file).display()))?;
+    }
+    Ok(())
 }
 
 /// A refusal message with its line numbers and the values after an evaluation error
@@ -534,12 +570,16 @@ pub struct Summary {
     pub checked: usize,
     pub agree: usize,
     pub refused: BTreeMap<String, usize>,
+    /// Encoding stops where TLC's evaluation failed too
+    pub encoding_unconfirmed: usize,
+    /// FALSE invariants TLC rejected, with Apalache's counterexample matching warpspec's
+    pub settled: usize,
     pub timeout: usize,
     pub tlc_inconclusive: usize,
     pub disagree: usize,
     /// Disagreements by [`Mismatch::triage`]
     pub disagree_by_triage: BTreeMap<String, usize>,
-    /// Disagreements not explained by TLC's behaviour, plus faults
+    /// Disagreements plus faults
     pub candidate_bugs: usize,
     pub fault: usize,
     pub unchecked: usize,
@@ -557,12 +597,14 @@ impl fmt::Display for Summary {
         let refused: usize = self.refused.values().sum();
         write!(
             f,
-            "{} entries, {} checked: {} agree, {} refused {:?}, {} disagree {:?}, {} fault, {} timeout, {} TLC inconclusive, {} unchecked; {} candidate bugs",
+            "{} entries, {} checked: {} agree, {} refused {:?}, {} encoding unconfirmed, {} settled, {} disagree {:?}, {} fault, {} timeout, {} TLC inconclusive, {} unchecked; {} candidate bugs",
             self.entries,
             self.checked,
             self.agree,
             refused,
             self.refused,
+            self.encoding_unconfirmed,
+            self.settled,
             self.disagree,
             self.disagree_by_triage,
             self.fault,
@@ -609,6 +651,8 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                     *reasons.entry(reason_key(&m)).or_default() += 1;
                 }
             }
+            Class::EncodingUnconfirmed => summary.encoding_unconfirmed += 1,
+            Class::Settled(_) => summary.settled += 1,
             Class::Timeout => summary.timeout += 1,
             Class::TlcInconclusive => summary.tlc_inconclusive += 1,
             Class::Disagree(m) => {
@@ -638,7 +682,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 .or_default() += 1;
         }
         let detail = match &class {
-            Class::Disagree(m) => m.to_string(),
+            Class::Disagree(m) | Class::Settled(m) => m.to_string(),
             Class::Fault(m) => m.clone(),
             Class::Refused(_) => e
                 .warpspec_crash
@@ -691,8 +735,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
     // an entry a newer triage no longer counts as a bug must not keep its old extract
     let bugs_dir = out.join("bugs");
     if bugs_dir.exists() {
-        fs::remove_dir_all(&bugs_dir)
-            .wrap_err_with(|| format!("clear {}", bugs_dir.display()))?;
+        fs::remove_dir_all(&bugs_dir).wrap_err_with(|| format!("clear {}", bugs_dir.display()))?;
     }
     let bug_list: Vec<_> = bugs
         .iter()
@@ -721,6 +764,166 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
         serde_json::to_string_pretty(&value)? + "\n",
     )?;
     Ok(summary)
+}
+
+/// `fuzz recheck`: reruns TLC and warpspec on every candidate where TLC rejected a constantly
+/// FALSE invariant or property, without it, and classifies the pair as `fuzz report` would;
+/// writes `recheck.tsv` beside the report, whose `bugs/` holds the modules
+pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
+    let jar = root.join("tools/tla2tools.jar");
+    if !jar.is_file() {
+        bail!("{} is missing", jar.display());
+    }
+    let scratch = util::cache_dir()?.join("fuzz-recheck");
+    let opts = AdapterOpts {
+        warpspec: util::cache_dir()?.join("target-fuzz/release/warpspec"),
+        cache_dir: util::cache_dir()?.join("fuzz-warpspec-cache"),
+        timeout: Duration::from_secs(240),
+        archive: None,
+    };
+    let mut rows =
+        vec!["hash\ttriage\tremoved\ttlc\ttlc_code\twarpspec\tclass\trecheck_triage".to_string()];
+    let mut counts: BTreeMap<String, usize> = BTreeMap::new();
+    for e in Corpus::read(corpus)?.entries {
+        let Class::Disagree(m) = classify(&e) else {
+            continue;
+        };
+        let Some(rejected) = m.rejected_false() else {
+            continue;
+        };
+        let short = &e.hash[..12];
+        let bug = out.join("bugs").join(short);
+        let dir = scratch.join(short);
+        if dir.exists() {
+            fs::remove_dir_all(&dir)?;
+        }
+        fs::create_dir_all(&dir)?;
+        let cfg = super::read(&bug.join("FuzzInput.cfg"))?;
+        fs::copy(bug.join("FuzzInput.tla"), dir.join("FuzzInput.tla"))
+            .wrap_err_with(|| format!("copy {}", bug.display()))?;
+        fs::write(dir.join("FuzzInput.cfg"), rejected.remove_from(&cfg))?;
+
+        let tlc = run_tlc(tools, &jar, &dir)?;
+        let outcome = adapter::check(
+            &opts,
+            &dir.join("FuzzInput.cfg"),
+            &dir.join("FuzzInput.tla"),
+        )?;
+        let (warpspec, crash) = stage_of(&outcome);
+        let mut class = classify(&Entry {
+            hash: e.hash.clone(),
+            dirs: Vec::new(),
+            tlc: Some(tlc.clone()),
+            apalache: None,
+            warpspec: Some(warpspec),
+            warpspec_crash: crash,
+            file: dir.clone(),
+        });
+        // warpspec's counterexample needs a state to violate the FALSE invariant or property
+        // with; TLC finding none shows it was wrong
+        let original = e.warpspec.as_ref().map(|w| w.verdict);
+        if original == Some(Verdict::Counterexample) && tlc.complete_distinct() == Some(0) {
+            class = Class::Disagree(Mismatch::Verdict {
+                tlc: Verdict::Pass,
+                warpspec: Verdict::Counterexample,
+                tlc_says: "no reachable state".into(),
+            });
+        }
+        *counts.entry(class.label()).or_default() += 1;
+        rows.push(format!(
+            "{short}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            m.triage().label(),
+            match &rejected {
+                Rejected::Invariant(n) => format!("INVARIANT {n}"),
+                Rejected::Property(Some(n)) => format!("PROPERTY {n}"),
+                Rejected::Property(None) => "every PROPERTY".into(),
+            },
+            tlc.verdict.label(),
+            tlc.code.map_or("-".into(), |c| c.to_string()),
+            outcome.to_string().replace(['\t', '\n'], " "),
+            class.label(),
+            class.triage(),
+        ));
+        fs::remove_dir_all(&dir)?;
+    }
+    util::write_lines(&out.join("recheck.tsv"), &rows)?;
+    Ok(format!("rechecked {}: {counts:?}", rows.len() - 1))
+}
+
+/// TLC's command-line verdict on `dir`'s FuzzInput, read as FuzzTLA reads TLC's exit status
+fn run_tlc(tools: &Tools, jar: &Path, dir: &Path) -> Result<StageRecord> {
+    let mut cmd = Command::new(tools.jdk().join("bin/java"));
+    cmd.arg("-cp")
+        .arg(jar)
+        .args(["tlc2.TLC", "-workers", "1", "-deadlock", "-metadir"])
+        .arg(dir.join("meta"))
+        .args(["-config", "FuzzInput.cfg", "FuzzInput.tla"])
+        .current_dir(dir);
+    let c = match util::capture(&mut cmd, Some(Duration::from_secs(600)))? {
+        Waited::Done(c) => c,
+        Waited::TimedOut => {
+            return Ok(StageRecord {
+                verdict: Verdict::Crashed,
+                code: None,
+                detail: Some("timed out".into()),
+                metrics: None,
+            });
+        }
+    };
+    let code = c.status.code();
+    let verdict = match code {
+        Some(0) => Verdict::Pass,
+        Some(10..=14) => Verdict::Counterexample,
+        Some(75..=77 | 150 | 151) => Verdict::Fail,
+        _ => Verdict::Crashed,
+    };
+    let distinct = c.stdout.lines().rev().find_map(|l| {
+        let (_, rest) = l.split_once(" states generated, ")?;
+        rest.split_once(" distinct states found")?
+            .0
+            .trim()
+            .parse()
+            .ok()
+    });
+    let detail = c
+        .stdout
+        .lines()
+        .find_map(|l| l.strip_prefix("Error: "))
+        .map(str::to_string);
+    Ok(StageRecord {
+        verdict,
+        code: code.map(i64::from),
+        detail,
+        metrics: Some(Metrics {
+            phase: (verdict == Verdict::Pass).then(|| "complete".to_string()),
+            distinct_states: distinct,
+        }),
+    })
+}
+
+/// The stage record FuzzTLA would keep for the adapter's outcome, and the diagnostic of one
+/// it files as a crash
+fn stage_of(outcome: &Outcome) -> (StageRecord, Option<String>) {
+    let record = |verdict, code: u8, distinct: Option<u64>| StageRecord {
+        verdict,
+        code: Some(i64::from(code)),
+        detail: None,
+        metrics: distinct.map(|d| Metrics {
+            phase: Some("complete".into()),
+            distinct_states: Some(d),
+        }),
+    };
+    match outcome {
+        Outcome::Passed { distinct, .. } => (record(Verdict::Pass, 0, Some(*distinct)), None),
+        Outcome::Counterexample { exit, .. } => {
+            (record(Verdict::Counterexample, *exit as u8, None), None)
+        }
+        Outcome::EvalError { exit, .. } => (record(Verdict::Fail, *exit, None), None),
+        _ => (
+            record(Verdict::Crashed, outcome.exit_code(), None),
+            Some(outcome.render()),
+        ),
+    }
 }
 
 #[cfg(test)]
@@ -813,68 +1016,95 @@ mod tests {
     }
 
     #[test]
-    fn only_settled_disagreements_leave_the_candidate_bugs() {
-        let disagree = |tlc, warpspec, says: &str| {
-            Class::Disagree(Mismatch::Verdict {
-                tlc,
-                warpspec,
-                tlc_says: says.into(),
-            })
+    fn encoding_stops_never_agree() {
+        let stop = "warpspec exited with status 5\nwarpspec-fuzz: encoding: Encoding overflow\n";
+        let crashed = record(Verdict::Crashed, None);
+        let tlc_fail = |code| StageRecord {
+            code: Some(code),
+            ..record(Verdict::Fail, None)
         };
-        // every reachable state violates a FALSE invariant, so any counterexample is right
-        let invariant = disagree(
-            Verdict::Fail,
-            Verdict::Counterexample,
-            "150 The invariant of Inv is equal to FALSE",
+        // TLC's evaluation failed too: plausibly the same error, but unconfirmed
+        assert_eq!(
+            classify(&entry(tlc_fail(76), crashed.clone(), Some(stop))),
+            Class::EncodingUnconfirmed
         );
-        assert_eq!(invariant.triage(), "tlc_rejects_false_invariant");
-        assert!(!invariant.is_bug());
-        // a FALSE property leaves TLC no verdict on Inv, which warpspec may have got wrong
-        for says in [
-            "150 The property of Prop is equal to FALSE",
-            "150 The spec is trivially false because FALSE is false.",
-        ] {
-            let property = disagree(Verdict::Fail, Verdict::Counterexample, says);
-            assert_eq!(property.triage(), "tlc_rejects_false_property");
-            assert!(property.is_bug());
-        }
-        let first = Class::Disagree(Mismatch::Failure {
-            tlc: Failure::Rejected,
-            warpspec: Failure::Evaluation,
-            tlc_says: "150 The property of Prop is equal to FALSE".into(),
-        });
-        assert_eq!(first.triage(), "tlc_rejects_false_property");
-        assert!(first.is_bug());
-        // a FALSE invariant against a warpspec pass is wrong
-        let pass = disagree(
-            Verdict::Fail,
-            Verdict::Pass,
-            "150 The invariant of Inv is equal to FALSE",
+        // TLC gave a verdict warpspec did not reach
+        let m = Mismatch::EncodingStop {
+            tlc: Verdict::Pass,
+            tlc_says: String::new(),
+        };
+        assert_eq!(
+            classify(&entry(record(Verdict::Pass, Some(2)), crashed, Some(stop))),
+            Class::Disagree(m.clone())
         );
-        assert_eq!(pass.triage(), "verdict");
-        assert!(pass.is_bug());
-        // TLC's overflow leaves no verdict to check warpspec's pass against
-        let int = disagree(
-            Verdict::Fail,
-            Verdict::Pass,
-            "75 TLC can't handle a number this big.",
-        );
-        assert_eq!(int.triage(), "tlc_integer_limit");
-        assert!(int.is_bug());
+        assert_eq!(Class::Disagree(m).triage(), "encoding_stop");
     }
 
     #[test]
-    fn cfg_names_a_property_only_when_there_is_one() {
-        let none = "Inv == TRUE\nProp == TRUE\n\n(*\n  @type: x;\n*)\nLiveness == TRUE\n";
-        assert_eq!(tlc_cfg(none), "SPECIFICATION Spec\nINVARIANT Inv\n");
-        let some = "Prop ==\n  [](<>(x > 1))\n\nLiveness == Prop\n";
+    fn a_false_invariant_settles_only_with_apalache() {
+        let tlc = StageRecord {
+            code: Some(150),
+            detail: Some("The invariant of Inv is equal to FALSE".into()),
+            ..record(Verdict::Fail, None)
+        };
+        let cex = record(Verdict::Counterexample, None);
+        let mut e = entry(tlc, cex.clone(), None);
+        let m = Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Counterexample,
+            tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
+        };
+        // without a second checker, an empty Init would make warpspec's counterexample wrong
+        assert_eq!(classify(&e), Class::Disagree(m.clone()));
+        assert_eq!(classify(&e).triage(), "tlc_rejects_false_invariant");
+        assert!(classify(&e).is_bug());
+        e.apalache = Some(cex);
+        assert_eq!(classify(&e), Class::Settled(m));
+        assert!(!classify(&e).is_bug());
+    }
+
+    #[test]
+    fn rejected_false_names_what_recheck_removes() {
+        let cfg = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
+        let says = |s: &str| Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Counterexample,
+            tlc_says: s.into(),
+        };
+        let inv = says("150 The invariant of Inv is equal to FALSE")
+            .rejected_false()
+            .unwrap();
         assert_eq!(
-            tlc_cfg(some),
-            "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n"
+            inv.remove_from(cfg),
+            "SPECIFICATION Spec\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n"
+        );
+        let prop = says("150 The spec is trivially false because FALSE is false.")
+            .rejected_false()
+            .unwrap();
+        assert_eq!(prop, Rejected::Property(None));
+        assert_eq!(
+            prop.remove_from(cfg),
+            "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"
         );
         assert_eq!(
-            without_apalache("EXTENDS Integers, TLC, Apalache, Variants\nX == 1"),
-            "EXTENDS Integers, TLC\nX == 1\n"
+            says("150 The property of Prop is equal to FALSE").triage(),
+            Triage::TlcRejectsFalseProperty
         );
+        // a warpspec pass against a FALSE invariant is wrong outright, so nothing to recheck
+        let pass = Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Pass,
+            tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
+        };
+        assert_eq!(pass.rejected_false(), None);
+        assert_eq!(pass.triage(), Triage::Verdict);
+        // TLC's overflow leaves no verdict to check warpspec's pass against
+        let int = Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Pass,
+            tlc_says: "75 TLC can't handle a number this big.".into(),
+        };
+        assert_eq!(int.triage(), Triage::TlcIntegerLimit);
+        assert!(Class::Disagree(int).is_bug());
     }
 }

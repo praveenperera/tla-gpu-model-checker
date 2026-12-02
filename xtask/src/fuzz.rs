@@ -34,6 +34,9 @@ pub enum FuzzCommand {
     Report(ReportArgs),
     /// Print one entry's module and cfg into a directory, to reproduce or reduce it
     Extract(ExtractArgs),
+    /// Rerun TLC and warpspec on the candidates TLC gave no verdict on because it rejected a
+    /// constantly FALSE invariant or property, without that invariant or property
+    Recheck(ReportArgs),
     /// The generic checker FuzzTLA runs: check a module with warpspec on the CPU and exit
     /// with TLC's status
     Adapter(AdapterArgs),
@@ -136,10 +139,38 @@ pub struct AdapterArgs {
     /// The limit on one check in seconds
     #[arg(long, default_value_t = 240)]
     pub timeout: u64,
+    /// Keep each checked module and cfg here, for `fuzz extract`
+    #[arg(long)]
+    pub archive: Option<PathBuf>,
     /// The cfg FuzzTLA wrote
     pub cfg: PathBuf,
     /// The module FuzzTLA wrote
     pub module: PathBuf,
+}
+
+impl ReportArgs {
+    /// The tools, the corpus and the results directory
+    fn resolve(&self, root: &Path) -> Result<(Tools, PathBuf, PathBuf)> {
+        let tools = Tools::installed(self.tools.dir()?)?;
+        let corpus = util::absolute(&self.corpus)?;
+        let name = corpus
+            .file_name()
+            .ok_or_else(|| eyre!("{} has no name", corpus.display()))?
+            .to_string_lossy()
+            .into_owned();
+        let out = match &self.out {
+            Some(o) => util::absolute(o)?,
+            None => root.join("results/fuzz").join(name),
+        };
+        Ok((tools, corpus, out))
+    }
+}
+
+/// Where the adapter keeps what it checked for `corpus`: beside it, since FuzzTLA owns the
+/// corpus directory
+pub fn archive_dir(corpus: &Path) -> PathBuf {
+    let name = corpus.file_name().unwrap_or_default().to_string_lossy();
+    corpus.with_file_name(format!("{name}-warpspec-checked"))
 }
 
 impl ToolsArgs {
@@ -206,6 +237,7 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
                 warpspec: a.warpspec,
                 cache_dir: a.cache_dir,
                 timeout: Duration::from_secs(a.timeout),
+                archive: a.archive,
             };
             let outcome = adapter::check(&opts, &a.cfg, &a.module)?;
             print!("{}", outcome.render());
@@ -229,16 +261,15 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
         }
         FuzzCommand::Report(a) => {
             let root = root.ok_or_else(|| eyre!("fuzz report needs the checkout"))?;
-            let tools = Tools::installed(a.tools.dir()?)?;
-            let corpus = util::absolute(&a.corpus)?;
-            let name = corpus
-                .file_name()
-                .ok_or_else(|| eyre!("{} has no name", corpus.display()))?
-                .to_string_lossy()
-                .into_owned();
-            let out = a.out.unwrap_or(root.join("results/fuzz").join(name));
+            let (tools, corpus, out) = a.resolve(root)?;
             let summary = corpus::report(&tools, &corpus, &out)?;
             util::say(&summary.to_string());
+        }
+        FuzzCommand::Recheck(a) => {
+            let root = root.ok_or_else(|| eyre!("fuzz recheck needs the checkout"))?;
+            let (tools, corpus, out) = a.resolve(root)?;
+            let summary = corpus::recheck(root, &tools, &corpus, &out)?;
+            util::say(&summary);
         }
         FuzzCommand::Extract(a) => {
             let tools = Tools::installed(a.tools.dir()?)?;
@@ -261,7 +292,8 @@ fn init(root: &Path, a: &InitArgs) -> Result<()> {
         Some(w) => w.clone(),
         None => util::cache_dir()?.join("target-fuzz/release/warpspec"),
     })?;
-    for bin in [&warpspec, &warpspec.with_file_name("tla-gpu-gen")] {
+    let warpspec_gen = warpspec.with_file_name("tla-gpu-gen");
+    for bin in [&warpspec, &warpspec_gen] {
         if !bin.is_file() {
             bail!(
                 "{} is missing; build it with `CARGO_TARGET_DIR=~/.cache/tla-gpu/target-fuzz cargo build --release -p warpspec -p tla-gpu-gen`",
@@ -274,16 +306,29 @@ fn init(root: &Path, a: &InitArgs) -> Result<()> {
         .ok_or_else(|| eyre!("{} has no parent", corpus.display()))?;
     fs::create_dir_all(parent)?;
     let cache = util::cache_dir()?.join("fuzz-warpspec-cache");
-    // the adapter is this binary; init copies it into the corpus, which then runs without
-    // the checkout
+    // FuzzTLA copies the adapter, this binary, into the corpus; warpspec and its generator
+    // are copied here, so a rebuild during the run cannot change the checker halfway
+    let name = corpus.file_name().unwrap_or_default().to_string_lossy();
+    let bin = parent.join(format!("{name}-bin"));
+    fs::create_dir_all(&bin)?;
+    let pin = |from: &Path, file: &str| -> Result<PathBuf> {
+        let to = bin.join(file);
+        fs::copy(from, &to).wrap_err_with(|| format!("copy {}", from.display()))?;
+        Ok(to)
+    };
     let xtask = std::env::current_exe()?;
-    let generic = parent.join(format!(
-        "{}-warpspec.toml",
-        corpus.file_name().unwrap_or_default().to_string_lossy()
-    ));
+    let warpspec = pin(&warpspec, "warpspec")?;
+    pin(&warpspec_gen, "tla-gpu-gen")?;
+    let generic = parent.join(format!("{name}-warpspec.toml"));
     fs::write(
         &generic,
-        generic_table(&xtask, &warpspec, &cache, a.warpspec_timeout),
+        generic_table(
+            &xtask,
+            &warpspec,
+            &cache,
+            &archive_dir(&corpus),
+            a.warpspec_timeout,
+        ),
     )?;
 
     let mut cmd = tools.fuzztla();
@@ -347,7 +392,13 @@ fn init(root: &Path, a: &InitArgs) -> Result<()> {
 }
 
 /// The `[generic]` table naming the adapter as a TLC-compatible checker
-fn generic_table(xtask: &Path, warpspec: &Path, cache: &Path, timeout: u64) -> String {
+fn generic_table(
+    xtask: &Path,
+    warpspec: &Path,
+    cache: &Path,
+    archive: &Path,
+    timeout: u64,
+) -> String {
     let q = |p: &Path| format!("{:?}", p.display().to_string());
     format!(
         "# warpspec through `cargo xtask fuzz adapter`, compared with TLC (FuzzTLA ADR 0033)\n\
@@ -355,12 +406,13 @@ fn generic_table(xtask: &Path, warpspec: &Path, cache: &Path, timeout: u64) -> S
          name = \"warpspec\"\n\
          compatibility = \"tlc\"\n\
          executable = {}\n\
-         arguments = [\"fuzz\", \"adapter\", \"--warpspec\", {}, \"--cache-dir\", {}, \"--timeout\", \"{timeout}\", \"{{config}}\", \"{{module}}\"]\n\
+         arguments = [\"fuzz\", \"adapter\", \"--warpspec\", {}, \"--cache-dir\", {}, \"--timeout\", \"{timeout}\", \"--archive\", {}, \"{{config}}\", \"{{module}}\"]\n\
          # warpspec does not read the Apalache and Variants modules\n\
          apalache = false\n",
         q(xtask),
         q(warpspec),
-        q(cache)
+        q(cache),
+        q(archive)
     )
 }
 

@@ -3,8 +3,12 @@
 //! TLC's exit status and statistics line, which FuzzTLA classifies (its ADR 0033)
 //!
 //! FuzzTLA files every exit status outside TLC's table as a crash and compares no crash, so
-//! a refusal, a warpspec fault and a timeout leave the entry out of the comparison. The first
-//! line of the output names which one it was, and `fuzz report` reads it back
+//! a refusal, an encoding stop, a warpspec fault and a timeout leave the entry out of
+//! FuzzTLA's comparison. The first line of the output names which one it was, and
+//! `fuzz report` reads it back
+//!
+//! FuzzTLA keeps no copy of the cfg it wrote, so with `--archive` the adapter keeps the module
+//! and the cfg warpspec checked, under the module's digest, for `fuzz extract`
 
 use std::fmt;
 use std::fs;
@@ -14,6 +18,7 @@ use std::time::Duration;
 
 use color_eyre::eyre::{Context, Result};
 use serde::Deserialize;
+use sha2::{Digest, Sha256};
 
 use crate::util::{self, Waited};
 
@@ -27,6 +32,8 @@ pub const EXIT_REFUSED: u8 = 1;
 pub const EXIT_FAULT: u8 = 3;
 /// Exit status when warpspec ran past the adapter's limit
 pub const EXIT_TIMEOUT: u8 = 4;
+/// Exit status for an encoding stop, outside TLC's table so it is never compared as a failure
+pub const EXIT_ENCODING: u8 = 5;
 
 /// How one warpspec check ended, in the terms FuzzTLA compares
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -36,11 +43,13 @@ pub enum Outcome {
     /// A violation TLC reports with a counterexample: an assumption (10), a deadlock (11), a
     /// safety (12) or a liveness (13) violation
     Counterexample { exit: TlcViolation, what: String },
-    /// An error TLC reports as a failed evaluation (75 to 77). warpspec's `encoding_overflow`
-    /// lands here too: it stands for an action whose evaluation failed as well as for a value
-    /// outside the state encoding, and FuzzTLA keeps no detail to tell them apart, so a
-    /// mismatch with TLC is triaged by hand rather than filed as a refusal
+    /// An error TLC reports as a failed evaluation (75 to 77): an invariant whose evaluation
+    /// failed
     EvalError { exit: u8, message: String },
+    /// warpspec's `encoding_overflow`: a successor value outside the state encoding, or an
+    /// action whose evaluation failed, which warpspec does not tell apart. It is no verdict
+    /// TLC could match, so it stays out of FuzzTLA's comparison
+    EncodingStop { message: String },
     /// warpspec declined the spec: a construct it does not support, or a full table
     Refused { reason: Refusal, message: String },
     /// warpspec failed in a way that is a bug in warpspec itself
@@ -89,6 +98,7 @@ impl Outcome {
             Self::Passed { .. } => 0,
             Self::Counterexample { exit, .. } => *exit as u8,
             Self::EvalError { exit, .. } => *exit,
+            Self::EncodingStop { .. } => EXIT_ENCODING,
             Self::Refused { .. } => EXIT_REFUSED,
             Self::Fault { .. } => EXIT_FAULT,
             Self::Timeout { .. } => EXIT_TIMEOUT,
@@ -167,6 +177,7 @@ impl Outcome {
                     exit: TlcViolation::Assumption,
                     what: message(),
                 },
+                "encoding_overflow" => Self::EncodingStop { message: message() },
                 _ => Self::EvalError {
                     exit: report.exit_code,
                     message: message(),
@@ -218,6 +229,9 @@ impl Outcome {
                 exit,
                 message: strip(message),
             },
+            Self::EncodingStop { message } => Self::EncodingStop {
+                message: strip(message),
+            },
             other => other,
         }
     }
@@ -231,6 +245,7 @@ impl fmt::Display for Outcome {
                 write!(f, "counterexample exit={} {what}", *exit as u8)
             }
             Self::EvalError { exit, message } => write!(f, "error exit={exit} {message}"),
+            Self::EncodingStop { message } => write!(f, "encoding: {message}"),
             Self::Refused { reason, message } => {
                 write!(f, "refused {}: {message}", reason.label())
             }
@@ -244,6 +259,7 @@ impl fmt::Display for Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Tagged {
     Refused(Refusal, String),
+    EncodingStop(String),
     Fault(String),
     Timeout,
 }
@@ -261,6 +277,9 @@ pub fn parse_tag(diagnostic: &str) -> Option<Tagged> {
             Refusal::parse(label.trim())?,
             message.trim().to_string(),
         ));
+    }
+    if let Some(rest) = line.strip_prefix("encoding:") {
+        return Some(Tagged::EncodingStop(rest.trim().to_string()));
     }
     if let Some(rest) = line.strip_prefix("fault ") {
         return Some(Tagged::Fault(rest.to_string()));
@@ -299,9 +318,10 @@ struct ReportError {
     message: Option<String>,
 }
 
-/// A generation stop's message that is a Rust panic, or empty as when a signal killed it
+/// A generation stop's message that is a Rust panic, or none, as after a signal: warpspec
+/// writes "no error message" for a generator that died with nothing on stderr
 fn generator_crashed(message: &str) -> bool {
-    message.is_empty() || message.contains("panicked at")
+    message.is_empty() || message == "no error message" || message.contains("panicked at")
 }
 
 fn one_line(text: &str) -> String {
@@ -317,6 +337,20 @@ pub struct AdapterOpts {
     pub cache_dir: PathBuf,
     /// The limit on one check, below FuzzTLA's own timeout so warpspec's builds are stopped
     pub timeout: Duration,
+    /// Where to keep each checked module and cfg, under [`archive_key`]
+    pub archive: Option<PathBuf>,
+}
+
+/// The archive directory name for a module: the digest of its text without whitespace or
+/// EXTENDS lines, which `fuzztla print` and the file FuzzTLA writes may lay out differently
+pub fn archive_key(module: &str) -> String {
+    let mut hasher = Sha256::new();
+    for line in module.lines().filter(|l| !l.starts_with("EXTENDS")) {
+        for word in line.split_whitespace() {
+            hasher.update(word.as_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())[..16].to_string()
 }
 
 /// The cfg FuzzTLA wrote, with deadlock checking off: FuzzTLA runs TLC with `-deadlock`,
@@ -337,8 +371,16 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
     let module = &util::absolute(module)?;
     let text = fs::read_to_string(cfg).wrap_err_with(|| format!("read {}", cfg.display()))?;
     let ours = cfg.with_extension("warpspec.cfg");
-    fs::write(&ours, without_deadlock(&text))
-        .wrap_err_with(|| format!("write {}", ours.display()))?;
+    let checked = without_deadlock(&text);
+    fs::write(&ours, &checked).wrap_err_with(|| format!("write {}", ours.display()))?;
+    if let Some(archive) = &opts.archive {
+        let source =
+            fs::read_to_string(module).wrap_err_with(|| format!("read {}", module.display()))?;
+        let dir = archive.join(archive_key(&source));
+        fs::create_dir_all(&dir).wrap_err_with(|| format!("create {}", dir.display()))?;
+        fs::write(dir.join("FuzzInput.tla"), &source)?;
+        fs::write(dir.join("FuzzInput.cfg"), &checked)?;
+    }
 
     let mut cmd = Command::new(&opts.warpspec);
     cmd.arg("check")
@@ -374,14 +416,16 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
             let outcome = Outcome::from_report(&c.stdout, c.status.code());
             match (&outcome, c.status.code()) {
                 // a signal or a panic leaves no report, or one the exit status contradicts
-                (Outcome::Fault { .. }, code) => Outcome::Fault {
-                    kind: "process".into(),
-                    message: format!(
-                        "warpspec exited with {}: {}",
-                        code.map_or_else(|| c.status.to_string(), |c| format!("status {c}")),
-                        one_line(&util::tail_lines(&c.stderr, 5))
-                    ),
-                },
+                (Outcome::Fault { kind, .. }, code) if kind == "output" || kind == "process" => {
+                    Outcome::Fault {
+                        kind: "process".into(),
+                        message: format!(
+                            "warpspec exited with {}: {}",
+                            code.map_or_else(|| c.status.to_string(), |c| format!("status {c}")),
+                            one_line(&util::tail_lines(&c.stderr, 5))
+                        ),
+                    }
+                }
                 _ => outcome,
             }
         }
@@ -458,6 +502,39 @@ mod tests {
             Some(1),
         );
         assert!(matches!(killed, Outcome::Fault { .. }), "{killed:?}");
+        // the warpspec command line's text for a generator that died with nothing on stderr
+        let silent = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"no error message","hint":null}}"#,
+            Some(1),
+        );
+        assert!(matches!(silent, Outcome::Fault { .. }), "{silent:?}");
+    }
+
+    #[test]
+    fn encoding_stop_is_no_tlc_failure() {
+        let o = Outcome::from_report(
+            r#"{"result":"error","exit_code":75,"error":{"kind":"encoding_overflow","message":"Encoding overflow"}}"#,
+            Some(75),
+        );
+        assert_eq!(
+            o,
+            Outcome::EncodingStop {
+                message: "Encoding overflow".into()
+            }
+        );
+        // outside TLC's table, so FuzzTLA never compares it with TLC's failures
+        assert_eq!(o.exit_code(), EXIT_ENCODING);
+        let diagnostic = format!("warpspec exited with status 5\n{}", o.render());
+        assert_eq!(
+            parse_tag(&diagnostic),
+            Some(Tagged::EncodingStop("Encoding overflow".into()))
+        );
+        // an invariant that fails to evaluate stays TLC's 76
+        let inv = Outcome::from_report(
+            r#"{"result":"error","exit_code":76,"error":{"kind":"evaluation","message":"Evaluating invariant Inv failed"}}"#,
+            Some(76),
+        );
+        assert_eq!(inv.exit_code(), 76);
     }
 
     #[test]
