@@ -141,7 +141,7 @@ fn adapter_gives_tlc_verdicts() {
 
 #[test]
 fn corpus_entries_classify_against_tlc() {
-    let corpus = Corpus::read(&fixtures().join("corpus")).unwrap();
+    let corpus = Corpus::read(&fixtures().join("entries")).unwrap();
     let class = |prefix: &str| {
         let e = corpus
             .entries
