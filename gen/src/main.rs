@@ -3321,4 +3321,23 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             assert!(err.contains(want), "{case}: {err}");
         }
     }
+
+    /// A sequence of 12 10-bit elements fits two words; one of 13 needs more than 128 bits
+    #[test]
+    fn sequences_wider_than_two_words_are_refused() {
+        let main = |k: u32| {
+            format!(
+                "EXTENDS Naturals, Sequences\nVARIABLE s\nTypeOK == s \\in Seq(0..1023) /\\ Len(s) <= {k}\nInit == s = <<>>\nNext == Len(s) < {k} /\\ s' = Append(s, 1023)"
+            )
+        };
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+        let fits = compile_main("wide12", &[("Main", &main(12))], cfg);
+        assert!(fits.is_ok(), "{fits:?}");
+        let err = compile_main("wide13", &[("Main", &main(13))], cfg)
+            .expect_err("a 134-bit sequence is refused");
+        assert!(
+            format!("{err:?}").contains("a sequence of 134 bits does not fit 128 bits"),
+            "{err:?}"
+        );
+    }
 }

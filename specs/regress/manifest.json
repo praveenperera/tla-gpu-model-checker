@@ -1326,6 +1326,18 @@
           "stateDepth": 11
         }
       ]
+    },
+    {
+      "path": "specs/regress/WideSeq.tla",
+      "models": [
+        {
+          "path": "specs/regress/WideSeq.cfg",
+          "result": "success",
+          "distinctStates": 29524,
+          "totalStates": 263873,
+          "stateDepth": 19
+        }
+      ]
     }
   ]
 }
