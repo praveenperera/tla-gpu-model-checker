@@ -774,9 +774,17 @@ pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<
     if !jar.is_file() {
         bail!("{} is missing", jar.display());
     }
+    // the campaign's own build, since target-fuzz may have been rebuilt from another commit
+    let warpspec = super::bin_dir(corpus).join("warpspec");
+    if !warpspec.is_file() {
+        bail!(
+            "{} is missing; the corpus was not made by `fuzz init`",
+            warpspec.display()
+        );
+    }
     let scratch = util::cache_dir()?.join("fuzz-recheck");
     let opts = AdapterOpts {
-        warpspec: util::cache_dir()?.join("target-fuzz/release/warpspec"),
+        warpspec,
         cache_dir: util::cache_dir()?.join("fuzz-warpspec-cache"),
         timeout: Duration::from_secs(240),
         archive: None,

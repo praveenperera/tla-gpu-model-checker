@@ -166,6 +166,13 @@ impl ReportArgs {
     }
 }
 
+/// Where `fuzz init` pins the warpspec and generator binaries a campaign on `corpus` runs, so
+/// a later recheck checks with the same build
+pub fn bin_dir(corpus: &Path) -> PathBuf {
+    let name = corpus.file_name().unwrap_or_default().to_string_lossy();
+    corpus.with_file_name(format!("{name}-bin"))
+}
+
 /// Where the adapter keeps what it checked for `corpus`: beside it, since FuzzTLA owns the
 /// corpus directory
 pub fn archive_dir(corpus: &Path) -> PathBuf {
@@ -309,7 +316,7 @@ fn init(root: &Path, a: &InitArgs) -> Result<()> {
     // FuzzTLA copies the adapter, this binary, into the corpus; warpspec and its generator
     // are copied here, so a rebuild during the run cannot change the checker halfway
     let name = corpus.file_name().unwrap_or_default().to_string_lossy();
-    let bin = parent.join(format!("{name}-bin"));
+    let bin = bin_dir(&corpus);
     fs::create_dir_all(&bin)?;
     let pin = |from: &Path, file: &str| -> Result<PathBuf> {
         let to = bin.join(file);
