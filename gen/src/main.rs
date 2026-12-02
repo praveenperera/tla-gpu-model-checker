@@ -144,6 +144,39 @@ struct Uses {
     /// (module, x) for each `INSTANCE .. WITH x <- x` a module writes, where x must mean
     /// that module's own x
     identity: Vec<(String, String)>,
+    /// the LOCAL scoping of each loaded module, instantiated ones included
+    locals: HashMap<String, Locals>,
+}
+
+/// A module's LOCAL scoping, which tla-mc parses but reads as global
+#[derive(Clone, Default)]
+struct Locals {
+    /// its own definitions declared LOCAL, which only it sees
+    own: HashSet<String>,
+    /// the definitions its LOCAL INSTANCEs brought in, which it sees and the modules that
+    /// extend it do not
+    instanced: HashSet<String>,
+    /// each instance's expansion into the module's definitions
+    groups: Vec<Group>,
+}
+
+/// The definitions one INSTANCE expansion appended to a module's definitions
+#[derive(Clone)]
+struct Group {
+    /// their indices in `Module::defs`
+    range: std::ops::Range<usize>,
+    /// those the instantiating module cannot see, because the instantiated modules hide them
+    hidden: HashSet<String>,
+}
+
+impl Locals {
+    /// Every name the module hides from a module that extends or instantiates it
+    fn hidden(&self) -> impl Iterator<Item = &String> {
+        self.own
+            .iter()
+            .chain(&self.instanced)
+            .chain(self.groups.iter().flat_map(|g| &g.hidden))
+    }
 }
 
 /// `src` with each `\\cdot` outside strings and comments written as `act::CDOT`, and whether
@@ -310,6 +343,17 @@ fn load(
         return Err(rejected(format!("{shown}: {b} is defined twice")));
     }
     bundled::refuse_overrides(&mut m);
+    let mut locals = Locals::default();
+    for d in &m.decls {
+        if let tla_mc::ast::Decl::Sym {
+            name,
+            local: true,
+            var: false,
+        } = d
+        {
+            locals.own.insert(name.clone());
+        }
+    }
     // tla-mc keeps `THEOREM T == e` as the definition `T!:`; TLA+ also lets `T` name e, as
     // `ASSUME T` does
     let theorems: Vec<Rc<Def>> = m
@@ -492,6 +536,25 @@ fn load(
                         uses.fresh.insert((m.name.clone(), d.name.clone()), set);
                     }
                 }
+                let hidden: HashSet<String> = group
+                    .iter()
+                    .filter_map(|g| uses.locals.get(&g.name))
+                    .flat_map(Locals::hidden)
+                    .map(|n| format!("{prefix}{n}"))
+                    .collect();
+                let local = m.decls.iter().any(|d| {
+                    matches!(d, tla_mc::ast::Decl::Instance { name, module, local: true }
+                        if *name == inst.name && *module == inst.module)
+                });
+                if local {
+                    locals
+                        .instanced
+                        .extend(x.defs.iter().map(|d| d.name.clone()));
+                }
+                locals.groups.push(Group {
+                    range: m.defs.len()..m.defs.len() + x.defs.len(),
+                    hidden,
+                });
                 m.defs.extend(x.defs);
                 m.origins.extend(x.origins);
             }
@@ -501,24 +564,141 @@ fn load(
             }
         }
     }
+    uses.locals.insert(m.name.clone(), locals);
     out.push(m);
     Ok(())
 }
 
-/// Refuses a name two loaded modules define differently. TLA+ allows that only when one
-/// definition is `LOCAL`, and then each module's own uses mean its own definition, where
-/// the generator's one namespace would read the last module's for all of them
+/// Renames each LOCAL definition that has the same name as a different definition elsewhere,
+/// with every use in its scope, which is all that can see it; tla-mc keeps one namespace,
+/// where the two would otherwise read as one. The scope of a definition an instance hides
+/// from the instantiating module (LOCAL where it was written, or brought in by a LOCAL
+/// INSTANCE there) is that instance's expansion; the scope of one a module hides from those
+/// that extend it (its own LOCAL definitions and those its LOCAL INSTANCEs bring in) is that
+/// whole module. The root module's own names stay, since the cfg names them. A rename is
+/// skipped when its scope defines the name twice, when any module declares a constant or
+/// variable of that name (an implicit INSTANCE substitution may mean either), when a binder
+/// in the scope takes the name, or when the generator computes the operator as TLC's Java
+/// does; check_one_definition then refuses the clash
+fn rename_local_clashes(modules: &mut [Module], locals: &HashMap<String, Locals>, root: &str) {
+    // every distinct definition of each name, so copies of one module's definition are no clash
+    let mut bodies: HashMap<String, HashSet<String>> = HashMap::new();
+    for m in modules.iter() {
+        for d in &m.defs {
+            bodies
+                .entry(d.name.clone())
+                .or_default()
+                .insert(format!("{:?}|{:?}|{:?}", d.params, d.op_arity, d.body));
+        }
+    }
+    let declared: HashSet<String> = modules
+        .iter()
+        .flat_map(|m| m.constants.iter().chain(&m.variables).cloned())
+        .collect();
+    // (module, scope in its definitions, the LOCAL definition, its new name)
+    let mut todo: Vec<(usize, std::ops::Range<usize>, usize, String)> = Vec::new();
+    for (i, m) in modules.iter().enumerate() {
+        let Some(l) = locals.get(&m.name) else {
+            continue;
+        };
+        for (j, d) in m.defs.iter().enumerate() {
+            let x = &d.name;
+            if bodies[x].len() < 2 || declared.contains(x) {
+                continue;
+            }
+            let group = l.groups.iter().find(|g| g.range.contains(&j));
+            let (om, on) = m
+                .origins
+                .get(x)
+                .cloned()
+                .unwrap_or_else(|| (m.name.clone(), x.clone()));
+            let (scope, owner) = match group {
+                Some(g) if g.hidden.contains(x) => (g.range.clone(), om.clone()),
+                _ if m.name != root
+                    && (group.is_none() && l.own.contains(x) || l.instanced.contains(x)) =>
+                {
+                    (0..m.defs.len(), m.name.clone())
+                }
+                _ => continue,
+            };
+            // a natively computed operator is bound by its module and name, which renaming loses
+            if bundled::has_native(&om, &on)
+                || m.defs[scope.clone()]
+                    .iter()
+                    .filter(|e| e.name == *x)
+                    .count()
+                    != 1
+            {
+                continue;
+            }
+            let y = format!("{x}__local_{owner}");
+            if !bodies.contains_key(&y) && !declared.contains(&y) {
+                todo.push((i, scope, j, y));
+            }
+        }
+    }
+    for (i, scope, j, y) in todo {
+        let m = &mut modules[i];
+        let x = m.defs[j].name.clone();
+        let whole = scope.len() == m.defs.len();
+        let renamed: std::result::Result<Vec<Rc<Def>>, String> = m.defs[scope.clone()]
+            .iter()
+            .map(|d| {
+                if d.params.iter().any(|p| *p == x || *p == y) {
+                    return Err(format!("{} binds {x}", d.name));
+                }
+                Ok(Rc::new(Def {
+                    name: if d.name == x {
+                        y.clone()
+                    } else {
+                        d.name.clone()
+                    },
+                    params: d.params.clone(),
+                    op_arity: d.op_arity.clone(),
+                    body: rename(&d.body, &x, &y)?,
+                }))
+            })
+            .collect();
+        let assumes: std::result::Result<Vec<Ast>, String> = if whole {
+            m.assumes.iter().map(|a| rename(a, &x, &y)).collect()
+        } else {
+            Ok(m.assumes.clone())
+        };
+        // a binder of the name leaves the clash for check_one_definition to refuse
+        let (Ok(renamed), Ok(assumes)) = (renamed, assumes) else {
+            continue;
+        };
+        m.defs.splice(scope, renamed);
+        m.assumes = assumes;
+        if let Some(o) = m.origins.get(&x).cloned() {
+            m.origins.insert(y, o);
+            if !m.defs.iter().any(|d| d.name == x) {
+                m.origins.remove(&x);
+            }
+        }
+    }
+}
+
+/// Refuses a name two loaded definitions define differently, in two modules or in one module
+/// and an instance it expands. TLA+ allows that only when one definition is `LOCAL`, and then
+/// each scope's uses mean its own definition, where the generator's one namespace would read
+/// the last one for all of them; rename_local_clashes has renamed those it can apart
 fn check_one_definition(modules: &[Module]) -> Result<()> {
     let mut seen: HashMap<&str, (&str, &Def)> = HashMap::new();
     for m in modules {
         for d in &m.defs {
             match seen.get(d.name.as_str()) {
                 Some((other, e))
-                    if *other != m.name
-                        && (e.params != d.params
-                            || e.op_arity != d.op_arity
-                            || format!("{:?}", e.body) != format!("{:?}", d.body)) =>
+                    if e.params != d.params
+                        || e.op_arity != d.op_arity
+                        || format!("{:?}", e.body) != format!("{:?}", d.body) =>
                 {
+                    if *other == m.name {
+                        bail!(
+                            "{} is defined twice in {other}, by the module and an INSTANCE (a LOCAL definition), which the generator reads as one",
+                            d.name
+                        );
+                    }
                     bail!(
                         "{} is defined in both {other} and {} (a LOCAL definition), which the generator reads as one",
                         d.name,
@@ -1014,7 +1194,9 @@ fn compile_staged(
         }
         cfg::scope_value(&mut modules, s).map_err(|e| eyre!(e))?;
     }
-    // after the cfg's scoped overrides, which can tell apart two definitions that were alike
+    // after the cfg's scoped overrides, which name a definition by its name where it was
+    // written and can tell apart two definitions that were alike
+    rename_local_clashes(&mut modules, &uses.locals, &name);
     check_one_definition(&modules)?;
     if cfg.view.is_some() {
         // TLC keeps the first state it reaches with each view, so which state stands for a
@@ -2473,20 +2655,6 @@ mod tests {
                 behavior,
                 "parameter y of INSTANCE C is already a name of Main",
             ),
-            // the value tells A's LOCAL Val apart from B's, which one namespace cannot
-            (
-                "local",
-                &[
-                    (
-                        "Main",
-                        "EXTENDS A, B\nVARIABLE x\nInit == x = Read\nNext == UNCHANGED x",
-                    ),
-                    ("A", "LOCAL Val == 0\nRead == Val"),
-                    ("B", "Val == 0"),
-                ],
-                "CONSTANT Val = [A]1\nINIT Init\nNEXT Next\n",
-                "Val is defined in both A and B",
-            ),
             // TLC: semantic errors even though nothing uses P
             (
                 "unusedlevel",
@@ -3033,6 +3201,124 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                     .expect_err("the order is not TLC's")
             );
             assert!(err.contains("TLC orders the sets"), "{name}: {err}");
+        }
+    }
+
+    /// Each Main defines a name that a LOCAL definition elsewhere also has; TLC v1.8.0 finds
+    /// every ASSUME true, which holds only if each use reads its own scope's definition
+    #[test]
+    fn local_definitions_are_renamed_within_their_scope() {
+        let lib = (
+            "Lib",
+            "EXTENDS Naturals\nLOCAL Step(n) == n + 2\nLOCAL Cap == 6\nBump(n) == IF Step(n) > Cap THEN 0 ELSE Step(n)",
+        );
+        let cases: &[(&str, &[(&str, &str)])] = &[
+            // Lib's LOCALs, which only Lib sees, in the module Main extends
+            (
+                "extends",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals, Lib\nStep(n) == n + 1\nCap == 3\nASSUME Bump(5) = 0 /\\ Bump(3) = 5 /\\ Step(3) = 4 /\\ Cap = 3",
+                    ),
+                    lib,
+                ],
+            ),
+            // the same, through an unnamed INSTANCE in Main itself
+            (
+                "instance",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals\nINSTANCE Lib\nStep(n) == n + 1\nCap == 3\nASSUME Bump(5) = 0 /\\ Bump(3) = 5 /\\ Step(3) = 4 /\\ Cap = 3",
+                    ),
+                    lib,
+                ],
+            ),
+            // a Cap that Mid's LOCAL INSTANCE brings in, which Main does not see
+            (
+                "localinstance",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals, Mid\nCap == 3\nASSUME Wrap(4) = 5 /\\ Wrap(5) = 0 /\\ Cap = 3",
+                    ),
+                    (
+                        "Mid",
+                        "EXTENDS Naturals\nLOCAL INSTANCE Caps\nWrap(n) == IF n + 1 > Cap THEN 0 ELSE n + 1",
+                    ),
+                    ("Caps", "Cap == 5"),
+                ],
+            ),
+            // the bundled Bags' LOCAL Sum, beside a Sum of Main's own, as in Huang
+            (
+                "bags",
+                &[(
+                    "Main",
+                    "EXTENDS Naturals, Bags\nSum(a, b) == a + b\nASSUME Sum(1, 2) = 3 /\\ BagCardinality(SetToBag({1, 2, 3})) = 3",
+                )],
+            ),
+        ];
+        for (case, files) in cases {
+            let r = compile_main(case, files, "");
+            assert!(r.is_ok(), "{case}: {r:?}");
+        }
+        // TLC: true; the cfg's value is A's LOCAL Val, which B's Val, beside it, keeps apart from
+        let r = compile_main(
+            "localvalue",
+            &[
+                (
+                    "Main",
+                    "EXTENDS A, B\nVARIABLE x\nInit == x = Read\nNext == UNCHANGED x\nASSUME Read = 1 /\\ Val = 0",
+                ),
+                ("A", "LOCAL Val == 0\nRead == Val"),
+                ("B", "Val == 0"),
+            ],
+            "CONSTANT Val = [A]1\nINIT Init\nNEXT Next\n",
+        );
+        assert!(r.is_ok(), "localvalue: {r:?}");
+    }
+
+    /// Clashes the generator cannot rename apart, which it refuses rather than read as one
+    #[test]
+    fn local_clashes_that_cannot_be_renamed_are_refused() {
+        let cases: &[Case] = &[
+            // TLC: true; Lib, which Mid instantiates, binds a Step of its own, so renaming
+            // Mid's LOCAL Step throughout Mid would capture it
+            (
+                "binder",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals, Mid\nStep(n) == n + 1\nASSUME Bump(1) = 3 /\\ Step(1) = 2",
+                    ),
+                    (
+                        "Mid",
+                        "EXTENDS Naturals\nLOCAL Step(n) == n + 2\nINSTANCE Lib\nBump(n) == Step(n)",
+                    ),
+                    ("Lib", "Any == \\E Step \\in {1} : Step = 1"),
+                ],
+                "",
+                "Step is defined in both Mid and Main",
+            ),
+            // TLC: Step is defined twice in Main, through the INSTANCE and by Main
+            (
+                "twice",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals\nINSTANCE Lib\nStep(n) == n + 1\nASSUME Step(1) = 2",
+                    ),
+                    ("Lib", "EXTENDS Naturals\nStep(n) == n + 2"),
+                ],
+                "",
+                "Step is defined twice in Main",
+            ),
+        ];
+        for (case, files, cfg, want) in cases {
+            let err = compile_main(case, files, cfg).expect_err(case);
+            let err = format!("{err:?}");
+            assert!(err.contains(want), "{case}: {err}");
         }
     }
 }

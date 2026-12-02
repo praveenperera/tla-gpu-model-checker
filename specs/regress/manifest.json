@@ -1302,6 +1302,30 @@
           "result": "evaluation error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/LocalScope.tla",
+      "models": [
+        {
+          "path": "specs/regress/LocalScope.cfg",
+          "result": "success",
+          "distinctStates": 16,
+          "totalStates": 33,
+          "stateDepth": 7
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/LocalInstance.tla",
+      "models": [
+        {
+          "path": "specs/regress/LocalInstance.cfg",
+          "result": "success",
+          "distinctStates": 80,
+          "totalStates": 241,
+          "stateDepth": 11
+        }
+      ]
     }
   ]
 }
