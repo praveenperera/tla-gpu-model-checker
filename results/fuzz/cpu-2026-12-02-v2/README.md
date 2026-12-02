@@ -80,6 +80,19 @@ Each family has a minimal module and cfg in `regress-candidates/` whose TLC resu
 
 F1 and F3 never turn a violation or an error into a pass, because warpspec still exits non-zero. F5, F7 and F8 are the families that can report a pass or a violation that TLC does not.
 
+## Status on master `f0aa021`
+
+These results are for the campaign build (master `8d28b08`). Master's #15 ("Report invariant bound violations, not overflow") has since widened invariant-tightened ranges past how far successors reach and to Init's values. Every regress candidate and every F1 entry was rerun against a release build of this branch rebased on master `f0aa021`:
+
+- **F1 is fixed.** `FuzzInvRange` and `FuzzInvRangeInit` now report `Inv` violated (exit 12), as TLC does. So do all 18 F1 entries and 46 of the 53 F1-init entries.
+- **7 F1-init entries are now refusals.** Generation now goes past the initial value and then stops on something unsupported:
+  - five evaluation errors or `CHOOSE` with no witness;
+  - one strong-fairness form;
+  - one `[A]_v` property.
+
+  The adapter would file these as refusals, never as agreement.
+- **The other families are unchanged.** F3, F4, F5, F7, F8 and F2 still disagree with TLC on their regress candidates, exactly as in the table above.
+
 ## Disagreements TLC gives no verdict on
 
 - **`tlc_rejects_false_invariant`, 186 entries:**

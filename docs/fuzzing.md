@@ -118,7 +118,7 @@ The second campaign reran the first one's seed with the current adapter. Its 145
 
 Of the 1,911 entries where TLC gave a verdict and warpspec answered, 93.0% agree and 5.0% are confirmed bugs.
 
-The bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02-v2/regress-candidates/`. The largest is an integer range tightened from an invariant bound that excludes the violating state (71 entries). In 53 of them that state is the initial one, which the first campaign filed as a refusal.
+The bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02-v2/regress-candidates/`. The largest is an integer range tightened from an invariant bound that excludes the violating state (71 entries). In 53 of them that state is the initial one, which the first campaign filed as a refusal. Master's #15 has since fixed that family: on master `f0aa021`, 64 of the 71 entries report the violation TLC reports, and the other 7 are refusals.
 
 Three of the families are soundness bugs, where warpspec reports a pass or a violation that TLC does not:
 
