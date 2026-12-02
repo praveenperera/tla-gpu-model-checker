@@ -145,9 +145,53 @@ impl Class {
         }
     }
 
-    /// A candidate bug: a disagreement, or a failure of warpspec itself
+    /// A candidate bug: a disagreement not explained by TLC's own behaviour, or a failure of
+    /// warpspec itself
     pub fn is_bug(&self) -> bool {
-        matches!(self, Self::Disagree(_) | Self::Fault(_))
+        match self {
+            Self::Disagree(m) => !m.is_tlc_side(),
+            Self::Fault(_) => true,
+            _ => false,
+        }
+    }
+
+    /// The disagreement's triage label, empty for other classes
+    pub fn triage(&self) -> &'static str {
+        match self {
+            Self::Disagree(m) => m.triage(),
+            _ => "",
+        }
+    }
+}
+
+impl Mismatch {
+    /// Sorts a disagreement by its known cause; the `tlc_*` labels are TLC's own behaviour,
+    /// where warpspec gives the answer the semantics does
+    pub fn triage(&self) -> &'static str {
+        match self {
+            Self::StateCount { .. } => "state_count",
+            // TLC refuses a constant-level FALSE invariant or property (code 150) instead of
+            // reporting the violation every behaviour has
+            Self::Verdict {
+                tlc: Verdict::Fail,
+                warpspec: Verdict::Counterexample,
+                tlc_says,
+            } if tlc_says.starts_with("150 ") && tlc_says.ends_with("is equal to FALSE") => {
+                "tlc_rejects_constant_false"
+            }
+            // TLC's integers are 32-bit; warpspec's are wider
+            Self::Verdict {
+                tlc: Verdict::Fail,
+                tlc_says,
+                ..
+            } if tlc_says.contains("TLC can't handle a number this big") => "tlc_integer_limit",
+            Self::Verdict { .. } => "verdict",
+        }
+    }
+
+    /// TLC's behaviour rather than a candidate warpspec bug
+    pub fn is_tlc_side(&self) -> bool {
+        self.triage().starts_with("tlc_")
     }
 }
 
@@ -381,6 +425,10 @@ pub struct Summary {
     pub timeout: usize,
     pub tlc_inconclusive: usize,
     pub disagree: usize,
+    /// Disagreements by [`Mismatch::triage`]
+    pub disagree_by_triage: BTreeMap<String, usize>,
+    /// Disagreements not explained by TLC's behaviour, plus faults
+    pub candidate_bugs: usize,
     pub fault: usize,
     pub unchecked: usize,
     /// warpspec's verdicts against TLC's, for entries both answered
@@ -397,17 +445,19 @@ impl fmt::Display for Summary {
         let refused: usize = self.refused.values().sum();
         write!(
             f,
-            "{} entries, {} checked: {} agree, {} refused {:?}, {} disagree, {} fault, {} timeout, {} TLC inconclusive, {} unchecked",
+            "{} entries, {} checked: {} agree, {} refused {:?}, {} disagree {:?}, {} fault, {} timeout, {} TLC inconclusive, {} unchecked; {} candidate bugs",
             self.entries,
             self.checked,
             self.agree,
             refused,
             self.refused,
             self.disagree,
+            self.disagree_by_triage,
             self.fault,
             self.timeout,
             self.tlc_inconclusive,
-            self.unchecked
+            self.unchecked,
+            self.candidate_bugs
         )
     }
 }
@@ -427,7 +477,8 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
         ..Summary::default()
     };
     let mut rows = vec![
-        "hash\tclass\ttlc\tapalache\twarpspec\ttlc_distinct\twarpspec_distinct\tdetail".to_string(),
+        "hash\tclass\ttriage\ttlc\tapalache\twarpspec\ttlc_distinct\twarpspec_distinct\tdetail"
+            .to_string(),
     ];
     let mut bugs = Vec::new();
     let mut reasons: BTreeMap<String, usize> = BTreeMap::new();
@@ -448,7 +499,13 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
             }
             Class::Timeout => summary.timeout += 1,
             Class::TlcInconclusive => summary.tlc_inconclusive += 1,
-            Class::Disagree(_) => summary.disagree += 1,
+            Class::Disagree(m) => {
+                summary.disagree += 1;
+                *summary
+                    .disagree_by_triage
+                    .entry(m.triage().into())
+                    .or_default() += 1;
+            }
             Class::Fault(_) => summary.fault += 1,
         }
         if class != Class::Unchecked {
@@ -488,9 +545,10 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 .map_or("-".to_string(), |d| d.to_string())
         };
         rows.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             e.hash,
             class.label(),
+            class.triage(),
             verdict(&e.tlc),
             verdict(&e.apalache),
             verdict(&e.warpspec),
@@ -499,6 +557,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
             util::first_chars(&detail.replace(['\t', '\n'], " "), 200)
         ));
         if class.is_bug() {
+            summary.candidate_bugs += 1;
             bugs.push((e, class));
         }
     }
@@ -518,6 +577,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
             json!({
                 "hash": e.hash,
                 "class": class.label(),
+                "triage": class.triage(),
                 "detail": match class {
                     Class::Disagree(m) => m.to_string(),
                     Class::Fault(m) => m.clone(),
@@ -611,6 +671,31 @@ mod tests {
             classify(&entry(record(Verdict::Crashed, None), pass(5), None)),
             Class::TlcInconclusive
         );
+    }
+
+    #[test]
+    fn tlc_side_disagreements_are_not_candidate_bugs() {
+        let constant_false = Class::Disagree(Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Counterexample,
+            tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
+        });
+        assert_eq!(constant_false.triage(), "tlc_rejects_constant_false");
+        assert!(!constant_false.is_bug());
+        // the same TLC failure against a warpspec pass is a candidate bug
+        let pass = Class::Disagree(Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Pass,
+            tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
+        });
+        assert_eq!(pass.triage(), "verdict");
+        assert!(pass.is_bug());
+        let int = Class::Disagree(Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Pass,
+            tlc_says: "75 TLC can't handle a number this big.".into(),
+        });
+        assert_eq!(int.triage(), "tlc_integer_limit");
     }
 
     #[test]
