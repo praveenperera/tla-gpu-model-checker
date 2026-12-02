@@ -23,26 +23,30 @@ cargo xtask fuzz run --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 --max-cpus 6
 # classify every entry and write results/fuzz/c1/
 cargo xtask fuzz report --corpus ~/.cache/tla-gpu/fuzz-corpora/c1
 
+# rerun TLC and warpspec on the candidates TLC rejected a FALSE invariant or property on
+cargo xtask fuzz recheck --corpus ~/.cache/tla-gpu/fuzz-corpora/c1
+
 # the module and cfg warpspec checked for one entry, to reproduce or reduce it
-cargo xtask fuzz extract --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 6a93c60e /tmp/repro
+cargo xtask fuzz extract --corpus ~/.cache/tla-gpu/fuzz-corpora/c1 6a93c60e ~/.cache/tla-gpu/repro
 ```
 
-`fuzz init` passes FuzzTLA a `[generic]` table whose executable is the xtask binary itself, running `cargo xtask fuzz adapter`. FuzzTLA copies that binary into the corpus's `tools/`, so the corpus keeps running even if the checkout changes. Beyond FuzzTLA's defaults, `init` sets:
+`fuzz init` passes FuzzTLA a `[generic]` table whose executable is the xtask binary itself, running `cargo xtask fuzz adapter`. FuzzTLA copies that binary into the corpus's `tools/`, and `init` copies warpspec and `tla-gpu-gen` into `<corpus>-bin/`, so rebuilding the checkout during a run cannot change the checker. Beyond FuzzTLA's defaults, `init` sets:
 
 - `checkers = ["tlc", "apalache", "generic"]`.
 - `apalache = false` in the generic table, because warpspec reads neither the `Apalache` nor the `Variants` module. FuzzTLA then generates no folds or variants for any checker.
 - `label` in `[generator] ignore`, unless `--labels` is passed. warpspec's parser rejects labels with parameters (`l(p) :: e`), which FuzzTLA generates inside quantifiers and actions. They were 10 of the 17 refusals in a 20-entry trial run, so leaving them in would mostly measure that one gap.
 - A warpspec limit per check (`--warpspec-timeout`, default 240 s) below FuzzTLA's own limit for the generic stage, and a memory scope of 8 GB per invocation, because each check builds a runner with rustc.
+- `--archive <corpus>-warpspec-checked` for the adapter (see below).
 
 ## The adapter
 
-FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv`, and `PROPERTY Prop` when the module has a property) into a fresh directory and runs:
+FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv`, and `PROPERTY Prop` when its generator made a property) into a fresh directory and runs:
 
 ```sh
-xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 FuzzInput.cfg FuzzInput.tla
+xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 --archive <dir> FuzzInput.cfg FuzzInput.tla
 ```
 
-The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24` and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool:
+The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24` and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
 
 | warpspec result | Adapter exit status | FuzzTLA verdict |
 |---|---:|---|
@@ -51,15 +55,18 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | deadlock | 11 | `counterexample` |
 | invariant or action property violated | 12 | `counterexample` |
 | temporal property violated | 13 | `counterexample` |
-| evaluation error, including `encoding_overflow` | 75 or 76 | `fail` (spec_eval) |
+| an invariant whose evaluation failed | 76 | `fail` (spec_eval) |
+| `encoding_overflow`: a successor value outside the state encoding, or an action whose evaluation failed | 5 | `crash`: never compared |
 | refused: generation error, full table | 1 | `crash`: never compared |
-| generator crash: a generation stop whose message is a Rust panic, or empty as after a signal | 3 | `crash`: never compared, reported as a `fault` |
+| generator crash: a generation stop whose message is a Rust panic, or none (`no error message`, as after a signal) | 3 | `crash`: never compared, reported as a `fault` |
 | warpspec fault: build failure, runner crash, unreadable output, or an exit status other than the one its report names (such as a signal after a complete report) | 3 | `crash`: never compared |
 | ran past the adapter's limit | 4 | `crash`: never compared |
 
-warpspec reports an evaluation error in an action and a successor value outside its state encoding under the same `encoding_overflow` kind, and FuzzTLA records no failure detail for a generic checker. The adapter therefore passes both on as an evaluation error, as warpspec's own exit status does. When TLC errors too, the entry counts as `agree`. When TLC passes or finds a violation, it lands in `disagree`, where reproducing it tells an encoding limit (a fail-closed stop) from a wrong error.
+warpspec raises `encoding_overflow` both for a successor value outside its state encoding and for an action whose evaluation failed, and it does not tell the two apart. So an encoding stop is never passed on as a TLC failure, which FuzzTLA would compare with TLC's evaluation errors. `fuzz report` sorts it out from the tag line.
 
-FuzzTLA treats an exit status outside TLC's table as a crash and leaves that entry out of every comparison, so a refusal can never count as agreement. The adapter's first output line is a tag such as `warpspec-fuzz: refused unsupported: <message>`. FuzzTLA saves that line in the entry's `.stacktrace` file, and `fuzz report` reads it back to separate refusals from faults and timeouts.
+FuzzTLA treats an exit status outside TLC's table as a crash and leaves that entry out of every comparison, so a refusal can never count as agreement. The adapter's first output line is a tag such as `warpspec-fuzz: refused unsupported: <message>` or `warpspec-fuzz: encoding: <message>`. FuzzTLA saves that line in the entry's `.stacktrace` file, and `fuzz report` reads it back.
+
+FuzzTLA keeps no copy of the cfg it wrote, and whether it names `PROPERTY Prop` follows its generator's state, which the module does not show (a module can name `Prop == TRUE` as its property). With `--archive`, the adapter keeps each module and the cfg warpspec checked under a digest of the module's text, and `fuzz extract` and `fuzz report` copy them from there.
 
 ## Classes
 
@@ -69,24 +76,29 @@ FuzzTLA treats an exit status outside TLC's table as a crash and leaves that ent
 |---|---|
 | `agree` | Same verdict as TLC; when both fail, the same kind of failure (a rejected spec, codes 150 and 151, or a failed evaluation, codes 75 to 77); when both pass, the same number of distinct states |
 | `refused/unsupported`, `refused/capacity` | warpspec declined the module. A documented limit, not agreement |
-| `disagree` | Different verdict, failures of different kinds, or both pass with different distinct-state counts. A bug in warpspec, or a TLC quirk to triage |
-| `fault` | warpspec itself failed: a build error, a runner crash, or output the adapter could not read. A bug in warpspec |
+| `encoding_unconfirmed` | warpspec stopped on `encoding_overflow` where TLC's evaluation failed. Plausibly the same error, but warpspec cannot say, so it is not agreement either |
+| `settled` | TLC rejected a constantly FALSE invariant (code 150) and gave no verdict, while warpspec and Apalache both report a counterexample. Apalache's confirms that a state violates it |
+| `disagree` | A different verdict, failures of different kinds, different distinct-state counts, an encoding stop where TLC gave a verdict, or an answer TLC gave no verdict to compare with. Every one is a candidate bug |
+| `fault` | warpspec itself failed: a build error, a runner or generator crash, or output the adapter could not read. A bug in warpspec |
 | `timeout` | The check ran past the adapter's limit |
 | `tlc_inconclusive` | warpspec answered but TLC crashed or timed out, so there is nothing to compare against |
 | `unchecked` | warpspec never saw the entry: the parser rejected it, it matched a FuzzTLA known-defect signature, or the run stopped first |
 
-Each `disagree` entry also gets a triage label. Only a label under which warpspec's answer is right without a verdict from TLC keeps the entry out of the candidate bugs; where TLC gives no usable verdict, the entry stays a candidate to recheck:
+Each `disagree` entry also gets a triage label:
 
 | Triage | Meaning |
 |---|---|
-| `tlc_rejects_false_invariant` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE") before the search, and warpspec reports a counterexample. Every reachable state violates the invariant, so warpspec is right whichever violation it names. Not a candidate |
-| `tlc_rejects_false_property` | TLC fails with code 150 on a property ("The property of Prop is equal to FALSE", or "The spec is trivially false because FALSE is false." for one TLC reduces to FALSE), and warpspec reports a counterexample or an evaluation error. TLC gives no verdict on the invariant, and FuzzTLA records no detail of warpspec's answer, so a wrong `Inv` result would hide here. A candidate: recheck it with the `PROPERTY` line removed |
-| `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit) where warpspec's wider integers carry on. TLC has no verdict to compare, so it is a candidate to check by hand |
-| `verdict` | Any other verdict mismatch: a candidate bug |
-| `state_count` | Both pass with different distinct-state counts: a candidate bug |
-| `failure_kind` | Both fail, but one rejected the spec before the search where the other's evaluation failed: a candidate bug |
+| `tlc_rejects_false_invariant` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE") before the search, and warpspec reports a counterexample, an evaluation error or an encoding stop, with no counterexample from Apalache to settle it. `fuzz recheck` compares the two without that invariant, and an empty set of reachable states makes warpspec's counterexample wrong |
+| `tlc_rejects_false_property` | The same for a property ("The property of Prop is equal to FALSE", or "The spec is trivially false because FALSE is false." for one TLC reduces to FALSE). TLC then gives no verdict on the invariant either, and FuzzTLA records no detail of warpspec's answer, so a wrong `Inv` result could hide here. `fuzz recheck` compares the two without the property |
+| `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit) where warpspec's wider integers carry on. No oracle; check by hand |
+| `encoding_stop` | warpspec stopped on `encoding_overflow` where TLC passed, found a counterexample or rejected the spec |
+| `verdict` | Any other verdict mismatch, including a warpspec pass against a FALSE invariant or property TLC rejected |
+| `state_count` | Both pass with different distinct-state counts |
+| `failure_kind` | Both fail, but one rejected the spec before the search where the other's evaluation failed |
 
-The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict, exit code and distinct count), and, for each candidate bug (any disagreement but `tlc_rejects_false_invariant`, or a `fault`), the extracted module and cfg under `bugs/<hash prefix>/`, a directory each run rebuilds. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
+The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict, exit code and distinct count), and, for each candidate bug (every `disagree` entry and `fault`), the checked module and cfg under `bugs/<hash prefix>/`, a directory each run rebuilds. Apalache's verdict appears as a column for context, and settles a FALSE invariant only as described above, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
+
+`fuzz recheck` runs on the report's `bugs/`. For each `tlc_rejects_false_invariant` or `tlc_rejects_false_property` candidate, it removes the rejected `INVARIANT` or `PROPERTY` line (every `PROPERTY` for "trivially false"), runs TLC (`tools/tla2tools.jar`, `-deadlock`) and the adapter, classifies the pair as `fuzz report` would, and writes `recheck.tsv`. TLC's command line exits 255 on some evaluation errors that FuzzTLA's in-process TLC reports as 75, so those rechecks come out `tlc_inconclusive`.
 
 ## Results
 
