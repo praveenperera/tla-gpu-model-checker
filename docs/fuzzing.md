@@ -89,3 +89,9 @@ The report writes `summary.json` (counts, refusals by TLC's verdict, the commone
 ## Results
 
 The results of each campaign are in `results/fuzz/<corpus>/`.
+
+| Campaign | Checked | Agree | Refused | Disagree (TLC-side) | Candidate bugs | Fault | Timeout |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) | 4,000 | 1,811 | 1,903 | 274 (229) | 45 | 0 | 3 |
+
+The first campaign's 45 candidate bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02/regress-candidates/`. Three of the families are soundness bugs, where warpspec reports a pass or a violation that TLC does not: a `CHOOSE` with no witness, an evaluation error inside an empty `\E` domain, and an evaluation error inside `ENABLED`.
