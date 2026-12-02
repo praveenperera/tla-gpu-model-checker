@@ -173,6 +173,13 @@ impl Outcome {
                 },
             },
             "stopped" => match error.kind.as_str() {
+                // warpspec files every failed generator run as a generation stop, so a
+                // generator that panicked or died with nothing on stderr is a fault rather
+                // than a construct it declined
+                "generation" if generator_crashed(&message()) => Self::Fault {
+                    kind: "generator".into(),
+                    message: message(),
+                },
                 "generation" => Self::Refused {
                     reason: Refusal::Unsupported,
                     message: message(),
@@ -290,6 +297,11 @@ struct ReportError {
     #[serde(default)]
     kind: String,
     message: Option<String>,
+}
+
+/// A generation stop's message that is a Rust panic, or empty as when a signal killed it
+fn generator_crashed(message: &str) -> bool {
+    message.is_empty() || message.contains("panicked at")
 }
 
 fn one_line(text: &str) -> String {
@@ -428,6 +440,24 @@ mod tests {
                 "unsupported: RandomElement".into()
             ))
         );
+    }
+
+    #[test]
+    fn generator_panic_is_a_fault_not_a_refusal() {
+        let o = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"thread 'main' panicked at gen/src/ty.rs:12:5:\nindex out of bounds\nnote: run with `RUST_BACKTRACE=1`","hint":null}}"#,
+            Some(1),
+        );
+        assert!(
+            matches!(&o, Outcome::Fault { kind, message } if kind == "generator" && message.contains("index out of bounds")),
+            "{o:?}"
+        );
+        assert_eq!(o.exit_code(), EXIT_FAULT);
+        let killed = Outcome::from_report(
+            r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"","hint":null}}"#,
+            Some(1),
+        );
+        assert!(matches!(killed, Outcome::Fault { .. }), "{killed:?}");
     }
 
     #[test]

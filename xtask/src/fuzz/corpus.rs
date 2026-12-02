@@ -174,11 +174,11 @@ impl Class {
         }
     }
 
-    /// A candidate bug: a disagreement not explained by TLC's own behaviour, or a failure of
-    /// warpspec itself
+    /// A candidate bug: a disagreement whose warpspec answer is not known right without TLC,
+    /// or a failure of warpspec itself
     pub fn is_bug(&self) -> bool {
         match self {
-            Self::Disagree(m) => !m.is_tlc_side(),
+            Self::Disagree(m) => !m.triage().settled(),
             Self::Fault(_) => true,
             _ => false,
         }
@@ -187,21 +187,62 @@ impl Class {
     /// The disagreement's triage label, empty for other classes
     pub fn triage(&self) -> &'static str {
         match self {
-            Self::Disagree(m) => m.triage(),
+            Self::Disagree(m) => m.triage().label(),
             _ => "",
         }
     }
 }
 
-impl Mismatch {
-    /// Sorts a disagreement by its known cause; the `tlc_*` labels are TLC's own behaviour,
-    /// where warpspec gives the answer the semantics does
-    pub fn triage(&self) -> &'static str {
+/// A disagreement's known cause
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Triage {
+    /// TLC rejects an invariant that is constantly FALSE (code 150) before the search, and
+    /// warpspec reports a counterexample, which every reachable state is
+    TlcRejectsFalseInvariant,
+    /// TLC rejects a property that is constantly FALSE, so it gives no verdict on the rest
+    /// of the spec, and which property warpspec's counterexample names is not recorded
+    TlcRejectsFalseProperty,
+    /// TLC's 32-bit integers overflowed, so it gives no verdict to compare with
+    TlcIntegerLimit,
+    /// Both failed, one rejecting the spec where the other's evaluation failed
+    FailureKind,
+    /// Any other verdict mismatch
+    Verdict,
+    /// Both passed with different distinct-state counts
+    StateCount,
+}
+
+impl Triage {
+    pub fn label(self) -> &'static str {
         match self {
-            Self::StateCount { .. } => "state_count",
-            // TLC refuses a constant-level FALSE invariant or property before the search,
-            // where warpspec reports the violation every behaviour has, or an evaluation
-            // error the search reaches first
+            Self::TlcRejectsFalseInvariant => "tlc_rejects_false_invariant",
+            Self::TlcRejectsFalseProperty => "tlc_rejects_false_property",
+            Self::TlcIntegerLimit => "tlc_integer_limit",
+            Self::FailureKind => "failure_kind",
+            Self::Verdict => "verdict",
+            Self::StateCount => "state_count",
+        }
+    }
+
+    /// warpspec's answer is right without a verdict from TLC, so the entry is no candidate
+    /// bug; every other disagreement is one, including those TLC gave no verdict on
+    pub fn settled(self) -> bool {
+        matches!(self, Self::TlcRejectsFalseInvariant)
+    }
+}
+
+impl Mismatch {
+    /// Sorts a disagreement by its known cause
+    pub fn triage(&self) -> Triage {
+        match self {
+            Self::StateCount { .. } => Triage::StateCount,
+            Self::Verdict {
+                tlc: Verdict::Fail,
+                warpspec: Verdict::Counterexample,
+                tlc_says,
+            } if rejects_false(tlc_says) == Some(Rejected::Invariant) => {
+                Triage::TlcRejectsFalseInvariant
+            }
             Self::Verdict {
                 tlc: Verdict::Fail,
                 warpspec: Verdict::Counterexample,
@@ -211,30 +252,41 @@ impl Mismatch {
                 tlc: Failure::Rejected,
                 warpspec: Failure::Evaluation,
                 tlc_says,
-            } if rejects_constant_false(tlc_says) => "tlc_rejects_constant_false",
-            Self::Failure { .. } => "failure_kind",
-            // TLC's integers are 32-bit; warpspec's are wider
+            } if rejects_false(tlc_says) == Some(Rejected::Property) => {
+                Triage::TlcRejectsFalseProperty
+            }
+            Self::Failure { .. } => Triage::FailureKind,
             Self::Verdict {
                 tlc: Verdict::Fail,
                 tlc_says,
                 ..
-            } if tlc_says.contains("TLC can't handle a number this big") => "tlc_integer_limit",
-            Self::Verdict { .. } => "verdict",
+            } if tlc_says.contains("TLC can't handle a number this big") => Triage::TlcIntegerLimit,
+            Self::Verdict { .. } => Triage::Verdict,
         }
-    }
-
-    /// TLC's behaviour rather than a candidate warpspec bug
-    pub fn is_tlc_side(&self) -> bool {
-        self.triage().starts_with("tlc_")
     }
 }
 
-/// TLC's code 150 for an invariant or property that is constantly FALSE; one it reduces to
-/// FALSE reads "The spec is trivially false because FALSE is false."
-fn rejects_constant_false(tlc_says: &str) -> bool {
-    tlc_says.starts_with("150 ")
-        && (tlc_says.ends_with("is equal to FALSE")
-            || tlc_says.ends_with("is trivially false because FALSE is false."))
+/// What TLC's code 150 says is constantly FALSE
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rejected {
+    Invariant,
+    Property,
+}
+
+/// Reads TLC's code 150 for a constantly FALSE invariant ("The invariant of Inv is equal to
+/// FALSE") or property ("The property of Prop is equal to FALSE", or "The spec is trivially
+/// false because FALSE is false." for one TLC reduces to FALSE)
+fn rejects_false(tlc_says: &str) -> Option<Rejected> {
+    let what = tlc_says.strip_prefix("150 ")?;
+    if what.starts_with("The invariant of ") && what.ends_with(" is equal to FALSE") {
+        Some(Rejected::Invariant)
+    } else if (what.starts_with("The property of ") && what.ends_with(" is equal to FALSE"))
+        || what == "The spec is trivially false because FALSE is false."
+    {
+        Some(Rejected::Property)
+    } else {
+        None
+    }
 }
 
 impl fmt::Display for Mismatch {
@@ -537,7 +589,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
         ..Summary::default()
     };
     let mut rows = vec![
-        "hash\tclass\ttriage\ttlc\tapalache\twarpspec\ttlc_distinct\twarpspec_distinct\tdetail"
+        "hash\tclass\ttriage\ttlc\tapalache\twarpspec\ttlc_code\twarpspec_code\ttlc_distinct\twarpspec_distinct\tdetail"
             .to_string(),
     ];
     let mut bugs = Vec::new();
@@ -563,7 +615,7 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 summary.disagree += 1;
                 *summary
                     .disagree_by_triage
-                    .entry(m.triage().into())
+                    .entry(m.triage().label().into())
                     .or_default() += 1;
             }
             Class::Fault(_) => summary.fault += 1,
@@ -604,14 +656,21 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 .and_then(StageRecord::complete_distinct)
                 .map_or("-".to_string(), |d| d.to_string())
         };
+        let code = |s: &Option<StageRecord>| {
+            s.as_ref()
+                .and_then(|s| s.code)
+                .map_or("-".to_string(), |c| c.to_string())
+        };
         rows.push(format!(
-            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             e.hash,
             class.label(),
             class.triage(),
             verdict(&e.tlc),
             verdict(&e.apalache),
             verdict(&e.warpspec),
+            code(&e.tlc),
+            code(&e.warpspec),
             distinct(&e.tlc),
             distinct(&e.warpspec),
             util::first_chars(&detail.replace(['\t', '\n'], " "), 200)
@@ -754,42 +813,54 @@ mod tests {
     }
 
     #[test]
-    fn tlc_side_disagreements_are_not_candidate_bugs() {
-        let constant_false = Class::Disagree(Mismatch::Verdict {
-            tlc: Verdict::Fail,
-            warpspec: Verdict::Counterexample,
-            tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
-        });
-        assert_eq!(constant_false.triage(), "tlc_rejects_constant_false");
-        assert!(!constant_false.is_bug());
-        let reduced = Class::Disagree(Mismatch::Verdict {
-            tlc: Verdict::Fail,
-            warpspec: Verdict::Counterexample,
-            tlc_says: "150 The spec is trivially false because FALSE is false.".into(),
-        });
-        assert_eq!(reduced.triage(), "tlc_rejects_constant_false");
-        // TLC rejects the FALSE property before the search reaches warpspec's error
+    fn only_settled_disagreements_leave_the_candidate_bugs() {
+        let disagree = |tlc, warpspec, says: &str| {
+            Class::Disagree(Mismatch::Verdict {
+                tlc,
+                warpspec,
+                tlc_says: says.into(),
+            })
+        };
+        // every reachable state violates a FALSE invariant, so any counterexample is right
+        let invariant = disagree(
+            Verdict::Fail,
+            Verdict::Counterexample,
+            "150 The invariant of Inv is equal to FALSE",
+        );
+        assert_eq!(invariant.triage(), "tlc_rejects_false_invariant");
+        assert!(!invariant.is_bug());
+        // a FALSE property leaves TLC no verdict on Inv, which warpspec may have got wrong
+        for says in [
+            "150 The property of Prop is equal to FALSE",
+            "150 The spec is trivially false because FALSE is false.",
+        ] {
+            let property = disagree(Verdict::Fail, Verdict::Counterexample, says);
+            assert_eq!(property.triage(), "tlc_rejects_false_property");
+            assert!(property.is_bug());
+        }
         let first = Class::Disagree(Mismatch::Failure {
             tlc: Failure::Rejected,
             warpspec: Failure::Evaluation,
             tlc_says: "150 The property of Prop is equal to FALSE".into(),
         });
-        assert_eq!(first.triage(), "tlc_rejects_constant_false");
-        assert!(!first.is_bug());
-        // the same TLC failure against a warpspec pass is a candidate bug
-        let pass = Class::Disagree(Mismatch::Verdict {
-            tlc: Verdict::Fail,
-            warpspec: Verdict::Pass,
-            tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
-        });
+        assert_eq!(first.triage(), "tlc_rejects_false_property");
+        assert!(first.is_bug());
+        // a FALSE invariant against a warpspec pass is wrong
+        let pass = disagree(
+            Verdict::Fail,
+            Verdict::Pass,
+            "150 The invariant of Inv is equal to FALSE",
+        );
         assert_eq!(pass.triage(), "verdict");
         assert!(pass.is_bug());
-        let int = Class::Disagree(Mismatch::Verdict {
-            tlc: Verdict::Fail,
-            warpspec: Verdict::Pass,
-            tlc_says: "75 TLC can't handle a number this big.".into(),
-        });
+        // TLC's overflow leaves no verdict to check warpspec's pass against
+        let int = disagree(
+            Verdict::Fail,
+            Verdict::Pass,
+            "75 TLC can't handle a number this big.",
+        );
         assert_eq!(int.triage(), "tlc_integer_limit");
+        assert!(int.is_bug());
     }
 
     #[test]

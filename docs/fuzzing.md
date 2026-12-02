@@ -53,6 +53,7 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | temporal property violated | 13 | `counterexample` |
 | evaluation error, including `encoding_overflow` | 75 or 76 | `fail` (spec_eval) |
 | refused: generation error, full table | 1 | `crash`: never compared |
+| generator crash: a generation stop whose message is a Rust panic, or empty as after a signal | 3 | `crash`: never compared, reported as a `fault` |
 | warpspec fault: build failure, runner crash, unreadable output, or an exit status other than the one its report names (such as a signal after a complete report) | 3 | `crash`: never compared |
 | ran past the adapter's limit | 4 | `crash`: never compared |
 
@@ -74,24 +75,25 @@ FuzzTLA treats an exit status outside TLC's table as a crash and leaves that ent
 | `tlc_inconclusive` | warpspec answered but TLC crashed or timed out, so there is nothing to compare against |
 | `unchecked` | warpspec never saw the entry: the parser rejected it, it matched a FuzzTLA known-defect signature, or the run stopped first |
 
-Each `disagree` entry also gets a triage label, which keeps it in `disagree` but tells TLC's own behaviour apart from candidate warpspec bugs:
+Each `disagree` entry also gets a triage label. Only a label under which warpspec's answer is right without a verdict from TLC keeps the entry out of the candidate bugs; where TLC gives no usable verdict, the entry stays a candidate to recheck:
 
 | Triage | Meaning |
 |---|---|
-| `tlc_rejects_constant_false` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE", the same for `Prop`, or "The spec is trivially false because FALSE is false." for a property that reduces to FALSE) before the search, and warpspec reports the violation every behaviour has, or an evaluation error its search reaches first (TLC reports the same error once the property is removed). TLC's behaviour, not a warpspec bug |
-| `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit) where warpspec's wider integers carry on. TLC's behaviour |
+| `tlc_rejects_false_invariant` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE") before the search, and warpspec reports a counterexample. Every reachable state violates the invariant, so warpspec is right whichever violation it names. Not a candidate |
+| `tlc_rejects_false_property` | TLC fails with code 150 on a property ("The property of Prop is equal to FALSE", or "The spec is trivially false because FALSE is false." for one TLC reduces to FALSE), and warpspec reports a counterexample or an evaluation error. TLC gives no verdict on the invariant, and FuzzTLA records no detail of warpspec's answer, so a wrong `Inv` result would hide here. A candidate: recheck it with the `PROPERTY` line removed |
+| `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit) where warpspec's wider integers carry on. TLC has no verdict to compare, so it is a candidate to check by hand |
 | `verdict` | Any other verdict mismatch: a candidate bug |
 | `state_count` | Both pass with different distinct-state counts: a candidate bug |
 | `failure_kind` | Both fail, but one rejected the spec before the search where the other's evaluation failed: a candidate bug |
 
-The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict and the distinct counts), and, for each candidate bug (a `verdict`, `state_count` or `failure_kind` disagreement, or a `fault`), the extracted module and cfg under `bugs/<hash prefix>/`, a directory each run rebuilds. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
+The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict, exit code and distinct count), and, for each candidate bug (any disagreement but `tlc_rejects_false_invariant`, or a `fault`), the extracted module and cfg under `bugs/<hash prefix>/`, a directory each run rebuilds. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
 
 ## Results
 
 The results of each campaign are in `results/fuzz/<corpus>/`.
 
-| Campaign | Checked | Agree | Refused | Disagree (TLC-side) | Candidate bugs | Fault | Timeout |
-|---|---:|---:|---:|---:|---:|---:|---:|
-| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) | 4,000 | 1,811 | 1,903 | 274 (229) | 45 | 0 | 3 |
+| Campaign | Checked | Agree | Refused | Disagree | Candidates | Confirmed bugs | Fault | Timeout |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) | 4,000 | 1,811 | 1,903 | 274 | 88 | 48 | 0 | 3 |
 
-The first campaign's 45 candidate bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02/regress-candidates/`. Three of the families are soundness bugs, where warpspec reports a pass or a violation that TLC does not: a `CHOOSE` with no witness, an evaluation error inside an empty `\E` domain, and an evaluation error inside `ENABLED`.
+Of the first campaign's 88 candidates, 37 agree once TLC's rejected FALSE property is removed and 3 have no TLC verdict (an integer overflow). The 48 confirmed bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02/regress-candidates/`. Three of the families are soundness bugs, where warpspec reports a pass or a violation that TLC does not: a `CHOOSE` with no witness, an evaluation error inside an empty `\E` domain, and an evaluation error inside `ENABLED`.
