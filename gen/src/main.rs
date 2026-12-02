@@ -163,7 +163,7 @@ struct Locals {
 /// The definitions one INSTANCE expansion appended to a module's definitions
 #[derive(Clone)]
 struct Group {
-    /// their indices in `Module::defs`
+    /// their indices in `Module::defs`, after the WITH substitutions' `__sub_` definitions
     range: std::ops::Range<usize>,
     /// those the instantiating module cannot see, because the instantiated modules hide them
     hidden: HashSet<String>,
@@ -551,8 +551,11 @@ fn load(
                         .instanced
                         .extend(x.defs.iter().map(|d| d.name.clone()));
                 }
+                // the expansion starts with a `__sub_` definition per WITH substitution,
+                // whose expression is the instantiating module's and so outside the scope
+                let subs = inst.subs.len();
                 locals.groups.push(Group {
-                    range: m.defs.len()..m.defs.len() + x.defs.len(),
+                    range: m.defs.len() + subs..m.defs.len() + x.defs.len(),
                     hidden,
                 });
                 m.defs.extend(x.defs);
@@ -3248,6 +3251,20 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                         "EXTENDS Naturals\nLOCAL INSTANCE Caps\nWrap(n) == IF n + 1 > Cap THEN 0 ELSE n + 1",
                     ),
                     ("Caps", "Cap == 5"),
+                ],
+            ),
+            // a WITH expression is Main's, so its Step is Main's, not Sub's LOCAL Step
+            (
+                "with",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals\nStep == 5\nINSTANCE Sub WITH c <- Step\nASSUME Val = 6 /\\ Step = 5",
+                    ),
+                    (
+                        "Sub",
+                        "EXTENDS Naturals\nCONSTANT c\nLOCAL Step == 1\nVal == c + Step",
+                    ),
                 ],
             ),
             // the bundled Bags' LOCAL Sum, beside a Sum of Main's own, as in Huang
