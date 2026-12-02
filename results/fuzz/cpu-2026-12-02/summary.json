@@ -4,6 +4,15 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/0031104d0a5d",
+      "extract_error": null,
+      "hash": "0031104d0a5d4ee86b37351f8be834fe39745d3a10c19550867e6a390d8606e1",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
       "dir": "bugs/00fe47f6d326",
       "extract_error": null,
@@ -20,6 +29,15 @@
       "triage": "verdict"
     },
     {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/02ff8c16bad9",
+      "extract_error": null,
+      "hash": "02ff8c16bad94532eb4159f5e33ca5131a247845ef19d3d92261604d88141ef0",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
       "apalache": "pass",
       "class": "disagree",
       "detail": "TLC fail but warpspec pass (TLC: 75 Attempted to evaluate a CASE with no conditions true.)",
@@ -27,6 +45,15 @@
       "extract_error": null,
       "hash": "064ae8901035fb50338f56979809c99da31d887b226d2a8d800a3a7ae1701464",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/08b80e1e5c26",
+      "extract_error": null,
+      "hash": "08b80e1e5c260ad9f7c9e972222944660b9e0634e35078f1326a3a2efd7a77c0",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "counterexample",
@@ -101,6 +128,33 @@
       "triage": "verdict"
     },
     {
+      "apalache": "fail",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/3719921d2c01",
+      "extract_error": null,
+      "hash": "3719921d2c01ed95de141b745cb753cadad158a09f14b70e222088c591fc0628",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "fail",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/386d7b52f093",
+      "extract_error": null,
+      "hash": "386d7b52f093c554d0235c4272c83d2d7f79f5058d21259dfe5558314c2f76f2",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "fail",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The spec is trivially false because FALSE is false.)",
+      "dir": "bugs/3a270632713f",
+      "extract_error": null,
+      "hash": "3a270632713fffaf773c320803926ff20d607d39776ff54d8cdc3652edf10332",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
       "apalache": "counterexample",
       "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
@@ -121,11 +175,56 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/407cfdc28f0a",
+      "extract_error": null,
+      "hash": "407cfdc28f0a99cb2e6d79a2d34f729db620932ecc60366d7cc4f6f39fdb467b",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/418789c15506",
+      "extract_error": null,
+      "hash": "418789c1550697fbfad3e1562fd73c46a61687041de57380348aba98295f8420",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/41a4ed67ee18",
+      "extract_error": null,
+      "hash": "41a4ed67ee188d1fe11bc9fb30a7fa83ec20be9c26a750e4e959551dcfd4779b",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
       "dir": "bugs/455f9c00b449",
       "extract_error": null,
       "hash": "455f9c00b449c741260eea11f19f72e47ce2b227179641b6eed0a8e77ce2353c",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/46b6e1b1d5ab",
+      "extract_error": null,
+      "hash": "46b6e1b1d5aba5b5c9c96c256788cc5419ee4e8469c52cf7521b103b86f9d5f0",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/4ab190366a91",
+      "extract_error": null,
+      "hash": "4ab190366a91f80c164b5e68e1fe562743d8cbf8e71dc5647d4524defcffbe85",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "counterexample",
@@ -148,11 +247,56 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/58bc5b7c6b32",
+      "extract_error": null,
+      "hash": "58bc5b7c6b329a410d5c1073d0b2522b98337a62909d3bb803caf989d68b0b39",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
       "dir": "bugs/5955641435b3",
       "extract_error": null,
       "hash": "5955641435b3027b7aa82e8797aa437e31c370e41c0361f09d1a4a4e26f4247b",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/62843441dcd1",
+      "extract_error": null,
+      "hash": "62843441dcd17cc85a53b955e1942b898842f1573714a109fa04c77177336876",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The spec is trivially false because FALSE is false.)",
+      "dir": "bugs/648574dd0765",
+      "extract_error": null,
+      "hash": "648574dd07652f935d768ef595938c2232e3855b1834cc49333d30511c29d4df",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/6553d7bc0582",
+      "extract_error": null,
+      "hash": "6553d7bc05827804de0f85506d4a5bb62f4572ef3b923c94bb60d965cd71af20",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/68c0e03c90ac",
+      "extract_error": null,
+      "hash": "68c0e03c90ac6f4359e3f2d09a6bf9d847173794994866e403a8dfe8d218660d",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "counterexample",
@@ -166,11 +310,29 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/731df8da7bec",
+      "extract_error": null,
+      "hash": "731df8da7bec869b23c966ae1640fd21977d7537227937957ea55b6524b061b7",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC fail but warpspec counterexample (TLC: 75 Attempted to compute the value of an expression of form)",
       "dir": "bugs/7749f1ec1d5a",
       "extract_error": null,
       "hash": "7749f1ec1d5adf0ff80340d881aae3297f613b1a086707b52bcf027cc40d5565",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/7bb8d7e1e860",
+      "extract_error": null,
+      "hash": "7bb8d7e1e8609d86360bbf041d77f41abb63e0355d85a24e472e9649d70dff24",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "pass",
@@ -198,6 +360,42 @@
       "extract_error": null,
       "hash": "87ebe43373cb0533a21e21b91a550383ca930bbda92c37dd6e18aea2154d29eb",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/8aad0e3c1a7c",
+      "extract_error": null,
+      "hash": "8aad0e3c1a7c976a32adec01a71dd743d744b373d74d6d9763975c8932d0ffba",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/8ac699b18462",
+      "extract_error": null,
+      "hash": "8ac699b184629d2444f2976488582588e60e64f74e1dc556d2e573d01135f4f2",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/8b7de98284f0",
+      "extract_error": null,
+      "hash": "8b7de98284f02e424c28e80cced8576f5c46ca8fe7c94a4c7d065e7b449877d7",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/93b159a55657",
+      "extract_error": null,
+      "hash": "93b159a556572d52a99e42f3b82dd1b40ffe44bdc8f34fcbc6ce80e7714f685a",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "counterexample",
@@ -236,6 +434,15 @@
       "triage": "verdict"
     },
     {
+      "apalache": "fail",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The spec is trivially false because FALSE is false.)",
+      "dir": "bugs/9a09032f3d4c",
+      "extract_error": null,
+      "hash": "9a09032f3d4ca2aa7f4947f3bcb05a93948c6e3cc01c7c3d189a6f1019bff035",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
       "apalache": "pass",
       "class": "disagree",
       "detail": "TLC pass but warpspec fail",
@@ -256,6 +463,33 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/9ee8e3e04505",
+      "extract_error": null,
+      "hash": "9ee8e3e045057fec0ca9cc3e1c1a3c24b365575c1b0336b35cf99fe5878ab9b1",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/a012b8db1b34",
+      "extract_error": null,
+      "hash": "a012b8db1b3415bcf78fbf3cc9ab1f536f165511558aa4aa9fdff26685f5e1a7",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 75 TLC can't handle a number this big.)",
+      "dir": "bugs/a3ec2580e885",
+      "extract_error": null,
+      "hash": "a3ec2580e88544ac31857057125a6f47c4edf25b664e7bafc0edc2f59ad62977",
+      "triage": "tlc_integer_limit"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC fail but warpspec counterexample (TLC: 75 Attempted to compute the value of an expression of form)",
       "dir": "bugs/a79b289ad581",
       "extract_error": null,
@@ -272,6 +506,24 @@
       "triage": "verdict"
     },
     {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The spec is trivially false because FALSE is false.)",
+      "dir": "bugs/ab922a9246d0",
+      "extract_error": null,
+      "hash": "ab922a9246d0427b9934a2985418bee18e0674780a782e61acb5458184a8bf57",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "pass",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec pass (TLC: 75 TLC can't handle a number this big.)",
+      "dir": "bugs/abccd8a1a953",
+      "extract_error": null,
+      "hash": "abccd8a1a953fa99802a75754b77a86273b4ca77fa490b570da3bff82cd761b2",
+      "triage": "tlc_integer_limit"
+    },
+    {
       "apalache": "pass",
       "class": "disagree",
       "detail": "TLC pass but warpspec fail",
@@ -283,11 +535,29 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/b4dc6483a622",
+      "extract_error": null,
+      "hash": "b4dc6483a622e716078d3f765923e54c6a716e527951401d8e592b336fa7d857",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
       "dir": "bugs/b6ecd18fb48e",
       "extract_error": null,
       "hash": "b6ecd18fb48ee7afe92198bf6950f689ab052657cf632b99e2b859f94276ceb6",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 75 TLC can't handle a number this big.)",
+      "dir": "bugs/bb47cccfcd4a",
+      "extract_error": null,
+      "hash": "bb47cccfcd4ad1fa7f358831bbc5ff74d819e72949534592c96085ad3abd93b9",
+      "triage": "tlc_integer_limit"
     },
     {
       "apalache": "pass",
@@ -299,6 +569,33 @@
       "triage": "verdict"
     },
     {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/c128d6664aec",
+      "extract_error": null,
+      "hash": "c128d6664aecd2e4f03246d0d204938e19a22855a97fe4324f4fea432df879ab",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/c149c0606260",
+      "extract_error": null,
+      "hash": "c149c0606260b3009b3b57c2ccc7de89a9025aa6c5330f2fac49e76e2d41fdda",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/c14bbe8277f0",
+      "extract_error": null,
+      "hash": "c14bbe8277f0f8f94f25d4b5ac540e1fdb9532f58ee31aa6888ed04d956a8bf9",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
       "apalache": "pass",
       "class": "disagree",
       "detail": "TLC pass but warpspec fail",
@@ -306,6 +603,15 @@
       "extract_error": null,
       "hash": "c44575912ae7181038060e554e5f78e96573a7f4ba754ac2f930f7a77d77971f",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/c4eb51494eef",
+      "extract_error": null,
+      "hash": "c4eb51494eefa341dc20e555509ab32044d0db3e521f6eb58bc48be7839dac29",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "counterexample",
@@ -328,6 +634,24 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/d03ce7926add",
+      "extract_error": null,
+      "hash": "d03ce7926addea88f094d5a504976715d822fe825c4b42762e5c97c2384dbc28",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/d5a72c4fa70c",
+      "extract_error": null,
+      "hash": "d5a72c4fa70ca6da9dc70a8a38c2cb6f268e534d71536364e6be71cd66fb81a0",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
       "dir": "bugs/d6ea1bdcb1d6",
       "extract_error": null,
@@ -342,6 +666,15 @@
       "extract_error": null,
       "hash": "d7c9130372e394424373c93572a9e4a707096c795079025332bb6a3753f1a735",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/d8dcf32bd8c8",
+      "extract_error": null,
+      "hash": "d8dcf32bd8c837dd5617b2df21360254d5738acea816f66f38b28f79f928d4c9",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "pass",
@@ -362,6 +695,15 @@
       "triage": "verdict"
     },
     {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/da1cd3ea2288",
+      "extract_error": null,
+      "hash": "da1cd3ea2288e0c69c6bdba9a06a876308b8034f164ebb53ead74b0a23b1df82",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
       "apalache": "crashed",
       "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
@@ -369,6 +711,24 @@
       "extract_error": null,
       "hash": "e2b6da75314a478369e7b3deb2546482660041b2f750619f8918ae72a4f59575",
       "triage": "verdict"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/e8714be6cf80",
+      "extract_error": null,
+      "hash": "e8714be6cf805483ba883c14ad91ce911aa65f8804909ec457c2aea25f3a3b63",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/e8b3475124a4",
+      "extract_error": null,
+      "hash": "e8b3475124a4cbe0a216aa249303f34467bf05a7810febc425d06c0783aa386e",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "fail",
@@ -382,11 +742,38 @@
     {
       "apalache": "counterexample",
       "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/ecca5d9e02c8",
+      "extract_error": null,
+      "hash": "ecca5d9e02c87fa9ec227a549facb530686d2abbb16d31cab0fc2cb0b7f740a5",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
       "detail": "TLC counterexample but warpspec fail",
       "dir": "bugs/ef23ac0385fe",
       "extract_error": null,
       "hash": "ef23ac0385fed1b50b20198b1e70f5ffe52f88c5629d36b217d17641cb2ec2f3",
       "triage": "verdict"
+    },
+    {
+      "apalache": "fail",
+      "class": "disagree",
+      "detail": "TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/f38bd07f3e05",
+      "extract_error": null,
+      "hash": "f38bd07f3e05d07619b9818f90d369dab8e2c9379c28e731c4d8402f98cad144",
+      "triage": "tlc_rejects_false_property"
+    },
+    {
+      "apalache": "counterexample",
+      "class": "disagree",
+      "detail": "TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)",
+      "dir": "bugs/f55d4f38195c",
+      "extract_error": null,
+      "hash": "f55d4f38195ca88b30ac6fcdd728b472704374c9baa5d9f9aa1d58a08d58f746",
+      "triage": "tlc_rejects_false_property"
     },
     {
       "apalache": "counterexample",
@@ -407,13 +794,14 @@
       "triage": "verdict"
     }
   ],
-  "candidate_bugs": 45,
+  "candidate_bugs": 88,
   "checked": 4000,
   "corpus": "cpu-2026-12-02",
   "disagree": 274,
   "disagree_by_triage": {
     "tlc_integer_limit": 3,
-    "tlc_rejects_constant_false": 226,
+    "tlc_rejects_false_invariant": 186,
+    "tlc_rejects_false_property": 40,
     "verdict": 45
   },
   "entries": 4477,
