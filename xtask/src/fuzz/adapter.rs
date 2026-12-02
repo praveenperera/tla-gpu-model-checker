@@ -111,8 +111,10 @@ impl Outcome {
         out
     }
 
-    /// Parses warpspec's `--json` report, given its exit status
-    pub fn from_report(json: &str) -> Self {
+    /// Parses warpspec's `--json` report, given the status its process exited with (`None`
+    /// for a signal). warpspec exits with the code its report names, so a report from a
+    /// process that died or exited otherwise is not trusted
+    pub fn from_report(json: &str, status: Option<i32>) -> Self {
         let report: Report = match serde_json::from_str(json.trim()) {
             Ok(r) => r,
             Err(e) => {
@@ -122,6 +124,15 @@ impl Outcome {
                 };
             }
         };
+        if status != Some(i32::from(report.exit_code)) {
+            return Self::Fault {
+                kind: "process".into(),
+                message: format!(
+                    "warpspec's report says exit code {}, but it exited otherwise",
+                    report.exit_code
+                ),
+            };
+        }
         let error = report.error.unwrap_or_default();
         let message = || one_line(error.message.as_deref().unwrap_or(""));
         match report.result.as_str() {
@@ -348,9 +359,9 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
             seconds: opts.timeout.as_secs(),
         },
         Waited::Done(c) => {
-            let outcome = Outcome::from_report(&c.stdout);
+            let outcome = Outcome::from_report(&c.stdout, c.status.code());
             match (&outcome, c.status.code()) {
-                // a signal or a panic leaves no report
+                // a signal or a panic leaves no report, or one the exit status contradicts
                 (Outcome::Fault { .. }, code) => Outcome::Fault {
                     kind: "process".into(),
                     message: format!(
@@ -370,11 +381,11 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
 mod tests {
     use super::*;
 
+    const PASS_REPORT: &str = r#"{"result":"ok","exit_code":0,"stats":{"init":1,"distinct":7,"generated":12,"depth":3,"widest_level":2,"seconds":0.1,"distinct_per_s":1.0,"generated_per_s":1.0}}"#;
+
     #[test]
     fn pass_prints_tlc_statistics() {
-        let o = Outcome::from_report(
-            r#"{"result":"ok","exit_code":0,"stats":{"init":1,"distinct":7,"generated":12,"depth":3,"widest_level":2,"seconds":0.1,"distinct_per_s":1.0,"generated_per_s":1.0}}"#,
-        );
+        let o = Outcome::from_report(PASS_REPORT, Some(0));
         assert_eq!(
             o,
             Outcome::Passed {
@@ -390,9 +401,23 @@ mod tests {
     }
 
     #[test]
+    fn a_report_the_exit_status_contradicts_is_a_fault() {
+        // killed by a signal after printing a complete report
+        for status in [None, Some(12)] {
+            let o = Outcome::from_report(PASS_REPORT, status);
+            assert!(
+                matches!(&o, Outcome::Fault { kind, .. } if kind == "process"),
+                "{o:?}"
+            );
+            assert_eq!(o.exit_code(), EXIT_FAULT);
+        }
+    }
+
+    #[test]
     fn refusals_round_trip_through_the_tag_line() {
         let o = Outcome::from_report(
             r#"{"result":"stopped","exit_code":1,"error":{"kind":"generation","message":"unsupported:\n  RandomElement","hint":null}}"#,
+            Some(1),
         );
         assert_eq!(o.exit_code(), EXIT_REFUSED);
         let diagnostic = format!("warpspec exited with status 1\n{}", o.render());
@@ -409,6 +434,7 @@ mod tests {
     fn temporal_violation_is_tlc_liveness() {
         let o = Outcome::from_report(
             r#"{"result":"violation","exit_code":13,"violation":{"kind":"temporal","property":"Liveness","lasso":null}}"#,
+            Some(13),
         );
         assert_eq!(o.exit_code(), 13);
     }

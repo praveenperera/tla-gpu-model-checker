@@ -53,7 +53,7 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | temporal property violated | 13 | `counterexample` |
 | evaluation error, including `encoding_overflow` | 75 or 76 | `fail` (spec_eval) |
 | refused: generation error, full table | 1 | `crash`: never compared |
-| warpspec fault: build failure, runner crash, unreadable output | 3 | `crash`: never compared |
+| warpspec fault: build failure, runner crash, unreadable output, or an exit status other than the one its report names (such as a signal after a complete report) | 3 | `crash`: never compared |
 | ran past the adapter's limit | 4 | `crash`: never compared |
 
 warpspec reports an evaluation error in an action and a successor value outside its state encoding under the same `encoding_overflow` kind, and FuzzTLA records no failure detail for a generic checker. The adapter therefore passes both on as an evaluation error, as warpspec's own exit status does. When TLC errors too, the entry counts as `agree`. When TLC passes or finds a violation, it lands in `disagree`, where reproducing it tells an encoding limit (a fail-closed stop) from a wrong error.
@@ -66,9 +66,9 @@ FuzzTLA treats an exit status outside TLC's table as a crash and leaves that ent
 
 | Class | Meaning |
 |---|---|
-| `agree` | Same verdict as TLC; when both pass, also the same number of distinct states |
+| `agree` | Same verdict as TLC; when both fail, the same kind of failure (a rejected spec, codes 150 and 151, or a failed evaluation, codes 75 to 77); when both pass, the same number of distinct states |
 | `refused/unsupported`, `refused/capacity` | warpspec declined the module. A documented limit, not agreement |
-| `disagree` | Different verdict, or both pass with different distinct-state counts. A bug in warpspec, or a TLC quirk to triage |
+| `disagree` | Different verdict, failures of different kinds, or both pass with different distinct-state counts. A bug in warpspec, or a TLC quirk to triage |
 | `fault` | warpspec itself failed: a build error, a runner crash, or output the adapter could not read. A bug in warpspec |
 | `timeout` | The check ran past the adapter's limit |
 | `tlc_inconclusive` | warpspec answered but TLC crashed or timed out, so there is nothing to compare against |
@@ -78,12 +78,13 @@ Each `disagree` entry also gets a triage label, which keeps it in `disagree` but
 
 | Triage | Meaning |
 |---|---|
-| `tlc_rejects_constant_false` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE", or the same for `Prop`) instead of reporting a violation, and warpspec reports the violation every behaviour has. TLC's behaviour, not a warpspec bug |
+| `tlc_rejects_constant_false` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE", the same for `Prop`, or "The spec is trivially false because FALSE is false." for a property that reduces to FALSE) instead of reporting a violation, and warpspec reports the violation every behaviour has. TLC's behaviour, not a warpspec bug |
 | `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit) where warpspec's wider integers carry on. TLC's behaviour |
 | `verdict` | Any other verdict mismatch: a candidate bug |
 | `state_count` | Both pass with different distinct-state counts: a candidate bug |
+| `failure_kind` | Both fail, but one rejected the spec before the search where the other's evaluation failed: a candidate bug |
 
-The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict and the distinct counts), and, for each candidate bug (a `verdict` or `state_count` disagreement, or a `fault`), the extracted module and cfg under `bugs/<hash prefix>/`. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
+The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict and the distinct counts), and, for each candidate bug (a `verdict`, `state_count` or `failure_kind` disagreement, or a `fault`), the extracted module and cfg under `bugs/<hash prefix>/`. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
 
 ## Results
 

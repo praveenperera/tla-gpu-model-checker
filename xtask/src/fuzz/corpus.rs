@@ -57,6 +57,27 @@ pub struct Metrics {
     pub distinct_states: Option<u64>,
 }
 
+/// Why a checker failed, in the groups TLC's exit codes name
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Failure {
+    /// The spec or cfg was rejected before any state was explored (150, 151)
+    Rejected,
+    /// An expression failed to evaluate during the search (75 to 77)
+    Evaluation,
+    /// Any other code, or none
+    Other,
+}
+
+impl Failure {
+    pub fn of(code: Option<i64>) -> Self {
+        match code {
+            Some(150 | 151) => Self::Rejected,
+            Some(75..=77) => Self::Evaluation,
+            _ => Self::Other,
+        }
+    }
+}
+
 impl StageRecord {
     /// The failure code and detail, such as `150 The property of Prop is equal to FALSE`
     pub fn says(&self) -> String {
@@ -104,7 +125,8 @@ pub enum Class {
     /// warpspec has no record: the parser rejected the entry, it matched a known-defect
     /// signature, or the run stopped before warpspec checked it
     Unchecked,
-    /// Same verdict, and for two completed searches the same distinct-state count
+    /// Same verdict, for two failures the same kind of failure, and for two completed
+    /// searches the same distinct-state count
     Agree,
     /// warpspec declined the entry; never counted as agreement
     Refused(Refusal),
@@ -129,6 +151,13 @@ pub enum Mismatch {
     StateCount {
         tlc: u64,
         warpspec: u64,
+    },
+    /// Both failed, for different reasons: one rejected the spec where the other's
+    /// evaluation failed
+    Failure {
+        tlc: Failure,
+        warpspec: Failure,
+        tlc_says: String,
     },
 }
 
@@ -170,13 +199,18 @@ impl Mismatch {
     pub fn triage(&self) -> &'static str {
         match self {
             Self::StateCount { .. } => "state_count",
+            Self::Failure { .. } => "failure_kind",
             // TLC refuses a constant-level FALSE invariant or property (code 150) instead of
-            // reporting the violation every behaviour has
+            // reporting the violation every behaviour has; a property it reduces to FALSE
+            // reads "The spec is trivially false because FALSE is false."
             Self::Verdict {
                 tlc: Verdict::Fail,
                 warpspec: Verdict::Counterexample,
                 tlc_says,
-            } if tlc_says.starts_with("150 ") && tlc_says.ends_with("is equal to FALSE") => {
+            } if tlc_says.starts_with("150 ")
+                && (tlc_says.ends_with("is equal to FALSE")
+                    || tlc_says.ends_with("is trivially false because FALSE is false.")) =>
+            {
                 "tlc_rejects_constant_false"
             }
             // TLC's integers are 32-bit; warpspec's are wider
@@ -212,6 +246,14 @@ impl fmt::Display for Mismatch {
             Self::StateCount { tlc, warpspec } => {
                 write!(f, "TLC found {tlc} distinct states but warpspec {warpspec}")
             }
+            Self::Failure {
+                tlc,
+                warpspec,
+                tlc_says,
+            } => write!(
+                f,
+                "TLC failed ({tlc:?}) but warpspec failed ({warpspec:?}) (TLC: {tlc_says})"
+            ),
         }
     }
 }
@@ -244,6 +286,16 @@ pub fn classify(e: &Entry) -> Class {
             warpspec: w.verdict,
             tlc_says: t.says(),
         });
+    }
+    if t.verdict == Verdict::Fail {
+        let (tlc, warpspec) = (Failure::of(t.code), Failure::of(w.code));
+        if tlc != warpspec {
+            return Class::Disagree(Mismatch::Failure {
+                tlc,
+                warpspec,
+                tlc_says: t.says(),
+            });
+        }
     }
     match (t.complete_distinct(), w.complete_distinct()) {
         (Some(tlc), Some(warpspec)) if t.verdict == Verdict::Pass && tlc != warpspec => {
@@ -649,6 +701,20 @@ mod tests {
                 tlc_says: String::new(),
             })
         );
+        // two failures agree only when they are the same kind
+        let fail = |code| StageRecord {
+            code: Some(code),
+            ..record(Verdict::Fail, None)
+        };
+        assert_eq!(classify(&entry(fail(75), fail(76), None)), Class::Agree);
+        assert_eq!(
+            classify(&entry(fail(150), fail(75), None)),
+            Class::Disagree(Mismatch::Failure {
+                tlc: Failure::Rejected,
+                warpspec: Failure::Evaluation,
+                tlc_says: "150".into(),
+            })
+        );
         // a refusal next to a TLC pass is still a refusal, never agreement
         let refused = "warpspec exited with status 1\nwarpspec-fuzz: refused unsupported: labels\n";
         assert_eq!(
@@ -682,6 +748,12 @@ mod tests {
         });
         assert_eq!(constant_false.triage(), "tlc_rejects_constant_false");
         assert!(!constant_false.is_bug());
+        let reduced = Class::Disagree(Mismatch::Verdict {
+            tlc: Verdict::Fail,
+            warpspec: Verdict::Counterexample,
+            tlc_says: "150 The spec is trivially false because FALSE is false.".into(),
+        });
+        assert_eq!(reduced.triage(), "tlc_rejects_constant_false");
         // the same TLC failure against a warpspec pass is a candidate bug
         let pass = Class::Disagree(Mismatch::Verdict {
             tlc: Verdict::Fail,
