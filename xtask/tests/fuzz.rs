@@ -149,12 +149,18 @@ fn adapter_gives_tlc_verdicts() {
     );
     assert_eq!(encoding.exit_code(), adapter::EXIT_ENCODING);
 
-    // TLC finds Inv violated in the initial state, whose value warpspec's encoding excludes
+    // TLC finds Inv violated in the initial state; warpspec once tightened x's range to Inv's
+    // bound and stopped on Init's own value (fuzz finding F1), which the adapter files as an
+    // encoding stop
     let init = check("specs", "InitFit");
-    assert!(
-        matches!(&init, Outcome::EncodingStop { message } if message.contains("initial value 5")),
-        "{init:?}"
+    assert_eq!(
+        init,
+        Outcome::Counterexample {
+            exit: TlcViolation::Safety,
+            what: "Inv".into()
+        }
     );
+    assert_eq!(init.exit_code(), 12);
 
     // a module FuzzTLA generated, on which TLC found 15 generated and 7 distinct states
     let archive = tempfile::tempdir().unwrap();

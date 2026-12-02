@@ -1,7 +1,7 @@
 ---- MODULE InitFit ----
-\* warpspec tightens x's range to 0..1 from Inv, so Init's own value falls outside the
-\* encoding and generation stops. TLC reports Inv violated in the initial state (exit 12).
-\* The stop must be an encoding stop, a candidate bug, never a refusal
+\* TLC reports Inv violated in the initial state (exit 12). warpspec used to tighten x's
+\* range to 0..1 from Inv, so Init's own value fell outside the encoding and generation
+\* stopped (fuzz finding F1); it must report the violation TLC does
 EXTENDS Naturals
 VARIABLE x
 Init == x = 5
