@@ -1,0 +1,46 @@
+hash	triage	removed	tlc	tlc_code	warpspec	class	recheck_triage
+0031104d0a5d	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=6	agree	
+02ff8c16bad9	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	encoding: Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.	disagree	encoding_stop
+08b80e1e5c26	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+3719921d2c01	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+386d7b52f093	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+3a270632713f	tlc_rejects_false_property	every PROPERTY	counterexample	12	counterexample exit=12 Inv	agree	
+407cfdc28f0a	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	encoding: Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.	disagree	encoding_stop
+418789c15506	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+41a4ed67ee18	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+46b6e1b1d5ab	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+4ab190366a91	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=6	agree	
+58bc5b7c6b32	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=6	agree	
+62843441dcd1	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+648574dd0765	tlc_rejects_false_property	every PROPERTY	counterexample	12	counterexample exit=12 Inv	agree	
+6553d7bc0582	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=6	agree	
+68c0e03c90ac	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+731df8da7bec	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=6	agree	
+7bb8d7e1e860	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=8	agree	
+8aad0e3c1a7c	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+8ac699b18462	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+8b7de98284f0	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+93b159a55657	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+974d3cf6dbaf	tlc_rejects_false_invariant	INVARIANT Inv	counterexample	13	counterexample exit=13 Prop	agree	
+9a09032f3d4c	tlc_rejects_false_property	every PROPERTY	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+9bf0a8bee011	tlc_rejects_false_invariant	INVARIANT Inv	counterexample	13	counterexample exit=13 Prop	agree	
+9ee8e3e04505	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=7	agree	
+a012b8db1b34	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+ab922a9246d0	tlc_rejects_false_property	every PROPERTY	pass	0	pass distinct=6	agree	
+b4dc6483a622	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=7	agree	
+c128d6664aec	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+c149c0606260	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=7	agree	
+c14bbe8277f0	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+c4eb51494eef	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=11	agree	
+d03ce7926add	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	encoding: Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.	disagree	encoding_stop
+d5a72c4fa70c	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+d8dcf32bd8c8	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+da1cd3ea2288	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=6	agree	
+e33a94c2bfa4	tlc_rejects_false_invariant	INVARIANT Inv	counterexample	13	counterexample exit=13 Prop	agree	
+e8714be6cf80	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+e8b3475124a4	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+ecca5d9e02c8	tlc_rejects_false_property	PROPERTY Prop	pass	0	pass distinct=8	agree	
+f38bd07f3e05	tlc_rejects_false_property	PROPERTY Prop	counterexample	12	counterexample exit=12 Inv	agree	
+f55d4f38195c	tlc_rejects_false_property	PROPERTY Prop	fail	75	error exit=76 Error: Evaluating invariant Inv failed.	agree	
+fef9d5980ca9	tlc_rejects_false_invariant	INVARIANT Inv	pass	0	pass distinct=12	agree	
+ffff3f9ea5b5	tlc_rejects_false_invariant	INVARIANT Inv	pass	0	pass distinct=1	agree	

@@ -1,5 +1,7 @@
 # FuzzTLA campaign cpu-2026-12-02
 
+> Superseded by [cpu-2026-12-02-v2](../cpu-2026-12-02-v2/README.md). That campaign reran the same seed with an adapter that keeps encoding stops out of agreement and does not file an initial value outside the encoding as a refusal. The regress candidates moved there.
+
 This is the first differential campaign of warpspec against TLC on modules FuzzTLA generated. It ran on the CPU. See [docs/fuzzing.md](../../../docs/fuzzing.md) for how the campaign runs and how entries are classified.
 
 ## Setup
@@ -35,7 +37,7 @@ Refusals never count as agreement. Of the 1,903 refusals, TLC itself failed on 1
 
 ## Findings
 
-All 48 confirmed bugs reproduce outside FuzzTLA: TLC 2026.11.28 (rev 40a7882, `tools/tla2tools.jar -deadlock`) against the adapter. Each falls into one of the families below. Each family has a minimal module and cfg in `regress-candidates/` whose TLC result is the expected one. warpspec currently disagrees on all of them, so they are regress candidates that are expected to fail until `gen/` is fixed. They are not in `specs/regress/`.
+All 48 confirmed bugs reproduce outside FuzzTLA: TLC 2026.11.28 (rev 40a7882, `tools/tla2tools.jar -deadlock`) against the adapter. Each falls into one of the families below. Each family has a minimal module and cfg in [`../cpu-2026-12-02-v2/regress-candidates/`](../cpu-2026-12-02-v2/regress-candidates/) whose TLC result is the expected one. warpspec currently disagrees on all of them, so they are regress candidates that are expected to fail until `gen/` is fixed. They are not in `specs/regress/`.
 
 | Family | Entries | Severity | What happens | Regress candidate | TLC | warpspec |
 |---|---:|---|---|---|---|---|

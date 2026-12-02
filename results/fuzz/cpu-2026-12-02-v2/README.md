@@ -1,0 +1,119 @@
+# FuzzTLA campaign cpu-2026-12-02-v2
+
+This campaign reruns the first differential campaign ([cpu-2026-12-02](../cpu-2026-12-02/README.md)) with the current adapter. It uses the same seed and size on the CPU. The adapter now keeps encoding stops and unverified verdicts out of agreement. It also treats an initial value outside the encoding as an encoding stop rather than a refusal. See [docs/fuzzing.md](../../../docs/fuzzing.md) for how the campaign runs and how entries are classified.
+
+## Setup
+
+- **FuzzTLA:** `5d81e3edd4fe0085f2c4db34809f1b73ae91d77c`, `--how=pbt`.
+- **Run:** seed 20261202, 4,000 entries, generation size 500. Labels are excluded from generation (F2).
+- **Checkers:** TLC, Apalache and warpspec (the generic checker). warpspec ran through `cargo xtask fuzz adapter`: `warpspec check --cpu --threads 1`, a 240 s limit and 3 workers.
+- **warpspec build:** a release build of commit `2d08452`, which is master `8d28b08` plus `xtask/` and docs only. `fuzz init` pinned the build in `cpu-2026-12-02-v2-bin/`, and the rechecks used the same binary. `fuzz report` ran with `4c515ca`, which reads the adapter's older `refused unsupported: initial value … does not fit …` tags as encoding stops.
+- **Duration:** 2 h 13 min wall-clock in two runs:
+  - 3:20 to 3:51 PM CT with `--max-cpus 10`;
+  - 3:59 to 5:40 PM CT with `--max-cpus 6 --continue`.
+
+  The first run stopped after about 750 checked entries. Other jobs had the machine's load average above 120, and a TLC worker JVM missed FuzzTLA's 30 s startup deadline, which aborts the whole workflow. The second run raised the parser, TLC and Apalache stage limits from 30 s to 120 s, since a stage's `timeout_sec` is also its worker's startup deadline. Because the corpus was continued, FuzzTLA marks it not reproducible.
+
+## Results
+
+| | Entries |
+|---|---:|
+| Entries in the corpus (generated plus FuzzTLA's known-defect copies) | 4,477 |
+| Checked by warpspec | 4,000 |
+| `agree` | 1,777 |
+| `refused/unsupported` | 1,849 |
+| `encoding_unconfirmed` (TLC fails, and warpspec stops on its encoding before confirming it) | 37 |
+| `settled` (TLC rejects a FALSE invariant, and Apalache confirms warpspec's counterexample) | 181 |
+| `disagree`, all candidates | 145 |
+| of the candidates, confirmed warpspec bugs | 98 |
+| of the candidates, evaluation order (F4, both answers real) | 2 |
+| of the candidates, agreeing once TLC's rejected FALSE invariant or property is removed | 42 |
+| of the candidates, unverified (TLC's integers overflow, so there is no oracle) | 3 |
+| `timeout` (240 s) | 0 |
+| `tlc_inconclusive` (TLC crashed) | 11 |
+| `fault` | 0 |
+| `unchecked` (rejected by FuzzTLA's parser or matched a known-defect signature) | 477 |
+
+Refusals never count as agreement. TLC's verdicts on the 1,849 refusals:
+
+| TLC verdict | Refusals |
+|---|---:|
+| failed (FuzzTLA's generator often produces modules that error) | 1,599 |
+| passed | 88 |
+| found a counterexample | 112 |
+| crashed | 50 |
+
+**Agreement rate.** The denominator is the entries where TLC gave a verdict and warpspec answered without refusing. That is 1,911 entries: `agree`, `encoding_unconfirmed`, and the 97 `encoding_stop` and `verdict` candidates.
+
+| Outcome | Entries | Share of 1,911 |
+|---|---:|---:|
+| agree | 1,777 | 93.0% |
+| confirmed warpspec bugs | 95 | 5.0% |
+| `encoding_unconfirmed` | 37 | 1.9% |
+| F4 | 2 | 0.1% |
+
+The other 3 confirmed bugs surfaced only when entries TLC gave no verdict on were rechecked, so they are outside this denominator. The `settled` entries, the 45 rechecked entries and the 3 integer-limit entries are left out because TLC gave no verdict on them.
+
+The output files:
+
+- `summary.json`: the counts, the verdict pairs and the commonest refusal messages.
+- `entries.tsv`: one row per entry.
+- `bugs/<hash12>/`: each candidate's extracted module and cfg.
+- `families.tsv`: maps each candidate to its family below or to its recheck outcome.
+- `recheck.tsv`: the TLC and adapter results for the 45 `tlc_rejects_false_property` and `tlc_rejects_false_invariant` rechecks.
+
+## Findings
+
+All 98 confirmed bugs fall into the families below. For the 53 F1-at-Init entries, TLC's verdict is FuzzTLA's record: a counterexample found in the initial-state phase in every one. The cause was checked outside FuzzTLA with the pinned build: with the `INVARIANT` line removed, none of the 53 stops on an initial value. The other families' entries are the same modules that the first campaign reproduced against TLC 2026.11.28 (rev 40a7882, `tools/tla2tools.jar -deadlock`).
+
+Each family has a minimal module and cfg in `regress-candidates/` whose TLC result is the expected one. All ten were rerun against TLC and the pinned warpspec build, and warpspec disagrees on every one. They are regress candidates, expected to fail until `gen/` is fixed, and are not in `specs/regress/`.
+
+| Family | Entries | Severity | What happens | Regress candidate | TLC | warpspec |
+|---|---:|---|---|---|---|---|
+| F5: CHOOSE with no witness | 6 | Soundness: a missed error | `CHOOSE x \in S : P` where no element satisfies `P` evaluates to some value instead of failing. In an invariant this gives a pass. In an `\E` domain the action fires. In other entries the invented value produces a spurious violation | `FuzzChooseNone`, `FuzzChooseNoneNext` | 76, 75 | pass |
+| F7: error in an empty `\E` domain | 2 | Soundness: a missed error | An evaluation error while computing an action's `\E` domain is lost when the domain comes out empty. Examples are `{e} \ {e}`, `{q \in S : FALSE}`, and a `CASE` with no true arm giving a set. A non-empty domain, or the same expression in an invariant, errors correctly | `FuzzEmptyDomainError` | 75 | pass |
+| F8: error inside `ENABLED` | 1 | Soundness: a wrong verdict | An evaluation error inside `ENABLED e` in an invariant becomes a violation, and `~ENABLED e` also gives a violation. The same expression without `ENABLED` gives 76 | `FuzzEnabledError` | 75 | violation (12) |
+| F1: invariant-tightened range | 71 | Wrong verdict, fail-closed | Integer ranges are tightened from invariant bounds (docs/architecture.md). A state that violates `Inv == x < 2` then falls outside the encoding. In 18 entries the violating state is a successor, and the check stops with `encoding_overflow`. In 53 entries (`F1-init`) it is an initial state, and generation stops with `initial value N does not fit Int { … }`. The first campaign filed those 53 as refusals | `FuzzInvRange`, `FuzzInvRangeInit` | 12 | error 75, stopped 1 |
+| F3: value shape grows or shrinks after Init | 18 | Spurious stop, fail-closed | With no TypeOK, a variable's tuple length or function domain comes from Init alone. A tuple of another length, or a function with another domain, built by Next is then an `encoding_overflow`. Eleven entries are tuples, and seven are functions or records holding them | `FuzzTupleGrow`, `FuzzFnDomainGrow` | pass | error 75 |
+| F4: evaluation order | 2 | Low: both answers are real | One reachable state errors, and another violates `Inv`. TLC reports the error it reaches first, and warpspec reports the violation | `FuzzEvalOrder` | 75 | violation (12) |
+| F2: parameterized labels | (excluded) | Refusal | `lbl(q) :: e` fails to parse (``expected `)` ``). The campaign sets the generator to ignore labels | `FuzzParamLabel` | pass | stopped, generation |
+
+F1 and F3 never turn a violation or an error into a pass, because warpspec still exits non-zero. F5, F7 and F8 are the families that can report a pass or a violation that TLC does not.
+
+## Disagreements TLC gives no verdict on
+
+- **`tlc_rejects_false_invariant`, 186 entries:**
+  - TLC exits 150 on an invariant that is constantly FALSE, and warpspec reports a counterexample.
+  - In 181, Apalache also found a counterexample, so `fuzz report` settles them.
+  - The other 5 had no Apalache verdict and were rechecked with the `INVARIANT` line removed. TLC reached at least one state in all 5, so warpspec's counterexample was right. All 5 agree.
+- **`tlc_rejects_false_property`, 40 entries, rechecked:**
+  - TLC exits 150 on a property that is constantly FALSE, so it gives no verdict on `Inv`. Each was rechecked with the `PROPERTY` line removed.
+  - 37 agree: 13 pass, 14 report the same violation, and 10 report an evaluation error.
+  - The other 3 are confirmed bugs: 02ff8c16bad9 (F1), and 407cfdc28f0a and d03ce7926add (F3).
+- **`tlc_integer_limit`, 3 entries, unverified:**
+  - TLC's 32-bit integers overflow (its command line exits 255), and warpspec's wider integers carry on.
+  - warpspec reports `Inv` violated on a3ec2580e885 and bb47cccfcd4a, and a pass on abccd8a1a953.
+  - These are large generated modules with no oracle, and they were not checked by hand.
+
+## Changes from the first campaign
+
+The two corpora share 4,473 of their 4,477 entry hashes.
+
+- **53 refusals became F1-init bugs:**
+  - The first campaign filed `initial value N does not fit …` as an unsupported refusal, so these entries never reached the candidates.
+  - TLC finds a counterexample in the initial state of every one.
+  - This accounts for the drop in refusals from 1,903 to 1,849 and in refusals with a TLC counterexample from 166 to 112.
+- **36 entries moved from `agree` to `encoding_unconfirmed`:**
+  - TLC reports an evaluation error, and warpspec stops on its encoding first.
+  - Both exit non-zero, but warpspec has not shown the same failure, so the entry is no longer agreement. This accounts for most of the drop in `agree` from 1,811 to 1,777.
+  - In 26 of the 37 unconfirmed entries, Apalache passes.
+- **Disagreements TLC gives no verdict on are separate:** the 181 settled entries are no longer counted as disagreements. The first campaign's 274 disagreements included 186 entries TLC gave no verdict on.
+- **No timeouts:** the first campaign's three 240 s timeouts finished this time. Two agree, and one is `encoding_unconfirmed`. Why they finished is not confirmed: the warpspec build and the machine load both differ.
+- **4 entries differ:**
+  - Four hashes in each corpus are missing from the other, even though the seed is the same. The cause is not investigated.
+  - One of the first campaign's four was an F3 candidate (9aa8c1e25a16). The four that are new in this campaign all agree.
+
+## Other observations
+
+- **Refusals:** compile-time evaluation errors become refusals rather than verdicts. The commonest refusal messages are untyped variables whose Init fails to enumerate (358 `CHOOSE` with no witness and 348 evaluation errors). Next come 207 variables with no type source, 153 `CHOOSE` with no witness, and 130 `Init raises a check that may fail`. TLC reports most of these as errors (exit 75 to 77), so warpspec could give them a verdict instead of refusing.
+- **Error-path exit codes:** TLC's command line exits 255 on a division by zero, while FuzzTLA records TLC's in-process code 75 (the adapter follows FuzzTLA). An invariant that errors in an initial state gives TLC 75 but warpspec 76. Both are the same failure kind, so the comparison is unaffected.

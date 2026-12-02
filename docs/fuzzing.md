@@ -104,8 +104,24 @@ The report writes `summary.json` (counts, refusals by TLC's verdict, the commone
 
 The results of each campaign are in `results/fuzz/<corpus>/`.
 
-| Campaign | Checked | Agree | Refused | Disagree | Candidates | Confirmed bugs | Fault | Timeout |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|
-| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) | 4,000 | 1,811 | 1,903 | 274 | 88 | 48 | 0 | 3 |
+| Campaign | Checked | Agree | Refused | Encoding unconfirmed | Settled | Candidates | Confirmed bugs | Fault | Timeout |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| [cpu-2026-12-02-v2](../results/fuzz/cpu-2026-12-02-v2/README.md) | 4,000 | 1,777 | 1,849 | 37 | 181 | 145 | 98 | 0 | 0 |
+| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) (superseded) | 4,000 | 1,811 | 1,903 | (in agree) | 186 | 88 | 48 | 0 | 3 |
 
-Of the first campaign's 88 candidates, 37 agree once TLC's rejected FALSE property is removed and 3 have no TLC verdict (an integer overflow). The 48 confirmed bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02/regress-candidates/`. Three of the families are soundness bugs, where warpspec reports a pass or a violation that TLC does not: a `CHOOSE` with no witness, an evaluation error inside an empty `\E` domain, and an evaluation error inside `ENABLED`.
+The second campaign reran the first one's seed with the current adapter. Its 145 candidates break down as follows:
+
+- 98 confirmed bugs;
+- 42 that agree once TLC's rejected FALSE invariant or property is removed;
+- 2 where both answers are real (evaluation order);
+- 3 with no TLC verdict (an integer overflow).
+
+Of the 1,911 entries where TLC gave a verdict and warpspec answered, 93.0% agree and 5.0% are confirmed bugs.
+
+The bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02-v2/regress-candidates/`. The largest is an integer range tightened from an invariant bound that excludes the violating state (71 entries). In 53 of them that state is the initial one, which the first campaign filed as a refusal.
+
+Three of the families are soundness bugs, where warpspec reports a pass or a violation that TLC does not:
+
+- a `CHOOSE` with no witness;
+- an evaluation error inside an empty `\E` domain;
+- an evaluation error inside `ENABLED`.
