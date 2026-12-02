@@ -199,20 +199,20 @@ impl Mismatch {
     pub fn triage(&self) -> &'static str {
         match self {
             Self::StateCount { .. } => "state_count",
-            Self::Failure { .. } => "failure_kind",
-            // TLC refuses a constant-level FALSE invariant or property (code 150) instead of
-            // reporting the violation every behaviour has; a property it reduces to FALSE
-            // reads "The spec is trivially false because FALSE is false."
+            // TLC refuses a constant-level FALSE invariant or property before the search,
+            // where warpspec reports the violation every behaviour has, or an evaluation
+            // error the search reaches first
             Self::Verdict {
                 tlc: Verdict::Fail,
                 warpspec: Verdict::Counterexample,
                 tlc_says,
-            } if tlc_says.starts_with("150 ")
-                && (tlc_says.ends_with("is equal to FALSE")
-                    || tlc_says.ends_with("is trivially false because FALSE is false.")) =>
-            {
-                "tlc_rejects_constant_false"
             }
+            | Self::Failure {
+                tlc: Failure::Rejected,
+                warpspec: Failure::Evaluation,
+                tlc_says,
+            } if rejects_constant_false(tlc_says) => "tlc_rejects_constant_false",
+            Self::Failure { .. } => "failure_kind",
             // TLC's integers are 32-bit; warpspec's are wider
             Self::Verdict {
                 tlc: Verdict::Fail,
@@ -227,6 +227,14 @@ impl Mismatch {
     pub fn is_tlc_side(&self) -> bool {
         self.triage().starts_with("tlc_")
     }
+}
+
+/// TLC's code 150 for an invariant or property that is constantly FALSE; one it reduces to
+/// FALSE reads "The spec is trivially false because FALSE is false."
+fn rejects_constant_false(tlc_says: &str) -> bool {
+    tlc_says.starts_with("150 ")
+        && (tlc_says.ends_with("is equal to FALSE")
+            || tlc_says.ends_with("is trivially false because FALSE is false."))
 }
 
 impl fmt::Display for Mismatch {
@@ -621,6 +629,12 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
 
     fs::create_dir_all(out)?;
     util::write_lines(&out.join("entries.tsv"), &rows)?;
+    // an entry a newer triage no longer counts as a bug must not keep its old extract
+    let bugs_dir = out.join("bugs");
+    if bugs_dir.exists() {
+        fs::remove_dir_all(&bugs_dir)
+            .wrap_err_with(|| format!("clear {}", bugs_dir.display()))?;
+    }
     let bug_list: Vec<_> = bugs
         .iter()
         .map(|(e, class)| {
@@ -754,6 +768,14 @@ mod tests {
             tlc_says: "150 The spec is trivially false because FALSE is false.".into(),
         });
         assert_eq!(reduced.triage(), "tlc_rejects_constant_false");
+        // TLC rejects the FALSE property before the search reaches warpspec's error
+        let first = Class::Disagree(Mismatch::Failure {
+            tlc: Failure::Rejected,
+            warpspec: Failure::Evaluation,
+            tlc_says: "150 The property of Prop is equal to FALSE".into(),
+        });
+        assert_eq!(first.triage(), "tlc_rejects_constant_false");
+        assert!(!first.is_bug());
         // the same TLC failure against a warpspec pass is a candidate bug
         let pass = Class::Disagree(Mismatch::Verdict {
             tlc: Verdict::Fail,

@@ -78,13 +78,13 @@ Each `disagree` entry also gets a triage label, which keeps it in `disagree` but
 
 | Triage | Meaning |
 |---|---|
-| `tlc_rejects_constant_false` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE", the same for `Prop`, or "The spec is trivially false because FALSE is false." for a property that reduces to FALSE) instead of reporting a violation, and warpspec reports the violation every behaviour has. TLC's behaviour, not a warpspec bug |
+| `tlc_rejects_constant_false` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE", the same for `Prop`, or "The spec is trivially false because FALSE is false." for a property that reduces to FALSE) before the search, and warpspec reports the violation every behaviour has, or an evaluation error its search reaches first (TLC reports the same error once the property is removed). TLC's behaviour, not a warpspec bug |
 | `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit) where warpspec's wider integers carry on. TLC's behaviour |
 | `verdict` | Any other verdict mismatch: a candidate bug |
 | `state_count` | Both pass with different distinct-state counts: a candidate bug |
 | `failure_kind` | Both fail, but one rejected the spec before the search where the other's evaluation failed: a candidate bug |
 
-The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict and the distinct counts), and, for each candidate bug (a `verdict`, `state_count` or `failure_kind` disagreement, or a `fault`), the extracted module and cfg under `bugs/<hash prefix>/`. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
+The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict and the distinct counts), and, for each candidate bug (a `verdict`, `state_count` or `failure_kind` disagreement, or a `fault`), the extracted module and cfg under `bugs/<hash prefix>/`, a directory each run rebuilds. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
 
 ## Results
 
