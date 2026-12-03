@@ -158,9 +158,8 @@ pub struct ModelAbiMeta {
     /// The cfg's CHECK_DEADLOCK
     pub check_deadlock: bool,
     /// Whether the model reduces by SYMMETRY, through `canonicalize` or `fingerprint` or by
-    /// emitting orbit representatives. The runner refuses a library's liveness checks with it,
-    /// since a cycle through symmetric states need not be a cycle of any behavior; only the
-    /// generated runner checks them, as TLC does
+    /// emitting orbit representatives. The runner refuses a library's temporal PROPERTIES with
+    /// it; only a generated model's are checked, over every state
     pub has_symmetry: bool,
     /// Whether the model fingerprints a VIEW through `fingerprint`; describes the model, and
     /// the runner does not read it
@@ -485,6 +484,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         name,
         code,
         check_deadlock: m.check_deadlock,
+        symmetry: m.has_symmetry,
         init_generated: m.init_generated,
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
@@ -494,7 +494,8 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         live,
     }));
 
-    // only the generated runner checks these, keeping TLC's edges between orbits
+    // the generated runner checks these over every state (`liveness.rs`), a path no library
+    // has been tested on
     ensure!(!(m.has_symmetry && !meta.live.checks.is_empty()), "temporal PROPERTIES under SYMMETRY are not supported (the quotient graph's cycles are not behaviors)");
 
     let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };

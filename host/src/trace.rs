@@ -517,17 +517,6 @@ fn slot_between<P: Spec>(from: &P::St, to: &P::St) -> Option<u32> {
     slot
 }
 
-/// The first slot whose successor of `from` has fingerprint `fp`, and that successor
-fn successor_with<P: Spec>(from: &P::St, fp: u64) -> Option<(u32, P::St)> {
-    let mut found = None;
-    P::traced_successors(from, &mut |k, t| {
-        if found.is_none() && P::fingerprint(t) == fp {
-            found = Some((k, *t));
-        }
-    });
-    found
-}
-
 /// The values of every variable of `s`, by name
 fn vars_json<P: Spec>(s: &P::St) -> Result<(Value, Value)> {
     let (mut vars, mut tla) = (Map::new(), Map::new());
@@ -636,29 +625,6 @@ impl<St: AsRef<[u64]>> Lasso<St> {
         Ok(Self { stem, cycle })
     }
 
-    /// The behavior this lasso of graph states stands for. The graph keeps one state per
-    /// fingerprint, which under SYMMETRY stands for its whole orbit, so consecutive states
-    /// need not be steps of Next; as TLC rebuilds its trace, each state after the initial one
-    /// becomes the first successor of the state before it with its fingerprint. The cycle
-    /// then closes on a state with its first state's fingerprint, which `render_lasso` names
-    pub fn behavior<P: Spec<St = St>>(&self) -> Result<Self>
-    where
-        St: Copy,
-    {
-        let all: Vec<St> = self.stem.iter().chain(&self.cycle).copied().collect();
-        let mut out = Vec::with_capacity(all.len());
-        let mut cur = all[0];
-        out.push(cur);
-        for (i, next) in all.iter().enumerate().skip(1) {
-            let (_, t) = successor_with::<P>(&cur, P::fingerprint(next)).ok_or_else(|| eyre!("no successor of lasso state {i} has the fingerprint of state {}", i + 1))?;
-            cur = t;
-            out.push(cur);
-        }
-
-        let cycle = out.split_off(self.stem.len());
-        Ok(Self { stem: out, cycle })
-    }
-
     /// Steps from an initial state to the first state of the cycle
     pub fn stem_steps(&self) -> u64 {
         self.stem.len() as u64
@@ -710,10 +676,7 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     let (first, last) = (lasso.stem.len() + 1, all.len());
     // a one-state cycle repeats that state, which TLC prints as stuttering even when an
     // action of Next leaves it unchanged
-    // under SYMMETRY the last step reaches a state symmetric to the cycle's first, which TLC
-    // still prints as going back to it
-    let back = successor_with::<P>(all[last - 1], P::fingerprint(&lasso.cycle[0])).map(|(k, _)| k);
-    let back_to = match (lasso.cycle.len(), back) {
+    let back_to = match (lasso.cycle.len(), slot_between::<P>(all[last - 1], &lasso.cycle[0])) {
         (1, _) => {
             text.push_str(&format!("State {}: Stuttering\n", last + 1));
             json!({"state": last, "action": "Stuttering"})

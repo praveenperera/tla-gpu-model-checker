@@ -1,7 +1,8 @@
 ---- MODULE SymEdges ----
-\* Down(a) and Down(b) both step back to the initial orbit, which TLC has expanded by then, so
-\* it keeps only the first of those transitions: SF on Down(b) then fails on every cycle and
-\* the property holds, where keeping both would let a fair cycle violate it
+\* Down(a) and Down(b) both step back to the initial orbit, and TLC under SYMMETRY keeps only
+\* the first of those transitions, so SF on Down(b) fails on every cycle of its graph and it
+\* finds the property holds. A behavior that alternates Down(a) and Down(b) is fair and
+\* violates it
 EXTENDS TLC
 CONSTANTS a, b
 VARIABLES x, phase

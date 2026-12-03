@@ -199,7 +199,10 @@
         },
         {
           "path": "specs/regress/SymMutexSFStarve.cfg",
-          "result": "liveness failure"
+          "result": "success",
+          "distinctStates": 21,
+          "totalStates": 55,
+          "stateDepth": 11
         },
         {
           "path": "specs/regress/SymMutexSFServed.cfg",
@@ -212,10 +215,7 @@
       "models": [
         {
           "path": "specs/regress/SymEdges.cfg",
-          "result": "success",
-          "distinctStates": 2,
-          "totalStates": 5,
-          "stateDepth": 2
+          "result": "liveness failure: Prop"
         }
       ]
     },
@@ -260,7 +260,7 @@
       "models": [
         {
           "path": "specs/regress/SymTableau.cfg",
-          "result": "liveness failure"
+          "result": "liveness failure: Prop"
         }
       ]
     },
@@ -1516,6 +1516,36 @@
           "distinctStates": 64,
           "totalStates": 192,
           "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymFairExit.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymFairExit.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 8,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymReplay.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymReplay.cfg",
+          "result": "liveness failure: Prop"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymTwist.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymTwist.cfg",
+          "result": "liveness failure: Prop"
         }
       ]
     },

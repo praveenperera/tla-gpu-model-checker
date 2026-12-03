@@ -154,8 +154,42 @@ enum ActionFail {
     Error(usize),
 }
 
+/// What a node of the recorded graph stands for
+#[derive(Clone, Copy)]
+enum Nodes {
+    /// One of the model's fingerprints: under SYMMETRY a whole orbit, as in TLC's graph
+    Fingerprints,
+    /// One state, told apart from the others of its orbit
+    States,
+}
+
+impl Nodes {
+    fn fp<P: Spec>(self, s: &P::St) -> u64 {
+        match self {
+            Nodes::Fingerprints => P::fingerprint(s),
+            Nodes::States => state_fp(s.as_ref()),
+        }
+    }
+}
+
+/// A hash of a state's own words, which differs between the states of one orbit
+fn state_fp(words: &[u64]) -> u64 {
+    // splitmix64's finalizer
+    let fmix = |mut x: u64| {
+        x ^= x >> 30;
+        x = x.wrapping_mul(0xbf58_476d_1ce4_e5b9);
+        x ^= x >> 27;
+        x = x.wrapping_mul(0x94d0_49bb_1331_11eb);
+        x ^ (x >> 31)
+    };
+    words
+        .iter()
+        .fold(0x243f_6a88_85a3_08d3, |h, &w| fmix(h ^ w))
+}
+
 /// The sink one expansion worker hands the model: it records each successor of `cur`
 struct EdgeSink<'a, P: Spec> {
+    nodes: Nodes,
     cur: P::St,
     known: &'a FpMap,
     out: &'a mut Expansion<P::St>,
@@ -166,7 +200,7 @@ impl<P: Spec> EdgeSink<'_, P> {
     /// Records the step to `t`; `real` for a transition Next generated, not the stuttering
     /// step every behavior may take
     fn push(&mut self, t: &P::St, real: bool) {
-        let fp = P::fingerprint(t);
+        let fp = self.nodes.fp::<P>(t);
         self.out.fps.push(fp);
         if self.known.contains_key(&fp) {
             self.out.fresh_ix.push(u32::MAX);
@@ -306,6 +340,43 @@ fn search<P: Spec>(
     text: Option<&mut Option<String>>,
     deadlock: bool,
 ) -> Result<Value> {
+    let m = P::meta();
+    if !(m.symmetry && !m.live.checks.is_empty()) {
+        return explore::<P>(Nodes::Fingerprints, true, inline, threads, text, deadlock);
+    }
+
+    // under SYMMETRY a cycle of orbits need not be one of any behavior, and a fairness
+    // condition can hold somewhere on it though no behavior through it meets it, so the
+    // temporal properties are checked over every state. The counts, the safety checks and
+    // the initial and `[][A]_v` properties are the reduced search's, as TLC's are
+    let reduced = explore::<P>(Nodes::Fingerprints, false, inline, threads, None, deadlock)?;
+    if reduced["status"] != "ok" {
+        return Ok(reduced);
+    }
+
+    let mut full = explore::<P>(Nodes::States, true, inline, threads, text, deadlock)?;
+    for k in ["distinct", "generated_all", "generated_in_model", "depth", "widest_level"] {
+        full[k] = reduced[k].clone();
+    }
+    let secs = reduced["seconds"].as_f64().unwrap_or(0.0) + full["seconds"].as_f64().unwrap_or(0.0);
+    full["seconds"] = json!(secs);
+    for (rate, k) in [("distinct_per_s", "distinct"), ("generated_per_s", "generated_all")] {
+        full[rate] = json!(full[k].as_f64().unwrap_or(0.0) / secs);
+    }
+    full["extra"]["liveness"]["reduced_states"] = reduced["extra"]["liveness"]["states"].clone();
+    Ok(full)
+}
+
+/// The search with the graph recorded, its nodes standing for `nodes`, then each check when
+/// `temporal` is set
+fn explore<P: Spec>(
+    nodes: Nodes,
+    temporal: bool,
+    inline: bool,
+    threads: usize,
+    text: Option<&mut Option<String>>,
+    deadlock: bool,
+) -> Result<Value> {
     let start = Instant::now();
     let sw = P::meta().live.state_atoms.div_ceil(64).max(1);
     let ew = P::meta().live.step_atoms.div_ceil(64).max(1);
@@ -326,7 +397,7 @@ fn search<P: Spec>(
     // Init, through the same steps as the safety driver's seed
     for s in P::init() {
         tot.gen_in += 1;
-        let fp = P::fingerprint(s);
+        let fp = nodes.fp::<P>(s);
         if let std::collections::hash_map::Entry::Vacant(v) = index.entry(fp) {
             v.insert(g.states.len() as u32);
             g.init.push(g.states.len() as u32);
@@ -382,6 +453,7 @@ fn search<P: Spec>(
                     let s = states[i];
                     let first = out.fps.len();
                     let mut sink = EdgeSink::<P> {
+                        nodes,
                         cur: s,
                         known,
                         out,
@@ -437,19 +509,9 @@ fn search<P: Spec>(
                     run.push((id, e));
                 }
 
-                // a step reached through several actions is one edge. Under SYMMETRY a node
-                // stands for an orbit, and steps to different states of it can differ in
-                // their atoms. TLC keeps each such transition to a state it has not expanded
-                // yet, the state itself included, but only the first, in the order the stutter
-                // and then the successors were generated, to one it has: the states before
-                // `src`, as a one-worker search expands them in id order
-                let bits = |e: usize| &p.ebits[e * ew..(e + 1) * ew];
-                run.sort_unstable_by(|a, b| (a.0, bits(a.1), a.1).cmp(&(b.0, bits(b.1), b.1)));
-                run.dedup_by(|b, a| a.0 == b.0 && bits(a.1) == bits(b.1));
-                if run.iter().any(|&(id, _)| id < src) {
-                    run.sort_unstable_by_key(|&(id, e)| (id, e));
-                    run.dedup_by(|b, a| a.0 == b.0 && a.0 < src);
-                }
+                // a step reached through several actions is one edge
+                run.sort_unstable_by_key(|&(id, _)| id);
+                run.dedup_by_key(|&mut (id, _)| id);
                 for &(id, e) in run.iter() {
                     g.dst.push(id);
                     g.ebits.extend_from_slice(&p.ebits[e * ew..(e + 1) * ew]);
@@ -490,12 +552,13 @@ fn search<P: Spec>(
     let search_s = start.elapsed().as_secs_f64();
     let t_live = Instant::now();
     let mut product_nodes = 0u64;
-    for (k, c) in P::meta().live.checks.iter().enumerate() {
+    let checks = if temporal { P::meta().live.checks } else { &[] };
+    for (k, c) in checks.iter().enumerate() {
         let r = check_one::<P>(&g, c)?;
         product_nodes = product_nodes.max(r.nodes as u64);
         if let Some((stem, cycle)) = r.lasso {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| g.states[i as usize]).collect();
-            let lasso = Lasso::new(at(stem), at(cycle))?.behavior::<P>()?;
+            let lasso = Lasso::new(at(stem), at(cycle))?;
             let v = Violation {
                 status: "liveness_violated",
                 kind: "temporal",

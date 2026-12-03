@@ -75,6 +75,9 @@ pub struct SpecMeta {
     pub code: ModelCode,
     /// The cfg's CHECK_DEADLOCK
     pub check_deadlock: bool,
+    /// Whether `fingerprint` reduces by the cfg's SYMMETRY, so that one fingerprint stands
+    /// for a whole orbit
+    pub symmetry: bool,
     /// Init's states as TLC counts them generated, before the CONSTRAINT
     pub init_generated: u64,
     /// The cfg's invariants, in the order `invariants_hold` checks them
@@ -390,6 +393,7 @@ macro_rules! models {
                         name: stringify!($name),
                         code: $crate::generated::ModelCode::Generated(include_bytes!($path)),
                         check_deadlock: $name::CHECK_DEADLOCK,
+                        symmetry: $name::SYMMETRY,
                         init_generated: $name::INIT_GENERATED,
                         invariant_names: $name::INVARIANT_NAMES,
                         inv_eval_error: $name::INV_EVAL_ERROR,

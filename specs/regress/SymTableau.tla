@@ -1,7 +1,7 @@
 ---- MODULE SymTableau ----
 \* A ~> property under SYMMETRY: TLC checks its tableau against the concrete successor, here
-\* x = b, not the orbit's stored state x = a, so its verdict depends on its search order and
-\* the property is refused
+\* x = b, not the orbit's stored state x = a. Over every state, a behavior that reaches the
+\* loop with x = b never returns to start, which violates it
 EXTENDS TLC
 CONSTANTS a, b
 VARIABLES x, phase

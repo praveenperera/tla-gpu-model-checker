@@ -1831,12 +1831,11 @@ fn liveness_and_action_properties_check_with_tlc_exit_codes() {
 }
 
 /// SYMMETRY over sequences, functions and variant records holding model values counts as TLC
-/// does, and refuses a value whose image leaves its type. Temporal PROPERTIES made of `[]<>` and
-/// `<>[]` under SYMMETRY are checked over the reduced graph with TLC's warning, reaching TLC's
-/// verdicts, and one that needs a tableau is refused
+/// does, and refuses a value whose image leaves its type. Temporal PROPERTIES under SYMMETRY are
+/// checked over every state, reaching the verdict and lasso the spec has without SYMMETRY
 #[test]
 fn symmetry_nested_values_and_liveness_match_tlc() {
-    const WARNING: &str = "declaring symmetry during liveness checking is dangerous";
+    const NOTE: &str = "the liveness check ignores SYMMETRY and searches every state";
     let notes = |v: &Value| v["notes"].to_string();
     let check = |spec: &str, cfg: &str| {
         run(&[
@@ -1882,53 +1881,87 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         stdout(&singleton)
     );
 
-    // initial-state, [][A]_v and []P properties: no warning, as TLC gives none
+    // initial-state, [][A]_v and []P properties: the reduced search checks them, as TLC's does
     let safety = check("SymLive", "SymLiveSafety");
     assert_eq!(safety.status.code(), Some(0), "{}", stdout(&safety));
     let v = json(&safety);
     assert_eq!(counts(&v), (9, 17, 6));
-    assert!(!notes(&v).contains(WARNING), "{v}");
+    assert!(!notes(&v).contains(NOTE), "{v}");
 
-    for (spec, cfg) in [("SymMutex", "SymMutexWFFreed"), ("SymEdges", "SymEdges")] {
-        let o = check(spec, cfg);
-        assert_eq!(o.status.code(), Some(0), "{cfg}: {}", stdout(&o));
-        assert!(notes(&json(&o)).contains(WARNING), "{cfg}");
-    }
-
-    // with all done, Pass steps to the symmetric state, the self-loop that makes the cycle
-    // fair; TLC prints the lasso as stuttering there
-    let fail = check("SymLive", "SymLiveFail");
-    assert_eq!(fail.status.code(), Some(13), "{}", stdout(&fail));
-    let v = json(&fail);
-    assert_eq!(v["violation"]["property"], "NeverAllDone");
-    let lasso = &v["lasso_trace"];
-    assert_eq!(
-        lasso["back_to"],
-        serde_json::json!({"state": 6, "action": "Stuttering"})
-    );
-    assert_eq!(
-        lasso["cycle"][0]["vars"]["pc"],
-        serde_json::json!({"a": "done", "b": "done"})
-    );
-
-    let served = check("SymMutex", "SymMutexSFServed");
-    assert_eq!(served.status.code(), Some(13), "{}", stdout(&served));
-    assert_eq!(json(&served)["violation"]["property"], "ServedCycles");
-
-    // ~> and <> need a tableau, whose verdict under SYMMETRY depends on TLC's search order
-    for (spec, cfg, prop) in [
-        ("SymTableau", "SymTableau", "Prop"),
-        ("SymMutex", "SymMutexSFStarve", "Starve"),
-        ("SymLive", "SymLiveLive", "EventuallyDone"),
+    // temporal PROPERTIES are checked over every state: the verdict and the lasso are the
+    // spec's without SYMMETRY (TLC's under SYMMETRY differ for SymEdges, SymFairExit and
+    // SymMutexSFStarve), and the counts the reduced search's, as TLC's are
+    let dir = target().join(format!("cli-test-sym-live-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("create the cfg dir");
+    for (spec, cfg, want, reduced) in [
+        ("SymLive", "SymLiveLive", None, Some((9, 17, 6))),
+        ("SymLive", "SymLiveFail", Some("NeverAllDone"), None),
+        ("SymMutex", "SymMutexWFSome", None, Some((21, 55, 11))),
+        ("SymMutex", "SymMutexWFFreed", None, Some((21, 55, 11))),
+        ("SymMutex", "SymMutexWFStarve", Some("Starve"), None),
+        ("SymMutex", "SymMutexSFStarve", None, Some((21, 55, 11))),
+        ("SymMutex", "SymMutexSFServed", Some("ServedCycles"), None),
+        ("SymEdges", "SymEdges", Some("Prop"), None),
+        ("SymTableau", "SymTableau", Some("Prop"), None),
+        ("SymFairExit", "SymFairExit", None, Some((4, 8, 3))),
+        ("SymReplay", "SymReplay", Some("Prop"), None),
+        ("SymTwist", "SymTwist", Some("Prop"), None),
     ] {
-        let o = check(spec, cfg);
-        assert_eq!(o.status.code(), Some(1), "{cfg}: {}", stdout(&o));
-        assert!(
-            msg(&o).contains(&format!("PROPERTY {prop} under SYMMETRY is not supported")),
-            "{cfg}: {}",
-            stdout(&o)
-        );
+        let sym = check(spec, cfg);
+        let text =
+            std::fs::read_to_string(repo().join(format!("specs/regress/{cfg}.cfg"))).expect("cfg");
+        assert!(text.contains("SYMMETRY"), "{cfg}");
+        let plain = dir.join(format!("{cfg}.cfg"));
+        let without: String = text
+            .lines()
+            .filter(|l| !l.starts_with("SYMMETRY"))
+            .map(|l| format!("{l}\n"))
+            .collect();
+        std::fs::write(&plain, without).expect("write the cfg");
+        let concrete = run(&[
+            "check",
+            &format!("specs/regress/{spec}.tla"),
+            plain.to_str().expect("utf-8"),
+            "--cpu",
+            "--json",
+        ]);
+        let (vs, vc) = (json(&sym), json(&concrete));
+        assert!(notes(&vs).contains(NOTE), "{cfg}: {vs}");
+        match want {
+            Some(prop) => {
+                assert_eq!(sym.status.code(), Some(13), "{cfg}: {vs}");
+                assert_eq!(vs["violation"]["property"], prop, "{cfg}: {vs}");
+                // the same behavior, state by state, as without SYMMETRY
+                assert!(
+                    vs["lasso_trace"]["cycle"]
+                        .as_array()
+                        .is_some_and(|c| !c.is_empty()),
+                    "{cfg}: {vs}"
+                );
+                assert_eq!(vs["lasso_trace"], vc["lasso_trace"], "{cfg}");
+            }
+            None => {
+                assert_eq!(sym.status.code(), Some(0), "{cfg}: {vs}");
+                assert_eq!(Some(counts(&vs)), reduced, "{cfg}");
+            }
+        }
+        assert_eq!(sym.status.code(), concrete.status.code(), "{cfg}: {vc}");
     }
+
+    // SymTwist's cycle goes through both states of an orbit before it closes
+    let v = json(&check("SymTwist", "SymTwist"));
+    let xs: Vec<&Value> = v["lasso_trace"]["cycle"]
+        .as_array()
+        .expect("a cycle")
+        .iter()
+        .map(|s| &s["vars"]["x"])
+        .collect();
+    assert!(
+        xs.contains(&&serde_json::json!("a")) && xs.contains(&&serde_json::json!("b")),
+        "{v}"
+    );
+    assert_eq!(v["lasso_trace"]["back_to"]["action"], "Flip", "{v}");
 }
 
 #[test]
