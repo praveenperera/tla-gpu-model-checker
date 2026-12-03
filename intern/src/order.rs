@@ -14,6 +14,7 @@
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
+use std::collections::HashSet;
 
 use crate::arena::InternArena;
 use crate::error::{Rt, RtError};
@@ -307,6 +308,22 @@ impl InternArena {
                 _ => Err(self.incomparable(OP, a, b)),
             },
         }
+    }
+
+    /// Whether `keys` are in the order the runtime stores a set's members or a function's
+    /// keys: no two equal and none after a later one it compares with. Neighbours may not
+    /// compare at all, as `a_1` and `1` in `{a_1, z, 1} \ {z}`, so the check cannot ask
+    /// that each be less than the next; the order holds anyway, since where TLC's order is
+    /// defined it agrees with one total order, model values by name before all other values
+    pub(crate) fn in_stored_order(&self, keys: impl Iterator<Item = Handle> + Clone) -> bool {
+        let mut seen = HashSet::new();
+        let distinct = keys.clone().all(|k| seen.insert(k));
+        let mut next = keys.clone();
+        next.next();
+        distinct
+            && keys
+                .zip(next)
+                .all(|(x, y)| !matches!(self.rt_cmp(x, y), Ok(Ordering::Equal | Ordering::Greater)))
     }
 
     /// Sorts a set's members in TLC's order and drops duplicates

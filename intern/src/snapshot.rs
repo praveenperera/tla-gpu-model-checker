@@ -10,8 +10,6 @@
 //! refused rather than misread, even when the damage leaves it well formed. Values are not
 //! re-sorted, so a snapshot must come from [`InternArena::export_arena`]
 
-use std::cmp::Ordering;
-
 use std::fmt;
 
 use crate::arena::{ArenaConfig, InternArena, STR_SHARD_BITS, hash_bytes};
@@ -173,13 +171,12 @@ impl InternArena {
         Ok(a)
     }
 
-    /// Whether a stored value is in the form interning gives it: a set's members, a
-    /// record's fields and a function's keys strictly increasing, and a function neither a
-    /// sequence nor a record in disguise
+    /// Whether a stored value is in the form the runtime gives it: a set's members and a
+    /// function's keys distinct and in stored order, a record's fields strictly increasing,
+    /// and a function neither a sequence nor a record in disguise
     fn is_canonical(&self, v: &ArenaVal) -> bool {
-        let less = |x: Handle, y: Handle| self.rt_cmp(x, y) == Ok(Ordering::Less);
         match v {
-            ArenaVal::Set(xs) => xs.windows(2).all(|w| less(w[0], w[1])),
+            ArenaVal::Set(xs) => self.in_stored_order(xs.iter().copied()),
             ArenaVal::Record(fs) => {
                 !fs.is_empty() && fs.windows(2).all(|w| self.str(w[0].0) < self.str(w[1].0))
             }
@@ -193,7 +190,7 @@ impl InternArena {
                 !kv.is_empty()
                     && !on_1_to_n
                     && !on_strings
-                    && kv.windows(2).all(|w| less(w[0].0, w[1].0))
+                    && self.in_stored_order(kv.iter().map(|&(k, _)| k))
             }
             ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) | ArenaVal::Model(_) => true,
             ArenaVal::Seq(_) => true,

@@ -404,10 +404,7 @@ impl InternArena {
 
     /// The set of `xs`, which must already be sorted in TLC's order without duplicates
     pub(crate) fn intern_sorted_set(&self, xs: &[Handle]) -> Rt<Handle> {
-        debug_assert!(
-            xs.windows(2)
-                .all(|w| self.rt_cmp(w[0], w[1]) == Ok(std::cmp::Ordering::Less))
-        );
+        debug_assert!(self.in_stored_order(xs.iter().copied()));
         self.intern_key(Key::Set(xs))
     }
 

@@ -205,6 +205,40 @@ fn damaged_snapshots_that_stay_well_formed_are_refused() {
 }
 
 #[test]
+fn sets_whose_neighbours_do_not_compare_survive_a_checkpoint() {
+    let a = InternArena::new();
+    let all = a.intern(&set(vec![m("a_1"), m("z"), int(1)])).unwrap();
+    let z = a.intern(&set(vec![m("z")])).unwrap();
+    // a_1 and 1 do not compare, but nothing the runtime makes is refused on import
+    let apart = a.rt_diff(all, z).unwrap();
+    assert_eq!(a.rt_fmt_tlc(apart), "{a_1, 1}");
+    let f = a
+        .rt_func_merge(
+            a.intern(&func(vec![(m("a_1"), int(0))])).unwrap(),
+            a.intern(&func(vec![(m("z"), int(0))])).unwrap(),
+        )
+        .unwrap();
+    let snap = a.export_arena();
+    let b = InternArena::import_arena(&Snapshot::from_bytes(&snap.to_bytes()).unwrap())
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert_eq!(b.rt_fmt_tlc(apart), "{a_1, 1}");
+    assert_eq!(b.decode(f), a.decode(f));
+    assert_eq!(b.rt_mem(b.intern_int(1).unwrap(), apart), Ok(true));
+    // a member repeated past a neighbour it does not compare with is still refused
+    let one = a.intern_int(1).unwrap();
+    let a_1 = a.intern_model_named("a_1").unwrap();
+    let mut bad = a.export_arena();
+    let shard = bad
+        .vals
+        .iter_mut()
+        .find(|s| s.iter().any(|v| v == a.get(apart)))
+        .unwrap();
+    let at = shard.iter().position(|v| v == a.get(apart)).unwrap();
+    shard[at] = ArenaVal::Set(vec![one, a_1, one].into());
+    assert!(InternArena::import_arena(&bad).is_err());
+}
+
+#[test]
 fn content_hashes_agree_across_arenas_and_orders() {
     let values: Vec<DynVal> = (0..300).map(|i| nested(i, 4)).collect();
     let a = InternArena::new();

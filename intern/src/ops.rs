@@ -223,8 +223,11 @@ impl InternArena {
     /// Where `x` is, or would go, among `n` keys sorted in TLC's order. TLC's order is not
     /// transitive across kinds: an untyped model value sorts before every value and by name
     /// among model values, so `{a_1, z, 1}` is sorted though `a_1` and `1` do not compare.
-    /// When the search meets such a pair, a key equal to `x` is still found, as TLC finds it
-    /// by equality in a set it has not normalized; otherwise the comparison's error stands
+    /// When the search meets such a pair, a key equal to `x` is still found, and only a
+    /// missing one is an error. TLC's result there depends on which members its binary
+    /// search happens to compare: `a_1 \in {a_1, a_2, z, 1, 2, 3}` is TRUE in TLC, but
+    /// `1 \in {a_1, a_2, a_3, a_4, z, 1}` is an error. This search does not follow that
+    /// luck: both are TRUE
     fn search(
         &self,
         n: usize,
@@ -477,9 +480,9 @@ impl InternArena {
     /// domain holds the string among other values; an error outside the domain
     pub fn rt_field(&self, r: Handle, name: StrId) -> Rt<Handle> {
         match self.get(r) {
-            v if v.is_fcn() && !matches!(v, ArenaVal::Record(_)) => {
-                self.rt_apply(r, self.intern_str_id(name)?)
-            }
+            // the receiver's kind is checked before the name is interned, so a full arena
+            // reports the receiver's error rather than running out of room
+            ArenaVal::Func(_) => self.rt_apply(r, self.intern_str_id(name)?),
             ArenaVal::Record(fs) => match self.find_field(fs, name) {
                 Some(i) => Ok(fs[i].1),
                 None => Err(RtError::NotInDomain {
@@ -487,7 +490,7 @@ impl InternArena {
                     func: self.rt_fmt_tlc(r),
                 }),
             },
-            _ => Err(self.mismatch("record field access", "a record", r)),
+            _ => Err(self.mismatch("record field access", "a record or function", r)),
         }
     }
 

@@ -332,6 +332,24 @@ fn dot_access_applies_any_function_to_the_field_name() {
 }
 
 #[test]
+fn dot_access_on_a_full_arena_reports_the_receiver() {
+    let a = InternArena::with_config(warpspec_intern::ArenaConfig {
+        shard_bits: 0,
+        shard_capacity: 4,
+    });
+    // FALSE, TRUE, <<>> and {} fill it; the field name is a string, not yet a value
+    let name = a.str_id("a").unwrap();
+    assert!(matches!(
+        a.rt_field(a.empty_seq(), name),
+        Err(RtError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        a.rt_field(a.empty_set(), name),
+        Err(RtError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
 fn sequence_operators() {
     let a = InternArena::new();
     let s123 = h(&a, seq(ints(&[1, 2, 3])));
