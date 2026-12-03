@@ -378,6 +378,7 @@ pub fn lower_library(src: &str, name: &str, layout: &Layout) -> Result<Lowered, 
     }
     Ok(Lowered {
         code: out,
+        module: low.module,
         meta,
         live_off: None,
     })
