@@ -4318,7 +4318,9 @@ impl<'a> Gen<'a> {
         if let Some(r) = self.subst.get(n)
             && r != n
         {
-            return self.ident(cx, &None, r);
+            let v = self.ident(cx, &None, r)?;
+            self.builtins.substituted(n, r)?;
+            return Ok(v);
         }
         if let Some(c) = self.consts.get(n) {
             return Ok(V::C(c.clone()));
@@ -4343,6 +4345,11 @@ impl<'a> Gen<'a> {
                 && self.state_reads.get() == before
                 && (cx.raised, cx.unlogged) == raised;
             let left = self.builtins.leave(constant, n)?;
+            // a register it read or wrote may change before its next use, as in TLC
+            if left.volatile {
+                let key = format!("D{n}/");
+                cx.memo.retain(|k, _| !k.starts_with(&key));
+            }
             let v = v?;
             if let V::C(c) = &v
                 && left.memoize
@@ -5042,7 +5049,7 @@ impl<'a> Gen<'a> {
                 // a file TLC writes for each state stops the run where it is reached, so a
                 // model that never reaches it, such as an export in the disjunct after an
                 // invariant that holds, still checks
-                if crate::const_eval::Builtins::is_effect(op) && !self.builtins.in_assume() {
+                if crate::const_eval::Builtins::is_effect(op) && !self.builtins.performs_effects() {
                     self.builtins.trap(op);
                     self.check(cx, "false".into(), Kind::Error);
                     return Ok(V::C(CV::Bool(true)));
@@ -5063,12 +5070,15 @@ impl<'a> Gen<'a> {
             // TLC's output and assertion operators: values only, checks for Assert. A print
             // TLC makes once, in an ASSUME or a constant definition, is printed when the model
             // is generated; one it makes for each state is not, and is noted
+            // the argument is evaluated even where nothing is printed, as TLC evaluates it, so
+            // a write or a refusal inside it still acts
             "PrintT" if args.len() == 1 => {
+                let v = self.ev(cx, env, &args[0])?;
                 if !self.builtins.prints_here() {
                     self.builtins.print_skipped("PrintT");
                     return Ok(V::C(CV::Bool(true)));
                 }
-                return match self.ev(cx, env, &args[0])? {
+                return match v {
                     V::C(v) => Ok(V::C(self.builtins.print_t(&v))),
                     _ => {
                         self.builtins.print_skipped("PrintT");
@@ -5077,12 +5087,12 @@ impl<'a> Gen<'a> {
                 };
             }
             "Print" if args.len() == 2 => {
-                if !self.builtins.prints_here() {
-                    self.builtins.print_skipped("Print");
-                    return self.ev(cx, env, &args[1]);
-                }
                 let out = self.ev(cx, env, &args[0])?;
                 let v = self.ev(cx, env, &args[1])?;
+                if !self.builtins.prints_here() {
+                    self.builtins.print_skipped("Print");
+                    return Ok(v);
+                }
                 return match (out, v) {
                     (V::C(out), V::C(v)) => Ok(V::C(self.builtins.print2(&out, &v))),
                     (_, v) => {
@@ -5100,14 +5110,16 @@ impl<'a> Gen<'a> {
                         crate::const_eval::Builtins::runtime_refusal("SortSeq").unwrap_or_default()
                     );
                 };
-                let xs: Vec<CV> = graph(&V::C(c.clone()))
-                    .ok_or_else(|| eval_error(format!("SortSeq of a non-sequence {c}")))?
-                    .into_iter()
-                    .map(|(_, v)| match v {
-                        V::C(x) => Ok(x),
-                        _ => Err("SortSeq of a sequence of runtime values".to_string()),
-                    })
-                    .collect::<R<_>>()?;
+                // TLC's Java takes a tuple, which a record or any other function is not
+                let xs: Vec<CV> = match &c {
+                    CV::Tup(xs) => xs.clone(),
+                    CV::Fun(kv) if kv.is_empty() => Vec::new(),
+                    _ => {
+                        return Err(self.builtins.fail(eval_error(format!(
+                            "SortSeq of {c}, which is not a sequence"
+                        ))));
+                    }
+                };
                 let sorted = crate::const_eval::sort_seq(xs, |a, b| {
                     match self.call_vals(cx, &op, vec![V::C(a.clone()), V::C(b.clone())])? {
                         V::C(CV::Bool(r)) => Ok(r),
@@ -5393,10 +5405,21 @@ impl<'a> Gen<'a> {
                 ))
             }
             ("TLCEval", [x]) => Ok(x.clone()),
-            // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here
-            ("TLCSet", [V::C(CV::Str(k)), _]) if k == "exit" && !self.builtins.in_assume() => {
-                self.builtins.trap("TLCSet(\"exit\")");
-                self.check(cx, "false".into(), Kind::Error);
+            // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
+            // any other value leaves the search going
+            ("TLCSet", [V::C(CV::Str(k)), v]) if k == "exit" && !self.builtins.in_assume() => {
+                match v {
+                    V::C(CV::Bool(true)) => {
+                        self.builtins.trap("TLCSet(\"exit\")");
+                        self.check(cx, "false".into(), Kind::Error);
+                    }
+                    V::C(_) => {}
+                    v => {
+                        self.builtins.trap("TLCSet(\"exit\")");
+                        let stop = bv(v)?;
+                        self.check(cx, format!("!({stop})"), Kind::Error);
+                    }
+                }
                 Ok(V::C(CV::Bool(true)))
             }
             // the TLC module's other Java operators, on constants

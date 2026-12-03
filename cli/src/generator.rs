@@ -22,6 +22,9 @@ pub struct GenFlags {
     /// or printing what they print (`--no-effects`), for a second generator run over inputs
     /// a first run already did that for; not part of the input key, as the model is the same
     pub no_effects: bool,
+    /// The first run's record of what the files it wrote held before (`--io-replay`), so a
+    /// second run reads what the first read
+    pub io_replay: Option<PathBuf>,
 }
 
 /// A model the generator wrote, recorded in the cache under its inputs' key so that a check
@@ -59,6 +62,10 @@ pub struct Generated {
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
+    /// What the files this run wrote held before it (`--io-record`), for a second run over
+    /// the same inputs to replay
+    #[serde(skip)]
+    pub io_record: Option<PathBuf>,
 }
 
 /// `$WARPSPEC_GEN`, else `tla-gpu-gen` next to this executable, else on PATH, as an
@@ -135,8 +142,22 @@ pub fn generate(
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
     }
+    let record = out.with_extension("io.json");
     if flags.no_effects {
         cmd.arg("--no-effects");
+    } else {
+        let _ = std::fs::remove_file(&record);
+        cmd.arg("--io-record").arg(&record);
+    }
+    if let Some(r) = &flags.io_replay {
+        cmd.arg("--io-replay").arg(r);
+    }
+    // IOEnv reports the environment warpspec was given, not the quieter one set above
+    for k in ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"] {
+        cmd.arg("--ioenv").arg(match std::env::var_os(k) {
+            Some(v) => format!("{k}={}", v.to_string_lossy()),
+            None => k.to_string(),
+        });
     }
     // TLC resolves the file names its IOUtils, Json and CSV operators take against its working
     // directory, which for a check is the one warpspec runs in, not the spec's
@@ -243,6 +264,7 @@ pub fn generate(
         prints,
         effects,
         seconds,
+        io_record: record.is_file().then_some(record),
     })
 }
 

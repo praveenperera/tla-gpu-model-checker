@@ -3372,7 +3372,8 @@ fn a_changed_environment_variable_reaches_ioenv_on_the_next_check() {
     std::fs::write(
         dir.path().join("Env.tla"),
         "---- MODULE Env ----\nEXTENDS IOUtils, TLC\nVARIABLE x\n\
-         ASSUME PrintT(IOEnv.WS_ENV_PROBE)\nInit == x = 0\nNext == x' = x\n====\n",
+         ASSUME PrintT(IOEnv.WS_ENV_PROBE)\nASSUME PrintT(IOEnv.RUST_BACKTRACE)\n\
+         Init == x = 0\nNext == x' = x\n====\n",
     )
     .expect("write Env.tla");
     std::fs::write(dir.path().join("Env.cfg"), "INIT Init\nNEXT Next\n").expect("write Env.cfg");
@@ -3386,6 +3387,8 @@ fn a_changed_environment_variable_reaches_ioenv_on_the_next_check() {
                 "--json",
             ])
             .env("WS_ENV_PROBE", value)
+            // warpspec quiets the generator's backtraces, but IOEnv sees the caller's
+            .env("RUST_BACKTRACE", "1")
             .output()
             .expect("run warpspec"),
         );
@@ -3393,8 +3396,8 @@ fn a_changed_environment_variable_reaches_ioenv_on_the_next_check() {
         assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
         v["prints"].clone()
     };
-    assert_eq!(check("one"), serde_json::json!(["\"one\""]));
-    assert_eq!(check("two"), serde_json::json!(["\"two\""]));
+    assert_eq!(check("one"), serde_json::json!(["\"one\"", "\"1\""]));
+    assert_eq!(check("two"), serde_json::json!(["\"two\"", "\"1\""]));
 }
 
 #[test]

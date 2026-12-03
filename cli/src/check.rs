@@ -453,7 +453,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
                 // the GPU only: lower it for the zero-rustc backends now
                 let dir = scratch.path().join("zero");
                 let files = zero_rustc::ModelFiles::in_dir(&dir);
-                match lower_for_cpu(&gen_bin, &inputs, opts, &tree, &files, &generated.digest) {
+                match lower_for_cpu(&gen_bin, &inputs, opts, &tree, &files, &generated) {
                     Ok(g) => zero_rustc_stage(opts, report, &cache, &g, &files, &model_dir)?,
                     Err(why) => zero_unavailable(opts, report, why)?,
                 }
@@ -627,13 +627,15 @@ fn lower_for_cpu(
     opts: &CheckOptions,
     tree: &runtime::SharedTree,
     files: &zero_rustc::ModelFiles,
-    digest: &str,
+    first: &Generated,
 ) -> Result<Generated, String> {
     let dir = files.lowering_dir();
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    // the first run already wrote and printed what the constants write and print
+    // the first run already wrote and printed what the constants write and print, and this
+    // one reads the files as that one found them
     let flags = GenFlags {
         no_effects: true,
+        io_replay: first.io_record.clone(),
         ..opts.generator.clone()
     };
     let g = generator::generate(
@@ -653,7 +655,7 @@ fn lower_for_cpu(
         )
     })?;
     // the lowering must be of the model the cache holds
-    if g.digest != digest {
+    if g.digest != first.digest {
         return Err("the generator wrote another model when asked for its C lowering".to_string());
     }
     Ok(g)
@@ -1077,6 +1079,7 @@ mod tests {
             prints: Vec::new(),
             effects: Vec::new(),
             seconds: 0.0,
+            io_record: None,
         }
     }
 

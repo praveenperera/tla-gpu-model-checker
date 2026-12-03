@@ -1448,6 +1448,18 @@
           "stateDepth": 3
         }
       ]
+    },
+    {
+      "path": "specs/regress/JavaEffects.tla",
+      "models": [
+        {
+          "path": "specs/regress/JavaEffects.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 4,
+          "stateDepth": 4
+        }
+      ]
     }
   ]
 }

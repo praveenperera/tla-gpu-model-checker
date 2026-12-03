@@ -14,7 +14,7 @@
 //! note. What an operator does for each state (`TLCGet("level")`, a register written while
 //! exploring, printing a state's value) is refused here with the operator's name
 
-use crate::cv::{CV, R, Sym, eval_error};
+use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error};
 use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
 use std::fmt::Write as _;
@@ -29,6 +29,13 @@ pub struct Config {
     pub deadlock: bool,
     /// The directory relative file names are resolved against, TLC's working directory
     pub io_dir: PathBuf,
+    /// The contents files had before an earlier generator run over the same inputs wrote
+    /// them (`None` for a file that did not exist), read in place of the files, so this run
+    /// sees what that one saw
+    pub replay: Option<BTreeMap<PathBuf, Option<String>>>,
+    /// Variables `IOEnv` reports differently from this process's environment, which the
+    /// caller set for the generator alone (`None` removes one)
+    pub env: Vec<(String, Option<String>)>,
 }
 
 impl Default for Config {
@@ -37,6 +44,8 @@ impl Default for Config {
             seed: 0,
             deadlock: true,
             io_dir: PathBuf::from("."),
+            replay: None,
+            env: Vec::new(),
         }
     }
 }
@@ -55,14 +64,15 @@ struct Frame {
     kind: FrameKind,
     /// The generator state of the enclosing frame, restored when this one ends
     outer_rng: u64,
-    /// Random draws made inside the frame and not yet settled by a constant frame
-    draws: u64,
+    /// The operator that drew a value TLC computes anew at each evaluation (`RandomElement`,
+    /// `JavaTime`) inside the frame, not yet settled by a constant frame
+    drawn: Option<&'static str>,
     /// Lines printed inside the frame, kept when it settles
     prints: Vec<String>,
     /// Register writes inside the frame, kept when it settles
     writes: Vec<(CV, CV)>,
-    /// Whether the frame read something TLC computes per evaluation (`TLCGet("level")`), so
-    /// its value must not be memoized for the whole model
+    /// Whether the frame read or wrote something TLC computes per evaluation (a search count
+    /// or a register), so its value must not be memoized for the whole model
     volatile: bool,
 }
 
@@ -70,14 +80,21 @@ struct Frame {
 pub struct Leave {
     /// Whether the frame's value may be memoized for the whole model
     pub memoize: bool,
+    /// Whether the frame read or wrote a register or count, so even a cache of its value
+    /// within one evaluation is stale once a register changes
+    pub volatile: bool,
 }
 
-/// A file write an ASSUME made, performed once the model is generated
+/// A file write an ASSUME or a constant definition made, performed once the model is
+/// generated
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Write {
     pub path: PathBuf,
     pub text: String,
     pub append: bool,
+    /// Whether the write creates missing parent directories, as the Json module's do and
+    /// CSVWrite does not
+    pub mkdir: bool,
 }
 
 /// What evaluating the constants did outside the model: lines printed, files written, and
@@ -94,11 +111,24 @@ pub struct Io {
 }
 
 impl Io {
-    /// Performs the file writes
-    pub fn apply(&self) -> R<()> {
+    /// Performs the file writes, returning what each written file held before (`None` when
+    /// it did not exist), which a later run over the same inputs reads instead
+    pub fn apply(&self) -> R<BTreeMap<PathBuf, Option<String>>> {
         use std::io::Write as _;
+        let mut before = BTreeMap::new();
+        for w in &self.writes {
+            if !before.contains_key(&w.path) {
+                let text = match std::fs::read_to_string(&w.path) {
+                    Ok(t) => Some(t),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+                    Err(e) => return Err(format!("{}: {e}", w.path.display())),
+                };
+                before.insert(w.path.clone(), text);
+            }
+        }
         for w in &self.writes {
             if let Some(dir) = w.path.parent()
+                && w.mkdir
                 && !dir.as_os_str().is_empty()
             {
                 std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
@@ -114,8 +144,19 @@ impl Io {
             };
             r.map_err(|e| format!("{}: {e}", w.path.display()))?;
         }
-        Ok(())
+        Ok(before)
     }
+}
+
+thread_local! {
+    /// What the round whose ASSUME failed printed and wrote: TLC has done both by then, so
+    /// they stand although the generation fails
+    static FAILED_IO: RefCell<Option<Io>> = const { RefCell::new(None) };
+}
+
+/// What the generation round that stopped on a failed ASSUME printed and wrote, emptied
+pub fn failed_io() -> Option<Io> {
+    FAILED_IO.with(|f| f.borrow_mut().take())
 }
 
 /// The generation-time state of the Java-implemented operators
@@ -132,6 +173,13 @@ pub struct Builtins {
     /// Notes for the model's header, such as a print that is not shown
     notes: RefCell<Vec<String>>,
     env: RefCell<Option<CV>>,
+    /// Whether the definitions TLC computes before the ASSUMEs are being evaluated, where a
+    /// file write happens as in an ASSUME
+    startup: Cell<bool>,
+    /// Whether a builtin failed the way TLC's Java fails, since the last `take_failed`
+    failed: Cell<bool>,
+    /// Memoized definitions whose value came from a draw, with the operator that drew
+    drawn: RefCell<BTreeMap<String, &'static str>>,
 }
 
 /// The TLC module's operators, evaluated natively unless a definition of the same name
@@ -169,7 +217,7 @@ impl Builtins {
         self.frames.borrow_mut().push(Frame {
             kind,
             outer_rng,
-            draws: 0,
+            drawn: None,
             prints: Vec::new(),
             writes: Vec::new(),
             volatile: false,
@@ -178,27 +226,37 @@ impl Builtins {
 
     /// Ends the innermost frame. `constant` says whether its value is a constant that holds
     /// for the whole model; `name` names it for errors and notes. A frame that is not
-    /// constant but drew a random value is refused, as TLC would draw again for each state
+    /// constant but drew a value TLC computes at each evaluation is refused, as TLC would
+    /// draw again for each state
     pub fn leave(&self, constant: bool, name: &str) -> R<Leave> {
         let mut frames = self.frames.borrow_mut();
         let f = frames.pop().expect("leave without enter");
         self.rng.set(f.outer_rng);
         let settled = f.kind == FrameKind::Assume || (constant && !f.volatile);
         // a constant frame that only read a count, inside an ASSUME, settles with the ASSUME
-        if !settled && f.draws > 0 && (!constant || frames.is_empty()) {
+        if let Some(op) = f.drawn
+            && !settled
+            && (!constant || frames.is_empty())
+        {
             // the frame is evaluated again for each state, where TLC draws again
             return Err(per_state(
-                "RandomElement",
+                op,
                 &format!(
                     "a new value each time TLC evaluates {name}, whose value depends on the state"
                 ),
             ));
         }
+        if let Some(op) = f.drawn
+            && settled
+            && f.kind == FrameKind::Def
+        {
+            self.drawn.borrow_mut().insert(name.to_string(), op);
+        }
         match frames.last_mut() {
             // an enclosing frame settles or drops these with its own value
             Some(up) if !settled => {
                 up.volatile |= f.volatile;
-                up.draws += f.draws;
+                up.drawn = up.drawn.or(f.drawn);
                 up.prints.extend(f.prints);
                 up.writes.extend(f.writes);
             }
@@ -224,6 +282,7 @@ impl Builtins {
         }
         Ok(Leave {
             memoize: constant && !f.volatile,
+            volatile: f.volatile,
         })
     }
 
@@ -238,6 +297,59 @@ impl Builtins {
 
     fn in_frame(&self) -> bool {
         !self.frames.borrow().is_empty()
+    }
+
+    /// Marks the evaluation of the definitions TLC computes before the ASSUMEs
+    pub fn set_startup(&self, on: bool) {
+        self.startup.set(on);
+    }
+
+    /// Whether a file write or `TLCSet("exit")` happens here, as TLC performs it once: in an
+    /// ASSUME, or in a definition TLC computes before the ASSUMEs
+    pub fn performs_effects(&self) -> bool {
+        self.startup.get() || self.in_assume()
+    }
+
+    /// Whether a builtin failed the way TLC's Java fails since the last call, which makes an
+    /// ASSUME false rather than unchecked
+    pub fn take_failed(&self) -> bool {
+        self.failed.replace(false)
+    }
+
+    /// `m`, recorded as a failure of TLC's evaluation when it is one
+    pub fn fail(&self, m: String) -> String {
+        if m.starts_with(EVAL_ERROR) {
+            self.failed.set(true);
+        }
+        m
+    }
+
+    /// Keeps what this round printed and wrote for [`failed_io`], as an ASSUME failed
+    pub fn stash_io(&self) {
+        let io = self.take_io();
+        FAILED_IO.with(|f| *f.borrow_mut() = Some(io));
+    }
+
+    /// Refuses constant `c`, which the cfg substitutes by definition `def`, when `def` drew
+    /// its value outside an ASSUME: TLC evaluates a substituted definition at each use and
+    /// draws again, though it computes `def` itself once
+    pub fn substituted(&self, c: &str, def: &str) -> R<()> {
+        match self.drawn.borrow().get(def) {
+            Some(op) if !self.in_assume() => Err(per_state(
+                op,
+                &format!(
+                    "a new value each time TLC evaluates {c}, which the cfg substitutes by {def}"
+                ),
+            )),
+            _ => Ok(()),
+        }
+    }
+
+    /// Marks the innermost frame as holding a value TLC computes anew at each evaluation
+    fn mark_drawn(&self, op: &'static str) {
+        if let Some(f) = self.frames.borrow_mut().last_mut() {
+            f.drawn = f.drawn.or(Some(op));
+        }
     }
 
     fn note(&self, n: String) {
@@ -321,6 +433,10 @@ impl Builtins {
     /// A TLC module operator `op` applied to constant `args`, or `None` when `op` is not one
     /// this evaluates (or takes other arguments)
     pub fn tlc(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
+        self.tlc_op(op, args).map(|r| r.map_err(|m| self.fail(m)))
+    }
+
+    fn tlc_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
         Some(match (op, args) {
             ("ToString", [v]) => Ok(CV::Str(to_tlc_string(v))),
             ("TLCEval", [v]) => Ok(v.clone()),
@@ -336,8 +452,10 @@ impl Builtins {
     pub fn tlc_name(&self, name: &str) -> Option<R<CV>> {
         match name {
             "JavaTime" => Some(if self.in_frame() {
-                // a cached generation would freeze the time TLC reads on every run
+                // a cached generation would freeze the time TLC reads on every run, and a
+                // definition whose value depends on the state reads it again for each state
                 self.effect("reads the time (JavaTime)".into());
+                self.mark_drawn("JavaTime");
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())
@@ -395,9 +513,7 @@ impl Builtins {
             ));
         }
         let v = self.draw(s)?;
-        if let Some(f) = self.frames.borrow_mut().last_mut() {
-            f.draws += 1;
-        }
+        self.mark_drawn("RandomElement");
         Ok(v)
     }
 
@@ -467,6 +583,7 @@ impl Builtins {
                         "a register TLC keeps for each worker as it explores",
                     ));
                 }
+                self.volatile();
                 self.register(k)
                     .ok_or_else(|| eval_error(format!("TLCGet({i}) of a register never set")))
             }
@@ -490,6 +607,7 @@ impl Builtins {
                             "a register TLC keeps for each worker as it explores",
                         ));
                     }
+                    self.volatile();
                     self.register(k).ok_or_else(|| {
                         eval_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
@@ -534,6 +652,8 @@ impl Builtins {
                 "a register TLC writes for each worker as it explores",
             ));
         }
+        // TLC computes a definition that sets a register at each use, as TLCSet is not constant
+        self.volatile();
         // TLCSet("exit", TRUE) stops a search, and there is none yet
         if matches!(k, CV::Int(_)) || matches!(k, CV::Str(s) if s.starts_with("s:")) {
             self.frames
@@ -561,6 +681,10 @@ impl Builtins {
     /// A CommunityModules operator that TLC implements in Java, by its qualified name
     /// `Module!Op`, applied to constant `args`; `None` when the generator does not compute it
     pub fn java(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
+        self.java_op(op, args).map(|r| r.map_err(|m| self.fail(m)))
+    }
+
+    fn java_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
         Some(match (op, args) {
             ("SequencesExt!SetToSeq", [s]) => s.elems().map(CV::Tup),
             ("IOUtils!IOEnv", []) => Ok(self.env()),
@@ -586,65 +710,112 @@ impl Builtins {
         self.env
             .borrow_mut()
             .get_or_insert_with(|| {
-                CV::rec(
-                    std::env::vars_os()
-                        .map(|(k, v)| {
-                            (
-                                k.to_string_lossy().into_owned(),
-                                CV::Str(v.to_string_lossy().into_owned()),
-                            )
-                        })
-                        .collect(),
-                )
+                let mut vars: BTreeMap<String, String> = std::env::vars_os()
+                    .map(|(k, v)| {
+                        (
+                            k.to_string_lossy().into_owned(),
+                            v.to_string_lossy().into_owned(),
+                        )
+                    })
+                    .collect();
+                for (k, v) in &self.config.env {
+                    match v {
+                        Some(v) => vars.insert(k.clone(), v.clone()),
+                        None => vars.remove(k),
+                    };
+                }
+                CV::rec(vars.into_iter().map(|(k, v)| (k, CV::Str(v))).collect())
             })
             .clone()
     }
 
-    fn path(&self, p: &str) -> PathBuf {
-        let p = Path::new(p);
-        if p.is_absolute() {
-            p.to_path_buf()
+    /// `p` resolved against the I/O directory, with `.` and `..` taken out by name, so two
+    /// spellings of one file are one file to the writes recorded. The system resolves a
+    /// `..` through the directory before it, so one that does not exist fails, as in TLC
+    fn path(&self, p: &str, op: &str) -> R<PathBuf> {
+        let raw = Path::new(p);
+        let full = if raw.is_absolute() {
+            raw.to_path_buf()
         } else {
-            self.config.io_dir.join(p)
+            self.config.io_dir.join(raw)
+        };
+        let mut prefix = PathBuf::new();
+        for c in full.components() {
+            if c == std::path::Component::ParentDir
+                && !prefix.as_os_str().is_empty()
+                && !prefix.is_dir()
+            {
+                return Err(eval_error(format!("{op}: {p}: No such file or directory")));
+            }
+            prefix.push(c);
         }
+        Ok(normalize(&full))
     }
 
-    /// Whether a file write happens here: only in an ASSUME, whose evaluation TLC performs
-    /// exactly once, since a constant definition's frame may still be dropped
+    /// Whether a file write happens here: in an ASSUME or a definition TLC computes before
+    /// the ASSUMEs, whose evaluation TLC performs exactly once
     fn writes_here(&self, op: &str) -> R<()> {
-        if self.in_assume() {
+        if self.performs_effects() {
             Ok(())
         } else {
             Err(per_state(
                 op,
-                "a file TLC writes each time it evaluates the call, which the generator does only in an ASSUME",
+                "a file TLC writes each time it evaluates the call, which the generator does only before the search",
             ))
         }
     }
 
     /// Records a file write, which the generator performs once the model is generated:
     /// `compile` may run several times, and a write must happen once
-    fn write_file(&self, path: &str, text: &str, append: bool, op: &str) -> R<()> {
+    fn write_file(&self, path: &str, text: &str, append: bool, mkdir: bool, op: &str) -> R<()> {
         self.writes_here(op)?;
-        let p = self.path(path);
+        let p = self.path(path, op)?;
+        // CSVWrite opens the file where it is, which fails without its directory
+        if !mkdir
+            && let Some(dir) = p.parent()
+            && !dir.as_os_str().is_empty()
+            && !dir.is_dir()
+            && !self
+                .io
+                .borrow()
+                .writes
+                .iter()
+                .any(|w| w.mkdir && w.path.starts_with(dir))
+        {
+            return Err(eval_error(format!(
+                "{op}: {}: no such directory",
+                p.display()
+            )));
+        }
         self.effect(format!("writes {}", p.display()));
         self.io.borrow_mut().writes.push(Write {
             path: p,
             text: text.to_string(),
             append,
+            mkdir,
         });
         Ok(())
     }
 
+    /// The text of file `p` before this run's writes: what an earlier run over the same
+    /// inputs saw, when this run replays it, or else the file
+    fn base_text(&self, p: &Path) -> std::io::Result<String> {
+        match self.config.replay.as_ref().and_then(|r| r.get(p)) {
+            Some(Some(t)) => Ok(t.clone()),
+            Some(None) => Err(std::io::ErrorKind::NotFound.into()),
+            None => std::fs::read_to_string(p),
+        }
+    }
+
     /// The text of a file, as the writes recorded so far leave it
     fn read_file(&self, path: &str, op: &str) -> R<String> {
-        let p = self.path(path);
+        let p = self.path(path, op)?;
         self.effect(format!("reads {}", p.display()));
         let io = self.io.borrow();
         let last_full = io.writes.iter().rposition(|w| w.path == p && !w.append);
         let mut text = match last_full {
             Some(i) => io.writes[i].text.clone(),
-            None => match std::fs::read_to_string(&p) {
+            None => match self.base_text(&p) {
                 Ok(t) => t,
                 Err(e)
                     if e.kind() == std::io::ErrorKind::NotFound
@@ -652,7 +823,7 @@ impl Builtins {
                 {
                     String::new()
                 }
-                Err(e) => return Err(format!("{op}: {}: {e}", p.display())),
+                Err(e) => return Err(eval_error(format!("{op}: {}: {e}", p.display()))),
             },
         };
         for w in &io.writes[last_full.map_or(0, |i| i + 1)..] {
@@ -670,7 +841,7 @@ impl Builtins {
             )));
         }
         let text = json_node(v)?.0;
-        self.write_file(path, &text, false, "JsonSerialize")?;
+        self.write_file(path, &text, false, true, "JsonSerialize")?;
         Ok(CV::Bool(true))
     }
 
@@ -685,14 +856,14 @@ impl Builtins {
             text.push_str(&json_node(x)?.0);
             text.push('\n');
         }
-        self.write_file(path, &text, false, "ndJsonSerialize")?;
+        self.write_file(path, &text, false, true, "ndJsonSerialize")?;
         Ok(CV::Bool(true))
     }
 
     fn json_deserialize(&self, path: &str) -> R<CV> {
         let text = self.read_file(path, "JsonDeserialize")?;
-        let j: serde_json::Value =
-            serde_json::from_str(&text).map_err(|e| format!("JsonDeserialize: {path}: {e}"))?;
+        let j: serde_json::Value = serde_json::from_str(&text)
+            .map_err(|e| eval_error(format!("JsonDeserialize: {path}: {e}")))?;
         from_json(&j)
     }
 
@@ -705,8 +876,9 @@ impl Builtins {
             if line.is_empty() {
                 continue;
             }
-            let j: serde_json::Value = serde_json::from_str(line)
-                .map_err(|e| format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1))?;
+            let j: serde_json::Value = serde_json::from_str(line).map_err(|e| {
+                eval_error(format!("ndJsonDeserialize: {path}: line {}: {e}", i + 1))
+            })?;
             out.push(from_json(&j)?);
         }
         Ok(CV::Tup(out))
@@ -721,9 +893,28 @@ impl Builtins {
         let params: Vec<String> = xs.iter().map(to_tlc_string).collect();
         let mut line = java_format(template, &params)?;
         line.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
-        self.write_file(path, &line, true, "CSVWrite")?;
+        self.write_file(path, &line, true, false, "CSVWrite")?;
         Ok(CV::Bool(true))
     }
+}
+
+/// `p` with `.` dropped and each `..` taking out the name before it, without reading the
+/// file system
+fn normalize(p: &Path) -> PathBuf {
+    use std::path::Component;
+    let mut out = PathBuf::new();
+    for c in p.components() {
+        match c {
+            Component::CurDir => {}
+            Component::ParentDir
+                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
+            {
+                out.pop();
+            }
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 /// What every refusal of an operator TLC evaluates for each state says, so the generator
@@ -1037,8 +1228,9 @@ fn json_array(v: &CV) -> R<Json> {
     match v {
         CV::Tup(xs) => write_json_array(&mut o, xs)?,
         CV::Set(_) | CV::Sym(_) => write_json_array(&mut o, &v.elems()?)?,
-        // a function that is not a sequence is an object, as `getArrayNode` falls back to
-        CV::Rec(_) | CV::Fun(_) => write_json_object(&mut o, v)?,
+        // a function that is not a sequence is an object, as `getArrayNode` falls back to;
+        // a record it cannot convert
+        CV::Fun(_) => write_json_object(&mut o, v)?,
         _ => return Err(eval_error(format!("ToJsonArray of {v}"))),
     }
     Ok(Json(o))
@@ -1051,7 +1243,7 @@ fn json_object(v: &CV) -> R<Json> {
 }
 
 /// A JSON value as the Json module reads it: arrays as sequences, objects as records,
-/// numbers as 32-bit integers
+/// numbers as 32-bit integers (see [`gson_int`])
 fn from_json(j: &serde_json::Value) -> R<CV> {
     use serde_json::Value as J;
     Ok(match j {
@@ -1063,73 +1255,156 @@ fn from_json(j: &serde_json::Value) -> R<CV> {
         ),
         J::Bool(b) => CV::Bool(*b),
         J::String(s) => CV::Str(s.clone()),
-        J::Number(n) => match n.as_i64().and_then(|i| i32::try_from(i).ok()) {
-            Some(i) => CV::Int(i as i64),
-            None => {
-                return Err(eval_error(format!(
-                    "JSON number {n} is not a 32-bit integer, the only number TLC reads"
-                )));
-            }
-        },
+        J::Number(n) => CV::Int(gson_int(n)),
         J::Null => return Err(eval_error("JSON null has no TLA+ value".into())),
     })
 }
 
-/// Java's `String.format(template, params)` for string parameters: `%s`, `%<n>$s`, `%%`
-/// and `%n`
+/// A JSON number as Gson's `getAsInt` reads it: an integer narrowed to its low 32 bits, and
+/// any other number's integer part narrowed the same way, so 1.9 is 1
+fn gson_int(n: &serde_json::Number) -> i64 {
+    if let Some(i) = n.as_i64() {
+        return i64::from(i as i32);
+    }
+    if let Some(u) = n.as_u64() {
+        return i64::from(u as u32 as i32);
+    }
+    // the remainder keeps the low 32 bits of the integer part exactly
+    let f = n.as_f64().unwrap_or(0.0).trunc() % 4_294_967_296.0;
+    i64::from(f as i64 as i32)
+}
+
+/// Java's `String.format(template, params)` for the string parameters CSVWrite passes:
+/// `%[index$][flags][width][.precision]conversion`, where `index` is a position or `<` for
+/// the last one used. A string takes `s`, `b` (true) and `h` (its hash in hex), each
+/// upper-cased as `S`, `B` and `H`, with only the `-` flag; `%%` and `%n` take none. Any
+/// other conversion, or a flag a string cannot take, fails with the message Java's does
 fn java_format(template: &str, params: &[String]) -> R<String> {
+    let fail = |m: String| eval_error(format!("CSVWrite: {m}"));
     let mut out = String::new();
     let mut next = 0usize;
-    let mut cs = template.chars().peekable();
-    while let Some(c) = cs.next() {
-        if c != '%' {
-            out.push(c);
+    let mut last: Option<usize> = None;
+    let cs: Vec<char> = template.chars().collect();
+    let mut i = 0;
+    while i < cs.len() {
+        if cs[i] != '%' {
+            out.push(cs[i]);
+            i += 1;
             continue;
         }
-        let mut spec = String::new();
-        while let Some(&d) = cs.peek() {
-            spec.push(d);
-            cs.next();
-            if d.is_ascii_alphabetic() || d == '%' {
-                break;
+        let start = i;
+        i += 1;
+        let digits = |i: &mut usize| {
+            let from = *i;
+            while *i < cs.len() && cs[*i].is_ascii_digit() {
+                *i += 1;
             }
+            cs[from..*i].iter().collect::<String>()
+        };
+        // an explicit index is digits followed by `$`; otherwise the digits are flags and width
+        let mut index = None;
+        let save = i;
+        let d = digits(&mut i);
+        if !d.is_empty() && cs.get(i) == Some(&'$') {
+            i += 1;
+            index = Some(d);
+        } else {
+            i = save;
         }
-        match spec.as_str() {
-            "%" => out.push('%'),
-            "n" => out.push_str(if cfg!(windows) { "\r\n" } else { "\n" }),
-            "s" | "S" => {
-                let p = params.get(next).ok_or_else(|| {
-                    eval_error(format!(
-                        "CSVWrite template {template:?} has more %s than values"
-                    ))
-                })?;
-                next += 1;
-                out.push_str(&if spec == "S" {
-                    p.to_uppercase()
-                } else {
-                    p.clone()
-                });
+        let mut flags = String::new();
+        while let Some(&f) = cs.get(i).filter(|f| "-#+ 0,(<".contains(**f)) {
+            if flags.contains(f) {
+                return Err(fail(format!("Flags = '{f}'")));
             }
-            s if s.ends_with("$s") || s.ends_with("$S") => {
-                let i: usize = s[..s.len() - 2]
-                    .parse()
-                    .map_err(|_| format!("CSVWrite template {template:?}: unsupported %{s}"))?;
-                let p = i
-                    .checked_sub(1)
-                    .and_then(|i| params.get(i))
-                    .ok_or_else(|| {
-                        eval_error(format!(
-                            "CSVWrite template {template:?} names value {i}, past the {} given",
-                            params.len()
-                        ))
-                    })?;
-                out.push_str(&if s.ends_with('S') {
-                    p.to_uppercase()
-                } else {
-                    p.clone()
-                });
+            flags.push(f);
+            i += 1;
+        }
+        let width = digits(&mut i);
+        let precision = if cs.get(i) == Some(&'.') {
+            i += 1;
+            Some(digits(&mut i))
+        } else {
+            None
+        };
+        let Some(&conv) = cs.get(i) else {
+            return Err(fail(format!(
+                "Format specifier '{}'",
+                cs[start..].iter().collect::<String>()
+            )));
+        };
+        i += 1;
+        let spec: String = cs[start..i].iter().collect();
+        let width: Option<usize> = (!width.is_empty()).then(|| width.parse().unwrap_or(usize::MAX));
+        let precision: Option<usize> = precision.map(|p| p.parse().unwrap_or(usize::MAX));
+        let left = flags.contains('-');
+        if left && width.is_none() {
+            return Err(fail(spec));
+        }
+        let pad = |text: String| match width {
+            Some(w) if text.chars().count() < w => {
+                let fill = " ".repeat(w - text.chars().count());
+                if left { text + &fill } else { fill + &text }
             }
-            s => return Err(format!("CSVWrite template {template:?}: unsupported %{s}")),
+            _ => text,
+        };
+        match conv {
+            '%' | 'n' => {
+                if let Some(f) = flags.chars().find(|f| *f != '-') {
+                    return Err(fail(format!("Flags = '{f}'")));
+                }
+                if let Some(p) = precision {
+                    return Err(fail(p.to_string()));
+                }
+                if conv == 'n' {
+                    if let Some(w) = width {
+                        return Err(fail(w.to_string()));
+                    }
+                    out.push_str(if cfg!(windows) { "\r\n" } else { "\n" });
+                } else {
+                    out.push_str(&pad("%".into()));
+                }
+            }
+            's' | 'S' | 'b' | 'B' | 'h' | 'H' => {
+                // `#` needs a Formattable, which no string is
+                if let Some(f) = flags.chars().find(|f| !"-<".contains(*f)) {
+                    return Err(fail(format!("Conversion = {conv}, Flags = {f}")));
+                }
+                let at = if flags.contains('<') {
+                    last
+                } else if let Some(n) = &index {
+                    n.parse::<usize>().ok().and_then(|n| n.checked_sub(1))
+                } else {
+                    next += 1;
+                    Some(next - 1)
+                };
+                let Some(p) = at.and_then(|a| params.get(a)) else {
+                    return Err(fail(format!("Format specifier '{spec}'")));
+                };
+                last = at;
+                let text = match conv.to_ascii_lowercase() {
+                    's' => p.clone(),
+                    'b' => "true".into(),
+                    _ => {
+                        let h = p
+                            .encode_utf16()
+                            .fold(0i32, |h, u| h.wrapping_mul(31).wrapping_add(i32::from(u)));
+                        format!("{:x}", h as u32)
+                    }
+                };
+                let text = match precision {
+                    Some(n) => text.chars().take(n).collect(),
+                    None => text,
+                };
+                let text = if conv.is_ascii_uppercase() {
+                    text.to_uppercase()
+                } else {
+                    text
+                };
+                out.push_str(&pad(text));
+            }
+            'c' | 'C' | 'd' | 'o' | 'x' | 'X' | 'e' | 'E' | 'f' | 'g' | 'G' | 'a' | 'A' | 't'
+            | 'T' => return Err(fail(format!("{conv} != java.lang.String"))),
+            c => return Err(fail(format!("Conversion = '{c}'"))),
         }
     }
     Ok(out)
