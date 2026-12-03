@@ -32,7 +32,7 @@ use stage::{Cx, Env, Gen, V};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
-use ty::{Edge, Layout, Reach, Step, Ty};
+use ty::{Edge, Layout, Promotion, Reach, Step, Ty};
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
 use warpspec_syntax::lower::{Ast, Def, Module};
@@ -76,11 +76,11 @@ struct Args {
     /// --emit-cuda or --emit-c, what that lowering refused; an empty list when nothing does
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
-    /// Keeps a leaf Init gives integers an integer when Next also stores a value of another
-    /// kind there, so storing it stops the run as an overflow, rather than typing the leaf as
-    /// an enum of every value; set when that enum keeps widening (see `generate`)
+    /// Leaves Init gives integers, by path, that stay integers when Next also stores a value
+    /// of another kind there, so storing it stops the run as an overflow, rather than being
+    /// typed as an enum of every value; set for leaves whose enum fails (see `generate`)
     #[arg(skip)]
-    int_leaves_stay_ints: bool,
+    int_leaves: BTreeSet<String>,
 }
 
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
@@ -193,6 +193,9 @@ impl Locals {
 /// lower holds the error
 struct Sources {
     modules: HashMap<String, std::result::Result<Module, String>>,
+    /// The identifiers and strings of every loaded module's text, the root module's first,
+    /// in the order SANY reads them (see `stage::FieldOrder`)
+    names: Vec<String>,
 }
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
@@ -218,7 +221,17 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     }
     let mut sources = Sources {
         modules: HashMap::new(),
+        names: Vec::new(),
     };
+    // SANY reads the root module before the modules it loads
+    let root = args.spec.file_stem().unwrap_or_default().to_string_lossy();
+    let mut files: Vec<_> = checked.sources().iter().collect();
+    files.sort_by_key(|f| *f.name != *root);
+    for f in files {
+        sources
+            .names
+            .extend(warpspec_syntax::interned_names(&f.text));
+    }
     for file in checked.sources() {
         if STANDARD.contains(&&*file.name) {
             continue;
@@ -1176,15 +1189,26 @@ fn describe(t: &Ty) -> String {
 
 /// Generates the model. `extra` widens the universes inferred from Init, and `reach` the
 /// invariant integer bounds, by how far successors were staged to reach past them
+/// and `promoted` gets the integer leaves typed as enums of the other values Next stores
 fn compile(
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
+    promoted: &mut BTreeSet<String>,
 ) -> Result<(Model, Report)> {
     cv::UNDECIDED_ORDER.with(|u| u.take());
-    let mut promoted = false;
-    let res = compile_staged(args, extra, reach, &mut promoted)
-        .map_err(|e| if promoted { Promoted(e).into() } else { e });
+    promoted.clear();
+    let res = compile_staged(args, extra, reach, promoted).map_err(|e| {
+        if promoted.is_empty() {
+            e
+        } else {
+            Promoted {
+                leaves: promoted.clone(),
+                cause: e,
+            }
+            .into()
+        }
+    });
     // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
     // whether two forms of one set are equal, so neither the model nor an error such as a
     // false ASSUME would be TLC's
@@ -1200,7 +1224,7 @@ fn compile_staged(
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
-    promoted: &mut bool,
+    promoted: &mut BTreeSet<String>,
 ) -> Result<(Model, Report)> {
     let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
     let name = args.spec.file_stem().unwrap().to_string_lossy().to_string();
@@ -1326,6 +1350,8 @@ fn compile_staged(
         cont: Default::default(),
         cdot,
         bits: Default::default(),
+        fields: field_order(args, &sources),
+        stops: Default::default(),
     };
     let e = |s: String| eyre!(s);
     let no_behavior = cfg.spec.is_none() && cfg.init.is_none() && cfg.next.is_none();
@@ -1480,10 +1506,12 @@ fn compile_staged(
                     .get(v)
                     .cloned()
                     .unwrap_or_default();
-                let t = Ty::infer(v, &vals, extra, args.int_bits, !args.int_leaves_stay_ints).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
-                // Init gives it only integers, so the enum is one Next's other values made
-                *promoted |=
-                    matches!(t, Ty::Enum(_)) && vals.iter().all(|x| matches!(x, CV::Int(_)));
+                let mut promote = Promotion {
+                    stay: args.int_leaves.clone(),
+                    made: BTreeSet::new(),
+                };
+                let t = Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                promoted.extend(promote.made);
                 notes.push(format!(
                     "{v}: type inferred from Init and widened from Next ({})",
                     describe(&t)
@@ -1932,9 +1960,12 @@ fn compile_staged(
     Ok((model, report))
 }
 
-/// The generation rounds never stopped widening an inferred universe
+/// The generation rounds never stopped widening an inferred universe, with `leaves` the
+/// integer leaves typed as enums of the other values Next stores
 #[derive(Debug)]
-struct StillWidening;
+struct StillWidening {
+    leaves: BTreeSet<String>,
+}
 
 impl std::fmt::Display for StillWidening {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -1944,13 +1975,43 @@ impl std::fmt::Display for StillWidening {
 
 impl std::error::Error for StillWidening {}
 
-/// Generation failed with an integer leaf typed as an enum of the other values Next stores
+/// The order TLC interns names in: the cfg's string and model values, which TLC reads before
+/// the spec, then the modules' identifiers and strings
+fn field_order(args: &Args, sources: &Sources) -> stage::FieldOrder {
+    fn values(v: &cfg::Value, out: &mut Vec<String>) {
+        match v {
+            cfg::Value::Str(s) | cfg::Value::Model(s) => out.push(s.clone()),
+            cfg::Value::Set(xs) => xs.iter().for_each(|x| values(x, out)),
+            cfg::Value::Int(_) | cfg::Value::Bool(_) => {}
+        }
+    }
+    let mut names = Vec::new();
+    if let Ok(c) = warpspec_syntax::cfg::parse_file(&args.cfg) {
+        for k in &c.constants {
+            match k {
+                warpspec_syntax::cfg::Constant::Value { value, .. } => values(value, &mut names),
+                warpspec_syntax::cfg::Constant::Point { args, value, .. } => {
+                    args.iter().for_each(|a| values(a, &mut names));
+                    values(value, &mut names);
+                }
+                _ => {}
+            }
+        }
+    }
+    stage::FieldOrder::new(names.into_iter().chain(sources.names.iter().cloned()))
+}
+
+/// Generation failed with `leaves`, integer leaves, typed as enums of the other values Next
+/// stores
 #[derive(Debug)]
-struct Promoted(color_eyre::eyre::Report);
+struct Promoted {
+    leaves: BTreeSet<String>,
+    cause: color_eyre::eyre::Report,
+}
 
 impl std::fmt::Display for Promoted {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        write!(f, "{:#}", self.0)
+        write!(f, "{:#}", self.cause)
     }
 }
 
@@ -1959,41 +2020,61 @@ impl std::error::Error for Promoted {}
 /// Generates the model. A leaf Init gives integers that Next also gives a model value or a
 /// string is typed as an enum of every value it stores, which only settles when Next's
 /// arithmetic on it does: a counter guarded by `x < 3` adds `x + 1` for every member, since
-/// staging does not see the guard. When the rounds never settle, or the enum fails generation,
-/// say because Next also stores an integer of a range too wide to list, the leaves stay
-/// integers, and storing a value of another kind there stops the run as an overflow
+/// staging does not see the guard. When the rounds never settle, or generation fails, say
+/// because Next also stores an integer of a range too wide to list there, every such leaf
+/// stays an integer, so storing a value of another kind there stops the run as an
+/// overflow. Then each is typed as an enum again where the model still generates, so only
+/// the leaves whose enum fails stay integers
 fn generate(args: &Args) -> Result<(Model, Report)> {
-    if args.int_leaves_stay_ints {
-        return generate_rounds(args);
-    }
     let first = match generate_rounds(args) {
         Err(e) => e,
         out => return out,
     };
-    let why = if first.downcast_ref::<StillWidening>().is_some() {
-        "typing them as enums kept widening".to_string()
+    let (leaves, why) = if let Some(w) = first.downcast_ref::<StillWidening>() {
+        (
+            w.leaves.clone(),
+            "typing them as enums kept widening".to_string(),
+        )
     } else if let Some(p) = first.downcast_ref::<Promoted>() {
-        format!("typing them as enums failed: {p}")
+        (
+            p.leaves.clone(),
+            format!("typing them as enums failed: {p}"),
+        )
     } else {
         return Err(first);
     };
-    let ints = Args {
-        int_leaves_stay_ints: true,
+    if leaves.is_empty() {
+        return Err(first);
+    }
+    let with = |stay: &BTreeSet<String>| Args {
+        int_leaves: args.int_leaves.union(stay).cloned().collect(),
         ..args.clone()
     };
-    match generate_rounds(&ints) {
-        Ok((model, mut report)) => {
-            report.notes.push(format!(
-                "integer leaves that Next also stores other kinds of values into stay integers, so storing one stops the run as an overflow: {why}"
-            ));
-            Ok((model, report))
-        }
+    let mut stay = leaves.clone();
+    let mut out = match generate_rounds(&with(&stay)) {
+        Ok(out) => out,
         // the enum's own failure, which the leaves staying integers did not get past
-        Err(_) => match first.downcast::<Promoted>() {
-            Ok(Promoted(e)) => Err(e),
-            Err(e) => Err(e),
-        },
+        Err(e) => {
+            return match first.downcast::<Promoted>() {
+                Ok(p) => Err(p.cause),
+                Err(_) => Err(e),
+            };
+        }
+    };
+    for leaf in &leaves {
+        let mut fewer = stay.clone();
+        fewer.remove(leaf);
+        if let Ok(o) = generate_rounds(&with(&fewer)) {
+            stay = fewer;
+            out = o;
+        }
     }
+    let names: Vec<&str> = stay.iter().map(String::as_str).collect();
+    out.1.notes.push(format!(
+        "{}: integer leaves that Next also stores other kinds of values into stay integers, so storing one stops the run as an overflow: {why}",
+        names.join(", ")
+    ));
+    Ok(out)
 }
 
 /// Generates the model, regenerating while inferred universes or invariant bounds widen
@@ -2002,10 +2083,11 @@ fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
     let mut extra: BTreeMap<String, BTreeSet<CV>> = BTreeMap::new();
     let mut round = 0;
     let none = BTreeMap::new();
+    let mut promoted = BTreeSet::new();
     let out = loop {
         stage::WIDEN.with(|w| w.borrow_mut().clear());
         stage::REACH.with(|r| r.borrow_mut().clear());
-        let res = compile(args, &extra, &none);
+        let res = compile(args, &extra, &none, &mut promoted);
         let mut grew = false;
         for (t, x) in stage::WIDEN.with(|w| w.take()) {
             grew |= extra.entry(t).or_default().insert(x);
@@ -2027,7 +2109,7 @@ fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
             let mut wide_round = 0;
             let wide = loop {
                 stage::WIDEN.with(|w| w.borrow_mut().clear());
-                let out = compile(args, &wide_extra, &reach);
+                let out = compile(args, &wide_extra, &reach, &mut BTreeSet::new());
                 let mut grew = false;
                 for (t, x) in stage::WIDEN.with(|w| w.take()) {
                     grew |= wide_extra.entry(t).or_default().insert(x);
@@ -2056,7 +2138,7 @@ fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
         }
         round += 1;
         if round > 64 {
-            return Err(StillWidening.into());
+            return Err(StillWidening { leaves: promoted }.into());
         }
     };
     Ok(out)
@@ -2539,7 +2621,7 @@ mod tests {
     use super::{Args, Report, compile, distinct_outputs, generate};
     use crate::ty::{Edge, Past, Reach, Ty};
     use clap::Parser;
-    use std::collections::BTreeMap;
+    use std::collections::{BTreeMap, BTreeSet};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -2555,9 +2637,14 @@ mod tests {
             &format!("{dir}/SymBounds.cfg"),
             out.to_str().unwrap(),
         ]);
-        let err = compile(&args, &BTreeMap::new(), &BTreeMap::new())
-            .err()
-            .expect("SymBounds must be refused");
+        let err = compile(
+            &args,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut BTreeSet::new(),
+        )
+        .err()
+        .expect("SymBounds must be refused");
         assert!(
             format!("{err:?}").contains("its type differs from its symmetric image's"),
             "{err:?}"
@@ -2577,7 +2664,12 @@ mod tests {
                 &format!("{dir}/{cfg}.cfg"),
                 out.to_str().unwrap(),
             ]);
-            compile(&args, &BTreeMap::new(), &BTreeMap::new())
+            compile(
+                &args,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &mut BTreeSet::new(),
+            )
         };
         let err = run("ParamAssumeFalse")
             .err()
@@ -2601,8 +2693,13 @@ mod tests {
             &format!("{dir}/SanyFront.cfg"),
             out.to_str().unwrap(),
         ]);
-        let (model, report) =
-            compile(&args, &BTreeMap::new(), &BTreeMap::new()).expect("SanyFront generates");
+        let (model, report) = compile(
+            &args,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut BTreeSet::new(),
+        )
+        .expect("SanyFront generates");
         assert_eq!(model.init.len(), 1);
         assert!(
             report.types.iter().any(|t| t == "tag: enum of 2"),
@@ -2718,7 +2815,13 @@ mod tests {
             dir.join("Main.cfg").to_str().unwrap(),
             dir.join("out.rs").to_str().unwrap(),
         ]);
-        let r = compile(&args, &BTreeMap::new(), &BTreeMap::new()).map(|(_, report)| report);
+        let r = compile(
+            &args,
+            &BTreeMap::new(),
+            &BTreeMap::new(),
+            &mut BTreeSet::new(),
+        )
+        .map(|(_, report)| report);
         std::fs::remove_dir_all(&dir).unwrap();
         r
     }

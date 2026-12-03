@@ -528,14 +528,14 @@ impl Ty {
     /// generation rounds found Next storing; an integer starts at its least initial value
     /// with no upper bound, so `close` adds slack and the overflow check guards the rest.
     /// With `slack`, the `--int-bits` given explicitly, an integer Next steps below that start
-    /// gets `slack` bits of room below it as well; with `promote`, one Next also gives values
-    /// of other kinds becomes an enum of all of them
+    /// gets `slack` bits of room below it as well. One Next also gives values of other kinds
+    /// becomes an enum of all of them, unless `promote` keeps it an integer
     pub fn infer(
         path: &str,
         vals: &[CV],
         extra: &BTreeMap<String, BTreeSet<CV>>,
         slack: Option<u32>,
-        promote: bool,
+        promote: &mut Promotion,
     ) -> R<Ty> {
         let more = |t: &str| {
             extra
@@ -557,9 +557,10 @@ impl Ty {
         Ok(match first {
             CV::Int(_) if vals.iter().all(|v| matches!(v, CV::Int(_))) => {
                 let stored = more(path);
-                if promote && stored.iter().any(|v| !matches!(v, CV::Int(_))) {
+                if !promote.stay.contains(path) && stored.iter().any(|v| !matches!(v, CV::Int(_))) {
                     // Next stores values of other kinds too, such as a string standing for
                     // no value: an enum of every value, which widens like any other
+                    promote.made.insert(path.to_string());
                     return Ok(atoms(path, vals.to_vec()));
                 }
                 let ints = || vals.iter().map(|v| v.as_int().unwrap());
@@ -1116,4 +1117,14 @@ impl Layout {
                 .collect(),
         })
     }
+}
+
+/// Which integer leaves `Ty::infer` types as an enum of the other kinds of values Next
+/// stores there, by path such as `r.val` or `f[_]`
+#[derive(Clone, Debug, Default)]
+pub struct Promotion {
+    /// Leaves that stay integers, storing another kind there stopping the run as an overflow
+    pub stay: BTreeSet<String>,
+    /// Leaves typed as such an enum
+    pub made: BTreeSet<String>,
 }

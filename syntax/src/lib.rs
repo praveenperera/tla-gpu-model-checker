@@ -39,6 +39,27 @@ pub fn parse(module: &str, src: &str) -> Result<ast::Module, Diagnostic> {
         .map_err(|err| Diagnostic::new(err.phase, module.to_owned(), err.range, err.message))
 }
 
+/// The identifiers and string values of a module's text, in the order SANY's parser first
+/// reads them, which is the order TLC interns them in and so compares record fields in;
+/// comments and text outside the module are skipped, and a name is listed at each use
+pub fn interned_names(src: &str) -> Vec<String> {
+    let lexed = lexer::lex(src);
+    let toks = &lexed.tokens;
+    let first = toks.iter().position(|t| t.kind == lexer::Tk::BeginModule);
+    let last = toks.iter().rposition(|t| t.kind == lexer::Tk::EndModule);
+    let (Some(first), Some(last)) = (first, last) else {
+        return Vec::new();
+    };
+    toks[first..last]
+        .iter()
+        .filter_map(|t| match t.kind {
+            lexer::Tk::Ident => Some(t.text(src).to_string()),
+            lexer::Tk::Str => Some(parser::unescape_str(t.text(src))),
+            _ => None,
+        })
+        .collect()
+}
+
 /// Where modules named by EXTENDS and INSTANCE are looked up: the root module's own
 /// directory, then the library's directories in order, then its in-memory modules, then the
 /// standard modules built into this crate

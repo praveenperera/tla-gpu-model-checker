@@ -1782,6 +1782,69 @@
           "result": "evaluation error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/MixedUniverseSet.tla",
+      "models": [
+        {
+          "path": "specs/regress/MixedUniverseSet.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/WideEnum.tla",
+      "models": [
+        {
+          "path": "specs/regress/WideEnum.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/FieldOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/FieldOrder.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/FieldOrderReverse.tla",
+      "models": [
+        {
+          "path": "specs/regress/FieldOrderReverse.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/NestedPromotion.tla",
+      "models": [
+        {
+          "path": "specs/regress/NestedPromotion.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/GlobalPromotion.tla",
+      "models": [
+        {
+          "path": "specs/regress/GlobalPromotion.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }
