@@ -429,7 +429,7 @@ cargo xtask build ptx sm_120   # or sm_89 for an L40S; older-arch PTX JITs forwa
 
 ## Testing and CI
 
-Every pull request to `master`, and every push to it, runs `.github/workflows/ci.yml` on Linux: formatting, clippy with warnings denied and lockfiles that match the manifests (the workspace, `xtask/` and `host/`); `cargo test` for the workspace and for `xtask/`, with tlaplus/Examples, CommunityModules and the TLAPS library fetched at pinned commits for the syntax tests; and the host's unit tests and chaos-sizing suite in a release build. The slower passes below run by hand.
+Every pull request to `master`, and every push to it, runs `.github/workflows/ci.yml` on Linux: formatting, clippy with warnings denied and lockfiles that match the manifests (the workspace, `xtask/` and `host/`); `cargo test` for the workspace and for `xtask/` (all but `xtask/tests/trace_validate.rs`, which needs TLC), with tlaplus/Examples, CommunityModules and the TLAPS library fetched at pinned commits for the syntax tests; and the host's unit tests and chaos-sizing suite in a release build. The slower passes below run by hand.
 
 Two suites check that nothing but the spec decides what a check finds:
 
