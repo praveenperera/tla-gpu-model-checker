@@ -396,25 +396,24 @@ fn deadlock_exits_11() {
 #[test]
 fn a_pruned_runtime_tree_is_rewritten() {
     let cache = tempfile::tempdir().expect("a temporary directory");
-    let check = |backend: &str| {
+    let check = |spec: &str, backend: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-        cmd.args([
-            "check",
-            "cli/tests/specs/Jugs.tla",
-            "--cpu",
-            "--cpu-backend",
-            backend,
-            "--json",
-        ])
-        .arg("--cache-dir")
-        .arg(cache.path())
-        .env("WARPSPEC_GEN", generator())
-        .current_dir(repo());
+        cmd.args(["check", spec, "--cpu", "--cpu-backend", backend, "--json"])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_GEN", generator())
+            .current_dir(repo());
         json(&cmd.output().expect("run warpspec"))
     };
 
-    let first = check("jit");
-    assert_eq!(first["result"], "violation", "{first}");
+    // only a rustc build reads the tree, so a JIT check never writes it
+    let jit = check("cli/tests/specs/Jugs.tla", "jit");
+    assert_eq!(jit["result"], "violation", "{jit}");
+    assert!(!cache.path().join("runtime").exists());
+
+    // another spec builds the tree, so the racing Jugs checks below each build a runner
+    let first = check("cli/tests/specs/Countdown.tla", "rustc");
+    assert_eq!(first["result"], "deadlock", "{first}");
     let trees: Vec<PathBuf> = std::fs::read_dir(cache.path().join("runtime"))
         .expect("a runtime directory")
         .map(|e| e.expect("an entry").path())
