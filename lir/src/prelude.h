@@ -22,6 +22,8 @@ __extension__ typedef unsigned __int128 ws_u128;
 #endif
 
 #if defined(__GNUC__) || defined(__clang__)
+/* a TLA+ `x = x`, which liveness atoms compare often, is a self-comparison in C too */
+#pragma GCC diagnostic ignored "-Wtautological-compare"
 #define WS_UNUSED __attribute__((unused))
 #define WS_UNREACHABLE() __builtin_unreachable()
 #elif defined(_MSC_VER)

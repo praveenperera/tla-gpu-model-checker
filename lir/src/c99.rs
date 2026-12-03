@@ -4,8 +4,9 @@
 //! The output is the prelude (`prelude.h`: the `ws_*` integer types, the `ws_sink` the
 //! host fills in and the helpers), the model's types, constants and functions, all `static`,
 //! then the entry points the host calls over a state's packed words: `ws_successors`,
-//! `ws_invariants_hold`, `ws_fingerprint` and, for a generated model, `ws_traced_successors`
-//! and `ws_overflow_slot`
+//! `ws_invariants_hold`, `ws_fingerprint`, for a generated model `ws_traced_successors` and
+//! `ws_overflow_slot`, and for a model whose liveness atoms lowered `ws_live_state` and
+//! `ws_live_step`
 //!
 //! C has none of C++'s references, templates or lambdas, so:
 //! - an array is a struct around a C array (`ws_aK`), which copies, assigns, passes and
@@ -28,8 +29,8 @@ use std::fmt::Write as _;
 
 use crate::gpu::{Blocker, Kind};
 use crate::ir::{
-    Arg, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Local, Module,
-    Pass, Place, SinkCall, Stmt, Ty, UnOp,
+    Arg, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, Int, Intrinsic, Label, Liveness,
+    Local, Module, Pass, Place, SinkCall, Stmt, Ty, UnOp,
 };
 
 type R<T> = Result<T, String>;
@@ -105,7 +106,8 @@ fn model_text(types: &mut Types, m: &Module) -> R<String> {
     }
     let mut protos = String::new();
     let mut fns = String::new();
-    for f in &m.funcs {
+    // the liveness atoms' functions too, when they lowered
+    for f in m.all_funcs() {
         let head = head(types, f).map_err(|err| format!("{}: {err}", f.name))?;
         writeln!(protos, "{head};").unwrap();
         let body = FnEmitter::new(types, m, f)
@@ -211,12 +213,24 @@ impl Types {
         let mut def = String::new();
         match t {
             Ty::Array(e, n) => {
-                if *n == 0 {
-                    return Err("an empty array, which C has no type for".into());
-                }
                 let en = self.name(e)?;
                 let k = self.seen.len();
                 let a = format!("ws_a{k}");
+                if *n == 0 {
+                    // C has no empty array, so one unread element stands in; every empty
+                    // array is equal and none is less
+                    write!(
+                        def,
+                        "typedef struct {{ {en} v[1]; }} {a};\n\
+                         WS_FN {a} {a}_fill({en} x) {{\n    {a} a;\n    a.v[0] = x;\n    return a;\n}}\n\
+                         WS_FN bool {a}_eq({a} a, {a} b) {{\n    (void)a;\n    (void)b;\n    return true;\n}}\n\
+                         WS_FN bool {a}_lt({a} a, {a} b) {{\n    (void)a;\n    (void)b;\n    return false;\n}}\n"
+                    )
+                    .unwrap();
+                    self.seen.push(t.clone());
+                    self.defs.push_str(&def);
+                    return Ok(a);
+                }
                 let eq = self.cmp(e, "eq", "a.v[i]", "b.v[i]")?;
                 let lt = self.cmp(e, "lt", "a.v[i]", "b.v[i]")?;
                 write!(
@@ -297,6 +311,8 @@ fn const_init(v: &ConstVal, t: &Ty) -> R<String> {
     Ok(match (v, t) {
         (ConstVal::Int(v), Ty::Int(i)) => lit(*i, *v)?,
         (ConstVal::Bool(b), Ty::Bool) => b.to_string(),
+        // the stand-in element of an empty array is never read
+        (ConstVal::Array(vs), Ty::Array(..)) if vs.is_empty() => "{ 0 }".into(),
         (ConstVal::Array(vs), Ty::Array(e, n)) if vs.len() as u64 == *n => {
             let parts = vs.iter().map(|v| const_init(v, e)).collect::<R<Vec<_>>>()?;
             format!("{{ {{ {} }} }}", parts.join(", "))
@@ -363,14 +379,30 @@ fn entry_points(types: &mut Types, m: &Module) -> R<String> {
             _ => None,
         })
         .ok_or("the model has no CHECK_DEADLOCK")?;
-    Ok(format!(
+    let mut out = format!(
         "#define WS_WORDS {words}\n\
          static const bool ws_check_deadlock WS_UNUSED = {deadlock};\n\
          static WS_UNUSED uint32_t ws_successors(const uint64_t *s, ws_sink *sink) {{\n    return m_successors((const {state} *)s, sink);\n}}\n\
          static WS_UNUSED uint32_t ws_invariants_hold(const uint64_t *s) {{\n    return m_invariants_hold((const {state} *)s);\n}}\n\
          static WS_UNUSED uint64_t ws_fingerprint(const uint64_t *s) {{\n    return m_fingerprint((const {state} *)s);\n}}\n",
         words = m.meta.words,
-    ))
+    );
+    // the atoms set bits in `out`, which the caller zeroes and sizes to WS_LIVE_SW or
+    // WS_LIVE_EW words (one at least), as the Rust model's `live` module does
+    if let Liveness::Lowered(l) = &m.live {
+        let (sw, ew) = (l.state_words(), l.step_words());
+        let sa = types.name(&Ty::Array(Box::new(Ty::Int(Int::U64)), sw))?;
+        let ea = types.name(&Ty::Array(Box::new(Ty::Int(Int::U64)), ew))?;
+        write!(
+            out,
+            "#define WS_LIVE_SW {sw}\n\
+             #define WS_LIVE_EW {ew}\n\
+             static WS_UNUSED uint32_t ws_live_state(const uint64_t *s, bool init, uint64_t *out) {{\n    return m_live_state((const {state} *)s, init, ({sa} *)out);\n}}\n\
+             static WS_UNUSED uint32_t ws_live_step(const uint64_t *s, const uint64_t *t, bool real, uint64_t *out) {{\n    return m_live_step((const {state} *)s, (const {state} *)t, real, ({ea} *)out);\n}}\n",
+        )
+        .unwrap();
+    }
+    Ok(out)
 }
 
 fn state_ty(m: &Module) -> Ty {
