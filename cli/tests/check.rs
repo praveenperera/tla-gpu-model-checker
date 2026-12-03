@@ -4050,7 +4050,8 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
 }
 
 /// A JSON report without what may differ between two runs of the same check: timings, rates,
-/// memory, the cache, the CPU backend, and the name the runner gives the model
+/// memory and the table sized from it, the cache, the CPU backend, and the name the runner
+/// gives the model
 fn comparable(mut v: Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
@@ -4060,8 +4061,6 @@ fn comparable(mut v: Value) -> Value {
                         || k.ends_with("_s")
                         || k.ends_with("per_s")
                         || k == "peak_rss"
-                        // half the memory free when the run starts
-                        || k == "ram_budget"
                         || k == "timings"
                         || k == "cache"
                         || k == "cpu_backend")
@@ -4075,6 +4074,11 @@ fn comparable(mut v: Value) -> Value {
     strip(&mut v);
     if let Some(r) = v.get_mut("runner").and_then(Value::as_object_mut) {
         r.remove("spec");
+        // the fingerprint table is sized from the memory free when the run starts
+        if let Some(x) = r.get_mut("extra").and_then(Value::as_object_mut) {
+            x.remove("slots");
+            x.remove("auto");
+        }
     }
     v
 }
@@ -4502,7 +4506,8 @@ fn zero_rustc_backends_cache_their_model() {
 
 /// A cached C lowering is used only as the pair the generator hashed: a description whose
 /// checks were dropped, or a safety-only `model.c` beside a description with liveness checks,
-/// is lowered again rather than passing a property nothing checked
+/// is lowered again rather than passing a property nothing checked, and the JIT refuses a
+/// description whose liveness tables are not its model's however it is handed one
 #[test]
 fn a_cached_lowering_cannot_drop_a_liveness_check() {
     let cache = tempfile::tempdir().expect("temp dir");
@@ -4582,6 +4587,36 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
     for backend in ["c", "jit"] {
         violated(&check(backend, &[]), &format!("{backend}, safety-only C"));
     }
+
+    // past the cache, the JIT itself refuses a description whose tables are not the model's
+    let edited = tempfile::tempdir().expect("temp dir");
+    let desc = edited.path().join("model.json");
+    let mut d: Value = serde_json::from_str(
+        &std::fs::read_to_string(live.join("model.json")).expect("read the description"),
+    )
+    .expect("a description");
+    d["liveness"]["lowered"]["checks"] = Value::Array(Vec::new());
+    std::fs::write(&desc, d.to_string()).expect("write the description");
+    let model = live
+        .parent()
+        .and_then(Path::parent)
+        .expect("the model's directory")
+        .join("model.rs");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("__runner")
+        .arg("--model")
+        .arg(&model)
+        .arg("--description")
+        .arg(&desc)
+        .args(["--", "gen-cpu-bfs", "--installed", "--threads", "1"])
+        .output()
+        .expect("run the runner");
+    let err = String::from_utf8_lossy(&out.stderr);
+    assert_eq!(out.status.code(), Some(1), "{err}");
+    assert!(
+        err.contains("the model's liveness atoms and its description's liveness tables disagree"),
+        "{err}"
+    );
 }
 
 /// A model wider than the 64 words the model ABI's drivers take goes to the rustc runner

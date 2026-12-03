@@ -316,6 +316,21 @@ fn constant(types: &mut Types, c: &Const, out: &mut String) -> R<()> {
 }
 
 /// The initializer of a constant of type `t`, fully braced
+/// Whether `t` is an array of no elements, whose one C element stands in for none
+fn is_empty(t: &Ty) -> bool {
+    matches!(t, Ty::Array(_, 0))
+}
+
+/// Element `i` of the array `b`; of an empty array, where Rust panics, the index is evaluated
+/// and the process stops, as Cranelift's bounds trap stops it, rather than reading the stand-in
+fn element(b: &str, i: &str, empty: bool) -> String {
+    if empty {
+        format!("{b}.v[((void)({i}), ws_empty_index())]")
+    } else {
+        format!("{b}.v[{i}]")
+    }
+}
+
 /// A fully braced zero initializer of `t`, which strict C99 takes where `{ 0 }` warns; an
 /// array's first element stands for the rest
 fn zero_init(t: &Ty) -> String {
@@ -769,6 +784,30 @@ impl<'a> FnEmitter<'a> {
     }
 
     /// A local as a C lvalue, through its pointer for a reference
+    /// The type of place `p`
+    fn place_ty(&self, p: &Place) -> R<Ty> {
+        Ok(match p {
+            Place::Local(l) => self
+                .f
+                .locals
+                .get(l.0 as usize)
+                .ok_or("a place of no local")?
+                .ty
+                .clone(),
+            Place::Index(b, _) => match self.place_ty(b)? {
+                Ty::Array(e, _) => *e,
+                _ => return Err("an index into a non-array place".into()),
+            },
+            Place::Field(b, j) => match self.place_ty(b)? {
+                Ty::Tuple(ts) => ts
+                    .get(*j as usize)
+                    .cloned()
+                    .ok_or("a field past the tuple's")?,
+                _ => return Err("a field of a non-tuple place".into()),
+            },
+        })
+    }
+
     fn local(&self, l: Local) -> R<String> {
         let n = local_name(self.f, l)?;
         Ok(if self.facts.ptrs.contains(&l.0) {
@@ -976,12 +1015,13 @@ impl<'a> FnEmitter<'a> {
         Ok(match p {
             Place::Local(l) => self.local(*l)?,
             Place::Index(b, i) => {
+                let empty = is_empty(&self.place_ty(b)?);
                 let b = self.place(b, fix)?;
                 let mut ic = self.expr(i)?;
                 if fix && !fixed(i) {
                     ic = self.tmp(&i.ty, &ic)?;
                 }
-                format!("{b}.v[{ic}]")
+                element(&b, &ic, empty)
             }
             Place::Field(b, j) => format!("{}.f{j}", self.place(b, fix)?),
         })
@@ -998,7 +1038,7 @@ impl<'a> FnEmitter<'a> {
                 if fix && !fixed(i) {
                     ic = self.tmp(&i.ty, &ic)?;
                 }
-                format!("{b}.v[{ic}]")
+                element(&b, &ic, is_empty(&a.ty))
             }
             ExprKind::Field(a, j) => format!("{}.f{j}", self.lvalue(a, fix)?),
             _ => return Err("an lvalue of another kind".into()),
@@ -1035,13 +1075,14 @@ impl<'a> FnEmitter<'a> {
                 self.lvalue(e, e.has_call())?
             }
             ExprKind::Index(a, i) => {
+                let empty = is_empty(&a.ty);
                 if e.has_call() {
                     let ac = self.expr(a)?;
                     let at = self.tmp(&a.ty, &ac)?;
                     let ic = self.expr(i)?;
-                    format!("{at}.v[{ic}]")
+                    element(&at, &ic, empty)
                 } else {
-                    format!("{}.v[{}]", paren(&self.expr(a)?), self.expr(i)?)
+                    element(&paren(&self.expr(a)?), &self.expr(i)?, empty)
                 }
             }
             ExprKind::Field(b, j) => format!("{}.f{j}", paren(&self.expr(b)?)),
