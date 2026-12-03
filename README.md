@@ -1,10 +1,10 @@
 # warpspec
 
-An explicit-state model checker for TLA+ that compiles a spec and its TLC config to Rust, then runs breadth-first search on an NVIDIA GPU or across every CPU core. It matches TLC 1.8.0 on distinct states, generated states, and search depth. Early alpha (`v0.1.0`) — the CLI, generated code, and supported TLA+ subset are still changing.
+An explicit-state model checker for TLA+ that compiles a spec and its TLC config to Rust, then runs breadth-first search on an NVIDIA GPU, on an Apple silicon GPU through Metal, or across every CPU core. It matches TLC 1.8.0 on distinct states, generated states, and search depth. Early alpha (`v0.1.0`) — the CLI, generated code, and supported TLA+ subset are still changing.
 
 ## Install
 
-Prebuilt binaries for `warpspec` and `tla-gpu-gen` ship for Linux (`x86_64`, `aarch64`) and macOS (Apple silicon). Checking a spec compiles generated Rust with `cargo`, so you also need a Rust toolchain (1.88+, or 1.89+ to build from source) and a C compiler.
+Prebuilt binaries for `warpspec` and `tla-gpu-gen` ship for Linux (`x86_64`, `aarch64`) and macOS (Apple silicon). Checking a spec compiles generated Rust with `cargo`, so you also need a Rust toolchain (1.88+, or 1.89+ to build from source) and a C compiler. A Metal check on a Mac needs neither, except to print the counterexample trace of a violation.
 
 ```bash
 curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/install.sh | sh
@@ -48,7 +48,7 @@ The depth of the complete state graph search is 61.
 
 | Flag | |
 |---|---|
-| `--cpu`, `--gpu` | Pick the driver (defaults to GPU when an NVIDIA GPU and `cuda-oxide` are installed, CPU otherwise) |
+| `--cpu`, `--gpu` | Pick the driver (defaults to the GPU: Metal on macOS, elsewhere NVIDIA when an NVIDIA GPU and `cuda-oxide` are installed; CPU otherwise) |
 | `--threads N\|auto` | CPU threads (default: one per core) |
 | `--slots N`, `--compact BUCKETS` | Fingerprint table size (8 bytes/slot, `2^27` default) or compact table (~6 bytes/state); both take `2^k` |
 | `--lib DIR`, `--int-bits N`, `--skip-liveness` | Generator options |
@@ -59,6 +59,8 @@ The depth of the complete state graph search is 61.
 `warpspec gen Spec.tla Spec.cfg Out.rs` writes only the generated Rust.
 
 A GPU check needs an NVIDIA GPU, a CUDA 12.8+ driver, and `cuda-oxide` (`cargo xtask build install-oxide`). The first GPU run compiles the spec's kernels to PTX, which can take a few minutes for large models. To prebuild PTX on a machine without a GPU, run `WARPSPEC_ARCH=sm_120 warpspec check --gpu --build-only Spec.tla`.
+
+On macOS the GPU is Metal. The generator also lowers the model to MSL, which `warpspec` compiles in-process in well under a second, so a Metal check runs no `rustc` and needs no Xcode. Metal checks safety. Under the default backend choice, a model with liveness `PROPERTIES`, `--compact` or `--spill`, or a construct the MSL lowering does not cover, runs on the CPU instead, with a note saying why. `--gpu` refuses it. When Metal finds a violation, the CPU runner is built to reconstruct its counterexample trace (`--no-trace` skips that), and its verdict must match Metal's. With no `--slots` or `--frontier`, a table or frontier that fills restarts the search four times larger, up to the GPU's working set.
 
 ## Benchmarks
 
@@ -80,7 +82,7 @@ One RTX 5090 against TLC 1.8.0 (24 workers), [tla-mc](https://github.com/ddalton
 
 ## Limitations
 
-- Liveness properties, fairness (`WF`/`SF`), and action properties run on the CPU only and hold the state graph in RAM. A liveness violation reports the property and the lasso's stem and cycle lengths, not its states. GPU runs check safety only (`--skip-liveness`). Liveness under `SYMMETRY`, `VIEW`, and temporal formulas outside the supported fragment ([docs/architecture.md](docs/architecture.md#liveness)) are refused.
+- Liveness properties, fairness (`WF`/`SF`), and action properties run on the CPU only and hold the state graph in RAM. A liveness violation reports the property and the lasso's stem and cycle lengths, not its states. GPU runs check safety only (`--skip-liveness`; on a Mac the default backend runs such a spec on the CPU). Liveness under `SYMMETRY`, `VIEW`, and temporal formulas outside the supported fragment ([docs/architecture.md](docs/architecture.md#liveness)) are refused.
 - There is no SANY front end yet. Each variable needs a type from a `TypeOK`-style `x \in S` invariant or from its `Init` values.
 - The visited set and frontier must fit in GPU memory, or in RAM on the CPU.
 - Unsupported constructs fail at generation time; full tables and out-of-range values stop the run.

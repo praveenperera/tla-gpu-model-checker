@@ -67,3 +67,52 @@ inline void ws_store(device ulong* p, thread const State& s) {
         p[i] = s[i];
     }
 }
+
+// shifts by an amount known only at run time mask it to the width, as Rust's release builds do;
+// `>>` of a signed value is arithmetic in both languages
+inline ulong ws_shl(ulong a, uint n) { return a << (n & 63u); }
+inline long ws_shl(long a, uint n) { return as_type<long>(as_type<ulong>(a) << (n & 63u)); }
+inline uint ws_shl(uint a, uint n) { return a << (n & 31u); }
+inline int ws_shl(int a, uint n) { return as_type<int>(as_type<uint>(a) << (n & 31u)); }
+inline ulong ws_shr(ulong a, uint n) { return a >> (n & 63u); }
+inline long ws_shr(long a, uint n) { return a >> (n & 63u); }
+inline uint ws_shr(uint a, uint n) { return a >> (n & 31u); }
+inline int ws_shr(int a, uint n) { return a >> (n & 31u); }
+
+// `[v; N]`
+template <typename T, size_t N> inline array<T, N> ws_fill(T v) {
+    array<T, N> a;
+    for (size_t i = 0; i < N; i++) {
+        a[i] = v;
+    }
+    return a;
+}
+
+// arrays compare lexicographically, as Rust's do
+template <typename T, size_t N> inline bool ws_eq(thread const array<T, N>& a, thread const array<T, N>& b) {
+    for (size_t i = 0; i < N; i++) {
+        if (a[i] != b[i]) {
+            return false;
+        }
+    }
+    return true;
+}
+template <typename T, size_t N> inline bool ws_lt(thread const array<T, N>& a, thread const array<T, N>& b) {
+    for (size_t i = 0; i < N; i++) {
+        if (a[i] != b[i]) {
+            return a[i] < b[i];
+        }
+    }
+    return false;
+}
+
+// bit counts of a signed value count its two's-complement pattern, as Rust's do
+inline uint ws_count_ones(int x) { return popcount(as_type<uint>(x)); }
+inline uint ws_trailing_zeros(long x) { return uint(ctz(as_type<ulong>(x))); }
+inline uint ws_trailing_zeros(int x) { return ctz(as_type<uint>(x)); }
+inline uint ws_leading_zeros(long x) { return uint(clz(as_type<ulong>(x))); }
+inline uint ws_leading_zeros(int x) { return clz(as_type<uint>(x)); }
+
+// Rust's abs wraps at the most negative value in release builds
+inline long ws_abs(long a) { return a < 0 ? ws_wneg(a) : a; }
+inline int ws_abs(int a) { return a < 0 ? as_type<int>(0u - as_type<uint>(a)) : a; }

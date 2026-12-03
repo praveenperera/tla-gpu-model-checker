@@ -8,13 +8,13 @@ repository.workspace = true
 publish = false
 
 [dependencies]
-eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
-serde_json = { version = "1", features = ["preserve_order"] }
 
 # the backend itself exists only on macOS; elsewhere the crate is its platform-independent
 # model metadata, so Linux builds and tests never see objc2
 [target.'cfg(target_os = "macos")'.dependencies]
+eyre = "0.6"
+serde_json = { version = "1", features = ["preserve_order"] }
 objc2 = "0.6.5"
 objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
@@ -33,3 +33,8 @@ objc2-metal = { version = "0.3.2", default-features = false, features = [
     "MTLResource",
     "MTLTypes",
 ] }
+
+# the integration tests include gen/src/emit_msl.rs by path to lower model/gen/*.rs
+[dev-dependencies]
+quote = "1"
+syn = { version = "2", features = ["full"] }
