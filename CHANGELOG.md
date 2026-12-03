@@ -75,6 +75,7 @@
 - Add metamorphic tests for `warpspec check` (`cli/tests/metamorphic.rs`): two specs checked at `--int-bits` widths from 8 to 32, under the default table, a tight `--slots`, `--compact` and `--compact --spill` with tiny `--spill-ram`, at 1, 4 and many threads, match TLC's counts, exit codes, and violation and deadlock depths in every combination, and their traces replay under the spec's actions
 - Add `cargo xtask verify stress`, which reruns the chaos, forced-spill and metamorphic suites with larger models, every spill budget, a thread list and repeats, and `cargo xtask verify sanitizers`, which runs the host's unit, chaos and forced-spill tests under AddressSanitizer and ThreadSanitizer on a nightly toolchain
 - `cargo xtask verify gpu-suite` (and the regression phases of `verify gpu-run`) runs each compute-sanitizer gate under `racecheck` and `synccheck` as well as `memcheck`, and a finding in `gencheck` now fails the job; `--sanitizers` (`GPU_SANITIZERS`) picks a subset, which `verify gpu-modal` passes on to its Modal container
+- Name each counterexample step by the bare operator Next calls, as TLC 1.7 prints it (`RMPrepare`, not `RMPrepare(r1)`), in text and `--json` traces and liveness lassos. `cargo xtask verify traces` drops the arguments TLC 1.8 and later print before comparing
 
 ## [0.1.0] - 2026-12-01
 

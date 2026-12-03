@@ -732,6 +732,12 @@ pub(crate) mod tests {
         (states, back.expect("a TLC liveness counterexample closes its cycle"))
     }
 
+    /// The operator an action header names: TLC 1.8 and later add a split action's constant
+    /// arguments (`Acquire(Q)`), which TLC 1.7 and the generated SLOT_NAMES leave off
+    fn bare(header: &str) -> String {
+        header.split('(').next().unwrap_or(header).to_string()
+    }
+
     /// The states of a TLC counterexample, and the line that closes a liveness one's cycle
     fn tlc_states(text: &str) -> (Vec<TlcState>, Option<TlcLoop>) {
         let mut out: Vec<TlcState> = Vec::new();
@@ -755,7 +761,7 @@ pub(crate) mod tests {
 
             if let Some(rest) = line.strip_prefix("Back to state ") {
                 let (n, a) = rest.split_once(": <").unwrap();
-                back = Some(TlcLoop::Back(n.parse().unwrap(), a.split(" line ").next().unwrap().trim_end_matches('>').to_string()));
+                back = Some(TlcLoop::Back(n.parse().unwrap(), bare(a.split(" line ").next().unwrap().trim_end_matches('>'))));
                 break;
             }
 
@@ -766,7 +772,7 @@ pub(crate) mod tests {
 
             if let Some(rest) = line.strip_prefix("State ") {
                 let inner = rest.split_once('<').unwrap().1.trim_end_matches('>');
-                let action = inner.split(" line ").next().unwrap().to_string();
+                let action = bare(inner.split(" line ").next().unwrap());
                 out.push(TlcState { action, vars: BTreeMap::new() });
                 last = None;
             } else if line.trim().is_empty() {
@@ -1037,7 +1043,7 @@ pub(crate) mod tests {
         let r = render::<trace_deadlock::Params>(&p, None).unwrap();
         assert!(r.text.starts_with("Error: Deadlock reached.\nError: The behavior up to this point is:\n"));
         assert_eq!(r.json["violation"], json!({"kind": "deadlock", "name": null}));
-        assert_eq!(r.json["trace"][2]["action"], json!("Acquire(Q)"));
+        assert_eq!(r.json["trace"][2]["action"], json!("Acquire"));
         assert_eq!(r.json["trace"][2]["vars"]["owner"], json!({"a": "P", "b": "Q"}));
     }
 

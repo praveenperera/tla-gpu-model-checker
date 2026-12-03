@@ -191,8 +191,7 @@ pub struct Act {
 }
 
 impl Act {
-    /// Entering the body of operator call `n`, named with its arguments; an argument
-    /// only known at run time, in a family slot, is `_`
+    /// Entering the body of operator call `n`, which names the action by the bare operator
     pub fn enter(&mut self, n: &str) {
         if !self.fixed {
             self.name = Some(n.to_string());

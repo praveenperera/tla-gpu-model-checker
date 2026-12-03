@@ -1436,6 +1436,15 @@
           "result": "safety failure: Inv2"
         }
       ]
+    },
+    {
+      "path": "specs/regress/TraceActionNames.tla",
+      "models": [
+        {
+          "path": "specs/regress/TraceActionNames.cfg",
+          "result": "safety failure: Safe"
+        }
+      ]
     }
   ]
 }
