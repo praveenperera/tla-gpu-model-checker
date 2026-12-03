@@ -3,6 +3,9 @@
 //! and waits to print the paused report: the runner pauses at its next level boundary, and a
 //! second Ctrl-C stops it at once. On Linux the runner also pauses if this process dies. On
 //! Windows the console sends Ctrl-C to both processes, so this one only ignores it
+//!
+//! A runner that may spill (`hold_quiet`) stops at a signal as it always did, and this process
+//! outlives it, quietly, to remove the spill directory the runner left
 
 /// Restores the default handling when the runner has exited
 pub struct Guard(());
@@ -18,9 +21,15 @@ const STOPPING: &str = "\nwarpspec: stopping; the last checkpoint is kept\n";
 #[cfg(any(unix, windows))]
 static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Whether the runner stops at a signal rather than pausing, so there is nothing to print
+#[cfg(any(unix, windows))]
+static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(any(unix, windows))]
 fn notice() -> &'static str {
-    if SEEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if QUIET.load(std::sync::atomic::Ordering::SeqCst) {
+        ""
+    } else if SEEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
         STOPPING
     } else {
         PAUSING
@@ -162,6 +171,13 @@ pub fn hold() -> Guard {
     Guard(())
 }
 
+/// `hold`, for a runner that stops at the signals this process passes on, with no notice
+pub fn hold_quiet() -> Guard {
+    #[cfg(any(unix, windows))]
+    QUIET.store(true, std::sync::atomic::Ordering::SeqCst);
+    hold()
+}
+
 impl Guard {
     /// Passes the signals this process gets on to the runner `pid`
     pub fn forward_to(&self, pid: u32) {
@@ -177,5 +193,7 @@ pub fn own_group(cmd: &mut std::process::Command) {
 impl Drop for Guard {
     fn drop(&mut self) {
         imp::restore();
+        #[cfg(any(unix, windows))]
+        QUIET.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }

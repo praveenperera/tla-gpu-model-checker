@@ -106,16 +106,10 @@ pub(crate) struct Handed<P: Spec> {
 /// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
 /// far in its runs while the hot tier is empty; the totals and the tier's report
 pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>) -> Result<(Totals, Value)> {
-    // the waiting successors are misses of the empty hot tier, checked as the filter checks
-    // them; one that is no new state holds the invariants as its visited copy does
-    let mut acc = r.acc;
+    // the waiting successors are misses of the empty hot tier, whose invariants the tier checks
+    // once the runs show which are new
     let mut pending = Misses::default();
     for st in &r.pending {
-        let code = P::invariants_hold(st);
-        if code != 0 {
-            acc.reached.add(Faults { err: crate::ERR_INVARIANT, inv: code });
-        }
-
         pending.words.extend_from_slice(st.as_ref());
         pending.fps.push(P::fingerprint(st));
     }
@@ -141,7 +135,7 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
             Ok(())
         }),
         pending,
-        acc,
+        acc: r.acc,
     };
     let (t, report) = tier::resume(eng, P::W, &check::<P>, store, ram, threads, h)?;
     Ok((totals(&t), report))

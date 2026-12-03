@@ -11,7 +11,7 @@ use serde_json::{Value, json};
 use super::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Handed, Misses, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
-use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, first_failure, par_over, peak_rss, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
@@ -39,6 +39,9 @@ pub(crate) struct Cpu<P: Spec> {
     threads: usize,
     inline: bool,
     chunk: usize,
+    /// Whether the level table doubles when one state's successors overflow it, as a search
+    /// with an auto-sized table does, rather than stopping the run as `--slots` sets it
+    grow: bool,
     _p: PhantomData<P>,
 }
 
@@ -47,8 +50,6 @@ pub(crate) struct Cpu<P: Spec> {
 struct Fresh {
     words: Vec<u64>,
     fps: Vec<u64>,
-    err: u64,
-    inv: u32,
 }
 
 impl<P: Spec> Engine for Cpu<P> {
@@ -106,26 +107,46 @@ impl<P: Spec> Engine for Cpu<P> {
         }
 
         let hot = &self.hot;
+        // the misses' invariants are checked once the runs show which are new, in `check_new`
         let fresh = par(&cands, self.threads, Fresh::default, |f, &(s, fp, slot)| {
             level.0[slot].store(0, Ordering::Relaxed);
             if !hot.has(fp) {
-                let code = P::invariants_hold(&s);
-                if code != 0 {
-                    f.err |= ERR_INVARIANT;
-                    f.inv = first_failure(f.inv, code);
-                }
-
                 f.words.extend_from_slice(s.as_ref());
                 f.fps.push(fp);
             }
         });
         for f in fresh {
-            c.reached.add(Faults { err: f.err, inv: f.inv });
             out.words.extend(f.words);
             out.fps.extend(f.fps);
         }
 
         Ok(Expanded::Done(c))
+    }
+
+    fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+        let faults = par(&[words.chunks_exact(P::W).collect::<Vec<_>>()], self.threads, Faults::default, |f, w| {
+            let code = P::invariants_hold(&P::load(w));
+            if code != 0 {
+                f.add(Faults { err: ERR_INVARIANT, inv: code });
+            }
+        });
+        Ok(faults.into_iter().fold(Faults::default(), |mut a, f| {
+            a.add(f);
+            a
+        }))
+    }
+
+    fn grow_level(&mut self) -> Result<bool> {
+        // slot_of's multiply-shift takes 32 bits
+        let slots = self.level.0.len() as u64 * 2;
+        if !self.grow || slots > 1 << 32 {
+            return Ok(false);
+        }
+
+        eprintln!("one state's successors overflow the level table; growing it to {slots} slots");
+        // the overflow left the table empty
+        self.level = FpTable::new(slots);
+        Ok(true)
     }
 
     fn end_level(&mut self) -> Result<()> {
@@ -192,7 +213,7 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
     // 8 bytes a slot
     let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
     let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, grow: true, _p: PhantomData };
     let (tot, spill) = super::resume::<P, _>(&mut eng, store, cfg.ram, threads, r)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
@@ -209,7 +230,7 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
 pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs) -> Result<Value> {
     let mut ck = Session::open::<P>(ck, Mode::Spill)?;
     let t_alloc = Instant::now();
-    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, _p: PhantomData };
+    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut())?;

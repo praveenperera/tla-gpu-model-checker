@@ -296,6 +296,10 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
             ..
         })
     );
+    let spills = match &plan.search {
+        Search::Bfs(bfs) => spill_dirs(bfs),
+        _ => Vec::new(),
+    };
     let out = if checkpointing {
         // a checkpointing runner pauses on Ctrl-C or SIGTERM and reports it, so this process
         // stays to print that report; the handlers go in before the spawn so that no signal
@@ -308,7 +312,34 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
             .spawn()
             .map_err(failed)?;
         pause.forward_to(child.id());
-        child.wait_with_output().map_err(failed)?
+        let pid = child.id();
+        let out = child.wait_with_output().map_err(failed)?;
+        drop(pause);
+        remove_spill_dirs(&spills, pid);
+        out
+    } else if !spills.is_empty() {
+        // a runner that spills removes its directory as it ends, but not when a signal ends
+        // it, so this process outlives it to remove what it left, then stops as it would have
+        let pause = crate::pause::hold_quiet();
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        pause.forward_to(child.id());
+        let pid = child.id();
+        let out = child.wait_with_output().map_err(failed)?;
+        drop(pause);
+        remove_spill_dirs(&spills, pid);
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::ExitStatusExt;
+            if let Some(sig @ (libc::SIGINT | libc::SIGTERM)) = out.status.signal() {
+                // SAFETY: raise only sends the signal, whose default action ends this process
+                unsafe { libc::raise(sig) };
+            }
+        }
+        out
     } else {
         cmd.output().map_err(failed)?
     };
@@ -318,6 +349,39 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
         seconds: start.elapsed().as_secs_f64(),
     })
+}
+
+/// The directory an auto-sized CPU table spills to, when `bfs` runs one
+fn auto_spill_dir(bfs: &Bfs) -> Option<&Path> {
+    // --continue and checkpoints keep a fixed table, so only an auto-sized table spills there
+    let checkpointed = bfs
+        .checkpoint
+        .as_ref()
+        .is_some_and(|c| c.dir.is_some() || c.recover.is_some());
+    match (bfs.gpu, bfs.slots, bfs.compact, bfs.continue_search, checkpointed) {
+        (false, None, None, false, false) => bfs.auto_spill_dir.as_deref(),
+        _ => None,
+    }
+}
+
+/// The directories the runner may spill to, each holding a directory of the runner's own
+fn spill_dirs(bfs: &Bfs) -> Vec<&Path> {
+    let explicit = bfs.spill.as_ref().map(|s| s.dir.as_path());
+    auto_spill_dir(bfs).into_iter().chain(explicit).collect()
+}
+
+/// Removes what the runner `pid` left in `dirs`: the spill tier names its directory
+/// `warpspec-spill-<pid>-<nanos>`, and the files in it are unlinked once written
+fn remove_spill_dirs(dirs: &[&Path], pid: u32) {
+    let prefix = format!("warpspec-spill-{pid}-");
+    for d in dirs {
+        let Ok(entries) = std::fs::read_dir(d) else { continue };
+        for e in entries.flatten() {
+            if e.file_name().to_str().is_some_and(|n| n.starts_with(&prefix)) {
+                let _ = std::fs::remove_dir_all(e.path());
+            }
+        }
+    }
 }
 
 /// The runner's command line for `plan`
@@ -367,19 +431,7 @@ pub fn command(runner: &Path, plan: &RunPlan) -> Command {
                     cmd.arg("--spill-ram").arg(r.to_string());
                 }
             }
-            // --continue and checkpoints keep a fixed table, so only an auto-sized table spills there
-            let checkpointed = bfs
-                .checkpoint
-                .as_ref()
-                .is_some_and(|c| c.dir.is_some() || c.recover.is_some());
-            if let (false, None, None, false, false, Some(d)) = (
-                bfs.gpu,
-                bfs.slots,
-                bfs.compact,
-                bfs.continue_search,
-                checkpointed,
-                &bfs.auto_spill_dir,
-            ) {
+            if let Some(d) = auto_spill_dir(bfs) {
                 cmd.arg("--auto-spill-dir").arg(d);
             }
             if let (false, Some(c)) = (bfs.gpu, &bfs.checkpoint) {
@@ -476,6 +528,21 @@ mod tests {
             args(false),
             "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --checkpoint /c --checkpoint-interval 0 --recover /c --skip-liveness"
         );
+    }
+
+    #[test]
+    fn a_runners_leftover_spill_directory_goes_and_others_stay() {
+        let tmp = tempfile::tempdir().expect("temp dir");
+        let ours = tmp.path().join("warpspec-spill-4242-17");
+        let other = tmp.path().join("warpspec-spill-42420-17");
+        let user = tmp.path().join("keep");
+        for d in [&ours, &other, &user] {
+            std::fs::create_dir(d).expect("create dir");
+        }
+        remove_spill_dirs(&[tmp.path()], 4242);
+        assert!(!ours.exists());
+        assert!(other.exists());
+        assert!(user.exists());
     }
 
     #[test]

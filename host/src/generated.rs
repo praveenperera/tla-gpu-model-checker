@@ -5,6 +5,7 @@
 //! compact table of model/cset.rs and run each level in three phases: expand into a
 //! level-only 8-byte table, filter out what the compact set holds, insert the rest
 
+use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -539,6 +540,26 @@ impl FpTable {
     /// `insert`, with the slot the key sits in
     fn insert_at<P: Spec>(&self, fp: u64) -> (u32, usize) {
         self.insert_within::<P>(fp, MAX_PROBE)
+    }
+
+    /// Whether the table holds `fp`, probing until an empty slot or every slot
+    fn contains<P: Spec>(&self, fp: u64) -> bool {
+        let cap = self.0.len() as u64;
+        let mut i = P::slot_of(fp, cap);
+        for _ in 0..cap {
+            match self.0[i as usize].load(Ordering::Relaxed) {
+                0 => return false,
+                k if k == fp => return true,
+                _ => {}
+            }
+
+            i += 1;
+            if i == cap {
+                i = 0;
+            }
+        }
+
+        false
     }
 
     /// `insert_at`, reporting the table full after `probes` probes
@@ -1334,10 +1355,18 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         let mut from = 0;
         loop {
             // a finished level reports its errors before the table grows or spills, counting the
-            // states still waiting for room: each is new, or already in the table and checked;
-            // the next level grows the table first if it needs to
+            // states still waiting for room that are new: under a VIEW or SYMMETRY a waiting state
+            // may share its fingerprint with a visited state, or an earlier waiting one, and break
+            // an invariant that state holds, and TLC checks only the state it keeps; the next
+            // level grows the table first if it needs to
             if from == chunks.len() {
+                let mut seen = HashSet::with_capacity(part.pending.len());
                 for s in &part.pending {
+                    let fp = P::fingerprint(s);
+                    if !seen.insert(fp) || table.contains::<P>(fp) {
+                        continue;
+                    }
+
                     let code = P::invariants_hold(s);
                     if code != 0 {
                         part.err |= ERR_INVARIANT;
@@ -1401,7 +1430,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
 
             let level = Level { segs: &cur, chunks: &chunks };
             let (sinks, at) = if seed {
-                expand_from::<P, _>(&table, keep, level, from, threads, trip, |sink, s| sink.emit(s))
+                // Init's states go in on one thread, in the order Init lists them, so under a
+                // SYMMETRY the member of an orbit the search keeps is the one TLC keeps, the first
+                expand_from::<P, _>(&table, keep, level, from, 1, trip, |sink, s| sink.emit(s))
             } else {
                 expand_from::<P, _>(&table, keep, level, from, threads, trip, |sink, s| {
                     if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {

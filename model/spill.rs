@@ -210,8 +210,20 @@ pub trait Engine {
     fn geo(&self) -> cset::Geo;
     /// Expands the states `words` holds (Init's states, put through the emit site, with
     /// `seed`), removes duplicates within the level and appends to `out` those the hot tier
-    /// lacks, with their invariants checked
+    /// lacks, with their invariants checked unless the engine leaves that to `check_new`
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded>;
+    /// The faults of the new states `words` holds, misses no run holds, for an engine whose
+    /// `expand` left their invariants unchecked. Under a VIEW or SYMMETRY a miss may share its
+    /// fingerprint with a visited state in a run, and break an invariant that state holds; TLC
+    /// never checks such a state
+    fn check_new(&mut self, _words: &[u64]) -> Result<Faults> {
+        Ok(Faults::default())
+    }
+    /// Makes the level table bigger after one state's successors overflowed it, so that state
+    /// can run again; false when the engine cannot
+    fn grow_level(&mut self) -> Result<bool> {
+        Ok(false)
+    }
     /// Clears the level table
     fn end_level(&mut self) -> Result<()>;
     /// Adds states the hot tier lacks, all distinct, to it; the number that found no entry
@@ -1042,8 +1054,8 @@ pub struct Handover<'a> {
     pub cur: Fill<'a>,
     /// Writes the next level's states found so far, every one of them visited
     pub next: Fill<'a>,
-    /// Successors found so far that may be new or not, with the faults any of them raised
-    /// counted in `acc.reached`
+    /// Successors found so far that may be new or not, whose invariants are checked once the
+    /// runs show which are new
     pub pending: Misses,
     /// What expanding the level's states before `cur` counted
     pub acc: Counts,
@@ -1191,7 +1203,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
         }
 
-        self.drain(&mut misses, &mut next)?;
+        self.drain(&mut misses, &mut acc, &mut next)?;
         next.seal(&mut self.store)?;
         self.eng.end_level()?;
         if self.merged {
@@ -1227,7 +1239,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     acc.add(c);
                     a = b;
                     if out.fps.len() >= self.batch {
-                        self.drain(out, next)?;
+                        self.drain(out, acc, next)?;
                     }
 
                     self.streak += 1;
@@ -1235,6 +1247,11 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                         self.span = (self.span * 2).min(self.chunk);
                         self.streak = 0;
                     }
+                }
+                Expanded::Overflow(_) if b - a == 1 && self.eng.grow_level()? => {
+                    // the state runs again whole, its successors' faults found again
+                    self.store.stats.reruns += 1;
+                    self.streak = 0;
                 }
                 Expanded::Overflow(f) if b - a == 1 => {
                     (self.check)(f.err, f.inv)?;
@@ -1253,8 +1270,9 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     }
 
     /// Drops the misses some run or an earlier miss of the batch holds, appends the rest to
-    /// `next` in the order they were found and adds them to the hot tier
-    fn drain(&mut self, m: &mut Misses, next: &mut Frontier) -> Result<()> {
+    /// `next` in the order they were found, counts their faults in `acc` and adds them to the
+    /// hot tier
+    fn drain(&mut self, m: &mut Misses, acc: &mut Counts, next: &mut Frontier) -> Result<()> {
         let n = m.fps.len();
         if n == 0 {
             return Ok(());
@@ -1289,6 +1307,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
 
         m.words.clear();
         m.fps.clear();
+        acc.reached.add(self.eng.check_new(&words)?);
         next.push(&mut self.store, &words)?;
         self.insert(&words, &fps)
     }
