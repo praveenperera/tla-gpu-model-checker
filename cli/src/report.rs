@@ -4,6 +4,7 @@ use std::path::{Path, PathBuf};
 
 use serde_json::{Value, json};
 
+use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
     Diagnostics, EvalError, Failure, Found, OverflowSite, SimRun, Stats, Verdict,
@@ -112,6 +113,8 @@ pub struct Draft {
     pub continue_search: bool,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
+    /// The cfg's ALIAS, which the traces are printed through
+    pub alias: Option<AliasReport>,
 }
 
 /// A finished check
@@ -146,6 +149,7 @@ impl Draft {
             trace_text: None,
             continue_search: false,
             diagnostics: Diagnostics::default(),
+            alias: None,
         }
     }
 }
@@ -237,6 +241,9 @@ impl Report {
             "runner_log": self.draft.runner_log,
             "runner": self.draft.runner,
         });
+        if let Some(a) = &self.draft.alias {
+            out["alias"] = a.to_json();
+        }
         if self.draft.continue_search {
             out["violations"] = match &self.verdict {
                 Verdict::Violations { found, .. } => found
@@ -294,6 +301,14 @@ impl Report {
         }
         for line in &self.draft.runner_log {
             println!("{line}");
+        }
+        if let Some(a) = &self.draft.alias {
+            if let Some(e) = &a.error {
+                println!("Error: {e}.");
+            }
+            for w in &a.warnings {
+                println!("Warning: {w}.");
+            }
         }
 
         match &self.verdict {
