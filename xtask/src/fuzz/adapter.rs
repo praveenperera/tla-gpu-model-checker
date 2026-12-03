@@ -376,7 +376,7 @@ impl WarpspecBin {
             .into_iter()
             .flat_map(std::env::split_paths)
             .map(|dir| dir.join(program))
-            .find(|p| p.is_file())
+            .find(|p| is_executable(p))
             .ok_or_else(|| eyre!("{} is not on PATH", program.display()))?;
         Ok(Self(util::absolute(&found)?))
     }
@@ -388,6 +388,22 @@ impl WarpspecBin {
     /// The `tla-gpu-gen` built with this binary
     pub fn generator(&self) -> PathBuf {
         self.0.with_file_name("tla-gpu-gen")
+    }
+}
+
+/// Whether a shell would run `path`: a file, with an execute bit where the platform has them
+fn is_executable(path: &Path) -> bool {
+    let Ok(meta) = fs::metadata(path) else {
+        return false;
+    };
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        meta.is_file()
     }
 }
 
@@ -404,51 +420,23 @@ pub struct AdapterOpts {
     pub archive: Option<PathBuf>,
 }
 
-/// The archive directory name for a module: the digest of its [`layout_free`] text without
-/// EXTENDS lines, which `fuzztla print` and the file FuzzTLA writes lay out differently
+/// The archive directory name for a module: the digest of its lines but the EXTENDS lines,
+/// where `fuzztla print` names more modules than the file FuzzTLA checks. Layout is kept, as
+/// indentation decides which conjunction list a TLA+ line belongs to
 pub fn archive_key(module: &str) -> String {
-    digest(&layout_free(module, |l| l.starts_with("EXTENDS")))
+    let body: Vec<&str> = module
+        .lines()
+        .filter(|l| !l.starts_with("EXTENDS"))
+        .collect();
+    digest(&body.join("\n"))
 }
 
 /// The archive directory name for a cfg under its module's: FuzzTLA checks one module text
 /// under cfgs that differ in whether they name the property, so the module alone cannot
-/// tell which cfg an entry was checked with
+/// tell which cfg an entry was checked with. It is the digest of the cfg as checked, since a
+/// line break can end a comment
 pub fn cfg_key(cfg: &str) -> String {
-    digest(&layout_free(cfg, |_| false))
-}
-
-/// `text` without the lines `skip` picks, with each run of whitespace outside a string
-/// literal, line breaks included, made one space. A space can separate two tokens and string
-/// contents are values, so neither is dropped
-fn layout_free(text: &str, skip: impl Fn(&str) -> bool) -> String {
-    let mut out = String::new();
-    let mut gap = false;
-    for line in text.lines().filter(|l| !skip(l)) {
-        // a TLA+ string ends on its line, so a stray quote in a comment cannot carry over
-        let mut in_string = false;
-        let mut escaped = false;
-        for c in line.chars() {
-            if in_string {
-                if c == '"' && !escaped {
-                    in_string = false;
-                }
-                escaped = !escaped && c == '\\';
-            } else if c.is_whitespace() {
-                gap = true;
-                continue;
-            } else if c == '"' {
-                in_string = true;
-                escaped = false;
-            }
-            if gap && !out.is_empty() {
-                out.push(' ');
-            }
-            gap = false;
-            out.push(c);
-        }
-        gap = true;
-    }
-    out
+    digest(cfg)
 }
 
 fn digest(text: &str) -> String {
@@ -580,10 +568,14 @@ mod tests {
 
     #[test]
     fn a_bare_warpspec_is_found_on_path() {
-        let dir = tempfile::tempdir().unwrap();
+        use std::os::unix::fs::PermissionsExt;
+        let (shadow, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
+        // a file a shell would not run, earlier on PATH, is passed over
+        fs::write(shadow.path().join("warpspec"), "").unwrap();
         let bin = dir.path().join("warpspec");
         fs::write(&bin, "").unwrap();
-        let path_var = std::env::join_paths([Path::new("/nonexistent"), dir.path()]).unwrap();
+        fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
+        let path_var = std::env::join_paths([shadow.path(), dir.path()]).unwrap();
         let found = WarpspecBin::resolve_in(Path::new("warpspec"), Some(&path_var)).unwrap();
         assert_eq!(found.path(), bin);
         assert_eq!(found.generator(), dir.path().join("tla-gpu-gen"));
@@ -597,30 +589,23 @@ mod tests {
     }
 
     #[test]
-    fn archive_keys_ignore_layout_but_not_tokens_or_strings() {
-        let key = archive_key("Init == x = \"a b\"\nNext == x' = <<1, 2>>\n");
+    fn archive_keys_keep_layout_but_not_extends() {
+        let key = archive_key("Init == x = 1\nNext ==\n  /\\ x' = 2\n  /\\ y = 2\n");
         assert_eq!(
             key,
-            archive_key("EXTENDS Naturals\nInit ==\n  x = \"a b\"\nNext ==   x' = <<1, 2>>  \n\n")
+            archive_key("EXTENDS Naturals\nInit == x = 1\nNext ==\n  /\\ x' = 2\n  /\\ y = 2")
         );
+        // indentation decides which conjunction list a line belongs to
         assert_ne!(
             key,
-            archive_key("Init == x = \"ab\"\nNext == x' = <<1, 2>>\n")
+            archive_key("Init == x = 1\nNext ==\n  /\\ x' = 2\n     /\\ y = 2\n")
         );
-        // a space can separate two tokens
         assert_ne!(archive_key("x = DOMAIN f"), archive_key("x = DOMAINf"));
-        // an escaped quote does not end the string
+        assert_ne!(archive_key("x = \"a b\""), archive_key("x = \"ab\""));
+        // a line break ends a comment, so it can bring a line into effect
         assert_ne!(
-            archive_key("x = \"a\\\" b\""),
-            archive_key("x = \"a\\\"b\"")
-        );
-        assert_ne!(
-            cfg_key("CONSTANT C = \"a b\""),
-            cfg_key("CONSTANT C = \"ab\"")
-        );
-        assert_eq!(
-            cfg_key("INIT Init\nNEXT Next\n"),
-            cfg_key("INIT  Init\r\n\nNEXT Next")
+            cfg_key("INIT Init \\* NEXT Next\nINVARIANT Inv\n"),
+            cfg_key("INIT Init \\* NEXT Next INVARIANT Inv\n")
         );
     }
 
