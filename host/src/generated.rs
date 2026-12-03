@@ -88,6 +88,11 @@ pub struct SpecMeta {
     /// The TLC action of each slot
     pub slot_names: &'static [&'static str],
     pub live: LiveMeta,
+    /// Whether `successors` reports its first overflow where Next meets it among the kept
+    /// successors and `traced_successors` reports each copy, which the labeled search behind
+    /// `--dump-dot` and `--coverage` reads: every generated model, and a model library of ABI
+    /// version 3 on
+    pub labels_each_copy: bool,
 }
 
 /// The code a model runs, as a checkpoint identifies it
@@ -407,6 +412,7 @@ macro_rules! models {
                             action: $name::live::ACTION,
                             checks: $name::live::CHECKS,
                         },
+                        labels_each_copy: true,
                     };
                     &META
                 }

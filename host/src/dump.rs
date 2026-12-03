@@ -2,9 +2,11 @@
 //! writes: initial states filled, each state keyed by its fingerprint as a signed 64-bit
 //! number and labeled as TLC prints it, one edge per successor generated (a successor TLC
 //! generates twice gets two), each labeled with its action, and one `rank = same` group per
-//! breadth-first level of the states it writes edges from: TLC ranks a state as it expands
-//! it, so a state the search stopped before, or one with no successor, is in no group.
-//! Lines go to the file as the search meets them
+//! breadth-first level of the states it generated successors from, kept or pruned by the
+//! CONSTRAINT: TLC ranks a state as it writes its first successor, so a state the search
+//! stopped before, or one with no successor, is in no group. Initial states are written once
+//! every one of them passes the invariants and the PROPERTIES' initial predicates. Lines go to
+//! the file as the search meets them
 
 use std::fs::File;
 use std::io::{BufWriter, Write};
@@ -76,12 +78,17 @@ impl DotWriter {
         Ok(())
     }
 
-    /// `mult` edges `from -> to` labeled `action`
-    pub fn edge(&mut self, from: u64, to: u64, action: &str, mult: u32) -> Result<()> {
-        // a state's edges are written together
+    /// Puts `from` in its level's rank group, once: a state that generated a successor
+    pub fn rank(&mut self, from: u64) {
+        // a state's successors are written together
         if self.rank.last() != Some(&from) {
             self.rank.push(from);
         }
+    }
+
+    /// `mult` edges `from -> to` labeled `action`
+    pub fn edge(&mut self, from: u64, to: u64, action: &str, mult: u32) -> Result<()> {
+        self.rank(from);
 
         self.text.clear();
         escape(action, &mut self.text);

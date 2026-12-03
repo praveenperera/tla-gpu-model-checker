@@ -274,7 +274,8 @@ struct CheckArgs {
     #[arg(long, value_name = "PATH", conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     dump_dot: Option<PathBuf>,
     /// Report how many states each action generated and how many were new, as TLC's
-    /// `-coverage` does, flagging actions that generated none. CPU only
+    /// `-coverage` does, flagging actions that generated none. An action the generator finds
+    /// can never be taken has no row, where TLC lists it at 0:0. CPU only
     #[arg(long, conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     coverage: bool,
     /// Print one JSON object on stdout instead of the human-readable summary

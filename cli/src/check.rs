@@ -1024,7 +1024,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
     let search = match (opts.simulate, opts.dfid) {
         (Some(sim), _) => Search::Simulate(sim),
         (None, Some(depth)) => Search::Dfid(depth),
-        (None, None) => Search::Bfs(runner::Bfs {
+        (None, None) => Search::Bfs(Box::new(runner::Bfs {
             slots: opts.slots,
             compact: opts.compact,
             frontier: opts.frontier,
@@ -1035,7 +1035,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
             trace_limit: opts.trace_limit,
             continue_search: opts.continue_search,
             diagnostics: opts.diagnostics.clone(),
-        }),
+        })),
     };
     RunPlan {
         threads: opts.threads.count(),

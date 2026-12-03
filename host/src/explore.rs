@@ -1,12 +1,13 @@
 //! The CPU search `--dump-dot` and `--coverage` run in place of the plain one, which they
-//! leave untouched: every successor is labeled with the slot that built it
+//! leave untouched: every copy of a successor is labeled with the slot that built it
 //! (`trace::successors`), and each level is expanded on all threads but merged into the
 //! visited set in the order a one-worker TLC meets it, so which action finds a state first,
 //! and the file the dump writes, do not depend on the thread count
 //!
 //! It finds the same states, counts and verdict as the plain search, and stops after the
 //! same level. The dump stops where one-worker TLC stops: after the first state that fails
-//! an invariant, or before the first state with no successor. A model with liveness
+//! an invariant, before the first state with no successor, or at the first successor that
+//! fails to evaluate, and writes no state when an initial one fails. A model with liveness
 //! PROPERTIES gets its verdict from the liveness pass first, and this search then stops
 //! after the level that pass stopped after; its dump stops at the first step that fails a
 //! `[][A]_v` conjunct when that is the verdict, as TLC's does
@@ -33,7 +34,7 @@ pub struct DiagArgs {
     #[arg(long, value_name = "PATH")]
     pub dump_dot: Option<PathBuf>,
     /// Count the states each action generates and how many of them are new, as TLC's
-    /// `-coverage` does
+    /// `-coverage` does; an action the generator finds can never be taken has no row
     #[arg(long)]
     pub coverage: bool,
 }
@@ -134,43 +135,39 @@ impl<St> Chunk<St> {
     }
 }
 
-/// Pairs the successors `successors` emitted (`kept`, with repeats) with the slots
-/// `trace::successors` names (`traced`, once each), calling `f(slot, mult, t)` in order.
-/// A run of equal states several slots built takes its extra repeats on its first slot:
-/// neither list says which slot generated them
+/// Pairs the successors `successors` emitted (`kept`) with the slots `trace::successors`
+/// names (`traced`), both once per copy in the same order, calling `f(slot, mult, t)` for each
+/// run of `mult` equal copies one slot built
 fn align<St: Copy + AsRef<[u64]>>(
     kept: &[St],
     traced: &[(u32, St)],
     mut f: impl FnMut(u32, u32, &St),
 ) -> Result<()> {
-    let (mut p, mut i) = (0, 0);
+    if kept.len() != traced.len() {
+        return Err(eyre!(
+            "checker error: the labeled successors disagree with Next ({} emitted, {} labeled)",
+            kept.len(),
+            traced.len()
+        ));
+    }
+
+    let mut i = 0;
     while i < traced.len() {
-        let t = traced[i].1.as_ref();
+        let (slot, t) = &traced[i];
         let m = traced[i..]
             .iter()
-            .take_while(|(_, u)| u.as_ref() == t)
+            .zip(&kept[i..])
+            .take_while(|((k, u), v)| k == slot && u.as_ref() == t.as_ref() && v.as_ref() == t.as_ref())
             .count();
-        let c = kept[p..].iter().take_while(|u| u.as_ref() == t).count();
-        if c < m {
+        if m == 0 {
             return Err(eyre!(
-                "checker error: the labeled successors disagree with Next ({m} built, {c} emitted)"
+                "checker error: the labeled successors disagree with Next at successor {}",
+                i + 1
             ));
         }
 
-        for (r, (slot, s)) in traced[i..i + m].iter().enumerate() {
-            let extra = if r == 0 { c - m } else { 0 };
-            f(*slot, 1 + extra as u32, s);
-        }
-
-        p += c;
+        f(*slot, m as u32, t);
         i += m;
-    }
-
-    if p != kept.len() {
-        return Err(eyre!(
-            "checker error: the labeled successors disagree with Next ({} emitted, {p} labeled)",
-            kept.len()
-        ));
     }
 
     Ok(())
@@ -417,6 +414,11 @@ fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
 /// The liveness pass when the model needs one, then the search; the runner's JSON object,
 /// with `coverage` and `dump_dot` added
 pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<Value> {
+    if !P::meta().labels_each_copy {
+        return Err(eyre!(
+            "--dump-dot and --coverage need a model library built for model ABI version 3 or later, which reports each successor's copies and its first overflow in Next's order; rebuild it against host/include/model_abi.h"
+        ));
+    }
     // the liveness pass gives the verdict, as it does without these flags. It stops after a
     // level, as the safety checks do, or before any level when an initial state fails a
     // PROPERTY, so the search stops after the same level, however the pass ended
@@ -496,15 +498,21 @@ fn search<P: Spec>(
         }
 
         level.push(*s);
-        if let Some(w) = dump.live() {
-            w.init::<P>(fp, s)?;
-        }
-
         let c = P::invariants_hold(s);
         if c != 0 {
             err |= ERR_INVARIANT;
             inv = first_failure(inv, c);
             dump.stopped = true;
+        }
+    }
+
+    // TLC writes Init's states once they all pass the invariants and, when the liveness pass
+    // ran, the PROPERTIES' initial predicates; that pass stops before any level otherwise
+    if bound.levels != Some(0)
+        && let Some(w) = dump.live()
+    {
+        for s in &level {
+            w.init::<P>(P::fingerprint(s), s)?;
         }
     }
 
@@ -550,6 +558,15 @@ fn search<P: Spec>(
                     if e.dead {
                         err |= ERR_DEADLOCK;
                         dump.stopped = true;
+                    }
+                    // TLC ranks a state whose successors the CONSTRAINT all pruned too; one
+                    // that failed is ranked only by the edges written before its failure,
+                    // as the pruned ones' places among them are not known
+                    if e.failed == 0
+                        && e.gen_all > e.gen_in
+                        && let Some(w) = dump.live()
+                    {
+                        w.rank(e.fp);
                     }
 
                     for s in &chunk.succ[e.first..e.first + e.len] {
@@ -873,14 +890,15 @@ mod tests {
     #[test]
     fn repeated_successors_pair_with_their_slots() {
         let mut got = Vec::new();
-        // slot 0 builds [1] twice, slots 1 and 2 both build [2], slot 3 builds [3]
+        // slot 0 builds [1] twice; slot 1 builds [2] once and slot 2 three times, as
+        // MultiLabel's A and B do; slot 3 builds [3]
         align(
-            &[[1u64], [1], [2], [2], [3]],
-            &[(0, [1]), (1, [2]), (2, [2]), (3, [3])],
+            &[[1u64], [1], [2], [2], [2], [2], [3]],
+            &[(0, [1]), (0, [1]), (1, [2]), (2, [2]), (2, [2]), (2, [2]), (3, [3])],
             |k, m, t| got.push((k, m, t[0])),
         )
         .unwrap();
-        assert_eq!(got, [(0, 2, 1), (1, 1, 2), (2, 1, 2), (3, 1, 3)]);
+        assert_eq!(got, [(0, 2, 1), (1, 1, 2), (2, 3, 2), (3, 1, 3)]);
         assert!(align(&[[1u64]], &[(0, [2])], |_, _, _| {}).is_err());
         assert!(align(&[[1u64], [2]], &[(0, [1])], |_, _, _| {}).is_err());
     }

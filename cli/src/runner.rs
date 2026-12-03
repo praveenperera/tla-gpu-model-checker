@@ -259,7 +259,8 @@ pub struct RunPlan {
 /// What the runner does: search every reachable state breadth first, search behaviors up to
 /// a number of states depth first, or walk random behaviors
 pub enum Search {
-    Bfs(Bfs),
+    /// Boxed, as it holds every sizing and diagnostic the other searches lack
+    Bfs(Box<Bfs>),
     /// `--dfid`: behaviors of at most this many states, on one thread with none of the BFS's
     /// sizes
     Dfid(NonZeroU32),
@@ -314,13 +315,7 @@ pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
     let start = Instant::now();
     let failed =
         |e: std::io::Error| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display()));
-    let checkpointing = matches!(
-        &plan.search,
-        Search::Bfs(Bfs {
-            checkpoint: Some(_),
-            ..
-        })
-    );
+    let checkpointing = matches!(&plan.search, Search::Bfs(b) if b.checkpoint.is_some());
     let spills = match &plan.search {
         Search::Bfs(bfs) => spill_dirs(bfs),
         _ => Vec::new(),
@@ -580,7 +575,7 @@ mod tests {
                 skip_liveness: true,
                 no_deadlock: true,
                 no_trace: false,
-                search: Search::Bfs(Bfs {
+                search: Search::Bfs(Box::new(Bfs {
                     slots: None,
                     compact: Some(64),
                     frontier: Some(1 << 20),
@@ -601,7 +596,7 @@ mod tests {
                         dump_dot: Some("/d.dot".into()),
                         coverage: true,
                     },
-                }),
+                })),
             };
             command_for(&Exe::Built("/r".into()), &plan)
                 .get_args()
@@ -642,7 +637,7 @@ mod tests {
                 skip_liveness: false,
                 no_trace: false,
                 no_deadlock: false,
-                search: Search::Bfs(Bfs {
+                search: Search::Bfs(Box::new(Bfs {
                     slots,
                     compact: None,
                     frontier: None,
@@ -653,7 +648,7 @@ mod tests {
                     trace_limit: None,
                     continue_search,
                     diagnostics,
-                }),
+                })),
             };
             command_for(&Exe::Built("/r".into()), &plan)
                 .get_args()

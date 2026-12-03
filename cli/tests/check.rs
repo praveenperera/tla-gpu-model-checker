@@ -3443,6 +3443,22 @@ struct Dot {
     ranks: Vec<Vec<String>>,
 }
 
+impl Dot {
+    /// TLC, as it stops at an error in a state's successors, writes that state's steps up to
+    /// the error a second time, the same edges of its strict digraph; drops the second copy
+    fn drop_rewritten_steps(&mut self) {
+        let Some((from, _, _)) = self.edges.last() else {
+            return;
+        };
+        let tail = self.edges.iter().rev().take_while(|e| &e.0 == from).count();
+        let start = self.edges.len() - tail;
+        let half = tail / 2;
+        if tail % 2 == 0 && self.edges[start..start + half] == self.edges[start + half..] {
+            self.edges.truncate(start + half);
+        }
+    }
+}
+
 fn parse_dot(text: &str) -> Dot {
     let body = text
         .strip_prefix("strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n")
@@ -3612,6 +3628,32 @@ fn dump_dot_and_coverage_match_tlc() {
             coverage: None,
             pruned: 0,
         },
+        Case {
+            // A builds x = 1 once and B, the next action, three times: each copy keeps the
+            // action that built it
+            args: &["cli/tests/specs/MultiLabel.tla"],
+            oracle: "multilabel",
+            exit: 0,
+            coverage: Some(&[("Init", 1, 1), ("A", 1, 1), ("B", 0, 3)]),
+            pruned: 0,
+        },
+        Case {
+            // the CONSTRAINT prunes the initial state's only successor, and TLC still ranks it
+            args: &["cli/tests/specs/OnlyPruned.tla"],
+            oracle: "onlypruned",
+            exit: 0,
+            coverage: Some(&[("Init", 1, 1), ("Next", 0, 0)]),
+            pruned: 1,
+        },
+        Case {
+            // TLC lists Unused, which can never be taken, at 0:0; the generated model has no
+            // slot for it, so it has no row
+            args: &["cli/tests/specs/MissingAction.tla"],
+            oracle: "missingaction",
+            exit: 0,
+            coverage: Some(&[("Init", 1, 1), ("Stay", 0, 1)]),
+            pruned: 0,
+        },
     ];
 
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3702,51 +3744,10 @@ fn dump_dot_and_coverage_match_tlc() {
         (Some(2), Some(1))
     );
 
-    // A builds x = 1 once and B, the next action, three times; neither labeling list says
-    // which of the four copies is whose, so the extra copies go to A. The totals and the
-    // graph's states and steps are TLC's; TLC's split is A 1:1 and B 0:3
-    let multi = dir.path().join("multilabel.dot");
-    let multi_arg = multi.to_str().expect("utf-8 path");
-    let out = run(&[
-        "check",
-        "cli/tests/specs/MultiLabel.tla",
-        "--coverage",
-        "--dump-dot",
-        multi_arg,
-        "--json",
-    ]);
-    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
-    let v = json(&out);
-    assert_eq!(counts(&v), (2, 5, 2), "{v}");
-    assert_eq!(
-        coverage_rows(&v),
-        [
-            ("Init".to_string(), 1, 1),
-            ("A".to_string(), 1, 3),
-            ("B".to_string(), 0, 1)
-        ]
-    );
-    let ours = parse_dot(&std::fs::read_to_string(&multi).expect("the dump"));
-    let tlc = parse_dot(
-        &std::fs::read_to_string(repo().join("results/tlc/dump/multilabel.dot"))
-            .expect("TLC's dump"),
-    );
-    let steps = |g: &Dot| -> Vec<(String, String)> {
-        g.edges
-            .iter()
-            .map(|(a, b, _)| (a.clone(), b.clone()))
-            .collect()
-    };
-    assert_eq!(
-        (&ours.states, &ours.initial, &ours.ranks, steps(&ours)),
-        (&tlc.states, &tlc.initial, &tlc.ranks, steps(&tlc))
-    );
-    let labels: Vec<&str> = ours.edges.iter().map(|e| e.2.as_str()).collect();
-    assert_eq!(labels, ["A", "A", "A", "B"]);
-
     // the flags leave the verdict of a model with liveness PROPERTIES to the liveness pass,
     // which reports the initial state's violation before the deadlock or the failed
-    // division after it, and the diagnostics stop where it stopped
+    // division after it, and the diagnostics stop where it stopped: before any state, as TLC
+    // writes Init's states only once they all pass
     let live = dir.path().join("live.dot");
     let live_arg = live.to_str().expect("utf-8 path");
     for spec in ["LiveStop", "LiveDiv"] {
@@ -3767,11 +3768,37 @@ fn dump_dot_and_coverage_match_tlc() {
                 let g = parse_dot(&std::fs::read_to_string(&live).expect("the dump"));
                 assert_eq!(
                     (g.states, g.edges, g.ranks),
-                    (vec!["x = 0".to_string()], vec![], vec![]),
+                    (vec![], vec![], vec![]),
                     "{spec}"
                 );
             }
         }
+    }
+
+    // TLC writes no state when an initial state fails an invariant or a PROPERTY's state
+    // predicate, even the initial states before it that pass
+    for (spec, code) in [("InvBoundInit", 12), ("InitProp", 12)] {
+        let tla = format!("cli/tests/specs/{spec}.tla");
+        let out = run(&[
+            "check",
+            tla.as_str(),
+            "--cpu",
+            "--dump-dot",
+            live_arg,
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(code), "{spec}: {}", stdout(&out));
+        let v = json(&out);
+        assert_eq!(
+            (
+                v["dump_dot"]["nodes"].as_u64(),
+                v["dump_dot"]["edges"].as_u64()
+            ),
+            (Some(0), Some(0)),
+            "{spec}"
+        );
+        let g = parse_dot(&std::fs::read_to_string(&live).expect("the dump"));
+        assert_eq!((g.states, g.ranks), (vec![], vec![]), "{spec}");
     }
 
     // an action PROPERTY's dump stops at the first step that fails it, as TLC's does, and
@@ -3820,7 +3847,7 @@ fn dump_dot_and_coverage_match_tlc() {
         &std::fs::read_to_string(repo().join("results/tlc/dump/actionfail.dot"))
             .expect("TLC's dump"),
     );
-    tlc.edges.dedup();
+    tlc.drop_rewritten_steps();
     let ours = parse_dot(&std::fs::read_to_string(&act).expect("the dump"));
     assert_eq!(ours, tlc);
     assert_eq!(
@@ -4974,11 +5001,16 @@ fn checkpoints_resume_under_every_cpu_backend() {
 /// `--dump-dot` and `--coverage` under every CPU backend: the zero-rustc backends run the
 /// labeled search through the model ABI, so each writes the dump and counts rustc does and
 /// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, and
-/// each places a successor that fails to evaluate where `successors` met it
+/// each places a successor that fails to evaluate where `successors` met it and labels each
+/// copy of a successor with the action that built it
 #[test]
 fn dump_dot_and_coverage_agree_across_cpu_backends() {
-    let cases: [(&str, &[&str], &str, i32); 6] = [
+    let cases: [(&str, &[&str], &str, i32); 8] = [
         ("cli/tests/specs/Coverage.tla", &[], "ok", 0),
+        // each backend's labeled successors give each copy the action that built it
+        ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
+        // a state whose successors the CONSTRAINT all pruned is ranked
+        ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
         // the dump keeps Big's step, built before Div fails to evaluate
         ("cli/tests/specs/DivStep.tla", &[], "violation", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
@@ -5032,7 +5064,10 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
             seen.push((backend, text, coverage_rows(&v)));
         }
         let (_, dot, rows) = seen.last().expect("three backends");
-        assert!(dot.contains(" -> "), "{spec} {flags:?}: a dump with edges");
+        assert!(
+            dot.contains("style = filled"),
+            "{spec} {flags:?}: a dump with its initial states"
+        );
         for (backend, d, r) in &seen {
             assert_eq!(
                 d, dot,
@@ -5050,9 +5085,11 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
 #[test]
 fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
     // FailOrder: A, then two actions that divide by zero, then B. OverflowRepeat: A builds
-    // x = 1 once before Bad fails and B builds it three more times, so one copy is written
+    // x = 1 once before Bad fails and B builds it three more times, so one copy is written.
+    // Prefix: A and B build x = 1 before Bad fails and C three times after, so A's and B's
+    // steps are written
     let dir = tempfile::tempdir().expect("temp dir");
-    for name in ["FailOrder", "OverflowRepeat"] {
+    for name in ["FailOrder", "OverflowRepeat", "Prefix"] {
         let spec = format!("cli/tests/specs/{name}.tla");
         let plain = json(&run(&[
             "check",
@@ -5063,15 +5100,13 @@ fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
             "--json",
         ]));
         assert_eq!(plain["result"], "error", "{name}: {plain}");
-        // TLC writes its last step a second time as it stops, the same edge of its strict
-        // digraph
         let mut tlc = parse_dot(
             &std::fs::read_to_string(
                 repo().join(format!("results/tlc/dump/{}.dot", name.to_lowercase())),
             )
             .expect("TLC's dump"),
         );
-        tlc.edges.dedup();
+        tlc.drop_rewritten_steps();
         let mut seen = Vec::new();
         for backend in ["jit", "c", "rustc"] {
             let dot = dir.path().join(format!("{name}-{backend}.dot"));
