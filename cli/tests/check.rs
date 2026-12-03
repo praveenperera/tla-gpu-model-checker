@@ -2587,14 +2587,17 @@ fn cpu_checks_never_touch_the_gpu_toolchain() {
     assert_eq!(cpu["result"], "violation", "{cpu}");
     assert_eq!(cpu["violation"]["property"], "NotSolved", "{cpu}");
     assert_eq!(cpu["cache"]["hit"], true, "{cpu}");
-    // without --cpu, an arch that is not a PTX target sends the check to the CPU
-    let auto = check(&[], Some("not-an-arch"));
-    assert_eq!(auto["backend"], "cpu", "{auto}");
-    assert_eq!(auto["result"], "violation", "{auto}");
-    assert!(
-        auto["notes"].to_string().contains("checking on the CPU"),
-        "{auto}"
-    );
+    // without --cpu, an arch that is not a PTX target sends the check to the CPU; a Metal
+    // build checks on Metal instead and never reads WARPSPEC_ARCH
+    if !cfg!(all(target_os = "macos", feature = "metal")) {
+        let auto = check(&[], Some("not-an-arch"));
+        assert_eq!(auto["backend"], "cpu", "{auto}");
+        assert_eq!(auto["result"], "violation", "{auto}");
+        assert!(
+            auto["notes"].to_string().contains("checking on the CPU"),
+            "{auto}"
+        );
+    }
 
     assert!(
         !calls.exists(),
