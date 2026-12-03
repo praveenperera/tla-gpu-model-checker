@@ -2294,6 +2294,45 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     assert_eq!(v["lasso_trace"]["back_to"]["action"], "Flip", "{v}");
 }
 
+/// A generator older than the model's `SYMMETRY` constant, chosen with `WARPSPEC_GEN`, still
+/// gives a model the rustc runner builds and checks: the runner takes a missing `SYMMETRY`
+/// as false, which such a generator, refusing temporal PROPERTIES under SYMMETRY, means
+#[cfg(unix)]
+#[test]
+fn a_model_without_symmetry_const_builds() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    let old = dir.path().join("old-gen");
+    // a script is never cached as a generator, so every check runs it
+    std::fs::write(
+        &old,
+        format!(
+            "#!/bin/sh\n\"{}\" \"$@\" || exit $?\n\
+             grep -q '^pub const SYMMETRY' \"$3\" || exit 97\n\
+             grep -v '^pub const SYMMETRY' \"$3\" > \"$3.old\" && mv \"$3.old\" \"$3\"\n",
+            generator().display()
+        ),
+    )
+    .expect("write the stand-in generator");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))
+        .expect("make it executable");
+    let o = warpspec(&[
+        "check",
+        "specs/regress/SymSeqRec.tla",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+    ])
+    .env("WARPSPEC_GEN", &old)
+    .output()
+    .expect("run warpspec");
+    let v = json(&o);
+    assert_eq!(o.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (62, 131, 10), "{v}");
+}
+
 #[test]
 fn liveness_action_guard_and_temporal_if_preserve_eval_errors() {
     let dir = target().join(format!("cli-test-live-eval-err-{}", std::process::id()));
