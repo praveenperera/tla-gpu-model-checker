@@ -146,7 +146,9 @@ impl StateBuf {
     /// is read
     pub fn sink(&mut self) -> *mut Sink {
         self.sync();
-        &mut self.sink
+        // derived from the whole buffer, not the field, so grow_state_buf may reach the rest
+        // of the StateBuf through it; the sink is the first field of the repr(C) struct
+        std::ptr::from_mut(self).cast::<Sink>()
     }
 
     /// Takes in what compiled code appended through [`StateBuf::sink`]

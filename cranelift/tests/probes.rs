@@ -78,6 +78,17 @@ probes! {
     fn p_euclid_u16(a: u64, b: u64) -> u64 { ((a as u16).div_euclid(b as u16) as u64) << 16 | (a as u16).rem_euclid(b as u16) as u64 }
     fn p_rem_euclid_lit(a: u64, b: u64) -> u64 { (a as i64 % 1000 - 500).rem_euclid(7) as u64 ^ b }
 
+    // signed remainders at every width, whose MIN % -1 must panic as the quotient does
+    fn p_rem_i8(a: u64, b: u64) -> u64 { ((a as i8) % (b as i8)) as u64 }
+    fn p_rem_i16(a: u64, b: u64) -> u64 { ((a as i16) % (b as i16)) as u64 }
+    fn p_rem_i32(a: u64, b: u64) -> u64 { ((a as i32) % (b as i32)) as u64 }
+    fn p_rem_euclid_i8(a: u64, b: u64) -> u64 { (a as i8).rem_euclid(b as i8) as u64 }
+    fn p_rem_euclid_i16(a: u64, b: u64) -> u64 { (a as i16).rem_euclid(b as i16) as u64 }
+    fn p_rem_euclid_i32(a: u64, b: u64) -> u64 { (a as i32).rem_euclid(b as i32) as u64 }
+    fn p_div_euclid_i16(a: u64, b: u64) -> u64 { (a as i16).div_euclid(b as i16) as u64 }
+    fn p_rem_i128_min(a: u64, b: u64) -> u64 { (((a as i128) << 64) % (b as i64 as i128)) as u64 }
+    fn p_rem_euclid_i128(a: u64, b: u64) -> u64 { ((a as i128) << 64).rem_euclid(b as i64 as i128) as u64 }
+
     // bit counts at narrow widths, where the operand is not a full register
     fn p_count_u8(a: u64, b: u64) -> u64 { let x = a as u8; (x.count_ones() | x.leading_zeros() << 8 | x.trailing_zeros() << 16) as u64 ^ b }
     fn p_count_i16(a: u64, b: u64) -> u64 { let x = a as i16; (x.count_ones() | x.leading_zeros() << 8 | x.trailing_zeros() << 16) as u64 ^ b }
@@ -100,6 +111,12 @@ probes! {
     fn p_ref_const(a: u64, b: u64) -> u64 { let r = &TABLE; r[(a % 5) as usize] ^ *(&LIMIT) as u64 ^ b }
     fn p_const_index(a: u64, b: u64) -> u64 { TABLE[(a % 5) as usize].wrapping_add((TUPLE.1 as u64).wrapping_mul(b)) }
 
+    // a constant read at a computed index, guarded so it runs only in bounds, in a loop the
+    // read must not be hoisted out of
+    fn p_guarded_table(a: u64, b: u64) -> u64 { let mut s = 0u64; let mut k = 0u64; while k < 3 { if a < 5 { s = s.wrapping_add(TABLE[a as usize]); } s ^= b; k += 1; } s }
+    // a local written only through a borrow inside an index is not fixed at its `let`
+    fn p_bump_index(_a: u64, _b: u64) -> u64 { let mut t = [0u64; 2]; let mut i: u64 = 0; t[bumpi(&mut i)] = 5; let c: bool = i == 1; if c { t[0] + 1 } else { t[0] } }
+
     // arrays and tuples: indexed reads and writes, comparison, copies
     fn p_array(a: u64, b: u64) -> u64 { let mut x = [0u8; 9]; let mut i = 0; while i < 9 { x[i] = (a >> (i * 7)) as u8; i += 1; } x[(b % 9) as usize] = 7; let y = x; let mut s = 0u64; i = 0; while i < 9 { s = s * 131 + y[i] as u64; i += 1; } s }
     fn p_array_cmp(a: u64, b: u64) -> u64 { let x = [a as u8, (a >> 8) as u8, (a >> 16) as u8]; let y = [b as u8, (b >> 8) as u8, (b >> 16) as u8]; (x < y) as u64 | ((x == y) as u64) << 1 | ((x >= y) as u64) << 2 }
@@ -121,6 +138,7 @@ probes! {
     const TUPLE: (u8, i16) = (3, -2);
     fn for_rows(g: &[[u32; 4]; 4], s: &mut u64) { let mut i = 0; while i < 4 { let mut j = 0; while j < 4 { *s = *s * 7 + g[i][j] as u64; j += 1; } i += 1; } }
     fn bump(x: &mut [u64; 2], k: u32) { if k == 0 { return; } x[0] = x[0].wrapping_mul(k as u64).wrapping_add(x[1]); x[1] ^= x[0] >> k; }
+    fn bumpi(i: &mut u64) -> usize { *i += 1; 0 }
     fn clamp(x: u64) -> u64 { if x > 1 << 40 { return 1 << 40; } x }
 }
 
@@ -351,4 +369,80 @@ fn wide_index_past_u64_traps() {
         "an index of 1 << 64 did not trap: {:?}, {stdout}",
         out.status
     );
+}
+
+/// Calls `probe(a, b)` in a child process and gives whether the call ended the child, as a
+/// trap or a panic in a runtime helper does, without returning
+fn ends_process(test: &str, probe: &str, a: u64, b: u64) -> bool {
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", test, "--nocapture"])
+        .env("PROBE_CHILD_CALL", format!("{probe} {a} {b}"))
+        .output()
+        .expect("run the child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    !out.status.success() && !stdout.contains("returned")
+}
+
+/// In a child `ends_process` started, makes its one call and exits
+fn child_call() {
+    let Ok(call) = std::env::var("PROBE_CHILD_CALL") else {
+        return;
+    };
+    let mut it = call.split(' ');
+    let name = it.next().expect("a probe");
+    let [a, b] =
+        [it.next(), it.next()].map(|x| x.expect("an operand").parse::<u64>().expect("u64"));
+    let m = lower_with(PROBES);
+    let jit = compile_functions(&m, &[name]).unwrap_or_else(|e| panic!("{e}"));
+    // SAFETY: every probe takes two u64s and returns one, and `jit` outlives the call
+    let f = unsafe {
+        std::mem::transmute::<*const u8, extern "C" fn(u64, u64) -> u64>(
+            jit.ptr(name).expect("compiled"),
+        )
+    };
+    println!("returned {}", f(a, b));
+    std::process::exit(0);
+}
+
+#[test]
+fn overflowing_division_traps() {
+    child_call();
+    let minus_one = u64::MAX;
+    let cases = [
+        ("p_rem_i8", 0x80),
+        ("p_rem_i16", 0x8000),
+        ("p_rem_i32", 0x8000_0000),
+        ("p_rem_i64", 1 << 63),
+        ("p_rem_euclid_i8", 0x80),
+        ("p_rem_euclid_i16", 0x8000),
+        ("p_rem_euclid_i32", 0x8000_0000),
+        ("p_rem_euclid_i64", 1 << 63),
+        ("p_div_euclid_i16", 0x8000),
+        ("p_div_euclid_i64", 1 << 63),
+        ("p_div_i64", 1 << 63),
+        // 128-bit division runs in a Rust helper, whose panic aborts
+        ("p_rem_i128_min", 1 << 63),
+        ("p_rem_euclid_i128", 1 << 63),
+    ];
+    let mut wrong = Vec::new();
+    for (probe, min) in cases {
+        let f = FNS[NAMES.iter().position(|&n| n == probe).expect("a probe")];
+        // rustc panics on MIN by -1, so the compiled code must stop too
+        let prev = std::panic::take_hook();
+        std::panic::set_hook(Box::new(|_| {}));
+        let panicked = catch_unwind(|| f(min, minus_one)).is_err();
+        std::panic::set_hook(prev);
+        assert!(panicked, "{probe}: rustc did not panic");
+        if !ends_process("overflowing_division_traps", probe, min, minus_one) {
+            wrong.push(probe);
+        }
+    }
+    assert!(wrong.is_empty(), "MIN by -1 did not trap: {wrong:?}");
+    // without the overflow the same probe returns
+    assert!(!ends_process(
+        "overflowing_division_traps",
+        "p_rem_i8",
+        0x80,
+        2
+    ));
 }

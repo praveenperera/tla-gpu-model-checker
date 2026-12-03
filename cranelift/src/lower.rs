@@ -899,9 +899,9 @@ impl<'a> Tr<'a, '_> {
             base: Base::Ptr(p),
             dynoff: None,
             off: 0,
-            flags: MemFlagsData::trusted()
-                .with_readonly(true)
-                .with_can_move(true),
+            // readonly, so repeated reads merge, but not movable: a read at a computed index
+            // must stay behind the bounds check and any branch that guards it
+            flags: MemFlagsData::trusted().with_readonly(true),
         }
         .at(off)
     }
@@ -1644,10 +1644,21 @@ impl<'a> Tr<'a, '_> {
             };
             return Ok(self.i128_helper(op, x, y));
         }
-        let ins = self.b.ins();
         if !i.signed() {
+            let ins = self.b.ins();
             return Ok(if rem { ins.urem(x, y) } else { ins.udiv(x, y) });
         }
+        if rem {
+            // Cranelift's srem gives 0 for MIN % -1, where Rust panics as it does for the
+            // quotient, which sdiv traps on
+            let min = self.int_const(i, -(1i128 << (i.bits() - 1)));
+            let m1 = self.int_const(i, -1);
+            let at_min = self.b.ins().icmp(IntCC::Equal, x, min);
+            let by_m1 = self.b.ins().icmp(IntCC::Equal, y, m1);
+            let ov = self.b.ins().band(at_min, by_m1);
+            self.b.ins().trapnz(ov, TrapCode::INTEGER_OVERFLOW);
+        }
+        let ins = self.b.ins();
         if !euclid {
             return Ok(if rem { ins.srem(x, y) } else { ins.sdiv(x, y) });
         }

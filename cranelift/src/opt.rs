@@ -856,41 +856,56 @@ fn collect_expr<'a>(
     written: &mut HashSet<u32>,
     lets: &mut HashMap<u32, Vec<&'a Expr>>,
 ) {
-    // nested blocks hold statements too
-    fn go<'a>(e: &'a Expr, written: &mut HashSet<u32>, lets: &mut HashMap<u32, Vec<&'a Expr>>) {
-        match &e.kind {
-            ExprKind::Block { body, .. } => collect_block(body, written, lets),
-            ExprKind::Call { args, .. } => {
-                for a in args {
-                    match a {
-                        Arg::Place(p) => {
-                            written.insert(place_root(p));
-                        }
-                        Arg::Value(x) => go(x, written, lets),
-                    }
+    match &e.kind {
+        // nested blocks hold statements too
+        ExprKind::Block { body, .. } => collect_block(body, written, lets),
+        ExprKind::Call { args, .. } => {
+            for a in args {
+                match a {
+                    Arg::Place(p) => collect_place(p, written, lets),
+                    Arg::Value(x) => collect_expr(x, written, lets),
                 }
             }
-            ExprKind::Unary(_, x)
-            | ExprKind::Cast(x)
-            | ExprKind::Fill(x)
-            | ExprKind::Field(x, _) => go(x, written, lets),
-            ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
-                go(l, written, lets);
-                go(r, written, lets);
+        }
+        ExprKind::Unary(_, x) | ExprKind::Cast(x) | ExprKind::Fill(x) | ExprKind::Field(x, _) => {
+            collect_expr(x, written, lets)
+        }
+        ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
+            collect_expr(l, written, lets);
+            collect_expr(r, written, lets);
+        }
+        ExprKind::Select(c, a, b) => {
+            collect_expr(c, written, lets);
+            collect_expr(a, written, lets);
+            collect_expr(b, written, lets);
+        }
+        ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
+            xs.iter().for_each(|x| collect_expr(x, written, lets))
+        }
+        ExprKind::Sink(warpspec_lir::ir::SinkCall::Emit(x)) => collect_expr(x, written, lets),
+        _ => {}
+    }
+}
+
+/// A place written or borrowed: its root, and whatever its index expressions write, as in
+/// `t[bump(&mut i)] = 5`
+fn collect_place<'a>(
+    p: &'a Place,
+    written: &mut HashSet<u32>,
+    lets: &mut HashMap<u32, Vec<&'a Expr>>,
+) {
+    written.insert(place_root(p));
+    let mut q = p;
+    loop {
+        match q {
+            Place::Local(_) => break,
+            Place::Index(b, i) => {
+                collect_expr(i, written, lets);
+                q = b;
             }
-            ExprKind::Select(c, a, b) => {
-                go(c, written, lets);
-                go(a, written, lets);
-                go(b, written, lets);
-            }
-            ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
-                xs.iter().for_each(|x| go(x, written, lets))
-            }
-            ExprKind::Sink(warpspec_lir::ir::SinkCall::Emit(x)) => go(x, written, lets),
-            _ => {}
+            Place::Field(b, _) => q = b,
         }
     }
-    go(e, written, lets)
 }
 
 fn collect_stmt<'a>(
@@ -906,10 +921,10 @@ fn collect_stmt<'a>(
         Stmt::LetRef { local, place, .. } => {
             // a reference names a place that may change; the place may change through it
             written.insert(local.0);
-            written.insert(place_root(place));
+            collect_place(place, written, lets);
         }
         Stmt::Assign { place, value } => {
-            written.insert(place_root(place));
+            collect_place(place, written, lets);
             collect_expr(value, written, lets);
         }
         Stmt::Expr(e) => collect_expr(e, written, lets),
