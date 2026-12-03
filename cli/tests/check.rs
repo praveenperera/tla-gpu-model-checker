@@ -4,8 +4,8 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use std::path::Path;
-use std::process::Command;
+use std::path::{Path, PathBuf};
+use std::process::{Command, Output};
 use std::time::Instant;
 
 use serde_json::Value;
