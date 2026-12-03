@@ -50,10 +50,10 @@ function Fail([string]$Message) {
     throw "install.ps1: ERROR $Message"
 }
 
-# replaces every binary in $Names under $To with the one under $From, or none of them, so
-# warpspec never sits beside a tla-gpu-gen from another release. A running warpspec.exe can be
-# renamed but not overwritten, so each old binary moves aside first and moves back if a later
-# step fails
+# replaces every binary in $Names under $To with the one under $From, or none of them, so a
+# failed install never leaves warpspec beside a tla-gpu-gen from another release. A running
+# warpspec.exe can be renamed but not overwritten, so each old binary moves aside first; if a
+# later step fails, every new binary is removed and every old one moves back
 function Install-Binaries([string]$From, [string]$To, [string[]]$Names) {
     $id = [guid]::NewGuid().ToString("N")
     # earlier upgrades leave the binaries that were running then; most have exited by now
@@ -62,6 +62,7 @@ function Install-Binaries([string]$From, [string]$To, [string[]]$Names) {
             Remove-Item -Force -ErrorAction SilentlyContinue
     }
     $moved = @()
+    $placed = @()
     try {
         foreach ($n in $Names) {
             Copy-Item -LiteralPath (Join-Path $From $n) -Destination (Join-Path $To ".$n.$id.new")
@@ -73,16 +74,18 @@ function Install-Binaries([string]$From, [string]$To, [string[]]$Names) {
                 $moved += $n
             }
             Move-Item -LiteralPath (Join-Path $To ".$n.$id.new") -Destination $dest
+            $placed += $n
         }
     } catch {
         $err = $_.Exception.Message
         foreach ($n in $Names) {
             Remove-Item -LiteralPath (Join-Path $To ".$n.$id.new") -Force -ErrorAction SilentlyContinue
         }
+        foreach ($n in $placed) {
+            Remove-Item -LiteralPath (Join-Path $To $n) -Force -ErrorAction SilentlyContinue
+        }
         foreach ($n in $moved) {
-            $dest = Join-Path $To $n
-            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
-            Move-Item -LiteralPath (Join-Path $To ".$n.$id.old") -Destination $dest -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath (Join-Path $To ".$n.$id.old") -Destination (Join-Path $To $n) -ErrorAction SilentlyContinue
         }
         Fail "failed to install to ${To}: $err"
     }

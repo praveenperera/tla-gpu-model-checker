@@ -38,6 +38,6 @@ npm trusts the workflow through OIDC, so no token is stored. Before the first re
 
 `warpspec-win32-x64-msvc` joined after the first release, and `prepare` needs a published release holding its zip, so it gets steps 2 and 3 after the first release that ships it. That release's npm job publishes the other platform packages and then fails on it, before `warpspec`. Then:
 
-1. Run `node npm/scripts/npm.mjs prepare vX.Y.Z` and `npm publish --access public` in `npm/packages/win32-x64-msvc`.
+1. Run `node npm/scripts/npm.mjs prepare vX.Y.Z` from the repository root, then `npm publish --access public` in `npm/packages/win32-x64-msvc`.
 2. Add its trusted publisher as in step 3.
 3. Run the release workflow by hand with tag `vX.Y.Z`. It skips the packages npm already has and publishes `warpspec`.
