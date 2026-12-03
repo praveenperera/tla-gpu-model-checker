@@ -742,6 +742,8 @@ const FULL_LOAD: f64 = 0.85;
 /// Probes after which an auto-sized table's insert gives up and keeps the state for after the
 /// table grows; a full table would otherwise cost up to `MAX_PROBE` probes an insert
 const AUTO_PROBES: u32 = 1 << 10;
+/// Most slots an auto-sized table grows to: `slot_of`'s multiply-shift takes 32 bits
+const MAX_AUTO_SLOTS: u64 = 1 << 32;
 /// States a worker expands between checks of the table's load
 const CHUNK: usize = 1024;
 
@@ -782,8 +784,9 @@ impl AutoArgs {
         }
 
         let ram = self.auto_ram.or_else(|| crate::spill::available_memory().map(|a| a / 2)).unwrap_or(AUTO_RAM_FALLBACK);
-        // the table starts no bigger than the budget allows
-        let fit = (ram / 8).max(16);
+        // the table starts at no more than a quarter of the budget, leaving room for the
+        // frontier and the doubled table
+        let fit = (ram / 8 / 4).max(16);
         let start = self.auto_start.min(1 << (63 - fit.leading_zeros()));
         Ok(Auto { start, ram, dir: self.auto_spill_dir.clone().unwrap_or_else(std::env::temp_dir) })
     }
@@ -1053,6 +1056,9 @@ fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing) -> Result<
     // segment
     let mut cur: Vec<Vec<P::St>> = vec![P::init().to_vec()];
     let mut seed = true;
+    // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even when it
+    // rejects them all
+    tot.gen_all += P::INIT_GENERATED;
     loop {
         let width: u64 = cur.iter().map(|v| v.len() as u64).sum();
         if width == 0 {
@@ -1068,12 +1074,20 @@ fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing) -> Result<
         let mut part = Part::<P::St>::default();
         let mut from = 0;
         loop {
+            // a finished level reports its errors before the table grows or spills; the next
+            // level grows it first if it needs to
+            if from == chunks.len() && part.pending.is_empty() {
+                break;
+            }
+
             let mut trip = u64::MAX;
             if let Some(a) = auto {
                 let cap = table.0.len() as u64;
                 // the level being expanded stays in memory until it ends
                 let frontier = (width + part.added + part.pending.len() as u64) * st_bytes;
-                let can_grow = 2 * cap * 8 + frontier <= a.ram;
+                // the old table stays until the doubled one holds its keys, and slot_of takes at
+                // most 2^32 slots
+                let can_grow = 3 * cap * 8 + frontier <= a.ram && cap < MAX_AUTO_SLOTS;
                 let fill = (cap as f64 * if can_grow { GROW_LOAD } else { FULL_LOAD }) as u64;
                 let held = tot.distinct + part.added;
                 let over = cap * 8 + frontier >= a.ram;
@@ -1133,8 +1147,8 @@ fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing) -> Result<
 
         // a level's errors stop the run once all of it has run, whichever worker found them
         check::<P>(part.err, part.inv)?;
-        // Init's states the CONSTRAINT rejects still count as generated, as in TLC
-        tot.gen_all += if seed { P::INIT_GENERATED } else { part.gen_all };
+        // Init's states go through the emit site unexpanded, so the seed level counts none
+        tot.gen_all += part.gen_all;
         tot.gen_in += part.gen_in;
         tot.distinct += part.added;
         cur = part.next;

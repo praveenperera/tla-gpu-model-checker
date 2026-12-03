@@ -934,7 +934,8 @@ pub(crate) fn resume<P: Spec, E: Engine<P>>(eng: &mut E, store: Store, ram: u64,
 
     drop(r.pending);
     let (c, cur) = s.level(cur, next, misses, acc, r.seed, tot.depth)?;
-    tot.gen_all += if r.seed { P::INIT_GENERATED } else { c.gen_all };
+    // `r.tot` counts Init's generated states already, and the seed level's emits none
+    tot.gen_all += c.gen_all;
     tot.gen_in += c.gen_in;
     tot.distinct += cur.states;
     s.finish(tot, cur)
