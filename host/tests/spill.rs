@@ -22,8 +22,15 @@ fn host(args: &[&str]) -> (bool, String, String) {
     }
 }
 
+/// An empty spill directory for `name`: a killed earlier run leaves its own empty directory
+/// inside, which would otherwise fail this run's check that nothing is left behind
 fn spill_dir(name: &str) -> PathBuf {
     let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("spill").join(name);
+    if let Err(e) = std::fs::remove_dir_all(&d)
+        && e.kind() != std::io::ErrorKind::NotFound
+    {
+        panic!("clearing {}: {e}", d.display());
+    }
     std::fs::create_dir_all(&d).unwrap();
     d
 }
