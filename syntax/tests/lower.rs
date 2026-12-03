@@ -631,6 +631,30 @@ fn lowering_errors() {
         err.message,
         "an INSTANCE with WITH or parameters inside a LET is not supported"
     );
+    // two LET instances of one name share their `I!D` names at module level, so they must
+    // instantiate the same module
+    let lets = |second: &str| {
+        format!(
+            "---- MODULE Test ----\nA1 == LET I == INSTANCE A IN I!F\nB1 == LET I == INSTANCE {second} IN I!F\n===="
+        )
+    };
+    let m = lower_src(&lets("A"));
+    assert_eq!(
+        m.instances
+            .iter()
+            .map(|i| (&*i.name, &*i.module))
+            .collect::<Vec<_>>(),
+        [("I", "A")]
+    );
+    let err = parse_module("Test", &lets("B")).unwrap_err();
+    assert_eq!(
+        err.message,
+        "the INSTANCE I of B in a LET has the name of the INSTANCE of A, which module level cannot tell apart"
+    );
+    assert_eq!(
+        err.range.map(|r| (r.begin_line, r.begin_col)),
+        Some((3, 11))
+    );
     // a syntax error is the parser's
     let err = parse_module("Test", "---- MODULE Test ----\nX == \n====").unwrap_err();
     assert_eq!(err.phase, Phase::Parse);
@@ -761,22 +785,48 @@ C == INSTANCE Inner WITH ctr <- c, Max <- 2
         lower::expand(&wrong, std::slice::from_ref(&inner)).unwrap_err(),
         "INSTANCE Inner: nope is not a constant or variable of Inner"
     );
+    // an operator constant M applies cannot become the argument-less `I!__sub_F`
+    let ops = lower_src(
+        r#"---- MODULE Ops ----
+CONSTANT F(_)
+Read == F(1)
+Shadow(F) == F
+===="#,
+    );
+    let with = |e: Ast| Instance {
+        name: "I".into(),
+        params: vec![],
+        module: "Ops".into(),
+        subs: vec![("F".into(), e)],
+        local: false,
+    };
+    assert_eq!(
+        lower::expand(&with(id("G")), std::slice::from_ref(&ops)).unwrap_err(),
+        "INSTANCE Ops: WITH substitutes F, which Read applies as an operator"
+    );
+    // F <- F keeps naming the instantiating module's F
+    let x = lower::expand(&with(id("F")), std::slice::from_ref(&ops)).unwrap();
+    assert_eq!(x.defs[1].name, "I!Read");
+    assert_eq!(x.defs[1].body, apply("F", vec![num(1)]));
 }
 
-fn tla_files(dir: &Path, out: &mut Vec<PathBuf>) {
-    let entries =
-        fs::read_dir(dir).unwrap_or_else(|err| panic!("cannot read {}: {err}", dir.display()));
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.is_dir() {
-            tla_files(&path, out);
-        } else if path.extension().is_some_and(|ext| ext == "tla") {
-            out.push(path);
-        }
-    }
+/// The modules SANY accepts in `results/syntax/sany-parity.tsv`, the parity harness's last run
+fn sany_accepted(root: &Path) -> Vec<PathBuf> {
+    let tsv = root.join("results/syntax/sany-parity.tsv");
+    let text = fs::read_to_string(&tsv)
+        .unwrap_or_else(|err| panic!("cannot read {}: {err}", tsv.display()));
+    text.lines()
+        .skip(1)
+        .filter_map(|line| {
+            let mut cols = line.split('\t');
+            let file = cols.next()?;
+            (cols.next()? == "accept").then(|| root.join(file))
+        })
+        .collect()
 }
 
-/// Every file of every spec SANY accepts lowers, and lowering keeps every top-level unit
+/// Every module SANY accepts is accepted, and it and every module it loads lower, keeping
+/// each top-level declaration, definition and inner module
 #[test]
 fn every_accepted_spec_lowers() {
     let root = repo();
@@ -784,29 +834,84 @@ fn every_accepted_spec_lowers() {
         root.join("third_party/CommunityModules/modules"),
         root.join("tools/tlapm-lib"),
     ]);
-    let mut files = Vec::new();
-    for dir in ["specs", "corpus/examples"] {
-        tla_files(&root.join(dir), &mut files);
-    }
-    let (mut accepted, mut sources) = (0, 0);
-    let mut failures = Vec::new();
+    let files = sany_accepted(&root);
+    assert!(
+        files.len() >= 700,
+        "expected SANY's verdicts, found {} accepted modules",
+        files.len()
+    );
+    let (mut sources, mut failures) = (0, Vec::new());
     for file in &files {
         let checked = check_file(file, &library);
         if !checked.accepted() {
+            failures.push(format!(
+                "{}: rejected: {:?}",
+                file.display(),
+                checked.errors()
+            ));
             continue;
         }
-        accepted += 1;
         for source in checked.sources() {
             sources += 1;
             match lower::lower(&source.module) {
-                Ok(m) => assert_eq!(*m.name, *source.name),
+                Ok(m) => {
+                    if let Err(missing) = keeps_units(&source.module, &m) {
+                        failures.push(format!("{}: {} lost {missing}", file.display(), m.name));
+                    }
+                }
                 Err(err) => failures.push(format!("{}: {err}", file.display())),
             }
         }
     }
     assert_eq!(failures, Vec::<String>::new());
     assert!(
-        accepted >= 600 && sources >= 3500,
-        "expected the corpus, found {accepted} accepted specs with {sources} files (is corpus/examples checked out?)"
+        sources >= 3500,
+        "expected the corpus, found {sources} files (is corpus/examples checked out?)"
     );
+}
+
+/// Whether `lowered` keeps every constant, variable, definition, named instance and inner
+/// module of `parsed`, or the first one it lost
+fn keeps_units(parsed: &warpspec_syntax::ast::Module, lowered: &Module) -> Result<(), String> {
+    use warpspec_syntax::ast::Unit;
+    let spelled = |n: &str| spelling(n).unwrap_or(n).to_owned();
+    let (mut constants, mut variables, mut defs, mut inner) = (vec![], vec![], vec![], 0);
+    for unit in &parsed.units {
+        match unit {
+            Unit::Constants { decls, .. } => {
+                constants.extend(decls.iter().map(|d| spelled(&d.name.name)))
+            }
+            Unit::Variables { names, .. } => {
+                variables.extend(names.iter().map(|n| n.name.to_string()))
+            }
+            Unit::Def(d) => defs.push(spelled(&d.name.name)),
+            Unit::Module(_) => inner += 1,
+            _ => {}
+        }
+    }
+    if lowered.constants != constants {
+        return Err(format!(
+            "constants {constants:?}, kept {:?}",
+            lowered.constants
+        ));
+    }
+    if lowered.variables != variables {
+        return Err(format!(
+            "variables {variables:?}, kept {:?}",
+            lowered.variables
+        ));
+    }
+    if let Some(d) = defs.iter().find(|d| {
+        !lowered.defs.iter().any(|x| x.name == **d)
+            && !lowered.instances.iter().any(|i| i.name == **d)
+    }) {
+        return Err(format!("the definition {d}"));
+    }
+    if lowered.inner.len() != inner {
+        return Err(format!(
+            "{inner} inner modules, kept {}",
+            lowered.inner.len()
+        ));
+    }
+    Ok(())
 }

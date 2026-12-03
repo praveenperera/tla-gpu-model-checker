@@ -4,17 +4,19 @@
 //!
 //! | Keyword | Entries |
 //! |---|---|
-//! | `CONSTANT`, `CONSTANTS` | `X = v`, `X = [M] v`, `X <- Y`, `X <- [M] Y` |
-//! | `INIT`, `NEXT`, `SPECIFICATION`, `SYMMETRY`, `VIEW`, `ALIAS` | one name |
-//! | `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `POSTCONDITION`, `_PERIODIC` | names |
+//! | `CONSTANT`, `CONSTANTS` | `X = v`, `X = [M] v`, `X <- Y`, `X <- [M] Y`, `F(a, b) = v` |
+//! | `INIT`, `NEXT`, `SPECIFICATION`, `SYMMETRY`, `VIEW`, `ALIAS`, `_PERIODIC` | one name |
+//! | `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `POSTCONDITION(S)` | names |
 //! | `CHECK_DEADLOCK` | `TRUE` or `FALSE` |
 //!
-//! A value `v` is an integer (possibly negative), a string, `TRUE`, `FALSE`, a model value
-//! (any other name), or a set `{...}` or tuple `<<...>>` of values separated by commas.
-//! Comments are TLA+'s `\*` and nested `(* *)`. A section keyword starts a section only where
-//! an entry could start, so `S = {NEXT}` is the set of the model value `NEXT`. A section given
-//! twice adds to the first; a single-name section given twice keeps the last name. `TYPE` and
-//! `TYPE_CONSTRAINT`, which TLC still reads but no longer uses, are refused
+//! A value `v` is a natural number up to 2147483647, a string without escape sequences,
+//! `TRUE`, `FALSE`, a model value (any other name), or a set `{...}` of values separated by
+//! commas; as in TLC, there are no negative numbers and no tuples. The constant or definition
+//! an entry names may be qualified, `I!D`. Comments are TLA+'s `\*` and nested `(* *)`. A
+//! section keyword starts a section only where an entry could start, so `S = {NEXT}` is the set
+//! of the model value `NEXT`. A list section given twice adds to the first; a single-name
+//! section may be given once, as TLC requires. `TYPE` and `TYPE_CONSTRAINT`, which TLC still
+//! reads but no longer uses, are refused
 
 use std::fmt;
 use std::path::Path;
@@ -46,10 +48,10 @@ pub struct Config {
     pub view: Option<Name>,
     /// `ALIAS`: the operator TLC writes a trace's states through
     pub alias: Option<Name>,
-    /// `POSTCONDITION`: properties of the finished search, in order
+    /// `POSTCONDITION(S)`: properties of the finished search, in order
     pub postconditions: Vec<Name>,
-    /// `_PERIODIC`: operators TLC evaluates periodically during the search, in order
-    pub periodic: Vec<Name>,
+    /// `_PERIODIC`: the operator TLC evaluates periodically during the search
+    pub periodic: Option<Name>,
     /// `CHECK_DEADLOCK`, when given; see [`Config::check_deadlock`]
     pub deadlock: Option<bool>,
 }
@@ -112,7 +114,8 @@ impl Config {
 /// A name in a config, with where it is
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Name {
-    /// The name as written
+    /// The name as written; a qualified name `I!D` has its parts joined by `!`, without the
+    /// spaces the config may have around them
     pub name: String,
     /// Where it is
     pub range: Range,
@@ -166,13 +169,25 @@ pub enum Constant {
         /// Y
         by: Name,
     },
+    /// `F(a, b) = v`: the value v of the operator constant F at the arguments a, b, which TLC
+    /// looks up in a table of every such entry for F
+    Point {
+        /// F
+        name: Name,
+        /// The arguments, at least one
+        args: Vec<Value>,
+        /// v
+        value: Value,
+    },
 }
 
 impl Constant {
     /// The constant or definition the entry gives a value or replacement for
     pub fn name(&self) -> &Name {
         match self {
-            Constant::Value { name, .. } | Constant::Replace { name, .. } => name,
+            Constant::Value { name, .. }
+            | Constant::Replace { name, .. }
+            | Constant::Point { name, .. } => name,
         }
     }
 }
@@ -180,8 +195,8 @@ impl Constant {
 /// A value in a config
 #[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum Value {
-    /// An integer
-    Int(i64),
+    /// A natural number, at most TLC's largest integer
+    Int(u32),
     /// A string
     Str(String),
     /// `TRUE` or `FALSE`
@@ -190,29 +205,25 @@ pub enum Value {
     Model(String),
     /// `{a, b}`, members in the order written
     Set(Vec<Value>),
-    /// `<<a, b>>`
-    Tuple(Vec<Value>),
 }
 
 impl fmt::Display for Value {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let list = |f: &mut fmt::Formatter<'_>, open: &str, items: &[Value], close: &str| {
-            f.write_str(open)?;
-            for (i, item) in items.iter().enumerate() {
-                if i > 0 {
-                    f.write_str(", ")?;
-                }
-                write!(f, "{item}")?;
-            }
-            f.write_str(close)
-        };
         match self {
             Value::Int(n) => write!(f, "{n}"),
             Value::Str(s) => write!(f, "{s:?}"),
             Value::Bool(b) => f.write_str(if *b { "TRUE" } else { "FALSE" }),
             Value::Model(m) => f.write_str(m),
-            Value::Set(items) => list(f, "{", items, "}"),
-            Value::Tuple(items) => list(f, "<<", items, ">>"),
+            Value::Set(items) => {
+                f.write_str("{")?;
+                for (i, item) in items.iter().enumerate() {
+                    if i > 0 {
+                        f.write_str(", ")?;
+                    }
+                    write!(f, "{item}")?;
+                }
+                f.write_str("}")
+            }
         }
     }
 }
@@ -256,7 +267,8 @@ enum Tok {
     Ident(String),
     Num(String),
     Str(String),
-    /// `=`, `<-`, `[`, `]`, `{`, `}`, `<<`, `>>`, `,`, `-`
+    /// `=`, `<-`, `[`, `]`, `{`, `}`, `(`, `)`, `,`, `!`, and `<<`, `>>` and `-`, which TLC's
+    /// values do not take but are lexed to say so
     Sym(&'static str),
     Eof,
 }
@@ -277,7 +289,9 @@ struct Token {
     range: Range,
 }
 
-const SYMBOLS: &[&str] = &["<<", ">>", "<-", "=", "[", "]", "{", "}", ",", "-"];
+const SYMBOLS: &[&str] = &[
+    "<<", ">>", "<-", "=", "[", "]", "{", "}", "(", ")", ",", "!", "-",
+];
 
 type Error = (Range, String);
 
@@ -367,15 +381,12 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
                 match chars.get(j) {
                     Some('"') => break,
                     Some('\\') => {
-                        s.push(match chars.get(j + 1) {
-                            Some('n') => '\n',
-                            Some('t') => '\t',
-                            Some('r') => '\r',
-                            Some('f') => '\u{c}',
-                            Some(&other) => other,
-                            None => break,
-                        });
-                        j += 2;
+                        // the string is on one line, so its characters are columns
+                        let at_col = start_col + (j - i) as u32;
+                        return Err((
+                            at(start_line, at_col, at_col),
+                            "escape sequences are not supported in strings".to_owned(),
+                        ));
                     }
                     Some('\n') | None => {
                         return Err((
@@ -438,6 +449,23 @@ enum Section {
     CheckDeadlock,
 }
 
+impl Section {
+    /// Whether the section holds one name and may be given once
+    fn takes_one(self) -> bool {
+        matches!(
+            self,
+            Section::Init
+                | Section::Next
+                | Section::Specification
+                | Section::Symmetry
+                | Section::View
+                | Section::Alias
+                | Section::Periodic
+                | Section::CheckDeadlock
+        )
+    }
+}
+
 fn section(keyword: &str) -> Option<Section> {
     Some(match keyword {
         "CONSTANT" | "CONSTANTS" => Section::Constants,
@@ -451,7 +479,7 @@ fn section(keyword: &str) -> Option<Section> {
         "SYMMETRY" => Section::Symmetry,
         "VIEW" => Section::View,
         "ALIAS" => Section::Alias,
-        "POSTCONDITION" => Section::Postcondition,
+        "POSTCONDITION" | "POSTCONDITIONS" => Section::Postcondition,
         "_PERIODIC" => Section::Periodic,
         "CHECK_DEADLOCK" => Section::CheckDeadlock,
         _ => return None,
@@ -515,6 +543,9 @@ impl Parser {
 
     fn config(mut self) -> Result<Config, Error> {
         let mut current: Option<Section> = None;
+        let mut given: Vec<Section> = Vec::new();
+        // the single-name section just read, after which only a keyword may follow
+        let mut closed: Option<String> = None;
         loop {
             let token = self.peek();
             let range = token.range;
@@ -522,32 +553,35 @@ impl Parser {
                 Tok::Eof => return Ok(self.config),
                 Tok::Ident(word) if section(word).is_some() => {
                     let opened = section(word).expect("checked above");
+                    let keyword = word.clone();
                     self.bump();
-                    current = Some(opened);
-                    if opened == Section::CheckDeadlock {
-                        let value = self.name()?;
-                        self.config.deadlock = Some(match value.as_str() {
-                            "TRUE" => true,
-                            "FALSE" => false,
-                            _ => {
-                                return Err((
-                                    value.range,
-                                    format!(
-                                        "CHECK_DEADLOCK takes TRUE or FALSE, not {}",
-                                        value.name
-                                    ),
-                                ));
-                            }
-                        });
+                    if opened.takes_one() {
+                        if given.contains(&opened) {
+                            return Err((range, format!("the section {keyword} is given twice")));
+                        }
+                        given.push(opened);
+                        self.single(opened, &keyword)?;
+                        current = None;
+                        closed = Some(keyword);
+                    } else {
+                        current = Some(opened);
+                        closed = None;
                     }
                 }
                 Tok::Ident(word) if word == "TYPE" || word == "TYPE_CONSTRAINT" => {
                     return Err((range, format!("the {word} section is not supported")));
                 }
                 Tok::Ident(_) => match current {
-                    None => return self.unexpected("a section keyword such as INIT or CONSTANTS"),
-                    Some(Section::CheckDeadlock) => {
-                        return self.unexpected("a section keyword after CHECK_DEADLOCK's value");
+                    None => {
+                        return match &closed {
+                            Some(k) if k == "CHECK_DEADLOCK" => {
+                                self.unexpected("a section keyword after CHECK_DEADLOCK's value")
+                            }
+                            Some(k) => {
+                                self.unexpected(&format!("a section keyword after {k}'s name"))
+                            }
+                            None => self.unexpected("a section keyword such as INIT or CONSTANTS"),
+                        };
                     }
                     Some(Section::Constants) => {
                         let entry = self.constant()?;
@@ -557,27 +591,50 @@ impl Parser {
                         let name = self.name()?;
                         let config = &mut self.config;
                         match s {
-                            Section::Init => config.init = Some(name),
-                            Section::Next => config.next = Some(name),
-                            Section::Specification => config.specification = Some(name),
-                            Section::Symmetry => config.symmetry = Some(name),
-                            Section::View => config.view = Some(name),
-                            Section::Alias => config.alias = Some(name),
                             Section::Invariants => config.invariants.push(name),
                             Section::Properties => config.properties.push(name),
                             Section::Constraints => config.constraints.push(name),
                             Section::ActionConstraints => config.action_constraints.push(name),
                             Section::Postcondition => config.postconditions.push(name),
-                            Section::Periodic => config.periodic.push(name),
-                            Section::Constants | Section::CheckDeadlock => {
-                                unreachable!("handled above")
-                            }
+                            _ => unreachable!("a single-name section is read whole"),
                         }
                     }
                 },
                 _ => return self.unexpected("a name or a section keyword"),
             }
         }
+    }
+
+    /// The one entry of a single-name section, after its keyword
+    fn single(&mut self, section: Section, keyword: &str) -> Result<(), Error> {
+        let name = match &self.peek().tok {
+            Tok::Ident(word) if self::section(word).is_none() => self.name()?,
+            _ => return self.unexpected(&format!("a name after {keyword}")),
+        };
+        let config = &mut self.config;
+        match section {
+            Section::Init => config.init = Some(name),
+            Section::Next => config.next = Some(name),
+            Section::Specification => config.specification = Some(name),
+            Section::Symmetry => config.symmetry = Some(name),
+            Section::View => config.view = Some(name),
+            Section::Alias => config.alias = Some(name),
+            Section::Periodic => config.periodic = Some(name),
+            Section::CheckDeadlock => {
+                config.deadlock = Some(match name.as_str() {
+                    "TRUE" => true,
+                    "FALSE" => false,
+                    _ => {
+                        return Err((
+                            name.range,
+                            format!("CHECK_DEADLOCK takes TRUE or FALSE, not {}", name.name),
+                        ));
+                    }
+                });
+            }
+            _ => unreachable!("only single-name sections are read here"),
+        }
+        Ok(())
     }
 
     /// `[M]` before a value or a replacement's name
@@ -594,8 +651,34 @@ impl Parser {
         Ok(Some(module))
     }
 
+    /// A name that may be qualified, `I!D`, as an entry's left side
+    fn qualified(&mut self) -> Result<Name, Error> {
+        let mut name = self.name()?;
+        while self.is("!") {
+            self.bump();
+            let part = self.name()?;
+            name.name.push('!');
+            name.name.push_str(&part.name);
+            name.range.end_line = part.range.end_line;
+            name.range.end_col = part.range.end_col;
+        }
+        Ok(name)
+    }
+
     fn constant(&mut self) -> Result<Constant, Error> {
-        let name = self.name()?;
+        let name = self.qualified()?;
+        if self.is("(") {
+            self.bump();
+            let mut args = vec![self.value()?];
+            while self.is(",") {
+                self.bump();
+                args.push(self.value()?);
+            }
+            self.expect(")")?;
+            self.expect("=")?;
+            let value = self.value()?;
+            return Ok(Constant::Point { name, args, value });
+        }
         if self.is("<-") {
             self.bump();
             let module = self.scope()?;
@@ -614,31 +697,26 @@ impl Parser {
 
     fn value(&mut self) -> Result<Value, Error> {
         let range = self.peek().range;
-        let int = |digits: &str, negative: bool| -> Result<Value, Error> {
-            let text = if negative {
-                format!("-{digits}")
-            } else {
-                digits.to_owned()
-            };
-            text.parse()
-                .map(Value::Int)
-                .map_err(|_| (range, format!("the number {text} does not fit in 64 bits")))
-        };
         match self.peek().tok.clone() {
             Tok::Num(digits) => {
                 self.bump();
-                int(&digits, false)
+                digits
+                    .parse::<u32>()
+                    .ok()
+                    .filter(|&n| n <= i32::MAX as u32)
+                    .map(Value::Int)
+                    .ok_or_else(|| {
+                        (
+                            range,
+                            format!(
+                                "the number {digits} is larger than TLC's largest integer, {}",
+                                i32::MAX
+                            ),
+                        )
+                    })
             }
-            Tok::Sym("-") => {
-                self.bump();
-                match self.peek().tok.clone() {
-                    Tok::Num(digits) => {
-                        self.bump();
-                        int(&digits, true)
-                    }
-                    _ => self.unexpected("a number after `-`"),
-                }
-            }
+            Tok::Sym("-") => Err((range, "a config value cannot be negative".to_owned())),
+            Tok::Sym("<<") => Err((range, "a config value cannot be a tuple".to_owned())),
             Tok::Str(s) => {
                 self.bump();
                 Ok(Value::Str(s))
@@ -651,28 +729,23 @@ impl Parser {
                     _ => Value::Model(s),
                 })
             }
-            Tok::Sym(open @ ("{" | "<<")) => {
+            Tok::Sym("{") => {
                 self.bump();
-                let close = if open == "{" { "}" } else { ">>" };
                 let mut items = Vec::new();
-                if !self.is(close) {
+                if !self.is("}") {
                     loop {
                         items.push(self.value()?);
                         if self.is(",") {
                             self.bump();
-                        } else if self.is(close) {
+                        } else if self.is("}") {
                             break;
                         } else {
-                            return self.unexpected(&format!("`,` or `{close}` in a value"));
+                            return self.unexpected("`,` or `}` in a value");
                         }
                     }
                 }
                 self.bump();
-                Ok(if open == "{" {
-                    Value::Set(items)
-                } else {
-                    Value::Tuple(items)
-                })
+                Ok(Value::Set(items))
             }
             _ => self.unexpected("a value"),
         }

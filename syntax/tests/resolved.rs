@@ -180,7 +180,7 @@ fn ewd998chan_instance_substitutions() {
     assert!(!inst.is_local());
     use Level::{Constant, State};
     use SubstTarget::{Constant as C, Variable as V};
-    // the WITH substitutions come first as written, then the implicit ones
+    // SANY's order, from its symbol table, mixes the WITH substitutions with the implicit ones
     assert_eq!(
         substs(inst.substitutions()),
         [
@@ -479,6 +479,21 @@ fn library_modules_in_memory() {
             ("Root", false)
         ]
     );
+    // each source keeps its text, and the file it came from when there is one
+    let file = |name: &str| {
+        let s = checked.sources().iter().find(|s| &*s.name == name).unwrap();
+        (s.path.clone(), s.text.clone())
+    };
+    assert_eq!(file("Mem"), (None, mem.into()));
+    assert_eq!(file("TLC").0, None);
+    assert!(file("TLC").1.contains("---- MODULE TLC ----"));
+    assert_eq!(
+        file("Root"),
+        (
+            Some(dir.join("Root.tla")),
+            "---- MODULE Root ----\nEXTENDS Mem, TLC\nX == Twice(2)\n====\n".into()
+        )
+    );
     let root = spec(&checked).root();
     assert_eq!(def(root, "Twice").defined_in().unwrap().name(), "Mem");
     // an in-memory module comes ahead of the standard module of its name
@@ -511,6 +526,12 @@ fn library_modules_in_memory() {
     let checked = check_file(&dir.join("Root.tla"), &library);
     assert!(checked.accepted(), "{:?}", checked.errors());
     assert!(spec(&checked).root().definition("OnDisk").is_some());
+    let mem_file = checked
+        .sources()
+        .iter()
+        .find(|s| &*s.name == "Mem")
+        .unwrap();
+    assert_eq!(mem_file.path, Some(dir.join("Mem.tla")));
 }
 
 #[test]

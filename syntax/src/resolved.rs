@@ -214,13 +214,15 @@ impl<'a> ModuleRef<'a> {
     }
 
     /// The constants in scope, the module's own and those of the modules it extends, in
-    /// declaration order
+    /// SANY's order, which follows its symbol table rather than the source; the lowered
+    /// [`Module`](crate::lower::Module) lists a module's own in declaration order
     pub fn constants(&self) -> Vec<Declared> {
         self.declared(&self.module().constant_decls)
     }
 
     /// The variables in scope, the module's own and those of the modules it extends, in
-    /// declaration order
+    /// SANY's order, which follows its symbol table rather than the source; the lowered
+    /// [`Module`](crate::lower::Module) lists a module's own in declaration order
     pub fn variables(&self) -> Vec<Declared> {
         self.declared(&self.module().variable_decls)
     }
@@ -394,8 +396,9 @@ impl<'a> InstanceRef<'a> {
         self.instance().local
     }
 
-    /// One substitution per constant and variable of the instantiated module, in SANY's
-    /// order: the explicit `WITH` substitutions first, as written, then the implicit ones
+    /// One substitution per constant and variable of the instantiated module, explicit
+    /// (`WITH`) or implicit, in SANY's order, which follows its symbol table rather than the
+    /// source; [`SubstRef::is_implicit`] tells them apart
     pub fn substitutions(&self) -> impl Iterator<Item = SubstRef<'a>> + use<'a> {
         let graph = self.graph;
         self.instance()

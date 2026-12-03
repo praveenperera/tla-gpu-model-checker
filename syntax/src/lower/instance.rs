@@ -11,8 +11,11 @@
 //! - names M binds (parameters, quantifiers, LET) shadow all of the above
 //!
 //! A bare `INSTANCE M` does the same with no `I!` prefix, naming its substitutions
-//! `M!__sub_x`. A parameterized instance's parameters are left to the caller
+//! `M!__sub_x`. A parameterized instance's parameters are left to the caller. An operator
+//! constant `F(_)` of M that WITH substitutes, other than by `F <- F`, cannot be expanded
+//! where M applies it, since `I!__sub_F` takes no arguments; that is an error
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
@@ -33,6 +36,13 @@ struct Rewrite {
     prefix: String,
     defs: HashSet<String>,
     subs: HashMap<String, String>,
+    /// The names substituted by themselves, `F <- F`, whose applications keep naming the
+    /// instantiating module's F, as TLA+ means
+    identity: HashSet<String>,
+    /// The first substituted name found applied to arguments, and the definition applying it
+    applied: RefCell<Option<(String, String)>>,
+    /// The definition being rewritten, for that error
+    current: RefCell<String>,
 }
 
 impl Rewrite {
@@ -90,8 +100,14 @@ impl Rewrite {
             Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::At => a.clone(),
             Ast::Ident(n) => Ast::Ident(self.name(n, bound).unwrap_or_else(|| n.clone())),
             Ast::Apply(n, args) => {
-                // a substituted constant is never an operator with arguments
+                // `I!__sub_F` takes no arguments, so an applied F cannot become it
                 let renamed = if self.subs.contains_key(n) {
+                    if !bound.iter().any(|b| b == n) && !self.identity.contains(n) {
+                        let mut applied = self.applied.borrow_mut();
+                        if applied.is_none() {
+                            *applied = Some((n.clone(), self.current.borrow().clone()));
+                        }
+                    }
                     None
                 } else {
                     self.name(n, bound)
@@ -197,7 +213,8 @@ impl Rewrite {
 /// its own instances already expanded into its definitions
 ///
 /// Fails when WITH substitutes a name that no module of the group declares as a constant or
-/// variable. The instance's parameters are not threaded through the definitions; a caller
+/// variable, and when it substitutes an operator constant that the group applies to
+/// arguments, other than by itself (`F <- F`). The instance's parameters are not threaded through the definitions; a caller
 /// that supports parameterized instances adds them
 pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
     let prefix = if inst.name.is_empty() {
@@ -240,10 +257,19 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             .flat_map(|m| m.defs.iter().map(|d| d.name.clone()))
             .collect(),
         subs,
+        identity: inst
+            .subs
+            .iter()
+            .filter(|(x, e)| matches!(e, Ast::Ident(y) if y == x))
+            .map(|(x, _)| x.clone())
+            .collect(),
+        applied: RefCell::new(None),
+        current: RefCell::new(String::new()),
     };
     let mut origins = Vec::new();
     for m in group {
         for d in &m.defs {
+            *rw.current.borrow_mut() = d.name.clone();
             let name = format!("{prefix}{}", d.name);
             let origin = m
                 .origins
@@ -254,11 +280,18 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             defs.push(rw.def(d, &mut Vec::new(), name));
         }
     }
+    *rw.current.borrow_mut() = "an ASSUME".to_owned();
     let assumes = group
         .iter()
         .flat_map(|m| m.assumes.iter())
         .map(|a| rw.ast(a, &mut Vec::new()))
         .collect();
+    if let Some((x, def)) = rw.applied.into_inner() {
+        return Err(format!(
+            "INSTANCE {}: WITH substitutes {x}, which {def} applies as an operator",
+            inst.module
+        ));
+    }
     Ok(Expanded {
         defs,
         assumes,

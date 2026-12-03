@@ -26,7 +26,8 @@ What changes:
 - `Module` gains `inner`, the modules nested in it, each lowered on its own. `gen` never saw nested modules; `check_file` resolves names in them.
 - Operators keep SANY's canonical spelling, except for the synonyms `lower::spelling` folds into `tla-mc`'s (`#`, `<=`, `>=`, `<=>`, `\cup`, `\cap`, `\X`, `/\`, `\/`, `~`). Two operators `tla-mc` could not lex now come through as written: `\cdot` is `Bin("\\cdot", ..)` and Bitwise's `|` is `Bin("|", ..)`, with a definition named `|`.
 - A qualified name with arguments on any part, `P(a)!Op(b)`, is `Apply("P!Op", [a, b])`, the form `pinst::rewrite` produced, but under the instance's own name rather than `P/1`.
-- A LET-level `INSTANCE M` (no WITH, no parameters) is brought to module level as an `Instance` named `I!`; one with WITH or parameters fails to lower.
+- A LET-level `I == INSTANCE M` (no WITH, no parameters) is brought to module level as an `Instance` named `I`, as `tla-mc` did. One with WITH or parameters fails to lower, and so do two LET instances of one name that instantiate different modules, which `tla-mc` merged into one set of `I!D` definitions.
+- `lower::expand` fails where `tla-mc`'s expanded wrongly: on a WITH substitution `F <- G` for an operator constant `F(_)` that the instantiated module applies, which `gen`'s `pinst::check_group` refuses today (`F <- F` still expands).
 
 ## Loading a spec
 
@@ -49,13 +50,20 @@ for file in checked.sources() {
     if STANDARD.contains(&&*file.name) {
         continue; // the generator evaluates these natively, as before
     }
-    lowered.push(lower::lower(&file.module).map_err(|e| eyre!("{e}"))?);
+    let shown = file.path.as_ref().map_or_else(
+        || format!("(built-in) {}.tla", file.name),
+        |p| p.display().to_string(),
+    );
+    if bundled::is_builtin_text(&file.name, &file.text) {
+        uses.builtin_text.insert(file.name.to_string());
+    }
+    lowered.push(lower::lower(&file.module).map_err(|e| eyre!("{shown}: {e}"))?);
 }
 ```
 
-- **Order.** `sources()` lists every module once, dependencies first, the root module last. Each `SourceFile` has `name`, the parsed `module` and `standard`, which is true only for the 21 modules built into the crate (`syntax/stdlib`). `gen`'s own recursion over `extends` and `instances` can then look modules up by name in `lowered` instead of reading files.
+- **Order.** `sources()` lists every module once, dependencies first, the root module last. Each `SourceFile` has `name`, the parsed `module`, `standard` (true only for the 21 modules built into the crate, `syntax/stdlib`), `path` (the file read, `None` for an in-memory or standard module) and `text`, which keeps `bundled::is_builtin_text`, the check that enables the native Bitwise helpers, working as before. `gen`'s own recursion over `extends` and `instances` can then look modules up by name in `lowered` instead of reading files.
 - **Search order.** `Library` looks in the root module's directory, then each library directory (`--lib`), then the in-memory modules from `with_module`, then the standard modules. That is `gen`'s order ("a spec or --lib copy wins" over a built-in module); a bundled module also wins over a standard module of the same name, so `gen`'s `Bags` (with `EXTENDS TLC`) and CommunityModules' `Json` replace SANY's. `bundled.rs` needs a public iterator over `SOURCES` for the loop above.
-- **Proof modules.** `gen` never loads the modules in its `STANDARD` list. `check_file` loads every module the spec names, and `TLAPS`, `NaturalsInduction`, `WellFoundedInduction`, `FiniteSetTheorems`, `SequenceTheorems`, `SequencesExtTheorems` and `FunctionTheorems` are not built into `warpspec-syntax`. Bundle them from `tools/tlapm-lib` with `with_module`, as the CommunityModules are; otherwise a spec that extends `TLAPS` fails with a missing module.
+- **Proof modules.** `gen` never loads the modules in its `STANDARD` list. `check_file` loads every module the spec names, and the proof modules are not built into `warpspec-syntax`. Bundle them with `with_module`, as the CommunityModules are: `TLAPS`, `NaturalsInduction`, `WellFoundedInduction`, `FiniteSetTheorems` and `SequenceTheorems` from `tools/tlapm-lib`, and `SequencesExtTheorems` and `FunctionTheorems` from `third_party/CommunityModules/modules`. Otherwise a spec that extends one of them fails with a missing module. The modules they extend are bundled already or built in.
 - **Rejections.** SANY's semantic and level errors now come from `check_file`. A missing or unparsable module is an error there, where `gen` skipped an INSTANCE it could not load (`note: INSTANCE M not loaded`); TLC also stops on such a spec. `gen`'s `Rejected` checks (an implicit substitution with nothing to substitute, a variable substituted by an operator with arguments, a parameter that redeclares a name, a name defined twice) are SANY errors too; keep them until a regress spec shows `check_file` reports each one, then delete them.
 - **Resolved facts.** `checked.spec()` (`resolved::Spec`) answers questions `gen` now works out from the tree: each definition's arity, parameters, level and whether it is LOCAL or RECURSIVE, each instance's explicit and implicit substitutions with their levels, and each module's constants, variables and assumptions. Use it where `gen` reimplements SANY (for example the `visible`/`implicit` scan in `load`, or `pinst::action_level`).
 
@@ -69,7 +77,7 @@ for file in checked.sources() {
 | `pinst::rewrite`, `count_args`, `arity_name` (`P/n`) and the `params.keys().rsplit_once('/')` checks | Parameters are `Instance::params`; the `Params` map is `m.instances.iter().filter(|i| !i.params.is_empty()).map(|i| (i.name.clone(), i.params.clone()))`. SANY rejects a name defined twice and a call with the wrong number of arguments, so no `/n` suffix is needed to tell arities apart. |
 | `cfg.rs` `instance_params`, which reads `/n` out of `P/2!Q/1!X` | Sum `params.len()` of the instances named by each prefix of the qualified name, from the `Instance`s `gen` expanded. |
 | `cfg.rs` `SECTIONS`, `take_scopes` and `skip_value` | `Config` keeps the module of each `X = [M] v` (`Constant::Value { module: Some(M), .. }`), and `scoped_values()` lists them. |
-| `main.rs` `cfg_cv` | Same shape over `cfg::Value` (`Int`, `Str`, `Bool`, `Model`, `Set`, `Tuple`). |
+| `main.rs` `cfg_cv` | Same shape over `cfg::Value` (`Int`, now a `u32`, `Str`, `Bool`, `Model`, `Set`); there is no `Tuple`, since TLC's configs have none. |
 
 ## The cfg
 
@@ -80,22 +88,22 @@ for file in checked.sources() {
 | `spec`, `init`, `next` | `specification`, `init`, `next` (`Option<Name>`) |
 | `invariants`, `properties`, `constraints`, `action_constraints` | same names, `Vec<Name>` |
 | `symmetry`, `view`, `alias` | same names, `Option<Name>` |
+| (none) | `periodic` (`_PERIODIC`), `Option<Name>`; `postconditions` (`POSTCONDITION(S)`), `Vec<Name>` |
 | `check_deadlock: bool` | `check_deadlock()`, true unless `CHECK_DEADLOCK FALSE` (`deadlock: Option<bool>` keeps what was written) |
 | `constants: Vec<(String, CfgVal)>` | `values()`: `(&Name, &Value)` for each unscoped `X = v` |
 | `substitutions: Vec<(String, String)>` | `replacements()`: `(&Name, &Name)` for each unscoped `X <- Y` |
 | `scoped_substitutions: Vec<(M, X, Y)>` | `scoped_replacements()`: `(&Name, &Name, &Name)` |
 | `gen::cfg::Cfg::scoped_values` (`ScopedValue { module, name, value }`) | `scoped_values()`: `(&Name, &Name, &Value)` as (M, X, v) |
-| (none) | `postconditions`, `periodic` (`_PERIODIC`) |
 
-`constants` keeps every entry in file order, if `gen` needs the interleaving. Behavior differences to carry over deliberately:
+`constants` keeps every entry in file order, if `gen` needs the interleaving. The parser follows TLC's (`tla2tools.jar` `40a7882`) where `tla-mc`'s did not, so these differences are deliberate:
 
-- `POSTCONDITION` and `_PERIODIC` now parse instead of failing. `gen` does not evaluate them, so refuse a config that lists either (the 7 corpus configs `tla-mc` could not read, such as `EWD998ChanTrace.cfg` and `SIMccfraft.cfg`, then fail with that message instead of a parse error).
-- `TYPE` and `TYPE_CONSTRAINT` are refused, as TLC refuses them.
-- `CHECK_DEADLOCK` takes only `TRUE` or `FALSE`.
-- The members of a set or tuple must be separated by commas, which `gen`'s `skip_value` already demanded.
-- A single-name section given twice (`INIT A` then `INIT B`) keeps the last name; a list section given twice appends.
+- `POSTCONDITION(S)` and `_PERIODIC` now parse instead of failing. `gen` does not evaluate them, so refuse a config that lists either (corpus configs such as `EWD998ChanTrace.cfg` and `SIMccfraft.cfg`, which `tla-mc` could not read, then fail with that message instead of a parse error).
+- TLC's other entry forms parse too: a qualified name `I!D = v` or `I!D <- Y` (the name is `"I!D"`), and an operator constant's table entry `F(a, b) = v` (`Constant::Point`). `values()` and `replacements()` leave out points; refuse a config with a `Point` or a qualified name until `gen` supports them, since `tla-mc` failed on both.
+- Values are as TLC reads them: natural numbers up to 2147483647, strings without escape sequences, Booleans, model values and sets. A negative number, a tuple, a larger number or an escape sequence is an error. `tla-mc` accepted them; the two Apalache configs `APDisruptor_MPMC.cfg` and `APDisruptor_SPMC.cfg` (`NULL = -1`), which TLC rejects too, now fail.
+- A single-name section (`INIT`, `NEXT`, `SPECIFICATION`, `SYMMETRY`, `VIEW`, `ALIAS`, `_PERIODIC`, `CHECK_DEADLOCK`) takes exactly one name and may be given once, where `tla-mc` kept the last; a list section given twice appends.
+- `TYPE` and `TYPE_CONSTRAINT` are refused. `CHECK_DEADLOCK` takes only `TRUE` or `FALSE`. The members of a set must be separated by commas, which `gen`'s `skip_value` already demanded.
 
-On the 438 configs under `specs/` and `corpus/examples` that `tla-mc` reads, `Config` holds the same entries.
+On the 438 configs under `specs/` and `corpus/examples` that `tla-mc` reads, `Config` holds the same entries, except for the 2 Disruptor configs above.
 
 ## Differences in the lowered tree
 
@@ -103,6 +111,7 @@ Lowering every module `tla-mc` also parses (613 of the corpus's 663) gives the s
 
 - **Proofs.** In 124 definitions `tla-mc` read past a theorem's statement into its proof (`<1>1` taken as `<`, `1`, `>`), even with `end_theorem_statements`; the statement now ends where the proof starts. 25 modules gain `T!:` definitions for theorems `tla-mc` lost.
 - **`+` and `-`.** SANY gives binary `-` (11) a higher precedence than `+` (10), so `a + b - c` is `a + (b - c)`, where `tla-mc` built `(a + b) - c`. On integers the value is the same.
+- **Positional names.** `gen`'s `positional` reads `D!2` as the second item of `D`'s top-level `And` or `Or`, which is SANY's meaning for a bulleted list. An infix chain `A /\ B /\ C` is also one flat `And`, as in `tla-mc`, but SANY reads it as `(A /\ B) /\ C`, so `D!2` is `C` and `D!1` is `A /\ B`. The positional names in the corpus all select from bulleted lists; until `gen` tells the two apart, it gives the wrong subformula for a selector into an infix chain, as it does today.
 - **Strings.** A string with non-ASCII characters, such as `"▵"` in CCF's `MCAliases`, holds those characters, where `tla-mc` made each UTF-8 byte a character (`"â\u{96}µ"`); 3 modules change.
 
 47 modules that `tla-mc` failed on now lower, and the 2 that only `warpspec-syntax` rejects (`BlockingQueuePoisonPill`, `SIMccfraft`: `SUBSET` and `\` without parentheses) are rejected by SANY as well. Every spec SANY accepts in the repository (622 root modules, 3867 modules with their dependencies) lowers without error; `syntax/tests/lower.rs` checks this.

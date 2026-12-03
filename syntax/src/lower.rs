@@ -225,7 +225,8 @@ pub struct Module {
     /// The ASSUME expressions, in order
     pub assumes: Vec<Ast>,
     /// The module's INSTANCEs in order, then those of LET expressions, which are brought to
-    /// module level (a LET instance is named `I!`, which nothing else defines)
+    /// module level under their own names (`LET I == INSTANCE M IN I!D` reads `I!D`), once
+    /// for each name
     pub instances: Vec<Instance>,
     /// The declarations in source order
     pub decls: Vec<Decl>,
@@ -245,8 +246,9 @@ pub struct Module {
 /// when `e` mentions `f`, every application `f[a, b]` is `f!app(<<a, b>>)` and every other `f`
 /// is the function itself; and `f == [x \in S, y \in T |-> f!app(<<x, y>>)]`
 ///
-/// Fails only on a number too large for an `i64` and on an `INSTANCE ... WITH` inside a LET,
-/// which module level, where the instance is brought, cannot evaluate
+/// Fails only on a number too large for an `i64`, on an `INSTANCE ... WITH` or a
+/// parameterized INSTANCE inside a LET, which module level, where the instance is brought,
+/// cannot evaluate, and on two LET instances of one name that instantiate different modules
 pub fn lower(module: &ast::Module) -> Result<Module, Diagnostic> {
     from_ast::module(module)
 }

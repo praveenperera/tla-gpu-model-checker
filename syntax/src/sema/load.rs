@@ -68,6 +68,11 @@ pub struct SourceFile {
     /// Whether it is one of the standard modules built into this crate, rather than a file or
     /// one of the library's in-memory modules
     pub standard: bool,
+    /// The file it was read from: `None` for a standard or in-memory module, and for a module
+    /// copied out of the root module's file
+    pub path: Option<PathBuf>,
+    /// The text it was parsed from
+    pub text: Rc<str>,
 }
 
 /// Reads and parses the module in `path` and every file it depends on, returning them in the
@@ -105,7 +110,8 @@ pub fn load(path: &Path, library: &Library) -> Result<Vec<SourceFile>, Vec<Diagn
         by_name: HashMap::new(),
         mods: Vec::new(),
     };
-    spec.load(&stem, root_src).map_err(|error| vec![error])
+    spec.load(&stem, path, root_src)
+        .map_err(|error| vec![error])
 }
 
 /// Reads a module file as SANY's reader does, decoding malformed UTF-8 to U+FFFD, which no
@@ -169,8 +175,13 @@ enum Next {
 }
 
 impl Spec {
-    fn load(&mut self, root: &str, root_src: String) -> Result<Vec<SourceFile>, Diagnostic> {
-        let root_unit = self.parse_unit(root, Cow::Owned(root_src), false)?;
+    fn load(
+        &mut self,
+        root: &str,
+        path: &Path,
+        root_src: String,
+    ) -> Result<Vec<SourceFile>, Diagnostic> {
+        let root_unit = self.parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))?;
         let root_mod = self.units[root_unit].root;
         loop {
             let (name, extender, next) = if let Some((name, extender)) =
@@ -232,24 +243,24 @@ impl Spec {
             .map(|dir| dir.join(format!("{name}.tla")))
             .find(|path| path.exists());
         let found = match local {
-            Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false)),
+            Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false, Some(path))),
             None => self
                 .modules
                 .iter()
                 .find(|(module, _)| module == name)
-                .map(|(_, src)| (Cow::Owned(src.clone()), false))
+                .map(|(_, src)| (Cow::Owned(src.clone()), false, None))
                 .or_else(|| {
                     STANDARD_MODULES
                         .iter()
                         .find(|(standard, _)| *standard == name)
-                        .map(|&(_, src)| (Cow::Borrowed(src), true))
+                        .map(|&(_, src)| (Cow::Borrowed(src), true, None))
                 })
                 .or_else(|| {
-                    extract_module(&self.root_src, name).map(|src| (Cow::Owned(src), false))
+                    extract_module(&self.root_src, name).map(|src| (Cow::Owned(src), false, None))
                 }),
         };
         let importer_name = self.mods[importer].name.clone();
-        let Some((src, standard)) = found else {
+        let Some((src, standard, path)) = found else {
             return Err(Diagnostic::new(
                 Phase::Load,
                 importer_name.to_string(),
@@ -259,7 +270,7 @@ impl Spec {
                 ),
             ));
         };
-        self.parse_unit(name, src, standard)
+        self.parse_unit(name, src, standard, path)
     }
 
     /// Parses a file and builds its modules' pointers and contexts
@@ -268,6 +279,7 @@ impl Spec {
         name: &str,
         src: Cow<'_, str>,
         standard: bool,
+        path: Option<PathBuf>,
     ) -> Result<usize, Diagnostic> {
         let name: Rc<str> = Rc::from(name);
         let parsed = if standard {
@@ -296,6 +308,8 @@ impl Spec {
                 name,
                 module: module.clone(),
                 standard,
+                path,
+                text: Rc::from(&*src),
             },
             root,
             extendees: Vec::new(),

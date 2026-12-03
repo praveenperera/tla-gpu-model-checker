@@ -43,7 +43,7 @@ fn model(m: &str) -> Value {
     Value::Model(m.to_owned())
 }
 
-/// Every entry as text, `X = v`, `X = [M] v`, `X <- Y` or `X <- [M] Y`
+/// Every entry as text, `X = v`, `X = [M] v`, `X <- Y`, `X <- [M] Y` or `F(a, b) = v`
 fn entries(config: &Config) -> Vec<String> {
     config
         .constants
@@ -69,6 +69,10 @@ fn entries(config: &Config) -> Vec<String> {
                 module: Some(m),
                 by,
             } => format!("{name} <- [{m}] {by}"),
+            Constant::Point { name, args, value } => {
+                let args: Vec<String> = args.iter().map(Value::to_string).collect();
+                format!("{name}({}) = {value}", args.join(", "))
+            }
         })
         .collect()
 }
@@ -85,15 +89,28 @@ fn every_repo_config_parses() {
         "expected the corpus's configs, found {} (is corpus/examples checked out?)",
         files.len()
     );
-    let failed: Vec<String> = files
+    let mut failed: Vec<String> = files
         .iter()
         .filter_map(|f| cfg::parse_file(f).err().map(|e| e.to_string()))
         .collect();
-    assert_eq!(failed, Vec::<String>::new());
+    failed.sort();
+    // the Disruptor configs written for Apalache, which TLC rejects for the same reason
+    let negative = |file: &str| {
+        format!(
+            "config error in module {file} at line 10, col 10 to line 10, col 10: a config value cannot be negative"
+        )
+    };
+    assert_eq!(
+        failed,
+        [
+            negative("APDisruptor_MPMC.cfg"),
+            negative("APDisruptor_SPMC.cfg")
+        ]
+    );
     // only the configs with no entries at all, which TLC runs to check ASSUMEs, parse empty
     let mut empty: Vec<String> = files
         .iter()
-        .filter(|f| cfg::parse_file(f).unwrap() == Config::default())
+        .filter(|f| cfg::parse_file(f).is_ok_and(|c| c == Config::default()))
         .map(|f| f.file_name().unwrap().to_string_lossy().into_owned())
         .collect();
     empty.sort();
@@ -217,7 +234,7 @@ fn trace_config_sections() {
 #[test]
 fn periodic_section() {
     let c = parse_repo("corpus/examples/specifications/CCF/tla/consensus/SIMccfraft.cfg");
-    assert_eq!(names(&c.periodic), ["Periodically"]);
+    assert_eq!(name(&c.periodic), Some("Periodically"));
     assert_eq!(c.deadlock, Some(false));
     assert!(names(&c.properties).contains(&"CommittedLogAppendOnlyProp"));
 }
@@ -228,19 +245,23 @@ fn values_of_every_kind() {
 (* a (* nested *) comment *)
 CONSTANTS
   N = 3 \* a trailing comment
-  M = -12
-  S = "a \"quoted\" \\ string\n"
+  Max = 2147483647
+  S = "a 'quoted' string"
   B = FALSE
   E = {}
-  T = <<1, <<>>, {a, b}, "x">>
+  T = {1, {}, {a, b}, "x"}
   F <- G
+  I ! D <- H
+  Table(1, a) = "one"
+  Table({2}, TRUE) = 2
 INVARIANT Inv1 Inv2
 INVARIANTS Inv3
 CONSTRAINT Bound
 ACTION_CONSTRAINTS Step
+POSTCONDITION Done
+POSTCONDITIONS Checked
 CHECK_DEADLOCK TRUE
-INIT Init1
-INIT Init2
+INIT Init
 "#;
     let c = cfg::parse("Test.cfg", src).unwrap();
     assert_eq!(
@@ -249,27 +270,39 @@ INIT Init2
             .collect::<Vec<_>>(),
         [
             ("N", Value::Int(3)),
-            ("M", Value::Int(-12)),
-            ("S", Value::Str("a \"quoted\" \\ string\n".to_owned())),
+            ("Max", Value::Int(2147483647)),
+            ("S", Value::Str("a 'quoted' string".to_owned())),
             ("B", Value::Bool(false)),
             ("E", Value::Set(vec![])),
             (
                 "T",
-                Value::Tuple(vec![
+                Value::Set(vec![
                     Value::Int(1),
-                    Value::Tuple(vec![]),
+                    Value::Set(vec![]),
                     Value::Set(vec![model("a"), model("b")]),
                     Value::Str("x".to_owned()),
                 ])
             ),
         ]
     );
-    assert_eq!(entries(&c).last().map(String::as_str), Some("F <- G"));
-    // a section given twice adds to the first; a single-name one keeps the last
+    assert_eq!(
+        entries(&c)[6..],
+        [
+            "F <- G",
+            "I!D <- H",
+            "Table(1, a) = \"one\"",
+            "Table({2}, TRUE) = 2",
+        ]
+    );
+    // a qualified name spans its parts
+    let qualified = c.constants[7].name();
+    assert_eq!((qualified.range.begin_col, qualified.range.end_col), (3, 7));
+    // a list section given twice adds to the first
     assert_eq!(names(&c.invariants), ["Inv1", "Inv2", "Inv3"]);
     assert_eq!(names(&c.constraints), ["Bound"]);
     assert_eq!(names(&c.action_constraints), ["Step"]);
-    assert_eq!(name(&c.init), Some("Init2"));
+    assert_eq!(names(&c.postconditions), ["Done", "Checked"]);
+    assert_eq!(name(&c.init), Some("Init"));
     assert_eq!(c.deadlock, Some(true));
 }
 
@@ -283,6 +316,7 @@ fn error(src: &str) -> (String, Option<(u32, u32)>) {
 
 #[test]
 fn malformed_configs_fail_where_they_go_wrong() {
+    // each one TLC rejects too
     let cases: &[(&str, &str, (u32, u32))] = &[
         (
             "CONSTANT Val = {1 2}\n",
@@ -296,6 +330,11 @@ fn malformed_configs_fail_where_they_go_wrong() {
         ),
         ("CONSTANTS\n  N 3\n", "expected `=`, found 3", (2, 5)),
         ("CONSTANTS N = \"open\n", "unterminated string", (1, 15)),
+        (
+            "CONSTANTS N = \"a\\n\"\n",
+            "escape sequences are not supported in strings",
+            (1, 17),
+        ),
         (
             "INIT Init ; NEXT Next\n",
             "unexpected character ';'",
@@ -311,18 +350,55 @@ fn malformed_configs_fail_where_they_go_wrong() {
             "expected a section keyword after CHECK_DEADLOCK's value, found Next",
             (1, 22),
         ),
+        (
+            "CHECK_DEADLOCK FALSE\nCHECK_DEADLOCK TRUE\n",
+            "the section CHECK_DEADLOCK is given twice",
+            (2, 1),
+        ),
+        (
+            "INIT Init Init2\n",
+            "expected a section keyword after INIT's name, found Init2",
+            (1, 11),
+        ),
+        (
+            "INIT Init\nINIT Init2\n",
+            "the section INIT is given twice",
+            (2, 1),
+        ),
+        (
+            "INIT\nNEXT Next\n",
+            "expected a name after INIT, found NEXT",
+            (2, 1),
+        ),
+        (
+            "_PERIODIC P Q\n",
+            "expected a section keyword after _PERIODIC's name, found Q",
+            (1, 13),
+        ),
         ("TYPE T\n", "the TYPE section is not supported", (1, 1)),
         (
-            "CONSTANT N = 99999999999999999999\n",
-            "the number 99999999999999999999 does not fit in 64 bits",
+            "CONSTANT N = 2147483648\n",
+            "the number 2147483648 is larger than TLC's largest integer, 2147483647",
             (1, 14),
         ),
         (
-            "CONSTANT N = -x\n",
-            "expected a number after `-`, found x",
-            (1, 15),
+            "CONSTANT N = -1\n",
+            "a config value cannot be negative",
+            (1, 14),
+        ),
+        (
+            "CONSTANT N = <<1, 2>>\n",
+            "a config value cannot be a tuple",
+            (1, 14),
         ),
         ("CONSTANT N <- 3\n", "expected a name, found 3", (1, 15)),
+        (
+            "CONSTANT N <- I!D\n",
+            "expected a name or a section keyword, found !",
+            (1, 16),
+        ),
+        ("CONSTANT F() = 1\n", "expected a value, found )", (1, 12)),
+        ("CONSTANT F(1) <- G\n", "expected `=`, found <-", (1, 15)),
         ("(* open\nINIT Init\n", "unterminated comment", (1, 1)),
         (
             "CONSTANT N = {1,\n",

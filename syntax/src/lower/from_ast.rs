@@ -60,15 +60,31 @@ pub fn module(module: &ast::Module) -> R<Module> {
     for unit in &module.units {
         lowerer.unit(unit, &mut out)?;
     }
-    out.instances.append(&mut lowerer.hoisted);
+    for (inst, range) in std::mem::take(&mut lowerer.hoisted) {
+        // at module level, two LET instances named alike share their `I!D` names, which is
+        // harmless only when they instantiate the same module
+        match out.instances.iter().find(|i| i.name == inst.name) {
+            Some(other) if other.module == inst.module => {}
+            Some(other) => {
+                return Err(lowerer.error(
+                    range,
+                    format!(
+                        "the INSTANCE {} of {} in a LET has the name of the INSTANCE of {}, which module level cannot tell apart",
+                        inst.name, inst.module, other.module
+                    ),
+                ));
+            }
+            None => out.instances.push(inst),
+        }
+    }
     Ok(out)
 }
 
 struct Lowerer {
     /// The module's name, for errors
     module: String,
-    /// The instances of LET expressions, brought to module level
-    hoisted: Vec<Instance>,
+    /// The instances of LET expressions, brought to module level, with where each is
+    hoisted: Vec<(Instance, Range)>,
 }
 
 impl Lowerer {
@@ -558,7 +574,7 @@ impl Lowerer {
             ));
         }
         let lowered = self.instance(def.name.name.to_string(), Vec::new(), instance, false)?;
-        self.hoisted.push(lowered);
+        self.hoisted.push((lowered, def.range));
         Ok(())
     }
 }
