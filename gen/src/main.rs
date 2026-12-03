@@ -209,6 +209,14 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             let mut inner: Vec<&Module> = m.inner.iter().collect();
             while let Some(x) = inner.pop() {
                 inner.extend(&x.inner);
+                // SANY resolves the name to the nested module, but the generator evaluates a
+                // standard or proof module natively by its name
+                if STANDARD.contains(&x.name.as_str()) {
+                    bail!(
+                        "{shown}: a nested module is named {}, which the generator reads as the standard module",
+                        x.name
+                    );
+                }
                 sources.add(&x.name, Ok(x.clone()))?;
             }
         }
@@ -545,6 +553,24 @@ fn rename_local_clashes(
         .flatten()
         .chain(abstract_vars.iter())
         .collect();
+    // a module nested in the LOCAL definition's module reads it by its name, which the rename
+    // would leave reading another module's definition
+    let nested_reads = |owner: &str, x: &str| {
+        let mut inner: Vec<&Module> = modules
+            .iter()
+            .filter(|m| m.name == owner)
+            .flat_map(|m| &m.inner)
+            .collect();
+        while let Some(n) = inner.pop() {
+            if n.defs.iter().any(|d| pinst::mentions(&d.body, x))
+                || n.assumes.iter().any(|a| pinst::mentions(a, x))
+            {
+                return true;
+            }
+            inner.extend(&n.inner);
+        }
+        false
+    };
     // (module, scope, the LOCAL definition, its new name)
     let mut todo: Vec<(usize, Scope, usize, String)> = Vec::new();
     let origins: Vec<Vec<(String, String)>> = modules
@@ -589,6 +615,7 @@ fn rename_local_clashes(
             // ENABLED's scope is keyed by the module and name, which must stay one definition's
             if bundled::has_native(&om, &on)
                 || !on.chars().all(|c| c.is_alphanumeric() || c == '_')
+                || nested_reads(&owner, x)
                 || twice(range)
                 || fresh.contains_key(&(m.name.clone(), x.clone())) && twice(0..m.defs.len())
             {
@@ -2361,6 +2388,35 @@ mod tests {
                 .to_string()
                 .contains("two loaded modules are named Inner"),
             "{shared}"
+        );
+        // TLC: Inner's C is A's LOCAL C, 1, not Main's
+        let a = (
+            "A",
+            "LOCAL C == 1\n---- MODULE Inner ----\nValue == C\n====",
+        );
+        let main = (
+            "Main",
+            "EXTENDS A\nVARIABLE x\nC == 2\nI == INSTANCE Inner\nASSUME I!Value = 1\nInit == x = 0\nNext == UNCHANGED x",
+        );
+        let local = compile_main("nestedlocal", &[a, main], cfg);
+        let local = local.unwrap_err();
+        assert!(
+            local
+                .to_string()
+                .contains("C is defined in both A and Main"),
+            "{local}"
+        );
+        // TLC: Nat is the nested module's {42}
+        let main = (
+            "Main",
+            "---- MODULE Naturals ----\nNat == {42}\n====\nINSTANCE Naturals\nVARIABLE x\nASSUME 42 \\in Nat\nInit == x = 0\nNext == UNCHANGED x",
+        );
+        let standard = compile_main("nestednat", &[main], cfg).unwrap_err();
+        assert!(
+            standard
+                .to_string()
+                .contains("a nested module is named Naturals"),
+            "{standard}"
         );
     }
 

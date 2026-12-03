@@ -91,7 +91,7 @@ pub fn check_group(inst: &Instance, group: &[Module]) -> Result<(), String> {
 }
 
 /// Whether `a` holds the name `n` anywhere, bound or free
-fn mentions(a: &Ast, n: &str) -> bool {
+pub fn mentions(a: &Ast, n: &str) -> bool {
     matches!(a, Ast::Ident(x) | Ast::Apply(x, _) if x == n)
         || warpspec_syntax::lower::children(a)
             .into_iter()
