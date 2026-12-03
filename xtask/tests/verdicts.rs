@@ -397,8 +397,9 @@ fn python_formatting_helpers_match_the_old_scripts() {
     assert_eq!(tail_lines("", 3), "");
 }
 
-/// A run that disagrees with TLC but reports the manifest's `soundResult` is marked SOUND,
-/// which does not count as agreeing; one that reports neither stays FAIL
+/// A run that disagrees with TLC but reports the manifest's `soundResult`, with TLC's counts
+/// in its summary, is marked SOUND, which does not count as agreeing; one that reports
+/// neither, or other counts, stays FAIL
 #[test]
 fn sweep_check_marks_sound_results() {
     let dir = tempfile::tempdir().unwrap();
@@ -413,34 +414,43 @@ fn sweep_check_marks_sound_results() {
     )
     .unwrap();
     let models = load_manifest(dir.path(), &man).unwrap();
-    let verdict = |m: &ManifestModel, got: &Got| {
+    let summary = |d: u64, g: u64, depth: u64| serde_json::json!({"distinct": d, "generated_all": g, "depth": depth});
+    let verdict = |m: &ManifestModel, got: &Got, summary: Option<&serde_json::Value>| {
         let oracle = Oracle {
             outcome: Outcome::from_result(m.result.as_deref().unwrap(), m.counts),
             source: Source::Manifest,
         };
         let (expected, verdict) = judge(&oracle, got, false);
-        sound(m, got, &expected, verdict).map_err(|e| e.to_string())
+        sound(m, got, summary, &expected, verdict).map_err(|e| e.to_string())
     };
     let violated = Got::Error("liveness violated: Prop".into());
     assert_eq!(
-        verdict(&models[0], &violated).unwrap(),
+        verdict(&models[0], &violated, Some(&summary(2, 5, 2))).unwrap(),
         "SOUND (TLC: success 2/5/2)"
     );
+    // the counts of the search are TLC's whatever the verdict
     assert_eq!(
-        verdict(&models[0], &Got::Success(counts(2, 5, 2))).unwrap(),
+        verdict(&models[0], &violated, Some(&summary(400, 500, 600))).unwrap(),
+        "FAIL"
+    );
+    assert_eq!(verdict(&models[0], &violated, None).unwrap(), "FAIL");
+    let ok = Got::Success(counts(2, 5, 2));
+    assert_eq!(
+        verdict(&models[0], &ok, Some(&summary(2, 5, 2))).unwrap(),
         "PASS"
     );
+    let fair = Got::Success(counts(4, 8, 3));
     assert_eq!(
-        verdict(&models[1], &Got::Success(counts(4, 8, 3))).unwrap(),
+        verdict(&models[1], &fair, Some(&summary(4, 8, 3))).unwrap(),
         "SOUND (TLC: liveness failure: Prop)"
     );
-    // the sound verdict carries TLC's counts, which the run must match
+    let off = Got::Success(counts(4, 9, 3));
     assert_eq!(
-        verdict(&models[1], &Got::Success(counts(4, 9, 3))).unwrap(),
+        verdict(&models[1], &off, Some(&summary(4, 9, 3))).unwrap(),
         "FAIL"
     );
     assert!(
-        verdict(&models[2], &violated)
+        verdict(&models[2], &violated, None)
             .unwrap_err()
             .contains("soundResult \"fine\" is not a verdict")
     );
