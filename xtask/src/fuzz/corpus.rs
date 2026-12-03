@@ -151,8 +151,11 @@ pub enum Class {
 pub enum Basis {
     /// Both searches completed with the same distinct-state count
     States,
-    /// Both exited with the same counterexample code, or failed the same way by their codes
+    /// Both exited with the same counterexample code
     Code,
+    /// Both failed in the same class, evaluation error or rejected spec, by their codes;
+    /// the codes themselves may differ, as TLC and warpspec number errors differently
+    FailureClass,
     /// Only the verdict FuzzTLA records: it keeps no exit code for a counterexample, so a
     /// safety and a liveness violation are not told apart
     Category,
@@ -163,6 +166,7 @@ impl Basis {
         match self {
             Self::States => "states",
             Self::Code => "code",
+            Self::FailureClass => "failure_class",
             Self::Category => "category",
         }
     }
@@ -187,7 +191,8 @@ pub enum Mismatch {
         warpspec: i64,
     },
     /// Both failed, for different reasons: one rejected the spec where the other's
-    /// evaluation failed
+    /// evaluation failed, or TLC's failure was its own integer limit, which says nothing
+    /// about the spec
     Failure {
         tlc: Failure,
         warpspec: Failure,
@@ -303,16 +308,27 @@ impl Mismatch {
         match self {
             Self::StateCount { .. } => Triage::StateCount,
             Self::Violation { .. } => Triage::ViolationKind,
-            Self::Failure { .. } => Triage::FailureKind,
-            Self::EncodingStop { .. } => Triage::EncodingStop,
             Self::Verdict {
                 tlc: Verdict::Fail,
                 tlc_says,
                 ..
-            } if tlc_says.contains("TLC can't handle a number this big") => Triage::TlcIntegerLimit,
+            }
+            | Self::Failure { tlc_says, .. }
+                if tlc_integer_limit(tlc_says) =>
+            {
+                Triage::TlcIntegerLimit
+            }
+            Self::Failure { .. } => Triage::FailureKind,
+            Self::EncodingStop { .. } => Triage::EncodingStop,
             Self::Verdict { .. } => Triage::Verdict,
         }
     }
+}
+
+/// Whether TLC failed on its 32-bit integers, a limit of TLC rather than an answer about the
+/// spec
+fn tlc_integer_limit(tlc_says: &str) -> bool {
+    tlc_says.contains("TLC can't handle a number this big")
 }
 
 /// What TLC's code 150 or 151 says is constantly FALSE: the invariant or property it names,
@@ -469,7 +485,8 @@ pub fn classify(e: &Entry) -> Class {
         },
         Verdict::Fail => {
             let (tlc, warpspec) = (Failure::of(t.code), Failure::of(w.code));
-            if tlc != warpspec {
+            // an overflow in TLC is no evidence that warpspec's failure is right
+            if tlc != warpspec || tlc_integer_limit(&t.says()) {
                 Class::Disagree(Mismatch::Failure {
                     tlc,
                     warpspec,
@@ -478,7 +495,7 @@ pub fn classify(e: &Entry) -> Class {
             } else if tlc == Failure::Other {
                 Class::Agree(Basis::Category)
             } else {
-                Class::Agree(Basis::Code)
+                Class::Agree(Basis::FailureClass)
             }
         }
         // a crashed TLC record was set aside above
@@ -1106,8 +1123,23 @@ mod tests {
         };
         assert_eq!(
             classify(&entry(fail(75), fail(76), None)),
-            Class::Agree(Basis::Code)
+            Class::Agree(Basis::FailureClass)
         );
+        // TLC's overflow next to a warpspec evaluation error is no agreement
+        let overflow = StageRecord {
+            detail: Some("TLC can't handle a number this big.".into()),
+            ..fail(75)
+        };
+        let m = Mismatch::Failure {
+            tlc: Failure::Evaluation,
+            warpspec: Failure::Evaluation,
+            tlc_says: "75 TLC can't handle a number this big.".into(),
+        };
+        assert_eq!(
+            classify(&entry(overflow, fail(76), None)),
+            Class::Disagree(m.clone())
+        );
+        assert_eq!(Class::Disagree(m).triage(), "tlc_integer_limit");
         assert_eq!(
             classify(&entry(fail(150), fail(75), None)),
             Class::Disagree(Mismatch::Failure {
