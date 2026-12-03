@@ -55,7 +55,8 @@ enum Token<'a> {
 }
 
 /// Splits `text` into words (identifiers and numbers) and other tokens, with the byte offset
-/// of each, skipping whitespace, `\*` line comments, nested `(* *)` comments and strings
+/// of each, skipping whitespace, `\*` line comments, nested `(* *)` comments and strings;
+/// comments are scanned as bytes, since they may hold any text
 fn tokens(text: &str) -> Vec<(usize, Token<'_>)> {
     let b = text.as_bytes();
     let mut out = Vec::new();
@@ -64,17 +65,17 @@ fn tokens(text: &str) -> Vec<(usize, Token<'_>)> {
         let c = b[i];
         if c.is_ascii_whitespace() {
             i += 1;
-        } else if text[i..].starts_with("\\*") {
+        } else if b[i..].starts_with(b"\\*") {
             while i < b.len() && b[i] != b'\n' {
                 i += 1;
             }
-        } else if text[i..].starts_with("(*") {
+        } else if b[i..].starts_with(b"(*") {
             let mut depth = 0usize;
             while i < b.len() {
-                if text[i..].starts_with("(*") {
+                if b[i..].starts_with(b"(*") {
                     depth += 1;
                     i += 2;
-                } else if text[i..].starts_with("*)") {
+                } else if b[i..].starts_with(b"*)") {
                     depth -= 1;
                     i += 2;
                     if depth == 0 {
@@ -101,7 +102,7 @@ fn tokens(text: &str) -> Vec<(usize, Token<'_>)> {
         } else {
             let start = i;
             // `<-` is one token, as is a multi-byte character
-            i += if text[i..].starts_with("<-") {
+            i += if b[i..].starts_with(b"<-") {
                 2
             } else {
                 text[i..].chars().next().map_or(1, char::len_utf8)
@@ -206,6 +207,14 @@ mod tests {
         assert!(cfg.constants[0].starts_with("Procs = {p1, p2}"));
         assert!(cfg.constants[0].contains("F <- Def"));
         assert!(!cfg.constants[0].contains("INIT"));
+    }
+
+    #[test]
+    fn skips_comments_holding_multibyte_text() {
+        let cfg =
+            parse_cfg("(* café ☕ *)\n\\* naïve\nINIT Init\nNEXT Next\nINVARIANT Inv (* é *)\n")
+                .expect("parses");
+        assert_eq!(cfg.invariants, ["Inv"]);
     }
 
     #[test]

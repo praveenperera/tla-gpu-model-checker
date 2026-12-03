@@ -8,7 +8,9 @@ use std::time::Duration;
 use serde_json::{Value, json};
 use tempfile::TempDir;
 use xtask::verify::trace_validate::oracle::Oracle;
-use xtask::verify::trace_validate::{Expect, Row, RowVerdict, tools_dir, validate_report};
+use xtask::verify::trace_validate::{
+    Expect, Row, RowVerdict, ValidateOpts, report_case, tools_dir, validate_report, validate_traces,
+};
 
 fn root() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -30,12 +32,14 @@ EXTENDS Naturals
 VARIABLE x
 Init == x = 0
 Inc == x < 5 /\ x' = x + 1
-Reset == x = 5 /\ x' = 0
+Reset
+    == x = 5 /\ x' = 0
 Next == Inc \/ Reset
 Low == x < 3
 Below3 == x < 3
 Tiny == x < 2
 AlwaysLow == [](x < 3)
+Early == [](x < 2)
 Fair == Init /\ [][Next]_x /\ WF_x(Next)
 Unfair == Init /\ [][Next]_x
 ReachesFive == <>(x = 5)
@@ -43,27 +47,38 @@ StaysLow == <>[](x < 5)
 ====
 ";
 
-/// The Counter spec with `cfg`, in a scratch directory that also holds the TLC runs
+/// A spec and cfg in a scratch directory that also holds the TLC runs
 struct Counter {
     dir: TempDir,
+    name: &'static str,
 }
 
 impl Counter {
+    /// The Counter spec with `cfg`
     fn new(cfg: &str) -> Self {
+        Self::with_spec("Counter", COUNTER, cfg)
+    }
+
+    /// The module `name` with text `tla`, and `cfg`
+    fn with_spec(name: &'static str, tla: &str, cfg: &str) -> Self {
         let dir = tempfile::tempdir().expect("tempdir");
-        std::fs::write(dir.path().join("Counter.tla"), COUNTER).expect("write spec");
-        std::fs::write(dir.path().join("Counter.cfg"), cfg).expect("write cfg");
-        Self { dir }
+        std::fs::write(dir.path().join(format!("{name}.tla")), tla).expect("write spec");
+        std::fs::write(dir.path().join(format!("{name}.cfg")), cfg).expect("write cfg");
+        Self { dir, name }
     }
 
     fn check(&self, report: &Value) -> Row {
+        self.check_expecting(report, Expect::Any)
+    }
+
+    fn check_expecting(&self, report: &Value, expect: Expect) -> Row {
         let d = self.dir.path();
         validate_report(
             &oracle(),
-            &d.join("Counter.tla"),
-            &d.join("Counter.cfg"),
+            &d.join(format!("{}.tla", self.name)),
+            &d.join(format!("{}.cfg", self.name)),
             report,
-            Expect::Any,
+            expect,
             &d.join("work"),
         )
     }
@@ -283,7 +298,7 @@ fn refutes_a_trace_that_violates_an_invariant_before_its_end() {
     let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Tiny Low\n");
     assert_fail(
         &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
-        "state 3 violates invariant Tiny before the end of the trace",
+        "state 3 violates Tiny before the end of the trace",
     );
 }
 
@@ -292,7 +307,7 @@ fn refutes_an_invariant_tlc_would_not_report_first() {
     let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Below3 Low\n");
     assert_fail(
         &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
-        "an invariant listed before",
+        "an invariant TLC checks before invariant Low already fails in state 4",
     );
 }
 
@@ -306,7 +321,7 @@ fn checks_a_box_property_tlc_reports_as_an_invariant() {
     );
     assert_fail(
         &c.check(&invariant("AlwaysLow", &counts(&[0, 1, 2, 3, 4]))),
-        "TLC finds AlwaysLow violated by a behavior of 4 states, before state 5",
+        "state 4 violates AlwaysLow before the end of the trace",
     );
 }
 
@@ -483,24 +498,158 @@ fn rejects_malformed_and_missing_counterexamples() {
     bad["lasso_trace"]["back_to"]["state"] = json!(3);
     assert_fail(&c.check(&bad), "malformed: `back_to` returns to state 3");
 
+    // a one-state cycle closes by stuttering, which allows any action name
+    let c = Counter::new("SPECIFICATION Unfair\nPROPERTY ReachesFive\n");
+    assert_fail(
+        &c.check(&lasso("ReachesFive", &counts(&[0]), &inc(&[1]), "Inc")),
+        "malformed: a one-state cycle closes with Inc, not a stuttering step",
+    );
+
     let missing = json!({"result": "violation", "violation": {"property": "Low"}});
-    let d = c.dir.path();
-    let row = validate_report(
-        &oracle(),
-        &d.join("Counter.tla"),
-        &d.join("Counter.cfg"),
-        &missing,
-        Expect::Safety,
-        &d.join("work"),
+    assert_fail(
+        &c.check_expecting(&missing, Expect::Safety),
+        "warpspec printed none",
     );
-    assert_fail(&row, "warpspec printed none");
-    let skipped = validate_report(
-        &oracle(),
-        &d.join("Counter.tla"),
-        &d.join("Counter.cfg"),
-        &json!({"result": "ok"}),
-        Expect::Any,
-        &d.join("work"),
-    );
+    let skipped = c.check(&json!({"result": "ok"}));
     assert_eq!(skipped.verdict, RowVerdict::Skip);
+}
+
+#[test]
+fn requires_every_state_to_give_exactly_the_specs_variables() {
+    let spec = r"---- MODULE Two ----
+EXTENDS Naturals
+VARIABLES x, y
+Init == x = 0 /\ y \in {0, 1}
+Next == x' = x + 1 /\ y' = y
+Inv == x < 5
+====
+";
+    let c = Counter::with_spec("Two", spec, "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let st = |x: i64| json!({"x": x.to_string()});
+    // with y left out, both initial states match state 1, and x = 99 is no successor of either
+    let partial = invariant("Inv", &[("Initial predicate", st(0)), ("Next", st(99))]);
+    assert_fail(&c.check(&partial), "missing: y");
+    let extra = invariant(
+        "Inv",
+        &[("Initial predicate", json!({"x": "0", "y": "0", "z": "0"}))],
+    );
+    assert_fail(&c.check(&extra), "unknown: z");
+}
+
+#[test]
+fn reads_model_values_as_values_not_as_the_specs_constants() {
+    let spec = r"---- MODULE Alias ----
+CONSTANT A
+VARIABLE x
+Init == x = A
+Next == x' = x
+Never == FALSE
+====
+";
+    let c = Counter::with_spec(
+        "Alias",
+        spec,
+        "CONSTANT A = a\nINIT Init\nNEXT Next\nINVARIANT Never\n",
+    );
+    let at = |v: &str| invariant("Never", &[("Initial predicate", json!({"x": v}))]);
+    assert_pass(&c.check(&at("a")));
+    // `A` names the constant, whose value is the model value `a`, not the model value `A`
+    assert_fail(&c.check(&at("A")), "state 1 is not an initial state");
+}
+
+#[test]
+fn checks_box_properties_before_the_end_of_an_invariant_trace() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nPROPERTY Early\n");
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "state 3 violates Early before the end of the trace",
+    );
+}
+
+#[test]
+fn checks_action_names_whose_definition_breaks_the_line() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Tiny\n");
+    let mut trace = counts(&[0, 1, 2]);
+    trace[1].0 = "Reset";
+    assert_fail(
+        &c.check(&invariant("Tiny", &trace)),
+        "step 1 -> 2 is not the action Reset",
+    );
+}
+
+#[test]
+fn does_not_expand_the_violating_last_state() {
+    // Next fails to evaluate at x = 1, but TLC reports Safe on that state before expanding it
+    let spec = r"---- MODULE Stop ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = x + 1 /\ 1 \div (1 - x) > 0
+Safe == x = 0
+====
+";
+    let c = Counter::with_spec("Stop", spec, "INIT Init\nNEXT Next\nINVARIANT Safe\n");
+    let trace = [
+        ("Initial predicate", json!({"x": "0"})),
+        ("Next", json!({"x": "1"})),
+    ];
+    assert_pass(&c.check(&invariant("Safe", &trace)));
+}
+
+#[test]
+fn confirms_a_box_property_on_any_violating_successor() {
+    let spec = r"---- MODULE Fork ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x = 0 /\ x' \in {1, 2}
+Zero == [](x = 0)
+Choice == [](CHOOSE b \in {x < 1} : b)
+====
+";
+    let c = Counter::with_spec("Fork", spec, "INIT Init\nNEXT Next\nPROPERTY Zero Choice\n");
+    let to = |x: &str| {
+        [
+            ("Initial predicate", json!({"x": "0"})),
+            ("Next", json!({"x": x})),
+        ]
+    };
+    // TLC's own search may meet x = 1 first; x = 2 violates Zero just as well
+    assert_pass(&c.check(&invariant("Zero", &to("2"))));
+    let c = Counter::with_spec("Fork", spec, "INIT Init\nNEXT Next\nPROPERTY Choice\n");
+    let error = json!({
+        "result": "error",
+        "error": {"kind": "evaluation", "invariant": "Choice"},
+        "trace": steps(&to("1")),
+    });
+    assert_pass(&c.check(&error));
+}
+
+#[test]
+fn keeps_apart_cases_whose_names_slug_alike() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\n");
+    let d = c.dir.path();
+    let mut good = invariant("Low", &counts(&[0, 1, 2, 3]));
+    good["spec"] = json!("Counter.tla");
+    good["cfg"] = json!("Counter.cfg");
+    let mut bad = invariant("Low", &counts(&[1, 2, 3]));
+    bad["spec"] = json!("Counter.tla");
+    bad["cfg"] = json!("Counter.cfg");
+    let (a, b) = (d.join("loop-good.json"), d.join("loop_good.json"));
+    std::fs::write(&a, good.to_string()).expect("write");
+    std::fs::write(&b, bad.to_string()).expect("write");
+    let opts = ValidateOpts {
+        cases: vec![
+            report_case(&a).expect("case"),
+            report_case(&b).expect("case"),
+        ],
+        warpspec: None,
+        oracle: oracle(),
+        jobs: 2,
+        work: d.join("work"),
+        tsv: None,
+    };
+    let rows = validate_traces(&opts).expect("validates");
+    assert_pass(&rows[0]);
+    assert_fail(&rows[1], "state 1 is not an initial state");
 }

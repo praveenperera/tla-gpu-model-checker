@@ -1,18 +1,24 @@
 //! The TLC oracle: writes a wrapper module and config that pin TLC to one counterexample,
 //! runs TLC, and turns its verdict into a pass or a diagnosis naming the failing state or step
 //!
-//! A safety trace replays under the model's own `INIT`/`NEXT` or `SPECIFICATION`, with a
-//! `CONSTRAINT` that keeps only the trace's state at each BFS level (`TLCGet("level")`). TLC
-//! reaches every state exactly when state 1 is initial and each step is a step of the
-//! model's next-state relation. Index-guarded invariants and implied actions check the rest:
-//! TLC checks invariants even on states a constraint excludes, so every check only claims
-//! the trace's own states. A second run checks the witness at the last state.
+//! A safety trace of N states replays under the model's own `INIT`/`NEXT` or
+//! `SPECIFICATION`, with a `CONSTRAINT` that keeps only the trace's state at each BFS level
+//! (`TLCGet("level")`) up to the last state TLC would expand: state N - 1, or state N for a
+//! deadlock. TLC checks invariants and implied actions even on successors a constraint
+//! excludes, so every check is guarded to the trace's own states, and an implied action
+//! listed last, which fails exactly on the step from state N - 1 to state N, proves that TLC
+//! generates state N without expanding it, as TLC's own search would stop there. A second
+//! run checks the violation, evaluation error or deadlock at state N.
 //!
 //! A lasso becomes a spec of its own, with a counter `_tv_i` walking the stem and the cycle
 //! and a weakly fair step back to the cycle's start, so its only fair behavior (up to
 //! stuttering) is the lasso. TLC then checks that this behavior satisfies the model's
 //! `SPECIFICATION` (initial predicate, every step including the closing one, and fairness)
 //! and violates the property.
+//!
+//! Every state must give exactly the spec's variables, and each model value a trace prints is
+//! bound to a wrapper constant of its own (`_TV_MV_p1 = p1`), so no identifier in a value can
+//! name a constant or definition of the spec
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
@@ -26,6 +32,7 @@ use regex::Regex;
 
 use super::cfg::{Behavior, TlcCfg};
 use super::report::{Action, Closing, Lasso, SafetyTrace, State, Step, Witness};
+use super::spec::SpecInfo;
 use crate::util::{Waited, capture};
 use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
 
@@ -33,14 +40,19 @@ use crate::verify::traces::{TlcState, canon_tla, parse_tlc_trace};
 const MODULE: &str = "_TV";
 /// The lasso spec's step counter
 const COUNTER: &str = "_tv_i";
+/// The prefix of the wrapper constant that holds each model value
+const VALUE: &str = "_TV_MV_";
 
 /// How TLC runs: the JVM, its classpath and the module search path
 #[derive(Clone, Debug)]
 pub struct Oracle {
     /// `tla2tools.jar` and any jars beside it, such as the CommunityModules
     pub classpath: Vec<PathBuf>,
-    /// Directories searched for modules, after the spec's own
+    /// Directories TLC searches for modules, after the spec's own
     pub library: Vec<PathBuf>,
+    /// Directories `warpspec-syntax` searches for modules, after the spec's own; it reads
+    /// no jar, so this also lists the CommunityModules sources
+    pub modules: Vec<PathBuf>,
     /// One TLC run's limit
     pub timeout: Duration,
 }
@@ -49,6 +61,9 @@ impl Oracle {
     /// The oracle in `tools`: `tla2tools.jar`, plus `CommunityModules-deps.jar` and
     /// `tlapm-lib` when present
     pub fn in_tools(tools: &Path, timeout: Duration) -> Result<Self, String> {
+        // TLC runs in each case's own directory, so a relative path would not resolve there
+        let tools = std::path::absolute(tools)
+            .map_err(|e| format!("resolving {}: {e}", tools.display()))?;
         let jar = tools.join("tla2tools.jar");
         if !jar.is_file() {
             return Err(format!("{} is missing; TLC is the oracle", jar.display()));
@@ -58,15 +73,25 @@ impl Oracle {
         if deps.is_file() {
             classpath.push(deps);
         }
-        let library = [tools.join("tlapm-lib")]
+        let library: Vec<PathBuf> = [tools.join("tlapm-lib")]
             .into_iter()
             .filter(|p| p.is_dir())
             .collect();
         Ok(Self {
             classpath,
+            modules: library.clone(),
             library,
             timeout,
         })
+    }
+
+    /// This oracle with `dirs` searched first for the modules `warpspec-syntax` reads, such
+    /// as the CommunityModules sources that TLC takes from its jar
+    pub fn with_modules(mut self, dirs: impl IntoIterator<Item = PathBuf>) -> Self {
+        let mut modules: Vec<PathBuf> = dirs.into_iter().filter(|d| d.is_dir()).collect();
+        modules.append(&mut self.modules);
+        self.modules = modules;
+        self
     }
 }
 
@@ -87,6 +112,13 @@ impl Model<'_> {
 
     fn dir(&self) -> &Path {
         self.spec.parent().unwrap_or(Path::new("."))
+    }
+
+    fn behavior_name(&self) -> String {
+        match &self.cfg.behavior {
+            Behavior::Specification(s) => s.clone(),
+            Behavior::InitNext { init, next } => format!("{init} /\\ [][{next}]_vars"),
+        }
     }
 }
 
@@ -280,7 +312,7 @@ impl Oracle {
 /// The checks a wrapper adds, by the name TLC reports them under
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Check {
-    /// A model invariant that must hold on the states before the last
+    /// A model invariant, or the state predicate of a `[]P` PROPERTY, by its config name
     Invariant(String),
     /// A model `CONSTRAINT`, which must hold on every state TLC explores
     Constraint(String),
@@ -288,7 +320,9 @@ enum Check {
     ActionConstraint,
     /// Each step is the action warpspec names for it
     Labels,
-    /// The invariants listed before the violated one hold at the last state
+    /// Fails exactly when TLC generates the trace's last state from the one before
+    Reach,
+    /// The invariants TLC checks before the violated one hold at the last state
     Order,
     /// The last state witnesses the violation
     Witness,
@@ -318,52 +352,70 @@ impl Checks {
 /// A pass, or the reason the counterexample is not genuine
 pub type Verdict = Result<String, String>;
 
-static DEFINITION: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*(?:LOCAL[ \t]+)?([A-Za-z_][A-Za-z0-9_]*)[ \t]*(?:\(([^)]*)\))?[ \t]*==")
-        .expect("static regex")
-});
-static IMPORTS: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?m)^[ \t]*(?:EXTENDS|(?:LOCAL[ \t]+)?INSTANCE)[ \t]+([A-Za-z0-9_, \t]+)")
-        .expect("static regex")
-});
-static COMMENTS: LazyLock<Regex> =
-    LazyLock::new(|| Regex::new(r"(?s)\(\*.*?\*\)|\\\*[^\n]*").expect("static regex"));
+/// Identifiers in printed values that are TLA+ keywords or standard sets, not model values
+const KEYWORDS: &[&str] = &[
+    "TRUE", "FALSE", "SUBSET", "UNION", "DOMAIN", "Nat", "Int", "Real", "STRING", "BOOLEAN", "Seq",
+];
 
-/// The operators a module and the modules beside it that it extends or instantiates define
-/// at top level, with their arities
-fn definitions(spec: &Path) -> BTreeMap<String, usize> {
-    let dir = spec.parent().unwrap_or(Path::new("."));
-    let mut out = BTreeMap::new();
-    let mut todo = vec![spec.to_path_buf()];
-    let mut seen = BTreeSet::new();
-    while let Some(path) = todo.pop() {
-        if !seen.insert(path.clone()) {
-            continue;
-        }
-        let Ok(text) = fs::read_to_string(&path) else {
-            continue;
-        };
-        let text = COMMENTS.replace_all(&text, "");
-        for caps in DEFINITION.captures_iter(&text) {
-            let arity = caps.get(2).map_or(0, |p| {
-                p.as_str()
-                    .split(',')
-                    .filter(|s| !s.trim().is_empty())
-                    .count()
-            });
-            out.entry(caps[1].to_string()).or_insert(arity);
-        }
-        for caps in IMPORTS.captures_iter(&text) {
-            for name in caps[1].split(',') {
-                let name = name.split_whitespace().next().unwrap_or("");
-                let file = dir.join(format!("{name}.tla"));
-                if !name.is_empty() && file.is_file() {
-                    todo.push(file);
-                }
+/// Rewrites each bare identifier in TLA+ value text with `f`: a model value, leaving out
+/// strings, keywords and record field names
+fn map_identifiers(text: &str, mut f: impl FnMut(&str) -> String) -> String {
+    let b = text.as_bytes();
+    let mut out = String::with_capacity(text.len());
+    let (mut i, mut copied) = (0, 0);
+    while i < b.len() {
+        if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
             }
+            i = (i + 1).min(b.len());
+        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let ident = &text[start..i];
+            let is_field = text[i..].trim_start().starts_with("|->");
+            if !is_field && !KEYWORDS.contains(&ident) {
+                out.push_str(&text[copied..start]);
+                out.push_str(&f(ident));
+                copied = i;
+            }
+        } else if b[i].is_ascii_digit() {
+            // a number, or an identifier that starts with digits
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+        } else {
+            i += 1;
         }
     }
+    out.push_str(&text[copied..]);
     out
+}
+
+/// Bare identifiers in TLA+ value text: model values, leaving out strings, keywords and
+/// record field names
+pub fn bare_identifiers(text: &str, out: &mut BTreeSet<String>) {
+    map_identifiers(text, |ident| {
+        out.insert(ident.to_string());
+        ident.to_string()
+    });
+}
+
+/// The model values a wrapper declares, each as a constant of its own
+#[derive(Default)]
+struct Values(BTreeSet<String>);
+
+impl Values {
+    /// `text` with each model value replaced by its wrapper constant
+    fn rewrite(&mut self, text: &str) -> String {
+        map_identifiers(text, |ident| {
+            self.0.insert(ident.to_string());
+            format!("{VALUE}{ident}")
+        })
+    }
 }
 
 /// Splits `text` at its top-level commas
@@ -401,9 +453,13 @@ fn split_args(text: &str) -> Vec<&str> {
     out
 }
 
-/// The TLA+ expression for an action name, when it is a call of a top-level operator of the
-/// model with the right number of arguments
-fn label_expr(label: &str, defs: &BTreeMap<String, usize>) -> Option<String> {
+/// The TLA+ expression for an action name, when it is a call of an operator of the model
+/// with the right number of arguments; its arguments' model values go through `values`
+fn label_expr(
+    label: &str,
+    arities: &BTreeMap<String, usize>,
+    values: &mut Values,
+) -> Option<String> {
     let (op, args) = match label.split_once('(') {
         Some((op, rest)) => (op, Some(rest.strip_suffix(')')?)),
         None => (label, None),
@@ -412,76 +468,30 @@ fn label_expr(label: &str, defs: &BTreeMap<String, usize>) -> Option<String> {
         && op.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
         && op.bytes().any(|c| c.is_ascii_alphabetic());
     let arity = args.map_or(0, |a| split_args(a).len());
-    (is_ident && defs.get(op) == Some(&arity)).then(|| label.to_string())
+    if !is_ident || arities.get(op) != Some(&arity) {
+        return None;
+    }
+    Some(match args {
+        Some(args) => format!("{op}({})", values.rewrite(args)),
+        None => op.to_string(),
+    })
 }
 
-/// Bare identifiers in TLA+ value text: model values, leaving out strings, booleans and
-/// record field names
-pub fn bare_identifiers(text: &str, out: &mut BTreeSet<String>) {
-    let b = text.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'"' {
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
-            }
-            i = (i + 1).min(b.len());
-        } else if b[i].is_ascii_alphabetic() || b[i] == b'_' {
-            let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            let ident = &text[start..i];
-            let is_field = text[i..].trim_start().starts_with("|->");
-            if !is_field && ident != "TRUE" && ident != "FALSE" {
-                out.insert(ident.to_string());
-            }
-        } else if b[i].is_ascii_digit() {
-            // a number, or an identifier that starts with digits
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-        } else {
-            i += 1;
-        }
-    }
-}
+/// A state's variables with their values as wrapper text
+type Rendered = Vec<(String, String)>;
 
-/// The model values the trace's states and action arguments name that the config does not
-/// already give a value
-fn model_values<'a>(
-    cfg: &TlcCfg,
-    steps: impl Iterator<Item = &'a Step>,
-    extra: &[&str],
-) -> Vec<String> {
-    let mut found = BTreeSet::new();
-    for step in steps {
-        for value in step.state.vars().values() {
-            bare_identifiers(value, &mut found);
-        }
-        if let Action::Named(label) = &step.action
-            && let Some((_, args)) = label.split_once('(')
-        {
-            bare_identifiers(args, &mut found);
-        }
-    }
-    for label in extra {
-        if let Some((_, args)) = label.split_once('(') {
-            bare_identifiers(args, &mut found);
-        }
-    }
-    found
-        .into_iter()
-        .filter(|v| !cfg.assigned.contains(v))
+fn render(state: &State, values: &mut Values) -> Rendered {
+    state
+        .vars()
+        .iter()
+        .map(|(var, value)| (var.clone(), values.rewrite(value)))
         .collect()
 }
 
 /// `x = (v) /\ y = (w)`, or with `x'` when `primed`
-fn state_pred(state: &State, primed: bool) -> String {
+fn state_pred(state: &Rendered, primed: bool) -> String {
     let p = if primed { "'" } else { "" };
     state
-        .vars()
         .iter()
         .map(|(var, value)| format!("({var}{p} = ({value}))"))
         .collect::<Vec<_>>()
@@ -508,12 +518,11 @@ fn conj(parts: &[String]) -> String {
     }
 }
 
-fn short(text: &str) -> String {
-    const MAX: usize = 80;
-    if text.chars().count() <= MAX {
+fn short(text: &str, max: usize) -> String {
+    if text.chars().count() <= max {
         text.to_string()
     } else {
-        format!("{}...", text.chars().take(MAX).collect::<String>())
+        format!("{}...", text.chars().take(max).collect::<String>())
     }
 }
 
@@ -524,7 +533,8 @@ fn diff(from: &State, to: &State) -> String {
         .iter()
         .filter_map(|(var, a)| {
             let b = to.vars().get(var)?;
-            (canon_tla(a) != canon_tla(b)).then(|| format!("{var}: {} -> {}", short(a), short(b)))
+            (canon_tla(a) != canon_tla(b))
+                .then(|| format!("{var}: {} -> {}", short(a, 80), short(b, 80)))
         })
         .collect();
     if changed.is_empty() {
@@ -534,28 +544,86 @@ fn diff(from: &State, to: &State) -> String {
     }
 }
 
+/// Fails unless every state gives exactly the spec's variables
+fn check_variables<'a>(
+    steps: impl Iterator<Item = &'a Step>,
+    variables: &BTreeSet<String>,
+) -> Result<(), String> {
+    for (k, step) in steps.enumerate() {
+        let given: BTreeSet<&String> = step.state.vars().keys().collect();
+        let missing: Vec<&str> = variables
+            .iter()
+            .filter(|v| !given.contains(v))
+            .map(String::as_str)
+            .collect();
+        let extra: Vec<&str> = given
+            .iter()
+            .filter(|v| !variables.contains(**v))
+            .map(|v| v.as_str())
+            .collect();
+        if !missing.is_empty() || !extra.is_empty() {
+            return Err(format!(
+                "state {} does not give exactly the spec's variables (missing: {}; unknown: {})",
+                k + 1,
+                if missing.is_empty() {
+                    "-".into()
+                } else {
+                    missing.join(", ")
+                },
+                if extra.is_empty() {
+                    "-".into()
+                } else {
+                    extra.join(", ")
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// The spec's variables, operators and `[]P` predicates, read once per counterexample
+fn spec_info(oracle: &Oracle, model: &Model, work: &Path) -> Result<SpecInfo, String> {
+    SpecInfo::load(
+        model.spec,
+        &oracle.modules,
+        &model.cfg.properties,
+        &work.join("probe"),
+    )
+}
+
+/// Each `[]P` PROPERTY whose `P` is a state predicate, with `P`'s text, in config order
+fn boxed_properties<'a>(model: &'a Model, info: &'a SpecInfo) -> Vec<(&'a str, &'a str)> {
+    model
+        .cfg
+        .properties
+        .iter()
+        .filter_map(|p| info.boxes.get(p).map(|t| (p.as_str(), t.as_str())))
+        .collect()
+}
+
 /// The wrapper module's header: the module, its EXTENDS and the model values it declares
-fn header(model: &Model, values: &[String]) -> Result<String, String> {
+fn header(model: &Model, values: &Values) -> Result<String, String> {
     let mut out = format!(
         "---- MODULE {MODULE} ----\nEXTENDS {}, TLC\n",
         model.module()?
     );
-    if !values.is_empty() {
-        let _ = writeln!(out, "CONSTANTS {}", values.join(", "));
+    if !values.0.is_empty() {
+        let names: Vec<String> = values.0.iter().map(|v| format!("{VALUE}{v}")).collect();
+        let _ = writeln!(out, "CONSTANTS {}", names.join(", "));
     }
     Ok(out)
 }
 
 /// The config's constants, then the model values, then the behavior unless `own_spec`
-fn cfg_header(model: &Model, values: &[String], own_spec: bool) -> String {
+fn cfg_header(model: &Model, values: &Values, own_spec: bool) -> String {
     let mut out = String::new();
     for body in &model.cfg.constants {
         let _ = writeln!(out, "CONSTANTS\n{}", body.trim_end());
     }
-    if !values.is_empty() {
+    if !values.0.is_empty() {
         out.push_str("CONSTANTS\n");
-        for v in values {
-            let _ = writeln!(out, "  {v} = {v}");
+        for v in &values.0 {
+            let _ = writeln!(out, "  {VALUE}{v} = {v}");
         }
     }
     if own_spec {
@@ -573,12 +641,45 @@ fn cfg_header(model: &Model, values: &[String], own_spec: bool) -> String {
     out
 }
 
-fn last_level(run: &TlcRun) -> usize {
-    run.level
-}
-
 fn location(run: &TlcRun) -> String {
     format!(" (TLC output in {})", run.dir.join("tlc.out").display())
+}
+
+fn plural(n: usize, one: &str, many: &str) -> String {
+    if n == 1 {
+        format!("1 {one}")
+    } else {
+        format!("{n} {many}")
+    }
+}
+
+/// Which check the last state of an invariant trace witnesses
+enum Target<'a> {
+    /// The `INVARIANT` at this position of the config's list
+    Invariant(usize),
+    /// The `[]P` PROPERTY at this position of the boxed properties, with `P`'s text
+    Boxed(usize, &'a str),
+}
+
+fn target<'a>(
+    model: &Model,
+    boxes: &[(&'a str, &'a str)],
+    name: &str,
+) -> Result<Target<'a>, String> {
+    if let Some(at) = model.cfg.invariants.iter().position(|i| i == name) {
+        return Ok(Target::Invariant(at));
+    }
+    if let Some(at) = boxes.iter().position(|(p, _)| *p == name) {
+        return Ok(Target::Boxed(at, boxes[at].1));
+    }
+    if model.cfg.properties.iter().any(|p| p == name) {
+        return Err(format!(
+            "{name} is a PROPERTY but not []P of a state predicate defined where the spec can see it, so it cannot be checked at one state"
+        ));
+    }
+    Err(format!(
+        "{name} is not an INVARIANT or PROPERTY of the config"
+    ))
 }
 
 /// Validates a safety trace against TLC; `work` holds each run's files
@@ -589,6 +690,8 @@ pub fn validate_safety(
     work: &Path,
 ) -> Verdict {
     let n = trace.steps.len();
+    let info = spec_info(oracle, model, work)?;
+    check_variables(trace.steps.iter(), &info.variables)?;
     // a shortest counterexample never revisits a state, and pinning levels needs that
     for (j, later) in trace.steps.iter().enumerate() {
         for (i, earlier) in trace.steps[..j].iter().enumerate() {
@@ -609,36 +712,40 @@ pub fn validate_safety(
         }
     }
 
-    let defs = definitions(model.spec);
-    let values = model_values(model.cfg, trace.steps.iter(), &[]);
-    let first = &trace.steps[0].state;
-    let vars = var_tuple(first, false);
+    let boxes = boxed_properties(model, &info);
+    let target = match &trace.witness {
+        Witness::Deadlock => None,
+        Witness::Invariant(name) | Witness::InvariantError(name) => {
+            Some(target(model, &boxes, name)?)
+        }
+    };
+    let mut values = Values::default();
+    let states: Vec<Rendered> = trace
+        .steps
+        .iter()
+        .map(|s| render(&s.state, &mut values))
+        .collect();
+    let labels: Vec<(usize, String)> = trace.steps[1..]
+        .iter()
+        .enumerate()
+        .filter_map(|(k, step)| match &step.action {
+            Action::Named(label) => {
+                label_expr(label, &info.arities, &mut values).map(|e| (k + 1, e))
+            }
+            Action::Initial => None,
+        })
+        .collect();
+    let vars = var_tuple(&trace.steps[0].state, false);
+    // TLC expands every state but a violating last one, which it only checks
+    let explored = if target.is_none() { n } else { n - 1 };
 
     let mut base = header(model, &values)?;
-    for (k, step) in trace.steps.iter().enumerate() {
-        let _ = writeln!(
-            base,
-            "{MODULE}_S{} == {}",
-            k + 1,
-            state_pred(&step.state, false)
-        );
+    for (k, state) in states.iter().enumerate() {
+        let _ = writeln!(base, "{MODULE}_S{} == {}", k + 1, state_pred(state, false));
         if k > 0 {
-            let _ = writeln!(
-                base,
-                "{MODULE}_P{} == {}",
-                k + 1,
-                state_pred(&step.state, true)
-            );
+            let _ = writeln!(base, "{MODULE}_P{} == {}", k + 1, state_pred(state, true));
         }
     }
-    let arms: Vec<String> = (1..=n)
-        .map(|k| format!("TLCGet(\"level\") = {k} -> {MODULE}_S{k}"))
-        .collect();
-    let _ = writeln!(
-        base,
-        "{MODULE}_Pinned == CASE {} [] OTHER -> FALSE",
-        arms.join(" [] ")
-    );
     // the trace's states up to level `upto`, with no arithmetic a model may not import
     let at_most = |upto: usize| {
         if upto == 0 {
@@ -649,22 +756,24 @@ pub fn validate_safety(
             .collect();
         format!("(CASE {} [] OTHER -> FALSE)", arms.join(" [] "))
     };
+    // TLC rejects a constraint that is constant FALSE, so excluding every state takes one
+    // that depends on the state
+    let pinned = if explored == 0 {
+        format!("{MODULE}_S1 /\\ ~{MODULE}_S1")
+    } else {
+        at_most(explored)
+    };
+    let _ = writeln!(base, "{MODULE}_Pinned == {pinned}");
     let _ = writeln!(
         base,
-        "{MODULE}_Last == {MODULE}_Pinned /\\ TLCGet(\"level\") = {n}"
+        "{MODULE}_AtLast == TLCGet(\"level\") = {n} /\\ {MODULE}_S{n}"
     );
     let pair = |k: usize| format!("({MODULE}_S{k} /\\ {MODULE}_P{})", k + 1);
 
-    // run 1: replay with the model's invariants, constraints and the action names
+    // run 1: replay with the model's checks and the action names, ending on state N
     let mut checks = Checks::default();
     let mut module = base.clone();
     let mut invariants = Vec::new();
-    // TLC explores every state but a violating last one, which it only checks
-    let explored = if trace.witness == Witness::Deadlock {
-        n
-    } else {
-        n - 1
-    };
     for (j, c) in model.cfg.constraints.iter().enumerate() {
         let name = checks.add(format!("{MODULE}_Con{j}"), Check::Constraint(c.clone()));
         let _ = writeln!(module, "{name} == {} => ({c})", at_most(explored));
@@ -672,11 +781,18 @@ pub fn validate_safety(
     }
     for (j, inv) in model.cfg.invariants.iter().enumerate() {
         let name = checks.add(format!("{MODULE}_Inv{j}"), Check::Invariant(inv.clone()));
-        let _ = writeln!(module, "{name} == {} => ({inv})", at_most(n - 1));
+        let _ = writeln!(module, "{name} == {} => ({inv})", at_most(explored));
+        invariants.push(name);
+    }
+    for (j, (prop, text)) in boxes.iter().enumerate() {
+        let name = checks.add(
+            format!("{MODULE}_Box{j}"),
+            Check::Invariant(prop.to_string()),
+        );
+        let _ = writeln!(module, "{name} == {} => ({text})", at_most(explored));
         invariants.push(name);
     }
     let mut properties = Vec::new();
-    let mut labelled = 0usize;
     if n > 1 {
         if !model.cfg.action_constraints.is_empty() {
             let steps: Vec<String> = (1..n).map(pair).collect();
@@ -689,20 +805,24 @@ pub fn validate_safety(
             );
             properties.push(name);
         }
-        let labels: Vec<String> = trace.steps[1..]
-            .iter()
-            .enumerate()
-            .filter_map(|(k, step)| match &step.action {
-                Action::Named(label) => {
-                    label_expr(label, &defs).map(|e| format!("{} => ({e})", pair(k + 1)))
-                }
-                Action::Initial => None,
-            })
-            .collect();
-        labelled = labels.len();
         if !labels.is_empty() {
+            let parts: Vec<String> = labels
+                .iter()
+                .map(|(k, e)| format!("{} => ({e})", pair(*k)))
+                .collect();
             let name = checks.add(format!("{MODULE}_Labels"), Check::Labels);
-            let _ = writeln!(module, "{name} == [][{}]_{vars}", conj(&labels));
+            let _ = writeln!(module, "{name} == [][{}]_{vars}", conj(&parts));
+            properties.push(name);
+        }
+    }
+    if target.is_some() {
+        // listed last, so TLC checks every other property of the last step first
+        let name = checks.add(format!("{MODULE}_Reach"), Check::Reach);
+        if n == 1 {
+            let _ = writeln!(module, "{name} == ~{MODULE}_AtLast");
+            invariants.push(name);
+        } else {
+            let _ = writeln!(module, "{name} == [][~{}]_{vars}", pair(n - 1));
             properties.push(name);
         }
     }
@@ -723,170 +843,129 @@ pub fn validate_safety(
             .get(level.wrapping_sub(1))
             .map_or_else(|| "?".to_string(), |s| s.action.to_string())
     };
-    match (&run.error, run.distinct) {
-        (TlcError::None, Some(d)) if d == n as u64 => {}
-        (TlcError::None, Some(0)) => {
+    let reached = match &run.error {
+        TlcError::Invariant(name) | TlcError::ActionProperty(name) => {
+            checks.get(name) == Some(&Check::Reach)
+        }
+        TlcError::None => target.is_none() && run.distinct == Some(n as u64),
+        _ => false,
+    };
+    if !reached {
+        if run.error != TlcError::None {
+            return Err(diagnose_safety(&run.error, &run, &checks, &label_of));
+        }
+        // every state TLC expanded is the trace's, so the count says how far it got
+        let d = run.distinct.unwrap_or(0) as usize;
+        if d == 0 || n == 1 {
             return Err(format!(
                 "state 1 is not an initial state of the model{}",
                 location(&run)
             ));
         }
-        (TlcError::None, Some(d)) if d < n as u64 => {
-            let k = d as usize;
+        if d >= n {
             return Err(format!(
-                "step {k} -> {} ({}) is not a step of the model: TLC generates no successor of state {k} equal to state {} ({}){}",
-                k + 1,
-                label_of(k + 1),
-                k + 1,
-                diff(&trace.steps[k - 1].state, &trace.steps[k].state),
+                "TLC reached {d} states for a trace of {n}{}",
                 location(&run)
             ));
         }
-        (TlcError::None, d) => {
-            return Err(format!(
-                "TLC reached {} states for a trace of {n}; does the trace give every variable?{}",
-                d.map_or_else(|| "an unknown number of".into(), |d| d.to_string()),
-                location(&run)
-            ));
-        }
-        (err, _) => return Err(diagnose_safety(err, &run, &checks, &label_of)),
+        return Err(format!(
+            "step {d} -> {} ({}) is not a step of the model: TLC generates no successor of state {d} equal to state {} ({}){}",
+            d + 1,
+            label_of(d + 1),
+            d + 1,
+            diff(&trace.steps[d - 1].state, &trace.steps[d].state),
+            location(&run)
+        ));
     }
 
     let pass = format!(
-        "TLC replays all {n} states and confirms the {}; {labelled}/{} action names checked",
+        "TLC replays {} and confirms the {}; {}/{} action names checked",
+        if n == 1 {
+            "the 1 state".to_string()
+        } else {
+            format!("all {n} states")
+        },
         trace.witness,
+        labels.len(),
         n - 1
     );
-    if let Witness::Invariant(inv) = &trace.witness
-        && !model.cfg.invariants.contains(inv)
-        && model.cfg.properties.contains(inv)
-    {
-        return property_witness(oracle, model, &base, &values, (trace, inv), work, pass);
-    }
 
-    // run 2: the witness at the last state
+    // run 2: the witness at state N
     let mut module = base;
     let mut cfg = cfg_header(model, &values, false);
     let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned");
     let mut checks = Checks::default();
-    match &trace.witness {
-        Witness::Invariant(inv) | Witness::InvariantError(inv) => {
-            let Some(at) = model.cfg.invariants.iter().position(|i| i == inv) else {
-                return Err(format!("{inv} is not an INVARIANT of the config"));
-            };
-            let before = &model.cfg.invariants[..at];
-            let order = checks.add(format!("{MODULE}_Order"), Check::Order);
-            let _ = writeln!(module, "{order} == {MODULE}_Last => {}", conj(before));
-            let witness = checks.add(format!("{MODULE}_Witness"), Check::Witness);
-            let body = if matches!(trace.witness, Witness::Invariant(_)) {
-                format!("~({inv})")
-            } else {
-                format!("({inv})")
-            };
-            let _ = writeln!(module, "{witness} == {MODULE}_Last => {body}");
-            let _ = writeln!(cfg, "INVARIANT {order} {witness}\nCHECK_DEADLOCK FALSE");
+    let Some(target) = target else {
+        module.push_str("====\n");
+        cfg.push_str("CHECK_DEADLOCK TRUE\n");
+        let run = oracle.run(model, &work.join("witness"), &module, &cfg)?;
+        return match &run.error {
+            TlcError::Deadlock if run.level == n => Ok(pass),
+            TlcError::None => Err(format!(
+                "state {n} is not a deadlock: TLC finds a successor{}",
+                location(&run)
+            )),
+            err => Err(diagnose_safety(err, &run, &checks, &label_of)),
+        };
+    };
+    // TLC checks every INVARIANT, then each []P PROPERTY, in config order
+    let (before, body, what) = match target {
+        Target::Invariant(at) => (
+            model.cfg.invariants[..at].to_vec(),
+            model.cfg.invariants[at].clone(),
+            "invariant",
+        ),
+        Target::Boxed(at, text) => {
+            let mut before = model.cfg.invariants.clone();
+            before.extend(boxes[..at].iter().map(|(_, t)| t.to_string()));
+            (before, text.to_string(), "property")
         }
-        Witness::Deadlock => cfg.push_str("CHECK_DEADLOCK TRUE\n"),
-    }
+    };
+    let name = match &trace.witness {
+        Witness::Invariant(name) | Witness::InvariantError(name) => name.as_str(),
+        Witness::Deadlock => unreachable!("a deadlock has no target"),
+    };
+    let order = checks.add(format!("{MODULE}_Order"), Check::Order);
+    let _ = writeln!(module, "{order} == {MODULE}_AtLast => {}", conj(&before));
+    let witness = checks.add(format!("{MODULE}_Witness"), Check::Witness);
+    let _ = writeln!(module, "{witness} == {MODULE}_AtLast => ({body})");
     module.push_str("====\n");
+    let _ = writeln!(cfg, "INVARIANT {order} {witness}\nCHECK_DEADLOCK FALSE");
     let run = oracle.run(model, &work.join("witness"), &module, &cfg)?;
-    let at_last = last_level(&run) == n;
-    match (&trace.witness, &run.error) {
-        (Witness::Invariant(_), TlcError::None) if run.distinct == Some(n as u64) => Ok(pass),
-        (Witness::InvariantError(_), TlcError::InvariantEval(name))
-            if checks.get(name) == Some(&Check::Witness) && at_last =>
-        {
-            Ok(pass)
-        }
-        (Witness::Deadlock, TlcError::Deadlock) if at_last => Ok(pass),
-        (Witness::Invariant(inv), TlcError::Invariant(name))
-            if checks.get(name) == Some(&Check::Witness) =>
-        {
-            Err(format!(
-                "state {n} satisfies {inv}: it does not violate the invariant{}",
-                location(&run)
-            ))
-        }
-        (Witness::InvariantError(inv), TlcError::None) => Err(format!(
-            "TLC evaluates {inv} in state {n} without error{}",
-            location(&run)
-        )),
-        (Witness::InvariantError(inv), TlcError::Invariant(name))
-            if checks.get(name) == Some(&Check::Witness) =>
-        {
-            Err(format!(
-                "TLC evaluates {inv} to FALSE in state {n}: a violation, not an evaluation error{}",
-                location(&run)
-            ))
-        }
-        (_, TlcError::Invariant(name)) if checks.get(name) == Some(&Check::Order) => Err(format!(
-            "an invariant listed before the {} in the config already fails in state {n}, so TLC would report that one{}",
-            trace.witness,
-            location(&run)
-        )),
-        (Witness::Deadlock, TlcError::None) => Err(format!(
-            "state {n} is not a deadlock: TLC finds a successor{}",
-            location(&run)
-        )),
-        (_, err) => Err(diagnose_safety(err, &run, &checks, &label_of)),
-    }
-}
-
-/// Whether TLC printed `state`: every variable of it, canonically equal
-fn same_state(tlc: Option<&TlcState>, state: &State) -> bool {
-    tlc.is_some_and(|t| {
-        state.vars().iter().all(|(var, value)| {
-            t.vars
-                .get(var)
-                .is_some_and(|got| canon_tla(got) == canon_tla(value))
-        })
-    })
-}
-
-/// The witness for a `[]P` PROPERTY, which TLC checks as an invariant on every state it
-/// generates, those the pinning constraint excludes included: TLC must report it on the
-/// trace's last state
-fn property_witness(
-    oracle: &Oracle,
-    model: &Model,
-    base: &str,
-    values: &[String],
-    (trace, property): (&SafetyTrace, &str),
-    work: &Path,
-    pass: String,
-) -> Verdict {
-    let n = trace.steps.len();
-    let mut cfg = cfg_header(model, values, false);
-    let _ = writeln!(
-        cfg,
-        "CONSTRAINT {MODULE}_Pinned\nPROPERTY {property}\nCHECK_DEADLOCK FALSE"
-    );
-    let run = oracle.run(model, &work.join("witness"), &format!("{base}====\n"), &cfg)?;
-    let level = last_level(&run);
     let at = location(&run);
+    let violation = matches!(trace.witness, Witness::Invariant(_));
     match &run.error {
-        TlcError::Invariant(name) if name == property && level == n => {
-            if same_state(run.trace.last(), &trace.steps[n - 1].state) {
+        TlcError::Invariant(c) if checks.get(c) == Some(&Check::Witness) => {
+            if violation {
                 Ok(pass)
             } else {
                 Err(format!(
-                    "TLC reports {property} on another successor of state {} first, so state {n} is unconfirmed{at}",
-                    n - 1
+                    "TLC evaluates {name} to FALSE in state {n}: a violation, not an evaluation error{at}"
                 ))
             }
         }
-        TlcError::Invariant(name) if name == property && level > n => Err(format!(
-            "state {n} satisfies {property}: TLC finds it violated only past the trace's end, after {level} states{at}"
+        TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Witness) => {
+            if violation {
+                Err(format!(
+                    "evaluating {name} in state {n} is an error in TLC, not a violation{at}"
+                ))
+            } else {
+                Ok(pass)
+            }
+        }
+        TlcError::Invariant(c) if checks.get(c) == Some(&Check::Order) => Err(format!(
+            "an invariant TLC checks before {what} {name} already fails in state {n}, so TLC would report that one{at}"
         )),
-        TlcError::Invariant(name) if name == property => Err(format!(
-            "TLC finds {property} violated by a behavior of {level} states, before state {n} of the trace{at}"
+        TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Order) => Err(format!(
+            "evaluating an invariant TLC checks before {what} {name} is an error in state {n}, so TLC would report that{at}"
+        )),
+        TlcError::None if violation => Err(format!(
+            "state {n} satisfies {name}: it does not violate the {what}{at}"
         )),
         TlcError::None => Err(format!(
-            "state {n} satisfies {property}: it does not violate the property{at}"
+            "TLC evaluates {name} in state {n} without error{at}"
         )),
-        err => Err(diagnose_safety(err, &run, &Checks::default(), &|_| {
-            "?".to_string()
-        })),
+        err => Err(diagnose_safety(err, &run, &checks, &label_of)),
     }
 }
 
@@ -896,18 +975,18 @@ fn diagnose_safety(
     checks: &Checks,
     label_of: &dyn Fn(usize) -> String,
 ) -> String {
-    let level = last_level(run);
+    let level = run.level;
     let at = location(run);
     match err {
         TlcError::Invariant(name) | TlcError::InvariantEval(name) => {
             let eval = matches!(err, TlcError::InvariantEval(_));
             match checks.get(name) {
                 Some(Check::Invariant(inv)) if eval => {
-                    format!("evaluating invariant {inv} in state {level} is an error in TLC{at}")
+                    format!("evaluating {inv} in state {level} is an error in TLC{at}")
                 }
-                Some(Check::Invariant(inv)) => format!(
-                    "state {level} violates invariant {inv} before the end of the trace{at}"
-                ),
+                Some(Check::Invariant(inv)) => {
+                    format!("state {level} violates {inv} before the end of the trace{at}")
+                }
                 Some(Check::Constraint(c)) => format!(
                     "state {level} violates CONSTRAINT {c}, so TLC would not explore past it{at}"
                 ),
@@ -933,16 +1012,7 @@ fn diagnose_safety(
         TlcError::InitialProperty(p) | TlcError::Temporal(p) => {
             format!("TLC reports property {p}{at}")
         }
-        TlcError::Other(text) => format!("TLC: {}{at}", short_line(text)),
-    }
-}
-
-fn short_line(text: &str) -> String {
-    const MAX: usize = 300;
-    if text.chars().count() <= MAX {
-        text.to_string()
-    } else {
-        format!("{}...", text.chars().take(MAX).collect::<String>())
+        TlcError::Other(text) => format!("TLC: {}{at}", short(text, 300)),
     }
 }
 
@@ -954,15 +1024,37 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             lasso.property
         ));
     }
+    let info = spec_info(oracle, model, work)?;
+    check_variables(lasso.steps(), &info.variables)?;
     let steps: Vec<&Step> = lasso.steps().collect();
     let len = steps.len();
     let back = lasso.loop_back();
-    let defs = definitions(model.spec);
     let closing_label = match &lasso.closing {
         Closing::Named(label) => Some(label.as_str()),
         Closing::Stutter => None,
     };
-    let values = model_values(model.cfg, steps.iter().copied(), closing_label.as_slice());
+    let mut values = Values::default();
+    let states: Vec<Rendered> = steps
+        .iter()
+        .map(|s| render(&s.state, &mut values))
+        .collect();
+    // the action into state k + 1, then the closing step
+    let named: Vec<(usize, usize, &str)> = steps[1..]
+        .iter()
+        .enumerate()
+        .filter_map(|(k, s)| match &s.action {
+            Action::Named(l) => Some((k + 1, k + 2, l.as_str())),
+            Action::Initial => None,
+        })
+        .chain(closing_label.map(|l| (len, back, l)))
+        .collect();
+    let labels: Vec<String> = named
+        .iter()
+        .filter_map(|&(from, to, label)| {
+            label_expr(label, &info.arities, &mut values)
+                .map(|e| format!("(({COUNTER} = {from}) /\\ ({COUNTER}' = {to})) => ({e})"))
+        })
+        .collect();
     let first = &steps[0].state;
     let model_vars = var_tuple(first, false);
     let all_vars = var_tuple(first, true);
@@ -972,20 +1064,20 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     let _ = writeln!(
         module,
         "{MODULE}_Init == ({COUNTER} = 1) /\\ {}",
-        state_pred(first, false)
+        state_pred(&states[0], false)
     );
     let mut arms: Vec<String> = (1..len)
         .map(|k| {
             format!(
                 "(({COUNTER} = {k}) /\\ ({COUNTER}' = {}) /\\ {})",
                 k + 1,
-                state_pred(&steps[k].state, true)
+                state_pred(&states[k], true)
             )
         })
         .collect();
     arms.push(format!(
         "(({COUNTER} = {len}) /\\ ({COUNTER}' = {back}) /\\ {})",
-        state_pred(&steps[back - 1].state, true)
+        state_pred(&states[back - 1], true)
     ));
     let _ = writeln!(module, "{MODULE}_Next == {}", arms.join(" \\/ "));
     let _ = writeln!(
@@ -1000,10 +1092,24 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     };
     let holds = checks.add(format!("{MODULE}_Holds"), Check::Holds);
     let _ = writeln!(module, "{holds} == {behavior}");
+    // TLC checks safety on every state before it looks for a lasso
     let mut invariants = Vec::new();
     for (j, c) in model.cfg.constraints.iter().enumerate() {
         let name = checks.add(format!("{MODULE}_Con{j}"), Check::Constraint(c.clone()));
         let _ = writeln!(module, "{name} == {c}");
+        invariants.push(name);
+    }
+    for (j, inv) in model.cfg.invariants.iter().enumerate() {
+        let name = checks.add(format!("{MODULE}_Inv{j}"), Check::Invariant(inv.clone()));
+        let _ = writeln!(module, "{name} == {inv}");
+        invariants.push(name);
+    }
+    for (j, (prop, text)) in boxed_properties(model, &info).iter().enumerate() {
+        let name = checks.add(
+            format!("{MODULE}_Box{j}"),
+            Check::Invariant(prop.to_string()),
+        );
+        let _ = writeln!(module, "{name} == {text}");
         invariants.push(name);
     }
     let mut properties = vec![holds];
@@ -1016,21 +1122,6 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
         );
         properties.push(name);
     }
-    // the action into state k + 1, then the closing step
-    let named = steps[1..]
-        .iter()
-        .enumerate()
-        .filter_map(|(k, s)| match &s.action {
-            Action::Named(l) => Some((k + 1, k + 2, l.as_str())),
-            Action::Initial => None,
-        })
-        .chain(closing_label.map(|l| (len, back, l)));
-    let labels: Vec<String> = named
-        .filter_map(|(from, to, label)| {
-            label_expr(label, &defs)
-                .map(|e| format!("(({COUNTER} = {from}) /\\ ({COUNTER}' = {to})) => ({e})"))
-        })
-        .collect();
     let labelled = labels.len();
     let total = len - 1 + usize::from(closing_label.is_some());
     if !labels.is_empty() {
@@ -1051,11 +1142,8 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     let run = oracle.run(model, &work.join("lasso"), &module, &cfg)?;
 
     let at = location(&run);
-    let spec_name = match &model.cfg.behavior {
-        Behavior::Specification(s) => s.clone(),
-        Behavior::InitNext { init, next } => format!("{init} /\\ [][{next}]_vars"),
-    };
-    // the counter's last two values in TLC's error trace: the failing step
+    let spec_name = model.behavior_name();
+    // the counter's values in TLC's error trace; the last two are the failing step
     let counters: Vec<usize> = run
         .trace
         .iter()
@@ -1075,9 +1163,9 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     };
     match &run.error {
         TlcError::None if run.distinct == Some(len as u64) => Ok(format!(
-            "TLC confirms the lasso ({} stem + {} cycle states) is a fair behavior of {spec_name} that violates {}; {labelled}/{total} action names checked",
-            lasso.stem.len(),
-            lasso.cycle.len(),
+            "TLC confirms the lasso ({} + {}) is a fair behavior of {spec_name} that violates {}; {labelled}/{total} action names checked",
+            plural(lasso.stem.len(), "stem state", "stem states"),
+            plural(lasso.cycle.len(), "cycle state", "cycle states"),
             lasso.property
         )),
         TlcError::None => Err(format!(
@@ -1090,12 +1178,13 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
         TlcError::ActionProperty(name) => match checks.get(name) {
             Some(Check::Labels) => {
                 let to = counters.last().copied().unwrap_or(0);
-                let label =
-                    if counters.len() >= 2 && counters[counters.len() - 2] == len && to == back {
-                        closing_label.unwrap_or("?").to_string()
-                    } else {
-                        label_of(to)
-                    };
+                let closing =
+                    counters.len() >= 2 && counters[counters.len() - 2] == len && to == back;
+                let label = if closing {
+                    closing_label.unwrap_or("?").to_string()
+                } else {
+                    label_of(to)
+                };
                 Err(format!(
                     "{} is not the action {label} the lasso names{at}",
                     step()
@@ -1129,15 +1218,28 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             )),
             _ => Err(format!("TLC reports temporal property {name}{at}")),
         },
-        TlcError::Invariant(name) | TlcError::InvariantEval(name) => match checks.get(name) {
-            Some(Check::Constraint(c)) => Err(format!(
-                "lasso state {} violates CONSTRAINT {c}{at}",
+        TlcError::Invariant(name) | TlcError::InvariantEval(name) => {
+            let state = if run.level == 1 {
+                1
+            } else {
                 counters.last().copied().unwrap_or(0)
-            )),
-            _ => Err(format!("TLC reports invariant {name}{at}")),
-        },
+            };
+            let eval = matches!(run.error, TlcError::InvariantEval(_));
+            match checks.get(name) {
+                Some(Check::Constraint(c)) => {
+                    Err(format!("lasso state {state} violates CONSTRAINT {c}{at}"))
+                }
+                Some(Check::Invariant(inv)) if eval => Err(format!(
+                    "evaluating {inv} in lasso state {state} is an error, which TLC reports before any liveness violation{at}"
+                )),
+                Some(Check::Invariant(inv)) => Err(format!(
+                    "lasso state {state} violates {inv}, which TLC reports before any liveness violation{at}"
+                )),
+                _ => Err(format!("TLC reports invariant {name}{at}")),
+            }
+        }
         TlcError::Deadlock => Err(format!("TLC reports a deadlock in the lasso spec{at}")),
-        TlcError::Other(text) => Err(format!("TLC: {}{at}", short_line(text))),
+        TlcError::Other(text) => Err(format!("TLC: {}{at}", short(text, 300))),
     }
 }
 
@@ -1196,29 +1298,37 @@ mod tests {
     }
 
     #[test]
-    fn checks_labels_against_definitions() {
-        let defs = BTreeMap::from([("Send".to_string(), 2), ("Inc".to_string(), 0)]);
+    fn checks_labels_against_arities_and_binds_their_model_values() {
+        let arities = BTreeMap::from([("Send".to_string(), 2), ("Inc".to_string(), 0)]);
+        let mut values = Values::default();
         assert_eq!(
-            label_expr("Send(p1,0)", &defs).as_deref(),
-            Some("Send(p1,0)")
+            label_expr("Send(p1,0)", &arities, &mut values).as_deref(),
+            Some("Send(_TV_MV_p1,0)")
         );
         assert_eq!(
-            label_expr("Send(<<1, 2>>,{3, 4})", &defs).as_deref(),
+            label_expr("Send(<<1, 2>>,{3, 4})", &arities, &mut values).as_deref(),
             Some("Send(<<1, 2>>,{3, 4})")
         );
-        assert_eq!(label_expr("Send(p1)", &defs), None);
-        assert_eq!(label_expr("Inc", &defs).as_deref(), Some("Inc"));
-        assert_eq!(label_expr("Other", &defs), None);
-        assert_eq!(label_expr("Inc line 3", &defs), None);
+        assert_eq!(label_expr("Send(p1)", &arities, &mut values), None);
+        assert_eq!(
+            label_expr("Inc", &arities, &mut values).as_deref(),
+            Some("Inc")
+        );
+        assert_eq!(label_expr("Other", &arities, &mut values), None);
+        assert_eq!(label_expr("Inc line 3", &arities, &mut values), None);
+        assert_eq!(values.0.into_iter().collect::<Vec<_>>(), ["p1"]);
     }
 
     #[test]
-    fn finds_model_values_but_not_fields_strings_or_numbers() {
+    fn rewrites_model_values_but_not_fields_strings_keywords_or_numbers() {
+        let text = r#"[who |-> p1, n |-> 0, s |-> "q2 é", ok |-> TRUE] @@ (p3 :> {12, a_1, Nat})"#;
         let mut found = BTreeSet::new();
-        bare_identifiers(
-            r#"[who |-> p1, n |-> 0, s |-> "q2", ok |-> TRUE] @@ (p3 :> {12, a_1})"#,
-            &mut found,
-        );
+        bare_identifiers(text, &mut found);
         assert_eq!(found.into_iter().collect::<Vec<_>>(), ["a_1", "p1", "p3"]);
+        let mut values = Values::default();
+        assert_eq!(
+            values.rewrite(text),
+            r#"[who |-> _TV_MV_p1, n |-> 0, s |-> "q2 é", ok |-> TRUE] @@ (_TV_MV_p3 :> {12, _TV_MV_a_1, Nat})"#
+        );
     }
 }

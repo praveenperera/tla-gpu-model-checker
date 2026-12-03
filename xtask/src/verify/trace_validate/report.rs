@@ -239,6 +239,13 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
             }
             Closing::Stutter
         }
+        // a one-state cycle closes on its own state, which every `[A]_v` allows as a stutter,
+        // so a name on it could never be checked; warpspec prints such a cycle as stuttering
+        Some(name) if cycle_steps.len() == 1 => {
+            return Err(format!(
+                "a one-state cycle closes with {name}, not a stuttering step"
+            ));
+        }
         Some(name) => Closing::Named(name.to_string()),
         None => return Err("`back_to` names no action".into()),
     };

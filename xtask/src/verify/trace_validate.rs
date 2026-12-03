@@ -10,6 +10,7 @@
 pub mod cfg;
 pub mod oracle;
 pub mod report;
+pub mod spec;
 
 use std::fmt;
 use std::fs;
@@ -252,7 +253,7 @@ fn run_warpspec(ws: &Warpspec, case: &Case) -> Result<Value, String> {
     })
 }
 
-fn check_case(opts: &ValidateOpts, case: &Case) -> Row {
+fn check_case(opts: &ValidateOpts, index: usize, case: &Case) -> Row {
     let fail = |detail: String| Row {
         name: case.name.clone(),
         counterexample: "-".into(),
@@ -274,7 +275,10 @@ fn check_case(opts: &ValidateOpts, case: &Case) -> Row {
         },
         (None, None) => return fail("no report and no warpspec binary".into()),
     };
-    let work = opts.work.join(util::slug(&case.name));
+    // the index keeps apart cases whose names slug alike, such as `a-b.json` and `a_b.json`
+    let work = opts
+        .work
+        .join(format!("{index:04}-{}", util::slug(&case.name)));
     let mut row = validate_report(
         &opts.oracle,
         &case.spec,
@@ -299,8 +303,9 @@ pub fn validate_traces(opts: &ValidateOpts) -> Result<Vec<Row>> {
     let rows: Vec<Row> = pool.install(|| {
         opts.cases
             .par_iter()
-            .map(|case| {
-                let row = check_case(opts, case);
+            .enumerate()
+            .map(|(index, case)| {
+                let row = check_case(opts, index, case);
                 say(&row.line());
                 row
             })
