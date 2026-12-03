@@ -3,10 +3,31 @@ and counts in specs/regress/manifest.json, and says why each check that fell bac
 could not use the GPU
 
 Run from the checkout root: `python3 scripts/check_sweep.py WARPSPEC [FLAG...]`, where the
-flags go to every check, such as `--compact 2^20`. Exits 1 when any model disagrees with TLC
+flags go to every check, such as `--compact 2^20`. A failure matches only when warpspec
+reports the same kind of failure, on the same property or invariant when TLC names one. Exits
+1 when any model disagrees with TLC
 """
 import json, subprocess, sys
 from collections import Counter
+
+
+def agrees(tlc, code, v, st, m):
+    """Whether warpspec's report `v` (exit `code`, stats `st`) is TLC's result `tlc`"""
+    if tlc == "success":
+        return code == 0 and (st.get("distinct"), st.get("generated"), st.get("depth")) == (m["distinctStates"], m["totalStates"], m["stateDepth"])
+    kind, _, name = tlc.partition(": ")
+    if kind == "deadlock failure":
+        return v.get("result") == "deadlock"
+    if kind == "evaluation error":
+        # TLC's evaluation errors exit 75 or 76 or so; 1 is a check that never ran
+        err = v.get("error") or {}
+        return v.get("result") == "error" and code >= 10 and (not name or err.get("invariant") == name)
+    if kind in ("safety failure", "action property failure", "initial property failure", "liveness failure"):
+        viol = v.get("violation") or {}
+        return v.get("result") == "violation" and (not name or viol.get("property") == name)
+    raise SystemExit(f"unknown TLC result {tlc!r}")
+
+
 bin, extra = sys.argv[1], sys.argv[2:]
 rows, bad, kinds = [], [], Counter()
 for mod in json.load(open("specs/regress/manifest.json"))["modules"]:
@@ -23,10 +44,7 @@ for mod in json.load(open("specs/regress/manifest.json"))["modules"]:
             kinds[(off.get("outcome"), b["kind"])] += 1
         if backend == "cpu" and not off:
             kinds[("cpu", "no gpu_ineligible")] += 1
-        if m["result"] == "success":
-            ok = p.returncode == 0 and (st.get("distinct"), st.get("generated"), st.get("depth")) == (m["distinctStates"], m["totalStates"], m["stateDepth"])
-        else:
-            ok = p.returncode != 0
+        ok = agrees(m["result"], p.returncode, v, st, m)
         rows.append((m["path"], backend, p.returncode, ok))
         if not ok:
             bad.append((m["path"], m["result"], p.returncode, backend, json.dumps(v.get("error") or v.get("violation") or v.get("raw"))[:300]))

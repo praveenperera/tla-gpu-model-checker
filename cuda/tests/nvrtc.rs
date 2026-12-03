@@ -156,3 +156,20 @@ fn reports_the_log_when_the_model_does_not_compile() {
         Ok(_) => panic!("a model using an undefined name compiled"),
     }
 }
+
+#[test]
+fn compiles_a_64_bit_model_without_128_bit_integers() {
+    let Some(nvrtc) = nvrtc() else { return };
+    // the options on Windows, where NVRTC refuses --device-int128 for want of MSVC support
+    let opts: Vec<String> = options("sm_120")
+        .into_iter()
+        .filter(|o| o != "--device-int128")
+        .collect();
+    let compiled = nvrtc
+        .compile(&toy().source(), "toy.cu", &opts)
+        .unwrap_or_else(|e| panic!("{e}"));
+    let ptx = compiled.ptx.expect("PTX");
+    for k in KERNELS {
+        assert!(ptx.contains(&format!(".entry {k}(")), "no kernel {k}");
+    }
+}

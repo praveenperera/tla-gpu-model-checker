@@ -349,9 +349,9 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
         crate::metal::Stage::Done(v) => return Ok(v),
         crate::metal::Stage::Then(b) => b,
     };
-    let (backend, cuda_verdict) = match crate::cuda::stage(opts, &cu, report, backend, &cache)? {
+    let (backend, cuda_found) = match crate::cuda::stage(opts, &cu, report, backend, &cache)? {
         crate::cuda::Stage::Done(v) => return Ok(v),
-        crate::cuda::Stage::Then(b, v) => (b, v),
+        crate::cuda::Stage::Then(b, f) => (b, f),
     };
 
     // cuda-oxide's refusal of the kernels is the GPU's limit, so the CPU runner builds instead
@@ -393,7 +393,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
             gpu,
             progress: opts.progress,
         });
-        match (built, &cuda_verdict) {
+        match (built, &cuda_found) {
             (Ok(b), _) => break (b, key, model_dir),
             (Err(BuildError::Kernels(stop)), _) => {
                 let b = Blocker::new(
@@ -409,7 +409,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
                 describe(report, opts, &backend);
             }
             // the trace is extra: the GPU's verdict stands without it
-            (Err(BuildError::Other(e)), Some(v)) => {
+            (Err(BuildError::Other(e)), Some(found)) => {
                 note_to(
                     report,
                     opts,
@@ -417,7 +417,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
                         "no counterexample trace: the CPU runner that reconstructs it did not build: {e}"
                     ),
                 );
-                return Ok(v.clone());
+                return Ok(found.verdict.clone());
             }
             (Err(BuildError::Other(e)), None) => return Err(e),
         }
@@ -444,29 +444,43 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     report.trace = parsed.trace;
     report.lasso_trace = parsed.lasso_trace;
     report.trace_text = parsed.trace_text;
-    if let Some(mv) = cuda_verdict {
+    if let Some(found) = cuda_found {
         let gpu = Gpu::Cuda;
-        // both searches are exact, so they must stop on the same violation
-        if format!("{:?}", parsed.verdict) != format!("{mv:?}") {
-            return Err(Stop::new(
-                StopKind::Runner,
+        let same = |v: &Verdict| format!("{:?}", parsed.verdict) == format!("{v:?}");
+        // both searches are exact, so the CPU stops on the GPU's violation or, when the GPU's
+        // last level failed more than one way, on whichever of them TLC's order meets first
+        if same(&found.verdict) {
+            note_to(
+                report,
+                opts,
                 format!(
-                    "the {} and CPU searches disagree: {} found {mv:?}, the CPU {:?}",
-                    gpu.name(),
-                    gpu.name(),
-                    parsed.verdict
+                    "the {} search found the violation; the CPU runner reconstructed its trace",
+                    gpu.name()
                 ),
-            ));
+            );
+            return Ok(found.verdict);
         }
-        note_to(
-            report,
-            opts,
+        if found.level.iter().any(same) {
+            note_to(
+                report,
+                opts,
+                format!(
+                    "the {} search's last level failed more than one way; the CPU runner, in TLC's order, met this failure first and reconstructed its trace",
+                    gpu.name()
+                ),
+            );
+            return Ok(parsed.verdict);
+        }
+        return Err(Stop::new(
+            StopKind::Runner,
             format!(
-                "the {} search found the violation; the CPU runner reconstructed its trace",
-                gpu.name()
+                "the {} and CPU searches disagree: {} found {:?}, the CPU {:?}",
+                gpu.name(),
+                gpu.name(),
+                found.verdict,
+                parsed.verdict
             ),
-        );
-        return Ok(mv);
+        ));
     }
     report.timings.run_s = output.seconds;
     if let Some(stats) = parsed.verdict.stats() {

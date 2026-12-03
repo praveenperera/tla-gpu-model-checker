@@ -65,7 +65,7 @@ struct Args {
     emit_cuda: Option<PathBuf>,
     /// Write what keeps the model off the GPU here, as `{"blockers": [...]}` (warpspec-lir's
     /// `gpu::Blocker`s): PROPERTIES that need the liveness pass and, with --emit-msl or
-    /// --emit-cuda, what the lowering refused; an empty list when nothing does
+    /// --emit-cuda (not both), what the lowering refused; an empty list when nothing does
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
 }
@@ -2037,6 +2037,12 @@ fn main() -> Result<()> {
             .map(|p| ("--gpu-eligibility", p)),
     );
     distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], &outputs)?;
+    // the file lists one backend's blockers, so it cannot say which of two lowerings refused
+    if args.gpu_eligibility.is_some() && lowerings.len() > 1 {
+        bail!(
+            "--gpu-eligibility lists one backend's blockers; pass --emit-msl or --emit-cuda, not both"
+        );
+    }
     let (model, report) = generate(&args)?;
     let src = emit::file(&model, &report);
     // past this size rustc takes many minutes or more; the usual cause is a set operation
@@ -2061,7 +2067,8 @@ fn main() -> Result<()> {
         .out
         .file_stem()
         .map_or_else(|| "model".into(), |s| s.to_string_lossy());
-    let mut blockers = Vec::new();
+    // each lowering's own blockers; liveness keeps the model off every GPU backend
+    let mut refused: Vec<(Dialect, Vec<warpspec_lir::gpu::Blocker>)> = Vec::new();
     for (dialect, path) in &lowerings {
         // a model the lowering refuses still checks on the CPU, and the blockers say why
         match warpspec_lir::lower_model(&src, &name, *dialect) {
@@ -2078,6 +2085,7 @@ fn main() -> Result<()> {
                     Err(e) => meta["layout_error"] = e.into(),
                 }
                 std::fs::write(path.with_extension("json"), serde_json::to_string(&meta)?)?;
+                refused.push((*dialect, Vec::new()));
             }
             Err(b) => {
                 // a caller that loads the paths must not find an earlier model's code there
@@ -2089,24 +2097,25 @@ fn main() -> Result<()> {
                         _ => {}
                     }
                 }
-                blockers.extend(gpu::lowering(
-                    dialect.backend(),
-                    b,
-                    &model,
-                    spec_src.as_ref(),
-                ))
+                let bs = gpu::lowering(dialect.backend(), b, &model, spec_src.as_ref());
+                refused.push((*dialect, bs));
             }
         }
     }
-    blockers.extend(gpu::liveness(&model, spec_src.as_ref()));
+    let live = gpu::liveness(&model, spec_src.as_ref());
     match &args.gpu_eligibility {
-        Some(path) => std::fs::write(
-            path,
-            serde_json::to_string(&serde_json::json!({ "blockers": blockers }))?,
-        )?,
+        Some(path) => {
+            let mut blockers: Vec<&warpspec_lir::gpu::Blocker> =
+                refused.iter().flat_map(|(_, bs)| bs).collect();
+            blockers.extend(&live);
+            std::fs::write(
+                path,
+                serde_json::to_string(&serde_json::json!({ "blockers": blockers }))?,
+            )?
+        }
         None => {
-            for (dialect, _) in &lowerings {
-                for b in &blockers {
+            for (dialect, bs) in &refused {
+                for b in bs.iter().chain(&live) {
                     eprintln!(
                         "note: the {} backend cannot check this model: {b}; {}",
                         dialect.backend(),

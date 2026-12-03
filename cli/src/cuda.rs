@@ -18,7 +18,7 @@ use crate::backend::{Backend, CudaBuild, GpuToolchain};
 use crate::cache::Cache;
 use crate::check::{CheckOptions, describe, note_to};
 use crate::eligibility::{Gpu, off_gpu};
-use crate::outcome::{EvalError, Stop, StopKind, Verdict, parse_runner};
+use crate::outcome::{EvalError, Stop, StopKind, Verdict, level_failures, parse_runner};
 use crate::report::{CacheInfo, Draft};
 
 /// The table a search uses when `--slots` leaves it out, as the runner's default
@@ -30,9 +30,18 @@ const DEFAULT_FRONTIER: u64 = 1 << 24;
 pub enum Stage {
     /// The final verdict
     Done(Verdict),
-    /// Go on with this backend, the CPU after a search; with the search's verdict when it
-    /// found a violation whose counterexample trace the CPU runner reconstructs
-    Then(Backend, Option<Verdict>),
+    /// Go on with this backend, the CPU after a search; with what the search found when it
+    /// stopped on a violation whose counterexample trace the CPU runner reconstructs
+    Then(Backend, Option<Found>),
+}
+
+/// The failure the search stopped on, which the CPU runner traces
+pub struct Found {
+    /// The search's verdict
+    pub verdict: Verdict,
+    /// Every failure the search's last level raised (`outcome::level_failures`), its verdict
+    /// among them: the CPU, in TLC's order, may meet another of them first
+    pub level: Vec<Verdict>,
 }
 
 /// The lowered model the generator wrote to `cu`, with its metadata beside it as .json; the
@@ -186,7 +195,13 @@ pub fn stage(
             | Verdict::Error(EvalError::Invariant(_) | EvalError::EncodingOverflow(Some(_)))
     );
     Ok(if violation && !opts.no_trace {
-        Stage::Then(Backend::Cpu, Some(parsed.verdict))
+        Stage::Then(
+            Backend::Cpu,
+            Some(Found {
+                level: level_failures(&ran.stderr),
+                verdict: parsed.verdict,
+            }),
+        )
     } else {
         Stage::Done(parsed.verdict)
     })

@@ -11,6 +11,13 @@
 #define WS_CONST __device__ static const
 #endif
 
+// 128-bit integers exist on the host's GCC or Clang, and under NVRTC only with
+// --device-int128, which defines __CUDACC_RTC_INT128__ and which NVRTC refuses where the host
+// compiler lacks them (MSVC); there the lowering keeps every model to 64 bits
+#if defined(WS_HOST) || defined(__CUDACC_RTC_INT128__)
+#define WS_INT128 1
+#endif
+
 typedef signed char ws_i8;
 typedef short ws_i16;
 typedef int ws_i32;
@@ -19,8 +26,10 @@ typedef unsigned char ws_u8;
 typedef unsigned short ws_u16;
 typedef unsigned int ws_u32;
 typedef unsigned long long ws_u64;
+#ifdef WS_INT128
 typedef __int128 ws_i128;
 typedef unsigned __int128 ws_u128;
+#endif
 
 // a fixed-size array with value semantics, as Rust's [T; N]
 template <typename T, unsigned long long N> struct ws_array {
@@ -46,7 +55,9 @@ WS_WRAP(ws_i8, ws_u8)
 WS_WRAP(ws_i16, ws_u16)
 WS_WRAP(ws_i32, ws_u32)
 WS_WRAP(ws_i64, ws_u64)
+#ifdef WS_INT128
 WS_WRAP(ws_i128, ws_u128)
+#endif
 #undef WS_WRAP
 
 // shifts by an amount known only at run time mask it to the width, as Rust's release builds
@@ -64,12 +75,14 @@ WS_SHIFT(ws_i16, 16)
 WS_SHIFT(ws_i32, 32)
 WS_SHIFT(ws_i64, 64)
 #undef WS_SHIFT
+#ifdef WS_INT128
 WS_FN ws_u128 ws_shl(ws_u128 a, ws_u32 n) { return a << (n & 127u); }
 WS_FN ws_u128 ws_shr(ws_u128 a, ws_u32 n) { return a >> (n & 127u); }
 WS_FN ws_u128 ws_wshl(ws_u128 a, ws_u32 n) { return ws_shl(a, n); }
 WS_FN ws_i128 ws_shl(ws_i128 a, ws_u32 n) { return (ws_i128)((ws_u128)a << (n & 127u)); }
 WS_FN ws_i128 ws_shr(ws_i128 a, ws_u32 n) { return a >> (n & 127u); }
 WS_FN ws_i128 ws_wshl(ws_i128 a, ws_u32 n) { return ws_shl(a, n); }
+#endif
 
 // Euclidean division and remainder for a nonzero divisor, as Rust's div_euclid/rem_euclid
 template <typename T> WS_FN T ws_rem_euclid(T a, T b) {

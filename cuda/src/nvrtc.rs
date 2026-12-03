@@ -12,9 +12,9 @@
 //! assembled from, from the same `nvrtcCompileProgram`. Older NVRTCs are not known to return
 //! PTX for a real architecture, so [`Compiled`] keeps both optional and holds at least one
 
-use std::ffi::{CStr, CString, c_char, c_int, c_void};
+use std::ffi::{CStr, CString, OsString, c_char, c_int, c_void};
 use std::fmt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use libloading::{Library, Symbol};
 
@@ -78,13 +78,17 @@ pub struct Compiled {
     pub log: String,
 }
 
-/// The library names to try, newest first: an explicit WARPSPEC_NVRTC, then the CUDA
-/// install's own directories, then the loader's search path
+/// The libraries to try: an explicit WARPSPEC_NVRTC alone, else every version in the toolkit
+/// CUDA_HOME or CUDA_PATH names, newest first, before any other install, then each version in
+/// the default install and on the loader's search path
 fn candidates() -> Vec<PathBuf> {
-    let mut out = Vec::new();
-    if let Some(p) = std::env::var_os("WARPSPEC_NVRTC").filter(|p| !p.is_empty()) {
-        out.push(PathBuf::from(p));
-        return out;
+    candidates_in(|v| std::env::var_os(v))
+}
+
+fn candidates_in(env: impl Fn(&str) -> Option<OsString>) -> Vec<PathBuf> {
+    let var = |v: &str| env(v).filter(|p| !p.is_empty());
+    if let Some(p) = var("WARPSPEC_NVRTC") {
+        return vec![PathBuf::from(p)];
     }
     let names: &[&str] = if cfg!(windows) {
         &[
@@ -100,29 +104,37 @@ fn candidates() -> Vec<PathBuf> {
             "libnvrtc.so",
         ]
     };
-    let mut dirs = Vec::new();
-    for var in ["CUDA_HOME", "CUDA_PATH"] {
-        if let Some(home) = std::env::var_os(var).filter(|p| !p.is_empty()) {
+    let mut out = Vec::new();
+    // the toolkit the user picked comes first whatever its version, since a newer NVRTC
+    // elsewhere may have dropped the GPU's architecture
+    for v in ["CUDA_HOME", "CUDA_PATH"] {
+        if let Some(home) = var(v) {
             let home = PathBuf::from(home);
-            if cfg!(windows) {
+            let dirs = if cfg!(windows) {
                 // CUDA 13 keeps its DLLs in bin\x64, earlier toolkits in bin
-                dirs.push(home.join("bin").join("x64"));
-                dirs.push(home.join("bin"));
+                vec![home.join("bin").join("x64"), home.join("bin")]
             } else {
-                dirs.push(home.join("lib64"));
-                dirs.push(home.join("targets/x86_64-linux/lib"));
-                dirs.push(home.join("targets/sbsa-linux/lib"));
+                vec![
+                    home.join("lib64"),
+                    home.join("targets/x86_64-linux/lib"),
+                    home.join("targets/sbsa-linux/lib"),
+                ]
+            };
+            for d in dirs {
+                out.extend(names.iter().map(|n| d.join(n)));
             }
         }
     }
-    if !cfg!(windows) {
-        dirs.push(PathBuf::from("/usr/local/cuda/lib64"));
-        dirs.push(PathBuf::from("/usr/local/cuda/targets/x86_64-linux/lib"));
-    }
+    let defaults: &[&str] = if cfg!(windows) {
+        &[]
+    } else {
+        &[
+            "/usr/local/cuda/lib64",
+            "/usr/local/cuda/targets/x86_64-linux/lib",
+        ]
+    };
     for name in names {
-        for d in &dirs {
-            out.push(d.join(name));
-        }
+        out.extend(defaults.iter().map(|d| Path::new(d).join(name)));
         out.push(PathBuf::from(name));
     }
     out
@@ -306,5 +318,28 @@ impl Nvrtc {
         // SAFETY: prog came from nvrtcCreateProgram and is destroyed once
         unsafe { destroy(&mut prog) };
         result
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_chosen_toolkit_comes_before_newer_installs() {
+        let env = |v: &str| (v == "CUDA_HOME").then(|| OsString::from("/opt/cuda-12"));
+        let c = candidates_in(env);
+        let at = |p: &str| c.iter().position(|x| x == Path::new(p));
+        if cfg!(windows) {
+            assert_eq!(c[0], Path::new("/opt/cuda-12/bin/x64/nvrtc64_130_0.dll"));
+        } else {
+            let chosen = at("/opt/cuda-12/lib64/libnvrtc.so.12").unwrap();
+            let newer = at("/usr/local/cuda/lib64/libnvrtc.so.13").unwrap();
+            assert!(chosen < newer, "{c:?}");
+            assert_eq!(c[0], Path::new("/opt/cuda-12/lib64/libnvrtc.so.13"));
+        }
+        let only =
+            candidates_in(|v| (v == "WARPSPEC_NVRTC").then(|| OsString::from("/x/nvrtc.so")));
+        assert_eq!(only, vec![PathBuf::from("/x/nvrtc.so")]);
     }
 }
