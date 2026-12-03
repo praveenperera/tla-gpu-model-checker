@@ -8,7 +8,7 @@ use std::time::Instant;
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, Resume, Store, decode, par_sort, search};
+use super::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Handed, Misses, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
 use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, first_failure, par_over, peak_rss, summary};
@@ -51,7 +51,7 @@ struct Fresh {
     inv: u32,
 }
 
-impl<P: Spec> Engine<P> for Cpu<P> {
+impl<P: Spec> Engine for Cpu<P> {
     fn chunk(&self) -> usize {
         self.chunk
     }
@@ -77,7 +77,7 @@ impl<P: Spec> Engine<P> for Cpu<P> {
                 self.threads,
                 || LevelSink::<P>::bounded(level, probes),
                 |sink, s| {
-                    if P::successors(s, inline, sink) == 0 && P::CHECK_DEADLOCK {
+                    if P::successors(s, inline, sink) == 0 && P::meta().check_deadlock {
                         sink.err |= ERR_DEADLOCK;
                     }
                 },
@@ -168,7 +168,7 @@ fn floor_pow2(n: u64, lo: u64) -> u64 {
 /// `a.ram / 4` before they go to files under `a.dir`. The table and the frontier filled the
 /// budget, so while the keys move the runs in memory come on top of it `start` is when the search began, and
 /// `extra` its summary's extra fields so far
-pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Resume<P>, a: &Auto, start: Instant, mut extra: Value) -> Result<Value> {
+pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Handed<P>, a: &Auto, start: Instant, mut extra: Value) -> Result<Value> {
     let cfg = Config { dir: a.dir.clone(), ram: a.ram / 4 };
     let mut store = Store::new(&cfg, threads)?;
     // each slot holds its key at most once, so the pieces need no dedup, and runs that share
@@ -200,7 +200,7 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: R
     extra["auto"]["table_to_runs_s"] = json!(runs_s);
     extra["compact"] = json!({"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()});
     extra["spill"] = spill;
-    extra["rss_peak"] = json!(peak_rss());
+    extra["peak_rss"] = json!(peak_rss());
     Ok(summary::<P>("cpu", &tot, secs, extra))
 }
 

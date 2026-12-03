@@ -64,7 +64,7 @@ fn small_models_keep_the_first_table() {
     // an 8 MiB table, not the 1 GiB a fixed default would touch a page of per state
     // peak RSS comes from /proc, so other systems report none
     if cfg!(target_os = "linux") {
-        let rss = x["rss_peak"].as_u64().expect("rss_peak on Linux");
+        let rss = x["peak_rss"].as_u64().expect("peak_rss on Linux");
         assert!(rss < 64 << 20, "peak RSS {rss}");
     }
 }

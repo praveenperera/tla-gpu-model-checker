@@ -263,6 +263,11 @@ fn unsupported_construct_exits_1_with_the_generators_reason() {
 
 #[test]
 fn missing_gpu_gives_a_setup_hint() {
+    let gpu = if cfg!(all(target_os = "macos", feature = "metal")) {
+        "metal"
+    } else {
+        "cuda"
+    };
     let out = warpspec(&["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"])
         .env("WARPSPEC_NO_GPU", "1")
         .output()
@@ -270,16 +275,351 @@ fn missing_gpu_gives_a_setup_hint() {
     assert_eq!(out.status.code(), Some(1));
     let v = json(&out);
     assert_eq!(v["error"]["kind"], "gpu_unavailable");
-    // a Metal build's GPU needs nothing to install, so its hint is the CPU
-    let hint = if cfg!(all(target_os = "macos", feature = "metal")) {
-        "pass --cpu"
-    } else {
-        "cargo xtask build install-oxide"
-    };
-    assert!(
-        v["error"]["hint"].as_str().expect("hint").contains(hint),
+    assert_eq!(
+        v["error"]["hint"],
+        "unset WARPSPEC_NO_GPU (it keeps every check off the GPU), or rerun with --cpu",
         "{v}"
     );
+    let off = &v["gpu_ineligible"];
+    assert_eq!(off["backend"], gpu, "{v}");
+    assert_eq!(off["outcome"], "refused", "{v}");
+    assert_eq!(off["blockers"][0]["kind"], "device", "{v}");
+    assert_eq!(off["blockers"][0]["subject"]["kind"], "env", "{v}");
+    assert_eq!(
+        off["blockers"][0]["subject"]["name"], "WARPSPEC_NO_GPU",
+        "{v}"
+    );
+
+    // the default backend checks on the CPU instead, and says why
+    let out = warpspec(&["check", "cli/tests/specs/Jugs.tla", "--json", "--no-trace"])
+        .env("WARPSPEC_NO_GPU", "1")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(12));
+    let v = json(&out);
+    assert_eq!(v["backend"], "cpu");
+    assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+    assert!(
+        v["notes"]
+            .as_array()
+            .expect("notes")
+            .iter()
+            .any(|n| n == "checking on the CPU (--cpu skips this probe): WARPSPEC_NO_GPU is set"),
+        "{v}"
+    );
+}
+
+/// A one-word model whose sequence of a one-value type may grow past the 65,536 elements the
+/// trace decoder takes, so Metal searches it but cannot decode its states; it reaches
+/// `<<0, 0>>`, which violates Inv
+fn long_seq_spec(dir: &Path) -> PathBuf {
+    std::fs::write(
+        dir.join("LongSeq.tla"),
+        "---- MODULE LongSeq ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nTypeOK == x \\in Seq({0}) /\\ Len(x) <= 65537\nInit == x = <<>>\nNext == Len(x) < 65537 /\\ x' = Append(x, 0)\nInv == x /= <<0, 0>>\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        dir.join("LongSeq.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write cfg");
+    dir.join("LongSeq.tla")
+}
+
+/// WARPSPEC_CUDA_BACKEND picks how CUDA kernels compile, and a value that names neither way
+/// stops `--gpu` with the variable named
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn cuda_backend_names_a_compiler() {
+    let out = warpspec(&["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"])
+        .env("WARPSPEC_CUDA_BACKEND", "clang")
+        .env("WARPSPEC_ARCH", "sm_120")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let b = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(b["kind"], "device", "{v}");
+    assert_eq!(b["subject"]["name"], "WARPSPEC_CUDA_BACKEND", "{v}");
+    assert_eq!(
+        b["reason"], "WARPSPEC_CUDA_BACKEND=clang is neither nvrtc nor oxide",
+        "{v}"
+    );
+}
+
+/// `--build-only` for an arch, on a machine with NVRTC and no GPU: the model compiles in this
+/// process, with no runner built, and a second check of it loads the kernels from the cache
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_builds_kernels_ahead_without_a_gpu() {
+    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("skipped: no NVRTC on this machine ({e})");
+            return;
+        }
+    };
+    // the newest target this NVRTC has, so the test runs with whichever toolkit is installed
+    let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
+    let arch = format!("sm_{}", archs.last().expect("a target"));
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let build = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "cli/tests/specs/Jugs.tla",
+                "--gpu",
+                "--build-only",
+                "--json",
+            ])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_ARCH", &arch)
+            .env_remove("WARPSPEC_CUDA_BACKEND")
+            .env_remove("WARPSPEC_NO_GPU")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        json(&out)
+    };
+    let cold = build();
+    assert_eq!(cold["result"], "built", "{cold}");
+    assert_eq!(cold["backend"], "gpu", "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    let key = cold["cache"]["key"].as_str().expect("a cache key");
+    let kernels = cache.path().join("cuda");
+    assert_eq!(
+        Path::new(cold["cache"]["dir"].as_str().expect("a dir")),
+        kernels
+    );
+    let cubin = std::fs::read(kernels.join(format!("{key}.cubin"))).expect("the CUBIN");
+    assert_eq!(&cubin[..4], b"\x7fELF");
+    let ptx = std::fs::read_to_string(kernels.join(format!("{key}.ptx"))).expect("the PTX");
+    for k in [
+        "ws_seed",
+        "ws_expand",
+        "ws_filter",
+        "ws_vinsert",
+        "ws_fingerprints",
+    ] {
+        assert!(
+            ptx.contains(&format!(".entry {k}(")),
+            "{k} is missing from the PTX"
+        );
+    }
+    // nothing of the per-spec runner: no model directory and no cargo target
+    assert!(!cache.path().join("models").exists());
+    assert!(!cache.path().join("target").exists());
+
+    let warm = build();
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(warm["cache"]["key"], key, "{warm}");
+}
+
+/// A target the installed NVRTC does not compile for stops `--gpu` with the toolkit and the
+/// targets it has named, not as a fault in the model's lowering
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_names_a_target_it_does_not_support() {
+    if let Err(e) = warpspec_cuda::nvrtc::Nvrtc::load() {
+        eprintln!("skipped: no NVRTC on this machine ({e})");
+        return;
+    }
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "cli/tests/specs/Jugs.tla",
+            "--gpu",
+            "--build-only",
+            "--json",
+        ])
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_ARCH", "sm_10")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU")
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let b = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(b["kind"], "device", "{v}");
+    assert_eq!(b["subject"]["name"], "WARPSPEC_ARCH", "{v}");
+    let reason = b["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("does not compile for sm_10; it supports sm_"),
+        "{v}"
+    );
+}
+
+/// The generator's `--gpu-eligibility`: what keeps a model off the GPU, named and placed in
+/// the spec, with how to make it GPU-eligible
+#[test]
+fn generator_names_what_keeps_a_model_off_the_gpu() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let generate = |spec: &str, cfg: &str, extra: &[&str]| -> Value {
+        let gpu = dir.path().join("gpu.json");
+        let status = Command::new(generator())
+            .arg(repo().join(spec))
+            .arg(repo().join(cfg))
+            .arg(dir.path().join("model.rs"))
+            .arg("--gpu-eligibility")
+            .arg(&gpu)
+            .args(extra)
+            .output()
+            .expect("run tla-gpu-gen");
+        assert!(
+            status.status.success(),
+            "{spec}: {}",
+            String::from_utf8_lossy(&status.stderr)
+        );
+        serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json")).expect("JSON")
+    };
+    let msl = dir.path().join("model.metal");
+    let meta = msl.with_extension("json");
+    let msl = msl.to_str().expect("utf-8 path");
+
+    // a model Metal holds leaves its MSL, for the next model to replace or remove
+    generate(
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        &["--skip-liveness", "--emit-msl", msl],
+    );
+    assert!(Path::new(msl).exists() && meta.exists());
+
+    // box's 15 records take 124 bits, which Metal's 64-bit integers cannot hold
+    let v = generate(
+        "specs/regress/VariantMsgs.tla",
+        "specs/regress/VariantMsgsTrace.cfg",
+        &["--emit-msl", msl],
+    );
+    let b = &v["blockers"][0];
+    assert_eq!(v["blockers"].as_array().map(Vec::len), Some(1), "{v}");
+    assert_eq!(
+        (&b["kind"], &b["bits"], &b["limit"]),
+        (&"wide_integer".into(), &124.into(), &64.into()),
+        "{v}"
+    );
+    assert_eq!(b["subject"]["kind"], "variable");
+    assert_eq!(b["subject"]["name"], "box");
+    assert_eq!(
+        (&b["location"]["line"], &b["location"]["column"]),
+        (&6.into(), &11.into())
+    );
+    assert!(
+        b["hint"]
+            .as_str()
+            .expect("hint")
+            .contains("`Len(box) <= 7`"),
+        "{v}"
+    );
+    assert!(
+        !Path::new(msl).exists() && !meta.exists(),
+        "no MSL, not even the last model's, for a model Metal cannot hold"
+    );
+
+    // the eligibility file may not take the MSL metadata's place
+    let out = Command::new(generator())
+        .arg(repo().join("specs/regress/LiveCounter.tla"))
+        .arg(repo().join("specs/regress/LiveCounter.cfg"))
+        .arg(dir.path().join("model.rs"))
+        .args(["--emit-msl", msl, "--gpu-eligibility"])
+        .arg(&meta)
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is the same file as --emit-msl's metadata"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // a layout the trace decoder refuses costs only the GPU trace, so Metal still searches
+    let specs = tempfile::tempdir().expect("temp dir");
+    let long = long_seq_spec(specs.path());
+    let long = long.to_str().expect("utf-8 temp dir");
+    let v = generate(long, &long.replace(".tla", ".cfg"), &["--emit-msl", msl]);
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+    let m: Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta).expect("metadata")).expect("JSON");
+    assert!(Path::new(msl).exists() && m["layout"].is_null(), "{m}");
+    assert_eq!(
+        m["layout_error"],
+        "variable x: a sequence of up to 65537 elements, past the 65536 a state can hold",
+        "{m}"
+    );
+
+    // the CUDA lowering holds 128 bits, so without --emit-msl nothing keeps it off the GPU
+    let v = generate(
+        "specs/regress/VariantMsgs.tla",
+        "specs/regress/VariantMsgsTrace.cfg",
+        &[],
+    );
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+
+    // each liveness PROPERTY, at its definition; --skip-liveness leaves none
+    let v = generate(
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        &[],
+    );
+    let names: Vec<(&str, u64)> = v["blockers"]
+        .as_array()
+        .expect("blockers")
+        .iter()
+        .map(|b| {
+            assert_eq!(b["kind"], "liveness", "{v}");
+            assert_eq!(b["subject"]["kind"], "property", "{v}");
+            (
+                b["subject"]["name"].as_str().expect("name"),
+                b["location"]["line"].as_u64().expect("line"),
+            )
+        })
+        .collect();
+    assert_eq!(
+        names,
+        [
+            ("ReachesN", 16),
+            ("InfOftenZero", 17),
+            ("ZeroLeadsToN", 18),
+            ("Steps", 19)
+        ]
+    );
+    let v = generate(
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        &["--skip-liveness"],
+    );
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+
+    // a PROPERTY that folds to TRUE leaves the liveness pass nothing to check
+    let spec = dir.path().join("Toggle.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Toggle ----\nVARIABLE b\nInit == b = FALSE\nNext == b' = ~b\n\
+         Spec == Init /\\ [][Next]_b\nTrivial == <>TRUE\n====\n",
+    )
+    .expect("write Toggle.tla");
+    let cfg = dir.path().join("Toggle.cfg");
+    std::fs::write(&cfg, "SPECIFICATION Spec\nPROPERTY Trivial\n").expect("write Toggle.cfg");
+    let v = generate(
+        spec.to_str().expect("utf-8 path"),
+        cfg.to_str().expect("utf-8 path"),
+        &[],
+    );
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
 }
 
 /// The Metal backend: the model lowered to MSL and searched in-process, with no runner build
@@ -309,6 +649,58 @@ mod metal {
     }
 
     #[test]
+    fn compact_and_spill_on_metal_keep_tlc_counts() {
+        // 1,024 buckets hold about 8,000 states, so EWD998 N = 3 flushes the compact set into
+        // runs many times, and 64 KiB of host memory sends most runs and chunks to files
+        let dir = target().join("spill-cli-metal");
+        std::fs::create_dir_all(&dir).expect("spill dir");
+        let out = run(&[
+            "check",
+            "specs/ewd998/EWD998.tla",
+            "specs/ewd998/EWD998_N3_safety.cfg",
+            "--gpu",
+            "--compact",
+            "1024",
+            "--frontier",
+            "2^12",
+            "--spill",
+            dir.to_str().expect("utf-8"),
+            "--spill-ram",
+            "64K",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(counts(&v), (1_520_618, 11_238_019, 59));
+        let spill = &v["runner"]["extra"]["spill"];
+        assert!(spill["flushes"].as_u64().expect("flushes") > 100, "{v}");
+        assert!(spill["file_runs"].as_u64().expect("file runs") > 0, "{v}");
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+
+        // without --spill a set too small for the model stops as a capacity error
+        let full = run(&[
+            "check",
+            "specs/ewd998/EWD998.tla",
+            "specs/ewd998/EWD998_N3_safety.cfg",
+            "--gpu",
+            "--compact",
+            "2^14",
+            "--json",
+        ]);
+        let v = json(&full);
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["error"]["kind"], "capacity", "{v}");
+        assert!(
+            v["error"]["hint"]
+                .as_str()
+                .expect("hint")
+                .contains("--compact"),
+            "{v}"
+        );
+    }
+
+    #[test]
     fn symmetry_on_metal_keeps_the_orbit_member_init_lists_first() {
         // which member of an orbit is expanded sets the generated count, and parallel seeding
         // raced for it, so one run in a few could pass by luck
@@ -322,7 +714,7 @@ mod metal {
     }
 
     #[test]
-    fn violation_on_metal_names_the_invariant_with_the_cpu_trace() {
+    fn violation_on_metal_names_the_invariant_with_its_gpu_trace() {
         let out = run(&["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"]);
         assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
         let v = json(&out);
@@ -331,12 +723,8 @@ mod metal {
         let steps = v["trace"].as_array().expect("trace array");
         assert_eq!(steps.len(), 7, "{v}");
         assert_eq!(steps[6]["vars"]["big"], 4, "{v}");
-        assert!(
-            v["notes"].as_array().expect("notes").iter().any(|n| n
-                .as_str()
-                .is_some_and(|n| n.contains("reconstructed its trace"))),
-            "{v}"
-        );
+        // no runner was built to trace it
+        assert!(v["cache"].is_null(), "{v}");
 
         let bare = run(&[
             "check",
@@ -349,6 +737,329 @@ mod metal {
         let v = json(&bare);
         assert_eq!(v["violation"]["property"], "NotSolved");
         assert!(v["trace"].is_null(), "{v}");
+    }
+
+    /// A directory whose `cargo`, `rustc` and `rustup` log their arguments to `calls` and fail
+    fn failing_toolchain(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let calls = dir.join("calls");
+        for tool in ["cargo", "rustc", "rustup"] {
+            let shim = dir.join(tool);
+            std::fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\necho \"{tool} $*\" >> '{}'\nexit 1\n",
+                    calls.display()
+                ),
+            )
+            .expect("write shim");
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+                .expect("make shim executable");
+        }
+        calls
+    }
+
+    /// `warpspec check --gpu` where the only `cargo` and `rustc` on PATH fail
+    fn run_without_rust(dir: &Path, args: &[&str]) -> Output {
+        // build the generator first, since that cargo belongs to the test, not to warpspec
+        let generator = generator();
+        let mut cmd = warpspec(args);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("WARPSPEC_GEN", generator)
+            .env("CARGO", dir.join("cargo"))
+            .env("RUSTC", dir.join("rustc"))
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTUP_TOOLCHAIN");
+        cmd.output().expect("run warpspec")
+    }
+
+    /// The trace in a human report: from its `Error:` line up to the times
+    fn trace_text(o: &Output) -> String {
+        let out = stdout(o);
+        let start = out
+            .find("Error: ")
+            .unwrap_or_else(|| panic!("no trace in {out}"));
+        let end = out.find("Times: ").unwrap_or(out.len());
+        out[start..end].to_string()
+    }
+
+    #[test]
+    fn metal_traces_need_no_rust_toolchain() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let calls = failing_toolchain(dir.path());
+
+        // a violation with sets, sequences, records, functions and model values, as TLC prints it
+        let rich = run_without_rust(
+            dir.path(),
+            &["check", "specs/regress/TraceRich.tla", "--gpu"],
+        );
+        assert_eq!(rich.status.code(), Some(12), "{}", stdout(&rich));
+        assert!(stdout(&rich).contains("(Metal)"), "{}", stdout(&rich));
+        assert_eq!(
+            trace_text(&rich),
+            r#"Error: Invariant Safe is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ pc = (p1 :> "idle" @@ p2 :> "idle" @@ p3 :> "idle")
+/\ queue = <<>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<FALSE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 2: <Enqueue(p1)>
+/\ pc = (p1 :> "wait" @@ p2 :> "idle" @@ p3 :> "idle")
+/\ queue = <<p1>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 3: <Enqueue(p2)>
+/\ pc = (p1 :> "wait" @@ p2 :> "wait" @@ p3 :> "idle")
+/\ queue = <<p1, p2>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 4: <Enqueue(p3)>
+/\ pc = (p1 :> "wait" @@ p2 :> "wait" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 5: <Send(p1,0)>
+/\ pc = (p1 :> "done" @@ p2 :> "wait" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {[from |-> p1, val |-> 0]}
+/\ info = [count |-> 1, last |-> p1, ok |-> TRUE]
+/\ seen = <<TRUE, TRUE>>
+/\ pair = <<0, "x">>
+/\ trail = <<[n |-> 0, who |-> p1]>>
+/\ hist = (p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})
+
+State 6: <Send(p2,0)>
+/\ pc = (p1 :> "done" @@ p2 :> "done" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {[from |-> p1, val |-> 0], [from |-> p2, val |-> 1]}
+/\ info = [count |-> 2, last |-> p2, ok |-> TRUE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<[n |-> 0, who |-> p1], [n |-> 0, who |-> p2]>>
+/\ hist = (p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})
+"#
+        );
+
+        let dead = run_without_rust(
+            dir.path(),
+            &[
+                "check",
+                "specs/regress/TraceDeadlock.tla",
+                "--gpu",
+                "--json",
+            ],
+        );
+        assert_eq!(dead.status.code(), Some(11), "{}", stdout(&dead));
+        let v = json(&dead);
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["result"], "deadlock");
+        assert!(v["cache"].is_null(), "{v}");
+        assert_eq!(
+            v["trace"],
+            serde_json::json!([
+                {"action": "Initial predicate", "state": 1,
+                 "tla": {"owner": "[a |-> None, b |-> None]", "pc": "(P :> 0 @@ Q :> 0)"},
+                 "vars": {"owner": {"a": "None", "b": "None"}, "pc": {"P": 0, "Q": 0}}},
+                {"action": "Acquire(P)", "slot": 1, "state": 2,
+                 "tla": {"owner": "[a |-> P, b |-> None]", "pc": "(P :> 1 @@ Q :> 0)"},
+                 "vars": {"owner": {"a": "P", "b": "None"}, "pc": {"P": 1, "Q": 0}}},
+                {"action": "Acquire(Q)", "slot": 4, "state": 3,
+                 "tla": {"owner": "[a |-> P, b |-> Q]", "pc": "(P :> 1 @@ Q :> 1)"},
+                 "vars": {"owner": {"a": "P", "b": "Q"}, "pc": {"P": 1, "Q": 1}}}
+            ]),
+            "{v}"
+        );
+
+        // an error evaluating an invariant, on a lone variable
+        let eval = run_without_rust(
+            dir.path(),
+            &[
+                "check",
+                "specs/regress/ChooseNone.tla",
+                "specs/regress/ChooseNoneInv.cfg",
+                "--gpu",
+            ],
+        );
+        assert_eq!(eval.status.code(), Some(76), "{}", stdout(&eval));
+        assert_eq!(
+            trace_text(&eval),
+            "Error: Evaluating invariant InvNone failed.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\nhint: TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain\n"
+        );
+
+        let logged = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            logged.is_empty(),
+            "warpspec ran the Rust toolchain:\n{logged}"
+        );
+    }
+
+    #[test]
+    fn gpu_trace_limit_counts_every_copy_of_a_successor() {
+        // TLC counts x' = 1 once for each i, so the level holds three successors before
+        // they are deduplicated, and the CPU runner needs a limit of 3 to keep them
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("Repeats.tla"),
+            "---- MODULE Repeats ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (\\E i \\in 1..3 : i > x) /\\ x' = 1\nInv == x = 0\n====\n",
+        )
+        .expect("write spec");
+        std::fs::write(
+            dir.path().join("Repeats.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write cfg");
+        let spec = dir.path().join("Repeats.tla");
+        let spec = spec.to_str().expect("utf-8 temp dir");
+
+        let short = run(&["check", spec, "--gpu", "--json", "--trace-limit", "2"]);
+        assert_eq!(short.status.code(), Some(12), "{}", stdout(&short));
+        let v = json(&short);
+        assert_eq!(v["backend"], "metal");
+        assert!(v["trace"].is_null(), "{v}");
+        assert!(
+            v["notes"].as_array().expect("notes").contains(&Value::from(
+                "no counterexample trace: the trace search passed --trace-limit (2 states); rerun with a higher --trace-limit, which bounds the states the trace search keeps"
+            )),
+            "{v}"
+        );
+
+        let enough = run(&["check", spec, "--gpu", "--json", "--trace-limit", "3"]);
+        assert_eq!(enough.status.code(), Some(12), "{}", stdout(&enough));
+        let v = json(&enough);
+        let steps = v["trace"].as_array().expect("trace");
+        assert_eq!(steps.len(), 2, "{v}");
+        assert_eq!(steps[1]["vars"]["x"], 1, "{v}");
+    }
+
+    #[test]
+    fn a_layout_the_gpu_cannot_decode_still_checks_on_metal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = long_seq_spec(dir.path());
+        let spec = spec.to_str().expect("utf-8 temp dir");
+        let note = "no counterexample trace: the GPU cannot decode this model's states (variable x: a sequence of up to 65537 elements, past the 65536 a state can hold); rerun with --cpu for the CPU runner's trace";
+
+        let traced = run(&["check", spec, "--gpu", "--json"]);
+        assert_eq!(traced.status.code(), Some(12), "{}", stdout(&traced));
+        let v = json(&traced);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert!(v["trace"].is_null(), "{v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .expect("notes")
+                .contains(&Value::from(note)),
+            "{v}"
+        );
+
+        let untraced = run(&["check", spec, "--gpu", "--json", "--no-trace"]);
+        assert_eq!(untraced.status.code(), Some(12), "{}", stdout(&untraced));
+        let v = json(&untraced);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert!(
+            !v["notes"].as_array().into_iter().flatten().any(|n| n
+                .as_str()
+                .is_some_and(|n| n.starts_with("no counterexample trace"))),
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn full_compact_set_on_metal_still_reports_the_violation() {
+        // without the invariant the same search fills its set in the initial level
+        let spec = "cli/tests/specs/CompactFull.tla";
+        let sized = ["--gpu", "--compact", "16", "--frontier", "2^16", "--json"];
+        let mut args = vec!["check", spec, "cli/tests/specs/CompactFullNoInv.cfg"];
+        args.extend(sized);
+        let v = json(&run(&args));
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["error"]["kind"], "capacity", "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .expect("message")
+                .contains("compact set full at depth 0"),
+            "{v}"
+        );
+
+        // with it, the violation in that level, seeded after the set filled, comes first, as
+        // the plain search reports it
+        let mut args = vec!["check", spec, "cli/tests/specs/CompactFull.cfg"];
+        args.extend(sized);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["violation"]["property"], "Small", "{v}");
+    }
+
+    #[test]
+    fn spilled_violation_on_metal_has_its_gpu_trace() {
+        // the walk fills a 16-bucket compact set long before the violation, so the search
+        // reaches it only by spilling, and the GPU traces it all the same
+        let dir = target().join("spill-cli-metal-trace");
+        std::fs::create_dir_all(&dir).expect("spill dir");
+        let spec = "cli/tests/specs/SpillTrace.tla";
+        let spilled = ["--spill", dir.to_str().expect("utf-8"), "--spill-ram", "0"];
+        let mut args = vec![
+            "check",
+            spec,
+            "--gpu",
+            "--compact",
+            "16",
+            "--frontier",
+            "64",
+        ];
+        args.extend(spilled);
+        args.push("--json");
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["violation"]["property"], "NotFar", "{v}");
+        let steps = v["trace"].as_array().expect("trace array");
+        assert_eq!(steps.len(), 121, "{v}");
+        assert_eq!(steps[0]["vars"]["x"], 0, "{v}");
+        assert_eq!(steps[120]["vars"]["x"], 60, "{v}");
+        assert_eq!(steps[120]["vars"]["y"], 60, "{v}");
+        assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+
+        // the same set without --spill fills before the violation's level
+        let full = run(&[
+            "check",
+            spec,
+            "--gpu",
+            "--compact",
+            "16",
+            "--frontier",
+            "64",
+            "--json",
+        ]);
+        let v = json(&full);
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["error"]["kind"], "capacity", "{v}");
     }
 
     #[test]
@@ -386,13 +1097,93 @@ mod metal {
         ]);
         assert_eq!(gpu.status.code(), Some(1), "{}", stdout(&gpu));
         let v = json(&gpu);
-        assert!(
-            v["error"]["hint"]
-                .as_str()
-                .expect("hint")
-                .contains("--skip-liveness"),
+        assert_eq!(v["error"]["kind"], "usage", "{v}");
+        assert_eq!(
+            v["error"]["hint"],
+            "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked, or rerun with --cpu",
             "{v}"
         );
+        let b = &v["gpu_ineligible"]["blockers"][0];
+        assert_eq!(b["kind"], "liveness", "{v}");
+        assert_eq!(b["subject"]["name"], "ReachesN", "{v}");
+        assert_eq!(b["location"]["line"], 16, "{v}");
+    }
+
+    #[test]
+    fn a_wide_sequence_names_its_variable_and_the_bound_that_fits() {
+        let auto = run(&[
+            "check",
+            "specs/regress/VariantMsgs.tla",
+            "specs/regress/VariantMsgsTrace.cfg",
+            "--json",
+            "--no-trace",
+        ]);
+        let v = json(&auto);
+        assert_eq!(v["backend"], "cpu", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["kind"], "wide_integer",
+            "{v}"
+        );
+
+        let gpu = run(&[
+            "check",
+            "specs/regress/VariantMsgs.tla",
+            "specs/regress/VariantMsgsTrace.cfg",
+            "--gpu",
+            "--json",
+        ]);
+        assert_eq!(gpu.status.code(), Some(1), "{}", stdout(&gpu));
+        let v = json(&gpu);
+        assert_eq!(v["error"]["kind"], "generation", "{v}");
+        let hint = v["error"]["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains("`Len(box) <= 7`") && hint.ends_with(", or rerun with --cpu"),
+            "{v}"
+        );
+        assert_eq!(
+            v["gpu_ineligible"]["blockers"][0]["subject"]["name"], "box",
+            "{v}"
+        );
+    }
+
+    #[test]
+    fn frontier_past_metals_counts_names_the_flag() {
+        // the kernels count states in uints, so these sizes are past any Mac's GPU and none
+        // allocates: 2^31 candidates under --compact, 2^32 frontier states without it, and a
+        // --frontier whose level table would pass u64
+        let cases: [&[&str]; 4] = [
+            &["--compact", "16", "--frontier", "2^31"],
+            &["--compact", "16", "--frontier", "2^62"],
+            &["--frontier", "2^32"],
+            &["--slots", "2^20", "--frontier", "2^32"],
+        ];
+        for flags in cases {
+            let mut args = vec!["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"];
+            args.extend(flags);
+            let out = run(&args);
+            assert_eq!(out.status.code(), Some(1), "{flags:?}: {}", stdout(&out));
+            let v = json(&out);
+            let b = &v["gpu_ineligible"]["blockers"][0];
+            assert_eq!(b["kind"], "capacity", "{v}");
+            assert_eq!(b["subject"]["kind"], "flag", "{v}");
+            assert_eq!(b["subject"]["name"], "--frontier", "{v}");
+        }
+
+        // the default backend checks it on the CPU instead, which ignores --frontier
+        let out = run(&[
+            "check",
+            "cli/tests/specs/Jugs.tla",
+            "--compact",
+            "16",
+            "--frontier",
+            "2^62",
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+        let v = json(&out);
+        assert_eq!(v["backend"], "cpu", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
     }
 }
 
@@ -1377,5 +2168,620 @@ fn a_signal_to_warpspec_pauses_the_check() {
             v["stats"]["depth"].as_u64().is_some_and(|d| d < 59),
             "SIG{sig}: {v}"
         );
+    }
+}
+
+/// A `--simulate` run's counts, without the timings that differ from run to run
+fn simulation_counts(v: &Value) -> Value {
+    let mut s = v["simulation"].clone();
+    let o = s.as_object_mut().expect("a simulation object");
+    o.remove("seconds");
+    o.remove("states_per_s");
+    s
+}
+
+#[test]
+fn simulate_finds_the_same_violation_on_any_thread_count() {
+    let sim = |threads: &str| {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/Jugs.tla",
+            "--simulate",
+            "--seed",
+            "3",
+            "--threads",
+            threads,
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+        json(&out)
+    };
+    let one = sim("1");
+    let four = sim("4");
+    assert_eq!(one["result"], "violation");
+    assert_eq!(one["mode"], "simulate");
+    assert_eq!(one["violation"]["property"], "NotSolved");
+    assert_eq!(one["backend"], "cpu");
+    assert!(one["stats"].is_null(), "{one}");
+    let s = &one["simulation"];
+    assert_eq!(
+        (&s["seed"], &s["traces"], &s["depth"]),
+        (
+            &serde_json::json!(3),
+            &serde_json::json!(10_000),
+            &serde_json::json!(100)
+        )
+    );
+    let failing = s["failing_trace"].as_u64().expect("the failing behavior");
+    assert_eq!(s["traces_completed"].as_u64(), Some(failing), "{s}");
+    assert!(s["states_generated"].as_u64().expect("states") > 0, "{s}");
+    let steps = one["trace"].as_array().expect("the behavior's states");
+    assert!(steps.len() as u64 <= 101, "{one}");
+    assert_eq!(steps[0]["action"], "Initial predicate");
+    assert_eq!(
+        steps.last().expect("a last state")["vars"]["big"],
+        4,
+        "{one}"
+    );
+    // the seed alone fixes the behaviors, the failure and the counts
+    assert_eq!(one["trace"], four["trace"]);
+    assert_eq!(simulation_counts(&one), simulation_counts(&four));
+    // the default backend says why it simulates on the CPU
+    let notes = one["notes"].to_string();
+    assert!(
+        notes.contains("--simulate has no GPU kernels yet"),
+        "{notes}"
+    );
+
+    let human = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--seed",
+        "3",
+        "--cpu",
+    ]);
+    let text = stdout(&human);
+    assert_eq!(human.status.code(), Some(12), "{text}");
+    assert!(
+        text.contains("simulating Jugs.tla with Jugs.cfg on the CPU"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Error: Invariant NotSolved is violated."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("State {}: <", steps.len())),
+        "{text}"
+    );
+    assert!(
+        text.contains("rerun with --seed 3 to reproduce it"),
+        "{text}"
+    );
+
+    let quiet = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--seed",
+        "3",
+        "--cpu",
+        "--no-trace",
+        "--json",
+    ]);
+    assert_eq!(quiet.status.code(), Some(12));
+    let v = json(&quiet);
+    assert!(v["trace"].is_null(), "{v}");
+    assert_eq!(simulation_counts(&v), simulation_counts(&one));
+}
+
+#[test]
+fn simulate_deadlock_exits_11_with_its_path() {
+    let out = run(&[
+        "check",
+        "cli/tests/specs/Countdown.tla",
+        "--simulate",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(11), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "deadlock");
+    let xs: Vec<Option<u64>> = v["trace"]
+        .as_array()
+        .expect("the behavior's states")
+        .iter()
+        .map(|s| s["vars"]["x"].as_u64())
+        .collect();
+    assert_eq!(xs, [Some(3), Some(2), Some(1), Some(0)]);
+    // a random seed is reported, to repeat the run
+    assert!(
+        v["simulation"]["seed"]
+            .as_u64()
+            .is_some_and(|s| s < 1 << 53),
+        "{v}"
+    );
+    assert_eq!(v["simulation"]["failing_trace"], 0);
+}
+
+#[test]
+fn simulate_safe_spec_walks_every_trace() {
+    let args = [
+        "check",
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        "--simulate",
+        "--skip-liveness",
+        "--num-traces",
+        "500",
+        "--depth",
+        "20",
+        "--seed",
+        "11",
+        "--cpu",
+    ];
+    let out = run(&[&args[..], &["--json"]].concat());
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "ok");
+    let s = &v["simulation"];
+    assert_eq!(s["traces_completed"], 500, "{v}");
+    assert!(s["failing_trace"].is_null());
+    assert!(
+        s["states_generated"].as_u64().expect("states") >= 500,
+        "{v}"
+    );
+    assert!(s["max_depth_reached"].as_u64().expect("depth") <= 20, "{v}");
+    assert!(v["trace"].is_null() && v["violation"].is_null());
+
+    let human = run(&args);
+    let text = stdout(&human);
+    assert_eq!(human.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "Simulation completed. No error has been found in 500 behaviors of up to 20 steps."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("rerun with --seed 11"), "{text}");
+}
+
+#[test]
+fn simulate_refuses_gpu_and_unchecked_properties_with_hints() {
+    let gpu = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--gpu",
+        "--json",
+    ]);
+    assert_eq!(gpu.status.code(), Some(1));
+    let v = json(&gpu);
+    assert_eq!(v["error"]["kind"], "usage");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("--simulate"),
+        "{v}"
+    );
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .expect("hint")
+            .contains("pass --cpu"),
+        "{v}"
+    );
+    let human = run(&["check", "cli/tests/specs/Jugs.tla", "--simulate", "--gpu"]);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(
+        stdout(&human).contains("hint: drop --gpu or pass --cpu"),
+        "{}",
+        stdout(&human)
+    );
+
+    let live = run(&[
+        "check",
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        "--simulate",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(live.status.code(), Some(1), "{}", stdout(&live));
+    let v = json(&live);
+    assert_eq!(v["error"]["kind"], "usage");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .expect("hint")
+            .contains("--skip-liveness"),
+        "{v}"
+    );
+
+    let bfs_flag = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--compact",
+        "64",
+        "--json",
+    ]);
+    assert_eq!(bfs_flag.status.code(), Some(1));
+    let v = json(&bfs_flag);
+    assert_eq!(v["error"]["kind"], "usage");
+    assert_eq!(v["mode"], "simulate");
+
+    // after `--`, `--simulate` is a spec's name, so a usage error is no simulation's
+    let positional = run(&["check", "--json", "--threads", "0", "--", "--simulate"]);
+    assert_eq!(positional.status.code(), Some(1));
+    assert_eq!(json(&positional)["mode"], "exhaustive");
+}
+
+#[test]
+fn encoding_error_keeps_its_report_over_a_deadlock_trace() {
+    // x = 0 deadlocks in the same level whose x = 1 overflows the encoding; the error wins,
+    // and the deadlock's trace is no counterexample of it
+    let spec = [
+        "check",
+        "cli/tests/specs/DeadlockOverflow.tla",
+        "--cpu",
+        "--threads",
+        "1",
+    ];
+    let out = run(&[&spec[..], &["--json"]].concat());
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    assert!(v["trace"].is_null(), "{v}");
+    let text = stdout(&run(&spec));
+    assert!(text.contains("Error: Encoding overflow"), "{text}");
+    assert!(!text.contains("Deadlock reached"), "{text}");
+    assert!(!text.contains("State 1"), "{text}");
+}
+
+#[test]
+fn simulate_follows_tlcs_simulator_at_its_edges() {
+    // an Init no state satisfies has no behavior to walk, which is no pass
+    let empty = run(&[
+        "check",
+        "specs/regress/ParamAssume.tla",
+        "specs/regress/ParamAssume.cfg",
+        "--simulate",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(empty.status.code(), Some(1), "{}", stdout(&empty));
+    let v = json(&empty);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("no initial state"),
+        "{v}"
+    );
+
+    // TLC's simulator calls a state whose successors the CONSTRAINT all prunes a deadlock
+    let pruned = run(&[
+        "check",
+        "specs/regress/Compose.tla",
+        "specs/regress/Compose.cfg",
+        "--simulate",
+        "--seed",
+        "1",
+        "--num-traces",
+        "2",
+        "--depth",
+        "20",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(pruned.status.code(), Some(11), "{}", stdout(&pruned));
+    let v = json(&pruned);
+    let last = &v["trace"]
+        .as_array()
+        .expect("the behavior's states")
+        .last()
+        .expect("a state")["vars"];
+    assert_eq!(
+        (&last["x"], &last["y"]),
+        (&serde_json::json!(6), &serde_json::json!(3)),
+        "{v}"
+    );
+
+    // a successor that fails to evaluate is no deadlock, even with no successor kept: the
+    // run stops as the error, with no deadlock trace, as the search does
+    let error = |json: bool| {
+        let base = [
+            "check",
+            "specs/regress/ConstraintErrorOrder.tla",
+            "--simulate",
+            "--seed",
+            "1",
+            "--cpu",
+        ];
+        run(&[&base[..], if json { &["--json"][..] } else { &[] }].concat())
+    };
+    let out = error(true);
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "error");
+    assert_eq!(v["error"]["kind"], "encoding_overflow");
+    assert!(v["trace"].is_null(), "{v}");
+    let text = stdout(&error(false));
+    assert!(!text.contains("Deadlock"), "{text}");
+    assert!(text.contains("Error: Encoding overflow"), "{text}");
+
+    // an error evaluating an invariant prints the behavior that leads to it
+    let eval = run(&[
+        "check",
+        "specs/regress/SearchOrder.tla",
+        "specs/regress/SearchOrderEmptyBound.cfg",
+        "--simulate",
+        "--seed",
+        "1",
+        "--cpu",
+    ]);
+    let text = stdout(&eval);
+    assert_eq!(eval.status.code(), Some(76), "{text}");
+    assert_eq!(
+        text.matches("Evaluating invariant InvEmptyBound failed")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("State 1: <Initial predicate>\nx = 0"),
+        "{text}"
+    );
+}
+
+/// Every file under `dir`, recursively
+#[cfg(unix)]
+fn files_under(dir: &Path) -> Vec<PathBuf> {
+    let mut found = Vec::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).expect("read cache directory") {
+            let path = entry.expect("directory entry").path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                found.push(path);
+            }
+        }
+    }
+    found
+}
+
+// shell-script stand-ins for the tools
+#[cfg(unix)]
+#[test]
+fn cpu_checks_never_touch_the_gpu_toolchain() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // GPU tools first on PATH that record any call and fail, a rustc that does the same for
+    // the toolchain the kernels pin and runs the real one otherwise, and an arch
+    // that would otherwise make a GPU build go ahead without probing a GPU. The directory
+    // sits in the target directory, so the nested cargo build stays on its disk
+    let dir = tempfile::tempdir_in(target()).expect("temp dir");
+    let bin = dir.path().join("bin");
+    std::fs::create_dir(&bin).expect("create bin");
+    let calls = dir.path().join("gpu-calls");
+    let real_rustc = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .map(|d| d.join("rustc"))
+        .find(|p| p.is_file())
+        .expect("rustc on PATH");
+    let pins = std::fs::read_to_string(repo().join("kernels/rust-toolchain.toml"))
+        .expect("read kernels/rust-toolchain.toml");
+    let gpu_toolchain = pins
+        .lines()
+        .find_map(|l| l.trim().strip_prefix("channel = "))
+        .map(|v| v.trim_matches('"'))
+        .expect("a channel in kernels/rust-toolchain.toml");
+    let rustc = format!(
+        "case \"$1\" in +{gpu_toolchain}) echo rustc \"$@\" >> '{}'; exit 1;; esac\nexec '{}' \"$@\"\n",
+        calls.display(),
+        real_rustc.display()
+    );
+    for (tool, body) in [
+        ("cargo-oxide", None),
+        ("nvidia-smi", None),
+        ("nvcc", None),
+        ("rustc", Some(rustc)),
+    ] {
+        let script = bin.join(tool);
+        let body = body
+            .unwrap_or_else(|| format!("echo {tool} \"$@\" >> '{}'\nexit 1\n", calls.display()));
+        std::fs::write(&script, format!("#!/bin/sh\n{body}")).expect("write fake tool");
+        std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+            .expect("chmod fake tool");
+    }
+    let path = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(
+        &std::env::var_os("PATH").unwrap_or_default(),
+    )))
+    .expect("PATH");
+    // a fresh cache, so the check writes the runtime sources and compiles the host library
+    // from nothing
+    let cache = dir.path().join("cache");
+    let check = |extra: &[&str], arch: Option<&str>| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args(["check", "cli/tests/specs/Jugs.tla", "--json", "--no-trace"])
+            .args(extra)
+            .arg("--cache-dir")
+            .arg(&cache)
+            .current_dir(repo())
+            .env("WARPSPEC_GEN", generator())
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .env("PATH", &path)
+            .env_remove("WARPSPEC_NO_GPU");
+        match arch {
+            Some(a) => cmd.env("WARPSPEC_ARCH", a),
+            None => cmd.env_remove("WARPSPEC_ARCH"),
+        };
+        json(&cmd.output().expect("run warpspec"))
+    };
+
+    // without an arch, a GPU probe would run the fake nvidia-smi
+    let probe = check(&["--cpu"], None);
+    assert_eq!(probe["backend"], "cpu", "{probe}");
+    assert_eq!(probe["result"], "violation", "{probe}");
+    assert_eq!(probe["cache"]["hit"], false, "{probe}");
+    let cpu = check(&["--cpu"], Some("sm_120"));
+    assert_eq!(cpu["backend"], "cpu", "{cpu}");
+    assert_eq!(cpu["result"], "violation", "{cpu}");
+    assert_eq!(cpu["violation"]["property"], "NotSolved", "{cpu}");
+    assert_eq!(cpu["cache"]["hit"], true, "{cpu}");
+    // without --cpu, an arch that is not a PTX target sends the check to the CPU; a Metal
+    // build checks on Metal instead and never reads WARPSPEC_ARCH
+    if !cfg!(all(target_os = "macos", feature = "metal")) {
+        let auto = check(&[], Some("not-an-arch"));
+        assert_eq!(auto["backend"], "cpu", "{auto}");
+        assert_eq!(auto["result"], "violation", "{auto}");
+        assert!(
+            auto["notes"].to_string().contains("checking on the CPU"),
+            "{auto}"
+        );
+    }
+
+    assert!(
+        !calls.exists(),
+        "a GPU tool ran: {:?}",
+        std::fs::read_to_string(&calls)
+    );
+    let gpu_files: Vec<_> = files_under(&cache)
+        .into_iter()
+        .filter(|p| {
+            let p = p.strip_prefix(&cache).expect("under the cache");
+            p.components().any(|c| {
+                matches!(
+                    c.as_os_str().to_str(),
+                    Some("kernels" | "gpu-src" | "ptx-out" | "target-oxide")
+                )
+            }) || p.extension().is_some_and(|e| e == "ptx")
+        })
+        .collect();
+    assert!(
+        gpu_files.is_empty(),
+        "GPU build files in the cache: {gpu_files:?}"
+    );
+}
+
+#[test]
+fn unchanged_inputs_skip_the_generator_and_a_module_edit_reruns_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.path().join(name), text).expect("write spec file");
+    };
+    write(
+        "Wrap.tla",
+        "---- MODULE Wrap ----\nEXTENDS Naturals, Limits\nVARIABLE x\nInit == x = 0\nNext == x' = IF x < Limit THEN x + 1 ELSE 0\n====\n",
+    );
+    write("Limits.tla", "---- MODULE Limits ----\nLimit == 3\n====\n");
+    write("Wrap.cfg", "INIT Init\nNEXT Next\n");
+    let spec = dir.path().join("Wrap.tla");
+    let lib = dir.path().join("lib");
+    let check_with = |extra: &[&str]| {
+        let mut args = vec![
+            "check",
+            spec.to_str().expect("utf-8 path"),
+            "--cpu",
+            "--json",
+        ];
+        args.extend(extra);
+        let v = json(&run(&args));
+        assert_eq!(v["result"], "ok", "{v}");
+        (
+            v["cache"]["inputs_hit"].as_bool().expect("inputs_hit"),
+            v["stats"]["distinct"].as_u64().expect("distinct"),
+        )
+    };
+    let check = || check_with(&[]);
+
+    assert_eq!(check(), (false, 4));
+    assert_eq!(check(), (true, 4));
+    // an edit to a module the spec extends, not to the spec, changes the model
+    write("Limits.tla", "---- MODULE Limits ----\nLimit == 5\n====\n");
+    assert_eq!(check(), (false, 6));
+    assert_eq!(check(), (true, 6));
+    // so does a module put in front of it on the search path: a spec-directory copy of a
+    // module the generator has built in
+    write(
+        "Wrap.tla",
+        "---- MODULE Wrap ----\nEXTENDS Naturals, Limits, Functions\nVARIABLE x\nInit == x = 0\nNext == x' = IF x < Limit THEN x + 1 ELSE 0\n====\n",
+    );
+    assert_eq!(check(), (false, 6));
+    write(
+        "Functions.tla",
+        "---- MODULE Functions ----\nEXTENDS Naturals\nStart == 0\n====\n",
+    );
+    assert_eq!(check(), (false, 6));
+    // and the cfg
+    std::fs::remove_file(dir.path().join("Functions.tla")).expect("remove Functions.tla");
+    assert_eq!(check(), (true, 6));
+    write("Wrap.cfg", "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    assert_eq!(check(), (false, 6));
+    // and a module the spec instances from a --lib directory
+    std::fs::create_dir(&lib).expect("create lib");
+    let bounds = |cap: u32| {
+        std::fs::write(
+            lib.join("Bounds.tla"),
+            format!("---- MODULE Bounds ----\nCap == {cap}\n====\n"),
+        )
+        .expect("write Bounds.tla")
+    };
+    bounds(2);
+    write(
+        "Wrap.tla",
+        "---- MODULE Wrap ----\nEXTENDS Naturals\nVARIABLE x\nB == INSTANCE Bounds\nInit == x = 0\nNext == x' = IF x < B!Cap THEN x + 1 ELSE 0\n====\n",
+    );
+    let lib_arg = ["--lib", lib.to_str().expect("utf-8 path")];
+    assert_eq!(check_with(&lib_arg), (false, 3));
+    assert_eq!(check_with(&lib_arg), (true, 3));
+    bounds(4);
+    assert_eq!(check_with(&lib_arg), (false, 5));
+    assert_eq!(check_with(&lib_arg), (true, 5));
+    // a module name that is no file, which the generator may fail to load, turns the
+    // shortcut off while it is there, whatever the extension's case
+    let stray = lib.join("Stray.TLA");
+    std::fs::create_dir(&stray).expect("create a directory named like a module");
+    assert_eq!(check_with(&lib_arg), (false, 5));
+    assert_eq!(check_with(&lib_arg), (false, 5));
+    std::fs::remove_dir(&stray).expect("remove the directory");
+    assert_eq!(check_with(&lib_arg), (true, 5));
+}
+
+// shell-script stand-ins for the tools
+#[cfg(unix)]
+#[test]
+fn a_script_generator_always_reruns() {
+    use std::os::unix::fs::PermissionsExt;
+
+    // the script's own bytes stay the same when the generator it runs changes
+    let dir = tempfile::tempdir_in(target()).expect("temp dir");
+    let script = dir.path().join("gen.sh");
+    std::fs::write(
+        &script,
+        format!("#!/bin/sh\nexec '{}' \"$@\"\n", generator().display()),
+    )
+    .expect("write launcher");
+    std::fs::set_permissions(&script, std::fs::Permissions::from_mode(0o755))
+        .expect("chmod launcher");
+    for _ in 0..2 {
+        let v = json(
+            &warpspec(&[
+                "check",
+                "cli/tests/specs/Jugs.tla",
+                "--cpu",
+                "--json",
+                "--no-trace",
+            ])
+            .env("WARPSPEC_GEN", &script)
+            .output()
+            .expect("run warpspec"),
+        );
+        assert_eq!(v["result"], "violation", "{v}");
+        assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
     }
 }
