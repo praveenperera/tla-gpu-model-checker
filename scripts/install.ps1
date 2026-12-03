@@ -1,8 +1,8 @@
 # Install the warpspec command and its generator, tla-gpu-gen, from GitHub Releases on
 # Windows x64.
 #
-# One-liner (PowerShell):
-#   irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1 | iex
+# One-liner (PowerShell), run in a scope of its own so the script's preferences stay there:
+#   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1)))
 #
 # With options:
 #   & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1))) -Tag v0.2.0
@@ -50,22 +50,50 @@ function Fail([string]$Message) {
     throw "install.ps1: ERROR $Message"
 }
 
-# copies $From beside $Dest and moves it over $Dest, so a failed copy keeps the old command
-function Install-Binary([string]$From, [string]$Dest) {
-    $staged = Join-Path (Split-Path -Parent $Dest) (".{0}.{1}" -f (Split-Path -Leaf $Dest), [guid]::NewGuid().ToString("N"))
+# replaces every binary in $Names under $To with the one under $From, or none of them, so
+# warpspec never sits beside a tla-gpu-gen from another release. A running warpspec.exe can be
+# renamed but not overwritten, so each old binary moves aside first and moves back if a later
+# step fails
+function Install-Binaries([string]$From, [string]$To, [string[]]$Names) {
+    $id = [guid]::NewGuid().ToString("N")
+    # earlier upgrades leave the binaries that were running then; most have exited by now
+    foreach ($n in $Names) {
+        Get-ChildItem -LiteralPath $To -Filter ".$n.*.old" -Force -ErrorAction SilentlyContinue |
+            Remove-Item -Force -ErrorAction SilentlyContinue
+    }
+    $moved = @()
     try {
-        Copy-Item -LiteralPath $From -Destination $staged
-        Move-Item -LiteralPath $staged -Destination $Dest -Force
+        foreach ($n in $Names) {
+            Copy-Item -LiteralPath (Join-Path $From $n) -Destination (Join-Path $To ".$n.$id.new")
+        }
+        foreach ($n in $Names) {
+            $dest = Join-Path $To $n
+            if (Test-Path -LiteralPath $dest) {
+                Move-Item -LiteralPath $dest -Destination (Join-Path $To ".$n.$id.old")
+                $moved += $n
+            }
+            Move-Item -LiteralPath (Join-Path $To ".$n.$id.new") -Destination $dest
+        }
     } catch {
-        Remove-Item -LiteralPath $staged -Force -ErrorAction SilentlyContinue
-        Fail "failed to install $(Split-Path -Leaf $Dest) to ${Dest}: $($_.Exception.Message) (is warpspec running?)"
+        $err = $_.Exception.Message
+        foreach ($n in $Names) {
+            Remove-Item -LiteralPath (Join-Path $To ".$n.$id.new") -Force -ErrorAction SilentlyContinue
+        }
+        foreach ($n in $moved) {
+            $dest = Join-Path $To $n
+            Remove-Item -LiteralPath $dest -Force -ErrorAction SilentlyContinue
+            Move-Item -LiteralPath (Join-Path $To ".$n.$id.old") -Destination $dest -ErrorAction SilentlyContinue
+        }
+        Fail "failed to install to ${To}: $err"
+    }
+    foreach ($n in $moved) {
+        Remove-Item -LiteralPath (Join-Path $To ".$n.$id.old") -Force -ErrorAction SilentlyContinue
     }
 }
 
-function Expand-Home([string]$Path) {
-    if ($Path -eq "~") { return $HOME }
-    if ($Path -match '^~[\\/]') { return Join-Path $HOME $Path.Substring(2) }
-    return $Path
+# resolves $Path as PowerShell's own commands do: against the current location, with ~ as home
+function Resolve-Dir([string]$Path) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
 }
 
 if ($Help) {
@@ -73,7 +101,7 @@ if ($Help) {
 Install a binary release of the warpspec command and tla-gpu-gen from GitHub on Windows x64.
 
 Usage:
-    irm https://github.com/$Git/releases/latest/download/install.ps1 | iex
+    & ([scriptblock]::Create((irm https://github.com/$Git/releases/latest/download/install.ps1)))
 
     install.ps1 [-Git SLUG] [-Tag TAG] [-To DIR] [-SkillDir DIR]
 
@@ -93,7 +121,7 @@ if ($arch -ne "AMD64") {
 }
 
 if (-not $To) { $To = Join-Path $HOME ".local\bin" }
-$To = [IO.Path]::GetFullPath((Expand-Home $To))
+$To = Resolve-Dir $To
 
 $url = "https://github.com/$Git"
 Say "GitHub repository: $url"
@@ -153,14 +181,11 @@ try {
 
     Say "Installing to: $To"
     New-Item -ItemType Directory -Force -Path $To | Out-Null
-    # warpspec finds tla-gpu-gen beside itself, so the generator goes first: a warpspec never
-    # sits in $To without one
-    Install-Binary (Join-Path $extracted $Gen) (Join-Path $To $Gen)
-    Install-Binary (Join-Path $extracted $Bin) (Join-Path $To $Bin)
+    Install-Binaries $extracted $To @($Gen, $Bin)
     Say "installed $Bin and $Gen $Tag to $To"
 
     if ($SkillDir) {
-        $SkillDir = [IO.Path]::GetFullPath((Expand-Home $SkillDir))
+        $SkillDir = Resolve-Dir $SkillDir
         $raw = "https://raw.githubusercontent.com/$Git/$Tag/skills/warpspec"
         $skill = Join-Path $td "skill"
         New-Item -ItemType Directory -Force -Path (Join-Path $skill "examples") | Out-Null

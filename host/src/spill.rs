@@ -222,7 +222,10 @@ pub(crate) struct Store {
 
 impl Drop for Store {
     fn drop(&mut self) {
-        // every file is unlinked once written, so only the empty directory is left
+        // every file is unlinked once written, so only the empty directory is left; Windows
+        // keeps an unlinked file in the directory until its last handle closes, so the runs'
+        // files close first
+        self.runs.clear();
         let _ = std::fs::remove_dir_all(&self.dir);
     }
 }

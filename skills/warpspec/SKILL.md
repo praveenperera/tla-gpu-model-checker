@@ -12,7 +12,7 @@ description: Model-check a protocol, state machine or concurrent algorithm by wr
 ```bash
 # --skill-dir also installs this skill, as DIR/warpspec
 curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/install.sh | sh -s -- --skill-dir ~/.claude/skills
-# on Windows x64 (PowerShell):     irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1 | iex
+# on Windows x64 (PowerShell):     & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1)))
 # or with npm (Node 18 or newer):  npm install -g warpspec
 # or without installing:           npx warpspec check Spec.tla --json
 # or with cargo-binstall, one crate at a time:
