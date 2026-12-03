@@ -366,10 +366,11 @@ fn install_nvrtc(args: &InstallNvrtcArgs) -> ExitCode {
     };
     let version = |n: &warpspec_cuda::nvrtc::Nvrtc| format!("{}.{}", n.version.0, n.version.1);
     if args.json {
-        let selected = done.selected.as_ref().ok().map(|n| {
+        let selected = done.selected.as_ref().ok().map(|l| {
+            let n = &l.nvrtc;
             serde_json::json!({
                 "library": n.path, "builtins": n.builtins, "source": n.source.name(),
-                "version": version(n),
+                "version": version(n), "compiles_for_gpu": l.fits,
             })
         });
         println!(
@@ -399,11 +400,16 @@ fn install_nvrtc(args: &InstallNvrtcArgs) -> ExitCode {
             done.release.sha256
         );
         match &done.selected {
-            Ok(n) => println!(
-                "checks use NVRTC {} at {} ({})",
-                version(n),
-                n.path,
-                n.source.name()
+            Ok(l) => println!(
+                "checks use NVRTC {} at {} ({}){}",
+                version(&l.nvrtc),
+                l.nvrtc.path,
+                l.nvrtc.source.name(),
+                if l.fits {
+                    ""
+                } else {
+                    ", which does not compile for this GPU"
+                }
             ),
             Err(e) => println!("checks find no NVRTC: {e}"),
         }

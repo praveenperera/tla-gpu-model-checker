@@ -175,21 +175,21 @@ pub fn this_platform() -> Option<&'static str> {
     platform_for(std::env::consts::ARCH, std::env::consts::OS)
 }
 
-/// The newest release for `platform` that a driver running CUDA `driver` (major, minor) can
-/// load and that compiles for compute capability `capability`; with no driver, or one older
-/// than every release needs, the release that needs the oldest driver, so kernels built on a
-/// machine without the GPU (`WARPSPEC_ARCH`) load on the most drivers
+/// The newest release for `platform` that compiles for compute capability `capability` and
+/// that a driver running CUDA `driver` (major, minor) can load; with no driver, or one older
+/// than every such release needs, the one that needs the oldest driver, so kernels built on a
+/// machine without the GPU (`WARPSPEC_ARCH`) load on the most drivers. None when no release
+/// for `platform` compiles for `capability`
 pub fn pick(
     platform: &str,
     driver: Option<(i32, i32)>,
     capability: Option<u32>,
 ) -> Option<&'static NvrtcRelease> {
-    let mut on = RELEASES.iter().filter(|r| r.platform == platform);
-    let fits = |r: &&NvrtcRelease| {
-        driver.is_some_and(|(major, _)| major >= r.driver_major)
-            && capability.is_none_or(|c| r.compiles_for(c))
-    };
-    on.clone().find(fits).or_else(|| on.next_back())
+    let mut on = RELEASES
+        .iter()
+        .filter(|r| r.platform == platform && capability.is_none_or(|c| r.compiles_for(c)));
+    let loads = |r: &&NvrtcRelease| driver.is_some_and(|(major, _)| major >= r.driver_major);
+    on.clone().find(loads).or_else(|| on.next_back())
 }
 
 /// The compute capability a target such as `sm_120` names
@@ -290,11 +290,12 @@ pub fn load_managed(dirs: &[PathBuf], capability: Option<u32>) -> Result<Loaded,
 /// What to tell a person before downloading `release` into `dir`
 pub fn notice(release: &NvrtcRelease, dir: &Path) -> String {
     format!(
-        "Download NVRTC {} (CUDA {}, {} MB, checked against its pinned SHA-256) from NVIDIA:\n  {}\ninto {}? NVIDIA licenses it under the CUDA Toolkit EULA: {EULA}",
+        "Download NVRTC {} (CUDA {}, {} MB) from NVIDIA:\n  {}\nchecked against its pinned SHA-256 {}, into {}? NVIDIA licenses it under the CUDA Toolkit EULA: {EULA}",
         release.version,
         release.cuda,
         release.megabytes(),
         release.url,
+        release.sha256,
         dir.display()
     )
 }
@@ -400,10 +401,11 @@ impl Setup<'_> {
             Err(_) => Err(blocker(what.clone(), hint)),
         };
         let Some(release) = self.release else {
-            return refuse(
-                unfit,
-                format!("warpspec pins no NVRTC download for this platform; {NO_DOWNLOAD}"),
-            );
+            let none = match self.capability {
+                Some(c) => format!("warpspec downloads no NVRTC that compiles for sm_{c} here"),
+                None => "warpspec pins no NVRTC download for this platform".to_string(),
+            };
+            return refuse(unfit, format!("{none}; {NO_DOWNLOAD}"));
         };
         if let Some(c) = self.capability.filter(|&c| !release.compiles_for(c)) {
             return refuse(
@@ -432,6 +434,7 @@ impl Setup<'_> {
         let installed = (|| {
             // one install per cache at a time; a run that waited may find it installed
             let _lock = lock(self.cache_root)?;
+            recover(self.cache_root, release)?;
             if let Ok(Loaded { nvrtc, fits: true }) = (self.locate)(&managed, self.capability) {
                 return Ok((nvrtc, None));
             }
@@ -541,6 +544,28 @@ fn run_tar(mut cmd: Command, what: &str) -> Result<String, String> {
     Ok(String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+/// Where an install sets aside the copy it replaces until the new one is in place
+fn backup_dir(cache_root: &Path, release: &NvrtcRelease) -> PathBuf {
+    let dest = install_dir(cache_root, release);
+    dest.with_file_name(format!(
+        ".{}.replaced",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ))
+}
+
+/// Puts back a copy an install set aside and never replaced, as when it stopped between its
+/// renames, so discovery can try it before anything downloads; the caller holds the install
+/// lock, so no install is between its renames
+pub fn recover(cache_root: &Path, release: &NvrtcRelease) -> Result<(), String> {
+    let dest = install_dir(cache_root, release);
+    let backup = backup_dir(cache_root, release);
+    if !dest.exists() && backup.exists() {
+        std::fs::rename(&backup, &dest)
+            .map_err(|e| format!("restore {}: {e}", backup.display()))?;
+    }
+    Ok(())
+}
+
 /// Downloads `release`, checks its SHA-256 and unpacks NVRTC, its builtins and the license
 /// into `install_dir(cache_root, release)`; the directory it installed into. A copy already
 /// there is replaced, since discovery installs only when none loads
@@ -552,16 +577,8 @@ pub fn install(
     let dest = install_dir(cache_root, release);
     let parent = dest.parent().expect("install_dir has a parent");
     std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
-    // a copy set aside by an install that stopped before the new one took its place goes back
-    // first; the caller holds the install lock, so no other install is between its renames
-    let backup = parent.join(format!(
-        ".{}.replaced",
-        dest.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    if !dest.exists() && backup.exists() {
-        std::fs::rename(&backup, &dest)
-            .map_err(|e| format!("restore {}: {e}", backup.display()))?;
-    }
+    recover(cache_root, release)?;
+    let backup = backup_dir(cache_root, release);
     // staging sits beside the destination so the final rename stays on one file system
     let staging = TempDir(parent.join(format!(
         ".{}-{}-{}",
@@ -684,8 +701,9 @@ pub struct Installed {
     /// The installed copy, loaded
     pub nvrtc: Nvrtc,
     /// The NVRTC a check uses: discovery's first that compiles for the GPU, which an install
-    /// it tries earlier, such as the CUDA toolkit's, may be ahead of this one
-    pub selected: Result<Nvrtc, NvrtcError>,
+    /// it tries earlier, such as the CUDA toolkit's, may be ahead of this one; marked when
+    /// none compiles for it
+    pub selected: Result<Loaded, NvrtcError>,
 }
 
 /// `warpspec install-nvrtc`: installs the release this machine's driver and GPU (of `arch`,
@@ -702,10 +720,25 @@ pub fn install_command(cache_root: &Path, arch: Option<&str>) -> Result<Installe
         .ok()
         .and_then(|d| d.version().ok());
     let capability = arch.and_then(capability);
-    let release = pick(platform, driver, capability).expect("every pinned platform has a release");
+    let release = pick(platform, driver, capability).ok_or_else(|| {
+        let pinned: Vec<&str> = RELEASES
+            .iter()
+            .filter(|r| r.platform == platform)
+            .map(|r| r.version)
+            .collect();
+        format!(
+            "no NVRTC warpspec downloads ({}) compiles for {arch}; install a CUDA toolkit whose NVRTC does and point CUDA_HOME or WARPSPEC_NVRTC at it, or set WARPSPEC_ARCH if the GPU is not {arch}",
+            pinned.join(", "),
+            arch = arch.unwrap_or_default()
+        )
+    })?;
     let dir = install_dir(cache_root, release);
     let here = library_dirs(&dir);
     let load = || load_managed(&here, None).map(|l| l.nvrtc);
+    // one install per cache at a time, and a copy an interrupted install set aside comes back
+    // before deciding to download
+    let _lock = lock(cache_root)?;
+    recover(cache_root, release)?;
     let (nvrtc, downloaded) = match load() {
         Ok(n) => (n, false),
         Err(_) => {
@@ -713,21 +746,15 @@ pub fn install_command(cache_root: &Path, arch: Option<&str>) -> Result<Installe
                 "warpspec: {}",
                 notice(release, &dir).replace("? NVIDIA", ". NVIDIA")
             );
-            let _lock = lock(cache_root)?;
-            match load() {
-                Ok(n) => (n, false),
-                Err(_) => {
-                    install(release, cache_root, &crate::cc_toolchain::Curl)?;
-                    let n = load().map_err(|e| {
-                        format!(
-                            "installed NVRTC {} into {}, but it does not load: {e}",
-                            release.version,
-                            dir.display()
-                        )
-                    })?;
-                    (n, true)
-                }
-            }
+            install(release, cache_root, &crate::cc_toolchain::Curl)?;
+            let n = load().map_err(|e| {
+                format!(
+                    "installed NVRTC {} into {}, but it does not load: {e}",
+                    release.version,
+                    dir.display()
+                )
+            })?;
+            (n, true)
         }
     };
     Ok(Installed {
@@ -735,8 +762,7 @@ pub fn install_command(cache_root: &Path, arch: Option<&str>) -> Result<Installe
         dir,
         downloaded,
         nvrtc,
-        selected: Nvrtc::load_for(&managed_dirs(cache_root, Some(release)), capability)
-            .map(|l| l.nvrtc),
+        selected: Nvrtc::load_for(&managed_dirs(cache_root, Some(release)), capability),
     })
 }
 
@@ -846,9 +872,11 @@ mod tests {
         // sm_101, which CUDA 13 renamed sm_110, compiles with 12.9's only
         assert_eq!(v(Some((13, 0)), Some(101)), Some("12.9.86"));
         assert_eq!(v(Some((13, 0)), Some(110)), Some("13.5.37"));
-        // a target neither compiles for falls back to 12.9's, which Setup then never offers
-        let none = pick("linux-x86_64", Some((13, 0)), Some(85)).unwrap();
-        assert!(!none.compiles_for(85));
+        // a target neither compiles for gets no release, whatever the driver
+        assert_eq!(v(Some((13, 0)), Some(85)), None);
+        assert_eq!(v(None, Some(85)), None);
+        assert!(!offers(85));
+        assert_eq!(offers(120), this_platform().is_some());
         assert_eq!(
             pick("windows-x86_64", Some((13, 1)), None)
                 .unwrap()
@@ -859,6 +887,23 @@ mod tests {
         assert_eq!(capability("sm_120"), Some(120));
         assert_eq!(capability("sm_90a"), Some(90));
         assert_eq!(capability("compute_90"), None);
+    }
+
+    /// `warpspec install-nvrtc` for a target no pinned release compiles for names it and
+    /// downloads nothing
+    #[test]
+    fn install_nvrtc_refuses_a_target_no_release_compiles_for() {
+        if this_platform().is_none() {
+            return;
+        }
+        let r = tempfile::tempdir().unwrap();
+        let err = install_command(r.path(), Some("sm_85"))
+            .err()
+            .expect("no release compiles for sm_85");
+        assert!(err.contains("compiles for sm_85"), "{err}");
+        assert!(err.contains("13.5.37, 12.9.86"), "{err}");
+        assert!(err.ends_with("if the GPU is not sm_85"), "{err}");
+        assert!(!r.path().join("nvrtc").exists());
     }
 
     #[test]
@@ -1157,7 +1202,7 @@ mod tests {
         let mut no = Answer(false, Vec::new());
         run(Consent::Ask, &mut no).unwrap_err();
         assert_eq!((no.1.len(), fetch.calls.get()), (1, 0));
-        for want in [release.url, "77.3.1", "MB", EULA, "SHA-256"] {
+        for want in [release.url, "77.3.1", "MB", EULA, "SHA-256", release.sha256] {
             assert!(no.1[0].contains(want), "{want}: {}", no.1[0]);
         }
         assert!(!install_dir(&cache, &release).exists());
@@ -1171,6 +1216,15 @@ mod tests {
         let again = run(Consent::Refused, &mut never).unwrap();
         assert_eq!((again.installed, fetch.calls.get()), (None, 1));
         assert_eq!(never.1.len(), 0);
+
+        // a copy an interrupted install set aside comes back and serves before any download
+        let dir = install_dir(&cache, &release);
+        let backup = backup_dir(&cache, &release);
+        std::fs::rename(&dir, &backup).unwrap();
+        let restored = run(Consent::Granted, &mut never).unwrap();
+        assert_eq!((restored.installed, fetch.calls.get()), (None, 1));
+        assert_eq!(restored.nvrtc.version, (77, 3));
+        assert!(dir.exists() && !backup.exists());
 
         // a broken WARPSPEC_NVRTC is the user's to fix: no download replaces it, even granted
         let mut granted = Answer(true, Vec::new());
