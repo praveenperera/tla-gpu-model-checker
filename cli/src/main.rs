@@ -15,6 +15,7 @@
 mod backend;
 mod cache;
 mod check;
+mod eligibility;
 mod generator;
 mod gpu_build;
 #[cfg(all(feature = "metal", target_os = "macos"))]

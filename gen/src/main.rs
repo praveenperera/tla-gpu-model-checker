@@ -16,7 +16,9 @@ mod cfg;
 mod cv;
 mod emit;
 mod emit_msl;
+mod gpu;
 mod liveness;
+mod locate;
 mod pinst;
 mod stage;
 mod sym;
@@ -51,10 +53,15 @@ struct Args {
     #[arg(long)]
     skip_liveness: bool,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
-    /// metadata beside it as .json, or for a model the lowering does not support only the
-    /// .json, as `{"unsupported": why}`
+    /// metadata beside it as .json, unless the lowering refuses the model, which
+    /// --gpu-eligibility then says why
     #[arg(long)]
     emit_msl: Option<PathBuf>,
+    /// Write what keeps the model off the GPU here, as `{"blockers": [...]}` (warpspec-lir's
+    /// `gpu::Blocker`s): PROPERTIES that need the liveness pass and, with --emit-msl, what
+    /// the Metal lowering refused; an empty list when nothing does
+    #[arg(long)]
+    gpu_eligibility: Option<PathBuf>,
 }
 
 /// Modules TLC builds in, which are never read from source here
@@ -870,6 +877,8 @@ pub struct Model {
     pub canon: Option<String>,
     /// the liveness pass's atoms, fairness and tableaux (empty for a safety-only model)
     pub live: liveness::LiveCode,
+    /// the cfg PROPERTIES the liveness pass checks, in cfg order
+    pub live_properties: Vec<String>,
 }
 
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, staged over `s`: the shared statements,
@@ -1325,6 +1334,7 @@ fn compile_staged(
         fair_src,
         ..Default::default()
     };
+    let mut live_properties = Vec::new();
     for n in &cfg.properties {
         let d = g.defs.get(n.as_str()).ok_or(eyre!("no property {n}"))?;
         let mut ps = Vec::new();
@@ -1339,6 +1349,8 @@ fn compile_staged(
             if !d.params.is_empty() {
                 bail!("PROPERTY {n} takes parameters");
             }
+            let parts = |l: &liveness::Live| (l.inits.len(), l.actions.len(), l.temporal.len());
+            let before = parts(&live);
             live.property(&g, n, &d.body, &None).map_err(|m| {
                 let m = if m.starts_with("PROPERTY ") {
                     m
@@ -1347,6 +1359,10 @@ fn compile_staged(
                 };
                 eyre!("{m} (--skip-liveness checks safety only)")
             })?;
+            // a property whose conjuncts were all []P is checked as invariants
+            if parts(&live) != before {
+                live_properties.push(n.clone());
+            }
         }
     }
     // TLC checks these conjuncts on initial states and steps that CONSTRAINT and
@@ -1884,6 +1900,7 @@ fn compile_staged(
         check_deadlock: cfg.check_deadlock,
         canon,
         live,
+        live_properties,
     };
     let report = Report {
         spec: args.spec.display().to_string(),
@@ -1982,21 +1999,40 @@ fn main() -> Result<()> {
         );
     }
     std::fs::write(&args.out, &src)?;
+    let spec_src = locate::Source::read(&args.spec);
+    let mut msl_blockers = Vec::new();
     if let Some(path) = &args.emit_msl {
         let name = args
             .out
             .file_stem()
             .map_or_else(|| "model".into(), |s| s.to_string_lossy());
-        // a model outside the lowering's subset still checks on the CPU, so its reason goes
-        // where the metadata would, for the caller to report
-        let meta = match emit_msl::lower(&src, &name) {
+        // a model the lowering refuses still checks on the CPU, and the blockers say why
+        match emit_msl::lower(&src, &name) {
             Ok(low) => {
                 std::fs::write(path, &low.msl)?;
-                low.meta
+                std::fs::write(
+                    path.with_extension("json"),
+                    serde_json::to_string(&low.meta)?,
+                )?;
             }
-            Err(e) => serde_json::json!({ "unsupported": e }),
-        };
-        std::fs::write(path.with_extension("json"), serde_json::to_string(&meta)?)?;
+            Err(b) => msl_blockers = gpu::lowering("Metal", b, &model, spec_src.as_ref()),
+        }
+    }
+    let mut blockers = msl_blockers;
+    blockers.extend(gpu::liveness(&model, spec_src.as_ref()));
+    match &args.gpu_eligibility {
+        Some(path) => std::fs::write(
+            path,
+            serde_json::to_string(&serde_json::json!({ "blockers": blockers }))?,
+        )?,
+        None => {
+            for b in blockers.iter().filter(|_| args.emit_msl.is_some()) {
+                eprintln!(
+                    "note: the Metal backend cannot check this model: {b}; {}",
+                    b.hint
+                );
+            }
+        }
     }
     eprintln!(
         "{}: {} words, {} slots, {} initial states, deadlock check {}, {} liveness checks",
