@@ -479,7 +479,7 @@ mod tests {
         // a behavior that passes walks alone to its end, and one past the run is refused
         let passing = simulate("trace_diehard", 1, SimArgs { replay: Some(0), ..sim });
         assert!(id == 0 || passing.is_ok_and(|v| v["simulation"]["traces_completed"] == 1));
-        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
+        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, installed: false, trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
         let past = crate::generated::with_spec::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 1, sim: &SimArgs { replay: Some(2000), ..sim } }).and_then(|r| r);
         assert!(past.is_err_and(|e| e.to_string().contains("--replay 2000")));
     }

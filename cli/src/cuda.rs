@@ -441,17 +441,20 @@ fn simulate(
         Ended::Init { .. } => Some(0),
         Ended::Failed { id, .. } => Some(id),
     };
-    Ok(match behavior.filter(|_| !opts.no_trace) {
-        Some(b) => Stage::Then(
-            Backend::Cpu,
-            Some(Found {
-                level: vec![parsed.verdict.clone()],
-                verdict: parsed.verdict,
-                replay: Some(b),
-            }),
-        ),
-        None => Stage::Done(parsed.verdict),
-    })
+    // only a failure the run reports has a trace to replay
+    Ok(
+        match behavior.filter(|_| ran.cause.is_some() && !opts.no_trace) {
+            Some(b) => Stage::Then(
+                Backend::Cpu,
+                Some(Found {
+                    level: vec![parsed.verdict.clone()],
+                    verdict: parsed.verdict,
+                    replay: Some(b),
+                }),
+            ),
+            None => Stage::Done(parsed.verdict),
+        },
+    )
 }
 
 /// The search's options from the check's flags, with the runner's defaults
