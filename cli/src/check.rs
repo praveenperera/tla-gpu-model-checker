@@ -651,9 +651,9 @@ fn generate_for(
     let before = (!plan.no_cache && (lowering.is_none() || zero))
         .then(input_key)
         .flatten();
-    // the generator's digest names the record: remembered, or, the first time this cache
-    // meets the generator, hashed on a thread while the generator runs, since nothing can be
-    // recorded under a digest not yet known
+    // the generator's digest names the record: remembered (or hashed now where the platform
+    // remembers none), or, the first time this cache meets the generator, hashed on a thread
+    // while the generator runs, since nothing can be recorded under a digest not yet known
     let known_digest = before
         .as_ref()
         .and_then(|_| cache.known_exe_digest(&plan.gen_bin));

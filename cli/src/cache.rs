@@ -76,10 +76,19 @@ impl Cache {
         self.root.join("inputs").join(format!("{key}.json"))
     }
 
-    /// Lowercase hex SHA-256 of the executable at `path` when an earlier `exe_digest` of the
-    /// file as it is now remembered it, which takes no reading of the file
+    /// Lowercase hex SHA-256 of the executable at `path` before the program runs: remembered
+    /// by an earlier `exe_digest` of the file as it is now, which takes no reading of the file,
+    /// or, where this platform remembers none (`MEMO`), hashed now, so a lookup keyed on it
+    /// still finds what earlier checks recorded
     pub fn known_exe_digest(&self, path: &Path) -> Option<String> {
-        let id = memo_identity(path)?;
+        self.known_digest(path, MEMO)
+    }
+
+    fn known_digest(&self, path: &Path, memo: bool) -> Option<String> {
+        if !memo {
+            return self.digest(path, false);
+        }
+        let id = file_identity(path)?;
         let text = std::fs::read_to_string(self.digest_memo(&id)).ok()?;
         let (who, digest) = text.split_once('\n')?;
         (who == id && digest.len() == 64).then(|| digest.to_string())
@@ -91,10 +100,14 @@ impl Cache {
     /// is remembered under `digests/` by the file's identity (`file_identity`), which any write
     /// to the file changes
     pub fn exe_digest(&self, path: &Path) -> Option<String> {
-        if let Some(d) = self.known_exe_digest(path) {
+        self.digest(path, MEMO)
+    }
+
+    fn digest(&self, path: &Path, memo: bool) -> Option<String> {
+        if memo && let Some(d) = self.known_digest(path, true) {
             return Some(d);
         }
-        let id = memo_identity(path);
+        let id = memo.then(|| file_identity(path)).flatten();
         let bytes = std::fs::read(path).ok()?;
         if bytes.starts_with(b"#!") {
             return None;
@@ -103,7 +116,7 @@ impl Cache {
         // the file may have changed while it was read, so the memo is kept only when its
         // identity is still the one read before
         if let Some(id) = id
-            && memo_identity(path).as_deref() == Some(id.as_str())
+            && file_identity(path).as_deref() == Some(id.as_str())
         {
             let _ = write_atomic(&self.digest_memo(&id), format!("{id}\n{digest}").as_bytes());
         }
@@ -234,16 +247,10 @@ pub fn hash_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// The identity a digest is remembered under: `file_identity` where it includes the file's
-/// inode and change time. Windows exposes neither on stable Rust, and a file replaced there
-/// with its old size and modification time would keep the old digest, so it hashes every time
-fn memo_identity(path: &Path) -> Option<String> {
-    if cfg!(unix) {
-        file_identity(path)
-    } else {
-        None
-    }
-}
+/// Whether digests are remembered, which takes `file_identity`'s inode and change time.
+/// Windows exposes neither on stable Rust, and a file replaced there with its old size and
+/// modification time would keep the old digest, so it hashes every time
+const MEMO: bool = cfg!(unix);
 
 /// What identifies the file at `path` without reading it: its path, size and modification
 /// time, and on Unix its device, inode and change time, which no tool sets back, so a file
@@ -312,25 +319,38 @@ mod tests {
         };
         let exe = dir.path().join("tla-gpu-gen");
         std::fs::write(&exe, b"generator one").unwrap();
-        assert_eq!(cache.known_exe_digest(&exe), None);
-        let one = cache.exe_digest(&exe).unwrap();
+        assert_eq!(cache.known_digest(&exe, true), None);
+        let one = cache.digest(&exe, true).unwrap();
         assert_eq!(
             one,
             "a738335ecd000a6b220df198f739ba0da3a23e8124749c2384fd3d1ac6fcff31"
         );
-        // Windows remembers nothing, so it hashes every check
-        let remembered = cfg!(unix).then_some(one.as_str());
-        assert_eq!(cache.known_exe_digest(&exe).as_deref(), remembered);
+        assert_eq!(
+            cache.known_digest(&exe, true).as_deref(),
+            Some(one.as_str())
+        );
 
         // the same length, so only the file's identity tells the two apart
         std::fs::write(&exe, b"generator two").unwrap();
-        assert_eq!(cache.known_exe_digest(&exe), None);
-        let two = cache.exe_digest(&exe).unwrap();
+        assert_eq!(cache.known_digest(&exe, true), None);
+        let two = cache.digest(&exe, true).unwrap();
         assert_ne!(one, two);
         assert_eq!(
             two,
             "8b955764476ffd9487a715966495f11c70277882af5f7e61df78aca27bf7fd0d"
         );
+
+        // with no memo, as on Windows, the digest is hashed up front, so a lookup keyed on it
+        // still hits, and nothing is remembered
+        let bare = Cache {
+            root: dir.path().join("bare"),
+        };
+        assert_eq!(
+            bare.known_digest(&exe, false).as_deref(),
+            Some(two.as_str())
+        );
+        assert_eq!(bare.digest(&exe, false).as_deref(), Some(two.as_str()));
+        assert!(!bare.root.join("digests").exists());
 
         let script = dir.path().join("launcher");
         std::fs::write(&script, b"#!/bin/sh\nexec tla-gpu-gen \"$@\"\n").unwrap();
