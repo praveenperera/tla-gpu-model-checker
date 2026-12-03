@@ -321,7 +321,8 @@ kernel void ws_step(
         ctl[CTL_STOPPED] = STOP_PAUSE;
         grid[0] = 0;
     } else {
-        grid[0] = (n + a.group - 1) / a.group;
+        // in 64 bits, so a count near 2^32 cannot wrap to no threadgroups
+        grid[0] = uint((ulong(n) + ulong(a.group) - 1ul) / ulong(a.group));
     }
 }
 
