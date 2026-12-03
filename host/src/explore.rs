@@ -170,8 +170,14 @@ fn align<St: Copy + AsRef<[u64]>>(
     Ok(())
 }
 
-/// Expands `states`, one chunk of a level; `seen` is the visited set before the level
-fn expand_chunk<P: Spec>(states: &[P::St], seen: &FpSet, inline: bool) -> Result<Chunk<P::St>> {
+/// Expands `states`, one chunk of a level; `seen` is the visited set before the level, and
+/// `deadlock` whether a state with no successor deadlocks
+fn expand_chunk<P: Spec>(
+    states: &[P::St],
+    seen: &FpSet,
+    inline: bool,
+    deadlock: bool,
+) -> Result<Chunk<P::St>> {
     let mut chunk = Chunk {
         states: Vec::with_capacity(states.len()),
         succ: Vec::new(),
@@ -211,7 +217,7 @@ fn expand_chunk<P: Spec>(states: &[P::St], seen: &FpSet, inline: bool) -> Result
             gen_all: rec.gen_all,
             gen_in: rec.kept.len() as u64,
             failed: rec.failed,
-            dead: n == 0 && P::meta().check_deadlock,
+            dead: n == 0 && deadlock,
             first,
             len: chunk.succ.len() - first,
         });
@@ -226,6 +232,7 @@ fn expand<P: Spec>(
     level: &[P::St],
     seen: &FpSet,
     inline: bool,
+    deadlock: bool,
     threads: usize,
     budget: usize,
 ) -> Result<Vec<Chunk<P::St>>> {
@@ -240,7 +247,7 @@ fn expand<P: Spec>(
                 break;
             }
 
-            let chunk = expand_chunk::<P>(part(c), seen, inline)?;
+            let chunk = expand_chunk::<P>(part(c), seen, inline, deadlock)?;
             held += chunk.bytes();
             out.push(chunk);
         }
@@ -262,7 +269,7 @@ fn expand<P: Spec>(
                             break;
                         }
 
-                        let r = expand_chunk::<P>(part(c), seen, inline);
+                        let r = expand_chunk::<P>(part(c), seen, inline, deadlock);
                         if let Ok(chunk) = &r {
                             held.fetch_add(chunk.bytes(), Ordering::Relaxed);
                         }
@@ -402,7 +409,13 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<V
     let live = if P::meta().live.on && !args.skip_liveness {
         let mut tot = Totals::default();
         let res =
-            crate::liveness::run_counted::<P>(args.inline, threads, !args.trace.no_trace, &mut tot);
+crate::liveness::run_counted::<P>(
+            args.inline,
+            threads,
+            !args.trace.no_trace,
+            args.deadlock::<P>(),
+            &mut tot,
+        );
         bound = Bound {
             levels: Some(tot.depth),
             action: matches!(&res, Ok(out) if out["status"] == "property_violated" && out["kind"] == "action"),
@@ -423,6 +436,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<V
     };
     let res = search::<P>(
         args.inline,
+        args.deadlock::<P>(),
         threads,
         bound,
         BATCH_BYTES,
@@ -437,10 +451,11 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<V
     }
 }
 
-/// The search, stopping where `bound` says, in batches of about `budget` bytes; fails only
-/// when the runner does
+/// The search, stopping where `bound` says, in batches of about `budget` bytes, reporting a
+/// state with no successor when `deadlock`; fails only when the runner does
 fn search<P: Spec>(
     inline: bool,
+    deadlock: bool,
     threads: usize,
     bound: Bound,
     budget: usize,
@@ -491,7 +506,7 @@ fn search<P: Spec>(
         let mut next = Vec::new();
         let mut pos = 0;
         while pos < level.len() {
-            let chunks = expand::<P>(&level[pos..], &seen, inline, threads, budget)?;
+            let chunks = expand::<P>(&level[pos..], &seen, inline, deadlock, threads, budget)?;
             let mut src = pos;
             pos += chunks.iter().map(|c| c.states.len()).sum::<usize>();
             for chunk in chunks {
@@ -504,13 +519,14 @@ fn search<P: Spec>(
                         c.pruned(e.gen_all - e.gen_in - e.failed);
                     }
 
-                    // TLC stops on such a state before writing anything from it
-                    if e.failed > 0 || e.dead {
-                        err |= if e.failed > 0 {
-                            ERR_ENCODING
-                        } else {
-                            ERR_DEADLOCK
-                        };
+                    // TLC stops on such a state before writing anything from it; the level
+                    // reports the one `check` ranks first, as the plain search does
+                    if e.failed > 0 {
+                        err |= ERR_ENCODING;
+                        dump.stopped = true;
+                    }
+                    if e.dead {
+                        err |= ERR_DEADLOCK;
                         dump.stopped = true;
                     }
 
@@ -576,8 +592,10 @@ mod tests {
         let args = GenArgs {
             model: Some(model.into()),
             lib: None,
+            installed: false,
             inline: false,
             skip_liveness: false,
+            no_deadlock: false,
             trace: TraceArgs {
                 trace: false,
                 no_trace: true,
@@ -788,7 +806,7 @@ mod tests {
             stopped: false,
         };
         let Ended::Done(out) =
-            search::<P>(false, 4, Bound::default(), 1, Some(&mut cov), &mut dump).unwrap()
+            search::<P>(false, P::meta().check_deadlock, 4, Bound::default(), 1, Some(&mut cov), &mut dump).unwrap()
         else {
             panic!("ewd998big_n2 has no violation");
         };

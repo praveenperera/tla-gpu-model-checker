@@ -15,7 +15,6 @@ mod bundled;
 mod cfg;
 mod cv;
 mod emit;
-mod emit_msl;
 mod gpu;
 mod layout;
 mod liveness;
@@ -34,6 +33,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use ty::{Edge, Layout, Reach, Step, Ty};
+use warpspec_lir::{Dialect, LiveOff};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::{Library, check_file};
 
@@ -58,9 +58,19 @@ struct Args {
     /// --gpu-eligibility then says why
     #[arg(long)]
     emit_msl: Option<PathBuf>,
+    /// Also lower the model to CUDA C++ for the NVRTC backend: writes this .cu file and its
+    /// metadata beside it as .json, unless the lowering refuses the model, which
+    /// --gpu-eligibility then says why
+    #[arg(long)]
+    emit_cuda: Option<PathBuf>,
+    /// Also lower the model to a C99 model library for the CPU runner, which a C compiler
+    /// builds with no rustc: writes this .c file and its metadata and state layout beside it
+    /// as .json, unless the lowering refuses the model, which --gpu-eligibility then says why
+    #[arg(long)]
+    emit_c: Option<PathBuf>,
     /// Write what keeps the model off the GPU here, as `{"blockers": [...]}` (warpspec-lir's
-    /// `gpu::Blocker`s): PROPERTIES that need the liveness pass and, with --emit-msl, what
-    /// the Metal lowering refused; an empty list when nothing does
+    /// `gpu::Blocker`s): PROPERTIES that need the liveness pass and, with one of --emit-msl,
+    /// --emit-cuda or --emit-c, what that lowering refused; an empty list when nothing does
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
 }
@@ -2006,19 +2016,40 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
 fn main() -> Result<()> {
     color_eyre::install()?;
     let args = Args::parse();
-    let msl_json = args.emit_msl.as_ref().map(|p| p.with_extension("json"));
-    let outputs: Vec<(&str, &Path)> = [
-        Some(("OUT", args.out.as_path())),
-        args.emit_msl.as_deref().map(|p| ("--emit-msl", p)),
-        msl_json.as_deref().map(|p| ("--emit-msl's metadata", p)),
+    let lowerings: Vec<(Dialect, &PathBuf)> = [
+        (Dialect::Msl, &args.emit_msl),
+        (Dialect::Cuda, &args.emit_cuda),
+        (Dialect::C, &args.emit_c),
+    ]
+    .into_iter()
+    .filter_map(|(d, p)| p.as_ref().map(|p| (d, p)))
+    .collect();
+    // a lowering writes its metadata beside its code
+    let metas: Vec<PathBuf> = lowerings
+        .iter()
+        .map(|(_, p)| p.with_extension("json"))
+        .collect();
+    let mut outputs: Vec<(&str, &Path)> = vec![("OUT", args.out.as_path())];
+    for ((dialect, code), meta) in lowerings.iter().zip(&metas) {
+        let (flag, of_meta) = match dialect {
+            Dialect::Msl => ("--emit-msl", "--emit-msl's metadata"),
+            Dialect::Cuda => ("--emit-cuda", "--emit-cuda's metadata"),
+            Dialect::C => ("--emit-c", "--emit-c's metadata"),
+        };
+        outputs.extend([(flag, code.as_path()), (of_meta, meta.as_path())]);
+    }
+    outputs.extend(
         args.gpu_eligibility
             .as_deref()
             .map(|p| ("--gpu-eligibility", p)),
-    ]
-    .into_iter()
-    .flatten()
-    .collect();
+    );
     distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], &outputs)?;
+    // the file lists one backend's blockers, so it cannot say which of two lowerings refused
+    if args.gpu_eligibility.is_some() && lowerings.len() > 1 {
+        bail!(
+            "--gpu-eligibility lists one backend's blockers; pass one of --emit-msl, --emit-cuda and --emit-c"
+        );
+    }
     let (model, report) = generate(&args)?;
     let src = emit::file(&model, &report);
     // past this size rustc takes many minutes or more; the usual cause is a set operation
@@ -2039,31 +2070,59 @@ fn main() -> Result<()> {
     }
     std::fs::write(&args.out, &src)?;
     let spec_src = locate::Source::read(&args.spec);
-    let mut msl_blockers = Vec::new();
-    if let Some(path) = &args.emit_msl {
-        let name = args
-            .out
-            .file_stem()
-            .map_or_else(|| "model".into(), |s| s.to_string_lossy());
+    let name = args
+        .out
+        .file_stem()
+        .map_or_else(|| "model".into(), |s| s.to_string_lossy());
+    // each lowering's own blockers: what it refused or, when it lowered the model, the
+    // PROPERTIES whose liveness pass that backend cannot run
+    let mut refused: Vec<(Dialect, Vec<warpspec_lir::gpu::Blocker>)> = Vec::new();
+    let described = (!lowerings.is_empty()).then(|| layout::describe(&model));
+    for (dialect, path) in &lowerings {
+        let described = described.as_ref().expect("described for every lowering");
+        let lowered = match dialect {
+            // the model ABI's liveness callbacks are the Rust model's alone, so each PROPERTY
+            // that needs them keeps the model off the library, said once per PROPERTY
+            Dialect::C if model.live.on() => Err(None),
+            // a model library decodes its own counterexample states, so it needs the layout
+            Dialect::C => match described {
+                Ok(l) => warpspec_lir::lower_library(&src, &name, l),
+                Err(e) => Err(warpspec_lir::gpu::Blocker::new(
+                    warpspec_lir::gpu::Kind::UnsupportedConstruct,
+                    format!(
+                        "the state layout cannot be described for the model library's decoder: {e}"
+                    ),
+                    "none in the spec: report it with the spec",
+                )),
+            }
+            .map_err(Some),
+            d => warpspec_lir::lower_model(&src, &name, *d).map_err(Some),
+        };
         // a model the lowering refuses still checks on the CPU, and the blockers say why
-        match emit_msl::lower(&src, &name) {
+        match lowered {
             Ok(low) => {
-                std::fs::write(path, &low.msl)?;
-                let mut meta = low.meta;
-                // the state layout rides along, so the Metal backend decodes a counterexample
+                std::fs::write(path, &low.code)?;
+                let mut meta = serde_json::to_value(&low.meta)?;
+                // the state layout rides along, so a GPU backend decodes a counterexample
                 // without compiling the Rust model's decoders; one the decoder cannot describe
-                // costs only the GPU trace, never the Metal search
-                match layout::describe(&model)
+                // costs only the GPU trace, never the GPU search
+                match described
+                    .as_ref()
+                    .map_err(Clone::clone)
                     .and_then(|l| serde_json::to_value(l).map_err(|e| e.to_string()))
                 {
-                    Ok(layout) => meta["layout"] = layout,
+                    Ok(l) => meta["layout"] = l,
                     Err(e) => meta["layout_error"] = e.into(),
                 }
                 std::fs::write(path.with_extension("json"), serde_json::to_string(&meta)?)?;
+                let live = low.live_off.as_ref().map_or_else(Vec::new, |off| {
+                    gpu::liveness(&model, spec_src.as_ref(), gpu::NoPass::Gpu(off))
+                });
+                refused.push((*dialect, live));
             }
             Err(b) => {
-                // a caller that loads the paths must not find an earlier model's MSL there
-                for p in [path.clone(), path.with_extension("json")] {
+                // a caller that loads the paths must not find an earlier model's code there
+                for p in [path.to_path_buf(), path.with_extension("json")] {
                     match std::fs::remove_file(&p) {
                         Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                             bail!("remove the stale {}: {e}", p.display())
@@ -2071,23 +2130,41 @@ fn main() -> Result<()> {
                         _ => {}
                     }
                 }
-                msl_blockers = gpu::lowering("Metal", b, &model, spec_src.as_ref())
+                // the liveness PROPERTIES would not lift the refusal, so it stands alone
+                let bs = match b {
+                    Some(b) => gpu::lowering(dialect.backend(), b, &model, spec_src.as_ref()),
+                    None => gpu::liveness(&model, spec_src.as_ref(), gpu::NoPass::Library),
+                };
+                refused.push((*dialect, bs));
             }
         }
     }
-    let mut blockers = msl_blockers;
-    blockers.extend(gpu::liveness(&model, spec_src.as_ref()));
     match &args.gpu_eligibility {
-        Some(path) => std::fs::write(
-            path,
-            serde_json::to_string(&serde_json::json!({ "blockers": blockers }))?,
-        )?,
-        None => {
-            for b in blockers.iter().filter(|_| args.emit_msl.is_some()) {
-                eprintln!(
-                    "note: the Metal backend cannot check this model: {b}; {}",
-                    b.hint
+        Some(path) => {
+            let mut blockers: Vec<warpspec_lir::gpu::Blocker> =
+                refused.into_iter().flat_map(|(_, bs)| bs).collect();
+            // with no lowering the backend is cuda-oxide, which has no liveness pass
+            if lowerings.is_empty() {
+                blockers = gpu::liveness(
+                    &model,
+                    spec_src.as_ref(),
+                    gpu::NoPass::Gpu(&LiveOff::Backend),
                 );
+            }
+            std::fs::write(
+                path,
+                serde_json::to_string(&serde_json::json!({ "blockers": blockers }))?,
+            )?
+        }
+        None => {
+            for (dialect, bs) in &refused {
+                for b in bs {
+                    eprintln!(
+                        "note: the {} backend cannot check this model: {b}; {}",
+                        dialect.backend(),
+                        b.hint
+                    );
+                }
             }
         }
     }

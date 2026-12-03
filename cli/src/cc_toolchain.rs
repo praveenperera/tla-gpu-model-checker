@@ -20,7 +20,7 @@
 use std::ffi::OsString;
 use std::io::{BufRead, IsTerminal, Read, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::Command;
 
 use sha2::{Digest, Sha256};
 
@@ -149,10 +149,10 @@ impl CCompiler {
         for dir in includes {
             cmd.arg("-I").arg(dir);
         }
-        cmd.arg(src).arg("-o").arg(out).stdin(Stdio::null());
-        let res = cmd
-            .output()
-            .map_err(|e| format!("run {}: {e}", self.display()))?;
+        cmd.arg(src).arg("-o").arg(out);
+        // in a process group of its own, so the compiler dies with warpspec
+        let res =
+            crate::proc::output(&mut cmd).map_err(|e| format!("run {}: {e}", self.display()))?;
         if !res.status.success() {
             let stderr = String::from_utf8_lossy(&res.stderr);
             let detail: Vec<&str> = stderr.lines().take(8).collect();
@@ -203,11 +203,22 @@ impl Consent {
     }
 }
 
-/// Whether stdin and stderr are a terminal outside CI, so a prompt can be answered
+/// Whether stdin, stdout and stderr are all a terminal outside CI, so a prompt can be
+/// answered; a run piped anywhere, such as into `tee`, never prompts
 pub fn interactive() -> bool {
-    std::io::stdin().is_terminal()
-        && std::io::stderr().is_terminal()
-        && std::env::var_os("CI").is_none_or(|v| v.is_empty() || v == "false")
+    interactive_with(
+        [
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+            std::io::stderr().is_terminal(),
+        ],
+        std::env::var_os("CI").as_deref(),
+    )
+}
+
+/// [`interactive`] given whether stdin, stdout and stderr are terminals and the value of `CI`
+pub fn interactive_with(terminals: [bool; 3], ci: Option<&std::ffi::OsStr>) -> bool {
+    terminals.iter().all(|&t| t) && ci.is_none_or(|v| v.is_empty() || v == "false")
 }
 
 /// What discovery reads from the environment
@@ -333,21 +344,21 @@ pub struct Curl;
 
 impl Fetch for Curl {
     fn fetch(&self, url: &str, dest: &Path) -> Result<(), String> {
-        let out = Command::new("curl")
-            .args([
-                "--proto",
-                "=https",
-                "--tlsv1.2",
-                "-fsSL",
-                "--retry",
-                "2",
-                "-o",
-            ])
-            .arg(dest)
-            .arg(url)
-            .stdin(Stdio::null())
-            .output()
-            .map_err(|e| format!("run curl: {e}"))?;
+        let out = crate::proc::output(
+            Command::new("curl")
+                .args([
+                    "--proto",
+                    "=https",
+                    "--tlsv1.2",
+                    "-fsSL",
+                    "--retry",
+                    "2",
+                    "-o",
+                ])
+                .arg(dest)
+                .arg(url),
+        )
+        .map_err(|e| format!("run curl: {e}"))?;
         if out.status.success() {
             Ok(())
         } else {
@@ -570,11 +581,11 @@ fn probe(cc: &CCompiler, dir: &Path) -> Result<(), String> {
     }
 }
 
-/// A directory under `<root>/tmp` removed when dropped
-struct TempDir(PathBuf);
+/// A directory removed with everything in it when dropped
+pub(crate) struct TempDir(pub(crate) PathBuf);
 
 impl TempDir {
-    fn path(&self) -> &Path {
+    pub(crate) fn path(&self) -> &Path {
         &self.0
     }
 }
@@ -655,14 +666,14 @@ pub fn install_zig(
     let unpacked = staging.path().join("unpacked");
     std::fs::create_dir_all(&unpacked)
         .map_err(|e| format!("create {}: {e}", unpacked.display()))?;
-    let out = Command::new("tar")
-        .arg("-xf")
-        .arg(&archive)
-        .arg("-C")
-        .arg(&unpacked)
-        .stdin(Stdio::null())
-        .output()
-        .map_err(|e| format!("run tar: {e}"))?;
+    let out = crate::proc::output(
+        Command::new("tar")
+            .arg("-xf")
+            .arg(&archive)
+            .arg("-C")
+            .arg(&unpacked),
+    )
+    .map_err(|e| format!("run tar: {e}"))?;
     if !out.status.success() {
         return Err(format!(
             "tar could not unpack {}: {}",
@@ -706,16 +717,34 @@ pub fn discover(cache_root: &Path, consent: Consent) -> Result<CCompiler, Unavai
 
 #[cfg(test)]
 mod tests {
+    /// A prompt needs all three standard streams on a terminal outside CI, so a run piped into
+    /// `tee` or reading a file never asks
+    #[test]
+    fn only_a_run_wholly_at_a_terminal_is_interactive() {
+        use std::ffi::OsStr;
+        assert!(interactive_with([true; 3], None));
+        assert!(interactive_with([true; 3], Some(OsStr::new("false"))));
+        assert!(interactive_with([true; 3], Some(OsStr::new(""))));
+        assert!(!interactive_with([true; 3], Some(OsStr::new("true"))));
+        assert!(!interactive_with([false, true, true], None));
+        assert!(!interactive_with([true, false, true], None));
+        assert!(!interactive_with([true, true, false], None));
+    }
+
+    #[cfg(unix)]
     use std::cell::Cell;
 
     use super::*;
 
+    #[cfg(unix)]
     /// Copies a local file in place of a download, counting the calls
+    #[cfg(unix)]
     struct LocalFetch {
         file: PathBuf,
         calls: Cell<u32>,
     }
 
+    #[cfg(unix)]
     impl Fetch for LocalFetch {
         fn fetch(&self, _url: &str, dest: &Path) -> Result<(), String> {
             self.calls.set(self.calls.get() + 1);
@@ -725,9 +754,12 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// Answers a prompt with a fixed reply, counting the questions
+    #[cfg(unix)]
     struct Answer(bool, u32);
 
+    #[cfg(unix)]
     impl Prompt for Answer {
         fn confirm(&mut self, _message: &str) -> bool {
             self.1 += 1;
@@ -782,6 +814,7 @@ mod tests {
         path
     }
 
+    #[cfg(unix)]
     fn discovery_with<'a>(
         env: &'a Env,
         root: &'a Path,
@@ -1188,8 +1221,12 @@ mod tests {
         let cc = discover(r.path(), Consent::Refused).unwrap_or_else(|e| panic!("{e}"));
         let fixtures = repo.join("host/tests/fixtures");
         let lib = r.path().join(shared_library_name("diehard"));
-        cc.compile_shared(&fixtures.join("diehard.c"), &[&fixtures], &lib)
-            .unwrap();
+        cc.compile_shared(
+            &fixtures.join("diehard.c"),
+            &[&repo.join("host/include")],
+            &lib,
+        )
+        .unwrap();
 
         let tree = crate::runtime::write_into(&r.path().join("tree")).unwrap();
         let list = r.path().join("models.rs");

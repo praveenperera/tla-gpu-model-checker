@@ -5,7 +5,9 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::eligibility::Ineligible;
-use crate::outcome::{Diagnostics, EvalError, Failure, Found, SimRun, Stats, Verdict};
+use crate::outcome::{
+    Diagnostics, EvalError, Failure, Found, OverflowSite, SimRun, Stats, Verdict,
+};
 use crate::runner::Simulate;
 
 /// The cache entry a check used
@@ -83,6 +85,8 @@ pub struct Draft {
     pub spec: Option<PathBuf>,
     pub cfg: Option<PathBuf>,
     pub backend: Option<&'static str>,
+    /// What compiled the model a CPU check ran
+    pub cpu_backend: Option<crate::cpu_backend::CpuBackend>,
     pub threads: Option<usize>,
     pub device: Option<String>,
     pub mode: Mode,
@@ -124,6 +128,7 @@ impl Draft {
             spec: None,
             cfg: None,
             backend: None,
+            cpu_backend: None,
             threads: None,
             device: None,
             mode: Mode::Exhaustive,
@@ -173,12 +178,18 @@ impl Report {
                 let (kind, invariant) = match e {
                     EvalError::Assumption(_) => ("assumption", None),
                     EvalError::Invariant(n) => ("evaluation", Some(n.clone())),
-                    EvalError::EncodingOverflow(n) => ("encoding_overflow", n.clone()),
+                    EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
+                        ("encoding_overflow", Some(n.clone()))
+                    }
+                    EvalError::EncodingOverflow(OverflowSite::Next { .. }) => {
+                        ("encoding_overflow", None)
+                    }
                 };
-                (
-                    Value::Null,
-                    json!({ "kind": kind, "invariant": invariant, "message": describe(verdict), "hint": eval_hint(e) }),
-                )
+                let mut error = json!({ "kind": kind, "invariant": invariant, "message": describe(verdict), "hint": eval_hint(e) });
+                if let EvalError::EncodingOverflow(OverflowSite::Next { action }) = e {
+                    error["action"] = json!(action);
+                }
+                (Value::Null, error)
             }
             Verdict::Stopped(s) => (
                 Value::Null,
@@ -201,6 +212,7 @@ impl Report {
             "spec": path(&self.draft.spec).or_else(|| path(&self.draft.spec_arg)),
             "cfg": path(&self.draft.cfg),
             "backend": self.draft.backend,
+            "cpu_backend": self.draft.cpu_backend.map(crate::cpu_backend::CpuBackend::name),
             "threads": self.draft.threads,
             "device": self.draft.device,
             "stats": stats,
@@ -260,11 +272,16 @@ impl Report {
             name(&self.draft.cfg),
             self.draft.backend,
         ) {
+            let with = self
+                .draft
+                .cpu_backend
+                .map(|b| format!(" with the {b}"))
+                .unwrap_or_default();
             let on = match (backend, self.draft.threads, &self.draft.device) {
                 (_, _, Some(dev)) => format!("on {dev}"),
-                (_, Some(1), None) => "on the CPU (1 thread)".to_string(),
-                (_, Some(t), None) => format!("on the CPU ({t} threads)"),
-                _ => "on the CPU".to_string(),
+                (_, Some(1), None) => format!("on the CPU (1 thread){with}"),
+                (_, Some(t), None) => format!("on the CPU ({t} threads){with}"),
+                _ => format!("on the CPU{with}"),
             };
             let verb = match self.draft.mode {
                 Mode::Simulate => "simulating",
@@ -605,8 +622,9 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Deadlock => "Error: Deadlock reached.".to_string(),
         Verdict::Error(EvalError::Assumption(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::Invariant(n)) => format!("Error: Evaluating invariant {n} failed."),
-        Verdict::Error(EvalError::EncodingOverflow(Some(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
-        Verdict::Error(EvalError::EncodingOverflow(None)) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.".to_string(),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.".to_string(),
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a) })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action failed."),
         Verdict::Stopped(s) => format!("{}: {}", serde_json::to_value(s.kind).ok().and_then(|k| k.as_str().map(str::to_string)).unwrap_or_default().replace('_', " "), s.message),
         Verdict::Violations { found, .. } => describe(&found.primary().failure.verdict()),
     }

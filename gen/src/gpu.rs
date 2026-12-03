@@ -2,16 +2,27 @@
 //! with what only the generator knows (which state variable a wide value is, which PROPERTIES
 //! need the liveness pass) and where the spec declares them
 
+use warpspec_lir::LiveOff;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::Model;
 use crate::locate::Source;
 use crate::ty::{Lay, Ty, seq_fit};
 
-/// One blocker for each PROPERTY whose liveness checks survived simplification, which no GPU
-/// driver runs: the names come from the lowered checks, so a PROPERTY that folds to TRUE or
-/// to invariants blocks nothing
-pub fn liveness(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
+/// The backend that runs no liveness pass for the cfg's PROPERTIES
+#[derive(Clone, Copy, Debug)]
+pub enum NoPass<'a> {
+    /// A GPU backend, for the reason given
+    Gpu(&'a LiveOff),
+    /// A model library (the C lowering), which the CPU runs without rustc: only the rustc
+    /// runner has the liveness pass
+    Library,
+}
+
+/// One blocker for each PROPERTY whose liveness checks survived simplification, which the
+/// backend does not run, as `off` says: the names come from the lowered checks, so a
+/// PROPERTY that folds to TRUE or to invariants blocks nothing
+pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker> {
     let l = &model.live;
     let mut names: Vec<&str> = Vec::new();
     let all = l.inits.iter().map(|(n, _)| n);
@@ -24,13 +35,35 @@ pub fn liveness(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
     let at = |n: &str| src.and_then(|s| s.definition(n));
     // in the spec's order where it is known, as the cfg usually lists them
     names.sort_by_key(|n| at(n).map(|l| (l.line, l.column)));
+    let skip = "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked";
+    let (why, hint) = match off {
+        NoPass::Library => (
+            "which only the rustc runner has".to_string(),
+            "rerun with --skip-liveness to check safety without rustc, leaving the liveness \
+             PROPERTIES unchecked"
+                .to_string(),
+        ),
+        NoPass::Gpu(LiveOff::Backend) => {
+            ("which runs on the CPU only".to_string(), skip.to_string())
+        }
+        NoPass::Gpu(LiveOff::Atoms(w)) => (
+            format!("and the Metal lowering cannot translate its atoms: {w}"),
+            skip.to_string(),
+        ),
+        NoPass::Gpu(LiveOff::Symmetry) => (
+            "which the Metal backend does not run under the cfg's SYMMETRY: its pass keeps \
+             every state, not one per symmetry class"
+                .to_string(),
+            format!("{skip}, or drop SYMMETRY from the cfg"),
+        ),
+    };
     names
         .into_iter()
         .map(|n| {
             Blocker::new(
                 Kind::Liveness,
-                format!("PROPERTY {n} needs the liveness pass, which runs on the CPU only"),
-                "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
+                format!("PROPERTY {n} needs the liveness pass, {why}"),
+                hint.clone(),
             )
             .about(SubjectKind::Property, n)
             .at(at(n))

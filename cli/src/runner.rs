@@ -39,6 +39,8 @@ pub struct BuildPlan<'a> {
 pub enum BuildError {
     /// cuda-oxide could not compile the model's kernels, which the CPU runner does without
     Kernels(Stop),
+    /// No `cargo` on PATH to compile the runner with
+    NoCargo,
     Other(Stop),
 }
 
@@ -80,6 +82,12 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         });
     }
 
+    if crate::cc_toolchain::Env::from_process()
+        .which("cargo")
+        .is_none()
+    {
+        return Err(BuildError::NoCargo);
+    }
     let start = Instant::now();
     let model = plan.model_dir.join("model.rs");
     let (host_dir, features) = match plan.gpu {
@@ -108,7 +116,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
             if plan.gpu.is_some() { "GPU" } else { "CPU" }
         );
     }
-    let target = plan.cache.target_dir();
+    let target = plan.cache.target_dir(crate::runtime::hash());
     let mut cmd = cargo();
     cmd.args([
         "build",
@@ -177,9 +185,7 @@ pub(crate) fn built_executable(messages: &str, name: &str) -> Option<PathBuf> {
 
 /// Runs a build, returning its stdout, or its error lines on failure
 pub(crate) fn run_build(mut cmd: Command, what: &str) -> Result<String, Stop> {
-    let out = cmd
-        .stdin(Stdio::null())
-        .output()
+    let out = crate::proc::output(cmd.stdin(Stdio::null()))
         .map_err(|e| Stop::new(StopKind::Build, format!("{what}: run cargo: {e}")))?;
     if out.status.success() {
         return Ok(String::from_utf8_lossy(&out.stdout).into_owned());
@@ -244,6 +250,8 @@ impl Diagnostics {
 pub struct RunPlan {
     pub threads: usize,
     pub skip_liveness: bool,
+    /// Report no deadlock whatever the cfg says, a runner flag that keeps the cache key
+    pub no_deadlock: bool,
     pub no_trace: bool,
     pub search: Search,
 }
@@ -297,8 +305,9 @@ pub struct RunOutput {
     pub seconds: f64,
 }
 
-pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
-    let mut cmd = command(runner, plan);
+pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
+    let mut cmd = command_for(exe, plan);
+    let runner = exe.parts().0;
     let start = Instant::now();
     let failed =
         |e: std::io::Error| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display()));
@@ -321,9 +330,12 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
             .spawn()
             .map_err(failed)?;
         pause.forward_to(child.id());
+        // SIGHUP and SIGQUIT, which the runner does not pause on, kill its group as they
+        // kill every other child's, and Ctrl-Z stops it with this process
+        let _registered = crate::proc::Registered::new(child.id());
         child.wait_with_output().map_err(failed)?
     } else {
-        cmd.output().map_err(failed)?
+        crate::proc::output(&mut cmd).map_err(failed)?
     };
     Ok(RunOutput {
         success: out.status.success(),
@@ -333,37 +345,80 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
     })
 }
 
-/// The runner's command line for `plan`
-pub fn command(runner: &Path, plan: &RunPlan) -> Command {
-    let mut cmd = Command::new(runner);
+/// What runs a check: a runner rustc built with the model compiled in, or `warpspec` itself
+/// running the host drivers over a model compiled without rustc (`zero_rustc`)
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Exe {
+    Built(PathBuf),
+    Zero { warpspec: PathBuf, model: ZeroModel },
+}
+
+/// A model `warpspec __runner` runs
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ZeroModel {
+    /// Compiled by Cranelift in the runner process from the generated model, described by
+    /// the generator's description of its C lowering
+    Jit {
+        model: PathBuf,
+        description: PathBuf,
+    },
+    /// A model library a C compiler built from the generated model, which a checkpoint names
+    /// as the JIT and a runner rustc built do
+    Library { model: PathBuf, library: PathBuf },
+}
+
+impl Exe {
+    /// The program, the arguments before the driver's command, and the driver's flags that
+    /// name the model
+    fn parts(&self) -> (&Path, Vec<std::ffi::OsString>, Vec<std::ffi::OsString>) {
+        match self {
+            Exe::Built(p) => (p, Vec::new(), vec!["--model".into(), MODEL_NAME.into()]),
+            Exe::Zero { warpspec, model } => {
+                let (rs, flag, lowering) = match model {
+                    ZeroModel::Jit { model, description } => (model, "--description", description),
+                    ZeroModel::Library { model, library } => (model, "--library", library),
+                };
+                let lead = vec![
+                    "__runner".into(),
+                    "--model".into(),
+                    rs.clone().into_os_string(),
+                    flag.into(),
+                    lowering.clone().into_os_string(),
+                    "--".into(),
+                ];
+                (warpspec, lead, vec!["--installed".into()])
+            }
+        }
+    }
+}
+
+/// The command line that runs `plan` on `exe`
+pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
+    let (program, lead, model) = exe.parts();
+    let mut cmd = Command::new(program);
+    cmd.args(lead);
     let threads = plan.threads.to_string();
     match &plan.search {
         Search::Simulate(sim) => {
-            cmd.args([
-                "gen-cpu-simulate",
-                "--model",
-                MODEL_NAME,
-                "--threads",
-                &threads,
-            ]);
+            cmd.arg("gen-cpu-simulate")
+                .args(&model)
+                .args(["--threads", &threads]);
             cmd.arg("--num-traces").arg(sim.traces.to_string());
             cmd.arg("--depth").arg(sim.depth.to_string());
             cmd.arg("--seed").arg(sim.seed.to_string());
         }
         Search::Dfid(depth) => {
-            cmd.args([
-                "gen-cpu-dfid",
-                "--model",
-                MODEL_NAME,
-                "--max-depth",
-                &depth.to_string(),
-            ]);
+            cmd.arg("gen-cpu-dfid")
+                .args(&model)
+                .args(["--max-depth", &depth.to_string()]);
         }
         Search::Bfs(bfs) => {
             if bfs.gpu {
-                cmd.args(["gen-gpu-bfs", "--model", MODEL_NAME]);
+                cmd.arg("gen-gpu-bfs").args(&model);
             } else {
-                cmd.args(["gen-cpu-bfs", "--model", MODEL_NAME, "--threads", &threads]);
+                cmd.arg("gen-cpu-bfs")
+                    .args(&model)
+                    .args(["--threads", &threads]);
             }
             if let Some(s) = bfs.slots {
                 cmd.arg("--slots").arg(s.to_string());
@@ -410,6 +465,9 @@ pub fn command(runner: &Path, plan: &RunPlan) -> Command {
     if plan.skip_liveness {
         cmd.arg("--skip-liveness");
     }
+    if plan.no_deadlock {
+        cmd.arg("--no-deadlock");
+    }
     if plan.no_trace {
         cmd.arg("--no-trace");
     }
@@ -448,6 +506,7 @@ mod tests {
             let plan = RunPlan {
                 threads: 4,
                 skip_liveness: true,
+                no_deadlock: true,
                 no_trace: false,
                 search: Search::Bfs(Bfs {
                     slots: None,
@@ -471,7 +530,7 @@ mod tests {
                     },
                 }),
             };
-            command(Path::new("/r"), &plan)
+            command_for(&Exe::Built("/r".into()), &plan)
                 .get_args()
                 .map(|a| a.to_string_lossy().into_owned())
                 .collect::<Vec<_>>()
@@ -479,11 +538,11 @@ mod tests {
         };
         assert_eq!(
             args(true),
-            "gen-gpu-bfs --model user_spec --compact 64 --frontier 1048576 --spill /s --spill-ram 4096 --skip-liveness"
+            "gen-gpu-bfs --model user_spec --compact 64 --frontier 1048576 --spill /s --spill-ram 4096 --skip-liveness --no-deadlock"
         );
         assert_eq!(
             args(false),
-            "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --checkpoint /c --checkpoint-interval 0 --recover /c --dump-dot /d.dot --coverage --skip-liveness"
+            "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --checkpoint /c --checkpoint-interval 0 --recover /c --dump-dot /d.dot --coverage --skip-liveness --no-deadlock"
         );
     }
 
@@ -492,16 +551,17 @@ mod tests {
         let plan = RunPlan {
             threads: 8,
             skip_liveness: true,
+            no_deadlock: true,
             no_trace: true,
             search: Search::Dfid(NonZeroU32::new(5).expect("5 is not 0")),
         };
-        let args: Vec<String> = command(Path::new("/r"), &plan)
+        let args: Vec<String> = command_for(&Exe::Built("/r".into()), &plan)
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
         assert_eq!(
             args.join(" "),
-            "gen-cpu-dfid --model user_spec --max-depth 5 --skip-liveness --no-trace"
+            "gen-cpu-dfid --model user_spec --max-depth 5 --skip-liveness --no-deadlock --no-trace"
         );
     }
 
@@ -510,6 +570,7 @@ mod tests {
         let plan = RunPlan {
             threads: 3,
             skip_liveness: false,
+            no_deadlock: false,
             no_trace: true,
             search: Search::Simulate(Simulate {
                 traces: 500,
@@ -517,7 +578,7 @@ mod tests {
                 seed: 9,
             }),
         };
-        let args: Vec<String> = command(Path::new("/r"), &plan)
+        let args: Vec<String> = command_for(&Exe::Built("/r".into()), &plan)
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
