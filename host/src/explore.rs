@@ -617,7 +617,7 @@ fn search<P: Spec>(
 mod tests {
     use super::*;
     use crate::checkpoint::CheckpointArgs;
-    use crate::generated::{CpuBfs, Models, TraceArgs, with_spec};
+    use crate::generated::{AutoArgs, CpuBfs, Models, TraceArgs, with_spec};
     use crate::spill::SpillArgs;
 
     fn run_model(model: &str, threads: usize, diag: &DiagArgs) -> Value {
@@ -634,13 +634,14 @@ mod tests {
                 trace_limit: 1 << 20,
             },
         };
-        let (spill, ck) = (SpillArgs::default(), CheckpointArgs::default());
+        let (spill, ck, auto) = (SpillArgs::default(), CheckpointArgs::default(), AutoArgs::default());
         let bfs = CpuBfs {
             args: &args,
             threads,
-            slots: 1 << 24,
+            slots: None,
             compact: None,
             spill: &spill,
+            auto: &auto,
             ck: &ck,
             diag,
         };
