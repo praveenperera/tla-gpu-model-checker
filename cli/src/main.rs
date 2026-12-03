@@ -184,6 +184,15 @@ struct CheckArgs {
     /// report each with a shortest trace (TLC's -continue); runs on the CPU
     #[arg(long = "continue")]
     continue_search: bool,
+    /// Write the explored state graph to PATH as Graphviz DOT, as TLC's `-dump dot,actionlabels`
+    /// does: initial states filled, one edge per generated transition labeled with its action.
+    /// CPU only; runs a deterministic search that labels every transition
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover"])]
+    dump_dot: Option<PathBuf>,
+    /// Report how many states each action generated and how many were new, as TLC's
+    /// `-coverage` does, flagging actions that generated none. CPU only
+    #[arg(long, conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover"])]
+    coverage: bool,
     /// Print one JSON object on stdout instead of the human-readable summary
     #[arg(long)]
     json: bool,
@@ -323,11 +332,20 @@ fn toolchain(args: &ToolchainArgs) -> ExitCode {
 
 /// The options `warpspec check` runs with, from its arguments
 fn check_options(args: CheckArgs) -> CheckOptions {
+    let diagnostics = runner::Diagnostics {
+        // the runner may run elsewhere than here, and the report names the file it wrote
+        dump_dot: args.dump_dot.map(|p| std::path::absolute(&p).unwrap_or(p)),
+        coverage: args.coverage,
+    };
     CheckOptions {
         spec: args.spec,
         cfg: args.cfg,
-        // the depth-first search runs on the CPU only
-        backend: BackendChoice::from_flags(args.cpu || args.dfid.is_some(), args.gpu),
+        // the depth-first search, and the labeled search --dump-dot and --coverage need, run
+        // on the CPU only
+        backend: BackendChoice::from_flags(
+            args.cpu || args.dfid.is_some() || diagnostics.any(),
+            args.gpu,
+        ),
         simulate: args.simulate.then(|| runner::Simulate {
             traces: args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
             depth: args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
@@ -361,6 +379,7 @@ fn check_options(args: CheckArgs) -> CheckOptions {
         no_cache: args.no_cache,
         build_only: args.build_only,
         progress: !args.json,
+        diagnostics,
     }
 }
 

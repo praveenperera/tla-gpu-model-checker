@@ -290,8 +290,19 @@ fn atom_error<P: Spec>(base: usize, code: u32) -> Result<()> {
 /// `liveness_violated`. With `decode`, a violated temporal property's lasso is printed to
 /// stderr as TLC prints it and its decoded states go in the object's `counterexample`
 pub fn run<P: Spec>(inline: bool, threads: usize, decode: bool) -> Result<Value> {
+    run_counted::<P>(inline, threads, decode, &mut Totals::default())
+}
+
+/// `run`, leaving in `tot` the counts of the search as far as it went, so the caller knows
+/// the level it stopped after even when it failed
+pub fn run_counted<P: Spec>(
+    inline: bool,
+    threads: usize,
+    decode: bool,
+    tot: &mut Totals,
+) -> Result<Value> {
     let mut text = None;
-    let out = search::<P>(inline, threads, decode.then_some(&mut text))?;
+    let out = search::<P>(inline, threads, decode.then_some(&mut text), tot)?;
     if let Some(text) = text {
         eprint!("{text}");
     }
@@ -304,6 +315,7 @@ fn search<P: Spec>(
     inline: bool,
     threads: usize,
     text: Option<&mut Option<String>>,
+    tot: &mut Totals,
 ) -> Result<Value> {
     let start = Instant::now();
     let sw = P::meta().live.state_atoms.div_ceil(64).max(1);
@@ -319,7 +331,6 @@ fn search<P: Spec>(
         ew,
     };
     let mut index = FpMap::default();
-    let mut tot = Totals::default();
     let budget = memory_budget();
 
     // Init, through the same steps as the safety driver's seed
@@ -349,7 +360,7 @@ fn search<P: Spec>(
                 property: name,
                 lasso: None,
             };
-            return Ok(report::<P>(&tot, &g, start, v.json(), None));
+            return Ok(report::<P>(tot, &g, start, v.json(), None));
         }
     }
 
@@ -461,7 +472,7 @@ fn search<P: Spec>(
                     property: P::meta().live.action[k].0,
                     lasso: None,
                 };
-                return Ok(report::<P>(&tot, &g, start, v.json(), None));
+                return Ok(report::<P>(tot, &g, start, v.json(), None));
             }
             Some(ActionFail::Error(k)) => {
                 atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1)?;
@@ -492,7 +503,7 @@ fn search<P: Spec>(
                 lasso: Some((lasso.stem_steps(), lasso.cycle_steps())),
             };
             let mut out = report::<P>(
-                &tot,
+                tot,
                 &g,
                 start,
                 v.json(),
@@ -515,7 +526,7 @@ fn search<P: Spec>(
     }
 
     Ok(report::<P>(
-        &tot,
+        tot,
         &g,
         start,
         json!({"status": "ok"}),
@@ -1022,7 +1033,7 @@ mod tests {
     /// states too
     fn check_lasso<P: Spec>(property: &str, log: &str, same: bool) -> Value {
         let mut text = None;
-        let out = search::<P>(false, 2, Some(&mut text)).unwrap();
+        let out = search::<P>(false, 2, Some(&mut text), &mut Totals::default()).unwrap();
         let text = text.expect("a lasso's text");
         assert!(
             text.starts_with(&format!(

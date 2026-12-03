@@ -225,6 +225,21 @@ pub struct Checkpoint {
     pub recover: Option<PathBuf>,
 }
 
+/// `--dump-dot PATH` and `--coverage`, which the CPU driver alone reports
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Diagnostics {
+    /// Where to write the state graph, absolute so it does not depend on the runner's
+    /// directory
+    pub dump_dot: Option<PathBuf>,
+    pub coverage: bool,
+}
+
+impl Diagnostics {
+    pub fn any(&self) -> bool {
+        self.dump_dot.is_some() || self.coverage
+    }
+}
+
 /// How to run a runner
 pub struct RunPlan {
     pub threads: usize,
@@ -256,6 +271,7 @@ pub struct Bfs {
     pub trace_limit: Option<u64>,
     /// `--continue`, which only the CPU driver takes
     pub continue_search: bool,
+    pub diagnostics: Diagnostics,
 }
 
 /// `--simulate`: how many random behaviors to walk, how far, and the seed they derive from
@@ -381,6 +397,14 @@ pub fn command(runner: &Path, plan: &RunPlan) -> Command {
             if bfs.continue_search {
                 cmd.arg("--continue");
             }
+            if !bfs.gpu {
+                if let Some(p) = &bfs.diagnostics.dump_dot {
+                    cmd.arg("--dump-dot").arg(p);
+                }
+                if bfs.diagnostics.coverage {
+                    cmd.arg("--coverage");
+                }
+            }
         }
     }
     if plan.skip_liveness {
@@ -419,7 +443,7 @@ mod tests {
     }
 
     #[test]
-    fn frontier_reaches_only_the_gpu_driver_and_spill_both() {
+    fn frontier_reaches_only_the_gpu_driver_diagnostics_only_the_cpu_and_spill_both() {
         let args = |gpu| {
             let plan = RunPlan {
                 threads: 4,
@@ -441,6 +465,10 @@ mod tests {
                     gpu,
                     trace_limit: None,
                     continue_search: false,
+                    diagnostics: Diagnostics {
+                        dump_dot: Some("/d.dot".into()),
+                        coverage: true,
+                    },
                 }),
             };
             command(Path::new("/r"), &plan)
@@ -455,7 +483,7 @@ mod tests {
         );
         assert_eq!(
             args(false),
-            "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --checkpoint /c --checkpoint-interval 0 --recover /c --skip-liveness"
+            "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --checkpoint /c --checkpoint-interval 0 --recover /c --dump-dot /d.dot --coverage --skip-liveness"
         );
     }
 

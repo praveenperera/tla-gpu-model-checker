@@ -932,14 +932,19 @@ pub struct CpuBfs<'a> {
     pub compact: Option<u64>,
     pub spill: &'a crate::spill::SpillArgs,
     pub ck: &'a CheckpointArgs,
+    pub diag: &'a crate::explore::DiagArgs,
 }
 
 impl WithModel for CpuBfs<'_> {
     type Out = Result<Value>;
 
     fn run<P: Spec>(self) -> Result<Value> {
-        let Self { args, threads, slots, compact, spill, ck } = self;
+        let Self { args, threads, slots, compact, spill, ck, diag } = self;
         let t = args.trace;
+        if diag.any() {
+            return traced::<P>(crate::explore::run::<P>(args, threads, diag), t, threads);
+        }
+
         if !args.skip_liveness && P::meta().live.on {
             if compact.is_some() {
                 bail!("the liveness pass keeps its own state graph; --compact needs --skip-liveness");
@@ -964,7 +969,8 @@ impl WithModel for CpuBfs<'_> {
 /// `gen-cpu-bfs` once a model library, if the run names one, is installed
 #[cfg_attr(not(all(test, feature = "dynamic", not(feature = "sweep"))), allow(dead_code, reason = "the model ABI's tests run the search on a model they install themselves"))]
 pub(crate) fn cpu_run<M: Registry>(args: &GenArgs, threads: usize, slots: u64, compact: Option<u64>, spill: &crate::spill::SpillArgs, ck: &CheckpointArgs) -> Result<Value> {
-    with_installed::<M, _>(args, CpuBfs { args, threads, slots, compact, spill, ck })?
+    let diag = crate::explore::DiagArgs::default();
+    with_installed::<M, _>(args, CpuBfs { args, threads, slots, compact, spill, ck, diag: &diag })?
 }
 
 /// The CPU search that keeps going past every failure (`--continue`, continue_check.rs)

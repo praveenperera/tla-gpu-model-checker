@@ -10,7 +10,7 @@ use crate::backend::{Backend, BackendChoice};
 use crate::cache::{self, Cache};
 use crate::eligibility::{self, Gpu};
 use crate::generator::{self, GenFlags, Generated};
-use crate::outcome::{Failure, Stop, StopKind, Verdict, parse_runner};
+use crate::outcome::{Diagnostics, Failure, Stop, StopKind, Verdict, parse_runner};
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, RunPlan, Search, Simulate};
 use crate::runtime;
@@ -136,6 +136,7 @@ pub struct CheckOptions {
     pub build_only: bool,
     /// Progress lines on stderr
     pub progress: bool,
+    pub diagnostics: runner::Diagnostics,
 }
 
 /// The spec and cfg, absolute and checked to exist
@@ -206,6 +207,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     let tree = runtime::shared(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
 
     report.continue_search = opts.continue_search;
+    diagnostics_conflict(opts)?;
     // checkpoints save the CPU search, so the default backend is the CPU's
     let (backend, note) = match opts.simulate {
         Some(_) => simulation_backend(opts.backend)?,
@@ -431,16 +433,64 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
+    report.diagnostics = Diagnostics::parse(report.runner.as_ref());
     Ok(parsed.verdict)
 }
 
-/// The backend `opts` may run on: `--continue` searches on the CPU alone, as the GPU
-/// searches stop at the first failure
+/// `--dump-dot` and `--coverage` with a flag their labeled breadth-first search cannot take;
+/// clap refuses these combinations, and a caller building CheckOptions may not
+fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
+    if !opts.diagnostics.any() {
+        return Ok(());
+    }
+    let other = [
+        (
+            opts.continue_search,
+            "--continue",
+            "they stop at the first violation",
+        ),
+        (
+            opts.compact.is_some(),
+            "--compact",
+            "they keep their own visited set",
+        ),
+        (opts.dfid.is_some(), "--dfid", "they search breadth first"),
+        (
+            opts.simulate.is_some(),
+            "--simulate",
+            "they search every reachable state",
+        ),
+        (
+            opts.checkpoint.is_some(),
+            "--checkpoint or --recover",
+            "no checkpoint saves what they record",
+        ),
+        (
+            opts.backend == BackendChoice::Gpu,
+            "--gpu",
+            "they run on the CPU",
+        ),
+    ];
+    match other.into_iter().find(|o| o.0) {
+        Some((_, flag, why)) => Err(Stop::new(
+            StopKind::Usage,
+            format!("--dump-dot and --coverage do not combine with {flag}: {why}"),
+        )
+        .with_hint(format!("drop {flag}"))),
+        None => Ok(()),
+    }
+}
+
+/// The backend `opts` may run on: `--continue`, `--dump-dot` and `--coverage` search on the
+/// CPU alone, as the GPU searches neither continue past a failure nor label transitions
 fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoice, Stop> {
+    let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
+    if opts.diagnostics.any() {
+        return Ok(BackendChoice::Cpu);
+    }
     if !opts.continue_search {
         return Ok(opts.backend);
     }
-    let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
     if opts.backend == BackendChoice::Gpu {
         let b = Blocker::new(
             Kind::Mode,
@@ -574,6 +624,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
             gpu,
             trace_limit: opts.trace_limit,
             continue_search: opts.continue_search,
+            diagnostics: opts.diagnostics.clone(),
         }),
     };
     RunPlan {

@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use serde_json::{Value, json};
 
 use crate::eligibility::Ineligible;
-use crate::outcome::{EvalError, Failure, Found, SimRun, Stats, Verdict};
+use crate::outcome::{Diagnostics, EvalError, Failure, Found, SimRun, Stats, Verdict};
 use crate::runner::Simulate;
 
 /// The cache entry a check used
@@ -106,6 +106,8 @@ pub struct Draft {
     pub trace_text: Option<String>,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
+    /// What `--coverage` and `--dump-dot` reported
+    pub diagnostics: Diagnostics,
 }
 
 /// A finished check
@@ -138,6 +140,7 @@ impl Draft {
             lasso_trace: None,
             trace_text: None,
             continue_search: false,
+            diagnostics: Diagnostics::default(),
         }
     }
 }
@@ -233,6 +236,15 @@ impl Report {
                 Verdict::Passed(_) => json!([]),
                 _ => Value::Null,
             };
+        }
+        // present only when asked for, so the default report keeps its shape
+        let d = &self.draft.diagnostics;
+        if let Some(c) = &d.coverage {
+            out["coverage"] = json!(c.actions);
+            out["coverage_constraint_pruned"] = json!(c.constraint_pruned);
+        }
+        if let Some(dump) = &d.dump_dot {
+            out["dump_dot"] = json!(dump);
         }
         out
     }
@@ -354,6 +366,7 @@ impl Report {
             print_seed(sim);
         }
 
+        print_diagnostics(&self.draft.diagnostics);
         let t = &self.draft.timings;
         if let Some(c) = &self.draft.cache {
             let compile = if c.hit {
@@ -506,6 +519,64 @@ fn print_seed(sim: &Simulation) {
         None => println!(
             "Simulation seed: {seed} (rerun with --seed {seed} to repeat these behaviors)."
         ),
+    }
+}
+
+/// The coverage table as TLC prints it, `<Action>: distinct:generated`, with actions that
+/// generated no state flagged, and where the state graph went
+fn print_diagnostics(d: &Diagnostics) {
+    if let Some(c) = &d.coverage {
+        // a pruned successor is in no action's count, so an action at 0 may have fired
+        let (flag, none) = if c.constraint_pruned == 0 {
+            ("never generated a state", "generated no states")
+        } else {
+            (
+                "generated no state the CONSTRAINT kept",
+                "generated no states the CONSTRAINT kept",
+            )
+        };
+        println!("Coverage (distinct states found:states generated, per action):");
+        for a in &c.actions {
+            if a.generated == 0 {
+                println!(
+                    "  <{}>: {}:{}  <- {flag}",
+                    a.action, a.distinct, a.generated
+                );
+            } else {
+                println!("  <{}>: {}:{}", a.action, a.distinct, a.generated);
+            }
+        }
+        let zero: Vec<&str> = c
+            .actions
+            .iter()
+            .filter(|a| a.generated == 0)
+            .map(|a| a.action.as_str())
+            .collect();
+        if !zero.is_empty() {
+            println!(
+                "Warning: {} {none} (zero coverage): {}.",
+                if zero.len() == 1 {
+                    "1 action"
+                } else {
+                    "these actions"
+                },
+                zero.join(", ")
+            );
+        }
+        if c.constraint_pruned > 0 {
+            println!(
+                "{} generated successors the CONSTRAINT pruned are not in any action's count (TLC counts them under the action that generated them).",
+                c.constraint_pruned
+            );
+        }
+    }
+    if let Some(dump) = &d.dump_dot {
+        println!(
+            "Wrote the state graph ({} states, {} transitions) to {}.",
+            dump.nodes,
+            dump.edges,
+            dump.path.display()
+        );
     }
 }
 
