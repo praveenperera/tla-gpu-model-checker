@@ -110,6 +110,11 @@ struct DevSink {
     uint err;
     // the lowest nonzero invariant code this thread saw
     uint inv;
+    // the fingerprint of the state being expanded, which the table already holds, when
+    // has_parent; a successor with the same one (a stuttering step, or under SYMMETRY one to
+    // an image) needs no probe of the table
+    ulong parent_fp;
+    bool has_parent;
 
     void generated() {
         gen_all += 1;
@@ -126,7 +131,11 @@ struct DevSink {
         if ((err & ERR_TABLE_FULL) != 0) {
             return;
         }
-        uint r = ws_insert(table, k, fingerprint(s));
+        ulong fp = fingerprint(s);
+        if (has_parent && fp == parent_fp) {
+            return;
+        }
+        uint r = ws_insert(table, k, fp);
         if (r == 2) {
             err |= ERR_TABLE_FULL;
             return;
@@ -182,6 +191,8 @@ inline DevSink ws_sink(device atomic_uint* table, device ulong* next, device ato
     s.added = 0;
     s.err = 0;
     s.inv = 0;
+    s.parent_fp = 0;
+    s.has_parent = false;
     return s;
 }
 
@@ -261,6 +272,8 @@ kernel void ws_expand(
         & (ERR_TABLE_FULL | ERR_FRONTIER_FULL);
     if (tid < ctl[CTL_N] && full == 0) {
         State s = ws_load(cur + ulong(tid) * WS_W);
+        sink.parent_fp = fingerprint(s);
+        sink.has_parent = true;
         if (successors(s, sink) == 0 && CHECK_DEADLOCK) {
             sink.err |= ERR_DEADLOCK;
         }

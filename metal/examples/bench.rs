@@ -33,7 +33,13 @@ fn main() {
     let model = Model {
         meta,
         msl: low.msl,
-        defines: Vec::new(),
+        // WS_DEFINES="K=V,K=V" sets kernel #defines for A/B runs
+        defines: std::env::var("WS_DEFINES")
+            .unwrap_or_default()
+            .split(',')
+            .filter_map(|kv| kv.split_once('='))
+            .map(|(k, v)| (k.to_string(), v.to_string()))
+            .collect(),
     };
     for _ in 0..runs {
         let out = bfs::run(&model, &opts).expect("search");
