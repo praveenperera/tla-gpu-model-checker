@@ -30,6 +30,8 @@ const SEG: u32 = 32;
 /// The GPU time a command buffer aims for, so that none runs long enough for macOS to stop it
 /// and a finished chunk is noticed soon
 const TARGET_CB_S: f64 = 0.1;
+/// The most dispatches a command buffer holds
+const MAX_PER_CB: u32 = 1024;
 
 /// msl/sim.metal's walk states
 const RUNNING: u32 = 0;
@@ -225,9 +227,7 @@ impl Simulator {
     /// Walks the behaviors `o` asks for: the totals of every behavior before the first that
     /// failed, and that failure
     pub fn run(&self, o: &Options) -> Result<Outcome> {
-        if self.n_init == 0 {
-            bail!("no initial state to walk from");
-        }
+        self.walkable()?;
         let chunk = o.chunk.clamp(1, u64::from(u32::MAX)).min(o.traces);
         let group = o
             .group
@@ -243,7 +243,6 @@ impl Simulator {
             .buffer(usize::try_from(chunk)? * size_of::<Walk>(), "the walks")?;
         let stop = self.gpu.buffer(4, "the lowest failing walk")?;
         // a dispatch counts the walks still running into a word of its own
-        const MAX_PER_CB: u32 = 1024;
         let alive = self.gpu.buffer(MAX_PER_CB as usize * 4, "running walks")?;
         // dispatches to take a walk `depth` steps
         let need = o.depth.div_ceil(u64::from(SEG));
@@ -315,9 +314,7 @@ impl Simulator {
                 if sent >= need {
                     bail!("{left} walks still running after {} steps", o.depth);
                 }
-                // as many dispatches as fill the target time, at what these took
-                let each = done.gpu_s / f64::from(count);
-                per_cb = ((TARGET_CB_S / each.max(1e-6)) as u32).clamp(1, MAX_PER_CB);
+                per_cb = next_per_cb(done.gpu_s, count);
             }
             out.chunks += 1;
             // SAFETY: nothing is queued
@@ -356,8 +353,11 @@ impl Simulator {
     }
 
     /// Walks behavior `id` alone for at most `depth` steps: its states from the initial one to
-    /// the last it reached, and how it ended
+    /// the last it reached, and how it ended. The walk advances `SEG` steps a dispatch, as a
+    /// chunk's do, so a deep one never holds a command buffer long enough for macOS to stop it
     pub fn replay(&self, o: &Options, id: u64, depth: u64) -> Result<(Vec<Vec<u64>>, Walk)> {
+        // ws_sim_begin draws an index below n_init and reads Init there
+        self.walkable()?;
         let w = self.words;
         let max = depth
             .checked_add(1)
@@ -365,32 +365,80 @@ impl Simulator {
         let path = self
             .gpu
             .buffer(crate::bfs::state_bytes(max, w)?, "the replayed path")?;
+        let cur = self
+            .gpu
+            .buffer(crate::bfs::state_bytes(1, w)?, "the replayed state")?;
         let rec = self.gpu.buffer(size_of::<Walk>(), "the replayed walk")?;
         let args = SimArgs {
             depth,
             ..self.args(o, id, 1)
         };
+        // dispatches to take the walk `depth` steps
+        let need = depth.div_ceil(u64::from(SEG));
         let mut b = self.gpu.batch()?;
         b.dispatch(
-            &self.replay,
+            &self.start,
             &[
                 Arg::Buf(&self.init),
-                Arg::Buf(&path),
+                Arg::Buf(&cur),
                 Arg::Buf(&rec),
                 Arg::Bytes(bytes_of(&args)),
             ],
             1,
             1,
         );
-        b.finish()?;
-        // SAFETY: the dispatch finished
-        let walk = unsafe { rec.slice::<Walk>(1)[0] };
-        if walk.status == RUNNING {
-            bail!("the replayed walk did not end");
-        }
+        let mut pending = Some(b);
+        let mut per_cb: u32 = 4;
+        let mut sent = 0u64;
+        let walk = loop {
+            let count = u64::from(per_cb).min(need - sent).max(1) as u32;
+            let mut b = match pending.take() {
+                Some(b) => b,
+                None => self.gpu.batch()?,
+            };
+            for _ in 0..count {
+                b.dispatch(
+                    &self.replay,
+                    &[
+                        Arg::Buf(&cur),
+                        Arg::Buf(&path),
+                        Arg::Buf(&rec),
+                        Arg::Bytes(bytes_of(&args)),
+                    ],
+                    1,
+                    1,
+                );
+            }
+            let done = b.finish()?;
+            sent += u64::from(count);
+            // SAFETY: the command buffer finished
+            let walk = unsafe { rec.slice::<Walk>(1)[0] };
+            if walk.status != RUNNING {
+                break walk;
+            }
+            if sent >= need {
+                bail!("the replayed walk did not end");
+            }
+            per_cb = next_per_cb(done.gpu_s, count);
+        };
         let states = (walk.steps + 1) as usize;
-        // SAFETY: the dispatch finished, and wrote the states the walk reached
+        // SAFETY: the dispatches finished, and wrote the states the walk reached
         let words = unsafe { path.slice::<u64>(states * w) };
         Ok((words.chunks(w).map(<[u64]>::to_vec).collect(), walk))
     }
+
+    /// Refuses a walk from no initial state, which the kernels cannot start: they draw one of
+    /// Init's `n_init` states
+    fn walkable(&self) -> Result<()> {
+        if self.n_init == 0 {
+            bail!("no initial state to walk from");
+        }
+        Ok(())
+    }
+}
+
+/// As many dispatches as fill a command buffer's target time, at what the last `count` took
+fn next_per_cb(gpu_s: f64, count: u32) -> u32 {
+    let each = gpu_s / f64::from(count);
+    ((TARGET_CB_S / each.max(1e-6)) as u32).clamp(1, MAX_PER_CB)
 }

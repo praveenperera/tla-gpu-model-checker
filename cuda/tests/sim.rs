@@ -67,7 +67,11 @@ fn nvrtc_compiles_the_simulation_program() {
 
 /// The model's simulation kernels on device 0, or None with a note when there is none
 fn simulator(nvrtc: &Nvrtc, name: &str) -> Option<(Model, Simulator)> {
-    let model = lowered(name);
+    simulator_of(nvrtc, lowered(name))
+}
+
+/// `model`'s simulation kernels on device 0, or None with a note when there is none
+fn simulator_of(nvrtc: &Nvrtc, model: Model) -> Option<(Model, Simulator)> {
     let arch = match warpspec_cuda::driver::Driver::load().and_then(|d| d.device(0)) {
         Ok(dev) => dev.arch(),
         Err(e) => {
@@ -138,4 +142,23 @@ fn walks_the_cpu_s_behaviors_on_the_gpu() {
     };
     let out = sim.run(&opts(&model, 50, 100, 1)).unwrap();
     assert_eq!(out.failed.map(|f| f.err), Some(ERR_DEADLOCK));
+}
+
+/// With no initial state neither the walks nor a replay start, as the kernels would read past
+/// Init's buffer
+#[test]
+fn no_initial_state_walks_nothing() {
+    let Some(nvrtc) = nvrtc() else { return };
+    let mut model = lowered("trace_diehard");
+    model.meta.init.clear();
+    let Some((model, sim)) = simulator_of(&nvrtc, model) else {
+        return;
+    };
+    let o = opts(&model, 10, 5, 1);
+    for e in [sim.run(&o).err(), sim.replay(&o, 0, 5).err()] {
+        assert!(
+            matches!(&e, Some(SearchError::Stopped(m)) if m.contains("no initial")),
+            "{e:?}"
+        );
+    }
 }

@@ -146,3 +146,56 @@ fn a_buffer_past_metal_s_limit_is_an_alloc_error() {
         "{e:#}"
     );
 }
+
+/// A replay advances `SEG` steps a dispatch, so behaviors of 100 steps cross several: each
+/// must end as the run walked it, and its path must be steps of Next across every boundary
+#[test]
+fn a_replay_spans_dispatches_as_the_run_walks() {
+    let model = lowered("ewd998_n3");
+    let sim = Simulator::new(&model).unwrap();
+    let o = opts(&model, 500, 100, 1);
+    let (mut steps, mut generated, mut max_depth) = (0, 0, 0);
+    let mut deepest = None;
+    for id in 0..o.traces {
+        let (states, walk) = sim.replay(&o, id, o.depth).unwrap();
+        assert_eq!((walk.err, walk.code), (0, 0), "behavior {id}");
+        assert_eq!(states.len() as u64, walk.steps + 1, "behavior {id}");
+        steps += walk.steps;
+        generated += walk.generated;
+        if walk.steps > max_depth {
+            max_depth = walk.steps;
+            deepest = Some(states);
+        }
+    }
+    // the totals the run counts over the same behaviors
+    assert_eq!((steps, max_depth), (25097, 100));
+    assert_eq!(generated + model.meta.init_generated, 156050);
+    let mut tracer = Tracer::new(&model).unwrap();
+    let path = warpspec_trace::label(&mut tracer, deepest.unwrap(), None)
+        .expect("every step is an action");
+    assert_eq!(path.slots.len(), 100);
+    // a shorter replay is the same walk's prefix
+    let (long, _) = sim.replay(&o, 7, o.depth).unwrap();
+    let (short, walk) = sim.replay(&o, 7, 40).unwrap();
+    assert_eq!(walk.steps.min(40) + 1, short.len() as u64);
+    assert_eq!(short[..], long[..short.len()]);
+}
+
+/// With no initial state neither the walks nor a replay start, as the kernels would read past
+/// Init's buffer
+#[test]
+fn no_initial_state_walks_nothing() {
+    let mut model = lowered("trace_diehard");
+    model.meta.init.clear();
+    let sim = Simulator::new(&model).unwrap();
+    let o = opts(&model, 10, 5, 1);
+    let Err(run) = sim.run(&o) else {
+        panic!("a walk from no initial state")
+    };
+    let Err(replay) = sim.replay(&o, 0, 5) else {
+        panic!("a replay from no initial state")
+    };
+    for e in [run, replay] {
+        assert!(format!("{e}").contains("no initial state"), "{e:#}");
+    }
+}

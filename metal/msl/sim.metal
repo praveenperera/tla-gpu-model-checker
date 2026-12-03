@@ -212,31 +212,35 @@ kernel void ws_sim_walk(
     }
 }
 
-/// Walks behavior `a.base` alone, on one thread, for at most `a.depth` steps, writing each
-/// state it reaches to `path` and how it ended to `out`: the path of a behavior a chunk found
-/// failing, which the host decodes into its counterexample
+/// Takes up to `seg` more steps of the behavior ws_sim_start began in `cur` and `out[0]`, on
+/// one thread, for at most `a.depth` steps in all, writing each state it reaches to `path` at
+/// its step and how it ended to `out`: the path of a behavior a chunk found failing, which the
+/// host decodes into its counterexample. The host dispatches it until the walk ends, so a deep
+/// walk never holds one command buffer for long
 kernel void ws_sim_replay(
-    device const ulong* init [[buffer(0)]],
+    device ulong* cur [[buffer(0)]],
     device ulong* path [[buffer(1)]],
     device Walk* out [[buffer(2)]],
     constant SimArgs& a [[buffer(3)]],
     uint tid [[thread_position_in_grid]])
 {
-    if (tid != 0) {
+    if (tid != 0 || out[0].status != SIM_RUNNING) {
         return;
     }
-    State s;
-    Walk w = ws_sim_begin(init, a, a.base, s);
-    ws_store(path, s);
-    while (w.status == SIM_RUNNING && w.steps < a.depth) {
+    Walk w = out[0];
+    State s = ws_load(cur);
+    // the state the walk stands at, which writes the initial one on the first dispatch
+    ws_store(path + w.steps * WS_W, s);
+    for (uint i = 0; i < a.seg && w.status == SIM_RUNNING && w.steps < a.depth; i++) {
         w.status = ws_sim_step(s, w, a.deadlock != 0);
         if (w.status == SIM_RUNNING) {
             ws_store(path + w.steps * WS_W, s);
         }
     }
-    if (w.status == SIM_RUNNING) {
+    if (w.status == SIM_RUNNING && w.steps >= a.depth) {
         w.status = SIM_DONE;
     }
+    ws_store(cur, s);
     out[0] = w;
 }
 

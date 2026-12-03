@@ -221,9 +221,7 @@ impl Simulator {
     /// Walks the behaviors `o` asks for: the totals of every behavior before the first that
     /// failed, and that failure
     pub fn run(&self, o: &Options) -> R<Outcome> {
-        if self.n_init == 0 {
-            return Err(SearchError::Stopped("no initial state to walk from".into()));
-        }
+        walkable(self.n_init)?;
         let t_setup = Instant::now();
         let chunk = o.chunk.clamp(1, 1 << 32).min(o.traces);
         let w = self.words;
@@ -371,6 +369,8 @@ impl Simulator {
     /// Walks behavior `id` alone for at most `depth` steps: its states from the initial one to
     /// the last it reached, and how it ended
     pub fn replay(&self, o: &Options, id: u64, depth: u64) -> R<(Vec<Vec<u64>>, Walk)> {
+        // ws_sim_begin draws an index below n_init and reads Init there
+        walkable(self.n_init)?;
         let w = self.words;
         let max = depth
             .checked_add(1)
@@ -405,5 +405,25 @@ impl Simulator {
         }
         let words = path.download_prefix((walk.steps as usize + 1) * w)?;
         Ok((words.chunks(w).map(<[u64]>::to_vec).collect(), walk))
+    }
+}
+
+/// Refuses a walk from no initial state, which the kernels cannot start: they draw one of
+/// Init's `n_init` states
+fn walkable(n_init: u64) -> R<()> {
+    if n_init == 0 {
+        return Err(SearchError::Stopped("no initial state to walk from".into()));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn no_initial_state_stops_a_walk() {
+        assert!(matches!(walkable(0), Err(SearchError::Stopped(m)) if m.contains("no initial")));
+        assert!(walkable(1).is_ok());
     }
 }
