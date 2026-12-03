@@ -96,7 +96,7 @@ results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzEvalOrder.cfg	invariant In
 results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzFnDomainGrow.cfg	-	-	SKIP	encoding_overflow error without a trace
 results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzInvRange.cfg	invariant Inv	3	PASS	TLC replays all 3 states and confirms the invariant Inv; 2/2 action names checked
 results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzInvRangeInit.cfg	invariant Inv	1	PASS	TLC replays the 1 state and confirms the invariant Inv; 0/0 action names checked
-results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzParamLabel.cfg	-	-	SKIP	result stopped
+results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzParamLabel.cfg	-	-	SKIP	result ok
 results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzPropBoxBoxExit.cfg	lasso Prop	0+1	PASS	TLC confirms the lasso (0 stem states + 1 cycle state) is a fair behavior of Spec that violates Prop; 0/0 action names checked
 results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzPropInitExit.cfg	-	-	SKIP	initial property Prop: warpspec prints no trace for it
 results/fuzz/cpu-2026-12-02-v2/regress-candidates/FuzzTupleGrow.cfg	-	-	SKIP	encoding_overflow error without a trace
