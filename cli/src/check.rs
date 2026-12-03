@@ -438,15 +438,21 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
             && cuda_found.as_ref().is_none_or(|f| f.replay.is_some())
         {
             let stage = if zero {
-                zero_rustc_stage(opts, report, &cache, &generated, &c_lib, &model_dir)?
+                zero_rustc_stage(opts, report, &cache, &generated, &c_lib, &model_dir)
             } else {
                 // a GPU check handed the model to the CPU, so its generation lowered it for
                 // the GPU only: lower it for the zero-rustc backends now
                 let dir = scratch.path().join("zero");
                 let files = zero_rustc::ModelFiles::in_dir(&dir);
                 match lower_for_cpu(&gen_bin, &inputs, opts, &tree, &files, &generated.digest) {
-                    Ok(g) => zero_rustc_stage(opts, report, &cache, &g, &files, &model_dir)?,
-                    Err(why) => zero_unavailable(opts, report, why)?,
+                    Ok(g) => zero_rustc_stage(opts, report, &cache, &g, &files, &model_dir),
+                    Err(why) => zero_unavailable(opts, report, why),
+                }
+            };
+            let stage = match stage {
+                Ok(s) => s,
+                Err(stop) => {
+                    return without_trace(opts, report, cuda_found.as_ref(), stop, "");
                 }
             };
             match stage {
@@ -478,17 +484,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
                 break (p, key, model_dir);
             }
             (Err(BuildError::NoCargo), found) => {
-                let stop = no_cargo(&why_rustc);
-                // the trace is extra: the GPU's verdict stands without it
-                if let Some(found) = found {
-                    note_to(
-                        report,
-                        opts,
-                        format!("no counterexample trace: {}", stop.message),
-                    );
-                    return Ok(found.verdict.clone());
-                }
-                return Err(stop);
+                return without_trace(opts, report, found.as_ref(), no_cargo(&why_rustc), "");
             }
             (Err(BuildError::Kernels(stop)), _) => {
                 let b = Blocker::new(
@@ -546,21 +542,17 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
         };
         plan.threads = 1;
     }
-    let output = match (runner::run(&built.exe, &plan), &cuda_found) {
-        (Ok(o), _) => o,
-        // the trace is extra: the GPU's verdict stands without it
-        (Err(e), Some(found)) => {
-            note_to(
-                report,
+    let output = match runner::run(&built.exe, &plan) {
+        Ok(o) => o,
+        Err(e) => {
+            return without_trace(
                 opts,
-                format!(
-                    "no counterexample trace: the CPU runner that reconstructs it did not run: {}",
-                    e.message
-                ),
+                report,
+                cuda_found.as_ref(),
+                e,
+                "the CPU runner that reconstructs it did not run: ",
             );
-            return Ok(found.verdict.clone());
         }
-        (Err(e), None) => return Err(e),
     };
     let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
     if opts.continue_search {
@@ -925,6 +917,29 @@ fn model_key(arch: &str, digest: &str) -> String {
         digest.as_bytes(),
     ])[..20]
         .to_string()
+}
+
+/// A step of handing a GPU check's model to the CPU that stopped with `stop`: a GPU check's
+/// verdict stands without the trace the CPU runner would have given, with a note saying why
+/// (after `why`), as the trace is extra; a check with no GPU verdict stops
+pub(crate) fn without_trace(
+    opts: &CheckOptions,
+    report: &mut Draft,
+    found: Option<&crate::cuda::Found>,
+    stop: Stop,
+    why: &str,
+) -> Result<Verdict, Stop> {
+    match found {
+        Some(found) => {
+            note_to(
+                report,
+                opts,
+                format!("no counterexample trace: {why}{}", stop.message),
+            );
+            Ok(found.verdict.clone())
+        }
+        None => Err(stop),
+    }
 }
 
 pub(crate) fn note_to(report: &mut Draft, opts: &CheckOptions, n: String) {

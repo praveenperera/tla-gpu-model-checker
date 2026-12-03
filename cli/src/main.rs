@@ -731,6 +731,50 @@ mod tests {
         assert!(opts(&["--simulate", "--depth", "0"]).is_err());
     }
 
+    /// A CUDA check that found a violation keeps it when the CPU hand-off for its trace
+    /// cannot start, such as `--cpu-backend jit` refusing a model past the model ABI's 64
+    /// words: the verdict stands with a note, and only a check with no GPU verdict stops
+    #[test]
+    fn a_gpu_verdict_stands_when_its_trace_cannot_run() {
+        use crate::check::without_trace;
+        use crate::cuda::Found;
+        use crate::outcome::{Stop, StopKind, Verdict};
+        use crate::report::Draft;
+
+        let cli = Cli::try_parse_from(["warpspec", "check", "S.tla", "--simulate", "--gpu"])
+            .expect("the arguments parse");
+        let Cmd::Check(args) = cli.cmd else {
+            panic!("a check")
+        };
+        let opts = check_options(*args, CpuBackendChoice::Jit);
+        let found = Found {
+            verdict: Verdict::Violated {
+                property: "Inv".into(),
+            },
+            level: Vec::new(),
+            replay: Some(0),
+        };
+        let refused = Stop::new(
+            StopKind::Usage,
+            "--cpu-backend jit: the zero-rustc CPU backends cannot lower this model: 70-word states",
+        );
+        let mut report = Draft::new(None);
+        let v = without_trace(&opts, &mut report, Some(&found), refused.clone(), "")
+            .expect("the GPU verdict stands");
+        assert!(
+            matches!(&v, Verdict::Violated { property } if property == "Inv"),
+            "{v:?}"
+        );
+        assert_eq!(
+            report.notes,
+            vec![format!("no counterexample trace: {}", refused.message)]
+        );
+
+        let stop = without_trace(&opts, &mut Draft::new(None), None, refused, "")
+            .expect_err("a CPU check stops");
+        assert!(stop.message.contains("70-word states"), "{}", stop.message);
+    }
+
     #[test]
     fn no_deadlock_takes_lowered_gpu_checks_to_the_cpu() {
         use crate::backend::{Backend, CudaBuild, GpuToolchain, Oxide};

@@ -165,6 +165,38 @@ fn to_cpu(opts: &CheckOptions, report: &mut Draft, blocker: Blocker) -> Result<S
     Ok(Stage::Then(Backend::Cpu, None))
 }
 
+/// A simulation the GPU cannot run, `e`: the device, its driver or its memory goes to the
+/// CPU under the auto choice with a blocker saying which, and `--gpu` refuses it; a run that
+/// stopped otherwise stops the check
+fn sim_off_gpu(opts: &CheckOptions, report: &mut Draft, e: SearchError) -> Result<Stage, Stop> {
+    let blocker = match e {
+        SearchError::Device(e) => Blocker::new(
+            Kind::Device,
+            format!("the CUDA driver cannot run the simulation: {e}"),
+            "install or update the NVIDIA driver so `nvidia-smi` lists the GPU",
+        ),
+        SearchError::Load(e) => Blocker::new(
+            Kind::KernelCompile,
+            format!("the CUDA driver could not load the model's simulation kernels: {e}"),
+            "set WARPSPEC_ARCH to this GPU's architecture, or update the NVIDIA driver to one that supports NVRTC's PTX",
+        )
+        .about(SubjectKind::Env, "WARPSPEC_ARCH"),
+        SearchError::Capacity(e) => Blocker::new(
+            Kind::Capacity,
+            format!("the simulation's walks do not fit on the GPU: {e}"),
+            "lower --num-traces, which bounds the walks the GPU holds at once, or check on the CPU",
+        )
+        .about(SubjectKind::Flag, "--num-traces"),
+        SearchError::Stopped(m) => {
+            return Err(Stop::new(
+                StopKind::Runner,
+                format!("the CUDA simulation: {m}"),
+            ));
+        }
+    };
+    to_cpu(opts, report, blocker)
+}
+
 /// Runs the NVRTC search of a check on `backend`, from the generator's lowering at `cu`,
 /// which the check's GPU eligibility already cleared. Kernels NVRTC refuses, a machine whose
 /// driver or device the search cannot use, and tables too large for the GPU go to the CPU
@@ -347,35 +379,9 @@ fn simulate(
     if let Some(stop) = gpu_sim::liveness(opts, &model.meta) {
         return Err(stop);
     }
-    let blocker = |e: SearchError| -> Result<Blocker, Stop> {
-        Ok(match e {
-            SearchError::Device(e) => Blocker::new(
-                Kind::Device,
-                format!("the CUDA driver cannot run the simulation: {e}"),
-                "install or update the NVIDIA driver so `nvidia-smi` lists the GPU",
-            ),
-            SearchError::Load(e) => Blocker::new(
-                Kind::KernelCompile,
-                format!("the CUDA driver could not load the model's simulation kernels: {e}"),
-                "set WARPSPEC_ARCH to this GPU's architecture, or update the NVIDIA driver to one that supports NVRTC's PTX",
-            )
-            .about(SubjectKind::Env, "WARPSPEC_ARCH"),
-            SearchError::Capacity(e) => Blocker::new(
-                Kind::Capacity,
-                e,
-                "lower --num-traces, or check on the CPU",
-            ),
-            SearchError::Stopped(m) => {
-                return Err(Stop::new(
-                    StopKind::Runner,
-                    format!("the CUDA simulation: {m}"),
-                ));
-            }
-        })
-    };
     let sim = match Simulator::open(kernels) {
         Ok(s) => s,
-        Err(e) => return to_cpu(opts, report, blocker(e)?),
+        Err(e) => return sim_off_gpu(opts, report, e),
     };
     // the runner's own words, which parse to the same stop
     if model.meta.init_states() == 0 {
@@ -383,7 +389,6 @@ fn simulate(
         return Ok(Stage::Done(parse_runner(false, "", msg).verdict));
     }
     let start = std::time::Instant::now();
-    let failed = |e: SearchError| Stop::new(StopKind::Runner, format!("the CUDA simulation: {e}"));
     let o = SimOptions {
         traces: plan.traces,
         depth: plan.depth,
@@ -392,7 +397,10 @@ fn simulate(
         chunk: CHUNK,
     };
     // TLC checks every initial state before it walks from any
-    let codes = sim.init_codes().map_err(failed)?;
+    let codes = match sim.init_codes() {
+        Ok(c) => c,
+        Err(e) => return sim_off_gpu(opts, report, e),
+    };
     let device = format!("{} ({})", sim.device(), kernels.arch());
     let (walked, ended, seconds, extra) = match gpu_sim::init_failure(&codes) {
         Some(e) => (
@@ -402,7 +410,11 @@ fn simulate(
             json!({"device": device}),
         ),
         None => {
-            let out = sim.run(&o).map_err(failed)?;
+            // the walks' buffers, allocated per run, may not fit beside the model's
+            let out = match sim.run(&o) {
+                Ok(out) => out,
+                Err(e) => return sim_off_gpu(opts, report, e),
+            };
             let t = out.totals;
             let ended = match out.failed {
                 None => Ended::Passed,
@@ -557,6 +569,46 @@ mod tests {
             verdict,
             replay: None,
         }
+    }
+
+    fn check(extra: &[&str]) -> CheckOptions {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([&["warpspec", "check", "S.tla"], extra].concat())
+            .expect("the arguments parse");
+        let crate::Cmd::Check(args) = cli.cmd else {
+            panic!("a check")
+        };
+        crate::check_options(*args, crate::cpu_backend::CpuBackendChoice::Auto)
+    }
+
+    /// Walks whose buffers do not fit on the GPU go to the CPU with a capacity blocker under
+    /// the auto choice, and `--gpu` refuses them with it; a run that stopped otherwise stops
+    #[test]
+    fn a_simulation_past_the_gpu_s_memory_goes_to_the_cpu() {
+        let oom = || SearchError::Capacity("out of memory".into());
+        let mut report = Draft::new(None);
+        let stage = sim_off_gpu(&check(&["--simulate"]), &mut report, oom()).expect("to the CPU");
+        assert!(matches!(stage, Stage::Then(Backend::Cpu, None)));
+        let off = report.gpu_ineligible.expect("a blocker");
+        assert_eq!(off.blockers[0].kind, Kind::Capacity);
+        assert_eq!(
+            off.blockers[0].subject.as_ref().map(|s| s.name.as_str()),
+            Some("--num-traces")
+        );
+
+        let mut report = Draft::new(None);
+        assert!(sim_off_gpu(&check(&["--simulate", "--gpu"]), &mut report, oom()).is_err());
+        let refused = report.gpu_ineligible.expect("the blocker it refused with");
+        assert_eq!(refused.blockers[0].kind, Kind::Capacity);
+
+        let stop = sim_off_gpu(
+            &check(&["--simulate"]),
+            &mut Draft::new(None),
+            SearchError::Stopped("CUDA: launch failed".into()),
+        )
+        .err()
+        .expect("a stopped run stops the check");
+        assert!(stop.message.contains("launch failed"), "{}", stop.message);
     }
 
     #[test]
