@@ -9,30 +9,33 @@
 //!
 //! - a record prints its fields in place of the variables, in the order the record
 //!   constructor that built it writes them, `/\ f = v` per field, or `f = v` for a record of
-//!   one field; records nested in it keep their constructors' order too
+//!   one field; records nested in it, picked out of one by `.f`, or built by a function
+//!   constructor's body keep their constructors' order too
 //! - a function on strings prints as a record, and a function constructor over an empty
-//!   domain as a record without fields
+//!   domain that is no interval as a record without fields
 //! - a `_format` field is a Java format string each other field is written through, with the
 //!   name as its first argument and the value as its second
-//! - an evaluation error prints the state's variables and `_ALIASEvalError` with the message
+//! - an evaluation error, a failed `Assert` and a `CASE` with no true condition included,
+//!   prints the state's variables and `_ALIASEvalError` with the message
 //! - a value that is no record, `<<>>` included, prints the state's variables
-//! - an ALIAS of constant level prints the state's variables and an `_ALIASEvalError`
-//!   saying so, as TLC does
+//! - an ALIAS of constant level, or one the cfg gives a value, prints the state's variables
+//!   and an `_ALIASEvalError` saying so; one the cfg substitutes is evaluated whatever its
+//!   level, as TLC does
 //!
-//! What the stager cannot fold is no TLC behavior: a state it cannot fold the ALIAS on prints
-//! its variables, and the check reports why
+//! What the stager cannot fold, or a `_format` Java rejects, is no TLC trace: such a state
+//! prints its variables, and the check reports why
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 
 use serde_json::{Map, Value, json};
-use warpspec_syntax::lower::{Ast, Def};
+use warpspec_syntax::lower::{Ast, Bound, Def};
 use warpspec_syntax::resolved::Level;
 use warpspec_trace::Val;
 
-use crate::cv::{CV, EVAL_ERROR, R, Sym};
+use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error};
 use crate::layout::value;
-use crate::stage::{Bind, Cx, Env, Gen, V, lookup};
+use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup};
 
 /// The field TLC reads a format string from
 const FORMAT: &str = "_format";
@@ -40,14 +43,20 @@ const FORMAT: &str = "_format";
 /// The field TLC reports an error evaluating the ALIAS in
 const EVAL_ERROR_FIELD: &str = "_ALIASEvalError";
 
-/// How deep `Alias::shaped` follows constructors, definitions and calls before it takes the
-/// rest as a value, whose records then print with sorted fields
+/// How deep `Alias::shaped` and `hint` follow constructors, definitions and calls before they
+/// take the rest as a value, whose records then print with sorted fields
 const MAX_SHAPE_DEPTH: u32 = 64;
+
+/// The widest a `_format` pads a field; Java pads up to 2^31 - 1 characters, which is no
+/// trace anyone reads
+const MAX_PAD: usize = 1 << 16;
 
 /// The cfg's ALIAS, checked to name an operator TLC can evaluate on a state
 pub struct Alias<'a> {
     name: String,
-    def: &'a Def,
+    /// The definition evaluated, through the cfg's substitutions; None when the cfg gives the
+    /// name a value, which TLC reports as a constant ALIAS
+    def: Option<&'a Def>,
     level: Level,
 }
 
@@ -57,15 +66,74 @@ pub enum Aliased {
     /// A record's fields, in the order TLC prints them, and the `_format` it gave
     Fields {
         fields: Vec<(String, Val)>,
-        format: Option<String>,
+        format: Option<Val>,
     },
     /// TLC's evaluation error, which prints the state's variables and the message
     EvalError(String),
     /// A value that is no record, which prints the state's variables
     NotRecord(CV),
-    /// A state the stager cannot fold the ALIAS on, which TLC would evaluate; it prints the
-    /// state's variables, and the check reports why
+    /// A state the stager cannot fold the ALIAS on, which TLC would evaluate, or whose
+    /// `_format` cannot print it; it prints the state's variables, and the check reports why
     Refused(String),
+}
+
+/// The record field order a constructor writes into a value built from it without
+/// evaluating which arm of an `IF` it takes, as a function constructor's body gives each of
+/// the function's values
+#[derive(Debug, Clone, PartialEq)]
+enum Hint {
+    /// A record constructor's fields, in the order written
+    Rec(Vec<(String, Hint)>),
+    /// A tuple constructor's items
+    Tup(Vec<Hint>),
+    /// A function constructor's values, each built by its body
+    Elems(Box<Hint>),
+    /// Nothing known: records keep the sorted fields TLC normalizes them to
+    None,
+}
+
+impl Hint {
+    /// The hint for field `f` of a value this hint describes
+    fn field(&self, f: &str) -> Hint {
+        match self {
+            Hint::Rec(hs) => hs
+                .iter()
+                .find(|(n, _)| n == f)
+                .map_or(Hint::None, |(_, h)| h.clone()),
+            Hint::Elems(h) => (**h).clone(),
+            _ => Hint::None,
+        }
+    }
+}
+
+/// `v` with each record `h` describes in its constructor's field order
+fn order(v: Val, h: &Hint) -> Val {
+    match (v, h) {
+        (Val::Rec(mut fs), Hint::Rec(hs))
+            if fs.len() == hs.len() && hs.iter().all(|(n, _)| fs.iter().any(|(m, _)| m == n)) =>
+        {
+            Val::Rec(
+                hs.iter()
+                    .map(|(n, h)| {
+                        let i = fs.iter().position(|(m, _)| m == n).expect("a field");
+                        let (n, v) = fs.swap_remove(i);
+                        (n, order(v, h))
+                    })
+                    .collect(),
+            )
+        }
+        (Val::Seq(xs), Hint::Tup(hs)) if xs.len() == hs.len() => {
+            Val::Seq(xs.into_iter().zip(hs).map(|(x, h)| order(x, h)).collect())
+        }
+        (Val::Rec(fs), Hint::Elems(h)) => {
+            Val::Rec(fs.into_iter().map(|(n, v)| (n, order(v, h))).collect())
+        }
+        (Val::Seq(xs), Hint::Elems(h)) => Val::Seq(xs.into_iter().map(|x| order(x, h)).collect()),
+        (Val::Fun(kv), Hint::Elems(h)) => {
+            Val::Fun(kv.into_iter().map(|(k, v)| (k, order(v, h))).collect())
+        }
+        (v, _) => v,
+    }
 }
 
 /// A value with the field order of the record constructors that built it, which TLC prints,
@@ -76,19 +144,31 @@ enum Shaped {
     Rec(Vec<(String, Shaped)>),
     /// A tuple constructor's items
     Tup(Vec<Shaped>),
-    /// A function constructor's value, which TLC holds as a function even over an empty
-    /// domain, where `<<>>` is a tuple
-    Fun(CV),
-    /// Any other value, whose records TLC holds with sorted fields
-    Val(CV),
+    /// Any other value, with what is known of its records' order
+    Val {
+        value: CV,
+        hint: Hint,
+        /// Built by a function constructor over a domain that is no interval, which TLC
+        /// holds as a function even when the domain is empty, where `<<>>` and a function
+        /// on `1..0` are tuples
+        fun: bool,
+    },
 }
 
 impl Shaped {
+    fn plain(value: CV) -> Self {
+        Shaped::Val {
+            value,
+            hint: Hint::None,
+            fun: false,
+        }
+    }
+
     fn cv(&self) -> CV {
         match self {
             Shaped::Rec(fs) => CV::rec(fs.iter().map(|(n, v)| (n.clone(), v.cv())).collect()),
             Shaped::Tup(xs) => CV::Tup(xs.iter().map(Shaped::cv).collect()),
-            Shaped::Fun(c) | Shaped::Val(c) => c.clone(),
+            Shaped::Val { value, .. } => value.clone(),
         }
     }
 
@@ -96,30 +176,69 @@ impl Shaped {
         match self {
             Shaped::Rec(fs) => Val::Rec(fs.iter().map(|(n, v)| (n.clone(), v.val())).collect()),
             Shaped::Tup(xs) => Val::Seq(xs.iter().map(Shaped::val).collect()),
-            Shaped::Fun(c) | Shaped::Val(c) => value(c),
+            Shaped::Val { value: c, hint, .. } => order(value(c), hint),
         }
     }
 
     /// The fields TLC prints the value as, None when it is no record
-    fn fields(self) -> Option<Vec<(String, Shaped)>> {
-        let sorted = |c: CV| match c {
-            CV::Rec(fs) => Some(fs.into_iter().map(|(n, v)| (n, Shaped::Val(v))).collect()),
-            _ => None,
-        };
+    fn fields(self) -> Option<Vec<(String, Val)>> {
         match self {
-            Shaped::Rec(fs) => Some(fs),
-            Shaped::Fun(CV::Tup(xs)) if xs.is_empty() => Some(Vec::new()),
-            Shaped::Fun(c) | Shaped::Val(c) => sorted(c),
+            Shaped::Rec(fs) => Some(fs.into_iter().map(|(n, v)| (n, v.val())).collect()),
             Shaped::Tup(_) => None,
+            Shaped::Val {
+                value: CV::Tup(xs),
+                fun: true,
+                ..
+            } if xs.is_empty() => Some(Vec::new()),
+            v @ Shaped::Val {
+                value: CV::Rec(_), ..
+            } => match v.val() {
+                Val::Rec(fs) => Some(fs),
+                // a function on strings that are no names prints as pairs, but is a record
+                Val::Fun(kv) => kv
+                    .into_iter()
+                    .map(|(k, v)| match k {
+                        Val::Str(n) => Some((n, v)),
+                        _ => None,
+                    })
+                    .collect(),
+                _ => None,
+            },
+            Shaped::Val { .. } => None,
+        }
+    }
+
+    /// Field `f` of this value, if it is a record that has it
+    fn field(&self, f: &str) -> Option<Shaped> {
+        match self {
+            Shaped::Rec(fs) => fs.iter().find(|(n, _)| n == f).map(|(_, v)| v.clone()),
+            Shaped::Val {
+                value: CV::Rec(fs),
+                hint,
+                ..
+            } => fs.iter().find(|(n, _)| n == f).map(|(_, v)| Shaped::Val {
+                value: v.clone(),
+                hint: hint.field(f),
+                fun: false,
+            }),
+            _ => None,
         }
     }
 }
 
 impl<'a> Alias<'a> {
-    /// The ALIAS `name`, through the cfg's substitutions (`Original <- Replacement`), refused
-    /// unless it names an operator without parameters whose level is below temporal;
-    /// `levels` gives SANY's level of each definition in scope
+    /// The ALIAS `name`, through the cfg's substitutions (`Original <- Replacement`) and
+    /// values (`A = 7`), refused unless it names an operator without parameters whose level
+    /// is below temporal; `levels` gives SANY's level of each definition in scope
     pub fn new(g: &Gen<'a>, name: &str, levels: &HashMap<String, Level>) -> R<Self> {
+        // the cfg's value for the name is a constant, whatever the spec defines it as
+        if g.consts.contains_key(name) {
+            return Ok(Self {
+                name: name.to_string(),
+                def: None,
+                level: Level::Constant,
+            });
+        }
         let mut op = name;
         let mut seen = vec![name];
         while let Some(r) = g.subst.get(op).filter(|r| *r != op) {
@@ -146,15 +265,20 @@ impl<'a> Alias<'a> {
                 "ALIAS {named}: {op} takes parameters, and an ALIAS must not"
             ));
         }
-        let level = levels.get(op).copied().unwrap_or(Level::State);
-        if level == Level::Temporal {
+        if levels.get(op) == Some(&Level::Temporal) {
             return Err(format!(
                 "ALIAS {named}: {op} is a temporal formula, which TLC cannot evaluate on a state"
             ));
         }
+        // TLC tells a constant ALIAS by the level of the definition the cfg names, and one it
+        // substitutes is evaluated whatever its level
+        let level = match op == name {
+            true => levels.get(name).copied().unwrap_or(Level::State),
+            false => Level::State,
+        };
         Ok(Self {
             name: name.to_string(),
-            def,
+            def: Some(def),
             level,
         })
     }
@@ -171,12 +295,12 @@ impl<'a> Alias<'a> {
         cur: &BTreeMap<String, CV>,
         next: &BTreeMap<String, CV>,
     ) -> R<Aliased> {
-        if self.level == Level::Constant {
+        let (Some(def), false) = (self.def, self.level == Level::Constant) else {
             return Ok(Aliased::EvalError(format!(
                 "The alias {} cannot be a constant.",
                 self.name
             )));
-        }
+        };
         let consts = |s: &BTreeMap<String, CV>| -> BTreeMap<String, V> {
             s.iter()
                 .map(|(k, v)| (k.clone(), V::C(v.clone())))
@@ -189,7 +313,7 @@ impl<'a> Alias<'a> {
             assigns: consts(next),
             ..Default::default()
         };
-        let v = match self.shaped(g, &mut cx, &None, &self.def.body, 0) {
+        let v = match self.shaped(g, &mut cx, &None, &def.body, 0) {
             Ok(v) => v,
             Err(m) => {
                 return match m.strip_prefix(EVAL_ERROR) {
@@ -201,10 +325,23 @@ impl<'a> Alias<'a> {
         if let Some(m) = cx.failed.take() {
             return Ok(Aliased::EvalError(m));
         }
-        if !cx.checks.is_empty() {
-            return Err(self.refusal(
-                "its value depends on more than the state's variables and their successors",
-            ));
+        // over constants each check the stager raised is a constant too: one that fails is an
+        // error TLC raises on this state, such as a failed Assert under ENABLED
+        for (code, kind) in &cx.checks {
+            match (const_bool(code), kind) {
+                (Some(true), _) => {}
+                (Some(false), Kind::Error) => {
+                    return Ok(Aliased::EvalError(
+                        "evaluating the ALIAS fails here: an Assert is FALSE, or a CASE has no true condition"
+                            .into(),
+                    ));
+                }
+                _ => {
+                    return Err(self.refusal(
+                        "its value depends on more than the state's variables and their successors",
+                    ));
+                }
+            }
         }
         let Some(fields) = v.clone().fields() else {
             return Ok(Aliased::NotRecord(v.cv()));
@@ -212,18 +349,9 @@ impl<'a> Alias<'a> {
         let mut format = None;
         let mut rest = Vec::new();
         for (n, v) in fields {
-            if n != FORMAT {
-                rest.push((n, v.val()));
-                continue;
-            }
-            match v.cv() {
-                CV::Str(f) => format = Some(f),
-                v => {
-                    return Err(format!(
-                        "ALIAS {}: its {FORMAT} field is {v}, where TLC needs a string",
-                        self.name
-                    ));
-                }
+            match n == FORMAT {
+                true => format = Some(v),
+                false => rest.push((n, v)),
             }
         }
         Ok(Aliased::Fields {
@@ -271,18 +399,17 @@ impl<'a> Alias<'a> {
     }
 
     /// `e`'s value, following the record and tuple constructors, IF and CASE arms, LETs,
-    /// definitions and calls TLC builds it through, so each record keeps the field order its
-    /// constructor writes; anything else is staged as a value
+    /// definitions, calls and field selections TLC builds it through, so each record keeps
+    /// the field order its constructor writes; anything else is staged as a value
     fn shaped(&self, g: &Gen<'a>, cx: &mut Cx, env: &Env<'a>, e: &'a Ast, depth: u32) -> R<Shaped> {
-        let leaf = |cx: &mut Cx| -> R<V> { g.ev(cx, env, e) };
-        let folded = |v: V| {
-            fold(v).ok_or_else(|| {
+        let leaf = |cx: &mut Cx| -> R<CV> {
+            fold(g.ev(cx, env, e)?).ok_or_else(|| {
                 "its value depends on more than the state's variables and their successors"
                     .to_string()
             })
         };
         if depth > MAX_SHAPE_DEPTH {
-            return leaf(cx).and_then(folded).map(Shaped::Val);
+            return leaf(cx).map(Shaped::plain);
         }
         let d = depth + 1;
         match e {
@@ -300,11 +427,20 @@ impl<'a> Alias<'a> {
                 }
                 Ok(Shaped::Tup(out))
             }
-            Ast::FuncCons(..) => leaf(cx).and_then(folded).map(Shaped::Fun),
+            Ast::FuncCons(bounds, body) => Ok(Shaped::Val {
+                value: leaf(cx)?,
+                hint: Hint::Elems(Box::new(hint(g, env, body, d))),
+                fun: matches!(&bounds[..], [b] if !is_interval(g, env, b, d)),
+            }),
+            Ast::Field(r, f) => match self.shaped(g, cx, env, r, d)?.field(f) {
+                Some(v) => Ok(v),
+                // TLC's error for a field the value lacks
+                None => leaf(cx).map(Shaped::plain),
+            },
             Ast::If(c, a, b) => match g.ev(cx, env, c)? {
                 V::C(CV::Bool(true)) => self.shaped(g, cx, env, a, d),
                 V::C(CV::Bool(false)) => self.shaped(g, cx, env, b, d),
-                _ => leaf(cx).and_then(folded).map(Shaped::Val),
+                _ => leaf(cx).map(Shaped::plain),
             },
             // TLC takes the first arm whose condition holds
             Ast::Case(arms, other) => {
@@ -312,12 +448,14 @@ impl<'a> Alias<'a> {
                     match g.ev(cx, env, c)? {
                         V::C(CV::Bool(true)) => return self.shaped(g, cx, env, x, d),
                         V::C(CV::Bool(false)) => {}
-                        _ => return leaf(cx).and_then(folded).map(Shaped::Val),
+                        _ => return leaf(cx).map(Shaped::plain),
                     }
                 }
                 match other {
                     Some(o) => self.shaped(g, cx, env, o, d),
-                    None => leaf(cx).and_then(folded).map(Shaped::Val),
+                    None => Err(eval_error(
+                        "Attempted to evaluate a CASE with no conditions true.".into(),
+                    )),
                 }
             }
             Ast::Let(defs, body) => {
@@ -329,20 +467,33 @@ impl<'a> Alias<'a> {
                     let (a, e2) = (*a, e2.clone());
                     self.shaped(g, cx, &e2, a, d)
                 }
-                Some(_) => leaf(cx).and_then(folded).map(Shaped::Val),
+                Some(_) => leaf(cx).map(Shaped::plain),
                 None => match global_body(g, n) {
                     Some(body) => self.shaped(g, cx, &None, body, d),
-                    None => leaf(cx).and_then(folded).map(Shaped::Val),
+                    None => leaf(cx).map(Shaped::plain),
                 },
             },
+            // TLC's own message, where the stager raises a check
+            Ast::Apply(n, args) if n == "Assert" && args.len() == 2 && lookup(env, n).is_none() => {
+                match g.ev(cx, env, &args[0])? {
+                    V::C(CV::Bool(false)) => {
+                        let out = fold(g.ev(cx, env, &args[1])?)
+                            .map_or_else(String::new, |m| value(&m).to_tla());
+                        Err(eval_error(format!(
+                            "The first argument of Assert evaluated to FALSE; the second argument was:\n{out}"
+                        )))
+                    }
+                    _ => leaf(cx).map(Shaped::plain),
+                }
+            }
             // a recursive operator is staged as a value, as the stager calls it by value
             Ast::Apply(n, args) if !g.is_recursive_name(env, n) => {
                 match g.user_call(env, n, args)? {
                     Some((body, e2)) => self.shaped(g, cx, &e2, body, d),
-                    None => leaf(cx).and_then(folded).map(Shaped::Val),
+                    None => leaf(cx).map(Shaped::plain),
                 }
             }
-            _ => leaf(cx).and_then(folded).map(Shaped::Val),
+            _ => leaf(cx).map(Shaped::plain),
         }
     }
 
@@ -352,6 +503,126 @@ impl<'a> Alias<'a> {
             self.name
         )
     }
+}
+
+/// The record field order `e` writes into each value it builds, read from its syntax
+/// alone: through LETs, definitions, calls and field selections, and through an IF or CASE
+/// only when every arm writes the same order
+fn hint<'a>(g: &Gen<'a>, env: &Env<'a>, e: &'a Ast, depth: u32) -> Hint {
+    if depth > MAX_SHAPE_DEPTH {
+        return Hint::None;
+    }
+    let d = depth + 1;
+    let same = |hs: Vec<Hint>| match &hs[..] {
+        [first, rest @ ..] if rest.iter().all(|h| h == first) => first.clone(),
+        _ => Hint::None,
+    };
+    match e {
+        Ast::Record(fs) => Hint::Rec(
+            fs.iter()
+                .map(|(n, x)| (n.clone(), hint(g, env, x, d)))
+                .collect(),
+        ),
+        Ast::Tuple(xs) => Hint::Tup(xs.iter().map(|x| hint(g, env, x, d)).collect()),
+        Ast::FuncCons(_, body) => Hint::Elems(Box::new(hint(g, env, body, d))),
+        Ast::Field(r, f) => hint(g, env, r, d).field(f),
+        Ast::If(_, a, b) => same(vec![hint(g, env, a, d), hint(g, env, b, d)]),
+        Ast::Case(arms, other) => same(
+            arms.iter()
+                .map(|(_, x)| x)
+                .chain(other.as_deref())
+                .map(|x| hint(g, env, x, d))
+                .collect(),
+        ),
+        Ast::Let(defs, body) => hint(g, &g.bind_let(env, defs), body, d),
+        Ast::Ident(n) => match lookup(env, n) {
+            Some(Bind::Lazy(a, e2)) => hint(g, e2, a, d),
+            Some(_) => Hint::None,
+            None => global_body(g, n).map_or(Hint::None, |b| hint(g, &None, b, d)),
+        },
+        Ast::Apply(n, args) if !g.is_recursive_name(env, n) => match g.user_call(env, n, args) {
+            Ok(Some((body, e2))) => hint(g, &e2, body, d),
+            _ => Hint::None,
+        },
+        _ => Hint::None,
+    }
+}
+
+/// Whether bound `b` ranges over an interval `a..b`, written so or named by a definition,
+/// which TLC holds as a sequence's domain
+fn is_interval<'a>(g: &Gen<'a>, env: &Env<'a>, b: &'a Bound, depth: u32) -> bool {
+    fn walk<'a>(g: &Gen<'a>, env: &Env<'a>, e: &'a Ast, depth: u32) -> bool {
+        match e {
+            _ if depth > MAX_SHAPE_DEPTH => false,
+            Ast::Bin("..", ..) => true,
+            Ast::Ident(n) => match lookup(env, n) {
+                Some(Bind::Lazy(a, e2)) => walk(g, e2, a, depth + 1),
+                Some(_) => false,
+                None => global_body(g, n).is_some_and(|b| walk(g, &None, b, depth + 1)),
+            },
+            _ => false,
+        }
+    }
+    !b.tuple && walk(g, env, &b.set, depth)
+}
+
+/// The value of a check's condition the stager wrote over constants: `true` and `false`
+/// joined by `!`, `&`, `|`, `&&`, `||` and parentheses; None for anything that reads the
+/// state at run time
+fn const_bool(code: &str) -> Option<bool> {
+    fn or(t: &mut &str) -> Option<bool> {
+        let mut v = and(t)?;
+        loop {
+            *t = t.trim_start();
+            match t.strip_prefix("||").or_else(|| t.strip_prefix('|')) {
+                Some(rest) => {
+                    *t = rest;
+                    let w = and(t)?;
+                    v = v || w;
+                }
+                None => return Some(v),
+            }
+        }
+    }
+    fn and(t: &mut &str) -> Option<bool> {
+        let mut v = not(t)?;
+        loop {
+            *t = t.trim_start();
+            match t.strip_prefix("&&").or_else(|| t.strip_prefix('&')) {
+                Some(rest) => {
+                    *t = rest;
+                    let w = not(t)?;
+                    v = v && w;
+                }
+                None => return Some(v),
+            }
+        }
+    }
+    fn not(t: &mut &str) -> Option<bool> {
+        *t = t.trim_start();
+        if let Some(rest) = t.strip_prefix('!') {
+            *t = rest;
+            return not(t).map(|v| !v);
+        }
+        if let Some(rest) = t.strip_prefix('(') {
+            *t = rest;
+            let v = or(t)?;
+            *t = t.trim_start().strip_prefix(')')?;
+            return Some(v);
+        }
+        for (word, v) in [("true", true), ("false", false)] {
+            if let Some(rest) = t.strip_prefix(word)
+                && !rest.starts_with(|c: char| c.is_alphanumeric() || c == '_')
+            {
+                *t = rest;
+                return Some(v);
+            }
+        }
+        None
+    }
+    let mut t = code;
+    let v = or(&mut t)?;
+    t.trim().is_empty().then_some(v)
 }
 
 /// The body of the module-level definition without parameters `n` names, through the cfg's
@@ -403,18 +674,29 @@ pub struct Printed {
 
 /// `a` printed as TLC prints it, `state` being the state's variables in declaration order.
 /// The text is what TLC prints before the newline that ends a state: a line per field, or
-/// whatever a `_format` writes
+/// whatever a `_format` writes; a `_format` that is no string, or that Java rejects, is an
+/// error
 pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
     let raw =
         || -> Vec<(String, Val)> { state.iter().map(|(n, v)| (n.clone(), value(v))).collect() };
     let (fields, format) = match a {
-        Aliased::Fields { fields, format } => (fields.clone(), format.as_deref()),
+        Aliased::Fields { fields, format } => (fields.clone(), format.as_ref()),
         Aliased::EvalError(m) => {
             let mut fs = raw();
             fs.push((EVAL_ERROR_FIELD.to_string(), Val::Str(m.clone())));
             (fs, None)
         }
         Aliased::NotRecord(_) | Aliased::Refused(_) => (raw(), None),
+    };
+    let format = match format {
+        None => None,
+        Some(Val::Str(f)) => Some(f.as_str()),
+        Some(v) => {
+            return Err(format!(
+                "its {FORMAT} field is {}, where TLC needs a string",
+                v.to_tla()
+            ));
+        }
     };
     let shown: Vec<(&str, String)> = fields
         .iter()
@@ -446,13 +728,14 @@ pub fn print(a: &Aliased, state: &[(String, CV)]) -> R<Printed> {
 }
 
 /// Java's `String.format(f, name, value)` for the conversions a TLC `_format` can use:
-/// `%[index$][-][width][.precision]s` (and `S`), `%n` and `%%`. Anything else Java rejects or
-/// formats as no string is refused, as Java's exception stops TLC's trace
+/// `%[index$][<][-][width][.precision]s` (and `S`), `%n` and `%%`. Anything else Java rejects
+/// or formats as no string is refused, as Java's exception stops TLC's trace, and so is a
+/// width past `MAX_PAD`
 fn java_format(f: &str, name: &str, value: &str) -> R<String> {
     let args = [name, value];
     let bad = |spec: &str| {
         format!(
-            "the ALIAS's {FORMAT} {f:?} uses {spec}, where only %s and %S (with an argument index, a - flag with a width, a width and a precision), %n and %% are supported"
+            "the ALIAS's {FORMAT} {f:?} uses {spec}, where only %s and %S (with an argument index or <, a - flag with a width, a width and a precision), %n and %% are supported"
         )
     };
     let digits = |cs: &mut std::iter::Peekable<std::str::CharIndices>| {
@@ -462,8 +745,16 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
         }
         d
     };
+    // Java reads an index, width and precision as an int
+    let int = |d: &str, spec: &str| -> R<usize> {
+        d.parse::<i32>()
+            .ok()
+            .and_then(|n| usize::try_from(n).ok())
+            .ok_or_else(|| bad(spec))
+    };
     let mut out = String::new();
     let mut next = 0;
+    let mut last = None;
     let mut cs = f.char_indices().peekable();
     while let Some((i, c)) = cs.next() {
         if c != '%' {
@@ -480,10 +771,7 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
             let save = cs.clone();
             let d = digits(&mut cs);
             if cs.next_if(|(_, c)| *c == '$').is_some() {
-                index = Some(
-                    d.parse::<usize>()
-                        .map_err(|_| bad(&f[i..spec_end(&mut cs)]))?,
-                );
+                index = Some(int(&d, &f[i..spec_end(&mut cs)])?);
             } else {
                 cs = save;
             }
@@ -503,21 +791,27 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
             'n' if bare => out.push('\n'),
             '%' if bare => out.push('%'),
             's' | 'S' => {
-                // a - flag needs a width, and no other flag applies to a string
+                // `<` reuses the argument before; a - flag needs a width, and no other flag
+                // applies to a string
+                let previous = flags.contains('<');
+                let flags: String = flags.chars().filter(|c| *c != '<').collect();
                 if !(flags.is_empty() || flags == "-" && !width.is_empty()) {
                     return Err(bad(spec));
                 }
                 let precision = match precision {
-                    Some(p) => Some(p.parse::<usize>().map_err(|_| bad(spec))?),
+                    Some(p) => Some(int(&p, spec)?),
                     None => None,
                 };
-                let k = match index {
-                    Some(k) => k - 1,
-                    None => {
+                let k = match (previous, index) {
+                    (true, _) => last.ok_or_else(|| bad(spec))?,
+                    (false, Some(0)) => return Err(bad(spec)),
+                    (false, Some(k)) => k - 1,
+                    (false, None) => {
                         next += 1;
                         next - 1
                     }
                 };
+                last = Some(k);
                 let arg = args.get(k).ok_or_else(|| {
                     format!("the ALIAS's {FORMAT} {f:?} formats more than a name and a value")
                 })?;
@@ -528,11 +822,16 @@ fn java_format(f: &str, name: &str, value: &str) -> R<String> {
                 if conv == 'S' {
                     arg = arg.to_uppercase();
                 }
-                let width: usize = if width.is_empty() {
+                let width = if width.is_empty() {
                     0
                 } else {
-                    width.parse().map_err(|_| bad(spec))?
+                    int(&width, spec)?
                 };
+                if width > MAX_PAD {
+                    return Err(format!(
+                        "the ALIAS's {FORMAT} {f:?} pads a field to {width} characters, past warpspec's {MAX_PAD}"
+                    ));
+                }
                 let pad = " ".repeat(width.saturating_sub(arg.chars().count()));
                 if flags == "-" {
                     out.push_str(&arg);
@@ -868,14 +1167,19 @@ mod tests {
 
         let fmt = Aliased::Fields {
             fields: vec![("a".into(), Val::Int(0)), ("b".into(), Val::Int(2))],
-            format: Some("%2$s<-%1$s%n".into()),
+            format: Some(Val::Str("%2$s<-%1$s%n".into())),
         };
         assert_eq!(print(&fmt, &[]).unwrap().text, "0<-a\n2<-b\n");
         let line = Aliased::Fields {
             fields: vec![("a".into(), Val::Int(0)), ("b".into(), Val::Int(2))],
-            format: Some("%s=%s".into()),
+            format: Some(Val::Str("%s=%s".into())),
         };
         assert_eq!(print(&line, &[]).unwrap().text, "a=0b=2");
+        let not_text = Aliased::Fields {
+            fields: Vec::new(),
+            format: Some(Val::Int(1)),
+        };
+        assert!(print(&not_text, &[]).is_err());
     }
 
     #[test]
@@ -885,12 +1189,69 @@ mod tests {
         assert_eq!(java_format("%S=%1$s", "ab", "1").unwrap(), "AB=ab");
         assert_eq!(java_format("%.1s%2$10s", "ab", "1").unwrap(), "a         1");
         assert_eq!(java_format("%-3.1S|", "ab", "1").unwrap(), "A  |");
-        // Java throws on each, which stops TLC's trace
+        assert_eq!(
+            java_format("%1$s=%2$s (%<s)%n", "x", "1").unwrap(),
+            "x=1 (1)\n"
+        );
+        assert_eq!(java_format("%s %<S", "ab", "1").unwrap(), "ab AB");
+        // Java throws on each, which stops TLC's trace, and the last pads past MAX_PAD
         for bad in [
-            "%d", "%s %s %s", "50%", "%0s", "%05s", "%-s", "%+s", "%#s", "%0$s", "%3$s", "%<s",
+            "%d",
+            "%s %s %s",
+            "50%",
+            "%0s",
+            "%05s",
+            "%-s",
+            "%+s",
+            "%#s",
+            "%0$s",
+            "%3$s",
+            "%<s",
             "%5n",
+            "%18446744073709551615s",
+            "%.99999999999s",
+            "%99999999999$s",
+            "%70000s",
         ] {
             assert!(java_format(bad, "a", "1").is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn checks_over_constants_fold() {
+        assert_eq!(const_bool("true"), Some(true));
+        assert_eq!(const_bool("!(true) || (false)"), Some(false));
+        assert_eq!(const_bool("!(false) || (false)"), Some(true));
+        assert_eq!(const_bool("(true & !false) && (false | true)"), Some(true));
+        for code in ["t1", "!(t1) || (false)", "truex", "(true", "true false"] {
+            assert_eq!(const_bool(code), None, "{code}");
+        }
+    }
+
+    #[test]
+    fn hints_reorder_the_records_they_describe() {
+        let rec = |fs: &[(&str, i64)]| {
+            Val::Rec(
+                fs.iter()
+                    .map(|(n, v)| (n.to_string(), Val::Int(*v)))
+                    .collect(),
+            )
+        };
+        let za = Hint::Rec(vec![("z".into(), Hint::None), ("a".into(), Hint::None)]);
+        assert_eq!(
+            order(rec(&[("a", 1), ("z", 2)]), &za),
+            rec(&[("z", 2), ("a", 1)])
+        );
+        // a record of other fields keeps its sorted order
+        assert_eq!(
+            order(rec(&[("a", 1), ("b", 2)]), &za),
+            rec(&[("a", 1), ("b", 2)])
+        );
+        let elems = Hint::Elems(Box::new(za));
+        let f = Val::Rec(vec![("k".into(), rec(&[("a", 1), ("z", 2)]))]);
+        assert_eq!(
+            order(f, &elems),
+            Val::Rec(vec![("k".into(), rec(&[("z", 2), ("a", 1)]))])
+        );
     }
 }

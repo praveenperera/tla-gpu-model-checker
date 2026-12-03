@@ -43,5 +43,25 @@ Broken == x = 1 /\ x' = 6 \div (1 - x) /\ UNCHANGED mv
 
 EnabledErr == [x |-> x, e |-> ENABLED Broken]
 
+GuardedFormat == [_format |-> IF x = 0 /\ x' = 0 THEN "%0s" ELSE "%s=%s%n", x |-> x]
+
+Relative == [_format |-> "%1$s=%2$s (%<s)%n", x |-> x]
+
+HugeWidth == [_format |-> "%18446744073709551615s", x |-> x]
+
+Asserted == [x |-> x, ok |-> Assert(x # 1, "x is one")]
+
+Asserting == x = 1 /\ Assert(FALSE, "never") /\ x' = x /\ mv' = mv
+
+EnabledAssert == [x |-> x, e |-> ENABLED Asserting]
+
+NoArm == [x |-> x, c |-> CASE x = 0 -> "zero" [] x = 2 -> "two"]
+
+SeqFun == [i \in 1..0 |-> x]
+
+Picked == [r |-> [z |-> x, a |-> 0]].r
+
+FunOfRecs == [i \in {"k"} |-> [z |-> x, a |-> 0]]
+
 LaterRefused == IF x = 0 THEN [a |-> x] ELSE [a |-> TLCGet("level")]
 ====

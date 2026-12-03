@@ -330,7 +330,9 @@ fn rewrite_steps<'v>(
 /// Replaces the variable lines of each state in TLC's text with `blocks`, in order: the lines
 /// after `State n: <...>`, or after the line ending `by the initial state:`, up to and with
 /// the blank line that ends them. TLC prints a state as its text and a newline, so the lines
-/// of the default form end in a blank line and a `_format` without `%n` in none
+/// of the default form end in a blank line and a `_format` without `%n` in none. The text
+/// ends where it did: after its last state's last line, without the newline the report
+/// prints after it, so a `_format` that ends in more than one `%n` keeps the rest
 fn rewrite_text(text: &mut Option<String>, blocks: &[String]) -> Result<(), String> {
     let Some(t) = text.as_ref() else {
         return Ok(());
@@ -338,9 +340,11 @@ fn rewrite_text(text: &mut Option<String>, blocks: &[String]) -> Result<(), Stri
     let mut out = String::new();
     let mut lines = t.lines().peekable();
     let mut next = blocks.iter();
+    let mut last_block = None;
     while let Some(line) = lines.next() {
         out.push_str(line);
         out.push('\n');
+        last_block = None;
         let header = (line.starts_with("State ") && line.contains(": <"))
             || line.ends_with(" by the initial state:");
         if !header {
@@ -353,13 +357,16 @@ fn rewrite_text(text: &mut Option<String>, blocks: &[String]) -> Result<(), Stri
         lines.next_if(|l| l.is_empty());
         out.push_str(block);
         out.push('\n');
+        last_block = Some(block);
     }
     if next.next().is_some() {
         return Err("the text prints fewer states than the trace holds".to_string());
     }
-    // the text ends where its last state does, as it did before
-    let end = out.trim_end_matches('\n').len();
-    out.truncate(end);
+    // the newline after the last line or state, then the one ending that state's last line
+    out.pop();
+    if last_block.is_some_and(|b| b.ends_with('\n')) {
+        out.pop();
+    }
     if t.ends_with('\n') {
         out.push('\n');
     }
@@ -440,6 +447,15 @@ mod tests {
         assert_eq!(
             line.as_deref(),
             Some("State 1: <Initial predicate>\nx=0y=0\nState 2: <Inc>\nx=1y=0")
+        );
+
+        // a _format's last %n of the last state is the newline the report prints after it,
+        // and any before it stay
+        let mut twice = Some("State 1: <Initial predicate>\nx = 0".to_string());
+        rewrite_text(&mut twice, &["x=0\n\n".into()]).unwrap();
+        assert_eq!(
+            twice.as_deref(),
+            Some("State 1: <Initial predicate>\nx=0\n")
         );
 
         let mut short = Some("State 1: <Initial predicate>\nx = 0".to_string());

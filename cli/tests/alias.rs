@@ -1,5 +1,5 @@
 //! The cfg's ALIAS against TLC: each counterexample of `cli/tests/specs/AliasTrace.tla`,
-//! `AliasShapes.tla` and `AliasLasso.tla` printed through an ALIAS, on every backend, compared
+//! `AliasShapes.tla`, `AliasCfg.tla` and `AliasLasso.tla` printed through an ALIAS, on every backend, compared
 //! with TLC's single-worker logs in `results/tlc/regress/alias_*-w1.log`
 
 #[path = "support/harness.rs"]
@@ -20,6 +20,8 @@ const SHAPES: &str = "cli/tests/specs/AliasShapes.tla";
 fn shapes(alias: &str) -> String {
     format!("cli/tests/specs/AliasShapes{alias}.cfg")
 }
+
+const CFG_SPEC: &str = "cli/tests/specs/AliasCfg.tla";
 
 /// The counterexample a TLC log prints, without TLC's location suffix on action names
 fn tlc(log: &str) -> String {
@@ -231,24 +233,47 @@ fn continued_and_simulated_traces_are_aliased() {
     assert_eq!(last["vars"]["next"], 3, "the last state steps to itself");
 }
 
-/// Records built through IF, CASE, LET, nested constructors and operator calls keep their
-/// constructors' field order; a function constructor over an empty domain prints no fields, a
-/// `_format` without `%n` runs into the next state's header, the cfg's substitution picks the
-/// operator the ALIAS names, and a model value named `Nat` reads back as one
+/// Records built through IF, CASE, LET, nested constructors, operator calls, field
+/// selections and function constructors keep their constructors' field order; a function
+/// constructor over an empty domain prints no fields, a `_format` runs into the next state's
+/// header without `%n` and reuses an argument with `%<s`, a `_format` Java rejects only on a
+/// step the trace does not take is no error, the cfg's substitution picks the operator the
+/// ALIAS names whatever its level, and a model value named `Nat` reads back as one
 #[test]
 fn shaped_aliases_match_tlc() {
-    for (alias, log) in [
-        ("Cond", "alias_shapes_cond-w1.log"),
-        ("Cased", "alias_shapes_cased-w1.log"),
-        ("Let", "alias_shapes_let-w1.log"),
-        ("Nested", "alias_shapes_nested-w1.log"),
-        ("Called", "alias_shapes_called-w1.log"),
-        ("EmptyFun", "alias_shapes_empty_fun-w1.log"),
-        ("OneLine", "alias_shapes_one_line-w1.log"),
-        ("Subst", "alias_shapes_subst-w1.log"),
-    ] {
-        let out = check(&["check", SHAPES, &shapes(alias), "--cpu"]);
-        assert_eq!(ours(&out), tlc(log), "ALIAS {alias}");
+    let shaped = [
+        ("Cond", "cond"),
+        ("Cased", "cased"),
+        ("Let", "let"),
+        ("Nested", "nested"),
+        ("Called", "called"),
+        ("Picked", "picked"),
+        ("FunOfRecs", "fun_of_recs"),
+        ("EmptyFun", "empty_fun"),
+        ("OneLine", "one_line"),
+        ("Relative", "relative"),
+        ("GuardedFormat", "guarded_format"),
+        ("Subst", "subst"),
+    ];
+    let cases = shaped
+        .iter()
+        .map(|(a, log)| (SHAPES, shapes(a), format!("alias_shapes_{log}-w1.log")))
+        .chain(
+            [
+                ("ToConstant", "to_constant"),
+                ("FromConstant", "from_constant"),
+            ]
+            .map(|(a, log)| {
+                (
+                    CFG_SPEC,
+                    format!("cli/tests/specs/AliasCfg{a}.cfg"),
+                    format!("alias_cfg_{log}-w1.log"),
+                )
+            }),
+        );
+    for (spec, cfg, log) in cases {
+        let out = check(&["check", spec, &cfg, "--cpu"]);
+        assert_eq!(ours(&out), tlc(&log), "{cfg}");
     }
     let v = json(&check(&[
         "check",
@@ -262,37 +287,55 @@ fn shaped_aliases_match_tlc() {
     assert_eq!(v["alias"]["warnings"], serde_json::json!([]));
 }
 
-/// An error evaluating the ALIAS on one state, a missing field or one inside `ENABLED`,
-/// prints that state's variables and `_ALIASEvalError`, and every other state its fields; a
-/// `<<>>` is no record and prints the variables
+/// An error evaluating the ALIAS on one state, a missing field, a failed `Assert` or a `CASE`
+/// with no true condition, directly or inside `ENABLED`, prints that state's variables and
+/// `_ALIASEvalError`, and every other state its fields; `<<>>` and a function on `1..0` are
+/// no records and print the variables, and an ALIAS the cfg gives a value is a constant
 #[test]
 fn an_error_on_one_state_leaves_the_rest_aliased() {
-    for (alias, log, msg) in [
-        ("Missing", "alias_shapes_missing-w1.log", "no field missing"),
+    let shaped = [
+        ("Missing", "missing", "no field missing"),
+        ("EnabledErr", "enabled_err", "6 \\\\div 0"),
         (
-            "EnabledErr",
-            "alias_shapes_enabled_err-w1.log",
-            "6 \\\\div 0",
+            "Asserted",
+            "asserted",
+            "The first argument of Assert evaluated to FALSE; the second argument was:\\n\\\"x is one\\\"",
         ),
-        ("EmptyTup", "alias_shapes_empty_tup-w1.log", ""),
-    ] {
-        let mut want = states(&tlc(log));
-        let out = check(&["check", SHAPES, &shapes(alias), "--cpu"]);
+        ("EnabledAssert", "enabled_assert", "an Assert is FALSE"),
+        ("NoArm", "no_arm", "a CASE with no conditions true"),
+        ("EmptyTup", "empty_tup", ""),
+        ("SeqFun", "seq_fun", ""),
+    ];
+    let cases = shaped
+        .iter()
+        .map(|(a, log, msg)| {
+            (
+                SHAPES,
+                shapes(a),
+                format!("alias_shapes_{log}-w1.log"),
+                *msg,
+            )
+        })
+        .chain([(
+            CFG_SPEC,
+            "cli/tests/specs/AliasCfgValued.cfg".to_string(),
+            "alias_cfg_valued-w1.log".to_string(),
+            "The alias Valued cannot be a constant.",
+        )]);
+    for (spec, cfg, log, msg) in cases {
+        let mut want = states(&tlc(&log));
+        let out = check(&["check", spec, &cfg, "--cpu"]);
         let mut got = states(&ours(&out));
         assert_eq!(want.len(), 3, "{want:?}");
         for (i, (w, g)) in want.iter_mut().zip(&mut got).enumerate() {
-            // TLC words its errors its own way
+            // TLC words most of its errors its own way
             let (tlc_msg, ours_msg) = (w.remove("_ALIASEvalError"), g.remove("_ALIASEvalError"));
-            assert_eq!(
-                tlc_msg.is_some(),
-                ours_msg.is_some(),
-                "ALIAS {alias} state {i}"
-            );
+            assert_eq!(tlc_msg.is_some(), ours_msg.is_some(), "{cfg} state {i}");
             if let Some(m) = ours_msg {
                 assert!(m.contains(msg), "{m}");
             }
         }
-        assert_eq!(got, want, "ALIAS {alias}");
+        assert_eq!(got, want, "{cfg}");
     }
 }
 
@@ -325,27 +368,46 @@ fn a_state_the_generator_cannot_fold_prints_its_variables_alone() {
     );
 }
 
-/// An ALIAS the generator cannot fold, or whose `_format` Java rejects, stops the check
-/// before the search, naming it
+/// An ALIAS the generator cannot fold on an initial state stops the check before the search,
+/// naming it
 #[test]
 fn an_alias_the_generator_cannot_fold_is_refused() {
-    for (spec, cfg, want) in [
-        (SPEC, cfg("Level"), "ALIAS Level cannot be evaluated: "),
-        (
-            SHAPES,
-            shapes("ZeroWidth"),
-            "ALIAS ZeroWidth: the ALIAS's _format \"%0s\"",
-        ),
+    let out = run(&["check", SPEC, &cfg("Level"), "--cpu", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "generation");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        msg.starts_with("ALIAS Level cannot be evaluated: ") && msg.contains("TLCGet"),
+        "{msg}"
+    );
+}
+
+/// A `_format` Java rejects, which stops TLC's trace, prints each state's variables and says
+/// why, without padding a field to an absurd width
+#[test]
+fn a_format_java_rejects_prints_the_variables() {
+    for (alias, spec) in [
+        ("ZeroWidth", "\"%0s\""),
+        ("HugeWidth", "\"%18446744073709551615s\""),
     ] {
-        let out = run(&["check", spec, &cfg, "--cpu", "--json"]);
-        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
-        let v = json(&out);
-        assert_eq!(v["error"]["kind"], "generation");
-        let msg = v["error"]["message"].as_str().expect("a message");
-        assert!(msg.starts_with(want), "{msg}");
-        if cfg.ends_with("Level.cfg") {
-            assert!(msg.contains("TLCGet"), "{msg}");
-        }
+        let v = json(&check(&[
+            "check",
+            SHAPES,
+            &shapes(alias),
+            "--cpu",
+            "--json",
+        ]));
+        let e = v["alias"]["error"].as_str().expect("an error");
+        assert!(
+            e.starts_with(&format!("ALIAS {alias}: the ALIAS's _format {spec}"))
+                && e.ends_with("on states 1, 2, 3, those states print their variables"),
+            "{e}"
+        );
+        assert_eq!(
+            v["trace"][2]["vars"],
+            serde_json::json!({"mv": "Nat", "x": 2})
+        );
     }
 }
 

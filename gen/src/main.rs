@@ -1955,9 +1955,9 @@ fn compile_staged(
         })
         .collect::<BTreeSet<_>>()
         .len();
-    // the ALIAS changes no code, but one the stager cannot fold, or whose `_format` Java
-    // would reject, is refused now rather than when a trace is printed, tried on an initial
-    // state stepping to itself
+    // the ALIAS changes no code, but one the stager cannot fold is refused now rather than
+    // when a trace is printed, tried on an initial state stepping to itself. What it gives
+    // there, a `_format` included, is left to the trace's own steps, whose successors differ
     if let Some(n) = &cfg.alias {
         let a = alias::Alias::new(&g, n, &levels).map_err(e)?;
         let consts = |b: &Cx| -> Option<BTreeMap<String, CV>> {
@@ -1970,9 +1970,7 @@ fn compile_staged(
                 .collect()
         };
         if let Some(s) = init_brs.iter().find_map(consts) {
-            let state: Vec<(String, CV)> = s.clone().into_iter().collect();
-            let aliased = a.eval(&g, &s, &s).map_err(e)?;
-            alias::print(&aliased, &state).map_err(|m| eyre!("ALIAS {n}: {m}"))?;
+            a.eval(&g, &s, &s).map_err(e)?;
         }
     }
     let model = Model {
