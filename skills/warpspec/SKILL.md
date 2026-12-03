@@ -38,6 +38,7 @@ Each run also needs `cargo` (Rust 1.88 or newer) and a C compiler (the Visual St
 | 10 | `error` | `error.kind` is `assumption`: an ASSUME is false | Fix the constants in the cfg, or the ASSUME |
 | 76 | `error` | `error.kind`: `evaluation` (an invariant raised an error, such as a failed Assert) or `encoding_overflow` with `error.invariant` set | See `error.hint` |
 | 75 | `error` | `error.kind` is `encoding_overflow`: computing a successor failed, or a value outgrew its inferred type | See `error.hint` |
+| 3 | `paused` | Ctrl-C or SIGTERM paused a `--checkpoint` run; `stats` count the search so far and `checkpoint.dir` holds it | Rerun the same command with `--recover DIR` in place of `--checkpoint DIR` to finish it |
 | 1 | `stopped` | `error.kind`: `generation` (unsupported construct; message names it), `capacity` (table or GPU frontier full), `build`, `gpu_unavailable` or `usage` | Rewrite the construct, raise `--slots` / use `--compact` (or `--frontier` for a full frontier), or pass `--cpu` |
 
 4. On success, `stats.distinct`, `stats.generated` and `stats.depth` match TLC exactly. Use them to check that the model explores what you meant: a tiny `distinct` usually means the guards are too strict. If `unchecked_assumptions` is not empty, the generator could not evaluate those ASSUMEs, which TLC checks before the search; the pass holds only if they are TRUE, so confirm them with TLC or rewrite them as constant expressions.
@@ -101,7 +102,7 @@ INVARIANTS TypeOK MutualExclusion
 ## Scaling up
 
 - Increase one constant at a time; distinct states usually grow geometrically. The JSON gives `stats.seconds` and `stats.distinct_per_s` so you can extrapolate.
-- `--threads N` sets the CPU thread count (default: all cores). On the CPU the fingerprint table sizes itself: it starts at 8 MiB, doubles as the search fills it, and past half the available memory the run moves to the compact set and spills to files in the cache directory, with exact counts, so leave the sizing flags out. `--slots N` (or `2^k`) fixes the table at N slots of 8 bytes instead, and the run stops with a capacity error once it fills (on the GPU the table is fixed, 2^27 slots by default). `--compact 2^k` stores states in about 6 bytes each, and `--compact 2^k --spill DIR` (on a fast disk) lets such a run outgrow it into host memory and then files; spilling is slower.
+- `--threads N` sets the CPU thread count (default: all cores). On the CPU the fingerprint table sizes itself: it starts at 8 MiB, doubles as the search fills it, and past half the available memory the run moves to the compact set and spills to files in the cache directory, with exact counts, so leave the sizing flags out. `--slots N` (or `2^k`) fixes the table at N slots of 8 bytes instead, and the run stops with a capacity error once it fills (on the GPU the table is fixed, 2^27 slots by default). `--compact 2^k` stores states in about 6 bytes each, and `--compact 2^k --spill DIR` (on a fast disk) lets such a run outgrow it into host memory and then files; spilling is slower. For a long CPU run, `--checkpoint DIR` saves the search every `--checkpoint-interval` seconds (default 300) and when Ctrl-C or SIGTERM pauses it (exit 3); `--recover DIR` continues it with the same spec, cfg and flags to the same result. A new `--checkpoint DIR` must be new or empty. A checkpointed run keeps a fixed table (2^27 slots unless `--slots` sets it), so it does not grow or spill on its own.
 - `--dfid N` checks only behaviors of at most N states, depth first on one CPU thread, as TLC's `-dfid N` does. It finds a shallow bug in a model too large to check in full, with no frontier to hold. `stats.dfid.complete` is `false` when states deeper than N were left unexplored, so a pass covers only that depth, and a deadlock only one state short of it. Its `generated` count includes every state each deepening iteration expanded again.
 - `--gpu` runs on an NVIDIA GPU, 10–40× faster than the CPU on large models. The first run of each spec compiles kernels with cuda-oxide (installed by `cargo xtask build install-oxide` in a checkout), which takes minutes. If anything is missing, the error is a one-line setup hint. Without `--cpu` or `--gpu`, the checker uses a GPU when one and the toolchain are present, and the CPU otherwise.
 
@@ -110,6 +111,7 @@ INVARIANTS TypeOK MutualExclusion
 ```
 warpspec check Spec.tla [Spec.cfg] [--cpu|--gpu] [--threads N|auto] [--slots N] [--compact BUCKETS]
               [--frontier N] [--spill DIR [--spill-ram BYTES]] [--dfid MAX_DEPTH]
+              [--checkpoint DIR [--checkpoint-interval SECS]] [--recover DIR]
               [--skip-liveness] [--no-trace]
               [--trace-limit N] [--continue] [--lib DIR]... [--int-bits N]
               [--json] [--cache-dir DIR] [--no-cache]

@@ -150,3 +150,20 @@ fn auto_flags_need_an_auto_sized_table() {
         assert!(r.stderr.contains("cannot be used with"), "{extra:?}: {}", r.stderr);
     }
 }
+
+#[test]
+fn a_checkpointed_run_keeps_a_fixed_table() {
+    // a checkpoint restores its visited set into a table of the size the run starts with
+    let dir = spill_dir("checkpoint").join("ck");
+    let r = gen_cpu("lm_c6", &["--checkpoint", dir.to_str().unwrap()]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), LM);
+    let x = &r.json["extra"];
+    assert_eq!(x["slots"].as_u64(), Some(1 << 27), "{x}");
+    assert!(x["auto"].is_null(), "{x}");
+    assert_eq!(grows(&r.stderr), 0, "{}", r.stderr);
+
+    let bad = gen_cpu("lm_c6", &["--checkpoint", dir.to_str().unwrap(), "--auto-ram", "1M"]);
+    assert!(!bad.ok);
+    assert!(bad.stderr.contains("keep a fixed table"), "{}", bad.stderr);
+}

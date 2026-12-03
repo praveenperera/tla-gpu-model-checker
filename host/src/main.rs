@@ -2,7 +2,7 @@
 //! BFS that share one successor function (model/ewd998.rs), and a GPU fingerprint-set
 //! insert benchmark. `lm-*` commands run hand-compiled LamportMutex (src/lamport.rs) the
 //! same way, and `gen-*` commands run models tla-gpu-gen wrote (src/generated.rs). Each
-//! prints one JSON object
+//! prints one JSON object; a run paused at a checkpoint (`--checkpoint`) exits 3
 
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
@@ -16,6 +16,7 @@ mod ewd998;
 
 use ewd998::{Params, Sink};
 
+mod checkpoint;
 mod continue_check;
 mod dfid;
 mod generated;
@@ -137,6 +138,8 @@ enum Cmd {
         /// TLC's -continue does, and report each kind with a trace to its first state
         #[arg(long = "continue")]
         continue_search: bool,
+        #[command(flatten)]
+        checkpoint: checkpoint::CheckpointArgs,
     },
     /// Depth-first iterative deepening of a generated model on one CPU thread, TLC's `-dfid`
     GenCpuDfid {
@@ -207,10 +210,19 @@ impl Cmd {
             Cmd::LmCpuBfs { model, .. } | Cmd::LmGpuBfs { model, .. } => {
                 model.params()?;
             }
-            Cmd::GenCpuBfs { model, compact, spill, continue_search, auto, .. } => {
+            Cmd::GenCpuBfs { model, compact, spill, continue_search, checkpoint, auto, .. } => {
                 check_gen(model, *compact, spill)?;
                 if *continue_search && compact.is_some() {
                     bail!("--continue keeps the visited set in the fingerprint table; it cannot take --compact or --spill");
+                }
+                // --continue's search keeps every failure's trace state, which no checkpoint saves
+                if *continue_search && checkpoint.active() {
+                    bail!("--continue cannot take --checkpoint or --recover; checkpoints save the search that stops at its first failure");
+                }
+                checkpoint.validate()?;
+                // a checkpoint keeps a fixed table, so the auto-sized table's settings do not apply
+                if checkpoint.active() && (auto.auto_ram.is_some() || auto.auto_spill_dir.is_some()) {
+                    bail!("--checkpoint and --recover keep a fixed table; they cannot take --auto-ram or --auto-spill-dir");
                 }
                 auto.config()?;
             }
@@ -780,9 +792,12 @@ fn main() -> Result<()> {
     };
 
     println!("{out}");
-    // a violated property is the run's verdict, printed above; the exit code tells it apart
-    if out.get("status").and_then(Value::as_str).is_some_and(|s| s != "ok") {
-        std::process::exit(1);
+    // a violated property is the run's verdict, printed above; the exit code tells it apart,
+    // and tells a run paused at a checkpoint from both
+    match out.get("status").and_then(Value::as_str) {
+        Some("paused") => std::process::exit(3),
+        Some(s) if s != "ok" => std::process::exit(1),
+        _ => {}
     }
 
     Ok(())
@@ -799,7 +814,7 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::GpuBfs { model, slots, frontier, levels } => gpu::bfs(model.params()?, slots, frontier, levels)?,
         // --continue keeps a fixed table, of the size it had before the table grew on its own
         Cmd::GenCpuBfs { model, threads, slots, continue_search: true, .. } => generated::cpu_continue(&model, threads, slots.unwrap_or(generated::LEVEL_SLOTS))?,
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, auto } => generated::cpu_bfs(&model, threads, slots, compact, &spill, &auto)?,
+        Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto } => generated::cpu_bfs(&model, threads, slots, compact, &spill, &auto, &checkpoint)?,
         Cmd::GenCpuDfid { model, max_depth } => generated::cpu_dfid(&model, max_depth)?,
         #[cfg(feature = "gpu")]
         Cmd::GenGpuBfs { model, slots, frontier, candidates, levels, compact, spill } => generated::gpu::bfs(&model, slots, frontier, candidates.unwrap_or(frontier), levels, compact, &spill)?,

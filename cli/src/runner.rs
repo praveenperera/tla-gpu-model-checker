@@ -198,6 +198,14 @@ pub struct Spill {
     pub ram: Option<u64>,
 }
 
+/// `--checkpoint`, `--checkpoint-interval` and `--recover`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Checkpoint {
+    pub dir: Option<PathBuf>,
+    pub interval: Option<u64>,
+    pub recover: Option<PathBuf>,
+}
+
 /// How to run a runner
 pub struct RunPlan {
     pub threads: usize,
@@ -209,6 +217,8 @@ pub struct RunPlan {
     /// Where a CPU run without `--slots` or `--compact` spills once its table outgrows half
     /// the memory available; the runner's temp directory without one
     pub auto_spill_dir: Option<PathBuf>,
+    /// Checkpointing, for the CPU driver only
+    pub checkpoint: Option<Checkpoint>,
     pub gpu: bool,
     pub skip_liveness: bool,
     /// Run the depth-first driver to behaviors of this many states instead of the BFS, which
@@ -231,9 +241,24 @@ pub struct RunOutput {
 pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
     let mut cmd = command(runner, plan);
     let start = Instant::now();
-    let out = cmd
-        .output()
-        .map_err(|e| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display())))?;
+    let failed =
+        |e: std::io::Error| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display()));
+    let out = if plan.checkpoint.is_some() {
+        // a checkpointing runner pauses on Ctrl-C or SIGTERM and reports it, so this process
+        // stays to print that report; the handlers go in before the spawn so that no signal
+        // can end this process and leave the runner searching on its own
+        let pause = crate::pause::hold();
+        crate::pause::own_group(&mut cmd);
+        let child = cmd
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+            .map_err(failed)?;
+        pause.forward_to(child.id());
+        child.wait_with_output().map_err(failed)?
+    } else {
+        cmd.output().map_err(failed)?
+    };
     Ok(RunOutput {
         success: out.status.success(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
@@ -298,15 +323,31 @@ fn bfs_args(cmd: &mut Command, plan: &RunPlan) {
             cmd.arg("--spill-ram").arg(r.to_string());
         }
     }
-    // --continue keeps a fixed table, so only an auto-sized table spills there
-    if let (false, None, None, false, Some(d)) = (
+    // --continue and checkpoints keep a fixed table, so only an auto-sized table spills there
+    let checkpointed = plan
+        .checkpoint
+        .as_ref()
+        .is_some_and(|c| c.dir.is_some() || c.recover.is_some());
+    if let (false, None, None, false, false, Some(d)) = (
         plan.gpu,
         plan.slots,
         plan.compact,
         plan.continue_search,
+        checkpointed,
         &plan.auto_spill_dir,
     ) {
         cmd.arg("--auto-spill-dir").arg(d);
+    }
+    if let (false, Some(c)) = (plan.gpu, &plan.checkpoint) {
+        if let Some(d) = &c.dir {
+            cmd.arg("--checkpoint").arg(d);
+        }
+        if let Some(s) = c.interval {
+            cmd.arg("--checkpoint-interval").arg(s.to_string());
+        }
+        if let Some(d) = &c.recover {
+            cmd.arg("--recover").arg(d);
+        }
     }
     if let Some(limit) = plan.trace_limit {
         cmd.arg("--trace-limit").arg(limit.to_string());
@@ -351,6 +392,11 @@ mod tests {
                     ram: Some(4096),
                 }),
                 auto_spill_dir: Some("/c/spill".into()),
+                checkpoint: Some(Checkpoint {
+                    dir: Some("/c".into()),
+                    interval: Some(0),
+                    recover: Some("/c".into()),
+                }),
                 gpu,
                 skip_liveness: true,
                 dfid: None,
@@ -370,13 +416,13 @@ mod tests {
         );
         assert_eq!(
             args(false),
-            "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --skip-liveness"
+            "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --checkpoint /c --checkpoint-interval 0 --recover /c --skip-liveness"
         );
     }
 
     #[test]
     fn auto_spill_dir_reaches_only_an_auto_sized_cpu_run() {
-        let args = |gpu, slots, continue_search| {
+        let args = |gpu, slots, continue_search, checkpoint: Option<Checkpoint>| {
             let plan = RunPlan {
                 threads: 4,
                 slots,
@@ -384,6 +430,7 @@ mod tests {
                 frontier: None,
                 spill: None,
                 auto_spill_dir: Some("/c/spill".into()),
+                checkpoint,
                 gpu,
                 skip_liveness: false,
                 dfid: None,
@@ -398,18 +445,30 @@ mod tests {
                 .join(" ")
         };
         assert_eq!(
-            args(false, None, false),
+            args(false, None, false, None),
             "gen-cpu-bfs --model user_spec --threads 4 --auto-spill-dir /c/spill"
         );
         assert_eq!(
-            args(false, Some(1024), false),
+            args(false, Some(1024), false, None),
             "gen-cpu-bfs --model user_spec --threads 4 --slots 1024"
         );
         assert_eq!(
-            args(false, None, true),
+            args(false, None, true, None),
             "gen-cpu-bfs --model user_spec --threads 4 --continue"
         );
-        assert_eq!(args(true, None, false), "gen-gpu-bfs --model user_spec");
+        assert_eq!(
+            args(true, None, false, None),
+            "gen-gpu-bfs --model user_spec"
+        );
+        let ck = Checkpoint {
+            dir: Some("/k".into()),
+            interval: None,
+            recover: None,
+        };
+        assert_eq!(
+            args(false, None, false, Some(ck)),
+            "gen-cpu-bfs --model user_spec --threads 4 --checkpoint /k"
+        );
     }
 
     #[test]
@@ -427,6 +486,7 @@ mod tests {
             no_trace: true,
             trace_limit: Some(100),
             continue_search: false,
+            checkpoint: None,
         };
         let args: Vec<String> = command(Path::new("/r"), &plan)
             .get_args()
