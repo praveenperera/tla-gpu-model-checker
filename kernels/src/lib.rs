@@ -593,15 +593,17 @@ unsafe fn cset_add(v: *mut u64, g: &cset::Geo, fp: u64) -> bool {
 /// `successors_inline` ablation kernel, which only the `cargo xtask build ptx` benchmarks run
 /// and which doubles the model's device code
 macro_rules! gen_kernels {
-    () => {};
-    ($m:ident => $path:literal: $seed:ident, $expand:ident, $inline:ident, $filter:ident, $vinsert:ident; $($rest:tt)*) => {
+    // each entry expands on its own, not by recursing down the list, so a GPU verification
+    // shard of hundreds of models stays far inside the macro recursion limit
+    ($($m:ident => $path:literal: $($k:ident),+;)*) => {
+        $(gen_kernels!(@entry $m, $path, $($k),+);)*
+    };
+    (@entry $m:ident, $path:literal, $seed:ident, $expand:ident, $inline:ident, $filter:ident, $vinsert:ident) => {
         gen_kernels!(@model $m, $path, $seed, $expand, $filter, $vinsert);
         gen_kernels!(@inline $m, $inline);
-        gen_kernels! { $($rest)* }
     };
-    ($m:ident => $path:literal: $seed:ident, $expand:ident, $filter:ident, $vinsert:ident; $($rest:tt)*) => {
+    (@entry $m:ident, $path:literal, $seed:ident, $expand:ident, $filter:ident, $vinsert:ident) => {
         gen_kernels!(@model $m, $path, $seed, $expand, $filter, $vinsert);
-        gen_kernels! { $($rest)* }
     };
     (@model $m:ident, $path:literal, $seed:ident, $expand:ident, $filter:ident, $vinsert:ident) => {
         #[path = $path]

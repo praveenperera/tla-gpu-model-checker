@@ -426,7 +426,9 @@ impl PtxJob {
             .env("CARGO_TARGET_DIR", &self.target_dir)
             .env("CUDA_OXIDE_PTX_DIR", &tmp)
             .env("RUSTC_WRAPPER", "")
-            .env("CARGO_BUILD_RUSTC_WRAPPER", "");
+            .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+            .env("RUSTC_WORKSPACE_WRAPPER", "")
+            .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "");
         with_llvm(&mut build);
         let (status, text) = merged_now(&mut build)?;
         report.push_str(&tail_lines(&text, 30));

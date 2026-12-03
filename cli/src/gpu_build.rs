@@ -33,52 +33,8 @@ pub fn tree(plan: &BuildPlan, tc: &GpuToolchain, model: &Path) -> Result<Tree, S
     let ptx_tmp = plan.model_dir.join("ptx-out");
     let _ = std::fs::remove_dir_all(&ptx_tmp);
     std::fs::create_dir_all(&ptx_tmp).map_err(|e| io("create the PTX directory", e.into()))?;
-    let mut cmd = Command::new("cargo");
-    let mut path = vec![tc.cuda_home.join("bin")];
-    if let Some(home) = &tc.cargo_home {
-        cmd.env("CARGO_HOME", home);
-        path.push(home.join("bin"));
-    }
-    path.extend(
-        std::env::var_os("PATH")
-            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
-            .unwrap_or_default(),
-    );
-    let llvm = |tool: &str| tc.llc.with_file_name(tool);
-    // every model's kernels share one target and build dir per arch, so cuda-oxide's device
-    // crates build once; a build-dir in cargo's config keyed on the workspace path would
-    // otherwise rebuild them for each model's fresh gpu-src
     let target = plan.cache.root.join("target-oxide").join(&tc.arch);
-    cmd.arg(format!("+{OXIDE_TOOLCHAIN}"))
-        .args(["oxide", "build", "--arch", &tc.arch])
-        .current_dir(tree.kernels_dir())
-        .env(
-            "PATH",
-            std::env::join_paths(path)
-                .map_err(|e| Stop::new(StopKind::Build, format!("PATH: {e}")))?,
-        )
-        .env("CARGO_TARGET_DIR", &target)
-        .env("CARGO_BUILD_BUILD_DIR", &target)
-        // a rustc wrapper such as sccache answers a rebuild of the same model from its cache,
-        // skipping the cuda-oxide backend, so no PTX is written; empty values override the
-        // wrapper a cargo config names
-        .env("RUSTC_WRAPPER", "")
-        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
-        .env("CUDA_OXIDE_PTX_DIR", &ptx_tmp)
-        .env("CUDA_OXIDE_LLC", &tc.llc)
-        .env("CUDA_OXIDE_OPT", llvm("opt"))
-        .env("CUDA_OXIDE_LLVM_LINK", llvm("llvm-link"))
-        .env(
-            "CUDA_OXIDE_LIBDEVICE",
-            tc.cuda_home.join("nvvm/libdevice/libdevice.10.bc"),
-        )
-        .env("CUDA_HOME", &tc.cuda_home);
-    for var in ["RUSTUP_TOOLCHAIN", "CARGO", "RUSTC"] {
-        cmd.env_remove(var);
-    }
-    if std::env::var_os("LIBCLANG_PATH").is_none() {
-        cmd.env("LIBCLANG_PATH", "/usr/lib/llvm-21/lib");
-    }
+    let cmd = oxide_build(tc, &tree.kernels_dir(), &target, &ptx_tmp)?;
     run_build(cmd, "building the GPU kernels")?;
 
     let ptx = std::fs::read_dir(&ptx_tmp)
@@ -106,6 +62,64 @@ pub fn tree(plan: &BuildPlan, tc: &GpuToolchain, model: &Path) -> Result<Tree, S
     Ok(tree)
 }
 
+/// `cargo oxide build` of the kernels crate at `kernels_dir`, without `builtin-models`, writing
+/// its PTX to `ptx_dir`
+fn oxide_build(
+    tc: &GpuToolchain,
+    kernels_dir: &Path,
+    target: &Path,
+    ptx_dir: &Path,
+) -> Result<Command, Stop> {
+    let mut cmd = Command::new("cargo");
+    let mut path = vec![tc.cuda_home.join("bin")];
+    if let Some(home) = &tc.cargo_home {
+        cmd.env("CARGO_HOME", home);
+        path.push(home.join("bin"));
+    }
+    path.extend(
+        std::env::var_os("PATH")
+            .map(|p| std::env::split_paths(&p).collect::<Vec<_>>())
+            .unwrap_or_default(),
+    );
+    let llvm = |tool: &str| tc.llc.with_file_name(tool);
+    cmd.arg(format!("+{OXIDE_TOOLCHAIN}"))
+        .args(["oxide", "build", "--arch", &tc.arch])
+        .current_dir(kernels_dir)
+        .env(
+            "PATH",
+            std::env::join_paths(path)
+                .map_err(|e| Stop::new(StopKind::Build, format!("PATH: {e}")))?,
+        )
+        // every model's kernels share one target and build dir per arch, so cuda-oxide's device
+        // crates build once; a build-dir in cargo's config keyed on the workspace path would
+        // otherwise rebuild them for each model's fresh gpu-src
+        .env("CARGO_TARGET_DIR", target)
+        .env("CARGO_BUILD_BUILD_DIR", target)
+        // a rustc wrapper such as sccache answers a rebuild of the same model from its cache,
+        // skipping the cuda-oxide backend, so no PTX is written; empty values override the
+        // wrapper (or workspace-member wrapper) a cargo config names
+        .env("RUSTC_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WRAPPER", "")
+        .env("RUSTC_WORKSPACE_WRAPPER", "")
+        .env("CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER", "")
+        .env("CUDA_OXIDE_PTX_DIR", ptx_dir)
+        .env("CUDA_OXIDE_LLC", &tc.llc)
+        .env("CUDA_OXIDE_OPT", llvm("opt"))
+        .env("CUDA_OXIDE_LLVM_LINK", llvm("llvm-link"))
+        .env(
+            "CUDA_OXIDE_LIBDEVICE",
+            tc.cuda_home.join("nvvm/libdevice/libdevice.10.bc"),
+        )
+        .env("CUDA_HOME", &tc.cuda_home);
+    for var in ["RUSTUP_TOOLCHAIN", "CARGO", "RUSTC"] {
+        cmd.env_remove(var);
+    }
+    if std::env::var_os("LIBCLANG_PATH").is_none() {
+        cmd.env("LIBCLANG_PATH", "/usr/lib/llvm-21/lib");
+    }
+    Ok(cmd)
+}
+
 /// kernels/src/models.rs listing the one model at `model`, with the kernels the GPU driver
 /// loads (seed, expand, filter, vinsert)
 fn models_rs(model: &Path) -> Result<String, Stop> {
@@ -121,6 +135,45 @@ fn models_rs(model: &Path) -> Result<String, Stop> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn oxide_build_bypasses_rustc_wrappers_and_shares_one_build_dir() {
+        let tc = GpuToolchain {
+            device: "test".into(),
+            arch: "sm_120".into(),
+            cargo_home: None,
+            llc: "/t/bin/llc".into(),
+            cuda_home: "/cuda".into(),
+        };
+        let cmd = oxide_build(
+            &tc,
+            Path::new("/m/gpu-src/kernels"),
+            Path::new("/c/target-oxide/sm_120"),
+            Path::new("/m/ptx-out"),
+        )
+        .expect("a command");
+        let args: Vec<_> = cmd.get_args().map(|a| a.to_string_lossy()).collect();
+        // no --features: the crate's builtin-models stay out
+        assert_eq!(args, ["+1.99.1", "oxide", "build", "--arch", "sm_120"]);
+        let env = |name: &str| {
+            cmd.get_envs()
+                .find(|(k, _)| *k == name)
+                .and_then(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+        };
+        for wrapper in [
+            "RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+        ] {
+            assert_eq!(env(wrapper).as_deref(), Some(""), "{wrapper}");
+        }
+        for dir in ["CARGO_TARGET_DIR", "CARGO_BUILD_BUILD_DIR"] {
+            assert_eq!(env(dir).as_deref(), Some("/c/target-oxide/sm_120"), "{dir}");
+        }
+        assert_eq!(env("CUDA_OXIDE_PTX_DIR").as_deref(), Some("/m/ptx-out"));
+        assert_eq!(env("CUDA_OXIDE_OPT").as_deref(), Some("/t/bin/opt"));
+    }
 
     #[test]
     fn models_list_names_only_the_model_and_no_ablation_kernel() {
