@@ -1212,9 +1212,27 @@ impl<'m> FnCx<'m> {
                 let (l, lt) = self.expr(&b.left, None)?;
                 let op = compound_base(&b.op);
                 let (v, _) = self.binop(&op, l.clone(), &lt, &b.right, Some(lt.deref()))?;
+                let ExprKind::Binary(bop, read, r) = v.kind else {
+                    return Err("a compound assignment that is not a binary operation".into());
+                };
+                // on integers Rust evaluates the right operand before the place, and the
+                // place once though the assignment reads and writes it
+                let r = if r.has_call() {
+                    self.temp(*r, out)?
+                } else {
+                    *r
+                };
+                let once = self.once(l.clone(), out)?;
+                let read = if once == l {
+                    *read
+                } else if *read == l {
+                    once.clone()
+                } else {
+                    return Err("a compound assignment to a converted place".into());
+                };
                 out.stmts.push(Stmt::Assign {
-                    place: to_place(l)?,
-                    value: v,
+                    place: to_place(once)?,
+                    value: bin(bop, read, r, v.ty),
                 });
                 Ok(())
             }
@@ -1626,13 +1644,64 @@ impl<'m> FnCx<'m> {
             .map_err(|e| format!("matches!: {e}"))?;
         let (c, t) = self.expr(&e, None)?;
         let it = t.int().ok_or("matches! on a non-integer")?;
-        let mut alts = Vec::new();
-        pat_tests(&pat, it, &c, &mut alts)?;
-        let test = alts
-            .into_iter()
-            .reduce(|a, b| bin(BinOp::Or, a, b, Ty::Bool))
-            .ok_or("matches! without a pattern")?;
-        Ok((test, T::Bool))
+        let tests = |x: &Expr| -> R<Expr> {
+            let mut alts = Vec::new();
+            pat_tests(&pat, it, x, &mut alts)?;
+            alts.into_iter()
+                .reduce(|a, b| bin(BinOp::Or, a, b, Ty::Bool))
+                .ok_or_else(|| "matches! without a pattern".to_string())
+        };
+        if !c.has_call() {
+            return Ok((tests(&c)?, T::Bool));
+        }
+        // the tests read the scrutinee once each, so one that calls is evaluated first, once
+        self.value_block(None, &T::Bool, |s, b| {
+            let x = s.temp(c, b)?;
+            let test = tests(&x)?;
+            b.stmts.push(s.yield_(Some(test)));
+            Ok(())
+        })
+    }
+
+    /// Binds integer or bool `e` to a new local ahead of the statement being built, so it is
+    /// evaluated once, there
+    fn temp(&mut self, e: Expr, out: &mut Block) -> R<Expr> {
+        let t = match &e.ty {
+            Ty::Int(i) => T::Int(*i),
+            Ty::Bool => T::Bool,
+            t => return Err(format!("a temporary of {t:?}")),
+        };
+        let ty = e.ty.clone();
+        let local = self.bind("ws_t", t);
+        out.stmts.push(Stmt::Let { local, init: e });
+        Ok(Expr {
+            kind: ExprKind::Local(local),
+            ty,
+        })
+    }
+
+    /// Place expression `l` with each index that calls bound to a temporary first, in the
+    /// order Rust evaluates them, so reading and writing it evaluates each once
+    fn once(&mut self, l: Expr, out: &mut Block) -> R<Expr> {
+        Ok(match l.kind {
+            ExprKind::Index(a, i) => {
+                let a = self.once(*a, out)?;
+                let i = if i.has_call() {
+                    self.temp(*i, out)?
+                } else {
+                    *i
+                };
+                Expr {
+                    kind: ExprKind::Index(Box::new(a), Box::new(i)),
+                    ty: l.ty,
+                }
+            }
+            ExprKind::Field(b, j) => Expr {
+                kind: ExprKind::Field(Box::new(self.once(*b, out)?), j),
+                ty: l.ty,
+            },
+            kind => Expr { kind, ty: l.ty },
+        })
     }
 
     fn path(&mut self, p: &syn::Path) -> R<(Expr, T)> {

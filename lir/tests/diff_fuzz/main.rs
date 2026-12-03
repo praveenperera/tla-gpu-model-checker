@@ -557,6 +557,149 @@ fn regression_aggregate_comparisons_refused() {
     assert_eq!(call(5), Ok(Value::Bool(true)));
 }
 
+/// Recursion without end overflowed the thread's stack before the interpreter's fuel ran
+/// out; nested calls now stop at a stack budget and report running out
+#[test]
+fn regression_interpreter_bounds_recursion() {
+    let src = format!(
+        "{}\nfn rec(a: u32) -> u32 {{ if a == 0 {{ 0 }} else {{ 1 + h_mix(a as u64, (rec(a - 1) as u64).wrapping_mul(3)) as u32 }} }}\n",
+        case::PRELUDE
+    );
+    let m = lower(&src).expect("lowers");
+    let it = Interp::new(&m).unwrap();
+    let call = |a: u32| it.call("rec", &mut [Value::Int(I::U32, a.into())], None);
+    assert_eq!(call(0), Ok(Value::Int(I::U32, 0)));
+    assert!(call(4).is_ok());
+    // a test thread has a spawned thread's 2 MiB of stack, which the budget stays within
+    assert_eq!(call(u32::MAX), Err(warpspec_lir::interp::Error::OutOfFuel));
+}
+
+/// A write through a shared reference changed the caller's value; Rust refuses it, so the
+/// interpreter calls such IR malformed, whether it assigns, passes the place on as `&mut`, or
+/// borrows it as `&mut`
+#[test]
+fn regression_interpreter_refuses_writes_through_shared_refs() {
+    let src = format!(
+        "{}\nfn bump2(x: &mut u32) {{ h_bump(x, 2); }}\nfn put(x: &mut u32) {{ *x = 7; }}\nfn lend(x: &mut u32) {{ let r = &mut *x; *r = 9; }}\nfn read(x: &u32) -> u32 {{ *x }}\n",
+        case::PRELUDE
+    );
+    let m = lower(&src).expect("lowers");
+    let u32_ = |v: i128| Value::Int(I::U32, v);
+    let it = Interp::new(&m).unwrap();
+    let mut args = [u32_(5)];
+    assert_eq!(it.call("read", &mut args, None), Ok(u32_(5)));
+    it.call("lend", &mut args, None).unwrap();
+    assert_eq!(args[0], u32_(9));
+    for name in ["bump2", "put", "lend"] {
+        let mut bad = m.clone();
+        let f = bad.funcs.iter_mut().find(|f| f.name == name).unwrap();
+        f.params[0].pass = warpspec_lir::ir::Pass::Ref;
+        let it = Interp::new(&bad).unwrap();
+        let mut args = [u32_(5)];
+        let e = it.call(name, &mut args, None).unwrap_err();
+        assert!(e.to_string().contains("shared reference"), "{name}: {e}");
+        assert_eq!(args[0], u32_(5), "{name}");
+    }
+}
+
+/// An indexed row of an array constant was emitted as its C array, which neither dialect
+/// takes where an array value is needed
+#[test]
+fn regression_array_constant_rows() {
+    let items = "const CUBE: [[[u8; 2]; 2]; 2] = [[[1, 2], [3, 4]], [[250, 251], [254, 255]]];";
+    check(
+        &[probe(
+            "const_rows",
+            items,
+            &[I::U64],
+            case::Ret::Int(I::U64),
+            "let row = GRID[0];\n    let mut r2 = GRID[(a % 2) as usize];\n    r2[(a % 3) as usize] = 9;\n    let plane = CUBE[(a % 2) as usize];\n    let line = CUBE[1][(a / 2 % 2) as usize];\n    let same = (r2 == GRID[1]) as u64;\n    (row[2] as u64) ^ (r2[0] as u16 as u64) << 8 ^ (plane[1][0] as u64) << 24 ^ (line[1] as u64) << 32 ^ same << 40 ^ h_sum(&[TABLE[1] as u64, 0, 0, 0])",
+        )],
+        "reg-const-rows",
+    );
+    // a row's index would be evaluated once per element, so one that calls is refused
+    let src = format!(
+        "{}\nfn step(i: &mut u64) -> u64 {{ *i += 1; *i }}\nfn row(a: u64) -> i16 {{ let mut i = a; let r = GRID[(step(&mut i) % 2) as usize]; r[0] }}\n",
+        case::PRELUDE
+    );
+    let m = lower(&src).expect("lowers");
+    for d in [Dialect::Msl, Dialect::Cuda] {
+        let err = emit(&m, d).unwrap_err().reason;
+        assert!(err.contains("array constant's row"), "{d:?}: {err}");
+    }
+}
+
+/// A compound assignment read and wrote its place through two copies of the place, so an
+/// index that calls ran twice, and its right operand ran after the place's read where Rust
+/// runs it first; `matches!` tested a scrutinee that calls once per pattern
+#[test]
+fn regression_side_effects_run_once() {
+    let items =
+        "fn step(i: &mut u64) -> u64 {\n    *i = i.wrapping_mul(3).wrapping_add(1);\n    *i\n}";
+    check(
+        &[
+            probe(
+                "once_index",
+                items,
+                &[I::U64],
+                case::Ret::Int(I::U64),
+                "let mut q = [1u64, 2, 3, 4];\n    let mut i = a;\n    q[(step(&mut i) % 4) as usize] += 1;\n    q[(i % 4) as usize] ^= step(&mut i);\n    let mut g = [[0u64; 2]; 2];\n    g[(step(&mut i) % 2) as usize][(step(&mut i) % 2) as usize] |= 5;\n    q[0] ^ q[1] << 8 ^ q[2] << 16 ^ q[3] << 24 ^ g[0][0] << 32 ^ g[1][1] << 40 ^ i",
+            ),
+            probe(
+                "once_rhs",
+                "",
+                &[I::U64],
+                case::Ret::Int(I::U64),
+                "let mut x = a;\n    x += step(&mut x);\n    let mut y = a as u32;\n    y <<= (step(&mut x) % 40) as u32;\n    x ^ y as u64",
+            ),
+            probe(
+                "once_matches",
+                "",
+                &[I::U64],
+                case::Ret::Int(I::U64),
+                "let mut i = a % 8;\n    let hit = matches!(step(&mut i), 1 | 4 | 10..=13);\n    let low = matches!(step(&mut i) % 16, 0..=3);\n    (hit as u64) | (low as u64) << 1 | i << 2",
+            ),
+        ],
+        "reg-once",
+    );
+}
+
+/// C++ leaves open the order of a call's arguments and of most operators' operands, which
+/// GCC and Clang take differently, so operands where one writes what another touches are
+/// refused; Rust's order is still kept where they are independent
+#[test]
+fn regression_open_operand_order_refused() {
+    let items = "fn bump(x: &mut u32) -> u32 {\n    *x = x.wrapping_mul(10).wrapping_add(1);\n    *x\n}\nfn pair(a: u32, b: u32) -> u32 {\n    a.wrapping_mul(10).wrapping_add(b)\n}";
+    check(
+        &[probe(
+            "ordered",
+            items,
+            &[I::U32],
+            case::Ret::Int(I::U32),
+            "let mut x = a;\n    let mut y = a ^ 1;\n    let p = bump(&mut x);\n    let s = pair(p, bump(&mut x));\n    let t = bump(&mut x).wrapping_add(y) ^ pair(y, 3);\n    let u = bump(&mut y).max(x);\n    s ^ t ^ u",
+        )],
+        "reg-order",
+    );
+    let refused = [
+        "pair(bump(&mut x), bump(&mut x))",
+        "x.wrapping_add(bump(&mut x))",
+        "bump(&mut x).min(x)",
+        "{ let mut q = [x; 3]; q[(x % 3) as usize] = bump(&mut x); q[0] }",
+        "pair(x, { x += 1; x })",
+    ];
+    for body in refused {
+        let src = format!(
+            "{}\n{items}\nfn f(a: u32) -> u32 {{ let mut x = a; {body} }}\n",
+            case::PRELUDE
+        );
+        let m = lower(&src).unwrap_or_else(|e| panic!("{body}: {e}"));
+        for d in [Dialect::Msl, Dialect::Cuda] {
+            let err = emit(&m, d).unwrap_err().reason;
+            assert!(err.contains("leaves open"), "{body} {d:?}: {err}");
+        }
+    }
+}
+
 /// Every checked-in model's code in each dialect it lowers to compiles as host C++
 #[test]
 fn every_model_compiles_as_host_cpp() {

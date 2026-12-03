@@ -102,7 +102,7 @@ pub enum Error {
     /// What a Rust release build panics on: a zero divisor, `MIN / -1` or `MIN % -1`, an index
     /// out of bounds
     Panic(String),
-    /// The step budget, or the call depth, ran out
+    /// The step budget, or the stack budget of nested calls, ran out
     OutOfFuel,
     /// The module breaks a rule of the IR
     Malformed(String),
@@ -139,8 +139,10 @@ pub trait Sink {
 /// Steps a call may take by default
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 
-/// How deep calls may nest
-const MAX_DEPTH: usize = 256;
+/// How much stack one [`Interp::call`] may take before a nested call reports running out
+/// rather than overflow its thread's stack: half of a spawned thread's default 2 MiB. The
+/// models do not recurse, so only a runaway recursion reaches it
+pub const STACK_BUDGET: usize = 1 << 20;
 
 /// An interpreter over one module, whose constants it evaluates once
 pub struct Interp<'m> {
@@ -198,7 +200,7 @@ impl<'m> Interp<'m> {
             mem: args.to_vec(),
             fuel: self.fuel,
             sink,
-            depth: 0,
+            stack: stack_addr(),
         };
         let binds = (0..args.len()).map(|a| Some((a, Vec::new()))).collect();
         let v = run.invoke(f, binds)?;
@@ -263,13 +265,16 @@ struct Run<'i, 'm, 's> {
     mem: Vec<Value>,
     fuel: u64,
     sink: Option<&'s mut dyn Sink>,
-    depth: usize,
+    /// Where the stack stood when the call began
+    stack: usize,
 }
 
-/// One function's frame: each local's address, `None` before its binding
+/// One function's frame: each local's address, `None` before its binding, and whether it
+/// is read only (a shared reference)
 struct Frame<'f> {
     f: &'f Func,
     binds: Vec<Option<Addr>>,
+    shared: Vec<bool>,
     base: usize,
 }
 
@@ -284,10 +289,9 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
 
     /// Runs `f` with its parameters bound to `params`, the addresses of their arguments
     fn invoke(&mut self, f: &'m Func, params: Vec<Option<Addr>>) -> R<Value> {
-        if self.depth >= MAX_DEPTH {
+        if self.stack.abs_diff(stack_addr()) > STACK_BUDGET {
             return Err(Error::OutOfFuel);
         }
-        self.depth += 1;
         let base = self.mem.len();
         for l in &f.locals {
             self.mem.push(Value::zero(&l.ty));
@@ -295,6 +299,7 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         let mut fr = Frame {
             f,
             binds: vec![None; f.locals.len()],
+            shared: vec![false; f.locals.len()],
             base,
         };
         for (p, at) in f.params.iter().zip(params) {
@@ -309,7 +314,10 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                     self.mem[base + l] = v;
                     fr.binds[l] = Some((base + l, Vec::new()));
                 }
-                Pass::Ref | Pass::RefMut => fr.binds[l] = Some(at),
+                Pass::Ref | Pass::RefMut => {
+                    fr.binds[l] = Some(at);
+                    fr.shared[l] = p.pass == Pass::Ref;
+                }
             }
             let v = self.read(fr.binds[l].as_ref().unwrap())?;
             if !v.has_type(&f.locals[l].ty) {
@@ -335,7 +343,6 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
             return malformed(format!("{}: returns {v:?} for a {:?}", f.name, f.ret));
         }
         self.mem.truncate(base);
-        self.depth -= 1;
         Ok(v)
     }
 
@@ -392,18 +399,34 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                 let l = local.0 as usize;
                 self.mem[fr.base + l] = v;
                 fr.binds[l] = Some((fr.base + l, Vec::new()));
+                fr.shared[l] = false;
                 Flow::Normal
             }
-            Stmt::LetRef { local, place, .. } => {
+            Stmt::LetRef {
+                local,
+                place,
+                mutable,
+            } => {
                 let decl = Self::local_decl(fr, *local)?;
+                let shared = shared_root(fr, place);
+                if *mutable && shared {
+                    return malformed(format!(
+                        "let {}: &mut through a shared reference",
+                        decl.name
+                    ));
+                }
                 let at = self.place(fr, place)?;
                 if !self.peek(&at)?.has_type(&decl.ty) {
                     return malformed(format!("let {}: a reference of another type", decl.name));
                 }
                 fr.binds[local.0 as usize] = Some(at);
+                fr.shared[local.0 as usize] = !*mutable || shared;
                 Flow::Normal
             }
             Stmt::Assign { place, value } => {
+                if shared_root(fr, place) {
+                    return malformed("a write through a shared reference");
+                }
                 // Rust evaluates the value before the place it is assigned to
                 let v = self.expr(fr, value)?;
                 let at = self.place(fr, place)?;
@@ -827,6 +850,9 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
                     self.mem.push(v);
                     (self.mem.len() - 1, Vec::new())
                 }
+                (Arg::Place(pl), Pass::RefMut) if shared_root(fr, pl) => {
+                    return malformed(format!("{name}: &mut through a shared reference"));
+                }
                 (Arg::Place(pl), Pass::Ref | Pass::RefMut) => self.place(fr, pl)?,
                 (Arg::Place(pl), Pass::Value) => {
                     let at = self.place(fr, pl)?;
@@ -842,6 +868,21 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
         let v = self.invoke(f, addrs)?;
         self.mem.truncate(mark);
         Ok(v)
+    }
+}
+
+/// An address in a new frame, which tells how deep the stack is
+#[inline(never)]
+fn stack_addr() -> usize {
+    let probe = 0u8;
+    std::hint::black_box(&probe) as *const u8 as usize
+}
+
+/// Whether place `p` lies behind a shared reference, which nothing may write through
+fn shared_root(fr: &Frame<'_>, p: &Place) -> bool {
+    match p {
+        Place::Local(l) => fr.shared.get(l.0 as usize).copied().unwrap_or(false),
+        Place::Index(b, _) | Place::Field(b, _) => shared_root(fr, b),
     }
 }
 

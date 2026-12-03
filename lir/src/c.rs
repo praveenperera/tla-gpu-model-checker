@@ -14,6 +14,7 @@
 //! those operands to int. An expression block becomes an immediately invoked lambda whose
 //! `return` is its [`Stmt::Exit`]; a dialect without lambdas would hoist it first
 
+use std::collections::BTreeSet;
 use std::fmt::Write as _;
 
 use crate::gpu::{Blocker, Kind};
@@ -207,7 +208,7 @@ fn emit_text(m: &Module, d: Dialect) -> R<String> {
     for f in &m.funcs {
         let head = e.head(f).map_err(|err| format!("{}: {err}", f.name))?;
         writeln!(protos, "{head};").unwrap();
-        let body = FnEmitter::new(&mut e, f)
+        let body = FnEmitter::new(&mut e, m, f)
             .run()
             .map_err(|err| format!("{}: {err}", f.name))?;
         write!(fns, "{head} {{\n{body}}}\n\n").unwrap();
@@ -394,6 +395,7 @@ const SINK: &str = "ws_sink";
 /// Emits one function's body
 struct FnEmitter<'a> {
     e: &'a mut Emitter,
+    m: &'a Module,
     f: &'a Func,
     d: Dialect,
     out: String,
@@ -403,10 +405,11 @@ struct FnEmitter<'a> {
 }
 
 impl<'a> FnEmitter<'a> {
-    fn new(e: &'a mut Emitter, f: &'a Func) -> Self {
+    fn new(e: &'a mut Emitter, m: &'a Module, f: &'a Func) -> Self {
         let d = e.d;
         FnEmitter {
             e,
+            m,
             f,
             d,
             out: String::new(),
@@ -489,6 +492,11 @@ impl<'a> FnEmitter<'a> {
                 self.line(&format!("{}{q}{t}& {n} = {p};", self.d.thread()));
             }
             Stmt::Assign { place, value } => {
+                if value.has_call() || place.any(&Expr::has_call) {
+                    let mut at = Touch::default();
+                    at.indices(self.m, place);
+                    self.ordered(&[Touch::of(self.m, value), at])?;
+                }
                 let p = self.place(place)?;
                 let v = self.expr(value)?;
                 self.line(&format!("{p} = {v};"));
@@ -665,9 +673,39 @@ impl<'a> FnEmitter<'a> {
                     self.d.cast(&t, &c)
                 }
             }
-            ExprKind::Index(a, i) => format!("{}[{}]", self.indexed(a)?, self.expr(i)?),
+            ExprKind::Index(a, i) if e.ty.array().is_some() && const_rooted(a) => {
+                // a row of an array constant is a C array too, copied out element by element,
+                // which reads its indices once per element
+                if a.has_call() || i.has_call() {
+                    return Err("a call in the index of an array constant's row".into());
+                }
+                let c = format!("{}[{}]", self.indexed(a)?, self.expr(i)?);
+                self.const_array(&c, &e.ty)?
+            }
+            ExprKind::Index(a, i) => {
+                self.operands(&[a, i])?;
+                format!("{}[{}]", self.indexed(a)?, self.expr(i)?)
+            }
             ExprKind::Field(b, j) => format!("{}.f{j}", self.expr(b)?),
             ExprKind::Call { func, args, sink } => {
+                let calls = args.iter().any(|a| match a {
+                    Arg::Value(x) => x.has_call(),
+                    Arg::Place(p) => p.any(&Expr::has_call),
+                });
+                if calls {
+                    let ts = args
+                        .iter()
+                        .map(|a| match a {
+                            Arg::Value(x) => Touch::of(self.m, x),
+                            Arg::Place(p) => {
+                                let mut t = Touch::default();
+                                t.place(self.m, p);
+                                t
+                            }
+                        })
+                        .collect::<Vec<_>>();
+                    self.ordered(&ts)?;
+                }
                 let mut cs = Vec::new();
                 for a in args {
                     cs.push(match a {
@@ -739,6 +777,29 @@ impl<'a> FnEmitter<'a> {
     }
 
     /// The array value of `c`, an array constant's C array or an element of one, of type `t`
+    /// Refuses operands C++ evaluates in an order it leaves open, unlike Rust's left to
+    /// right, when one writes what another touches
+    fn operands(&self, xs: &[&Expr]) -> R<()> {
+        if xs.iter().any(|x| x.has_call()) {
+            let ts = xs.iter().map(|x| Touch::of(self.m, x)).collect::<Vec<_>>();
+            self.ordered(&ts)?;
+        }
+        Ok(())
+    }
+
+    fn ordered(&self, ts: &[Touch]) -> R<()> {
+        for (k, a) in ts.iter().enumerate() {
+            if ts[k + 1..].iter().any(|b| a.clashes(b)) {
+                return Err(
+                    "operands whose order C++ leaves open, one writing what another \
+                     touches: bind one with a let first"
+                        .into(),
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn const_array(&mut self, c: &str, t: &Ty) -> R<String> {
         let Some((et, n)) = t.array() else {
             return Ok(c.to_string());
@@ -752,6 +813,9 @@ impl<'a> FnEmitter<'a> {
 
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, e: &Expr) -> R<String> {
         let int = e.ty.int();
+        if !matches!(op, BinOp::And | BinOp::Or) {
+            self.operands(&[l, r])?;
+        }
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             let i = int.ok_or("a shift of a non-integer")?;
             return self.shift(op == BinOp::Shr, i, l, r);
@@ -833,6 +897,7 @@ impl<'a> FnEmitter<'a> {
         if args.len() != arity {
             return Err(format!("{k:?} with {} arguments", args.len()));
         }
+        self.operands(&args.iter().collect::<Vec<_>>())?;
         let arg_int = args[0]
             .ty
             .int()
@@ -880,6 +945,152 @@ impl<'a> FnEmitter<'a> {
             Intrinsic::TrailingZeros => Ok(call("ws_trailing_zeros")),
             Intrinsic::LeadingZeros => Ok(call("ws_leading_zeros")),
             Intrinsic::WrappingShl | Intrinsic::WrappingShr => unreachable!("handled above"),
+        }
+    }
+}
+
+/// Whether `e` reads a module constant through indices only, which the emitter keeps as a
+/// C array
+fn const_rooted(e: &Expr) -> bool {
+    match &e.kind {
+        ExprKind::Const(_) => true,
+        ExprKind::Index(b, _) => const_rooted(b),
+        _ => false,
+    }
+}
+
+/// What evaluating an expression touches: the locals it reads and writes, a reference's
+/// writes counted against the local it names, and whether it calls the sink
+#[derive(Default)]
+struct Touch {
+    reads: BTreeSet<u32>,
+    writes: BTreeSet<u32>,
+    sink: bool,
+}
+
+impl Touch {
+    fn of(m: &Module, e: &Expr) -> Self {
+        let mut t = Touch::default();
+        t.expr(m, e);
+        t
+    }
+
+    /// Whether one writes what the other touches, or both call the sink, so the order they
+    /// run in decides the result
+    fn clashes(&self, o: &Touch) -> bool {
+        (self.sink && o.sink)
+            || self
+                .writes
+                .iter()
+                .any(|l| o.reads.contains(l) || o.writes.contains(l))
+            || o.writes.iter().any(|l| self.reads.contains(l))
+    }
+
+    fn expr(&mut self, m: &Module, e: &Expr) {
+        match &e.kind {
+            ExprKind::Int(_) | ExprKind::Bool(_) | ExprKind::Const(_) => {}
+            ExprKind::Local(l) => {
+                self.reads.insert(l.0);
+            }
+            ExprKind::Unary(_, x)
+            | ExprKind::Cast(x)
+            | ExprKind::Field(x, _)
+            | ExprKind::Fill(x) => self.expr(m, x),
+            ExprKind::Binary(_, a, b) | ExprKind::Index(a, b) => {
+                self.expr(m, a);
+                self.expr(m, b);
+            }
+            ExprKind::Select(c, a, b) => {
+                self.expr(m, c);
+                self.expr(m, a);
+                self.expr(m, b);
+            }
+            ExprKind::Intrinsic(_, xs) | ExprKind::Array(xs) | ExprKind::Tuple(xs) => {
+                xs.iter().for_each(|x| self.expr(m, x))
+            }
+            ExprKind::Call { func, args, sink } => {
+                self.sink |= *sink;
+                let params = m.func(func).map(|f| f.params.as_slice()).unwrap_or(&[]);
+                for (k, a) in args.iter().enumerate() {
+                    match a {
+                        Arg::Value(x) => self.expr(m, x),
+                        Arg::Place(p) => {
+                            self.place(m, p);
+                            // an unknown callee is taken to write
+                            if params.get(k).is_none_or(|q| q.pass == Pass::RefMut) {
+                                self.writes.insert(p.root().0);
+                            }
+                        }
+                    }
+                }
+            }
+            ExprKind::Sink(s) => {
+                self.sink = true;
+                if let SinkCall::Emit(x) = s {
+                    self.expr(m, x);
+                }
+            }
+            ExprKind::Block { body, .. } => self.block(m, body),
+        }
+    }
+
+    /// A place's local, read, and its indices
+    fn place(&mut self, m: &Module, p: &Place) {
+        self.reads.insert(p.root().0);
+        self.indices(m, p);
+    }
+
+    fn indices(&mut self, m: &Module, p: &Place) {
+        match p {
+            Place::Local(_) => {}
+            Place::Index(b, i) => {
+                self.indices(m, b);
+                self.expr(m, i);
+            }
+            Place::Field(b, _) => self.indices(m, b),
+        }
+    }
+
+    fn block(&mut self, m: &Module, b: &Block) {
+        b.stmts.iter().for_each(|s| self.stmt(m, s));
+    }
+
+    fn stmt(&mut self, m: &Module, s: &Stmt) {
+        match s {
+            Stmt::Let { init, .. } => self.expr(m, init),
+            Stmt::LetRef { place, mutable, .. } => {
+                self.place(m, place);
+                if *mutable {
+                    self.writes.insert(place.root().0);
+                }
+            }
+            Stmt::Assign { place, value } => {
+                self.expr(m, value);
+                self.place(m, place);
+                self.writes.insert(place.root().0);
+            }
+            Stmt::Expr(e) | Stmt::Return(Some(e)) | Stmt::Exit { value: Some(e), .. } => {
+                self.expr(m, e)
+            }
+            Stmt::If { cond, then, els } => {
+                self.expr(m, cond);
+                self.block(m, then);
+                if let Some(els) = els {
+                    self.block(m, els);
+                }
+            }
+            Stmt::While { cond, body } => {
+                self.expr(m, cond);
+                self.block(m, body);
+            }
+            Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                self.block(m, body)
+            }
+            Stmt::Switch { scrutinee, arms } => {
+                self.expr(m, scrutinee);
+                arms.iter().for_each(|a| self.block(m, &a.body));
+            }
+            Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
         }
     }
 }
