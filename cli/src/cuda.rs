@@ -137,9 +137,9 @@ pub fn stage(
     backend: Backend,
     cache: &Cache,
 ) -> Result<Stage, Stop> {
-    let (tc, library) = match &backend {
+    let (tc, nvrtc) = match &backend {
         Backend::Gpu(tc) => match &tc.build {
-            CudaBuild::Nvrtc { library } => (tc.clone(), library.clone()),
+            CudaBuild::Nvrtc(nvrtc) => (tc.clone(), nvrtc.clone()),
             CudaBuild::Oxide(_) => return Ok(Stage::Then(backend, None)),
         },
         _ => return Ok(Stage::Then(backend, None)),
@@ -154,7 +154,8 @@ pub fn stage(
     if opts.progress {
         eprintln!("warpspec: compiling the model for {} with NVRTC", tc.arch);
     }
-    let kernels = match warpspec_cuda::compile(&model, &tc.arch, cache_dir.as_deref()) {
+    let library = format!("{}, {}", nvrtc.path, nvrtc.source.name());
+    let kernels = match warpspec_cuda::compile(&nvrtc, &model, &tc.arch, cache_dir.as_deref()) {
         Ok(k) => k,
         Err(e @ CompileError::UnsupportedArch { .. }) => {
             let b = Blocker::new(
