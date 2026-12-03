@@ -8,7 +8,8 @@
 //! `fuzz report` reads it back
 //!
 //! FuzzTLA keeps no copy of the cfg it wrote, so with `--archive` the adapter keeps the module
-//! and the cfg warpspec checked, under the module's digest, for `fuzz extract`
+//! and the cfg warpspec checked, under the module's digest and then the cfg's, with the
+//! verdict FuzzTLA records for the check, for `fuzz extract`
 
 use std::fmt;
 use std::fs;
@@ -20,6 +21,7 @@ use color_eyre::eyre::{Context, Result};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
+use super::corpus::Verdict;
 use crate::util::{self, Waited};
 
 /// The prefix of the adapter's first output line, which `fuzz report` parses
@@ -93,6 +95,17 @@ impl Refusal {
 }
 
 impl Outcome {
+    /// The verdict FuzzTLA records for this outcome's exit status: anything outside TLC's
+    /// table is a crash
+    pub fn verdict(&self) -> Verdict {
+        match self {
+            Self::Passed { .. } => Verdict::Pass,
+            Self::Counterexample { .. } => Verdict::Counterexample,
+            Self::EvalError { .. } => Verdict::Fail,
+            _ => Verdict::Crashed,
+        }
+    }
+
     /// The exit status FuzzTLA classifies, TLC's for every verdict TLC can give
     pub fn exit_code(&self) -> u8 {
         match self {
@@ -350,21 +363,33 @@ pub struct AdapterOpts {
     pub cache_dir: PathBuf,
     /// The limit on one check, below FuzzTLA's own timeout so warpspec's builds are stopped
     pub timeout: Duration,
-    /// Where to keep each checked module and cfg, under [`archive_key`]
+    /// Where to keep each checked module and cfg, under [`archive_key`] and [`cfg_key`]
     pub archive: Option<PathBuf>,
 }
 
 /// The archive directory name for a module: the digest of its text without whitespace or
 /// EXTENDS lines, which `fuzztla print` and the file FuzzTLA writes may lay out differently
 pub fn archive_key(module: &str) -> String {
+    words_digest(module.lines().filter(|l| !l.starts_with("EXTENDS")))
+}
+
+/// The archive directory name for a cfg under its module's: FuzzTLA checks one module text
+/// under cfgs that differ in whether they name the property, so the module alone cannot
+/// tell which cfg an entry was checked with
+pub fn cfg_key(cfg: &str) -> String {
+    words_digest(cfg.lines())
+}
+
+fn words_digest<'a>(lines: impl Iterator<Item = &'a str>) -> String {
     let mut hasher = Sha256::new();
-    for line in module.lines().filter(|l| !l.starts_with("EXTENDS")) {
-        for word in line.split_whitespace() {
-            hasher.update(word.as_bytes());
-        }
+    for word in lines.flat_map(str::split_whitespace) {
+        hasher.update(word.as_bytes());
     }
     format!("{:x}", hasher.finalize())[..16].to_string()
 }
+
+/// The file in an archived check's directory naming the verdict FuzzTLA records for it
+pub const ARCHIVED_VERDICT: &str = "verdict";
 
 /// The cfg FuzzTLA wrote, with deadlock checking off: FuzzTLA runs TLC with `-deadlock`,
 /// which overrides the cfg, and a generic checker gets the cfg TLC reads
@@ -386,14 +411,18 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
     let ours = cfg.with_extension("warpspec.cfg");
     let checked = without_deadlock(&text);
     fs::write(&ours, &checked).wrap_err_with(|| format!("write {}", ours.display()))?;
-    if let Some(archive) = &opts.archive {
-        let source =
-            fs::read_to_string(module).wrap_err_with(|| format!("read {}", module.display()))?;
-        let dir = archive.join(archive_key(&source));
-        fs::create_dir_all(&dir).wrap_err_with(|| format!("create {}", dir.display()))?;
-        fs::write(dir.join("FuzzInput.tla"), &source)?;
-        fs::write(dir.join("FuzzInput.cfg"), &checked)?;
-    }
+    let kept = match &opts.archive {
+        Some(archive) => {
+            let source = fs::read_to_string(module)
+                .wrap_err_with(|| format!("read {}", module.display()))?;
+            let dir = archive.join(archive_key(&source)).join(cfg_key(&checked));
+            fs::create_dir_all(&dir).wrap_err_with(|| format!("create {}", dir.display()))?;
+            fs::write(dir.join("FuzzInput.tla"), &source)?;
+            fs::write(dir.join("FuzzInput.cfg"), &checked)?;
+            Some(dir)
+        }
+        None => None,
+    };
 
     let mut cmd = Command::new(&opts.warpspec);
     cmd.arg("check")
@@ -443,7 +472,11 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
             }
         }
     };
-    Ok(outcome.without_prefix(&dir))
+    let outcome = outcome.without_prefix(&dir);
+    if let Some(kept) = kept {
+        fs::write(kept.join(ARCHIVED_VERDICT), outcome.verdict().label())?;
+    }
+    Ok(outcome)
 }
 
 #[cfg(test)]

@@ -208,6 +208,11 @@ impl Tools {
         self.dir.join("src")
     }
 
+    /// The TLC FuzzTLA's build staged and its campaigns run
+    pub fn tlc_jar(&self) -> PathBuf {
+        self.source().join("target/tla2tools.jar")
+    }
+
     /// The tools directory, once `fuzz setup` has built FuzzTLA in it
     pub fn installed(dir: PathBuf) -> Result<Self> {
         let t = Self { dir };
@@ -275,7 +280,7 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
         FuzzCommand::Recheck(a) => {
             let root = root.ok_or_else(|| eyre!("fuzz recheck needs the checkout"))?;
             let (tools, corpus, out) = a.resolve(root)?;
-            let summary = corpus::recheck(root, &tools, &corpus, &out)?;
+            let summary = corpus::recheck(&tools, &corpus, &out)?;
             util::say(&summary);
         }
         FuzzCommand::Extract(a) => {

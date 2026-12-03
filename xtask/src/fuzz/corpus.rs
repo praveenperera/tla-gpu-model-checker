@@ -127,18 +127,14 @@ pub enum Class {
     /// warpspec has no record: the parser rejected the entry, it matched a known-defect
     /// signature, or the run stopped before warpspec checked it
     Unchecked,
-    /// Same verdict, for two failures the same kind of failure, and for two completed
-    /// searches the same distinct-state count
-    Agree,
+    /// Same verdict, on the evidence [`Basis`] names
+    Agree(Basis),
     /// warpspec declined the entry; never counted as agreement
     Refused(Refusal),
     /// warpspec stopped on `encoding_overflow` where TLC's evaluation failed. warpspec raises
     /// it for a failed action as well as for a value outside its encoding, so this may be the
     /// same error or an encoding limit; never counted as agreement
     EncodingUnconfirmed,
-    /// TLC rejected a constantly FALSE invariant, and warpspec's counterexample is matched by
-    /// Apalache's, which confirms the module has a state violating it
-    Settled(Mismatch),
     /// warpspec ran past the adapter's limit
     Timeout,
     /// TLC crashed or timed out, so there is nothing to compare against
@@ -147,6 +143,28 @@ pub enum Class {
     Disagree(Mismatch),
     /// warpspec itself failed: a build failure, a runner or generator crash, unreadable output
     Fault(String),
+}
+
+/// What an agreement rests on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Basis {
+    /// Both searches completed with the same distinct-state count
+    States,
+    /// Both exited with the same counterexample code, or failed the same way by their codes
+    Code,
+    /// Only the verdict FuzzTLA records: it keeps no exit code for a counterexample, so a
+    /// safety and a liveness violation are not told apart
+    Category,
+}
+
+impl Basis {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::States => "states",
+            Self::Code => "code",
+            Self::Category => "category",
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -160,6 +178,12 @@ pub enum Mismatch {
     StateCount {
         tlc: u64,
         warpspec: u64,
+    },
+    /// Both found a counterexample, for different kinds of violation, such as a safety
+    /// violation against a liveness one
+    Violation {
+        tlc: i64,
+        warpspec: i64,
     },
     /// Both failed, for different reasons: one rejected the spec where the other's
     /// evaluation failed
@@ -180,10 +204,9 @@ impl Class {
     pub fn label(&self) -> String {
         match self {
             Self::Unchecked => "unchecked".into(),
-            Self::Agree => "agree".into(),
+            Self::Agree(_) => "agree".into(),
             Self::Refused(r) => format!("refused/{}", r.label()),
             Self::EncodingUnconfirmed => "encoding_unconfirmed".into(),
-            Self::Settled(_) => "settled".into(),
             Self::Timeout => "timeout".into(),
             Self::TlcInconclusive => "tlc_inconclusive".into(),
             Self::Disagree(_) => "disagree".into(),
@@ -199,7 +222,7 @@ impl Class {
     /// The disagreement's triage label, empty for other classes
     pub fn triage(&self) -> &'static str {
         match self {
-            Self::Disagree(m) | Self::Settled(m) => m.triage().label(),
+            Self::Disagree(m) => m.triage().label(),
             _ => "",
         }
     }
@@ -225,6 +248,8 @@ pub enum Triage {
     Verdict,
     /// Both passed with different distinct-state counts
     StateCount,
+    /// Both found a counterexample, for different kinds of violation
+    ViolationKind,
 }
 
 impl Triage {
@@ -237,6 +262,7 @@ impl Triage {
             Self::EncodingStop => "encoding_stop",
             Self::Verdict => "verdict",
             Self::StateCount => "state_count",
+            Self::ViolationKind => "violation_kind",
         }
     }
 }
@@ -275,6 +301,7 @@ impl Mismatch {
         }
         match self {
             Self::StateCount { .. } => Triage::StateCount,
+            Self::Violation { .. } => Triage::ViolationKind,
             Self::Failure { .. } => Triage::FailureKind,
             Self::EncodingStop { .. } => Triage::EncodingStop,
             Self::Verdict {
@@ -350,6 +377,9 @@ impl fmt::Display for Mismatch {
             Self::StateCount { tlc, warpspec } => {
                 write!(f, "TLC found {tlc} distinct states but warpspec {warpspec}")
             }
+            Self::Violation { tlc, warpspec } => {
+                write!(f, "TLC exited {tlc} but warpspec {warpspec}")
+            }
             Self::Failure {
                 tlc,
                 warpspec,
@@ -405,35 +435,41 @@ pub fn classify(e: &Entry) -> Class {
         return Class::TlcInconclusive;
     };
     if t.verdict != w.verdict {
-        let m = Mismatch::Verdict {
+        return Class::Disagree(Mismatch::Verdict {
             tlc: t.verdict,
             warpspec: w.verdict,
             tlc_says: t.says(),
-        };
-        let apalache_agrees = e
-            .apalache
-            .as_ref()
-            .is_some_and(|a| a.verdict == Verdict::Counterexample);
-        if matches!(m.rejected_false(), Some(Rejected::Invariant(_))) && apalache_agrees {
-            return Class::Settled(m);
-        }
-        return Class::Disagree(m);
+        });
     }
-    if t.verdict == Verdict::Fail {
-        let (tlc, warpspec) = (Failure::of(t.code), Failure::of(w.code));
-        if tlc != warpspec {
-            return Class::Disagree(Mismatch::Failure {
-                tlc,
-                warpspec,
-                tlc_says: t.says(),
-            });
+    match t.verdict {
+        Verdict::Pass => match (t.complete_distinct(), w.complete_distinct()) {
+            (Some(tlc), Some(warpspec)) if tlc == warpspec => Class::Agree(Basis::States),
+            (Some(tlc), Some(warpspec)) => Class::Disagree(Mismatch::StateCount { tlc, warpspec }),
+            // FuzzTLA compares the counts, so a pass without TLC's is no comparison
+            (None, _) => Class::TlcInconclusive,
+            (Some(_), None) => Class::Fault("warpspec passed with no distinct-state count".into()),
+        },
+        Verdict::Counterexample => match (t.code, w.code) {
+            (Some(tlc), Some(warpspec)) if tlc == warpspec => Class::Agree(Basis::Code),
+            (Some(tlc), Some(warpspec)) => Class::Disagree(Mismatch::Violation { tlc, warpspec }),
+            _ => Class::Agree(Basis::Category),
+        },
+        Verdict::Fail => {
+            let (tlc, warpspec) = (Failure::of(t.code), Failure::of(w.code));
+            if tlc != warpspec {
+                Class::Disagree(Mismatch::Failure {
+                    tlc,
+                    warpspec,
+                    tlc_says: t.says(),
+                })
+            } else if tlc == Failure::Other {
+                Class::Agree(Basis::Category)
+            } else {
+                Class::Agree(Basis::Code)
+            }
         }
-    }
-    match (t.complete_distinct(), w.complete_distinct()) {
-        (Some(tlc), Some(warpspec)) if t.verdict == Verdict::Pass && tlc != warpspec => {
-            Class::Disagree(Mismatch::StateCount { tlc, warpspec })
-        }
-        _ => Class::Agree,
+        // a crashed TLC record was set aside above
+        Verdict::Crashed => Class::TlcInconclusive,
     }
 }
 
@@ -528,20 +564,53 @@ pub fn extract(tools: &Tools, corpus: &Path, entry: &Entry, out: &Path) -> Resul
     if !printed.status.success() {
         bail!("fuzztla print {}: {}", entry.hash, printed.stderr);
     }
-    let checked = archive_dir(corpus).join(adapter::archive_key(&printed.stdout));
-    if !checked.join("FuzzInput.cfg").is_file() {
-        bail!(
-            "{} has no archived check in {}; the adapter archives with --archive, which `fuzz init` sets",
-            entry.hash,
-            checked.display()
-        );
-    }
+    let module = archive_dir(corpus).join(adapter::archive_key(&printed.stdout));
+    let verdict = entry.warpspec.as_ref().map(|w| w.verdict);
+    let checked =
+        archived_check(&module, verdict).wrap_err_with(|| format!("extract {}", entry.hash))?;
     fs::create_dir_all(out)?;
     for file in ["FuzzInput.tla", "FuzzInput.cfg"] {
         fs::copy(checked.join(file), out.join(file))
             .wrap_err_with(|| format!("copy {}", checked.join(file).display()))?;
     }
     Ok(())
+}
+
+/// The archived check, under `module`'s directory, that an entry with warpspec's `verdict`
+/// came from: the one cfg warpspec checked with that module, or else the one whose recorded
+/// verdict is `verdict`. A check with no recorded verdict, cut short or archived before
+/// verdicts were kept, matches any
+pub fn archived_check(module: &Path, verdict: Option<Verdict>) -> Result<PathBuf> {
+    let mut checks: Vec<PathBuf> = match fs::read_dir(module) {
+        Ok(dir) => dir
+            .filter_map(|d| d.ok())
+            .map(|d| d.path())
+            .filter(|p| p.join("FuzzInput.cfg").is_file())
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    if checks.is_empty() {
+        bail!(
+            "no archived check in {}; the adapter archives with --archive, which `fuzz init` sets",
+            module.display()
+        );
+    }
+    let all = checks.len();
+    checks.retain(
+        |c| match fs::read_to_string(c.join(adapter::ARCHIVED_VERDICT)) {
+            Ok(recorded) => Some(recorded.trim()) == verdict.map(Verdict::label),
+            Err(_) => true,
+        },
+    );
+    match checks.as_slice() {
+        [one] => Ok(one.clone()),
+        _ => bail!(
+            "{} of the {all} cfgs checked with the module in {} match warpspec's verdict {}, so the entry's cfg is unknown",
+            checks.len(),
+            module.display(),
+            verdict.map_or("none", Verdict::label)
+        ),
+    }
 }
 
 /// A refusal message with its line numbers and the values after an evaluation error
@@ -569,11 +638,11 @@ pub struct Summary {
     /// Entries warpspec gave an answer or a refusal for
     pub checked: usize,
     pub agree: usize,
+    /// Agreements by [`Basis`]
+    pub agree_by_basis: BTreeMap<String, usize>,
     pub refused: BTreeMap<String, usize>,
     /// Encoding stops where TLC's evaluation failed too
     pub encoding_unconfirmed: usize,
-    /// FALSE invariants TLC rejected, with Apalache's counterexample matching warpspec's
-    pub settled: usize,
     pub timeout: usize,
     pub tlc_inconclusive: usize,
     pub disagree: usize,
@@ -597,14 +666,14 @@ impl fmt::Display for Summary {
         let refused: usize = self.refused.values().sum();
         write!(
             f,
-            "{} entries, {} checked: {} agree, {} refused {:?}, {} encoding unconfirmed, {} settled, {} disagree {:?}, {} fault, {} timeout, {} TLC inconclusive, {} unchecked; {} candidate bugs",
+            "{} entries, {} checked: {} agree {:?}, {} refused {:?}, {} encoding unconfirmed, {} disagree {:?}, {} fault, {} timeout, {} TLC inconclusive, {} unchecked; {} candidate bugs",
             self.entries,
             self.checked,
             self.agree,
+            self.agree_by_basis,
             refused,
             self.refused,
             self.encoding_unconfirmed,
-            self.settled,
             self.disagree,
             self.disagree_by_triage,
             self.fault,
@@ -640,7 +709,10 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
         let class = classify(e);
         match &class {
             Class::Unchecked => summary.unchecked += 1,
-            Class::Agree => summary.agree += 1,
+            Class::Agree(b) => {
+                summary.agree += 1;
+                *summary.agree_by_basis.entry(b.label().into()).or_default() += 1;
+            }
             Class::Refused(r) => {
                 *summary.refused.entry(r.label().into()).or_default() += 1;
                 let tlc = e.tlc.as_ref().map_or("none", |t| t.verdict.label());
@@ -652,7 +724,6 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 }
             }
             Class::EncodingUnconfirmed => summary.encoding_unconfirmed += 1,
-            Class::Settled(_) => summary.settled += 1,
             Class::Timeout => summary.timeout += 1,
             Class::TlcInconclusive => summary.tlc_inconclusive += 1,
             Class::Disagree(m) => {
@@ -682,8 +753,9 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
                 .or_default() += 1;
         }
         let detail = match &class {
-            Class::Disagree(m) | Class::Settled(m) => m.to_string(),
+            Class::Disagree(m) => m.to_string(),
             Class::Fault(m) => m.clone(),
+            Class::Agree(b) => format!("same {}", b.label()),
             Class::Refused(_) => e
                 .warpspec_crash
                 .as_deref()
@@ -769,10 +841,11 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
 /// `fuzz recheck`: reruns TLC and warpspec on every candidate where TLC rejected a constantly
 /// FALSE invariant or property, without it, and classifies the pair as `fuzz report` would;
 /// writes `recheck.tsv` beside the report, whose `bugs/` holds the modules
-pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
-    let jar = root.join("tools/tla2tools.jar");
+pub fn recheck(tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
+    // the TLC FuzzTLA ran in the campaign, not the checkout's, whose build may differ
+    let jar = tools.tlc_jar();
     if !jar.is_file() {
-        bail!("{} is missing", jar.display());
+        bail!("{} is missing; run `cargo xtask fuzz setup`", jar.display());
     }
     // the campaign's own build, since target-fuzz may have been rebuilt from another commit
     let warpspec = super::bin_dir(corpus).join("warpspec");
@@ -789,8 +862,10 @@ pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<
         timeout: Duration::from_secs(240),
         archive: None,
     };
-    let mut rows =
-        vec!["hash\ttriage\tremoved\ttlc\ttlc_code\twarpspec\tclass\trecheck_triage".to_string()];
+    let mut rows = vec![
+        "hash\ttriage\tremoved\ttlc\ttlc_code\twarpspec\tclass\trecheck_triage\ttlc_version"
+            .to_string(),
+    ];
     let mut counts: BTreeMap<String, usize> = BTreeMap::new();
     for e in Corpus::read(corpus)?.entries {
         let Class::Disagree(m) = classify(&e) else {
@@ -811,7 +886,7 @@ pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<
             .wrap_err_with(|| format!("copy {}", bug.display()))?;
         fs::write(dir.join("FuzzInput.cfg"), rejected.remove_from(&cfg))?;
 
-        let tlc = run_tlc(tools, &jar, &dir)?;
+        let (tlc, version) = run_tlc(tools, &jar, &dir)?;
         let outcome = adapter::check(
             &opts,
             &dir.join("FuzzInput.cfg"),
@@ -839,7 +914,7 @@ pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<
         }
         *counts.entry(class.label()).or_default() += 1;
         rows.push(format!(
-            "{short}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
+            "{short}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             m.triage().label(),
             match &rejected {
                 Rejected::Invariant(n) => format!("INVARIANT {n}"),
@@ -851,6 +926,7 @@ pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<
             outcome.to_string().replace(['\t', '\n'], " "),
             class.label(),
             class.triage(),
+            version.as_deref().unwrap_or("-"),
         ));
         fs::remove_dir_all(&dir)?;
     }
@@ -858,8 +934,9 @@ pub fn recheck(root: &Path, tools: &Tools, corpus: &Path, out: &Path) -> Result<
     Ok(format!("rechecked {}: {counts:?}", rows.len() - 1))
 }
 
-/// TLC's command-line verdict on `dir`'s FuzzInput, read as FuzzTLA reads TLC's exit status
-fn run_tlc(tools: &Tools, jar: &Path, dir: &Path) -> Result<StageRecord> {
+/// TLC's command-line verdict on `dir`'s FuzzInput, read as FuzzTLA reads TLC's exit status,
+/// and the version line TLC printed
+fn run_tlc(tools: &Tools, jar: &Path, dir: &Path) -> Result<(StageRecord, Option<String>)> {
     let mut cmd = Command::new(tools.jdk().join("bin/java"));
     cmd.arg("-cp")
         .arg(jar)
@@ -870,14 +947,20 @@ fn run_tlc(tools: &Tools, jar: &Path, dir: &Path) -> Result<StageRecord> {
     let c = match util::capture(&mut cmd, Some(Duration::from_secs(600)))? {
         Waited::Done(c) => c,
         Waited::TimedOut => {
-            return Ok(StageRecord {
+            let record = StageRecord {
                 verdict: Verdict::Crashed,
                 code: None,
                 detail: Some("timed out".into()),
                 metrics: None,
-            });
+            };
+            return Ok((record, None));
         }
     };
+    let version = c
+        .stdout
+        .lines()
+        .find(|l| l.starts_with("TLC2 Version"))
+        .map(str::to_string);
     let code = c.status.code();
     let verdict = match code {
         Some(0) => Verdict::Pass,
@@ -898,7 +981,7 @@ fn run_tlc(tools: &Tools, jar: &Path, dir: &Path) -> Result<StageRecord> {
         .lines()
         .find_map(|l| l.strip_prefix("Error: "))
         .map(str::to_string);
-    Ok(StageRecord {
+    let record = StageRecord {
         verdict,
         code: code.map(i64::from),
         detail,
@@ -906,32 +989,31 @@ fn run_tlc(tools: &Tools, jar: &Path, dir: &Path) -> Result<StageRecord> {
             phase: (verdict == Verdict::Pass).then(|| "complete".to_string()),
             distinct_states: distinct,
         }),
-    })
+    };
+    Ok((record, version))
 }
 
 /// The stage record FuzzTLA would keep for the adapter's outcome, and the diagnostic of one
 /// it files as a crash
 fn stage_of(outcome: &Outcome) -> (StageRecord, Option<String>) {
-    let record = |verdict, code: u8, distinct: Option<u64>| StageRecord {
+    let verdict = outcome.verdict();
+    let distinct = match outcome {
+        Outcome::Passed { distinct, .. } => Some(*distinct),
+        _ => None,
+    };
+    let record = StageRecord {
         verdict,
-        code: Some(i64::from(code)),
+        code: Some(i64::from(outcome.exit_code())),
         detail: None,
         metrics: distinct.map(|d| Metrics {
             phase: Some("complete".into()),
             distinct_states: Some(d),
         }),
     };
-    match outcome {
-        Outcome::Passed { distinct, .. } => (record(Verdict::Pass, 0, Some(*distinct)), None),
-        Outcome::Counterexample { exit, .. } => {
-            (record(Verdict::Counterexample, *exit as u8, None), None)
-        }
-        Outcome::EvalError { exit, .. } => (record(Verdict::Fail, *exit, None), None),
-        _ => (
-            record(Verdict::Crashed, outcome.exit_code(), None),
-            Some(outcome.render()),
-        ),
-    }
+    (
+        record,
+        (verdict == Verdict::Crashed).then(|| outcome.render()),
+    )
 }
 
 #[cfg(test)]
@@ -965,7 +1047,10 @@ mod tests {
     #[test]
     fn classes() {
         let pass = |d| record(Verdict::Pass, Some(d));
-        assert_eq!(classify(&entry(pass(5), pass(5), None)), Class::Agree);
+        assert_eq!(
+            classify(&entry(pass(5), pass(5), None)),
+            Class::Agree(Basis::States)
+        );
         assert_eq!(
             classify(&entry(pass(5), pass(6), None)),
             Class::Disagree(Mismatch::StateCount {
@@ -990,7 +1075,10 @@ mod tests {
             code: Some(code),
             ..record(Verdict::Fail, None)
         };
-        assert_eq!(classify(&entry(fail(75), fail(76), None)), Class::Agree);
+        assert_eq!(
+            classify(&entry(fail(75), fail(76), None)),
+            Class::Agree(Basis::Code)
+        );
         assert_eq!(
             classify(&entry(fail(150), fail(75), None)),
             Class::Disagree(Mismatch::Failure {
@@ -1049,7 +1137,7 @@ mod tests {
     }
 
     #[test]
-    fn a_false_invariant_settles_only_with_apalache() {
+    fn a_false_invariant_is_rechecked_even_with_apalache() {
         let tlc = StageRecord {
             code: Some(150),
             detail: Some("The invariant of Inv is equal to FALSE".into()),
@@ -1057,18 +1145,96 @@ mod tests {
         };
         let cex = record(Verdict::Counterexample, None);
         let mut e = entry(tlc, cex.clone(), None);
-        let m = Mismatch::Verdict {
-            tlc: Verdict::Fail,
-            warpspec: Verdict::Counterexample,
-            tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
-        };
-        // without a second checker, an empty Init would make warpspec's counterexample wrong
-        assert_eq!(classify(&e), Class::Disagree(m.clone()));
-        assert_eq!(classify(&e).triage(), "tlc_rejects_false_invariant");
-        assert!(classify(&e).is_bug());
+        // Apalache's counterexample may violate Inv where warpspec's violates something else
         e.apalache = Some(cex);
-        assert_eq!(classify(&e), Class::Settled(m));
-        assert!(!classify(&e).is_bug());
+        let class = classify(&e);
+        assert_eq!(
+            class,
+            Class::Disagree(Mismatch::Verdict {
+                tlc: Verdict::Fail,
+                warpspec: Verdict::Counterexample,
+                tlc_says: "150 The invariant of Inv is equal to FALSE".into(),
+            })
+        );
+        assert_eq!(class.triage(), "tlc_rejects_false_invariant");
+        assert!(class.is_bug());
+    }
+
+    #[test]
+    fn agreement_needs_the_evidence_both_records_hold() {
+        let cex = |code| StageRecord {
+            code,
+            ..record(Verdict::Counterexample, None)
+        };
+        // a safety violation is no match for a liveness one
+        let m = Mismatch::Violation {
+            tlc: 12,
+            warpspec: 13,
+        };
+        assert_eq!(
+            classify(&entry(cex(Some(12)), cex(Some(13)), None)),
+            Class::Disagree(m.clone())
+        );
+        assert_eq!(Class::Disagree(m).triage(), "violation_kind");
+        assert_eq!(
+            classify(&entry(cex(Some(13)), cex(Some(13)), None)),
+            Class::Agree(Basis::Code)
+        );
+        // FuzzTLA keeps no code for a counterexample, so only the category matches
+        assert_eq!(
+            classify(&entry(cex(None), cex(Some(12)), None)),
+            Class::Agree(Basis::Category)
+        );
+        // a pass without a distinct-state count is no comparison
+        let uncounted = record(Verdict::Pass, None);
+        let counted = record(Verdict::Pass, Some(4));
+        assert_eq!(
+            classify(&entry(uncounted.clone(), counted.clone(), None)),
+            Class::TlcInconclusive
+        );
+        assert_eq!(
+            classify(&entry(counted, uncounted, None)),
+            Class::Fault("warpspec passed with no distinct-state count".into())
+        );
+    }
+
+    #[test]
+    fn extract_finds_the_cfg_an_entry_was_checked_with() {
+        let module = tempfile::tempdir().unwrap();
+        let archive = |key: &str, cfg: &str, verdict: Option<&str>| {
+            let dir = module.path().join(key);
+            fs::create_dir_all(&dir).unwrap();
+            fs::write(dir.join("FuzzInput.cfg"), cfg).unwrap();
+            if let Some(v) = verdict {
+                fs::write(dir.join(adapter::ARCHIVED_VERDICT), v).unwrap();
+            }
+            dir
+        };
+        let none = archived_check(module.path(), Some(Verdict::Pass)).unwrap_err();
+        assert!(none.to_string().contains("no archived check"), "{none}");
+        let with_prop = archive(
+            "a",
+            "SPECIFICATION Spec\nPROPERTY Prop\n",
+            Some("counterexample"),
+        );
+        // one cfg checked with the module is the entry's, whatever its verdict
+        assert_eq!(
+            archived_check(module.path(), Some(Verdict::Counterexample)).unwrap(),
+            with_prop
+        );
+        let without = archive("b", "SPECIFICATION Spec\n", Some("pass"));
+        assert_eq!(
+            archived_check(module.path(), Some(Verdict::Pass)).unwrap(),
+            without
+        );
+        assert_eq!(
+            archived_check(module.path(), Some(Verdict::Counterexample)).unwrap(),
+            with_prop
+        );
+        // two cfgs with the entry's verdict leave its cfg unknown
+        archive("c", "SPECIFICATION Spec\nINVARIANT Inv\n", Some("pass"));
+        let both = archived_check(module.path(), Some(Verdict::Pass)).unwrap_err();
+        assert!(both.to_string().contains("2 of the 3 cfgs"), "{both}");
     }
 
     #[test]

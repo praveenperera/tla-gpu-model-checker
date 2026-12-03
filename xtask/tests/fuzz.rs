@@ -7,7 +7,7 @@ use std::sync::OnceLock;
 use std::time::Duration;
 
 use xtask::fuzz::adapter::{self, AdapterOpts, Outcome, Refusal, TlcViolation};
-use xtask::fuzz::corpus::{Class, Corpus, Mismatch, Verdict, classify};
+use xtask::fuzz::corpus::{Basis, Class, Corpus, Mismatch, Verdict, archived_check, classify};
 
 fn fixtures() -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/fuzz")
@@ -50,14 +50,19 @@ fn check(dir: &str, name: &str) -> Outcome {
 }
 
 fn check_archived(dir: &str, name: &str, archive: Option<&Path>) -> Outcome {
+    let cfg = std::fs::read_to_string(fixtures().join(dir).join(format!("{name}.cfg"))).unwrap();
+    check_cfg(dir, name, &cfg, archive)
+}
+
+/// Runs the adapter on a copy of `<dir>/<name>.tla` under `cfg`
+fn check_cfg(dir: &str, name: &str, cfg: &str, archive: Option<&Path>) -> Outcome {
     let scratch = tempfile::tempdir().unwrap();
-    for ext in ["tla", "cfg"] {
-        std::fs::copy(
-            fixtures().join(dir).join(format!("{name}.{ext}")),
-            scratch.path().join(format!("{name}.{ext}")),
-        )
-        .unwrap();
-    }
+    std::fs::copy(
+        fixtures().join(dir).join(format!("{name}.tla")),
+        scratch.path().join(format!("{name}.tla")),
+    )
+    .unwrap();
+    std::fs::write(scratch.path().join(format!("{name}.cfg")), cfg).unwrap();
     let opts = AdapterOpts {
         warpspec: warpspec().to_path_buf(),
         cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
@@ -172,15 +177,59 @@ fn adapter_gives_tlc_verdicts() {
         }
     );
     // the archive keeps the module and the cfg warpspec checked, under the module's digest
+    // and the cfg's, with the verdict FuzzTLA records
     let module = std::fs::read_to_string(fixtures().join("generated/FuzzInput.tla")).unwrap();
-    let kept = archive.path().join(adapter::archive_key(&module));
+    let checked = "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let kept = archive
+        .path()
+        .join(adapter::archive_key(&module))
+        .join(adapter::cfg_key(checked));
     assert_eq!(
         std::fs::read_to_string(kept.join("FuzzInput.tla")).unwrap(),
         module
     );
     assert_eq!(
         std::fs::read_to_string(kept.join("FuzzInput.cfg")).unwrap(),
-        "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"
+        checked
+    );
+    assert_eq!(
+        std::fs::read_to_string(kept.join(adapter::ARCHIVED_VERDICT)).unwrap(),
+        "pass"
+    );
+}
+
+#[test]
+fn one_module_under_two_cfgs_keeps_both_checks() {
+    // FuzzTLA names the property only for a module generated with one, so the same module
+    // text can be checked with and without it
+    let archive = tempfile::tempdir().unwrap();
+    let with_prop = "SPECIFICATION Spec\nINVARIANT Inv\nPROPERTY Prop\n";
+    let without = "SPECIFICATION Spec\nINVARIANT Inv\n";
+    // TLC: exit 13 with the property; a pass with 4 distinct states without it
+    assert!(matches!(
+        check_cfg("specs", "Liveness", with_prop, Some(archive.path())),
+        Outcome::Counterexample {
+            exit: TlcViolation::Liveness,
+            ..
+        }
+    ));
+    assert!(matches!(
+        check_cfg("specs", "Liveness", without, Some(archive.path())),
+        Outcome::Passed { distinct: 4, .. }
+    ));
+    let module = std::fs::read_to_string(fixtures().join("specs/Liveness.tla")).unwrap();
+    let dir = archive.path().join(adapter::archive_key(&module));
+    let cfg = |verdict| {
+        let found = archived_check(&dir, Some(verdict)).unwrap();
+        std::fs::read_to_string(found.join("FuzzInput.cfg")).unwrap()
+    };
+    assert_eq!(
+        cfg(Verdict::Counterexample),
+        format!("{with_prop}CHECK_DEADLOCK FALSE\n")
+    );
+    assert_eq!(
+        cfg(Verdict::Pass),
+        format!("{without}CHECK_DEADLOCK FALSE\n")
     );
 }
 
@@ -197,7 +246,7 @@ fn corpus_entries_classify_against_tlc() {
     };
     assert_eq!(corpus.entries.len(), 3);
     // TLC and warpspec pass with 7 distinct states each
-    assert_eq!(class("effe6efb"), Class::Agree);
+    assert_eq!(class("effe6efb"), Class::Agree(Basis::States));
     // warpspec's refusal sits in 02gen-crash, with TLC's fail in 02tlc-fail
     assert_eq!(class("357e227b"), Class::Refused(Refusal::Unsupported));
     // TLC rejects `Prop == FALSE` where warpspec reports the violation
