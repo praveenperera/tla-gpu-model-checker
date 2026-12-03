@@ -88,8 +88,20 @@ impl InternArena {
 
     // sequences
 
-    /// `Len(s)`
+    /// The string a handle holds, when it holds one: TLC's `Len`, `Tail`, `SubSeq` and `\o`
+    /// also take strings, as sequences of characters
+    fn as_str(&self, h: Handle) -> Option<&str> {
+        match self.get(h) {
+            ArenaVal::Str(s) => Some(self.str(*s)),
+            _ => None,
+        }
+    }
+
+    /// `Len(s)`, of a sequence or a string
     pub fn rt_len(&self, s: Handle) -> Rt<usize> {
+        if let Some(text) = self.as_str(s) {
+            return Ok(text.chars().count());
+        }
         Ok(self.seq_elems(s, "Len")?.len())
     }
 
@@ -101,8 +113,15 @@ impl InternArena {
             .ok_or(RtError::EmptySeq { op: "Head" })
     }
 
-    /// `Tail(s)`, an error on `<<>>`
+    /// `Tail(s)`, of a sequence or a string, an error on `<<>>` or `""`
     pub fn rt_tail(&self, s: Handle) -> Rt<Handle> {
+        if let Some(text) = self.as_str(s) {
+            let mut cs = text.chars();
+            return match cs.next() {
+                None => Err(RtError::EmptySeq { op: "Tail" }),
+                Some(_) => self.intern_str(cs.as_str()),
+            };
+        }
         match self.seq_elems(s, "Tail")? {
             [] => Err(RtError::EmptySeq { op: "Tail" }),
             [_, rest @ ..] => self.intern_seq(rest),
@@ -118,8 +137,14 @@ impl InternArena {
         self.intern_seq(&out)
     }
 
-    /// `s \o t`
+    /// `s \o t`, of two sequences or two strings
     pub fn rt_concat(&self, s: Handle, t: Handle) -> Rt<Handle> {
+        if let Some(a) = self.as_str(s) {
+            let b = self
+                .as_str(t)
+                .ok_or_else(|| self.mismatch("\\o", "a string after a string", t))?;
+            return self.intern_str(&format!("{a}{b}"));
+        }
         let (xs, ys) = (self.seq_elems(s, "\\o")?, self.seq_elems(t, "\\o")?);
         if ys.is_empty() {
             return Ok(s);
@@ -133,8 +158,26 @@ impl InternArena {
         self.intern_seq(&out)
     }
 
-    /// `SubSeq(s, m, n)`: `<<>>` when `m > n`, otherwise both bounds must lie in `1..Len(s)`
+    /// `SubSeq(s, m, n)`, of a sequence or a string: `<<>>` (or `""`) when `m > n`,
+    /// otherwise both bounds must lie in `1..Len(s)`
     pub fn rt_subseq(&self, s: Handle, m: i64, n: i64) -> Rt<Handle> {
+        if let Some(text) = self.as_str(s) {
+            if m > n {
+                return self.intern_str("");
+            }
+            let len = text.chars().count();
+            for b in [m, n] {
+                if b < 1 || b > len as i64 {
+                    return Err(RtError::IndexOutOfBounds { index: b, len });
+                }
+            }
+            let sub: String = text
+                .chars()
+                .skip(m as usize - 1)
+                .take((n - m + 1) as usize)
+                .collect();
+            return self.intern_str(&sub);
+        }
         let xs = self.seq_elems(s, "SubSeq")?;
         if m > n {
             return Ok(self.consts.empty_seq);
@@ -177,15 +220,26 @@ impl InternArena {
 
     // sets
 
-    /// Where `x` is, or would go, among sorted `xs`, comparing in TLC's order
-    fn search(&self, xs: &[Handle], x: Handle) -> Rt<Result<usize, usize>> {
-        let (mut lo, mut hi) = (0, xs.len());
+    /// Where `x` is, or would go, among `n` keys sorted in TLC's order. TLC's order is not
+    /// transitive across kinds: an untyped model value sorts before every value and by name
+    /// among model values, so `{a_1, z, 1}` is sorted though `a_1` and `1` do not compare.
+    /// When the search meets such a pair, a key equal to `x` is still found, as TLC finds it
+    /// by equality in a set it has not normalized; otherwise the comparison's error stands
+    fn search(
+        &self,
+        n: usize,
+        key: impl Fn(usize) -> Handle,
+        x: Handle,
+    ) -> Rt<Result<usize, usize>> {
+        let (mut lo, mut hi) = (0, n);
         while lo < hi {
             let mid = lo + (hi - lo) / 2;
-            match self.rt_cmp(xs[mid], x)? {
-                Ordering::Less => lo = mid + 1,
-                Ordering::Greater => hi = mid,
-                Ordering::Equal => return Ok(Ok(mid)),
+            match self.rt_cmp(key(mid), x) {
+                Ok(Ordering::Less) => lo = mid + 1,
+                Ok(Ordering::Greater) => hi = mid,
+                Ok(Ordering::Equal) => return Ok(Ok(mid)),
+                // handles are canonical, so equal values are equal handles
+                Err(e) => return (0..n).find(|&i| key(i) == x).map(Ok).ok_or(e),
             }
         }
         Ok(Err(lo))
@@ -194,7 +248,7 @@ impl InternArena {
     /// `x \in s`
     pub fn rt_mem(&self, x: Handle, s: Handle) -> Rt<bool> {
         let xs = self.set_members(s, "\\in")?;
-        Ok(self.search(xs, x)?.is_ok())
+        Ok(self.search(xs.len(), |i| xs[i], x)?.is_ok())
     }
 
     /// Merges two sorted sets, keeping the members `keep` selects: whether a member of only
@@ -262,7 +316,7 @@ impl InternArena {
         // member by member even when `a` is larger, as TLC tests it, so a member that does
         // not compare with `b`'s is an error
         for &x in xs {
-            if self.search(ys, x)?.is_err() {
+            if self.search(ys.len(), |i| ys[i], x)?.is_err() {
                 return Ok(false);
             }
         }
@@ -399,18 +453,7 @@ impl InternArena {
                     got: format!("{} applied to {}", self.rt_fmt_tlc(f), self.rt_fmt_tlc(x)),
                 }),
             },
-            Fcn::Func(kv) => {
-                let (mut lo, mut hi) = (0, kv.len());
-                while lo < hi {
-                    let mid = lo + (hi - lo) / 2;
-                    match self.rt_cmp(kv[mid].0, x)? {
-                        Ordering::Less => lo = mid + 1,
-                        Ordering::Greater => hi = mid,
-                        Ordering::Equal => return Ok(Some(mid)),
-                    }
-                }
-                Ok(None)
-            }
+            Fcn::Func(kv) => Ok(self.search(kv.len(), |i| kv[i].0, x)?.ok()),
         }
     }
 
@@ -430,9 +473,13 @@ impl InternArena {
         }
     }
 
-    /// `r.name`, an error when the record has no such field
+    /// `r.name`, which TLC evaluates as `r["name"]`, so it also applies a function whose
+    /// domain holds the string among other values; an error outside the domain
     pub fn rt_field(&self, r: Handle, name: StrId) -> Rt<Handle> {
         match self.get(r) {
+            v if v.is_fcn() && !matches!(v, ArenaVal::Record(_)) => {
+                self.rt_apply(r, self.intern_str_id(name)?)
+            }
             ArenaVal::Record(fs) => match self.find_field(fs, name) {
                 Some(i) => Ok(fs[i].1),
                 None => Err(RtError::NotInDomain {

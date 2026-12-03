@@ -4,13 +4,17 @@
 //! shards in that order, so each value lands at the same shard and index, and its handle,
 //! [`StrId`] and [`ModelId`] are the ones the exporting arena gave it: state vectors saved
 //! with the snapshot stay valid. Every value's content hash is recomputed from its
-//! children and must place it in the shard it came from, so a damaged snapshot is refused
-//! rather than misread. Values are not re-sorted, so a snapshot must come from
-//! [`InternArena::export_arena`]
+//! children and must place it in the shard it came from, and every set, record and
+//! function must be in the canonical form interning gives it, sorted without duplicates.
+//! The byte form ends in a checksum of everything before it, so a damaged snapshot is
+//! refused rather than misread, even when the damage leaves it well formed. Values are not
+//! re-sorted, so a snapshot must come from [`InternArena::export_arena`]
+
+use std::cmp::Ordering;
 
 use std::fmt;
 
-use crate::arena::{ArenaConfig, InternArena, STR_SHARD_BITS};
+use crate::arena::{ArenaConfig, InternArena, STR_SHARD_BITS, hash_bytes};
 use crate::value::{ArenaVal, Handle, Key, ModelId, StrId};
 
 /// A consistent copy of an arena's contents
@@ -47,6 +51,9 @@ type Hashes = Vec<Vec<Option<Option<(u64, bool)>>>>;
 
 const MAGIC: &[u8; 8] = b"WSARENA\0";
 const VERSION: u32 = 1;
+
+/// Keeps the checksum's hash apart from content hashes
+const CHECKSUM_TAG: u64 = 0x534e_4150;
 
 impl InternArena {
     /// A snapshot of everything interned so far. Every table is locked at once while the
@@ -147,6 +154,15 @@ impl InternArena {
                 }
             }
         }
+        // every value is held now, so each can be compared with its neighbours
+        for (s, shard) in snap.vals.iter().enumerate() {
+            for (i, v) in shard.iter().enumerate() {
+                if !a.is_canonical(v) {
+                    let h = Handle(((i as u32) << bits) | s as u32);
+                    return Err(bad(format!("{h} is not in canonical form")));
+                }
+            }
+        }
         let c = |k: Key<'_>| a.intern_key(k).map_err(|e| bad(e.to_string()));
         a.consts = crate::arena::Consts {
             fls: c(Key::Bool(false))?,
@@ -155,6 +171,33 @@ impl InternArena {
             empty_set: c(Key::Set(&[]))?,
         };
         Ok(a)
+    }
+
+    /// Whether a stored value is in the form interning gives it: a set's members, a
+    /// record's fields and a function's keys strictly increasing, and a function neither a
+    /// sequence nor a record in disguise
+    fn is_canonical(&self, v: &ArenaVal) -> bool {
+        let less = |x: Handle, y: Handle| self.rt_cmp(x, y) == Ok(Ordering::Less);
+        match v {
+            ArenaVal::Set(xs) => xs.windows(2).all(|w| less(w[0], w[1])),
+            ArenaVal::Record(fs) => {
+                !fs.is_empty() && fs.windows(2).all(|w| self.str(w[0].0) < self.str(w[1].0))
+            }
+            ArenaVal::Func(kv) => {
+                let on_1_to_n = kv.iter().enumerate().all(|(i, &(k, _))| {
+                    matches!(self.get(k), ArenaVal::Int(n) if i64::from(*n) == i as i64 + 1)
+                });
+                let on_strings = kv
+                    .iter()
+                    .all(|&(k, _)| matches!(self.get(k), ArenaVal::Str(_)));
+                !kv.is_empty()
+                    && !on_1_to_n
+                    && !on_strings
+                    && kv.windows(2).all(|w| less(w[0].0, w[1].0))
+            }
+            ArenaVal::Bool(_) | ArenaVal::Int(_) | ArenaVal::Str(_) | ArenaVal::Model(_) => true,
+            ArenaVal::Seq(_) => true,
+        }
     }
 }
 
@@ -282,7 +325,8 @@ impl<'a> In<'a> {
 }
 
 impl Snapshot {
-    /// The snapshot as bytes: a magic number and version, then the tables, little-endian
+    /// The snapshot as bytes: a magic number and version, the tables, little-endian, and a
+    /// 64-bit checksum of everything before it
     pub fn to_bytes(&self) -> Vec<u8> {
         let mut o = Out(Vec::new());
         o.0.extend_from_slice(MAGIC);
@@ -348,15 +392,24 @@ impl Snapshot {
                 }
             }
         }
+        let sum = hash_bytes(CHECKSUM_TAG, &o.0);
+        o.0.extend_from_slice(&sum.to_le_bytes());
         o.0
     }
 
     /// A snapshot read back from [`Snapshot::to_bytes`]
     pub fn from_bytes(bytes: &[u8]) -> Result<Snapshot, SnapshotError> {
-        let mut r = In(bytes);
-        if r.take(MAGIC.len())? != MAGIC {
+        if !bytes.starts_with(MAGIC) {
             return Err(bad("not an arena snapshot"));
         }
+        let Some((body, sum)) = bytes.split_last_chunk::<8>() else {
+            return Err(bad("truncated"));
+        };
+        if body.len() < MAGIC.len() || hash_bytes(CHECKSUM_TAG, body) != u64::from_le_bytes(*sum) {
+            return Err(bad("checksum mismatch"));
+        }
+        let mut r = In(body);
+        r.take(MAGIC.len())?;
         let version = r.u32()?;
         if version != VERSION {
             return Err(bad(format!("version {version}, expected {VERSION}")));

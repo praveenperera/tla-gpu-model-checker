@@ -10,7 +10,7 @@ use std::thread;
 
 use values::*;
 use warpspec_intern::{
-    ArenaConfig, DynVal, Handle, InternArena, Perm, Permuter, RtError, Snapshot,
+    ArenaConfig, ArenaVal, DynVal, Handle, InternArena, Perm, Permuter, RtError, Snapshot,
 };
 
 /// `v` with model values renamed by `f`
@@ -149,6 +149,59 @@ fn snapshots_keep_every_handle() {
         .unwrap()
         .push(first);
     assert!(InternArena::import_arena(&dup).is_err());
+}
+
+#[test]
+fn damaged_snapshots_that_stay_well_formed_are_refused() {
+    // one shard, so a changed value always hashes to the shard it was in
+    let a = InternArena::with_config(ArenaConfig {
+        shard_bits: 0,
+        ..ArenaConfig::default()
+    });
+    let zero = a.intern_int(0).unwrap();
+    let pair = a.intern(&set(ints(&[0, 53]))).unwrap();
+    let f = a
+        .intern(&func(vec![(int(0), b(true)), (int(5), b(false))]))
+        .unwrap();
+    let snap = a.export_arena();
+    let find = |want: &ArenaVal| snap.vals[0].iter().position(|v| v == want).unwrap();
+    let (at_pair, at_f) = (find(a.get(pair)), find(a.get(f)));
+
+    // {0, 53} read back as {0, 0} would hold 0 twice and miss 53
+    let mut dup = snap.clone();
+    dup.vals[0][at_pair] = ArenaVal::Set(vec![zero, zero].into());
+    let Err(err) = InternArena::import_arena(&dup) else {
+        panic!("a set holding one member twice was imported");
+    };
+    assert!(err.0.contains("canonical form"), "{err}");
+    // members out of order
+    let mut unsorted = snap.clone();
+    let ArenaVal::Set(xs) = a.get(pair) else {
+        unreachable!()
+    };
+    unsorted.vals[0][at_pair] = ArenaVal::Set(xs.iter().rev().copied().collect());
+    assert!(InternArena::import_arena(&unsorted).is_err());
+    // a function on 1..n is a sequence, and one on strings a record
+    let one = a.intern_int(1).unwrap();
+    let str_a = a.intern_str("a").unwrap();
+    let t = a.intern_bool(true);
+    let snap = a.export_arena();
+    for kv in [vec![(one, t)], vec![(str_a, t)], vec![]] {
+        let mut bad = snap.clone();
+        bad.vals[0][at_f] = ArenaVal::Func(kv.into());
+        assert!(InternArena::import_arena(&bad).is_err());
+    }
+    assert!(InternArena::import_arena(&snap).is_ok());
+
+    // a flipped bit anywhere in the bytes fails the checksum, even where it would still
+    // read as a canonical snapshot
+    let bytes = snap.to_bytes();
+    for i in (8..bytes.len()).step_by(7) {
+        let mut flipped = bytes.clone();
+        flipped[i] ^= 1;
+        assert!(Snapshot::from_bytes(&flipped).is_err(), "byte {i}");
+    }
+    assert_eq!(Snapshot::from_bytes(&bytes), Ok(snap));
 }
 
 #[test]

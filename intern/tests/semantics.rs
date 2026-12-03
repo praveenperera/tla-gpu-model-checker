@@ -206,6 +206,132 @@ fn equality_follows_tlc() {
 }
 
 #[test]
+fn functions_on_different_domains_are_unequal_before_values_are_compared() {
+    let a = InternArena::new();
+    let eq = |x: DynVal, y: DynVal| a.rt_eq(h(&a, x), h(&a, y));
+    // the values at "a" do not compare, but the domains differ first
+    assert_eq!(
+        eq(
+            rec(vec![("a", int(1)), ("b", int(0))]),
+            rec(vec![("a", s("bad")), ("c", int(0))])
+        ),
+        Ok(false)
+    );
+    assert_eq!(
+        eq(
+            seq(vec![s("x"), int(3)]),
+            func(vec![(int(1), int(1)), (int(3), int(3))])
+        ),
+        Ok(false)
+    );
+    // on one domain, values that do not compare are still an error
+    assert!(matches!(
+        eq(rec(vec![("a", int(1))]), rec(vec![("a", s("bad"))])),
+        Err(RtError::Incomparable { .. })
+    ));
+}
+
+#[test]
+fn strings_are_sequences_to_len_tail_subseq_and_concat() {
+    let a = InternArena::new();
+    let st = |x: &str| a.intern_str(x).unwrap();
+    assert_eq!(a.rt_len(st("abc")), Ok(3));
+    assert_eq!(a.rt_len(st("")), Ok(0));
+    assert_eq!(a.rt_tail(st("abc")), Ok(st("bc")));
+    // the tail of a one-character string is the empty string, not <<>>
+    assert_eq!(a.rt_tail(st("a")), Ok(st("")));
+    assert_eq!(a.rt_tail(st("")), Err(RtError::EmptySeq { op: "Tail" }));
+    assert_eq!(a.rt_subseq(st("abc"), 2, 3), Ok(st("bc")));
+    assert_eq!(a.rt_subseq(st("abc"), 3, 2), Ok(st("")));
+    assert_eq!(
+        a.rt_subseq(st("abc"), 2, 4),
+        Err(RtError::IndexOutOfBounds { index: 4, len: 3 })
+    );
+    assert_eq!(a.rt_concat(st("ab"), st("cd")), Ok(st("abcd")));
+    // as in TLC, Head, Append, indexing and mixing a string with a sequence are errors
+    let one = a.intern_int(1).unwrap();
+    let s1 = h(&a, seq(ints(&[1])));
+    assert!(matches!(
+        a.rt_head(st("abc")),
+        Err(RtError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        a.rt_append(st("ab"), one),
+        Err(RtError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        a.rt_index(st("ab"), 1),
+        Err(RtError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        a.rt_concat(st("ab"), s1),
+        Err(RtError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        a.rt_concat(s1, st("ab")),
+        Err(RtError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
+fn members_are_found_among_values_that_do_not_all_compare() {
+    let a = InternArena::new();
+    // the untyped z sorts before 1 and after a_2 by name, so the set is sorted though a_1
+    // and 1 do not compare
+    let mixed = vec![m("a_1"), m("a_2"), m("z"), int(1), int(2), int(3)];
+    let set_h = h(&a, set(mixed.clone()));
+    for x in &mixed {
+        assert_eq!(a.rt_mem(h(&a, x.clone()), set_h), Ok(true), "{x:?}");
+    }
+    assert!(matches!(
+        a.rt_mem(h(&a, m("a_3")), set_h),
+        Err(RtError::Incomparable { .. })
+    ));
+    let f = h(
+        &a,
+        func(
+            mixed
+                .iter()
+                .cloned()
+                .zip(ints(&[10, 20, 30, 40, 50, 60]))
+                .collect(),
+        ),
+    );
+    assert_eq!(a.rt_apply(f, h(&a, m("a_1"))), a.intern_int(10));
+    assert_eq!(a.rt_apply(f, h(&a, int(3))), a.intern_int(60));
+    let sub = h(&a, set(vec![m("a_1"), m("z"), int(2)]));
+    assert_eq!(a.rt_is_subseteq(sub, set_h), Ok(true));
+}
+
+#[test]
+fn dot_access_applies_any_function_to_the_field_name() {
+    let a = InternArena::new();
+    let f = h(&a, func(vec![(m("Z"), int(0)), (s("a"), int(1))]));
+    let name = |x: &str| a.str_id(x).unwrap();
+    assert_eq!(a.rt_field(f, name("a")), a.intern_int(1));
+    assert!(matches!(
+        a.rt_field(f, name("b")),
+        Err(RtError::NotInDomain { .. })
+    ));
+    let r = h(&a, rec(vec![("a", int(7))]));
+    assert_eq!(a.rt_field(r, name("a")), a.intern_int(7));
+    assert!(matches!(
+        a.rt_field(r, name("b")),
+        Err(RtError::NotInDomain { .. })
+    ));
+    // a sequence takes only integers, and an integer is not a function
+    let s1 = h(&a, seq(ints(&[1])));
+    assert!(matches!(
+        a.rt_field(s1, name("a")),
+        Err(RtError::TypeMismatch { .. })
+    ));
+    assert!(matches!(
+        a.rt_field(a.intern_int(1).unwrap(), name("a")),
+        Err(RtError::TypeMismatch { .. })
+    ));
+}
+
+#[test]
 fn sequence_operators() {
     let a = InternArena::new();
     let s123 = h(&a, seq(ints(&[1, 2, 3])));

@@ -544,6 +544,58 @@ helper1!(
     rt_choose_min
 );
 
+/// `CHOOSE x \in s : p(x)`, with `p` writing 0 or 1: the least member in TLC's order that
+/// satisfies it
+///
+/// # Safety
+///
+/// See the module documentation; `p` is safe to call with `ctx`
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn warpspec_rt_choose(
+    a: *const InternArena,
+    s: u32,
+    p: RtCallback,
+    ctx: *mut c_void,
+    out: *mut u32,
+) -> i32 {
+    let a = arena!(a);
+    // SAFETY: as the caller promises
+    let r = a.rt_choose(Handle(s), |x| Ok(unsafe { call(p, ctx, x) }? != 0));
+    put(out, r.map(|h| h.0))
+}
+
+helper2!(
+    /// `a + b`; [`RtStatus::IntOverflow`] outside 32 bits
+    warpspec_rt_add,
+    rt_add
+);
+helper2!(
+    /// `a - b`; [`RtStatus::IntOverflow`] outside 32 bits
+    warpspec_rt_sub,
+    rt_sub
+);
+helper2!(
+    /// `a * b`; [`RtStatus::IntOverflow`] outside 32 bits
+    warpspec_rt_mul,
+    rt_mul
+);
+
+/// `r.name`, with `name` a string id from [`warpspec_str_id`]
+///
+/// # Safety
+///
+/// See the module documentation
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn warpspec_rt_field(
+    a: *const InternArena,
+    r: u32,
+    name: u32,
+    out: *mut u32,
+) -> i32 {
+    let a = arena!(a);
+    put(out, a.rt_field(Handle(r), StrId(name)).map(|h| h.0))
+}
+
 /// `[f EXCEPT ![x] = v]`
 ///
 /// # Safety

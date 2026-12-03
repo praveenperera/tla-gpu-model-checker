@@ -161,6 +161,41 @@ fn c_helpers_build_and_operate_on_values() {
             warpspec_intern_str(a, [0xffu8].as_ptr(), 1, &mut out),
             RtStatus::InvalidArgument as i32
         );
+
+        // CHOOSE with a predicate, checked arithmetic and dot access
+        let mut chosen = 0;
+        assert_eq!(
+            warpspec_rt_choose(a, set, is_odd, a as *mut c_void, &mut chosen),
+            RtStatus::ChooseEmpty as i32
+        );
+        let odds = [ints[2], ints[0], ints[1]];
+        let mut odd_set = 0;
+        assert_eq!(warpspec_intern_set(a, odds.as_ptr(), 3, &mut odd_set), OK);
+        assert_eq!(
+            warpspec_rt_choose(a, odd_set, is_odd, a as *mut c_void, &mut chosen),
+            OK
+        );
+        assert_eq!(chosen, ints[0]);
+        let mut sum = 0;
+        assert_eq!(warpspec_rt_add(a, ints[1], ints[2], &mut sum), OK);
+        assert_eq!(fmt(a, sum), "5");
+        assert_eq!(warpspec_rt_sub(a, ints[0], ints[3], &mut sum), OK);
+        assert_eq!(fmt(a, sum), "-3");
+        assert_eq!(warpspec_rt_mul(a, ints[2], ints[3], &mut sum), OK);
+        assert_eq!(fmt(a, sum), "12");
+        let (mut max, mut big) = (0, 0);
+        assert_eq!(warpspec_intern_int(a, i64::from(i32::MAX), &mut max), OK);
+        assert_eq!(
+            warpspec_rt_add(a, max, ints[0], &mut big),
+            RtStatus::IntOverflow as i32
+        );
+        assert_eq!(
+            warpspec_rt_mul(a, max, max, &mut big),
+            RtStatus::IntOverflow as i32
+        );
+        let mut field = 0;
+        assert_eq!(warpspec_rt_field(a, r, na, &mut field), OK);
+        assert_eq!(field, ints[0]);
         warpspec_arena_free(a);
     }
 }

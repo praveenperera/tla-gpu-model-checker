@@ -87,9 +87,14 @@ impl Hasher {
 }
 
 pub(crate) fn hash_str(s: &str) -> u64 {
-    let mut h = Hasher::new(0x5354_5200);
-    h.add(s.len() as u64);
-    for c in s.as_bytes().chunks(8) {
+    hash_bytes(0x5354_5200, s.as_bytes())
+}
+
+/// A stable hash of `bytes`, kept apart from other uses by `tag`
+pub(crate) fn hash_bytes(tag: u64, bytes: &[u8]) -> u64 {
+    let mut h = Hasher::new(tag);
+    h.add(bytes.len() as u64);
+    for c in bytes.chunks(8) {
         let mut w = [0u8; 8];
         w[..c.len()].copy_from_slice(c);
         h.add(u64::from_le_bytes(w));

@@ -286,13 +286,19 @@ impl InternArena {
                 Ok(true)
             }
             _ => match (Fcn::of(a), Fcn::of(b)) {
-                // key by key, each key before its value, as TLC compares two functions
+                // the domains before any value, as TLC compares two functions, so functions
+                // on different domains are unequal whatever their values
                 (Some(f), Some(g)) => {
                     if f.len() != g.len() {
                         return Ok(false);
                     }
                     for i in 0..f.len() {
-                        if !self.eq_key(f.key(i), g.key(i))? || !self.rt_eq(f.val(i), g.val(i))? {
+                        if !self.eq_key(f.key(i), g.key(i))? {
+                            return Ok(false);
+                        }
+                    }
+                    for i in 0..f.len() {
+                        if !self.rt_eq(f.val(i), g.val(i))? {
                             return Ok(false);
                         }
                     }
