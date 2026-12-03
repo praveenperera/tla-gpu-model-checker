@@ -581,9 +581,15 @@ fn load(
 /// whole module. The root module's own names stay, since the cfg names them. A rename is
 /// skipped when its scope defines the name twice, when any module declares a constant or
 /// variable of that name (an implicit INSTANCE substitution may mean either), when a binder
-/// in the scope takes the name, or when the generator computes the operator as TLC's Java
-/// does; check_one_definition then refuses the clash
-fn rename_local_clashes(modules: &mut [Module], locals: &HashMap<String, Locals>, root: &str) {
+/// in the scope takes the name, when the generator computes the operator as TLC's Java does,
+/// or when a scoped cfg substitution puts the name, meaning the root module's, into the
+/// scope; check_one_definition then refuses the clash
+fn rename_local_clashes(
+    modules: &mut [Module],
+    locals: &HashMap<String, Locals>,
+    root: &str,
+    substituted: &HashSet<&str>,
+) {
     // every distinct definition of each name, so copies of one module's definition are no clash
     let mut bodies: HashMap<String, HashSet<String>> = HashMap::new();
     for m in modules.iter() {
@@ -606,7 +612,7 @@ fn rename_local_clashes(modules: &mut [Module], locals: &HashMap<String, Locals>
         };
         for (j, d) in m.defs.iter().enumerate() {
             let x = &d.name;
-            if bodies[x].len() < 2 || declared.contains(x) {
+            if bodies[x].len() < 2 || declared.contains(x) || substituted.contains(x.as_str()) {
                 continue;
             }
             let group = l.groups.iter().find(|g| g.range.contains(&j));
@@ -1201,7 +1207,12 @@ fn compile_staged(
     }
     // after the cfg's scoped overrides, which name a definition by its name where it was
     // written and can tell apart two definitions that were alike
-    rename_local_clashes(&mut modules, &uses.locals, &name);
+    let substituted = cfg
+        .scoped_substitutions
+        .iter()
+        .map(|(_, _, y)| y.as_str())
+        .collect();
+    rename_local_clashes(&mut modules, &uses.locals, &name, &substituted);
     check_one_definition(&modules)?;
     if cfg.view.is_some() {
         // TLC keeps the first state it reaches with each view, so which state stands for a
@@ -3335,7 +3346,7 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             ),
             // TLC: true; Lib's LOCAL ++ is applied by its symbol, which a rename cannot reach
             (
-                "infix",
+                "localinfix",
                 &[
                     (
                         "Main",
@@ -3348,6 +3359,19 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                 ],
                 "",
                 "++ is defined in both Lib and Main",
+            ),
+            // TLC: true; the cfg's Cap is Main's, which renaming Lib's LOCAL Cap would capture
+            (
+                "scopedcfg",
+                &[
+                    ("Main", "EXTENDS Naturals, Lib\nCap == 4\nASSUME Use = 4"),
+                    (
+                        "Lib",
+                        "EXTENDS Naturals\nLOCAL Cap == 6\nLimit == 3\nUse == Limit + 0 * Cap",
+                    ),
+                ],
+                "CONSTANT Limit <- [Lib] Cap\n",
+                "Cap is defined in both Lib and Main",
             ),
         ];
         for (case, files, cfg, want) in cases {
