@@ -99,9 +99,15 @@ fn mentions(a: &Ast, n: &str) -> bool {
 }
 
 /// The name the definitions of the parameterized instance `inst` take its parameter `p`
-/// under, which no TLA+ source can write, bind or define
-fn param_name(inst: &Instance, p: &str) -> String {
-    format!("{}!/{p}", inst.name)
+/// under, which no TLA+ source can write, bind or define. `taken` holds the parameters the
+/// definitions already take, those of a parameterized instance `M` makes itself, which may
+/// share the instance's name and the parameter's; each nesting adds a `/` to stay apart
+fn param_name(inst: &Instance, p: &str, taken: &HashSet<&str>) -> String {
+    let mut name = format!("{}!/{p}", inst.name);
+    while taken.contains(name.as_str()) {
+        name.insert(inst.name.len() + 1, '/');
+    }
+    name
 }
 
 /// The definitions `P(x)!Op` of the parameterized instance `inst` of the modules `group`, each
@@ -166,7 +172,12 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         .iter()
         .map(|(x, _)| format!("{}!__sub_{x}", inst.name))
         .collect();
-    let qs: Vec<String> = ps.iter().map(|p| param_name(inst, p)).collect();
+    let taken: HashSet<&str> = x
+        .defs
+        .iter()
+        .flat_map(|d| d.params.iter().map(String::as_str))
+        .collect();
+    let qs: Vec<String> = ps.iter().map(|p| param_name(inst, p, &taken)).collect();
     let mut defs = Vec::new();
     for d in &x.defs {
         if constant_subs.contains(&d.name) {
@@ -176,10 +187,9 @@ pub fn expand(inst: &Instance, ps: &[String], group: &[Module]) -> Result<Expand
         // a substitution reads each parameter, and M's definitions read only those that are
         // constants of M; a name M binds for itself stays its own
         let mut body = d.body.clone();
-        for p in ps {
+        for (p, q) in ps.iter().zip(&qs) {
             if subs.contains(&d.name) || consts.contains(p.as_str()) {
-                body = crate::rename(&body, p, &param_name(inst, p))
-                    .map_err(|w| format!("{}: {w}", d.name))?;
+                body = crate::rename(&body, p, q).map_err(|w| format!("{}: {w}", d.name))?;
             }
         }
         let mut err = None;

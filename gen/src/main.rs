@@ -209,15 +209,35 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             let mut inner: Vec<&Module> = m.inner.iter().collect();
             while let Some(x) = inner.pop() {
                 inner.extend(&x.inner);
-                sources
-                    .modules
-                    .entry(x.name.clone())
-                    .or_insert_with(|| Ok(x.clone()));
+                sources.add(&x.name, Ok(x.clone()))?;
             }
         }
-        sources.modules.insert(file.name.to_string(), lowered);
+        sources.add(&file.name, lowered)?;
     }
     Ok(sources)
+}
+
+impl Sources {
+    /// Adds module `name`. SANY scopes a nested module to the module enclosing it, but the
+    /// generator reads modules by name, so a name two different modules share is refused. The
+    /// same module may come twice: SANY copies a module nested in the root file out of it for
+    /// a module that cannot see it
+    fn add(&mut self, name: &str, m: std::result::Result<Module, String>) -> Result<()> {
+        if let Some(prev) = self.modules.get(name) {
+            let same = match (prev, &m) {
+                (Ok(a), Ok(b)) => format!("{a:?}") == format!("{b:?}"),
+                _ => false,
+            };
+            if !same {
+                bail!(
+                    "two loaded modules are named {name}, one of them nested in another module; the generator reads modules by name, so rename one"
+                );
+            }
+            return Ok(());
+        }
+        self.modules.insert(name.to_string(), m);
+        Ok(())
+    }
 }
 
 /// Whether `a` writes action composition, `\\cdot`
@@ -2297,6 +2317,51 @@ mod tests {
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
         assert!(both.is_ok(), "{both:?}");
+    }
+
+    /// The generator evaluates ASSUMEs, so each case compiles only if it reads the instance as
+    /// TLC does; the wrong reading makes the ASSUME false
+    #[test]
+    fn nested_names_stay_apart() {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let leaf = (
+            "Leaf",
+            "EXTENDS Naturals\nCONSTANTS a, b, C\nValue == a + C",
+        );
+        let middle = (
+            "Middle",
+            "CONSTANT C\nP(a, b) == INSTANCE Leaf\nOuter == P(2, 3)!Value",
+        );
+        let main = |want: u32| {
+            format!(
+                "VARIABLE x\nP(a) == INSTANCE Middle WITH C <- a\nASSUME P(1)!Outer = {want}\nInit == x = 0\nNext == UNCHANGED x"
+            )
+        };
+        // TLC: C is the outer argument 1, so Outer is 2 + 1
+        let right = compile_main("nestedparam", &[leaf, middle, ("Main", &main(3))], cfg);
+        assert!(right.is_ok(), "{right:?}");
+        let wrong = compile_main("nestedparam", &[leaf, middle, ("Main", &main(4))], cfg);
+        assert!(wrong.is_err());
+        // TLC reads ValB as 2, from B's own Inner
+        let a = (
+            "A",
+            "---- MODULE Inner ----\nValue == 1\n====\nIA == INSTANCE Inner\nValA == IA!Value",
+        );
+        let b = (
+            "B",
+            "---- MODULE Inner ----\nValue == 2\n====\nIB == INSTANCE Inner\nValB == IB!Value",
+        );
+        let main = (
+            "Main",
+            "EXTENDS A, B\nVARIABLE x\nASSUME ValA = 1 /\\ ValB = 2\nInit == x = 0\nNext == UNCHANGED x",
+        );
+        let shared = compile_main("nestedname", &[a, b, main], cfg).unwrap_err();
+        assert!(
+            shared
+                .to_string()
+                .contains("two loaded modules are named Inner"),
+            "{shared}"
+        );
     }
 
     /// Writes `files` (module name, body) and the cfg into a fresh directory and compiles Main
