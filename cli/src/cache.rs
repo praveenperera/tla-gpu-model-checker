@@ -330,26 +330,23 @@ mod tests {
             Some(one.as_str())
         );
 
-        // the same length, so only the file's identity tells the two apart
+        // the same length, so only the file's identity tells the two apart: its inode and
+        // change time on Unix, while elsewhere only the modification time could, which a
+        // coarse clock may leave unchanged
         std::fs::write(&exe, b"generator two").unwrap();
+        #[cfg(unix)]
         assert_eq!(cache.known_digest(&exe, true), None);
-        let two = cache.digest(&exe, true).unwrap();
-        assert_ne!(one, two);
-        assert_eq!(
-            two,
-            "8b955764476ffd9487a715966495f11c70277882af5f7e61df78aca27bf7fd0d"
-        );
+        let two = "8b955764476ffd9487a715966495f11c70277882af5f7e61df78aca27bf7fd0d";
+        #[cfg(unix)]
+        assert_eq!(cache.digest(&exe, true).as_deref(), Some(two));
 
         // with no memo, as on Windows, the digest is hashed up front, so a lookup keyed on it
         // still hits, and nothing is remembered
         let bare = Cache {
             root: dir.path().join("bare"),
         };
-        assert_eq!(
-            bare.known_digest(&exe, false).as_deref(),
-            Some(two.as_str())
-        );
-        assert_eq!(bare.digest(&exe, false).as_deref(), Some(two.as_str()));
+        assert_eq!(bare.known_digest(&exe, false).as_deref(), Some(two));
+        assert_eq!(bare.digest(&exe, false).as_deref(), Some(two));
         assert!(!bare.root.join("digests").exists());
 
         let script = dir.path().join("launcher");

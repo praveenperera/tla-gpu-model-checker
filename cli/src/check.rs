@@ -890,6 +890,14 @@ fn zero_rustc_stage(
         // the C and its description in place say the lowering is whole
         if lowered.lir.is_file() {
             cache::copy_atomic(&lowered.lir, &files.lir).map_err(|e| build(format!("{e:#}")))?;
+        } else {
+            // a lowering without IR leaves none of an earlier one's for the JIT to read
+            match std::fs::remove_file(&files.lir) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                    return Err(build(format!("remove {}: {e}", files.lir.display())));
+                }
+                _ => {}
+            }
         }
         for (from, to) in [
             (&lowered.c, &files.c),
