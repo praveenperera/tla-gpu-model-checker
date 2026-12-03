@@ -262,10 +262,17 @@ impl ModuleCx {
                 _ => return Err("unsupported unary operator in a constant".into()),
             },
             SynExpr::Cast(c) => {
-                // an operand with no type of its own is an i32, as Rust infers it
-                let from = self.const_ty(&c.expr).unwrap_or(T::Int(Int::I32));
+                let to = self.ty(&c.ty)?;
+                // a lone literal takes the cast's type, and any other operand with no type
+                // of its own is an i32, as Rust infers them: `3000000000 as u64` is
+                // 3000000000, `(1 << 8) as u8` is 0
+                let from = if is_lone_lit(&c.expr) {
+                    to.clone()
+                } else {
+                    self.const_ty(&c.expr).unwrap_or(T::Int(Int::I32))
+                };
                 let v = self.eval(&c.expr, &from)?;
-                match (self.ty(&c.ty)?, int) {
+                match (to, int) {
                     (T::Int(i), Some(_)) => i.wrap(v),
                     _ => return Err("unsupported cast in a constant".into()),
                 }
@@ -1008,6 +1015,7 @@ impl<'m> FnCx<'m> {
         let it = ct.int().ok_or("match on a non-integer")?;
         let mut arms = Vec::new();
         let mut has_default = false;
+        let mut taken = std::collections::HashSet::new();
         for arm in &mt.arms {
             if arm.guard.is_some() {
                 return Err("match guards are unsupported".into());
@@ -1015,17 +1023,24 @@ impl<'m> FnCx<'m> {
             let mut cases = Vec::new();
             let mut default = false;
             arm_cases(&arm.pat, it, &mut cases, &mut default)?;
+            // Rust takes the first arm that matches, C the arm whose case matches wherever
+            // `default` stands, so a value an earlier arm takes, or any after a wildcard,
+            // keeps no case (C also refuses a case twice)
+            cases.retain(|v| !has_default && taken.insert(*v));
+            let reachable = !has_default && (default || !cases.is_empty());
             has_default |= default;
             let mut body = Block::default();
             self.scopes.push(Vec::new());
             let r = self.tail(&arm.body, ret, &mut body);
             self.scopes.pop();
             r?;
-            arms.push(Arm {
-                cases,
-                default,
-                body,
-            });
+            if reachable {
+                arms.push(Arm {
+                    cases,
+                    default,
+                    body,
+                });
+            }
         }
         if !has_default {
             return Err("match without a wildcard arm".into());
@@ -1432,8 +1447,14 @@ impl<'m> FnCx<'m> {
                 let T::Int(ti) = to else {
                     return Err("cast to a non-integer".into());
                 };
-                // an operand with no type of its own is an i32, as Rust infers it, and the
-                // cast then converts it: `(1 << 8) as u8` is 0
+                // a lone literal takes the cast's type, as Rust infers it:
+                // `3000000000 as u64` is 3000000000
+                if is_lone_lit(&c.expr) {
+                    let (code, t) = self.expr(&c.expr, Some(&to))?;
+                    return Ok((self.coerce(code, &t, &to)?, to));
+                }
+                // any other operand with no type of its own is an i32, as Rust infers it, and
+                // the cast then converts it: `(1 << 8) as u8` is 0
                 if is_untyped(&c.expr) {
                     let (code, _) = self.expr(&c.expr, Some(&T::Int(DEFAULT_INT)))?;
                     return Ok((cast_i32(code, ti)?, to));
@@ -2254,6 +2275,18 @@ fn is_untyped(e: &SynExpr) -> bool {
             !is_shift(&b.op) && is_untyped(&b.left) && is_untyped(&b.right)
                 || is_shift(&b.op) && is_untyped(&b.left)
         }
+        _ => false,
+    }
+}
+
+/// Whether `e` is an unsuffixed integer literal, parenthesized, negated or inverted, which
+/// rustc types from a cast's target where it would type an expression of literals `i32`
+fn is_lone_lit(e: &SynExpr) -> bool {
+    match e {
+        SynExpr::Lit(l) => matches!(&l.lit, Lit::Int(i) if i.suffix().is_empty()),
+        SynExpr::Paren(p) => is_lone_lit(&p.expr),
+        SynExpr::Group(g) => is_lone_lit(&g.expr),
+        SynExpr::Unary(u) => matches!(u.op, SynUn::Neg(_) | SynUn::Not(_)) && is_lone_lit(&u.expr),
         _ => false,
     }
 }

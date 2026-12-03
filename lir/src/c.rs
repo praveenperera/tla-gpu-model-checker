@@ -627,6 +627,10 @@ impl<'a> FnEmitter<'a> {
                 .lit(int.ok_or("an integer literal of no integer type")?, *v)?,
             ExprKind::Bool(b) => b.to_string(),
             ExprKind::Local(l) => self.name(*l)?.to_string(),
+            // an array constant is a C array, so a whole one is copied out element by element
+            ExprKind::Const(n) if e.ty.array().is_some() => {
+                self.const_array(&format!("m_{n}"), &e.ty)?
+            }
             ExprKind::Const(n) => format!("m_{n}"),
             ExprKind::Unary(op, x) => {
                 let c = self.expr(x)?;
@@ -643,7 +647,9 @@ impl<'a> FnEmitter<'a> {
                             let long = self.d.cast("long", &c);
                             self.d.cast(self.d.int(i)?, &format!("ws_wneg({long})"))
                         } else {
-                            format!("ws_wneg({c})")
+                            // an 8- or 16-bit operand promotes to int, whose negation of
+                            // MIN does not wrap back
+                            self.narrow(int, format!("ws_wneg({c})"))?
                         }
                     }
                 }
@@ -659,7 +665,7 @@ impl<'a> FnEmitter<'a> {
                     self.d.cast(&t, &c)
                 }
             }
-            ExprKind::Index(a, i) => format!("{}[{}]", self.expr(a)?, self.expr(i)?),
+            ExprKind::Index(a, i) => format!("{}[{}]", self.indexed(a)?, self.expr(i)?),
             ExprKind::Field(b, j) => format!("{}.f{j}", self.expr(b)?),
             ExprKind::Call { func, args, sink } => {
                 let mut cs = Vec::new();
@@ -722,11 +728,40 @@ impl<'a> FnEmitter<'a> {
         })
     }
 
+    /// `a` as the base of an index: an element of an array constant is read from its C array
+    /// in place
+    fn indexed(&mut self, a: &Expr) -> R<String> {
+        match &a.kind {
+            ExprKind::Const(n) => Ok(format!("m_{n}")),
+            ExprKind::Index(b, i) => Ok(format!("{}[{}]", self.indexed(b)?, self.expr(i)?)),
+            _ => self.expr(a),
+        }
+    }
+
+    /// The array value of `c`, an array constant's C array or an element of one, of type `t`
+    fn const_array(&mut self, c: &str, t: &Ty) -> R<String> {
+        let Some((et, n)) = t.array() else {
+            return Ok(c.to_string());
+        };
+        let parts = (0..n)
+            .map(|k| self.const_array(&format!("{c}[{k}]"), et))
+            .collect::<R<Vec<_>>>()?;
+        let ty = self.e.ty(t)?;
+        Ok(self.d.array_lit(&ty, &parts))
+    }
+
     fn binary(&mut self, op: BinOp, l: &Expr, r: &Expr, e: &Expr) -> R<String> {
         let int = e.ty.int();
         if matches!(op, BinOp::Shl | BinOp::Shr) {
             let i = int.ok_or("a shift of a non-integer")?;
             return self.shift(op == BinOp::Shr, i, l, r);
+        }
+        if op.is_cmp() {
+            // the preludes compare arrays of scalars, and C++ structs not at all
+            let aggregate = |t: &Ty| matches!(t, Ty::Array(..) | Ty::Tuple(_));
+            if matches!(&l.ty, Ty::Tuple(_)) || l.ty.array().is_some_and(|(e, _)| aggregate(e)) {
+                return Err(format!("unsupported comparison of {:?}", l.ty));
+            }
         }
         let (lc, rc) = (self.expr(l)?, self.expr(r)?);
         if op.is_cmp() && l.ty.array().is_some() {
