@@ -419,6 +419,12 @@ fn path_to<P: Spec>(levels: &[Vec<(P::St, usize)>], target: Target, (mut d, mut 
     }
 
     states.reverse();
+    path_through::<P>(target, states)
+}
+
+/// The path through `states`, each a successor of the one before, ending in a state that fails
+/// as `target` says, with the slot of each step
+pub fn path_through<P: Spec>(target: Target, states: Vec<P::St>) -> Result<Path<P::St>> {
     let mut slots = Vec::with_capacity(states.len().saturating_sub(1));
     for (j, w) in states.windows(2).enumerate() {
         slots.push(slot_between::<P>(&w[0], &w[1]).ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?);
