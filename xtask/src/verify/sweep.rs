@@ -158,7 +158,7 @@ pub fn judge(oracle: &Oracle, got: &Got, safety_only: bool) -> (String, String) 
 
 /// `verdict`, or `SOUND (TLC: ...)` when the run disagrees with TLC but reports the model's
 /// `soundResult`, a verdict TLC gets wrong, and its `summary` has the recorded counts, which
-/// are TLC's whatever the verdict. Such a row does not count as agreeing with TLC
+/// are TLC's whatever the verdict and must all be recorded. Such a row does not count as agreeing with TLC
 pub fn sound(
     m: &ManifestModel,
     got: &Got,
@@ -176,10 +176,14 @@ pub fn sound(
             m.cfg_path
         );
     }
-    let counted = match m.counts {
-        Some(c) => summary.and_then(|v| counts_of(v).ok()) == Some(c),
-        None => true,
+    // TLC's counts are what a SOUND row still agrees on, so it needs all of them
+    let Some(c) = m.counts else {
+        bail!(
+            "{}: a soundResult needs the manifest's distinctStates, totalStates and stateDepth",
+            m.cfg_path
+        );
     };
+    let counted = summary.and_then(|v| counts_of(v).ok()) == Some(c);
     Ok(match want.compare(got) {
         Agreement::Exact | Agreement::OutcomeOnly if verdict == "FAIL" && counted => {
             format!("SOUND (TLC: {expected})")

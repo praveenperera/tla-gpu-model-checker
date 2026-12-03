@@ -409,7 +409,8 @@ fn sweep_check_marks_sound_results() {
         r#"{"modules": [{"path": "specs/regress/S.tla", "models": [
             {"path": "specs/regress/Edges.cfg", "result": "success", "soundResult": "liveness failure: Prop", "distinctStates": 2, "totalStates": 5, "stateDepth": 2},
             {"path": "specs/regress/Fair.cfg", "result": "liveness failure: Prop", "soundResult": "success", "distinctStates": 4, "totalStates": 8, "stateDepth": 3},
-            {"path": "specs/regress/Bad.cfg", "result": "success", "soundResult": "fine"}
+            {"path": "specs/regress/Bad.cfg", "result": "success", "soundResult": "fine"},
+            {"path": "specs/regress/Uncounted.cfg", "result": "liveness failure: Prop", "soundResult": "success", "distinctStates": 4, "totalStates": 8}
         ]}]}"#,
     )
     .unwrap();
@@ -453,5 +454,12 @@ fn sweep_check_marks_sound_results() {
         verdict(&models[2], &violated, None)
             .unwrap_err()
             .contains("soundResult \"fine\" is not a verdict")
+    );
+    // a SOUND row agrees with TLC on its counts, so a soundResult without all three is an error
+    assert_eq!(models[3].counts, None);
+    assert!(
+        verdict(&models[3], &fair, Some(&summary(4, 8, 3)))
+            .unwrap_err()
+            .contains("Uncounted.cfg: a soundResult needs the manifest's distinctStates")
     );
 }
