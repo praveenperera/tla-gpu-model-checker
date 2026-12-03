@@ -83,6 +83,10 @@ const FIXTURE_LOGS: &[(&str, &str)] = &[
         "specs/regress/ChooseNoneTuple.cfg",
         "regress/choose_none_tuple-w1.log",
     ),
+    (
+        "specs/regress/IntBelowInitInv.cfg",
+        "regress/int_below_init_inv-w1.log",
+    ),
 ];
 
 /// Options for `cargo xtask verify traces`
@@ -249,7 +253,10 @@ fn has_safety_trace(root: &Path, cfg: &str) -> bool {
 /// The operator an action header names: TLC 1.8 and later print a split action with its
 /// constant arguments (`Send(p1,0)`), TLC 1.7 and warpspec the bare operator (`Send`)
 fn bare_action(header: &str) -> String {
-    header.split_once('(').map_or(header, |(op, _)| op).to_string()
+    header
+        .split_once('(')
+        .map_or(header, |(op, _)| op)
+        .to_string()
 }
 
 /// Parses the states of the counterexample a TLC log prints

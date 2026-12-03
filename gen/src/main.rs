@@ -44,9 +44,11 @@ struct Args {
     cfg: PathBuf,
     out: PathBuf,
     /// Bits for an integer whose type and constraints leave a side unbounded: 1 to 32, as
-    /// TLC's integers are 32-bit
-    #[arg(long, default_value_t = 5, value_parser = clap::value_parser!(u32).range(1..=32))]
-    int_bits: u32,
+    /// TLC's integers are 32-bit, 5 when not given. Given explicitly, it also gives an
+    /// integer typed only by Init's values that much room below them when Next may store
+    /// a value below them
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=32))]
+    int_bits: Option<u32>,
     /// Extra directories to look for EXTENDS modules in, before the built-in CommunityModules
     #[arg(long)]
     lib: Vec<PathBuf>,
@@ -75,6 +77,9 @@ struct Args {
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
 }
+
+/// The `--int-bits` an integer with an unbounded side gets when the flag is not given
+const DEFAULT_INT_BITS: u32 = 5;
 
 /// Modules TLC builds in, which are never read from source here
 const STANDARD: &[&str] = &[
@@ -1093,14 +1098,15 @@ impl<'a> Gen<'a> {
                 },
                 false,
             ) => {
+                // a bound guessed from Init's values gives way to any stated one
                 if let Some(x) = lo
-                    && l.is_none_or(|y| x > y || (x == y && from_constraint))
+                    && (lo_e.is_guess() || l.is_none_or(|y| x > y || (x == y && from_constraint)))
                 {
                     *l = Some(x);
                     *lo_e = edge.clone();
                 }
                 if let Some(x) = hi
-                    && h.is_none_or(|y| x < y || (x == y && from_constraint))
+                    && (hi_e.is_guess() || h.is_none_or(|y| x < y || (x == y && from_constraint)))
                 {
                     *h = Some(x);
                     *hi_e = edge;
@@ -1188,6 +1194,7 @@ fn compile_staged(
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
 ) -> Result<(Model, Report)> {
+    let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
     let name = args.spec.file_stem().unwrap().to_string_lossy().to_string();
     let mut modules = Vec::new();
     let mut uses = Uses::default();
@@ -1300,6 +1307,7 @@ fn compile_staged(
         abstract_vars: std::mem::take(&mut uses.abstract_vars),
         inst_scope,
         memo: Default::default(),
+        uses: Default::default(),
         layout: None,
         tmp: Default::default(),
         reads: Default::default(),
@@ -1464,7 +1472,7 @@ fn compile_staged(
                     .get(v)
                     .cloned()
                     .unwrap_or_default();
-                let t = Ty::infer(v, &vals, extra).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                let t = Ty::infer(v, &vals, extra, args.int_bits).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
                 notes.push(format!(
                     "{v}: type inferred from Init and widened from Next ({})",
                     describe(&t)
@@ -1533,12 +1541,12 @@ fn compile_staged(
     }
     for (n, t) in &mut types {
         if let Some(vals) = init_cvs.get(n) {
-            t.fit_init(args.int_bits, n, vals, &mut notes);
+            t.fit_init(int_bits, n, vals, &mut notes);
         }
-        t.close(args.int_bits, n, &mut notes).map_err(e)?;
+        t.close(int_bits, n, &mut notes).map_err(e)?;
         // after `close`, so the slack an open side gets still counts from the invariant's
         // bound rather than from past it
-        t.widen(args.int_bits, reach, &mut notes);
+        t.widen(int_bits, reach, &mut notes);
     }
     let type_lines: Vec<String> = types
         .iter()
@@ -2014,17 +2022,15 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
     Ok(())
 }
 
+/// The generator thread's stack. Staging recurses through several frames per nested operator
+/// call, so a RECURSIVE operator `stage::MAX_CALL_DEPTH` levels deep needs far more than the
+/// main thread's 8 MiB; the pages are only reserved until touched
+const GEN_STACK: usize = 1 << 30;
+
 fn main() -> Result<()> {
     color_eyre::install()?;
     let args = Args::parse();
-    let lowerings: Vec<(Dialect, &PathBuf)> = [
-        (Dialect::Msl, &args.emit_msl),
-        (Dialect::Cuda, &args.emit_cuda),
-        (Dialect::C, &args.emit_c),
-    ]
-    .into_iter()
-    .filter_map(|(d, p)| p.as_ref().map(|p| (d, p)))
-    .collect();
+    let lowerings = lowerings(&args);
     // a lowering writes its metadata beside its code
     let metas: Vec<PathBuf> = lowerings
         .iter()
@@ -2051,7 +2057,31 @@ fn main() -> Result<()> {
             "--gpu-eligibility lists one backend's blockers; pass one of --emit-msl, --emit-cuda and --emit-c"
         );
     }
-    let (model, report) = generate(&args)?;
+    let worker = std::thread::Builder::new()
+        .name("tla-gpu-gen".into())
+        .stack_size(GEN_STACK)
+        .spawn(move || run(&args))?;
+    match worker.join() {
+        Ok(r) => r,
+        Err(panic) => std::panic::resume_unwind(panic),
+    }
+}
+
+/// Each GPU lowering asked for, with the path its code goes to
+fn lowerings(args: &Args) -> Vec<(Dialect, &PathBuf)> {
+    [
+        (Dialect::Msl, &args.emit_msl),
+        (Dialect::Cuda, &args.emit_cuda),
+        (Dialect::C, &args.emit_c),
+    ]
+    .into_iter()
+    .filter_map(|(d, p)| p.as_ref().map(|p| (d, p)))
+    .collect()
+}
+
+fn run(args: &Args) -> Result<()> {
+    let lowerings = lowerings(args);
+    let (model, report) = generate(args)?;
     let src = emit::file(&model, &report);
     // past this size rustc takes many minutes or more; the usual cause is a set operation
     // over a runtime set that the prototype unrolls instead of lowering to a loop

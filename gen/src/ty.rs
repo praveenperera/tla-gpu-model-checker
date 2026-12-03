@@ -60,6 +60,17 @@ pub enum Edge {
     Encoding,
     /// A CONSTRAINT: a state past it is generated but not explored
     Constraint,
+    /// A bound taken from Init's values for a leaf no invariant types: crossing it stops the
+    /// run as an overflow, as `Encoding` does, but a successor staged to store a value of
+    /// another kind files that value under `leaf` (`stage::WIDEN`), and the next round types
+    /// the leaf again from it (see `Ty::infer`). With `reopen`, which an explicit `--int-bits`
+    /// sets, a value staged to fall below the lower bound is filed the same way; it is off by
+    /// default because interval analysis cannot see guards such as `t & d = d` that keep a
+    /// difference in range, and widening every such leaf would cost bits and error checks
+    Inferred { leaf: Rc<str>, reopen: bool },
+    /// The `--int-bits` room `Ty::infer` gives each side of Init's values for a leaf Next steps
+    /// below them: crossing it stops the run as an overflow
+    Slack,
     /// A conjunct of an INVARIANT, a TypeOK set or an inequality, so every explored state is
     /// inside it. A successor past it violates that invariant, which TLC reports, so the
     /// encoding is widened past it to what one step of Next reaches (see `widen`). The string
@@ -70,6 +81,12 @@ pub enum Edge {
 impl Edge {
     pub fn is_constraint(&self) -> bool {
         matches!(self, Edge::Constraint)
+    }
+
+    /// Whether the bound is only a guess from Init's values, which any CONSTRAINT or invariant
+    /// bound replaces, looser or not
+    pub fn is_guess(&self) -> bool {
+        matches!(self, Edge::Inferred { .. } | Edge::Slack)
     }
 }
 
@@ -509,8 +526,16 @@ impl Ty {
     /// A type for a variable TypeOK does not describe, from the constants Init gives it.
     /// Finite universes are tagged with their path and grow by `extra`, the values later
     /// generation rounds found Next storing; an integer starts at its least initial value
-    /// with no upper bound, so `close` adds slack and the overflow check guards the rest
-    pub fn infer(path: &str, vals: &[CV], extra: &BTreeMap<String, BTreeSet<CV>>) -> R<Ty> {
+    /// with no upper bound, so `close` adds slack and the overflow check guards the rest.
+    /// With `slack`, the `--int-bits` given explicitly, an integer Next steps below that start
+    /// gets `slack` bits of room below it as well; one Next also gives values of other kinds
+    /// becomes an enum of all of them
+    pub fn infer(
+        path: &str,
+        vals: &[CV],
+        extra: &BTreeMap<String, BTreeSet<CV>>,
+        slack: Option<u32>,
+    ) -> R<Ty> {
         let more = |t: &str| {
             extra
                 .get(t)
@@ -530,8 +555,28 @@ impl Ty {
         };
         Ok(match first {
             CV::Int(_) if vals.iter().all(|v| matches!(v, CV::Int(_))) => {
+                let stored = more(path);
+                if stored.iter().any(|v| !matches!(v, CV::Int(_))) {
+                    // Next stores values of other kinds too, such as a string standing for
+                    // no value: an enum of every value, which widens like any other
+                    return Ok(atoms(path, vals.to_vec()));
+                }
+                let ints = || vals.iter().map(|v| v.as_int().unwrap());
                 // a counter that starts above zero may count back down to it
-                Ty::Int { lo: vals.iter().map(|v| v.as_int().unwrap()).min().map(|m| m.min(0)), hi: None, lo_e: Edge::Encoding, hi_e: Edge::Encoding }
+                let m = ints().min().unwrap().min(0);
+                if let Some(slack) = slack
+                    && stored.iter().any(|v| v.as_int().is_ok_and(|x| x < m))
+                {
+                    // Next steps below it too: `slack` bits each side of it, past the
+                    // greatest initial value as `fit_init` would place an open bound
+                    let span = (1i64 << slack) - 1;
+                    let top = ints().max().unwrap().max(m);
+                    let hi = if top > m + span { top + span } else { m + span };
+                    Ty::Int { lo: Some(m - span), hi: Some(hi), lo_e: Edge::Slack, hi_e: Edge::Slack }
+                } else {
+                    let e = Edge::Inferred { leaf: path.into(), reopen: slack.is_some() };
+                    Ty::Int { lo: Some(m), hi: None, lo_e: e.clone(), hi_e: e }
+                }
             }
             CV::Bool(_) if vals.iter().all(|v| matches!(v, CV::Bool(_))) => Ty::Bool,
             CV::Set(_) if vals.iter().all(|v| matches!(v, CV::Set(_))) => {
@@ -545,7 +590,7 @@ impl Ty {
                 let mut out = Vec::new();
                 for (i, (n, _)) in fs.iter().enumerate() {
                     let col: Vec<CV> = vals.iter().map(|v| if let CV::Rec(g) = v { g[i].1.clone() } else { unreachable!() }).collect();
-                    out.push((n.clone(), Ty::infer(&format!("{path}.{n}"), &col, extra)?));
+                    out.push((n.clone(), Ty::infer(&format!("{path}.{n}"), &col, extra, slack)?));
                 }
                 Ty::Rec(out)
             }
@@ -558,13 +603,16 @@ impl Ty {
             {
                 let t = format!("{path}[_]");
                 let elems: Vec<CV> = vals.iter().flat_map(|v| if let CV::Tup(x) = v { x.clone() } else { unreachable!() }).collect();
-                // with no element in Init, the records Next stores type the elements, as a
-                // record in Init would; other values widen an enum of exactly those values
+                // with no element in Init, the records or sets Next stores type the
+                // elements, as one in Init would, so a set with a runtime member, as
+                // `[q EXCEPT ![1] = @ \cup {x}]` stores, widens its members' universe; other
+                // values widen an enum of exactly those values
                 let stored = more(&t);
+                let sets = !stored.is_empty() && stored.iter().all(|v| matches!(v, CV::Set(_)));
                 let elem = if !elems.is_empty() {
-                    Ty::infer(&t, &elems, extra)?
-                } else if stored.iter().any(|v| matches!(v, CV::Rec(_))) {
-                    Ty::infer(&t, &stored, extra)?
+                    Ty::infer(&t, &elems, extra, slack)?
+                } else if sets || stored.iter().any(|v| matches!(v, CV::Rec(_))) {
+                    Ty::infer(&t, &stored, extra, slack)?
                 } else {
                     atoms(&t, vec![])
                 };
@@ -582,7 +630,7 @@ impl Ty {
                     return Err(format!("{path}: Init gives an empty function or sequence; give it a TypeOK conjunct"));
                 }
                 let col: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
-                let t = Ty::infer(&format!("{path}[_]"), &col, extra)?;
+                let t = Ty::infer(&format!("{path}[_]"), &col, extra, slack)?;
                 Ty::Fun(dom.into_iter().map(|k| (k, t.clone())).collect())
             }
             CV::Sym(_) => return Err(format!("{path}: Init gives it a set with no finite listing")),
@@ -746,6 +794,18 @@ impl Ty {
                     *hi = Some(max);
                 }
                 let span = (1i64 << slack) - 1;
+                // a stated lower bound that replaced the one guessed from Init leaves the
+                // open upper side its room past Init's values, not past the stated bound
+                let guess = min.min(0);
+                if let (Some(l), None, true) = (*lo, *hi, hi_e.is_guess())
+                    && l < guess
+                {
+                    *hi = Some(if max > guess + span {
+                        max + span
+                    } else {
+                        guess + span
+                    });
+                }
                 let (dlo, dhi) = match (*lo, *hi) {
                     (Some(_), Some(_)) => return,
                     (Some(l), None) => (l, l + span),

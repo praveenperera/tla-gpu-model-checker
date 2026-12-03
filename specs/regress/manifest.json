@@ -1438,11 +1438,186 @@
       ]
     },
     {
+      "path": "specs/regress/CrossTypeEq.tla",
+      "models": [
+        {
+          "path": "specs/regress/CrossTypeEq.cfg",
+          "result": "success",
+          "distinctStates": 7,
+          "totalStates": 9,
+          "stateDepth": 5
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/CrossTypeErr.tla",
+      "models": [
+        {
+          "path": "specs/regress/CrossTypeErrNext.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/CrossTypeErrInv.cfg",
+          "result": "evaluation error: InvTup"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SelectSeqRuntime.tla",
+      "models": [
+        {
+          "path": "specs/regress/SelectSeqRuntime.cfg",
+          "result": "success",
+          "distinctStates": 35,
+          "totalStates": 71,
+          "stateDepth": 7
+        }
+      ]
+    },
+    {
       "path": "specs/regress/TraceActionNames.tla",
       "models": [
         {
           "path": "specs/regress/TraceActionNames.cfg",
           "result": "safety failure: Safe"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/MixedKindLeaf.tla",
+      "models": [
+        {
+          "path": "specs/regress/MixedKindLeaf.cfg",
+          "result": "success",
+          "distinctStates": 68,
+          "totalStates": 409,
+          "stateDepth": 5
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/EmptyEnumCup.tla",
+      "models": [
+        {
+          "path": "specs/regress/EmptyEnumCup.cfg",
+          "result": "success",
+          "distinctStates": 1050,
+          "totalStates": 10651,
+          "stateDepth": 12
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/DeepRecursion.tla",
+      "models": [
+        {
+          "path": "specs/regress/DeepRecursion.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/IntBelowInit.tla",
+      "models": [
+        {
+          "path": "specs/regress/IntBelowInit.cfg",
+          "result": "success",
+          "distinctStates": 35,
+          "totalStates": 99,
+          "stateDepth": 8
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/IntBelowInitInv.tla",
+      "models": [
+        {
+          "path": "specs/regress/IntBelowInitInv.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/StaticMemo.tla",
+      "models": [
+        {
+          "path": "specs/regress/StaticMemo.cfg",
+          "result": "success",
+          "distinctStates": 5,
+          "totalStates": 21,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/IntUnbounded.tla",
+      "models": [
+        {
+          "path": "specs/regress/IntUnbounded.cfg",
+          "result": "success",
+          "distinctStates": 420,
+          "totalStates": 800,
+          "stateDepth": 40
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/CrossTypeEnumErr.tla",
+      "models": [
+        {
+          "path": "specs/regress/CrossTypeEnumErr.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/CrossTypeShortCircuit.tla",
+      "models": [
+        {
+          "path": "specs/regress/CrossTypeShortCircuit.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SelectSeqAbsent.tla",
+      "models": [
+        {
+          "path": "specs/regress/SelectSeqAbsent.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/CupModelOrSet.tla",
+      "models": [
+        {
+          "path": "specs/regress/CupModelOrSet.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 4,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/IntStatedLow.tla",
+      "models": [
+        {
+          "path": "specs/regress/IntStatedLow.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
         }
       ]
     }
