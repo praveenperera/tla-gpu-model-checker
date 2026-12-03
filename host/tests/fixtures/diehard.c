@@ -47,7 +47,7 @@ static uint32_t successors(void *ctx, const uint64_t *s, ws_emit_successor emit,
         uint64_t t = step(s, k);
         emit(user, WS_SUCC_KEPT, &t);
     }
-    return SLOTS;
+    return 0;
 }
 
 static uint32_t traced_successors(void *ctx, const uint64_t *s, ws_emit_traced emit, void *user) {

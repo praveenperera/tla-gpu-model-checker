@@ -257,7 +257,9 @@ pub fn split_command(text: &std::ffi::OsStr) -> Option<Vec<OsString>> {
         return None;
     }
     if Path::new(s).is_file() {
-        return Some(vec![s.into()]);
+        // a relative path would be looked up on PATH when it runs
+        let path = std::path::absolute(s).unwrap_or_else(|_| PathBuf::from(s));
+        return Some(vec![path.into_os_string()]);
     }
     let mut parts = Vec::new();
     let mut word = String::new();
@@ -478,9 +480,20 @@ impl Discovery<'_> {
             });
         }
 
-        let installed = install_zig(release, self.cache_root, self.fetch)
-            .map(|dir| zig(zig_exe(&dir), Origin::ZigInstalled));
-        match installed.and_then(|cc| probe(&cc, scratch.path()).map(|()| cc)) {
+        let installed = (|| {
+            // one install per cache at a time, held until the new Zig passes its probe, so a
+            // concurrent discovery never moves a copy another is about to probe
+            let _lock = lock_toolchains(self.cache_root)?;
+            // a discovery that held the lock before this one may have installed it already
+            let cached = zig(zig_exe(&dir), Origin::ZigCached);
+            if cached.program.is_file() && probe(&cached, scratch.path()).is_ok() {
+                return Ok(cached);
+            }
+            let cc = install_zig(release, self.cache_root, self.fetch)
+                .map(|dir| zig(zig_exe(&dir), Origin::ZigInstalled))?;
+            probe(&cc, scratch.path()).map(|()| cc)
+        })();
+        match installed {
             Ok(cc) => Ok(cc),
             Err(why) => {
                 tried.push((format!("Zig {ZIG_VERSION} download"), why));
@@ -493,7 +506,22 @@ impl Discovery<'_> {
     }
 }
 
-/// Builds a one-function shared library with `cc`
+/// Holds the lock on `<cache>/toolchains` until dropped, waiting for another holder
+fn lock_toolchains(cache_root: &Path) -> Result<std::fs::File, String> {
+    let dir = cache_root.join("toolchains");
+    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    let path = dir.join("install.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
 /// Builds a one-function shared library with `cc`, then loads it and calls the function, so
 /// a compiler that targets another architecture or writes something else is passed over
 fn probe(cc: &CCompiler, dir: &Path) -> Result<(), String> {
@@ -503,7 +531,9 @@ fn probe(cc: &CCompiler, dir: &Path) -> Result<(), String> {
     let src = dir.join("probe.c");
     std::fs::write(
         &src,
-        "#if defined(_WIN32)\n__declspec(dllexport)\n#endif\nint warpspec_probe(int x) { return x + 1; }\n",
+        // exported as model_abi.h's WS_EXPORT exports the entry point, so flags such as
+        // -fvisibility=hidden that a model builds with do not fail the probe
+        "#if defined(_WIN32)\n__declspec(dllexport)\n#else\n__attribute__((visibility(\"default\")))\n#endif\nint warpspec_probe(int x) { return x + 1; }\n",
     )
     .map_err(|e| format!("write {}: {e}", src.display()))?;
     let out = dir.join(shared_library_name(&format!(
@@ -839,8 +869,22 @@ mod tests {
         std::fs::write(&spaced, "").unwrap();
         assert_eq!(
             split_command(spaced.as_os_str()),
-            Some(vec![spaced.into_os_string()])
+            Some(vec![spaced.clone().into_os_string()])
         );
+        // a relative one comes back absolute, since PATH would be searched for it
+        #[cfg(unix)]
+        {
+            let cwd = std::env::current_dir().unwrap();
+            let rel: PathBuf = cwd
+                .components()
+                .skip(1)
+                .map(|_| Path::new(".."))
+                .collect::<PathBuf>()
+                .join(spaced.strip_prefix("/").unwrap());
+            let got = split_command(rel.as_os_str()).unwrap();
+            assert!(Path::new(&got[0]).is_absolute(), "{got:?}");
+            assert!(Path::new(&got[0]).is_file(), "{got:?}");
+        }
     }
 
     #[cfg(unix)]
@@ -906,6 +950,13 @@ mod tests {
         };
         let err = find(&junk, &mut ask).unwrap_err();
         assert!(err.tried[0].1.contains("cannot load"), "{err}");
+
+        // hidden visibility, as a model may build with, still exports the probe
+        let hidden = Env {
+            cc_override: Some(vec![real_cc().into(), "-fvisibility=hidden".into()]),
+            ..env.clone()
+        };
+        find(&hidden, &mut ask).unwrap();
 
         // with no C compiler, zig on PATH runs as `zig cc`
         std::fs::remove_file(&gcc).unwrap();

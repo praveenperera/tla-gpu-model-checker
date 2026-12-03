@@ -15,7 +15,9 @@
 //! the words past `words` zero; the model's callbacks see and write only its own `words`
 //!
 //! Every callback may be called from many threads at once with the same `ctx`, and must not
-//! keep a pointer the runner passes it past the call. The runner never calls into the model
+//! keep a pointer the runner passes it past the call. Within one call, the model calls the
+//! `emit` function or the visitor it was handed from one thread at a time, and every state
+//! it emits is 8-byte aligned and not null. The runner never calls into the model
 //! from inside an `emit` callback: it buffers what `successors` and `traced_successors` emit
 //! and acts on it once they return, so a model may hold a lock across those calls
 //!
@@ -152,7 +154,8 @@ pub struct ModelAbiMeta {
     /// The cfg's CHECK_DEADLOCK
     pub check_deadlock: bool,
     /// Whether the model reduces by SYMMETRY, through `canonicalize` or `fingerprint` or by
-    /// emitting orbit representatives; describes the model, and the runner does not read it
+    /// emitting orbit representatives. The runner refuses liveness checks with it, since a
+    /// cycle through symmetric states need not be a cycle of any behavior
     pub has_symmetry: bool,
     /// Whether the model fingerprints a VIEW through `fingerprint`; describes the model, and
     /// the runner does not read it
@@ -206,8 +209,8 @@ pub struct ModelVTable {
     pub ctx: *mut c_void,
     /// Emits Init's states that satisfy the CONSTRAINT
     pub init: Option<unsafe extern "C" fn(ctx: *mut c_void, emit: EmitState, user: *mut c_void) -> u32>,
-    /// Emits one event per successor of `state` Next generates, and returns how many it
-    /// generated (0 is a deadlock)
+    /// Emits one event per successor of `state` Next generates, so a state with no events is
+    /// a deadlock; returns 0
     pub successors: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, emit: EmitSuccessor, user: *mut c_void) -> u32>,
     /// Emits each successor of `state` the CONSTRAINT keeps with its slot, in the order
     /// `successors` emits them
@@ -448,10 +451,16 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>) -> Res
         live,
     }));
 
-    let mut init = InitSink { words: m.words, states: Vec::new() };
+    // the generator refuses these too
+    ensure!(!(m.has_symmetry && !meta.live.checks.is_empty()), "temporal PROPERTIES under SYMMETRY are not supported (the quotient graph's cycles are not behaviors)");
+
+    let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };
     // SAFETY: the ABI's init contract; `init` outlives the call
     let status = unsafe { init_fn(vt.ctx, init_tramp, (&raw mut init).cast()) };
     ensure!(status == 0, "init failed with status {status}");
+    if let Some(why) = init.bad {
+        bail!("init emitted {why}");
+    }
     Ok(Loaded {
         ctx: vt.ctx,
         words: m.words,
@@ -528,13 +537,30 @@ unsafe fn parse_live(t: &LivenessTables) -> Result<LiveMeta> {
 struct InitSink {
     words: usize,
     states: Vec<u64>,
+    /// The first emit that broke the contract
+    bad: Option<String>,
+}
+
+/// Why `state` cannot be read as a state, if it cannot
+fn bad_state(state: *const u64) -> Option<&'static str> {
+    if state.is_null() {
+        Some("a null state")
+    } else if !state.is_aligned() {
+        Some("a misaligned state")
+    } else {
+        None
+    }
 }
 
 unsafe extern "C" fn init_tramp(user: *mut c_void, state: *const u64) {
-    // SAFETY: `user` is the `InitSink` `parse` passed, and `state` holds `words` words
+    // SAFETY: `user` is the `InitSink` `parse` passed
     let sink = unsafe { &mut *user.cast::<InitSink>() };
-    if !state.is_null() {
-        sink.states.extend_from_slice(unsafe { std::slice::from_raw_parts(state, sink.words) });
+    match bad_state(state) {
+        Some(why) => {
+            sink.bad.get_or_insert_with(|| why.to_string());
+        }
+        // SAFETY: the ABI's emit contract: `state` holds `words` words
+        None => sink.states.extend_from_slice(unsafe { std::slice::from_raw_parts(state, sink.words) }),
     }
 }
 
@@ -590,8 +616,8 @@ impl Events {
     /// # Safety
     /// A non-null `state` must point at `words` readable words
     unsafe fn push(&mut self, tag: u32, state: *const u64, what: &str) {
-        if state.is_null() {
-            self.bad.get_or_insert_with(|| format!("{what} with a null state"));
+        if let Some(why) = bad_state(state) {
+            self.bad.get_or_insert_with(|| format!("{what} with {why}"));
             return;
         }
         self.tags.push(tag);
@@ -716,10 +742,15 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         let l = model::<W>();
         let mut e = Events::take(l.words);
         // SAFETY: the ABI's successors contract; `e` outlives the call
-        let n = unsafe { (l.successors)(l.ctx, s.as_ptr(), successor_emit, (&raw mut e).cast()) };
+        let status = unsafe { (l.successors)(l.ctx, s.as_ptr(), successor_emit, (&raw mut e).cast()) };
+        if status != 0 {
+            fault(l, format_args!("successors failed with status {status}"));
+        }
         if let Some(why) = e.bad.take() {
             fault(l, why);
         }
+        // the events are the count, so a deadlock and the generated total cannot disagree
+        let n = u32::try_from(e.tags.len()).unwrap_or_else(|_| fault(l, "a state with more than 2^32 successors"));
         let mut t = [0u64; W];
         let mut words = e.states.chunks_exact(l.words);
         for &kind in &e.tags {
@@ -912,6 +943,9 @@ mod tests {
     /// which a model holding a lock across `successors` would deadlock on
     static REENTERED: AtomicBool = AtomicBool::new(false);
 
+    /// Whether a generated model returned a successor count other than its sink's events
+    static MISCOUNTED: AtomicBool = AtomicBool::new(false);
+
     /// Notes a call into the model; one made while it is emitting is a reentry
     fn enter() {
         if EMITTING.get() {
@@ -933,6 +967,7 @@ mod tests {
         emit: EmitSuccessor,
         user: *mut c_void,
         pending: bool,
+        events: usize,
     }
 
     impl Fwd {
@@ -947,6 +982,7 @@ mod tests {
         fn generated(&mut self) {
             self.flush();
             self.pending = true;
+            self.events += 1;
         }
 
         fn emit(&mut self, s: &St) {
@@ -974,10 +1010,14 @@ mod tests {
 
         unsafe extern "C" fn successors(_: *mut c_void, s: *const u64, emit: EmitSuccessor, user: *mut c_void) -> u32 {
             emitting(|| {
-                let mut f = Fwd { emit, user, pending: false };
+                let mut f = Fwd { emit, user, pending: false, events: 0 };
                 let n = P::successors(&Self::state(s), false, &mut f);
                 f.flush();
-                n
+                // the ABI counts a state's events in place of this count
+                if n as usize != f.events {
+                    MISCOUNTED.store(true, Ordering::Relaxed);
+                }
+                0
             })
         }
 
@@ -1181,6 +1221,7 @@ mod tests {
         }
         assert!(!want.starts_with("error"), "{name}: {want}");
         assert!(!REENTERED.load(Ordering::Relaxed), "{name}: the runner called the model from inside its emit callback");
+        assert!(!MISCOUNTED.load(Ordering::Relaxed), "{name}: a successor count differed from the events");
     }
 
     #[test]
@@ -1229,9 +1270,17 @@ mod tests {
         refuse(&|_, m| m.words = 0, "a state of 0 words");
         refuse(&|_, m| m.words = MAX_WORDS + 1, "a state of 65 words");
         refuse(&|v, _| v.successors = None, "no successors callback");
+        refuse(&|v, _| v.init = Some(null_init), "init emitted a null state");
+        refuse(&|v, _| v.init = Some(misaligned_init), "init emitted a misaligned state");
         refuse(&|_, m| m.var_names = std::ptr::null(), "var_names: null pointer");
         refuse(&|_, m| m.name = StrRef { ptr: b"\xff".as_ptr(), len: 1 }, "name is not UTF-8");
         assert!(unsafe { install(std::ptr::null(), None) }.is_err());
+
+        // a liveness check of a symmetry-reduced graph could pass on a cycle no behavior has
+        let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();
+        unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
+        let err = unsafe { install(vt, None) }.unwrap_err();
+        assert!(format!("{err:#}").contains("under SYMMETRY are not supported"), "{err:#}");
     }
 
     unsafe extern "C" fn zero_fingerprint(_: *mut c_void, _: *const u64) -> u64 {
@@ -1244,7 +1293,22 @@ mod tests {
 
     unsafe extern "C" fn undefined_event(_: *mut c_void, _: *const u64, emit: EmitSuccessor, user: *mut c_void) -> u32 {
         unsafe { emit(user, 7, std::ptr::null()) };
-        1
+        0
+    }
+
+    unsafe extern "C" fn failing_successors(_: *mut c_void, _: *const u64, _: EmitSuccessor, _: *mut c_void) -> u32 {
+        3
+    }
+
+    unsafe extern "C" fn null_init(_: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
+        unsafe { emit(user, std::ptr::null()) };
+        0
+    }
+
+    unsafe extern "C" fn misaligned_init(_: *mut c_void, emit: EmitState, user: *mut c_void) -> u32 {
+        let words = [0u64; 2];
+        unsafe { emit(user, words.as_ptr().cast::<u8>().add(1).cast()) };
+        0
     }
 
     /// A sink for a call whose events do not matter
@@ -1298,6 +1362,12 @@ mod tests {
             D::successors(&D::init()[0], false, &mut Ignore);
         });
         assert!(msg.contains("successor event 7"), "{msg}");
+
+        with(&|v| v.successors = Some(failing_successors));
+        let msg = panic_of(|| {
+            D::successors(&D::init()[0], false, &mut Ignore);
+        });
+        assert!(msg.contains("successors failed with status 3"), "{msg}");
 
         // a model installed after a driver chose a narrower width is never handed its states
         type Wide = generated::trace_values::Params;

@@ -3,7 +3,10 @@
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
  * threads at once with the same `ctx`, and must not keep a pointer it is passed past the call.
- * The runner never calls back into the model from inside an emit callback
+ * Within one call the model calls the emit function or visitor it was handed from one thread
+ * at a time, and every state it emits is 8-byte aligned and not NULL. The runner never calls
+ * back into the model from inside an emit callback. A library with liveness checks must not
+ * set has_symmetry
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -122,6 +125,7 @@ typedef struct {
     const ws_model_meta *meta;
     void *ctx;
     uint32_t (*init)(void *ctx, ws_emit_state emit, void *user);
+    /* one event per successor Next generates (none is a deadlock); returns 0 */
     uint32_t (*successors)(void *ctx, const uint64_t *state, ws_emit_successor emit, void *user);
     uint32_t (*traced_successors)(void *ctx, const uint64_t *state, ws_emit_traced emit, void *user);
     uint32_t (*invariants_hold)(void *ctx, const uint64_t *state);
