@@ -209,6 +209,15 @@ impl Types {
         if let Some(k) = self.seen.iter().position(|x| x == t) {
             return Ok(format!("{prefix}{k}"));
         }
+        // C has no object of type void, so no array element or tuple field can be a unit
+        let parts: &[Ty] = match t {
+            Ty::Array(e, _) => std::slice::from_ref(e),
+            Ty::Tuple(ts) => ts,
+            _ => &[],
+        };
+        if parts.contains(&Ty::Unit) {
+            return Err(format!("an aggregate of unit values, {t:?}"));
+        }
         // the parts' types are defined first
         let mut def = String::new();
         match t {
@@ -1360,5 +1369,28 @@ fn narrow(i: Int, code: String) -> String {
         format!("(({}){code})", int_name(i))
     } else {
         code
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// C has no void objects, so an array or tuple of units is refused instead of emitted
+    #[test]
+    fn aggregates_of_units_are_refused() {
+        let unit = Box::new(Ty::Unit);
+        for t in [
+            Ty::Array(unit.clone(), 0),
+            Ty::Array(unit, 2),
+            Ty::Tuple(vec![Ty::Int(Int::U8), Ty::Unit]),
+        ] {
+            let err = Types::default().name(&t).expect_err("refused");
+            assert!(err.contains("unit values"), "{err}");
+        }
+        assert_eq!(
+            Types::default().name(&Ty::Array(Box::new(Ty::Int(Int::U8)), 0)),
+            Ok("ws_a0".to_string())
+        );
     }
 }

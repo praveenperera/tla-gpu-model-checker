@@ -128,6 +128,16 @@ impl ModelFiles {
         }
     }
 
+    /// Whether the C lowering and its description are here and are the pair hashed as
+    /// `lowered`: a pair replaced or mixed with another lowering's (a safety-only `model.c`
+    /// beside a description with liveness checks, say) never stands in for it
+    pub fn holds(&self, lowered: &str) -> bool {
+        self.c.is_file()
+            && self.description.is_file()
+            && crate::generator::lowering_hash(&self.c, &self.description)
+                .is_ok_and(|h| h == lowered)
+    }
+
     /// The directory of the lowering, where the JIT's verification and the C library go
     pub fn lowering_dir(&self) -> &Path {
         self.c

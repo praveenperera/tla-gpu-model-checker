@@ -4433,13 +4433,13 @@ fn zero_rustc_backends_cache_their_model() {
     );
 }
 
-/// The JIT takes the liveness pass's tables from the generated model, not from the cached
-/// description beside it: a description whose checks were dropped (edited, or written by
-/// another generator) stops the check instead of passing a property it never checked
+/// A cached C lowering is used only as the pair the generator hashed: a description whose
+/// checks were dropped, or a safety-only `model.c` beside a description with liveness checks,
+/// is lowered again rather than passing a property nothing checked
 #[test]
-fn a_cached_description_cannot_drop_a_liveness_check() {
+fn a_cached_lowering_cannot_drop_a_liveness_check() {
     let cache = tempfile::tempdir().expect("temp dir");
-    let check = || {
+    let check = |backend: &str, flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
             .args([
                 "check",
@@ -4447,10 +4447,11 @@ fn a_cached_description_cannot_drop_a_liveness_check() {
                 "specs/regress/LiveCounterStaysLow.cfg",
                 "--cpu",
                 "--cpu-backend",
-                "jit",
+                backend,
                 "--json",
-                "--cache-dir",
             ])
+            .args(flags)
+            .arg("--cache-dir")
             .arg(cache.path())
             .env("WARPSPEC_GEN", generator())
             .env_remove("WARPSPEC_CACHE_DIR")
@@ -4459,39 +4460,61 @@ fn a_cached_description_cannot_drop_a_liveness_check() {
             .output()
             .expect("run warpspec")
     };
-    let first = check();
-    assert_eq!(first.status.code(), Some(13), "{}", stdout(&first));
-    // models/<key>/zero/<lowering>/model.json
-    let descs: Vec<PathBuf> = std::fs::read_dir(cache.path().join("models"))
-        .expect("the cache's models")
-        .filter_map(|m| std::fs::read_dir(m.ok()?.path().join("zero")).ok())
-        .flatten()
-        .filter_map(|l| Some(l.ok()?.path().join("model.json")))
-        .filter(|d| d.is_file())
-        .collect();
-    let mut edited = 0;
-    for desc in descs {
-        let text = std::fs::read_to_string(&desc).expect("read the description");
-        let mut d: Value = serde_json::from_str(&text).expect("a description");
-        let checks = &mut d["liveness"]["lowered"]["checks"];
-        assert!(
-            checks.as_array().is_some_and(|c| !c.is_empty()),
-            "StaysLow's check in {}: {d}",
-            desc.display()
-        );
-        *checks = Value::Array(Vec::new());
-        std::fs::write(&desc, d.to_string()).expect("edit the description");
-        edited += 1;
+    // models/<key>/zero/<lowering>/, each with its model.c and model.json
+    let lowerings = || -> Vec<PathBuf> {
+        std::fs::read_dir(cache.path().join("models"))
+            .expect("the cache's models")
+            .filter_map(|m| std::fs::read_dir(m.ok()?.path().join("zero")).ok())
+            .flatten()
+            .filter_map(|l| Some(l.ok()?.path()))
+            .filter(|d| d.join("model.json").is_file())
+            .collect()
+    };
+    let checks = |dir: &Path| -> usize {
+        let d: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("model.json")).expect("read the description"),
+        )
+        .expect("a description");
+        d["liveness"]["lowered"]["checks"]
+            .as_array()
+            .map_or(0, Vec::len)
+    };
+    let violated = |out: &Output, what: &str| {
+        let v = json(out);
+        assert_eq!(out.status.code(), Some(13), "{what}: {v}");
+        assert_eq!(v["result"], "violation", "{what}: {v}");
+        assert!(!v["lasso_trace"].is_null(), "{what}: {v}");
+    };
+
+    violated(&check("jit", &[]), "cold");
+    let live = match &lowerings()[..] {
+        [one] => one.clone(),
+        all => panic!("one lowering: {all:?}"),
+    };
+    assert_eq!(checks(&live), 1, "StaysLow's check");
+
+    // the description's checks dropped
+    let desc = live.join("model.json");
+    let mut d: Value =
+        serde_json::from_str(&std::fs::read_to_string(&desc).expect("read")).expect("json");
+    d["liveness"]["lowered"]["checks"] = Value::Array(Vec::new());
+    std::fs::write(&desc, d.to_string()).expect("edit the description");
+    for backend in ["jit", "c"] {
+        violated(&check(backend, &[]), &format!("{backend}, checks dropped"));
+        assert_eq!(checks(&live), 1, "{backend}: lowered again");
     }
-    assert_eq!(edited, 1, "one cached description");
-    let second = check();
-    let v = json(&second);
-    assert_ne!(second.status.code(), Some(0), "{v}");
-    assert_ne!(v["result"], "ok", "{v}");
-    assert!(
-        v.to_string().contains("disagree"),
-        "says the tables disagree: {v}"
-    );
+
+    // the C of the same spec's safety-only model beside the description with its check
+    let out = check("c", &["--skip-liveness"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let safety = lowerings()
+        .into_iter()
+        .find(|l| checks(l) == 0)
+        .expect("the safety-only lowering");
+    std::fs::copy(safety.join("model.c"), live.join("model.c")).expect("swap the C");
+    for backend in ["c", "jit"] {
+        violated(&check(backend, &[]), &format!("{backend}, safety-only C"));
+    }
 }
 
 /// A model wider than the 64 words the model ABI's drivers take goes to the rustc runner
