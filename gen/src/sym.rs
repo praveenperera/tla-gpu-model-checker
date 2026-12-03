@@ -1,9 +1,9 @@
 //! SYMMETRY: the cfg's permutations of model values, closed into the group they generate
-//! as TLC does (`tlc2/value/impl/MVPerms.java`, `permutationSubgroup`), and lowered to one
-//! word-to-word map per group element over the packed layout. `fingerprint` hashes the
-//! least of a state and its images, which is constant on each orbit, so the distinct
-//! states found are the orbits TLC's least-value representative finds, whatever order
-//! either side compares in
+//! as TLC does (`tlc2/value/impl/MVPerms.java`, `permutationSubgroup`), and lowered per
+//! group element to masked shifts and table lookups over the packed layout. `fingerprint`
+//! hashes the least of a state and its images, which is constant on each orbit, so the
+//! distinct states found are the orbits TLC's least-value representative finds, whatever
+//! order either side compares in
 
 use crate::cv::{CV, R, Sym, Univ};
 use crate::ty::{Edge, Lay, Layout, Pos, Ty};
