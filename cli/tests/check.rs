@@ -1853,6 +1853,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ("SymVariant", (16, 30, 6)),
         ("SymAcross", (24, 93, 2)),
         ("SymZeroWidth", (2, 3, 2)),
+        ("SymShapes", (131, 17031, 3)),
     ] {
         for backend in ["jit", "c", "rustc"] {
             let o = run(&[
@@ -1948,6 +1949,20 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         }
         assert_eq!(sym.status.code(), concrete.status.code(), "{cfg}: {vc}");
     }
+
+    // InvA and InitA hold on x = a, the state of its orbit TLC keeps, and fail on x = b, which
+    // only the search over every state meets: that search reports Live alone, as TLC does
+    let mixed = check("SymMixed", "SymMixed");
+    let v = json(&mixed);
+    assert_eq!(mixed.status.code(), Some(13), "{v}");
+    assert_eq!(v["violation"]["property"], "Live", "{v}");
+    let lasso = &v["lasso_trace"];
+    assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
+    assert_eq!(lasso["cycle"][0]["vars"]["x"], "a", "{v}");
+    assert_eq!(
+        lasso["back_to"],
+        serde_json::json!({"state": 1, "action": "Stuttering"})
+    );
 
     // SymTwist's cycle goes through both states of an orbit before it closes
     let v = json(&check("SymTwist", "SymTwist"));

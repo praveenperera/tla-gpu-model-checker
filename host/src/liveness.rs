@@ -172,6 +172,19 @@ impl Nodes {
     }
 }
 
+/// Which checks a search makes
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Checks {
+    /// The invariants, deadlock, the initial and `[][A]_v` properties and the temporal ones
+    All,
+    /// All but the temporal properties
+    Safety,
+    /// Only the temporal properties, once a search by orbits has found the rest hold. A
+    /// search by states meets states the one by orbits does not, as TLC's does not, so an
+    /// invariant or property that is not symmetric would fail there where TLC finds it holds
+    Temporal,
+}
+
 /// A hash of a state's own words, which differs between the states of one orbit
 fn state_fp(words: &[u64]) -> u64 {
     // splitmix64's finalizer
@@ -342,19 +355,19 @@ fn search<P: Spec>(
 ) -> Result<Value> {
     let m = P::meta();
     if !(m.symmetry && !m.live.checks.is_empty()) {
-        return explore::<P>(Nodes::Fingerprints, true, inline, threads, text, deadlock);
+        return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock);
     }
 
     // under SYMMETRY a cycle of orbits need not be one of any behavior, and a fairness
     // condition can hold somewhere on it though no behavior through it meets it, so the
     // temporal properties are checked over every state. The counts, the safety checks and
     // the initial and `[][A]_v` properties are the reduced search's, as TLC's are
-    let reduced = explore::<P>(Nodes::Fingerprints, false, inline, threads, None, deadlock)?;
+    let reduced = explore::<P>(Nodes::Fingerprints, Checks::Safety, inline, threads, None, deadlock)?;
     if reduced["status"] != "ok" {
         return Ok(reduced);
     }
 
-    let mut full = explore::<P>(Nodes::States, true, inline, threads, text, deadlock)?;
+    let mut full = explore::<P>(Nodes::States, Checks::Temporal, inline, threads, text, deadlock)?;
     for k in ["distinct", "generated_all", "generated_in_model", "depth", "widest_level"] {
         full[k] = reduced[k].clone();
     }
@@ -367,11 +380,10 @@ fn search<P: Spec>(
     Ok(full)
 }
 
-/// The search with the graph recorded, its nodes standing for `nodes`, then each check when
-/// `temporal` is set
+/// The search with the graph recorded, its nodes standing for `nodes`, making `checks`
 fn explore<P: Spec>(
     nodes: Nodes,
-    temporal: bool,
+    checks: Checks,
     inline: bool,
     threads: usize,
     text: Option<&mut Option<String>>,
@@ -406,14 +418,17 @@ fn explore<P: Spec>(
     }
 
     tot.gen_all += P::meta().init_generated;
+    let safety = checks != Checks::Temporal;
     let (err, inv, aerr) = admit::<P>(&mut g, 0, threads)?;
     // an invariant's failure comes before an atom's, as TLC checks invariants first
-    check::<P>(err, inv)?;
+    if safety {
+        check::<P>(err, inv)?;
+    }
     atom_error::<P>(0, aerr)?;
     tot.distinct = g.states.len() as u64;
     // TLC checks a property's state-predicate conjuncts on the initial states before it
     // explores any
-    for &s in &g.init {
+    for &s in g.init.iter().filter(|_| safety) {
         if let Some(&(name, _)) = P::meta().live.init.iter().find(|&&(_, a)| !g.state_bit(s, a)) {
             let v = Violation {
                 status: "property_violated",
@@ -522,11 +537,17 @@ fn explore<P: Spec>(
         }
 
         let (ierr, inv, aerr) = admit::<P>(&mut g, hi, threads)?;
-        check::<P>(err | ierr, inv)?;
+        if safety {
+            check::<P>(err | ierr, inv)?;
+        } else {
+            // an error generating a successor (an overflow, say) leaves the graph without a
+            // step; the invariants' verdicts and deadlock are the search by orbits'
+            check::<P>(err & !ERR_DEADLOCK, 0)?;
+        }
         tot.distinct = g.states.len() as u64;
         // TLC checks a [][A]_v conjunct on each transition as it generates it, before it
         // evaluates any liveness predicate on the states reached
-        match action {
+        match action.filter(|_| safety) {
             Some(ActionFail::Violated(k)) => {
                 let v = Violation {
                     status: "property_violated",
@@ -552,8 +573,8 @@ fn explore<P: Spec>(
     let search_s = start.elapsed().as_secs_f64();
     let t_live = Instant::now();
     let mut product_nodes = 0u64;
-    let checks = if temporal { P::meta().live.checks } else { &[] };
-    for (k, c) in checks.iter().enumerate() {
+    let temporal = if checks == Checks::Safety { &[] } else { P::meta().live.checks };
+    for (k, c) in temporal.iter().enumerate() {
         let r = check_one::<P>(&g, c)?;
         product_nodes = product_nodes.max(r.nodes as u64);
         if let Some((stem, cycle)) = r.lasso {

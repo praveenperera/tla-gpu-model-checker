@@ -371,7 +371,12 @@ impl Emit<'_> {
                         .map(|s| s.elems().is_ok_and(|xs| xs.contains(&CV::Str(n.clone()))))
                         .collect();
                     let mut c = conds.to_vec();
-                    if has.iter().any(|h| !h) {
+                    let path_n = format!("{path}.{n}");
+                    // a field of no bits, or one no permutation moves, is copied as it is,
+                    // and an absent one's zero bits stay zero; only a remapped one needs the
+                    // test that it is present
+                    let moved = fw > 0 && !self.fixed(ft, &path_n)?;
+                    if moved && has.iter().any(|h| !h) {
                         if shapes.len() > 64 {
                             return Err(format!(
                                 "{path}: SYMMETRY permutes field {n} of a record with over 64 shapes, which is not supported"
@@ -390,7 +395,7 @@ impl Emit<'_> {
                         });
                     }
                     let (x, y) = (sub(a, off, fw), sub(b, off, fw));
-                    self.leaf(ft, &x, &y, &c, &format!("{path}.{n}"))?;
+                    self.leaf(ft, &x, &y, &c, &path_n)?;
                     off += fw;
                 }
             }
