@@ -75,12 +75,13 @@ to evaluate; it needs `java` and the jar.
 ## Stress, sanitizers and the GPU sanitizer gates
 
 `cargo xtask verify stress [--reps N] [--threads 1,4,24]` runs the chaos-sizing suite
-(`host/tests/chaos.rs`), the forced-spill suite (`host/tests/spill.rs`) and the
-metamorphic suite (`cli/tests/metamorphic.rs`) in release builds at full depth: the same
-test files `cargo test` runs on a small matrix, with `WARPSPEC_STRESS_DEEP=1` adding
-EWD998 N=3, PaxosCommit and LamportMutex and every spill budget, `WARPSPEC_STRESS_REPS`
-(`--reps`, default 3) repeating every run, and `WARPSPEC_STRESS_THREADS` (`--threads`,
-default 1, 4 and every core, at least 8) setting the thread counts. Each run must give the
+(`host/tests/chaos.rs`) and the metamorphic suite (`cli/tests/metamorphic.rs`) in release
+builds at full depth: the same test files `cargo test` runs on a small matrix, with
+`WARPSPEC_STRESS_DEEP=1` adding EWD998 N=3, PaxosCommit and LamportMutex and every spill
+budget and width, `WARPSPEC_STRESS_REPS` (`--reps`, default 3) repeating every run, and
+`WARPSPEC_STRESS_THREADS` (`--threads`, default 1, 4 and every core, at least 8) setting
+the thread counts. The forced-spill suite (`host/tests/spill.rs`) runs once beside them,
+with its own fixed settings. Each run must give the
 same counts, or the same verdict with a counterexample of the same length, whatever its
 threads, table, compact set, spill budget or integer width. It prints a PASS or FAIL line
 per suite and exits 1 if one failed. Set `WARPSPEC_STRESS_*` on a plain `cargo test` to
@@ -97,7 +98,8 @@ nightly toolchain with `rust-src` and says how to install whichever is missing.
 `memcheck`, `racecheck` and `synccheck`, each into `<gate>-<tool>-....txt` (such as
 `gen-racecheck-lm_c6-mask.txt`), echoing `<tool> clean (...)` or `<tool> failed (...)`.
 `--sanitizers memcheck` (`GPU_SANITIZERS`, which `verify gpu-run` reads too) runs a subset.
-The dry pass checks each tool's flags on `/bin/true` before the queue hands over the GPU.
+The suite's dry pass checks each tool's flags on `/bin/true` before the suite runs anything
+on the GPU, and `verify gpu-run` refuses a bad `GPU_SANITIZERS` before its corpus pass.
 
 ## The sharded GPU verification bundle
 

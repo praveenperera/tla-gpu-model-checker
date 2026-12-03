@@ -10,14 +10,39 @@
 #[path = "support/harness.rs"]
 mod harness;
 
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::num::NonZeroUsize;
 
 use serde_json::Value;
 
 use harness::{counts, json, run, target};
 
-/// How a check ended, parsed once from its JSON report
+/// How a check ended, parsed once from its JSON report and exit code
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Checked {
+    outcome: Outcome,
+    /// The process's exit code, which the report's `exit_code` must equal
+    exit: i32,
+}
+
+impl Checked {
+    fn parse(v: &Value, code: Option<i32>) -> Result<Self, String> {
+        let exit = code.ok_or("killed by a signal")?;
+        if v["exit_code"].as_i64() != Some(i64::from(exit)) {
+            return Err(format!("exited {exit} but reported {}", v["exit_code"]));
+        }
+        Ok(Self {
+            outcome: Outcome::parse(v)?,
+            exit,
+        })
+    }
+
+    /// The outcome's class with the TLC exit code it ended with
+    fn class(&self) -> String {
+        format!("{} (exit {})", self.outcome.class(), self.exit)
+    }
+}
+
+/// What a check found
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Outcome {
     Pass {
@@ -155,43 +180,38 @@ struct Stress {
     threads: Vec<usize>,
 }
 
+/// A count of at least 1, so a stray 0 can never empty the matrix and pass it vacuously
+fn nonzero(var: &str, text: &str) -> usize {
+    text.trim()
+        .parse::<NonZeroUsize>()
+        .unwrap_or_else(|e| panic!("{var} takes counts of at least 1, not {text:?}: {e}"))
+        .get()
+}
+
 fn stress() -> Stress {
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let cpus = std::thread::available_parallelism().map_or(8, NonZeroUsize::get);
     let threads = match std::env::var("WARPSPEC_STRESS_THREADS") {
         Ok(list) => list
             .split(',')
-            .map(|t| {
-                t.trim()
-                    .parse()
-                    .expect("WARPSPEC_STRESS_THREADS takes numbers")
-            })
+            .map(|t| nonzero("WARPSPEC_STRESS_THREADS", t))
             .collect(),
         Err(_) => vec![1, 4, cpus.max(8)],
     };
     Stress {
         deep: std::env::var_os("WARPSPEC_STRESS_DEEP").is_some_and(|v| v == "1"),
-        reps: std::env::var("WARPSPEC_STRESS_REPS").map_or(1, |r| {
-            r.parse().expect("WARPSPEC_STRESS_REPS takes a number")
-        }),
+        reps: std::env::var("WARPSPEC_STRESS_REPS")
+            .map_or(1, |r| nonzero("WARPSPEC_STRESS_REPS", &r)),
         threads,
     }
 }
 
-/// A fresh spill directory, so runs in parallel tests never share one
-fn spill_dir() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let d = target().join("metamorphic-spill").join(format!(
-        "{}-{}",
-        std::process::id(),
-        NEXT.fetch_add(1, Ordering::Relaxed)
-    ));
-    std::fs::create_dir_all(&d).expect("spill dir");
-    d
-}
-
 /// One check of `spec` with `cfg`; `bits` is `--int-bits`, the generator's default when None
-fn check(spec: &str, cfg: &str, bits: Option<u32>, mode: Mode, threads: usize) -> Outcome {
-    let dir = spill_dir();
+fn check(spec: &str, cfg: &str, bits: Option<u32>, mode: Mode, threads: usize) -> Checked {
+    // a fresh directory per run, removed even when an assertion below unwinds
+    let base = target().join("metamorphic-spill");
+    std::fs::create_dir_all(&base).expect("spill base");
+    let spill = tempfile::tempdir_in(&base).expect("spill dir");
+    let dir = spill.path();
     let threads_arg = threads.to_string();
     let bits_arg = bits.map(|b| b.to_string());
     // --compact needs --skip-liveness, and every mode shares one runner per width with it
@@ -212,13 +232,13 @@ fn check(spec: &str, cfg: &str, bits: Option<u32>, mode: Mode, threads: usize) -
     args.extend(mode_args.iter().map(String::as_str));
     let what = format!("{cfg} --int-bits {bits:?} {mode:?} {threads} threads");
     let out = run(&args);
-    let outcome = Outcome::parse(&json(&out)).unwrap_or_else(|e| panic!("{what}: {e}"));
+    let checked =
+        Checked::parse(&json(&out), out.status.code()).unwrap_or_else(|e| panic!("{what}: {e}"));
 
     // a run's spill files go when it ends, whatever stopped it
-    let left = std::fs::read_dir(&dir).expect("spill dir").count();
+    let left = std::fs::read_dir(dir).expect("spill dir").count();
     assert_eq!(left, 0, "{what}: {left} files left in {}", dir.display());
-    std::fs::remove_dir(&dir).expect("remove the spill dir");
-    outcome
+    checked
 }
 
 /// Checks `cfg` at every width, mode, thread count and repeat; every outcome's class must
@@ -240,7 +260,7 @@ fn agree(
                     let what =
                         format!("{cfg} --int-bits {bits:?} {mode:?} {threads} threads rep {rep}");
                     assert_eq!(got.class(), want, "{what}");
-                    if let Some(trace) = got.trace()
+                    if let Some(trace) = got.outcome.trace()
                         && let Err(e) = valid(trace)
                     {
                         panic!("{what}: invalid counterexample: {e}\n{got:?}");
@@ -303,7 +323,7 @@ fn ladder_counts_agree_across_widths_modes_and_threads() {
         "cli/tests/specs/Ladder.cfg",
         WIDTHS,
         &Mode::all(5850),
-        "pass 5850/16386/60",
+        "pass 5850/16386/60 (exit 0)",
         no_trace,
     );
 }
@@ -316,7 +336,7 @@ fn ladder_violation_agrees_across_widths_modes_and_threads() {
         "cli/tests/specs/LadderBad.cfg",
         WIDTHS,
         &Mode::all(5850),
-        "invariant Small at 41",
+        "invariant Small at 41 (exit 12)",
         |trace| {
             let states = ladder_replays(trace, true)?;
             let (x, y) = *states.last().expect("a trace");
@@ -337,7 +357,7 @@ fn ladder_deadlock_agrees_across_widths_modes_and_threads() {
         "cli/tests/specs/LadderStuck.cfg",
         WIDTHS,
         &Mode::all(455),
-        "deadlock at 47",
+        "deadlock at 47 (exit 11)",
         |trace| {
             let states = ladder_replays(trace, false)?;
             let last = *states.last().expect("a trace");
@@ -359,7 +379,41 @@ fn ladder_at_the_default_width_overflows_in_every_mode() {
         "cli/tests/specs/Ladder.cfg",
         &[None],
         &Mode::all(5850),
-        "stopped: encoding_overflow",
+        "stopped: encoding_overflow (exit 75)",
+        no_trace,
+    );
+}
+
+const GRID: &str = "cli/tests/specs/Grid.tla";
+
+#[test]
+fn grid_counts_agree_with_threads_inserting_at_once() {
+    // TLC: 673217 states generated, 197136 distinct states found, depth 236. Ladder's levels
+    // fit in one CPU work chunk, so one thread inserts each; Grid's widest level of 1,712
+    // states spans two, so the table and the compact set take concurrent inserts
+    let want = "pass 197136/673217/236 (exit 0)";
+    let all = Mode::all(197_136);
+    let deep = stress().deep;
+    // the 16-bucket spill modes are slow on 197,136 states at many threads, so the fast
+    // matrix spills at one width and budget
+    let (fast, spill): (Vec<Mode>, Vec<Mode>) =
+        all.iter().partition(|m| !matches!(m, Mode::Spill(_)));
+    let widths: &[Option<u32>] = if deep { WIDTHS } else { &[Some(8), Some(32)] };
+    agree(
+        GRID,
+        "cli/tests/specs/Grid.cfg",
+        widths,
+        &fast,
+        want,
+        no_trace,
+    );
+    let spill = if deep { spill } else { vec![Mode::Spill("1M")] };
+    agree(
+        GRID,
+        "cli/tests/specs/Grid.cfg",
+        &[Some(8)],
+        &spill,
+        want,
         no_trace,
     );
 }
@@ -375,7 +429,7 @@ fn larger_specs_agree_across_modes_and_threads_when_deep() {
         "specs/ewd998/EWD998_N3_safety.cfg",
         &[None],
         &Mode::all(1_520_618),
-        "pass 1520618/11238019/59",
+        "pass 1520618/11238019/59 (exit 0)",
         no_trace,
     );
     agree(
@@ -383,7 +437,7 @@ fn larger_specs_agree_across_modes_and_threads_when_deep() {
         "specs/lamport_mutex/MCLamportMutex.cfg",
         &[None],
         &Mode::all(724_274),
-        "pass 724274/2729079/61",
+        "pass 724274/2729079/61 (exit 0)",
         no_trace,
     );
 }

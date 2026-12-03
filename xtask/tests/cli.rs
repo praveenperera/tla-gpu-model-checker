@@ -39,6 +39,7 @@ fn xtask_env(args: &[&str], path_prefix: Option<&Path>, envs: &[(&str, &str)]) -
         "TLAGPU_ARGS_ONLY",
         "SWEEP_CFGS",
         "GEN_TARGET",
+        "GPU_SANITIZERS",
     ] {
         cmd.env_remove(var);
     }
@@ -342,6 +343,30 @@ extra="{\"inline\": $inline}"
 printf '{"spec": "%s", "distinct": %s, "generated_all": %s, "generated_in_model": %s, "depth": %s, "widest_level": 1, "seconds": 0.25, "extra": %s}\n' "$model" $d $g $g $dep "$extra"
 "#;
 
+/// A compute-sanitizer that runs the program it wraps, appends its own flags to
+/// `$FAKE_SANITIZER_LOG`, and reports a finding (exit 9) under the `--tool` named by
+/// `$FAKE_SANITIZER_FAIL` once the program is not the dry pass's `/bin/true`
+const FAKE_SANITIZER: &str = r#"#!/bin/sh
+tool=memcheck
+prev=
+for a in "$@"; do
+  case "$a" in */*) break;; esac
+  [ "$prev" = --tool ] && tool=$a
+  prev=$a
+  printf '%s ' "$a" >> "${FAKE_SANITIZER_LOG:-/dev/null}"
+done
+echo >> "${FAKE_SANITIZER_LOG:-/dev/null}"
+while [ $# -gt 0 ] && case "$1" in */*) false;; *) true;; esac; do shift; done
+[ $# -eq 0 ] && exit 0
+"$@"
+rc=$?
+if [ "$tool" = "${FAKE_SANITIZER_FAIL:-}" ] && [ "$1" != /bin/true ]; then
+  echo "========= ERROR SUMMARY: 1 error"
+  exit 9
+fi
+exit $rc
+"#;
+
 /// Fake nvidia-smi and compute-sanitizer (which runs the program it wraps) in `dir`
 fn gpu_tools(dir: &Path) {
     script(
@@ -349,11 +374,7 @@ fn gpu_tools(dir: &Path) {
         "nvidia-smi",
         "#!/bin/sh\necho 'name, driver_version'\necho 'Fake, 1.0'\n",
     );
-    script(
-        dir,
-        "compute-sanitizer",
-        "#!/bin/sh\nwhile [ $# -gt 0 ] && case \"$1\" in */*) false;; *) true;; esac; do shift; done\n[ $# -eq 0 ] && exit 0\n\"$@\"\n",
-    );
+    script(dir, "compute-sanitizer", FAKE_SANITIZER);
 }
 
 #[test]
@@ -416,6 +437,76 @@ fn gpu_suite_runs_the_dry_pass_then_the_gates() {
             .unwrap()
             .contains("\"distinct\": 724274")
     );
+}
+
+#[test]
+fn gpu_suite_fails_gencheck_on_a_sanitizer_finding() {
+    let tmp = tempfile::tempdir().unwrap();
+    gpu_tools(tmp.path());
+    let host = script(tmp.path(), "fake-host", FAKE_HOST);
+    let root = tmp.path().join("root");
+    fs::create_dir_all(&root).unwrap();
+    let log = tmp.path().join("sanitizer.log");
+    let o = xtask_env(
+        &[
+            "--root",
+            root.to_str().unwrap(),
+            "verify",
+            "gpu-suite",
+            "t1",
+            "gencheck",
+            "--bin",
+            host.to_str().unwrap(),
+        ],
+        Some(tmp.path()),
+        &[
+            ("FAKE_SANITIZER_FAIL", "racecheck"),
+            ("FAKE_SANITIZER_LOG", log.to_str().unwrap()),
+        ],
+    );
+    let out = text(&o.stdout);
+    assert!(out.contains("memcheck clean (lm_c6 mask)\n"), "{out}");
+    assert!(out.contains("racecheck failed (lm_c6 mask)\n"), "{out}");
+    assert!(out.contains("synccheck clean (lm_c6 mask)\n"), "{out}");
+    assert!(out.contains("gencheck phase FAILED\n"), "{out}");
+    // the count gates alone never fail the job, so this exit is the finding's
+    assert_eq!(o.status.code(), Some(1), "{out}");
+
+    // the dry pass checks each tool's flags once, then every gate passes them on
+    let log = fs::read_to_string(&log).unwrap();
+    for tool in ["memcheck", "racecheck", "synccheck"] {
+        let flags = format!("--tool {tool} --error-exitcode 9 \n");
+        // 2 variants x 2 models, and the dry pass's one check of the flags on /bin/true
+        assert_eq!(log.matches(&flags).count(), 4 + 1, "{tool}: {log}");
+        let dry = format!("--require-cuda-init no {flags}");
+        assert_eq!(log.matches(&dry).count(), 1, "{tool}: {log}");
+    }
+
+    // a subset runs only those tools
+    let o = xtask_env(
+        &[
+            "--root",
+            root.to_str().unwrap(),
+            "verify",
+            "gpu-suite",
+            "t2",
+            "gencheck",
+            "--bin",
+            host.to_str().unwrap(),
+        ],
+        Some(tmp.path()),
+        &[
+            ("FAKE_SANITIZER_FAIL", "racecheck"),
+            ("GPU_SANITIZERS", "memcheck"),
+        ],
+    );
+    let out = text(&o.stdout);
+    assert!(out.contains("memcheck clean (lm_c6 mask)\n"), "{out}");
+    assert!(
+        !out.contains("racecheck") && !out.contains("gencheck phase FAILED"),
+        "{out}"
+    );
+    assert_eq!(o.status.code(), Some(0), "{out}");
 }
 
 #[test]

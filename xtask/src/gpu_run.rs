@@ -329,7 +329,7 @@ struct Suite<'a> {
     opts: &'a SuiteOpts,
     out: PathBuf,
     mode: Mode,
-    compact_failed: bool,
+    phase_failed: bool,
 }
 
 static NCU_EWD: LazyLock<Regex> = LazyLock::new(|| {
@@ -1330,13 +1330,14 @@ impl Suite<'_> {
 
         if !ok {
             self.echo("compact phase FAILED");
-            self.compact_failed = true;
+            self.phase_failed = true;
         }
 
         Ok(())
     }
 
     fn gencheck(&mut self) -> Result<()> {
+        let mut clean = true;
         for v in VARIANTS {
             for (name, slots, front, want) in gen_models() {
                 let mut a = args(&[
@@ -1372,9 +1373,16 @@ impl Suite<'_> {
                     &p2(22),
                 ]);
                 a.extend(vflag(v));
-                // a finding shows in the job log, as gencheck's count gates do
-                self.sanitize(&a, "gen", &format!("-{name}-{v}"), &format!("{name} {v}"))?;
+                clean &=
+                    self.sanitize(&a, "gen", &format!("-{name}-{v}"), &format!("{name} {v}"))?;
             }
+        }
+
+        // a count gate's FAIL line is the job log's to read, but a sanitizer finding fails
+        // the job once every phase has run
+        if !clean {
+            self.echo("gencheck phase FAILED");
+            self.phase_failed = true;
         }
 
         Ok(())
@@ -1604,7 +1612,7 @@ impl Suite<'_> {
 
         if bad {
             self.echo("sizetest phase FAILED");
-            self.compact_failed = true;
+            self.phase_failed = true;
         }
 
         Ok(())
@@ -1752,7 +1760,7 @@ impl Suite<'_> {
 
         if bad {
             self.echo("kvs phase FAILED");
-            self.compact_failed = true;
+            self.phase_failed = true;
         }
 
         Ok(())
@@ -1837,7 +1845,7 @@ impl Suite<'_> {
 
         if bad {
             self.echo("spill phase FAILED");
-            self.compact_failed = true;
+            self.phase_failed = true;
         }
 
         Ok(())
@@ -1938,7 +1946,7 @@ impl Suite<'_> {
 
         if bad {
             self.echo("sym phase FAILED");
-            self.compact_failed = true;
+            self.phase_failed = true;
         }
 
         Ok(())
@@ -2141,7 +2149,7 @@ fn dry_pass(opts: &SuiteOpts) -> Result<bool> {
             refused: Vec::new(),
             log,
         }),
-        compact_failed: false,
+        phase_failed: false,
     };
     let result = suite.run();
     let Mode::Dry(d) = suite.mode else {
@@ -2193,8 +2201,8 @@ pub fn suite(opts: &SuiteOpts) -> Result<bool> {
         opts,
         out,
         mode: Mode::Real,
-        compact_failed: false,
+        phase_failed: false,
     };
     suite.run()?;
-    Ok(!suite.compact_failed)
+    Ok(!suite.phase_failed)
 }

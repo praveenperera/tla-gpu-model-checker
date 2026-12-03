@@ -18,6 +18,9 @@ use color_eyre::eyre::{Context, Result, bail, eyre};
 use crate::util::{self, say};
 use crate::verify::stress::{self, Step, ThreadList};
 
+/// The exit code of a run a sanitizer reported on; the host's own are 0, 1 and 101 (a panic)
+pub const REPORT_EXIT: i32 = 86;
+
 /// A CPU sanitizer
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Sanitizer {
@@ -173,10 +176,18 @@ pub fn plan(root: &Path, opts: &SanitizerOpts, tc: &Toolchain) -> Vec<Step> {
                     opts.target_base.join(format!("sanitize-{}", san.name())),
                 )
                 .env("WARPSPEC_STRESS_THREADS", opts.threads.to_string())
-                // the first race stops the binary that hit it, so its test fails with the
-                // report in its output
-                .env("TSAN_OPTIONS", "halt_on_error=1")
-                .env("ASAN_OPTIONS", "detect_leaks=1");
+                // a report exits 86, which the host never does, so a leak or race found
+                // after the checker printed its verdict cannot pass as that verdict; the first
+                // race stops the binary that hit it, with the report in its test's output
+                .env(
+                    "TSAN_OPTIONS",
+                    format!("halt_on_error=1:exitcode={REPORT_EXIT}"),
+                )
+                .env(
+                    "ASAN_OPTIONS",
+                    format!("detect_leaks=1:exitcode={REPORT_EXIT}"),
+                )
+                .env("LSAN_OPTIONS", format!("exitcode={REPORT_EXIT}"));
             Step {
                 label: san.label(),
                 cmd,
@@ -253,6 +264,10 @@ mod tests {
             assert_eq!(env("RUSTFLAGS"), Some(format!("-Zsanitizer={san}")));
             assert_eq!(env("CARGO_TARGET_DIR"), Some(format!("/t/sanitize-{san}")));
             assert_eq!(env("WARPSPEC_STRESS_THREADS").as_deref(), Some("1,4,8"));
+            for var in ["ASAN_OPTIONS", "TSAN_OPTIONS", "LSAN_OPTIONS"] {
+                let opts = env(var).unwrap_or_default();
+                assert!(opts.contains("exitcode=86"), "{var}={opts}");
+            }
         }
     }
 }

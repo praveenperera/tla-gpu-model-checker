@@ -10,6 +10,7 @@
 //! `WARPSPEC_STRESS_THREADS` (a comma-separated thread list)
 
 use std::path::PathBuf;
+use std::num::NonZeroUsize;
 use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -49,12 +50,18 @@ enum Outcome {
 }
 
 impl Outcome {
-    fn parse(ok: bool, stdout: &str, stderr: &str) -> Result<Self, String> {
+    /// The host exits 0 on a pass and 1 on a checker error; any other code, such as a
+    /// sanitizer's report, is no outcome even when a checker error was printed first
+    fn parse(code: Option<i32>, stdout: &str, stderr: &str) -> Result<Self, String> {
         let last = stdout
             .lines()
             .rev()
             .find_map(|l| serde_json::from_str::<Value>(l).ok());
-        if ok {
+        match code {
+            Some(0 | 1) => {}
+            other => return Err(format!("exit {other:?}:\n{stderr}")),
+        }
+        if code == Some(0) {
             let v = last.ok_or_else(|| format!("a pass printed no JSON: {stdout}"))?;
             let n = |k: &str| v[k].as_u64().ok_or_else(|| format!("no {k} in {v}"));
             return Ok(Self::Pass(counts(
@@ -156,45 +163,60 @@ struct Stress {
     threads: Vec<usize>,
 }
 
+/// A count of at least 1, so a stray 0 can never empty the matrix and pass it vacuously
+fn nonzero(var: &str, text: &str) -> usize {
+    text.trim()
+        .parse::<NonZeroUsize>()
+        .unwrap_or_else(|e| panic!("{var} takes counts of at least 1, not {text:?}: {e}"))
+        .get()
+}
+
 fn stress() -> Stress {
-    let cpus = std::thread::available_parallelism().map_or(8, |n| n.get());
+    let cpus = std::thread::available_parallelism().map_or(8, NonZeroUsize::get);
     let threads = match std::env::var("WARPSPEC_STRESS_THREADS") {
         Ok(list) => list
             .split(',')
-            .map(|t| {
-                t.trim()
-                    .parse()
-                    .expect("WARPSPEC_STRESS_THREADS takes numbers")
-            })
+            .map(|t| nonzero("WARPSPEC_STRESS_THREADS", t))
             .collect(),
         Err(_) => vec![1, 4, cpus.max(8)],
     };
     Stress {
         deep: std::env::var_os("WARPSPEC_STRESS_DEEP").is_some_and(|v| v == "1"),
-        reps: std::env::var("WARPSPEC_STRESS_REPS").map_or(1, |r| {
-            r.parse().expect("WARPSPEC_STRESS_REPS takes a number")
-        }),
+        reps: std::env::var("WARPSPEC_STRESS_REPS")
+            .map_or(1, |r| nonzero("WARPSPEC_STRESS_REPS", &r)),
         threads,
     }
 }
 
-/// A fresh spill directory, so runs in parallel tests never share one
-fn spill_dir() -> PathBuf {
-    static NEXT: AtomicUsize = AtomicUsize::new(0);
-    let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
-        .join("chaos")
-        .join(format!(
-            "{}-{}",
-            std::process::id(),
-            NEXT.fetch_add(1, Ordering::Relaxed)
-        ));
-    std::fs::create_dir_all(&d).unwrap();
-    d
+/// A fresh spill directory, so runs in parallel tests never share one; it goes when
+/// dropped, even when a failed assertion unwinds past it
+struct SpillDir(PathBuf);
+
+impl SpillDir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR"))
+            .join("chaos")
+            .join(format!(
+                "{}-{}",
+                std::process::id(),
+                NEXT.fetch_add(1, Ordering::Relaxed)
+            ));
+        std::fs::create_dir_all(&d).unwrap();
+        Self(d)
+    }
+}
+
+impl Drop for SpillDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
 }
 
 /// `gen-cpu-bfs` of `model` at `threads` threads under `sizing`, with a trace on failure
 fn run(model: &str, threads: usize, sizing: Sizing) -> Outcome {
-    let dir = spill_dir();
+    let spill = SpillDir::new();
+    let dir = &spill.0;
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host"));
     cmd.args([
         "gen-cpu-bfs",
@@ -210,18 +232,17 @@ fn run(model: &str, threads: usize, sizing: Sizing) -> Outcome {
         String::from_utf8_lossy(&out.stdout),
         String::from_utf8_lossy(&out.stderr),
     );
-    let outcome = Outcome::parse(out.status.success(), &stdout, &stderr)
+    let outcome = Outcome::parse(out.status.code(), &stdout, &stderr)
         .unwrap_or_else(|e| panic!("{model} {threads} threads {sizing:?}: {e}"));
 
     // a run's spill files go when it ends, whatever stopped it
-    let left = std::fs::read_dir(&dir).unwrap().count();
+    let left = std::fs::read_dir(dir).unwrap().count();
     assert_eq!(
         left,
         0,
         "{model} {threads} threads {sizing:?}: {left} files left in {}",
         dir.display()
     );
-    std::fs::remove_dir(&dir).unwrap();
     outcome
 }
 
@@ -412,6 +433,87 @@ fn last_state(o: &Outcome, check: impl Fn(&Value) -> bool) -> Result<(), String>
     }
 }
 
+/// TraceTwoInv: x starts at 0 and steps to 1 or 2; A fails at 2 (B at 1, but A comes first
+/// in the cfg, and a level reports the earliest invariant whichever thread found it)
+fn twoinv_valid(o: &Outcome) -> Result<(), String> {
+    let xs = trace_of(o)?
+        .iter()
+        .map(|s| s["x"].as_i64().ok_or(format!("no x in {s}")))
+        .collect::<Result<Vec<_>, _>>()?;
+    if xs == [0, 2] {
+        Ok(())
+    } else {
+        Err(format!("x goes {xs:?}, not 0 then 2"))
+    }
+}
+
+/// A TraceDeadlock state: who holds lock a and lock b, and P's and Q's program counters
+type Locks = (String, String, i64, i64);
+
+fn locks(s: &Value) -> Result<Locks, String> {
+    let owner = |l: &str| {
+        s["owner"][l]
+            .as_str()
+            .map(str::to_string)
+            .ok_or(format!("no owner of {l} in {s}"))
+    };
+    let pc = |p: &str| s["pc"][p].as_i64().ok_or(format!("no pc of {p} in {s}"));
+    Ok((owner("a")?, owner("b")?, pc("P")?, pc("Q")?))
+}
+
+/// TraceDeadlock's Acquire and Release steps from `s`
+fn locks_next(s: &Locks) -> Vec<Locks> {
+    let mut v = Vec::new();
+    for p in ["P", "Q"] {
+        let (pc, order) = if p == "P" { (s.2, ["a", "b"]) } else { (s.3, ["b", "a"]) };
+        let set_pc = |n: &mut Locks, to| if p == "P" { n.2 = to } else { n.3 = to };
+        if pc < 2 {
+            let lock = order[pc as usize];
+            let holder = if lock == "a" { &s.0 } else { &s.1 };
+            if holder == "None" {
+                let mut n = s.clone();
+                if lock == "a" { n.0 = p.into() } else { n.1 = p.into() }
+                set_pc(&mut n, pc + 1);
+                v.push(n);
+            }
+        }
+        if pc == 2 {
+            let mut n = s.clone();
+            for o in [&mut n.0, &mut n.1] {
+                if o == p {
+                    *o = "None".into();
+                }
+            }
+            set_pc(&mut n, 3);
+            v.push(n);
+        }
+    }
+    v
+}
+
+/// The trace replays TraceDeadlock from its initial state to one with no step
+fn deadlock_valid(o: &Outcome) -> Result<(), String> {
+    let states = trace_of(o)?
+        .iter()
+        .map(locks)
+        .collect::<Result<Vec<_>, _>>()?;
+    let init: Locks = ("None".into(), "None".into(), 0, 0);
+    if states.first() != Some(&init) {
+        return Err(format!("starts at {:?}", states.first()));
+    }
+    for w in states.windows(2) {
+        if !locks_next(&w[0]).contains(&w[1]) {
+            return Err(format!("{:?} -> {:?} is no TraceDeadlock step", w[0], w[1]));
+        }
+    }
+    let last = states.last().expect("a trace");
+    if locks_next(last).is_empty() {
+        Ok(())
+    } else {
+        Err(format!("{last:?} still has a step"))
+    }
+}
+
 #[test]
 fn violations_stop_at_the_same_depth_with_a_valid_trace() {
     let s = &[
@@ -441,11 +543,7 @@ fn violations_stop_at_the_same_depth_with_a_valid_trace() {
                 .is_some_and(Vec::is_empty)
         })
     });
-    agree("trace_twoinv", s, "invariant A at 2", no_check);
+    agree("trace_twoinv", s, "invariant A at 2", twoinv_valid);
     // both processes hold one lock and wait on the other's
-    agree("trace_deadlock", s, "deadlock at 3", |o| {
-        last_state(o, |v| {
-            v["pc"]["P"] == 1 && v["pc"]["Q"] == 1 && v["owner"]["a"] != v["owner"]["b"]
-        })
-    });
+    agree("trace_deadlock", s, "deadlock at 3", deadlock_valid);
 }
