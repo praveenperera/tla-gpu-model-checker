@@ -211,6 +211,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let t_compile = Instant::now();
     let lib = gpu.compile(&model.source())?;
     let seed = gpu.kernel(&lib, "ws_seed")?;
+    let seed_ordered = gpu.kernel(&lib, "ws_seed_ordered")?;
     let expand = gpu.kernel(&lib, "ws_expand")?;
     let step = gpu.kernel(&lib, "ws_step")?;
     let zero = gpu.kernel(&lib, "ws_zero")?;
@@ -310,7 +311,9 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         // levels first..first + count, each an expand sized by the step before it
         let encode = |b: &mut Batch, first: u64, count: u64| {
             for level in first..first + count {
-                if level == 0 {
+                if level == 0 && model.meta.symmetry {
+                    b.dispatch(&seed_ordered, &level_args(0)[..6], 1, 1);
+                } else if level == 0 {
                     b.dispatch(&seed, &level_args(0)[..6], n_init, group);
                 } else {
                     b.dispatch_indirect(&expand, &level_args(level), &grid, 0, group);

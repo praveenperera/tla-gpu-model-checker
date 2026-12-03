@@ -203,6 +203,28 @@ kernel void ws_seed(
     ws_flush(stats, sink);
 }
 
+/// ws_seed on one thread, in Init's order. Under SYMMETRY the state a search keeps for an
+/// orbit is the one it expands, and its successors, and so the generated count, can differ
+/// from another member's; TLC keeps the first Init lists, which parallel threads would race for
+kernel void ws_seed_ordered(
+    device const ulong* cur [[buffer(0)]],
+    device ulong* next [[buffer(1)]],
+    device atomic_uint* next_len [[buffer(2)]],
+    device atomic_uint* table [[buffer(3)]],
+    device atomic_uint* stats [[buffer(4)]],
+    constant Args& a [[buffer(5)]],
+    uint tid [[thread_position_in_grid]])
+{
+    DevSink sink = ws_sink(table, next, next_len, a);
+    if (tid == 0) {
+        for (ulong i = 0; i < a.n; i++) {
+            State s = ws_load(cur + i * WS_W);
+            sink.emit(s);
+        }
+    }
+    ws_flush(stats, sink);
+}
+
 // the control words ws_step keeps between levels: the states in `cur`, whether the search
 // has stopped (1) or paused for the host to grow the table (2), the depth and widest level
 // so far, and the generated counters as they stood before the level `cur` holds

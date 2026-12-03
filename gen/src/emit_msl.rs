@@ -51,6 +51,11 @@ pub fn lower(src: &str, name: &str) -> R<Lowered> {
         "inv_eval_error": m.int_const("INV_EVAL_ERROR")?,
         "inv_overflow": m.int_const("INV_OVERFLOW")?,
         "live": m.live,
+        // under SYMMETRY the generator canonicalizes fingerprints with `canon`
+        "symmetry": file
+            .items
+            .iter()
+            .any(|i| matches!(i, syn::Item::Fn(f) if f.sig.ident == "canon")),
     });
     Ok(Lowered { msl, meta })
 }

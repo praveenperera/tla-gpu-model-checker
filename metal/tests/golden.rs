@@ -39,6 +39,7 @@ fn golden(n: u32) -> Model {
             inv_eval_error: 1 << 30,
             inv_overflow: 1 << 29,
             live: false,
+            symmetry: false,
         },
         msl: GOLDEN_EWD998.to_string(),
         defines: vec![("EWD_N".into(), n.to_string())],

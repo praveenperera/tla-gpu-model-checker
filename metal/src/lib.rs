@@ -40,6 +40,8 @@ pub struct ModelMeta {
     pub inv_overflow: u32,
     /// Whether the cfg's PROPERTIES need the liveness pass, which runs only on the CPU
     pub live: bool,
+    /// Whether the cfg has a SYMMETRY, under which Init's states are seeded in order
+    pub symmetry: bool,
 }
 
 /// A model ready to compile: its metadata, its MSL, and `#define`s placed before the prelude
@@ -151,6 +153,7 @@ mod tests {
             inv_eval_error: 1 << 30,
             inv_overflow: 1 << 29,
             live: false,
+            symmetry: false,
         }
     }
 

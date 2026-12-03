@@ -309,6 +309,19 @@ mod metal {
     }
 
     #[test]
+    fn symmetry_on_metal_keeps_the_orbit_member_init_lists_first() {
+        // which member of an orbit is expanded sets the generated count, and parallel seeding
+        // raced for it, so one run in a few could pass by luck
+        for _ in 0..8 {
+            let out = run(&["check", "specs/regress/SymSeedOrder.tla", "--gpu", "--json"]);
+            assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+            let v = json(&out);
+            assert_eq!(v["backend"], "metal");
+            assert_eq!(counts(&v), (64, 192, 1), "{v}");
+        }
+    }
+
+    #[test]
     fn violation_on_metal_names_the_invariant_with_the_cpu_trace() {
         let out = run(&["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"]);
         assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
