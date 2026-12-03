@@ -3904,7 +3904,12 @@ impl<'a> Gen<'a> {
             Ty::Seq { elem, cap, .. } => {
                 let (lw, ew, _) = Self::seq_parts(t);
                 let g = v.graph().ok_or_else(bad)?;
-                if g.len() > cap.unwrap() {
+                // a function whose domain is not 1..n is no sequence, though it may fit one
+                let keyed = g
+                    .iter()
+                    .enumerate()
+                    .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1));
+                if g.len() > cap.unwrap() || !keyed {
                     return Err(bad());
                 }
                 let mut m = g.len() as u128;

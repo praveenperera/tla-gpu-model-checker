@@ -3602,6 +3602,17 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             format!("{err:?}").contains("a sequence of 134 bits does not fit 128 bits"),
             "{err:?}"
         );
+        // a function whose domain is not 1..n is no sequence, though its values would fit one
+        let off = compile_main(
+            "offdomain",
+            &[(
+                "Main",
+                "EXTENDS Naturals, Sequences\nVARIABLE s\nTypeOK == s \\in Seq(0..1023) /\\ Len(s) <= 12\nInit == s = [i \\in 2..13 |-> 1023]\nNext == UNCHANGED s",
+            )],
+            "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+        )
+        .expect_err("a function on 2..13 is refused");
+        assert!(format!("{off:?}").contains("does not fit Seq"), "{off:?}");
         // an unbounded sequence that is another's element stays in one word, as it must
         let nested = compile_report(
             "nested",
