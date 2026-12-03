@@ -198,7 +198,14 @@ kernel void ws_seed(
     ws_flush(stats, sink);
 }
 
-/// Expands every state of `cur` (one BFS level) into `next`
+// the control words ws_step keeps between levels: the states in `cur`, whether the search
+// has stopped, and the depth and widest level so far
+constant uint CTL_N = 0;
+constant uint CTL_STOPPED = 1;
+constant uint CTL_DEPTH = 2;
+constant uint CTL_WIDEST = 3;
+
+/// Expands every state of `cur` (one BFS level, `ctl[CTL_N]` states) into `next`
 kernel void ws_expand(
     device const ulong* cur [[buffer(0)]],
     device ulong* next [[buffer(1)]],
@@ -206,14 +213,59 @@ kernel void ws_expand(
     device atomic_uint* table [[buffer(3)]],
     device atomic_uint* stats [[buffer(4)]],
     constant Args& a [[buffer(5)]],
+    device const uint* ctl [[buffer(6)]],
     uint tid [[thread_position_in_grid]])
 {
     DevSink sink = ws_sink(table, next, next_len, a);
-    if (ulong(tid) < a.n) {
+    if (tid < ctl[CTL_N]) {
         State s = ws_load(cur + ulong(tid) * WS_W);
         if (successors(s, sink) == 0 && CHECK_DEADLOCK) {
             sink.err |= ERR_DEADLOCK;
         }
     }
     ws_flush(stats, sink);
+}
+
+/// Between two levels, on one thread: takes the level `next_len` counted as the next one's
+/// `cur`, unless an error or an empty level stopped the search, and writes the threadgroups
+/// the next ws_expand dispatches, 0 once stopped. The host's level loop, moved to the GPU so
+/// that one command buffer can hold many levels
+kernel void ws_step(
+    device atomic_uint* next_len [[buffer(0)]],
+    device atomic_uint* stats [[buffer(1)]],
+    device uint* ctl [[buffer(2)]],
+    device uint* grid [[buffer(3)]],
+    constant uint& group [[buffer(4)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (tid != 0) {
+        return;
+    }
+    uint n = atomic_load_explicit(next_len, memory_order_relaxed);
+    uint err = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed);
+    if (ctl[CTL_STOPPED] != 0 || err != 0 || n == 0) {
+        ctl[CTL_STOPPED] = 1;
+        ctl[CTL_N] = 0;
+        grid[0] = 0;
+    } else {
+        ctl[CTL_N] = n;
+        ctl[CTL_DEPTH] += 1;
+        ctl[CTL_WIDEST] = max(ctl[CTL_WIDEST], n);
+        grid[0] = (n + group - 1) / group;
+    }
+    grid[1] = 1;
+    grid[2] = 1;
+    atomic_store_explicit(next_len, 0u, memory_order_relaxed);
+}
+
+/// Clears `n` 16-byte blocks: the table is cleared on the GPU, which is faster than the host
+/// and leaves its pages mapped for the GPU before the search starts
+kernel void ws_zero(
+    device uint4* p [[buffer(0)]],
+    constant ulong& n [[buffer(1)]],
+    uint tid [[thread_position_in_grid]])
+{
+    if (ulong(tid) < n) {
+        p[tid] = uint4(0u);
+    }
 }

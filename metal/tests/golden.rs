@@ -52,6 +52,7 @@ fn golden_ewd998_n3_matches_tlc() {
         frontier: 1 << 20,
         group: 256,
         levels: false,
+        batch: bfs::BATCH,
     };
     let out = bfs::run(&golden(3), &opts).expect("search");
     assert_eq!(out.stop, None);
@@ -74,6 +75,7 @@ fn golden_ewd998_n3_reports_a_full_table() {
         frontier: 1 << 20,
         group: 256,
         levels: false,
+        batch: bfs::BATCH,
     };
     let out = bfs::run(&golden(3), &opts).expect("search");
     let stop = out.stop.expect("a stop");
@@ -89,6 +91,7 @@ fn golden_ewd998_n4_matches_tlc() {
         frontier: 1 << 25,
         group: 256,
         levels: false,
+        batch: bfs::BATCH,
     };
     let out = bfs::run(&golden(4), &opts).expect("search");
     eprintln!(

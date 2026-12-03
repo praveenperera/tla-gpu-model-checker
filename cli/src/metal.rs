@@ -158,6 +158,7 @@ pub fn run(
             frontier: cap,
             group: GROUP,
             levels,
+            batch: bfs::BATCH,
         };
         let out = match bfs::run(model, &opts) {
             Ok(o) => o,

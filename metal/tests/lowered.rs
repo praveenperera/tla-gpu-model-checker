@@ -31,6 +31,7 @@ fn check(name: &str, slots_log2: u32, frontier: u64, want: (u64, u64, u64)) {
         frontier,
         group: 256,
         levels: false,
+        batch: bfs::BATCH,
     };
     let out = bfs::run(&model, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     eprintln!(

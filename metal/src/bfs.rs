@@ -7,7 +7,9 @@ use std::time::Instant;
 use eyre::{Result, bail};
 use serde_json::{Value, json};
 
-use crate::runtime::{Arg, Buffer, Gpu, Kernel};
+use std::collections::VecDeque;
+
+use crate::runtime::{Arg, Batch, Buffer, Gpu, InFlight};
 use crate::{Model, Stop};
 
 /// How to size and run a search
@@ -19,13 +21,18 @@ pub struct Options {
     pub frontier: u64,
     /// Threads per threadgroup
     pub group: usize,
-    /// Print each level's size and time on stderr
+    /// Print each level's size and time on stderr, which takes one command buffer a level
     pub levels: bool,
+    /// Levels encoded in one command buffer; the GPU stops the search itself, so levels past
+    /// the last cost an empty dispatch each
+    pub batch: u32,
 }
 
 /// Fewest table slots: the slot-relative key encoding needs the probe window of 2^16 slots to
 /// cover at most 2^30 values of a key's top half
 pub const MIN_SLOTS_LOG2: u32 = 18;
+/// Levels a command buffer holds by default
+pub const BATCH: u32 = 16;
 pub const MAX_SLOTS_LOG2: u32 = 32;
 
 /// Error bits of the kernels' stats word, the CUDA kernels' codes
@@ -86,6 +93,19 @@ impl Args {
 
 /// Words of the stats buffer: three 64-bit counters as uint pairs, error bits, invariant key
 const STATS_WORDS: usize = 8;
+/// Words of the level control buffer (msl/bfs.metal `CTL_*`): the states in the next
+/// level, whether the search stopped, the depth and the widest level
+const CTL_WORDS: usize = 4;
+const CTL_N: usize = 0;
+const CTL_STOPPED: usize = 1;
+const CTL_DEPTH: usize = 2;
+const CTL_WIDEST: usize = 3;
+
+/// The bytes of a plain value, for `setBytes`
+fn bytes_of<T: Copy>(v: &T) -> &[u8] {
+    // SAFETY: T is plain data the caller passes by value to a kernel
+    unsafe { std::slice::from_raw_parts((v as *const T).cast(), size_of::<T>()) }
+}
 
 /// The counters a run's stats buffer holds
 #[derive(Clone, Copy, Debug, Default)]
@@ -144,87 +164,135 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
     let lib = gpu.compile(&model.source())?;
     let seed = gpu.kernel(&lib, "ws_seed")?;
     let expand = gpu.kernel(&lib, "ws_expand")?;
+    let step = gpu.kernel(&lib, "ws_step")?;
+    let zero = gpu.kernel(&lib, "ws_zero")?;
     let compile_s = t_compile.elapsed().as_secs_f64();
     let group = opts.group.min(expand.max_threads()).min(seed.max_threads());
 
     let t_setup = Instant::now();
     let slots = 1u64 << opts.slots_log2;
     let table = gpu.buffer(usize::try_from(slots * 8)?, "visited set")?;
-    let mut cur = gpu.buffer(state_bytes(opts.frontier, w)?, "frontier")?;
-    let mut next = gpu.buffer(state_bytes(opts.frontier, w)?, "frontier")?;
+    // level L expands frontier[L % 2] into frontier[(L + 1) % 2]; the seed is level 0
+    let front = [
+        gpu.buffer(state_bytes(opts.frontier, w)?, "frontier")?,
+        gpu.buffer(state_bytes(opts.frontier, w)?, "frontier")?,
+    ];
     let next_len = gpu.buffer(4, "frontier length")?;
     let stats = gpu.buffer(STATS_WORDS * 4, "stats")?;
-    // SAFETY: nothing is queued yet; new shared buffers are zeroed by Metal but the table is
-    // cleared explicitly, since the search depends on it
+    let ctl = gpu.buffer(CTL_WORDS * 4, "level control")?;
+    let grid = gpu.buffer(12, "dispatch grid")?;
+    // the search depends on a clear table, so it is cleared explicitly rather than trusting
+    // a new buffer's contents
+    let blocks = (table.bytes / 16) as u64;
+    let mut b = gpu.batch()?;
+    b.dispatch(
+        &zero,
+        &[Arg::Buf(&table), Arg::Bytes(bytes_of(&blocks))],
+        blocks,
+        zero.max_threads().min(1024),
+    );
+    b.finish()?;
+    // SAFETY: the clear finished and nothing else is queued
     unsafe {
-        std::ptr::write_bytes(table.ptr::<u8>(), 0, table.bytes);
-        cur.slice_mut::<u64>(model.meta.init.len())
+        front[0]
+            .slice_mut::<u64>(model.meta.init.len())
             .copy_from_slice(&model.meta.init);
     }
     let setup_s = t_setup.elapsed().as_secs_f64();
 
+    let args = Args {
+        n: n_init,
+        next_cap: opts.frontier,
+        k: opts.slots_log2,
+        pad: 0,
+    };
+    let group_u32 = u32::try_from(group)?;
+    let level_args = |level: u64| {
+        let (cur, next) = (
+            &front[(level % 2) as usize],
+            &front[((level + 1) % 2) as usize],
+        );
+        [
+            Arg::Buf(cur),
+            Arg::Buf(next),
+            Arg::Buf(&next_len),
+            Arg::Buf(&table),
+            Arg::Buf(&stats),
+            Arg::Bytes(args.bytes()),
+            Arg::Buf(&ctl),
+        ]
+    };
+    let step_args = [
+        Arg::Buf(&next_len),
+        Arg::Buf(&stats),
+        Arg::Buf(&ctl),
+        Arg::Buf(&grid),
+        Arg::Bytes(bytes_of(&group_u32)),
+    ];
+    // levels first..first + count, each an expand sized by the step before it
+    let encode = |b: &mut Batch, first: u64, count: u64| {
+        for level in first..first + count {
+            b.dispatch_indirect(&expand, &level_args(level), &grid, 0, group);
+            b.dispatch(&step, &step_args, 1, 1);
+        }
+    };
+    let stopped = || {
+        // SAFETY: an aligned u32 the GPU only ever moves from 0 to 1; a stale 0 queues one
+        // more batch of empty levels
+        unsafe { std::ptr::read_volatile(ctl.ptr::<u32>().add(CTL_STOPPED)) != 0 }
+    };
+
     let start = Instant::now();
     let mut gpu_s = 0.0;
-    let level = |k: &Kernel, cur: &Buffer, next: &Buffer, n: u64| -> Result<f64> {
-        let args = Args {
-            n,
-            next_cap: opts.frontier,
-            k: opts.slots_log2,
-            pad: 0,
-        };
-        let mut b = gpu.batch()?;
-        b.dispatch(
-            k,
-            &[
-                Arg::Buf(cur),
-                Arg::Buf(next),
-                Arg::Buf(&next_len),
-                Arg::Buf(&table),
-                Arg::Buf(&stats),
-                Arg::Bytes(args.bytes()),
-            ],
-            n,
-            group,
-        );
-        Ok(b.finish()?.gpu_s)
-    };
-    gpu_s += level(&seed, &cur, &next, n_init)?;
-
-    let mut tot = Totals::default();
     let mut per_level = Vec::new();
-    let stop = loop {
-        // SAFETY: the last command buffer finished
-        let n_cur = u64::from(unsafe { next_len.slice::<u32>(1)[0] });
-        let st = read_stats(&stats);
-        tot.gen_all = st.gen_all + model.meta.init_generated;
-        tot.gen_in = st.gen_in;
-        tot.distinct = st.added;
-        if st.err != 0 {
-            break Some(Stop {
-                err: st.err,
-                inv: st.inv,
-            });
-        }
-        if n_cur > opts.frontier {
-            bail!("frontier overflow: {n_cur} > {}", opts.frontier);
-        }
-        if n_cur == 0 {
-            break None;
-        }
-
-        tot.depth += 1;
-        tot.widest = tot.widest.max(n_cur);
-        std::mem::swap(&mut cur, &mut next);
-        // SAFETY: no command is queued
-        unsafe { next_len.slice_mut::<u32>(1)[0] = 0 };
-        let t_level = Instant::now();
-        gpu_s += level(&expand, &cur, &next, n_cur)?;
-        if opts.levels {
-            let ms = t_level.elapsed().as_secs_f64() * 1e3;
-            eprintln!("level {} states {} ms {:.3}", tot.depth, n_cur, ms);
-            per_level.push(json!([tot.depth, n_cur, ms]));
-        }
+    let per_batch = if opts.levels {
+        1
+    } else {
+        u64::from(opts.batch.max(1))
     };
+    let mut b = gpu.batch()?;
+    b.dispatch(&seed, &level_args(0)[..6], n_init, group);
+    b.dispatch(&step, &step_args, 1, 1);
+    encode(&mut b, 1, per_batch);
+    let mut queued: VecDeque<InFlight> = VecDeque::from([b.commit()]);
+    let mut next_level = 1 + per_batch;
+    // two command buffers in flight, so the GPU never waits for the host between batches
+    while let Some(front_cb) = queued.pop_front() {
+        let t_level = Instant::now();
+        gpu_s += front_cb.wait()?.gpu_s;
+        if opts.levels {
+            // SAFETY: the only queued command buffer just finished
+            let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
+            let ms = t_level.elapsed().as_secs_f64() * 1e3;
+            eprintln!("level {} states {} ms {:.3}", c[CTL_DEPTH], c[CTL_N], ms);
+            per_level.push(json!([c[CTL_DEPTH], c[CTL_N], ms]));
+        }
+        if stopped() {
+            continue;
+        }
+        let depth = if opts.levels { 1 } else { 2 };
+        while queued.len() < depth {
+            let mut b = gpu.batch()?;
+            encode(&mut b, next_level, per_batch);
+            next_level += per_batch;
+            queued.push_back(b.commit());
+        }
+    }
+
+    // SAFETY: every command buffer finished
+    let c = unsafe { ctl.slice::<u32>(CTL_WORDS) };
+    let st = read_stats(&stats);
+    let tot = Totals {
+        distinct: st.added,
+        gen_all: st.gen_all + model.meta.init_generated,
+        gen_in: st.gen_in,
+        depth: u64::from(c[CTL_DEPTH]),
+        widest: u64::from(c[CTL_WIDEST]),
+    };
+    let stop = (st.err != 0).then_some(Stop {
+        err: st.err,
+        inv: st.inv,
+    });
 
     Ok(Outcome {
         totals: tot,

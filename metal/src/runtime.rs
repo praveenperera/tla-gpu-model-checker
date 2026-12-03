@@ -208,6 +208,53 @@ impl Batch {
     /// Encodes `k` over `threads` threads in threadgroups of `group`, with `args` bound at
     /// indices 0, 1, ...
     pub fn dispatch(&mut self, k: &Kernel, args: &[Arg], threads: u64, group: usize) {
+        let enc = self.bind(k, args);
+        let groups = threads.div_ceil(group as u64).max(1) as usize;
+        enc.dispatchThreadgroups_threadsPerThreadgroup(
+            MTLSize {
+                width: groups,
+                height: 1,
+                depth: 1,
+            },
+            MTLSize {
+                width: group,
+                height: 1,
+                depth: 1,
+            },
+        );
+    }
+
+    /// Encodes `k` in threadgroups of `group`, as many as the three uints at byte `offset` of
+    /// `grid` say when the dispatch runs (an earlier dispatch of this batch may write them)
+    pub fn dispatch_indirect(
+        &mut self,
+        k: &Kernel,
+        args: &[Arg],
+        grid: &Buffer,
+        offset: usize,
+        group: usize,
+    ) {
+        let enc = self.bind(k, args);
+        // SAFETY: the grid buffer outlives the command buffer, which retains it, and holds
+        // three uints at `offset`
+        unsafe {
+            enc.dispatchThreadgroupsWithIndirectBuffer_indirectBufferOffset_threadsPerThreadgroup(
+                &grid.raw,
+                offset,
+                MTLSize {
+                    width: group,
+                    height: 1,
+                    depth: 1,
+                },
+            )
+        };
+    }
+
+    fn bind(
+        &self,
+        k: &Kernel,
+        args: &[Arg],
+    ) -> &Retained<ProtocolObject<dyn MTLComputeCommandEncoder>> {
         let enc = self.enc.as_ref().expect("encoder open until commit");
         enc.setComputePipelineState(&k.pso);
         for (i, a) in args.iter().enumerate() {
@@ -224,27 +271,32 @@ impl Batch {
                 },
             }
         }
-        let groups = threads.div_ceil(group as u64).max(1) as usize;
-        enc.dispatchThreadgroups_threadsPerThreadgroup(
-            MTLSize {
-                width: groups,
-                height: 1,
-                depth: 1,
-            },
-            MTLSize {
-                width: group,
-                height: 1,
-                depth: 1,
-            },
-        );
+        enc
     }
 
     /// Commits, waits, and fails if the GPU reported an error
-    pub fn finish(mut self) -> Result<Done> {
+    pub fn finish(self) -> Result<Done> {
+        self.commit().wait()
+    }
+
+    /// Commits without waiting, so the host can encode the next batch meanwhile
+    pub fn commit(mut self) -> InFlight {
         if let Some(enc) = self.enc.take() {
             enc.endEncoding();
         }
         self.cb.commit();
+        InFlight { cb: self.cb }
+    }
+}
+
+/// A committed command buffer
+pub struct InFlight {
+    cb: Retained<ProtocolObject<dyn MTLCommandBuffer>>,
+}
+
+impl InFlight {
+    /// Waits for the GPU, and fails if it reported an error
+    pub fn wait(self) -> Result<Done> {
         self.cb.waitUntilCompleted();
         match self.cb.status() {
             MTLCommandBufferStatus::Completed => Ok(Done {
