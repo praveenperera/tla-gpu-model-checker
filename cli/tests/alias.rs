@@ -1,0 +1,276 @@
+//! The cfg's ALIAS against TLC: each counterexample of `cli/tests/specs/AliasTrace.tla` and
+//! `AliasLasso.tla` printed through an ALIAS, on every backend, compared with TLC's single-worker
+//! logs in `results/tlc/regress/alias_*-w1.log`
+
+#[path = "support/harness.rs"]
+mod harness;
+
+use std::collections::BTreeMap;
+
+use harness::{json, repo, run, stdout, warpspec};
+
+const SPEC: &str = "cli/tests/specs/AliasTrace.tla";
+
+fn cfg(alias: &str) -> String {
+    format!("cli/tests/specs/AliasTrace{alias}.cfg")
+}
+
+/// The counterexample a TLC log prints, without TLC's location suffix on action names
+fn tlc(log: &str) -> String {
+    let path = repo().join("results/tlc/regress").join(log);
+    let text = std::fs::read_to_string(&path).unwrap_or_else(|e| panic!("{path:?}: {e}"));
+    let lines: Vec<String> = text
+        .lines()
+        .skip_while(|l| !l.starts_with("Error: "))
+        .take_while(|l| !l.contains("states generated") && !l.starts_with("Finished checking"))
+        .map(|l| match (l.find(" line "), l.ends_with('>')) {
+            (Some(i), true) if l.contains(" of module ") => format!("{}>", &l[..i]),
+            _ => l.to_string(),
+        })
+        .collect();
+    lines.join("\n").trim_end().to_string()
+}
+
+/// The counterexample in warpspec's human report
+fn ours(out: &std::process::Output) -> String {
+    let text = stdout(out);
+    let lines: Vec<&str> = text
+        .lines()
+        .skip_while(|l| !l.starts_with("Error: "))
+        .take_while(|l| !l.starts_with("Times: "))
+        .collect();
+    lines.join("\n").trim_end().to_string()
+}
+
+/// Each state of a counterexample as (field, value) pairs, for the fallbacks TLC prints in its
+/// own variable order, which is not the declaration order warpspec prints
+fn states(text: &str) -> Vec<BTreeMap<String, String>> {
+    let mut out: Vec<BTreeMap<String, String>> = Vec::new();
+    for line in text.lines() {
+        if line.starts_with("State ") {
+            out.push(BTreeMap::new());
+        } else if let Some((k, v)) = line.trim_start_matches("/\\ ").split_once(" = ")
+            && let Some(s) = out.last_mut()
+        {
+            s.insert(k.to_string(), v.to_string());
+        }
+    }
+    out
+}
+
+fn check(args: &[&str]) -> std::process::Output {
+    let out = run(args);
+    assert_eq!(
+        out.status.code(),
+        Some(12),
+        "{}\n{}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    out
+}
+
+/// Fields the record constructor writes in its order, a primed field, a hidden variable, a
+/// `_format` and `ENABLED` print as TLC prints them, whichever CPU backend found the trace
+#[test]
+fn aliased_traces_match_tlc_on_every_cpu_backend() {
+    for (alias, log) in [
+        ("Derived", "alias_trace_derived-w1.log"),
+        ("Formatted", "alias_trace_formatted-w1.log"),
+        ("Enabled", "alias_trace_enabled-w1.log"),
+    ] {
+        let want = tlc(log);
+        for backend in ["jit", "c", "rustc"] {
+            let out = check(&[
+                "check",
+                SPEC,
+                &cfg(alias),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+            ]);
+            assert_eq!(
+                ours(&out),
+                want,
+                "ALIAS {alias} with --cpu-backend {backend}"
+            );
+        }
+    }
+}
+
+/// `--json` gives the ALIAS's fields as each step's `vars` and `tla`, and the state's own
+/// variables under `unaliased`
+#[test]
+fn json_steps_hold_the_alias_fields_and_the_state() {
+    let out = check(&["check", SPEC, &cfg("Derived"), "--cpu", "--json"]);
+    let v = json(&out);
+    assert_eq!(
+        v["alias"],
+        serde_json::json!({"name": "Derived", "error": null, "warnings": []})
+    );
+    let steps = v["trace"].as_array().expect("a trace");
+    assert_eq!(steps.len(), 4, "{v}");
+    let last = &steps[3];
+    assert_eq!(
+        last["vars"],
+        serde_json::json!({"history": [0, 1, 2], "label": "say \"hi\"", "next": 3, "pc": "busy", "total": 3})
+    );
+    assert_eq!(last["tla"]["history"], "<<0, 1, 2>>");
+    assert_eq!(last["tla"]["label"], r#""say \"hi\"""#);
+    assert_eq!(
+        steps[0]["vars"]["next"], 1,
+        "the primed field reads the next state"
+    );
+    assert_eq!(last["unaliased"]["vars"]["secret"], 7);
+    assert_eq!(last["unaliased"]["tla"]["log"], "<<0, 1, 2>>");
+    assert_eq!(last["action"], "Bump");
+
+    // a model without ALIAS reports none and keeps its steps as they were
+    let plain = check(&["check", SPEC, &cfg("None"), "--cpu", "--json"]);
+    let p = json(&plain);
+    assert!(p.get("alias").is_none(), "{p}");
+    assert_eq!(p["trace"][3]["vars"]["secret"], 7);
+    assert!(p["trace"][3].get("unaliased").is_none(), "{p}");
+}
+
+/// An error evaluating the ALIAS, a value that is no record and a constant ALIAS print the
+/// state's variables as TLC does, with `_ALIASEvalError` where TLC adds it, and say so
+#[test]
+fn fallbacks_print_the_state_as_tlc_does() {
+    for (alias, log) in [
+        ("Failing", "alias_trace_failing-w1.log"),
+        ("NotRecord", "alias_trace_not_record-w1.log"),
+        ("Constant", "alias_trace_constant-w1.log"),
+    ] {
+        let mut want = states(&tlc(log));
+        let out = check(&["check", SPEC, &cfg(alias), "--cpu"]);
+        let mut got = states(&ours(&out));
+        if alias == "Failing" {
+            // TLC's own message for the zero divisor
+            let tlc_msg = want[2].remove("_ALIASEvalError");
+            let msg = got[2].remove("_ALIASEvalError");
+            assert!(tlc_msg.is_some() && msg.is_some(), "{got:?}");
+            assert!(msg.unwrap().contains("6 \\\\div 0"));
+        }
+        assert_eq!(got, want, "ALIAS {alias}");
+        assert!(
+            stdout(&out).contains(&format!("Warning: ALIAS {alias} ")),
+            "{}",
+            stdout(&out)
+        );
+    }
+
+    let v = json(&check(&[
+        "check",
+        SPEC,
+        &cfg("NotRecord"),
+        "--cpu",
+        "--json",
+    ]));
+    assert_eq!(
+        v["alias"]["warnings"],
+        serde_json::json!([
+            "ALIAS NotRecord is no record on states 1, 2, 3, 4; as TLC does, those states print their variables"
+        ])
+    );
+    assert_eq!(v["trace"][0]["vars"]["secret"], 7);
+}
+
+/// The last state of a lasso's cycle steps back to its first for the primed field
+#[test]
+fn a_lasso_is_aliased_as_tlc_aliases_it() {
+    let want = tlc("alias_lasso-w1.log");
+    let out = run(&["check", "cli/tests/specs/AliasLasso.tla", "--cpu"]);
+    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    assert_eq!(ours(&out), want);
+
+    let v = json(&run(&[
+        "check",
+        "cli/tests/specs/AliasLasso.tla",
+        "--cpu",
+        "--json",
+    ]));
+    let cycle = v["lasso_trace"]["cycle"].as_array().expect("a cycle");
+    assert_eq!(cycle[2]["vars"], serde_json::json!({"now": 2, "then": 0}));
+    assert_eq!(cycle[2]["unaliased"]["vars"]["hidden"], 0);
+}
+
+/// `--continue` and `--simulate` print their traces through the ALIAS too
+#[test]
+fn continued_and_simulated_traces_are_aliased() {
+    let v = json(&check(&[
+        "check",
+        SPEC,
+        &cfg("Derived"),
+        "--cpu",
+        "--continue",
+        "--json",
+    ]));
+    let first = &v["violations"][0]["trace"][0];
+    assert_eq!(first["vars"]["total"], 0, "{v}");
+    assert!(first["vars"].get("secret").is_none(), "{v}");
+
+    let v = json(&check(&[
+        "check",
+        SPEC,
+        &cfg("Derived"),
+        "--simulate",
+        "--seed",
+        "1",
+        "--json",
+    ]));
+    let trace = v["trace"].as_array().expect("a trace");
+    let last = trace.last().expect("a state");
+    assert_eq!(last["vars"]["total"], 3, "{v}");
+    assert_eq!(last["vars"]["next"], 3, "the last state steps to itself");
+}
+
+/// An ALIAS the generator cannot fold stops the check before the search, naming it
+#[test]
+fn an_alias_the_generator_cannot_fold_is_refused() {
+    let out = run(&["check", SPEC, &cfg("Level"), "--cpu", "--json"]);
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "generation");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        msg.starts_with("ALIAS Level cannot be evaluated: ") && msg.contains("TLCGet"),
+        "{msg}"
+    );
+}
+
+/// The ALIAS only rewrites traces: the generated model is the one without it
+#[test]
+fn alias_changes_no_generated_code() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let model = |alias: &str| {
+        let path = dir.path().join(format!("{alias}.rs"));
+        let out = warpspec(&["gen", SPEC, &cfg(alias), path.to_str().expect("utf-8 path")])
+            .output()
+            .expect("run warpspec gen");
+        assert!(
+            out.status.success(),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        std::fs::read_to_string(&path).expect("the generated model")
+    };
+    let plain = model("None");
+    assert!(plain.contains("\"Small\""));
+    for alias in ["Derived", "Formatted", "Failing", "Enabled"] {
+        // the header names the cfg it was generated from
+        let strip = |s: &str| s.replace(&cfg(alias), "").replace(&cfg("None"), "");
+        assert_eq!(strip(&model(alias)), strip(&plain), "ALIAS {alias}");
+    }
+}
+
+/// A trace the Metal backend found is aliased as the CPU's is
+#[cfg(all(target_os = "macos", feature = "metal"))]
+#[test]
+fn metal_traces_are_aliased_as_tlc_aliases_them() {
+    let out = check(&["check", SPEC, &cfg("Derived"), "--gpu"]);
+    assert_eq!(ours(&out), tlc("alias_trace_derived-w1.log"));
+    let lasso = run(&["check", "cli/tests/specs/AliasLasso.tla", "--gpu"]);
+    assert_eq!(lasso.status.code(), Some(13), "{}", stdout(&lasso));
+    assert_eq!(ours(&lasso), tlc("alias_lasso-w1.log"));
+}

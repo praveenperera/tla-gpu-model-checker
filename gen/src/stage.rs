@@ -6988,12 +6988,17 @@ impl<'a> Gen<'a> {
         if cx.init {
             return Err("ENABLED in Init".into());
         }
-        if cx.over.is_some() {
-            return Err("ENABLED in the second action of \\cdot".into());
-        }
+        // a state known only at run time in the second action of `A \\cdot B` is not
+        // searched; one held as constants, as an ALIAS's is, is searched from those values
+        let over = match &cx.over {
+            Some(o) if o.values().all(is_const) => Some(o.clone()),
+            Some(_) => return Err("ENABLED in the second action of \\cdot".into()),
+            None => None,
+        };
         let base = Cx {
             stmts: Vec::new(),
             src: cx.src,
+            over,
             cache: cx.cache.clone(),
             // a value that read a primed variable read the outer action's successor
             memo: cx
