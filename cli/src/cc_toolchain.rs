@@ -84,6 +84,13 @@ pub const ZIG_RELEASES: &[ZigRelease] = &[
         kind: ArchiveKind::TarXz,
     },
     ZigRelease {
+        platform: "x86_64-macos",
+        url: "https://ziglang.org/download/0.17.1/zig-x86_64-macos-0.17.1.tar.xz",
+        sha256: "9af07b20319fbd0c92ee46ad23e81d6a782b1aaea2cfb8dcbff35f1d2c7ddbb7",
+        size: 59_496_824,
+        kind: ArchiveKind::TarXz,
+    },
+    ZigRelease {
         platform: "x86_64-windows",
         url: "https://ziglang.org/download/0.17.1/zig-x86_64-windows-0.17.1.zip",
         sha256: "b03f477a1943673e02aca0f570e8030dffd536ce1f45cbc4d3326ec31159562e",
@@ -893,6 +900,7 @@ mod tests {
             ("x86_64", "linux"),
             ("aarch64", "linux"),
             ("aarch64", "macos"),
+            ("x86_64", "macos"),
             ("x86_64", "windows"),
         ] {
             let r = zig_release_for(arch, os).unwrap_or_else(|| panic!("{arch}-{os}"));
