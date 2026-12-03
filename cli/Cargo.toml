@@ -15,9 +15,19 @@ pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ targe
 bin-dir = "{ bin }{ binary-ext }"
 pkg-fmt = "tgz"
 
+# Windows ships a .zip, which holds warpspec.exe and tla-gpu-gen.exe
+[package.metadata.binstall.overrides.x86_64-pc-windows-msvc]
+pkg-url = "{ repo }/releases/download/v{ version }/warpspec-v{ version }-{ target }.zip"
+pkg-fmt = "zip"
+
 [[bin]]
 name = "warpspec"
 path = "src/main.rs"
+
+[features]
+default = ["metal"]
+# the Metal backend, used on macOS only; other targets build without it either way
+metal = ["dep:warpspec-metal"]
 
 [dependencies]
 clap = { version = "4", features = ["derive"] }
@@ -25,6 +35,10 @@ color-eyre = "0.6"
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
+
+# the Metal backend exists only on macOS
+[target.'cfg(target_os = "macos")'.dependencies]
+warpspec-metal = { path = "../metal", optional = true }
 
 [dev-dependencies]
 tempfile = "3"

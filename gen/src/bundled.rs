@@ -172,9 +172,10 @@ const NATIVE: &[(&str, &str, Binding)] = &[
     ("DyadicRationals", "Reduce", Binding::Operator),
 ];
 
-/// Whether `src`, the source of module `name`, is the built-in text
+/// Whether `src`, the source of module `name`, is the built-in text. Line endings are not
+/// compared, so a copy checked out with CRLF line endings, as git does on Windows, still is
 pub fn is_builtin_text(name: &str, src: &str) -> bool {
-    source(name) == Some(src)
+    source(name).is_some_and(|b| b.lines().eq(src.lines()))
 }
 
 /// The operators of `NATIVE` whose definition in scope is their module's own: the last
@@ -202,6 +203,12 @@ pub fn natives(
         })
         .map(|(_, op, _)| *op)
         .collect()
+}
+
+/// Whether the generator computes operator `op` of module `module` natively, as TLC's Java
+/// override does, when it is in scope
+pub fn has_native(module: &str, op: &str) -> bool {
+    NATIVE.iter().any(|(m, o, _)| *m == module && *o == op)
 }
 
 /// Whether TLC overrides operator `op` of module `module` in a way the generator refuses
@@ -260,6 +267,19 @@ mod tests {
                 });
             assert_eq!(named, Some(*name));
         }
+    }
+
+    #[test]
+    fn builtin_text_ignores_line_endings() {
+        let lf = source("Folds").expect("Folds is bundled");
+        let crlf = lf.replace("\r\n", "\n").replace('\n', "\r\n");
+        assert!(is_builtin_text("Folds", lf));
+        assert!(is_builtin_text("Folds", &crlf));
+        assert!(!is_builtin_text(
+            "Folds",
+            &lf.replacen("MapThenFoldSet", "MapThenFold", 1)
+        ));
+        assert!(!is_builtin_text("Folds", ""));
     }
 
     #[test]

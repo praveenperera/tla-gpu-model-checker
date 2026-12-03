@@ -427,8 +427,17 @@ impl FpTable {
         Self(atomics)
     }
 
-    /// Inserts `fp`, reporting the table full after `probes` probes: 0 = present, 1 = added,
-    /// 2 = full, with the slot the key sits in
+    /// 0 = present, 1 = added, 2 = full
+    pub(crate) fn insert<P: Spec>(&self, fp: u64) -> u32 {
+        self.insert_at::<P>(fp).0
+    }
+
+    /// `insert`, with the slot the key sits in
+    fn insert_at<P: Spec>(&self, fp: u64) -> (u32, usize) {
+        self.insert_within::<P>(fp, MAX_PROBE)
+    }
+
+    /// `insert_at`, reporting the table full after `probes` probes
     fn insert_within<P: Spec>(&self, fp: u64, probes: u32) -> (u32, usize) {
         let cap = self.0.len() as u64;
         let mut i = P::slot_of(fp, cap);
@@ -765,14 +774,14 @@ pub struct AutoArgs {
     /// before the run moves to the compact set and spills to files, in bytes with an optional K,
     /// M, G or T suffix [default: half the memory available when the run starts, from
     /// /proc/meminfo, else 4G]
-    #[arg(long, value_name = "BYTES", value_parser = crate::spill::parse_bytes, conflicts_with_all = ["slots", "compact"])]
+    #[arg(long, value_name = "BYTES", value_parser = crate::spill::parse_bytes, conflicts_with_all = ["slots", "compact", "continue_search"])]
     pub auto_ram: Option<u64>,
     /// Where such a run spills, in a directory of its own removed when it ends [default: the
     /// system temp directory]
-    #[arg(long, value_name = "DIR", conflicts_with_all = ["slots", "compact"])]
+    #[arg(long, value_name = "DIR", conflicts_with_all = ["slots", "compact", "continue_search"])]
     pub auto_spill_dir: Option<std::path::PathBuf>,
     /// Slots the auto-sized table starts with, at least 16
-    #[arg(long, value_name = "SLOTS", default_value_t = AUTO_START, hide = true, conflicts_with_all = ["slots", "compact"])]
+    #[arg(long, value_name = "SLOTS", default_value_t = AUTO_START, hide = true, conflicts_with_all = ["slots", "compact", "continue_search"])]
     pub auto_start: u64,
 }
 
@@ -783,7 +792,7 @@ impl AutoArgs {
             bail!("--auto-start takes at least 16 slots");
         }
 
-        let ram = self.auto_ram.or_else(|| crate::spill::available_memory().map(|a| a / 2)).unwrap_or(AUTO_RAM_FALLBACK);
+        let ram = self.auto_ram.or_else(|| crate::memory::available().map(|a| a / 2)).unwrap_or(AUTO_RAM_FALLBACK);
         // the table starts at no more than a quarter of the budget, leaving room for the
         // frontier and the doubled table
         let fit = (ram / 8 / 4).max(16);
@@ -1022,6 +1031,25 @@ pub fn cpu_bfs(args: &GenArgs, threads: usize, slots: Option<u64>, compact: Opti
             with_model!(args.model.as_str(), P, traced::<P>(cpu_bfs_of::<P>(args.inline, threads, &sizing), t, threads))
         }
     }
+}
+
+/// The CPU search that keeps going past every failure (`--continue`, continue_check.rs)
+pub fn cpu_continue(args: &GenArgs, threads: usize, slots: u64) -> Result<Value> {
+    if !args.skip_liveness && with_model!(args.model.as_str(), P, Ok::<bool, Report>(P::LIVE))? {
+        bail!("--continue checks safety only; pass --skip-liveness to leave the model's liveness PROPERTIES unchecked");
+    }
+
+    with_model!(args.model.as_str(), P, crate::continue_check::run::<P>(args.inline, threads, slots, args.trace))
+}
+
+/// Depth-first iterative deepening over behaviors of at most `max_depth` states, TLC's
+/// `-dfid` (`dfid.rs`): safety only, on one thread, as TLC runs it
+pub fn cpu_dfid(args: &GenArgs, max_depth: u32) -> Result<Value> {
+    if !args.skip_liveness && with_model!(args.model.as_str(), P, Ok::<bool, Report>(P::LIVE))? {
+        bail!("--dfid checks invariants, []P properties and deadlock only; the model has other PROPERTIES, so pass --skip-liveness");
+    }
+
+    with_model!(args.model.as_str(), P, crate::dfid::run::<P>(args.inline, max_depth, !args.trace.no_trace))
 }
 
 /// The plain CPU search: level by level, each level's states expanded across `threads` into one

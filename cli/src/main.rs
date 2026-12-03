@@ -6,11 +6,18 @@
 //! safety property violated, 13 temporal/liveness property violated, 76 an error evaluating an
 //! invariant, 75 one computing a successor, and 1 for anything that stopped the check itself
 //! (usage, an unsupported construct, a build failure, a full table)
+//!
+//! On macOS the GPU is Metal: the generator also lowers the model to MSL, which the CLI
+//! compiles and searches in-process, so a GPU check needs no rustc (`metal` feature, on by
+//! default)
 
 mod backend;
 mod cache;
 mod check;
 mod generator;
+mod gpu_build;
+#[cfg(all(feature = "metal", target_os = "macos"))]
+mod metal;
 mod outcome;
 mod report;
 mod runner;
@@ -54,7 +61,8 @@ struct GeneratorFlags {
     /// TLC's integers are 32-bit
     #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=32))]
     int_bits: Option<u32>,
-    /// Skip liveness, action and initial-state PROPERTY checks (required for --gpu or --compact)
+    /// Skip liveness, action and initial-state PROPERTY checks (required for --compact, and
+    /// for --gpu on NVIDIA; Metal runs a model with them on the CPU)
     #[arg(long)]
     skip_liveness: bool,
 }
@@ -68,7 +76,8 @@ struct CheckArgs {
     /// Run on the CPU even when a GPU is available
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
-    /// Run on GPU 0; fails with a setup hint when no GPU or cuda-oxide toolchain is found
+    /// Run on the GPU: Metal on macOS, else NVIDIA GPU 0; fails with a setup hint when no GPU
+    /// (or, for NVIDIA, no cuda-oxide toolchain) is found
     #[arg(long)]
     gpu: bool,
     /// CPU worker threads, or `auto` for one per core
@@ -98,17 +107,34 @@ struct CheckArgs {
     spill_ram: Option<u64>,
     #[command(flatten)]
     generator: GeneratorFlags,
+    /// Search depth first with iterative deepening, as TLC's `-dfid MAX_DEPTH` does: check
+    /// every behavior of at most MAX_DEPTH states (Init's counting as the first) against the
+    /// invariants, and its first MAX_DEPTH - 1 states for deadlock, on one CPU thread with no
+    /// frontier; stop early once no state is left. PROPERTIES other than []P need
+    /// --skip-liveness
+    #[arg(
+        long,
+        value_name = "MAX_DEPTH",
+        value_parser = check::parse_depth,
+        conflicts_with_all = ["gpu", "compact", "spill", "spill_ram", "frontier", "slots", "trace_limit", "continue_search"]
+    )]
+    dfid: Option<std::num::NonZeroU32>,
     /// Do not reconstruct or print a counterexample trace on violation or deadlock
     #[arg(long)]
     no_trace: bool,
     /// Maximum states the counterexample trace search may keep (a number or 2^k)
     #[arg(long, value_name = "N", value_parser = check::parse_count)]
     trace_limit: Option<u64>,
+    /// Keep searching past invariant violations, deadlocks and encoding overflows, then
+    /// report each with a shortest trace (TLC's -continue); runs on the CPU
+    #[arg(long = "continue")]
+    continue_search: bool,
     /// Print one JSON object on stdout instead of the human-readable summary
     #[arg(long)]
     json: bool,
     /// Where generated models, compiled runners and the shared build directory live
-    /// [default: $WARPSPEC_CACHE_DIR, else $XDG_CACHE_HOME/warpspec, else ~/.cache/warpspec]
+    /// [default: $WARPSPEC_CACHE_DIR, else $XDG_CACHE_HOME/warpspec, else ~/.cache/warpspec,
+    /// or %LOCALAPPDATA%\warpspec on Windows]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
     /// Regenerate and recompile the model in a scratch directory instead of reusing or
@@ -188,7 +214,8 @@ fn check_options(args: CheckArgs) -> CheckOptions {
     CheckOptions {
         spec: args.spec,
         cfg: args.cfg,
-        backend: BackendChoice::from_flags(args.cpu, args.gpu),
+        // the depth-first search runs on the CPU only
+        backend: BackendChoice::from_flags(args.cpu || args.dfid.is_some(), args.gpu),
         threads: args.threads,
         slots: args.slots,
         compact: args.compact,
@@ -202,8 +229,10 @@ fn check_options(args: CheckArgs) -> CheckOptions {
             int_bits: args.generator.int_bits,
             skip_liveness: args.generator.skip_liveness,
         },
+        dfid: args.dfid,
         no_trace: args.no_trace,
         trace_limit: args.trace_limit,
+        continue_search: args.continue_search,
         cache_dir: args.cache_dir,
         no_cache: args.no_cache,
         build_only: args.build_only,

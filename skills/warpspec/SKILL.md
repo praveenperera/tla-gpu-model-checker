@@ -12,6 +12,7 @@ description: Model-check a protocol, state machine or concurrent algorithm by wr
 ```bash
 # --skill-dir also installs this skill, as DIR/warpspec
 curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/install.sh | sh -s -- --skill-dir ~/.claude/skills
+# on Windows x64 (PowerShell):     & ([scriptblock]::Create((irm https://github.com/praveenperera/warpspec/releases/latest/download/install.ps1)))
 # or with npm (Node 18 or newer):  npm install -g warpspec
 # or without installing:           npx warpspec check Spec.tla --json
 # or with cargo-binstall, one crate at a time:
@@ -20,7 +21,7 @@ curl -LSfs https://github.com/praveenperera/warpspec/releases/latest/download/in
 # or from a checkout:      cargo install --path cli && cargo install --path gen  # Rust 1.89 or newer
 ```
 
-Each run also needs `cargo` (Rust 1.88 or newer) and a C compiler, because the checker compiles every spec to native code. Only the first run builds dependencies; after that a new spec compiles in a second or two, and an unchanged one starts immediately.
+Each run also needs `cargo` (Rust 1.88 or newer) and a C compiler (the Visual Studio C++ build tools on Windows), because the checker compiles every spec to native code. Only the first run builds dependencies; after that a new spec compiles in a second or two, and an unchanged one starts immediately.
 
 ## Workflow
 
@@ -41,7 +42,7 @@ Each run also needs `cargo` (Rust 1.88 or newer) and a C compiler, because the c
 
 4. On success, `stats.distinct`, `stats.generated` and `stats.depth` match TLC exactly. Use them to check that the model explores what you meant: a tiny `distinct` usually means the guards are too strict. If `unchecked_assumptions` is not empty, the generator could not evaluate those ASSUMEs, which TLC checks before the search; the pass holds only if they are TRUE, so confirm them with TLC or rewrite them as constant expressions.
 
-5. On invariant or deadlock violations, `warpspec` reconstructs a shortest counterexample trace (`trace` in `--json`, TLC-style state dump in human output; pass `--no-trace` to skip or `--trace-limit N` to cap). Liveness violations print a lasso: `lasso_trace.stem` leads from an initial state into `lasso_trace.cycle`, which repeats forever, and `lasso_trace.back_to` names the step that closes the cycle (`action` is `Stuttering` when the last state stays put forever). Each state has the same `vars`/`tla` shape as a `trace` step.
+5. On invariant or deadlock violations, `warpspec` reconstructs a shortest counterexample trace (`trace` in `--json`, TLC-style state dump in human output; pass `--no-trace` to skip or `--trace-limit N` to cap). To see every failing invariant at once, pass `--continue` (CPU only): the search covers the whole state space, and `violations` in `--json` lists each failing invariant, deadlock or encoding overflow with how many states failed that way (`states`), the length of its shortest trace (`depth`) and that `trace`; the exit code is the highest-ranked failure's. Liveness violations print a lasso: `lasso_trace.stem` leads from an initial state into `lasso_trace.cycle`, which repeats forever, and `lasso_trace.back_to` names the step that closes the cycle (`action` is `Stuttering` when the last state stays put forever). Each state has the same `vars`/`tla` shape as a `trace` step.
 
 ## Spec template
 
@@ -101,16 +102,18 @@ INVARIANTS TypeOK MutualExclusion
 
 - Increase one constant at a time; distinct states usually grow geometrically. The JSON gives `stats.seconds` and `stats.distinct_per_s` so you can extrapolate.
 - `--threads N` sets the CPU thread count (default: all cores). On the CPU the fingerprint table sizes itself: it starts at 8 MiB, doubles as the search fills it, and past half the available memory the run moves to the compact set and spills to files in the cache directory, with exact counts, so leave the sizing flags out. `--slots N` (or `2^k`) fixes the table at N slots of 8 bytes instead, and the run stops with a capacity error once it fills (on the GPU the table is fixed, 2^27 slots by default). `--compact 2^k` stores states in about 6 bytes each, and `--compact 2^k --spill DIR` (on a fast disk) lets such a run outgrow it into host memory and then files; spilling is slower.
+- `--dfid N` checks only behaviors of at most N states, depth first on one CPU thread, as TLC's `-dfid N` does. It finds a shallow bug in a model too large to check in full, with no frontier to hold. `stats.dfid.complete` is `false` when states deeper than N were left unexplored, so a pass covers only that depth, and a deadlock only one state short of it. Its `generated` count includes every state each deepening iteration expanded again.
 - `--gpu` runs on an NVIDIA GPU, 10–40× faster than the CPU on large models. The first run of each spec compiles kernels with cuda-oxide (installed by `cargo xtask build install-oxide` in a checkout), which takes minutes. If anything is missing, the error is a one-line setup hint. Without `--cpu` or `--gpu`, the checker uses a GPU when one and the toolchain are present, and the CPU otherwise.
 
 ## Useful flags
 
 ```
 warpspec check Spec.tla [Spec.cfg] [--cpu|--gpu] [--threads N|auto] [--slots N] [--compact BUCKETS]
-              [--frontier N] [--spill DIR [--spill-ram BYTES]] [--skip-liveness] [--no-trace]
-              [--trace-limit N] [--lib DIR]... [--int-bits N]
+              [--frontier N] [--spill DIR [--spill-ram BYTES]] [--dfid MAX_DEPTH]
+              [--skip-liveness] [--no-trace]
+              [--trace-limit N] [--continue] [--lib DIR]... [--int-bits N]
               [--json] [--cache-dir DIR] [--no-cache]
 warpspec gen Spec.tla Spec.cfg Out.rs      # only the generated Rust, to see how a spec was lowered
 ```
 
-Compiled models are cached in `~/.cache/warpspec` (override with `--cache-dir` or `WARPSPEC_CACHE_DIR`). Delete that directory to reclaim space.
+Compiled models are cached in `~/.cache/warpspec`, or `%LOCALAPPDATA%\warpspec` on Windows (override with `--cache-dir` or `WARPSPEC_CACHE_DIR`). Delete that directory to reclaim space.
