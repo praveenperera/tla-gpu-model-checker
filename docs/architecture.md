@@ -81,6 +81,42 @@ Under the default backend the check then runs on the CPU, with a note on stderr 
 
 `outcome` is `cpu_fallback` or `refused`, and `subject.kind` is `variable`, `operator`, `property`, `flag` or `env`. `subject` and `location` are `null` when a blocker has none. The report's `notes` also carry one line per fallback, as before.
 
+## Model libraries
+
+The CPU drivers also run a model that was not compiled into the runner. The model is a shared library loaded through the model ABI (`host/src/model_abi.rs`; the C declarations are in `host/tests/fixtures/model_abi.h`), so whatever backend produced it (a C compiler, JIT code or an interpreter) needs no rustc for each spec. A runner built with `host/`'s `dynamic` feature takes `gen-cpu-bfs --lib PATH` in place of `--model NAME`. It runs the plain search, `--compact`, `--spill`, counterexample traces and the liveness pass, all exactly as for a compiled-in model. The GPU driver refuses `--lib`. A runner built with `sweep,dynamic` and an empty model list holds only these drivers, so one build serves every model library.
+
+The library exports `warpspec_model_vtable`, which returns a `ModelVTable`: a metadata pointer, a `ctx` passed back to every callback, and the callbacks. The metadata (`ModelAbiMeta`) gives `abi_version` (1), `words` per state (1 to 64), the model's name, `check_deadlock`, `has_symmetry` and `has_view` (which describe the model and which the runner does not read), Init's generated count, the variable, slot and invariant names, and optionally the liveness tables: state and step atoms, fairness, initial and action property atoms, and one tableau with acceptance sets per check, in the layout `gen/src/liveness.rs` emits. The callbacks are:
+
+| Callback | Contract |
+|---|---|
+| `init(ctx, emit, user)` | Emits Init's states that satisfy the CONSTRAINT; returns 0 |
+| `successors(ctx, state, emit, user)` | Emits one event per successor Next generates: kept (with the state), pruned by the CONSTRAINT, or overflow (stops the run, exit 75). Returns how many Next generated, where 0 is a deadlock. One call covers a whole state, to keep calls across the boundary few |
+| `traced_successors(ctx, state, emit, user)` | Emits each kept successor with its slot, in `successors`' order, for traces |
+| `invariants_hold(ctx, state)` | 0, or 1 + the index of the first failing invariant, with bit 30 set for an evaluation error or bit 29 for an encoding overflow, as in a generated model |
+| `decode_var(ctx, state, i, visitor, user)` | Decodes variable `i` through a visitor of ints, Booleans, strings, model values, and open/field/close for sets, sequences, records and functions. The runner prints values as TLC does and writes them to JSON from these calls |
+| `fingerprint(ctx, state)` | Optional, for a VIEW or a SYMMETRY. Without it the runner hashes the words `canonicalize` writes, or else the state's own words |
+| `canonicalize(ctx, state, out)` | Optional: writes the orbit representative that the runner fingerprints, while the state itself is kept as generated |
+| `live_state`, `live_step` | Required with liveness tables: set the atom bits of a state or a step |
+
+The loader parses everything once, when the library is loaded. It checks the version, the width, every required callback, every pointer and length, UTF-8 names, and that every atom and tableau index is in range. It then copies the names and tables into the runner and evaluates Init. A malformed table is refused with the field named, before the search starts. The drivers keep states in fixed-size arrays, so a model of `words` words runs as `DynamicSpec<W>` at the smallest compiled width `W` that holds it (each of 1 to 16, then 20, 24, 32, 48 and 64). The words past `words` stay zero, and the callbacks see only the model's own words. Callbacks run on every search thread at once with the same `ctx`, and must not keep the pointers they are passed.
+
+The tests export the compiled-in generated models through the ABI and require identical counts, verdicts, traces and liveness lassos from both paths. They also compile a DieHard written by hand in C (`host/tests/fixtures/diehard.c`) and match TLC's counts and counterexample trace.
+
+### C compilers
+
+A model lowered to C becomes a library with `-std=c99 -O2 -shared` (`cli/src/cc_toolchain.rs`). `warpspec toolchain [--install-zig] [--json]` reports the compiler discovery picks, in this order. Discovery takes the first compiler that builds a probe library:
+
+1. `WARPSPEC_CC`, a program and its leading arguments (for example `zig cc`). When it is set, it is the only candidate, so a broken override is an error rather than skipped.
+2. `clang`, `gcc` and `cc` on `PATH`.
+3. `zig` on `PATH`, then a Zig installed earlier under `<cache>/toolchains/zig-<version>/`, run as `zig cc`.
+4. A Zig download, only with consent: `--install-zig` or `WARPSPEC_INSTALL_ZIG=1`, or a yes to a `[y/N]` prompt on an interactive terminal outside CI. A non-interactive run never downloads. Without consent discovery returns `Unavailable` with every candidate it tried, so a caller can fall back to a backend that needs no C compiler.
+
+The download is the official Zig 0.17.1 release for `x86_64-linux`, `aarch64-linux`, `aarch64-macos` or `x86_64-windows`, fetched with the system's `curl` over HTTPS only. Its SHA-256 must equal the hash pinned in the source before `tar` unpacks it. It unpacks into a staging directory beside the destination and moves into place with one rename, so an interrupted or concurrent install never leaves a partial toolchain. The cache layout gains:
+
+| Path | Contents |
+|---|---|
+| `toolchains/zig-<version>/` | The Zig the installer downloaded, used as `zig cc` |
+
 ## Front end
 
 `gen/` (`tla-gpu-gen SPEC CFG OUT.rs`) parses and checks the spec with `warpspec-syntax` (`syntax/`, see [syntax.md](syntax.md)), a Rust port of SANY: `check_file` loads the root module and every module it extends or instantiates, from the spec's directory, then each `--lib` directory, then the built-in modules, and reports SANY's lexical, syntax, semantic and level errors, which the generator refuses the spec with. Each module it loaded is then lowered to the expression tree the generator evaluates, except the standard modules (`Naturals`, `Integers`, `Reals`, `Sequences`, `FiniteSets`, `TLC`) and the proof modules, which are evaluated natively or not at all. The generator reads modules by name, so a spec that loads two different modules of one name, such as a module `Inner` nested in each of two modules, or nests a module named like a standard or proof module, is refused. The generator reads INIT and NEXT (or a SPECIFICATION of the form `Init /\ [][Next]_vars`, with any fairness conjuncts, possibly through definitions such as `LiveSpec == Spec /\ Fairness`), CONSTANTS, INVARIANTS, PROPERTIES, CONSTRAINT, ACTION_CONSTRAINT and SYMMETRY. PROPERTIES beyond `[]P` and the SPECIFICATION's fairness go to the liveness pass (below); `--skip-liveness` leaves them unchecked and names them in the model's notes. VIEW is refused, because TLC keeps the first state to reach each view, so its generated count depends on its exploration order. So are POSTCONDITION and `_PERIODIC`, which the generator does not evaluate, a table entry `F(a, b) = v` for an operator constant, and an entry whose name is qualified (`I!D = v`) or an operator symbol (`++ <- R`). The cfg is read as TLC reads it: values are natural numbers up to 2147483647, strings without escape sequences, Booleans, model values and sets with commas between their members, so a negative number or a tuple is an error.
@@ -347,7 +383,7 @@ cargo xtask build ptx sm_120   # or sm_89 for an L40S; older-arch PTX JITs forwa
 | `model/ewd998.rs`, `model/lamport.rs` | Hand-written models the generator was measured against |
 | `model/cset.rs` | The compact visited set |
 | `cli/` | `warpspec`, the one-command CLI: generate, compile into a cached runner, run and report |
-| `host/` | The CPU and GPU (`--features gpu`) BFS drivers and the CPU depth-first iterative deepening driver; prints one JSON object per run |
+| `host/` | The CPU and GPU (`--features gpu`) BFS drivers, the CPU depth-first iterative deepening driver, and the model ABI that runs a model library on the CPU drivers (`--features dynamic`); prints one JSON object per run |
 | `kernels/` | The cuda-oxide kernel crate and the committed PTX |
 | `metal/` | `warpspec-metal`, the Metal driver: an objc2-metal runtime, the MSL prelude, BFS and trace kernels, and a hand-ported golden EWD998 |
 | `trace/` | `warpspec-trace`, the counterexample search and the layout descriptor that decodes and prints a backend's packed states without the compiled model |
