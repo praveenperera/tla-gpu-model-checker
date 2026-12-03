@@ -64,7 +64,9 @@ fn tokens_in_parse_order_then_strings_in_analysis_order() {
     assert!(at("\\in") < at("["));
     assert!(at("-") < at("+"));
     assert!(at("\\propto") < at("\\cup"));
-    assert!(at("\\cup") < at("Root"));
+    // the parser interns `@` as it is built, after its table and before any spec's token
+    assert!(at("\\cup") < at("@"));
+    assert!(at("@") < at("Root"));
     // every token of a file is read alike: numbers, punctuation and a module's closing line,
     // but the begin line's `MODULE` only as part of its token
     let nums = spec("tokens", &[("Tokens", "a == <<1, 2>>\nb == 0")]);

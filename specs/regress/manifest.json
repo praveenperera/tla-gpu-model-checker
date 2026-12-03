@@ -2019,6 +2019,54 @@
           "stateDepth": 1
         }
       ]
+    },
+    {
+      "path": "specs/regress/SetSortTupleRecord.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetSortTupleRecord.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetSortSymbolic.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetSortSymbolic.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/TupleRecordEq.tla",
+      "models": [
+        {
+          "path": "specs/regress/TupleRecordEq.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SeqRecordEq.tla",
+      "models": [
+        {
+          "path": "specs/regress/SeqRecordEq.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/TupleRecordSizes.tla",
+      "models": [
+        {
+          "path": "specs/regress/TupleRecordSizes.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
     }
   ]
 }

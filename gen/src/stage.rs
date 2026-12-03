@@ -1196,8 +1196,14 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
         }
         (Sig::Fcn(g), Sig::Fcn(h)) => {
             let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
-            if !keys.iter().copied().eq(h.iter().map(|(k, _)| k)) {
-                return (Stops::Never, false);
+            let other: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
+            if keys != other {
+                let s = if domains_stop(&keys, &other) {
+                    Stops::Always
+                } else {
+                    Stops::Never
+                };
+                return (s, false);
             }
             match ord.members(&keys) {
                 Some(order) => in_order(order.into_iter().map(|i| (&g[i].1, &h[i].1)), ord),
@@ -1225,14 +1231,27 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
     }
 }
 
+/// Whether TLC stops on `x = y` for functions, tuples or records whose domains `xs` and `ys`
+/// differ, before it compares any value. A record stops on anything that is no record, while
+/// of two other domains of one size, TLC compares the domains themselves, stopping on keys of
+/// two kinds, such as a tuple's indices and a record's names
+fn domains_stop(xs: &[&CV], ys: &[&CV]) -> bool {
+    let record = |ks: &[&CV]| ks.iter().all(|k| matches!(k, CV::Str(_)));
+    (!xs.is_empty() && record(xs) && !record(ys))
+        || (xs.len() == ys.len() && xs.iter().any(|k| ys.iter().any(|l| top_cv(k) != top_cv(l))))
+}
+
 /// Whether TLC stops sorting a set whose elements have signatures `xs`: its sort compares
-/// each element with its neighbors in the result, so two elements of kinds it cannot compare
-/// always stop it, while two that stop it only on some values are taken as stopping it
-/// wherever they meet
+/// each element with its neighbors in the result, either way round, so two elements of kinds
+/// it cannot compare always stop it, while two that stop it only on some values are taken as
+/// stopping it wherever they meet
 fn unsortable(xs: &[Sig], ord: &TlcOrder) -> Stops {
     let mut out = Stops::Never;
     for (i, x) in xs.iter().enumerate() {
-        for y in &xs[i + 1..] {
+        for (j, y) in xs.iter().enumerate() {
+            if i == j {
+                continue;
+            }
             match sig_stops(x, y, ord).0 {
                 Stops::Always => return Stops::Always,
                 Stops::Depends => out = Stops::Depends,
@@ -1334,13 +1353,13 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
             Clash::Unequal => Ok(false),
         };
     }
+    // TLC sorts a listed set before comparing it with any set, even one it does not list
+    let unsorted = |c: &CV| matches!(c, CV::Set(a) if sort_stops(a, ord));
+    if unsorted(x) || unsorted(y) {
+        return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
+    }
     if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
         return set_eq(x, y);
-    }
-    if let (CV::Set(a), CV::Set(b)) = (x, y)
-        && (sort_stops(a, ord) || sort_stops(b, ord))
-    {
-        return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
     }
     let pairs = match (x, y) {
         (CV::Set(a), CV::Set(b)) if a.len() == b.len() => match (ord.sort(a), ord.sort(b)) {
@@ -1360,10 +1379,14 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
         (CV::Set(_), CV::Set(_)) => return Ok(false),
         _ => match (x.graph(), y.graph()) {
             (Some(g), Some(h)) => {
-                if g.len() != h.len() || g.iter().zip(&h).any(|((k, _), (l, _))| k != l) {
+                let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+                let other: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
+                if keys != other {
+                    if domains_stop(&keys, &other) {
+                        return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
+                    }
                     return Ok(false);
                 }
-                let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let Some(order) = ord.members(&keys) else {
                     let each: Vec<R<bool>> = g
                         .iter()
@@ -2153,7 +2176,13 @@ impl<'a> Gen<'a> {
                 // or a value it stops on, even one of the same kind such as `<<"s">>` and `<<1>>`
                 let (mut same, mut stop) = (Vec::new(), Vec::new());
                 for (i, y) in u.list.iter().enumerate() {
-                    match cv_tlc_eq(y, x, &self.order) {
+                    // TLC's `=` asks its left side, which may stop where the right would not
+                    let r = if matches!(a, E(..)) {
+                        cv_tlc_eq(y, x, &self.order)
+                    } else {
+                        cv_tlc_eq(x, y, &self.order)
+                    };
+                    match r {
                         Ok(true) => same.push(i),
                         Ok(false) => {}
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => stop.push(i),
@@ -2185,7 +2214,13 @@ impl<'a> Gen<'a> {
                 let (mut eq, mut err) = (no(), no());
                 for (i, x) in u.list.iter().enumerate() {
                     let hit = B(self.t(cx, "bool", format!("{c} == {i}")));
-                    let t = self.tri_where(cx, &hit, |cx| self.tri(cx, &C(x.clone()), other))?;
+                    let m = C(x.clone());
+                    let (l, r) = if matches!(a, E(..)) {
+                        (&m, other)
+                    } else {
+                        (other, &m)
+                    };
+                    let t = self.tri_where(cx, &hit, |cx| self.tri(cx, l, r))?;
                     let e = self.and(cx, hit.clone(), t.eq)?;
                     eq = self.or(cx, eq, e)?;
                     let s = self.and(cx, hit, t.err)?;
@@ -2217,14 +2252,48 @@ impl<'a> Gen<'a> {
                 )?
             }
             (Seq(t, c), other) | (other, Seq(t, c)) => {
-                // a function whose domain is not 1..n is no sequence
-                let Some(g) = seq_graph(other) else {
-                    return Ok(Tri::val(no()));
-                };
-                let n = g.len();
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
+                // a function whose domain is not 1..n is no sequence, though TLC may stop on
+                // comparing the two domains (see `domains_stop`)
+                let Some(g) = seq_graph(other) else {
+                    let Some(h) = graph(other) else {
+                        return Ok(Tri::val(no()));
+                    };
+                    let keys: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
+                    let cap = cap.unwrap();
+                    // the lengths whose domain 1..len TLC stops on
+                    let stops: Vec<usize> = (0..=cap)
+                        .filter(|&l| {
+                            let idx: Vec<CV> = (1..=l as i64).map(CV::Int).collect();
+                            let idx: Vec<&CV> = idx.iter().collect();
+                            if matches!(a, Seq(..)) {
+                                domains_stop(&idx, &keys)
+                            } else {
+                                domains_stop(&keys, &idx)
+                            }
+                        })
+                        .collect();
+                    let len = self.seq_len(cx, t, c);
+                    let err = match stops[..] {
+                        [] => no(),
+                        // every length from the first, as one test
+                        [lo, ..] if stops.len() > 1 && stops.len() == cap + 1 - lo => {
+                            self.arith(cx, "<=", C(CV::Int(lo as i64)), len)?
+                        }
+                        _ => {
+                            let mut err = no();
+                            for l in stops {
+                                let at = self.eq_in(cx, &len, &C(CV::Int(l as i64)))?;
+                                err = self.or(cx, err, at)?;
+                            }
+                            err
+                        }
+                    };
+                    return Ok(Tri { eq: no(), err });
+                };
+                let n = g.len();
                 if n > cap.unwrap() {
                     return Ok(Tri::val(no()));
                 }
@@ -2257,7 +2326,11 @@ impl<'a> Gen<'a> {
                 let ka: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let kb: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
                 if ka != kb {
-                    return Ok(Tri::val(no()));
+                    return Ok(if domains_stop(&ka, &kb) {
+                        Tri::stop()
+                    } else {
+                        Tri::val(no())
+                    });
                 }
                 let order = self.order.members(&ka);
                 let items: Vec<(V, V, V)> = g
@@ -5478,7 +5551,9 @@ impl<'a> Gen<'a> {
             }
             let before = self.state_reads.get();
             let raised = (cx.raised, cx.unlogged);
-            let v = self.memo_ev(cx, format!("D{n}"), |cx| self.ev(cx, &None, &d.body))?;
+            let v = self.nested(n, || {
+                self.memo_ev(cx, format!("D{n}"), |cx| self.ev(cx, &None, &d.body))
+            })?;
             // a constant that came from reading a constant-valued variable (in Init, or a
             // primed read of an assigned constant) holds only in this branch, and one whose
             // evaluation raised checks must raise them again at each use, under its guards

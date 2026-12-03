@@ -4097,6 +4097,8 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             "RECURSIVE R\nR == R\nInit == x = 0\nNext == UNCHANGED x\nInv == R",
             // the actions Next splits into
             "RECURSIVE R(_)\nR(n) == x' = x /\\ R(n)\nInit == x = 0\nNext == R(0)\nInv == TRUE",
+            // a definition without parameters inside an expression
+            "RECURSIVE R\nR == IF x = 0 THEN R ELSE TRUE\nInit == x = 0\nNext == UNCHANGED x\nInv == R",
         ];
         for body in cases {
             let err = std::thread::Builder::new()

@@ -172,7 +172,8 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
 /// A call must be a call of the operator its action names
 fn step_action(step: &Value, at: usize) -> Result<Option<&str>, String> {
     let action = text(step, "action");
-    let call = match field(step, "call") {
+    // a null call is no omitted one, as a report that names no call leaves the key out
+    let call = match step.get("call") {
         None => None,
         Some(Value::String(call)) => Some(call.as_str()),
         Some(other) => return Err(format!("state {at} names the call {other}, not a string")),
@@ -552,6 +553,11 @@ mod tests {
         assert_eq!(
             numbered.unwrap_err(),
             "state 2 names the call 123, not a string"
+        );
+        let null = parse_report(&deadlock(json!({"action": "Send", "call": null})));
+        assert_eq!(
+            null.unwrap_err(),
+            "state 2 names the call null, not a string"
         );
     }
 }

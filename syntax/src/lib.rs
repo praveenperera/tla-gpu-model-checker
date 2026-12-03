@@ -65,6 +65,8 @@ pub fn tlc_interned_names(path: &Path, library: &Library) -> Vec<String> {
     SANY_BUILT_INS
         .iter()
         .chain(SANY_OPERATORS)
+        // the parser interns `@` as it is built, before it reads a token
+        .chain(&["@"])
         .map(|n| n.to_string())
         .chain(
             by_parse
