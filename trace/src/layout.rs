@@ -160,6 +160,10 @@ fn bits(x: u128, off: u32, width: u32) -> u128 {
     x.checked_shr(off).unwrap_or(0) & mask
 }
 
+/// The longest sequence a layout may hold. Elements of one value take no bits, so the
+/// packed width does not bound their count; no generated model comes close
+const MAX_SEQ_LEN: u64 = 1 << 16;
+
 impl Layout {
     /// A layout of `words`-word states, refused when a position or universe falls outside it
     pub fn new(
@@ -244,12 +248,17 @@ impl Layout {
                 len_bits,
                 elem_bits,
             } => {
-                // a zero-bit element still costs a value per element decoded
-                let body = cap.checked_mul(u64::from((*elem_bits).max(1)));
+                let body = cap.checked_mul(u64::from(*elem_bits));
                 fits(
                     "a sequence",
                     body.and_then(|b| b.checked_add(u64::from(*len_bits))),
                 )?;
+                // zero-bit elements take no bits, so their count is bounded apart
+                if *cap > MAX_SEQ_LEN {
+                    return Err(format!(
+                        "a sequence of up to {cap} elements, past the {MAX_SEQ_LEN} a state can hold"
+                    ));
+                }
                 self.check_ty(elem)
             }
             Ty::Var { tag_bits, fields } => {
@@ -572,6 +581,17 @@ mod tests {
         })
         .unwrap_err();
         assert!(e.contains("a sequence needs more than 128 bits"), "{e}");
+        // elements of one value take no bits, so a long queue of them fits in its length
+        let ticks = Lay::Leaf {
+            at: pos(0, 0, 8),
+            ty: Ty::Seq {
+                elem: Box::new(Ty::Bool),
+                cap: 128,
+                len_bits: 8,
+                elem_bits: 0,
+            },
+        };
+        assert!(bad(ticks).is_ok());
         let json = r#"{"words":1,"vars":[{"name":"v","lay":{"Leaf":{"at":{"word":2,"off":0,"width":1},"ty":"Bool"}}}],"slots":[],"univs":[]}"#;
         let e = serde_json::from_str::<Layout>(json)
             .unwrap_err()

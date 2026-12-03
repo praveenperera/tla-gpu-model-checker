@@ -694,6 +694,44 @@ State 6: <Send(p2,0)>
     }
 
     #[test]
+    fn gpu_trace_limit_counts_every_copy_of_a_successor() {
+        // TLC counts x' = 1 once for each i, so the level holds three successors before
+        // they are deduplicated, and the CPU runner needs a limit of 3 to keep them
+        let dir = tempfile::tempdir().expect("temp dir");
+        std::fs::write(
+            dir.path().join("Repeats.tla"),
+            "---- MODULE Repeats ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == (\\E i \\in 1..3 : i > x) /\\ x' = 1\nInv == x = 0\n====\n",
+        )
+        .expect("write spec");
+        std::fs::write(
+            dir.path().join("Repeats.cfg"),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        )
+        .expect("write cfg");
+        let spec = dir.path().join("Repeats.tla");
+        let spec = spec.to_str().expect("utf-8 temp dir");
+
+        let short = run(&["check", spec, "--gpu", "--json", "--trace-limit", "2"]);
+        assert_eq!(short.status.code(), Some(12), "{}", stdout(&short));
+        let v = json(&short);
+        assert_eq!(v["backend"], "metal");
+        assert!(v["trace"].is_null(), "{v}");
+        assert!(
+            v["notes"].as_array().expect("notes").contains(&Value::from(
+                "no counterexample trace: the trace search passed --trace-limit (2 states); rerun with a higher --trace-limit, which bounds the states the trace search keeps"
+            )),
+            "{v}"
+        );
+
+        let enough = run(&["check", spec, "--gpu", "--json", "--trace-limit", "3"]);
+        assert_eq!(enough.status.code(), Some(12), "{}", stdout(&enough));
+        let v = json(&enough);
+        let steps = v["trace"].as_array().expect("trace");
+        assert_eq!(steps.len(), 2, "{v}");
+        assert_eq!(steps[1]["vars"]["x"], 1, "{v}");
+    }
+
+    #[test]
     fn deadlock_on_metal_exits_11() {
         let out = run(&[
             "check",

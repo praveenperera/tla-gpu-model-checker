@@ -298,6 +298,8 @@ mod tests {
         bad: u64,
         run: usize,
         calls: usize,
+        /// How many times each successor is emitted, as a slot TLC counts more than once
+        copies: usize,
     }
 
     impl Expand for Counter {
@@ -333,7 +335,7 @@ mod tests {
                     e.dead.get_or_insert(i);
                     continue;
                 }
-                for (slot, step) in [(0, 1), (1, 2)] {
+                for (slot, step) in [(0, 1), (1, 2)].repeat(self.copies) {
                     let t = (x + step).min(self.top);
                     e.kids.words.push(t);
                     e.kids.fingerprints.push(t);
@@ -357,6 +359,7 @@ mod tests {
             bad,
             run,
             calls: 0,
+            copies: 1,
         }
     }
 
@@ -403,6 +406,16 @@ mod tests {
         assert!(matches!(e, Error::Limit(2)), "{e}");
         let p = reconstruct(&mut counter(&[0], 9, 1, 1), Target::Invariant(1), 3).unwrap();
         assert_eq!(p.states, vec![vec![0], vec![1]]);
+        // every copy of a successor counts before they are deduplicated: 0 -> [1, 2, 1, 2]
+        let twice = || Counter {
+            copies: 2,
+            ..counter(&[0], 9, 1, 1)
+        };
+        let e = reconstruct(&mut twice(), Target::Invariant(1), 3).unwrap_err();
+        assert!(matches!(e, Error::Limit(3)), "{e}");
+        let p = reconstruct(&mut twice(), Target::Invariant(1), 4).unwrap();
+        assert_eq!(p.states, vec![vec![0], vec![1]]);
+        assert_eq!(p.slots, vec![0]);
     }
 
     #[test]
