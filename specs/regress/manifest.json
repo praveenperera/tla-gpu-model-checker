@@ -1328,6 +1328,18 @@
       ]
     },
     {
+      "path": "specs/regress/LocalEnabled.tla",
+      "models": [
+        {
+          "path": "specs/regress/LocalEnabled.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 4,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
       "path": "specs/regress/WideSeq.tla",
       "models": [
         {

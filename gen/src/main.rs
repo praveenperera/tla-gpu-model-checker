@@ -146,6 +146,8 @@ struct Uses {
     identity: Vec<(String, String)>,
     /// the LOCAL scoping of each loaded module, instantiated ones included
     locals: HashMap<String, Locals>,
+    /// every constant and variable a loaded module declares, instantiated ones included
+    declared: HashSet<String>,
 }
 
 /// A module's LOCAL scoping, which tla-mc parses but reads as global
@@ -568,8 +570,20 @@ fn load(
         }
     }
     uses.locals.insert(m.name.clone(), locals);
+    uses.declared
+        .extend(m.constants.iter().chain(&m.variables).cloned());
     out.push(m);
     Ok(())
+}
+
+/// Where a LOCAL definition is seen, which its rename covers
+#[derive(Clone)]
+enum Scope {
+    /// the definitions an INSTANCE expansion appended, when the instantiating module cannot
+    /// see it
+    Expansion(std::ops::Range<usize>),
+    /// the whole module and its ASSUMEs, when only the modules extending it cannot
+    Module,
 }
 
 /// Renames each LOCAL definition that has the same name as a different definition elsewhere,
@@ -578,18 +592,21 @@ fn load(
 /// from the instantiating module (LOCAL where it was written, or brought in by a LOCAL
 /// INSTANCE there) is that instance's expansion; the scope of one a module hides from those
 /// that extend it (its own LOCAL definitions and those its LOCAL INSTANCEs bring in) is that
-/// whole module. The root module's own names stay, since the cfg names them. A rename is
-/// skipped when its scope defines the name twice, when any module declares a constant or
-/// variable of that name (an implicit INSTANCE substitution may mean either), when a binder
-/// in the scope takes the name, when the generator computes the operator as TLC's Java does,
-/// or when a scoped cfg substitution puts the name, meaning the root module's, into the
-/// scope; check_one_definition then refuses the clash
-fn rename_local_clashes(
-    modules: &mut [Module],
-    locals: &HashMap<String, Locals>,
-    root: &str,
-    substituted: &HashSet<&str>,
-) {
+/// whole module. The root module's own names stay, since the cfg names them. It runs before
+/// the cfg's scoped overrides, which find a renamed definition by its origin. A rename is
+/// skipped when its scope defines the name twice, when any loaded module declares a constant
+/// or variable of that name (an INSTANCE substitution may already have taken its uses), when
+/// a binder in the scope takes the name, when the generator computes the operator as TLC's
+/// Java does, when the operator is infix or prefix, or when INSTANCE's ENABLED bookkeeping
+/// names it in a way the rename cannot follow; check_one_definition then refuses the clash
+fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) {
+    let Uses {
+        locals,
+        declared,
+        fresh,
+        abstract_vars,
+        ..
+    } = uses;
     // every distinct definition of each name, so copies of one module's definition are no clash
     let mut bodies: HashMap<String, HashSet<String>> = HashMap::new();
     for m in modules.iter() {
@@ -600,19 +617,21 @@ fn rename_local_clashes(
                 .insert(format!("{:?}|{:?}|{:?}", d.params, d.op_arity, d.body));
         }
     }
-    let declared: HashSet<String> = modules
-        .iter()
-        .flat_map(|m| m.constants.iter().chain(&m.variables).cloned())
+    // names the ENABLED bookkeeping holds as substitutes, which a rename would leave stale
+    let substitutes: HashSet<&String> = fresh
+        .values()
+        .flatten()
+        .chain(abstract_vars.iter())
         .collect();
-    // (module, scope in its definitions, the LOCAL definition, its new name)
-    let mut todo: Vec<(usize, std::ops::Range<usize>, usize, String)> = Vec::new();
+    // (module, scope, the LOCAL definition, its new name)
+    let mut todo: Vec<(usize, Scope, usize, String)> = Vec::new();
     for (i, m) in modules.iter().enumerate() {
         let Some(l) = locals.get(&m.name) else {
             continue;
         };
         for (j, d) in m.defs.iter().enumerate() {
             let x = &d.name;
-            if bodies[x].len() < 2 || declared.contains(x) || substituted.contains(x.as_str()) {
+            if bodies[x].len() < 2 || declared.contains(x) || substitutes.contains(x) {
                 continue;
             }
             let group = l.groups.iter().find(|g| g.range.contains(&j));
@@ -622,23 +641,27 @@ fn rename_local_clashes(
                 .cloned()
                 .unwrap_or_else(|| (m.name.clone(), x.clone()));
             let (scope, owner) = match group {
-                Some(g) if g.hidden.contains(x) => (g.range.clone(), om.clone()),
+                Some(g) if g.hidden.contains(x) => (Scope::Expansion(g.range.clone()), om.clone()),
                 _ if m.name != root
                     && (group.is_none() && l.own.contains(x) || l.instanced.contains(x)) =>
                 {
-                    (0..m.defs.len(), m.name.clone())
+                    (Scope::Module, m.name.clone())
                 }
                 _ => continue,
             };
+            let range = match &scope {
+                Scope::Expansion(r) => r.clone(),
+                Scope::Module => 0..m.defs.len(),
+            };
+            let twice =
+                |r: std::ops::Range<usize>| m.defs[r].iter().filter(|e| e.name == *x).count() > 1;
             // a natively computed operator is bound by its module and name, which renaming loses;
-            // an infix or prefix operator is applied by its symbol, which renaming cannot reach
+            // an infix or prefix operator is applied by its symbol, which renaming cannot reach;
+            // ENABLED's scope is keyed by the module and name, which must stay one definition's
             if bundled::has_native(&om, &on)
                 || !on.chars().all(|c| c.is_alphanumeric() || c == '_')
-                || m.defs[scope.clone()]
-                    .iter()
-                    .filter(|e| e.name == *x)
-                    .count()
-                    != 1
+                || twice(range)
+                || fresh.contains_key(&(m.name.clone(), x.clone())) && twice(0..m.defs.len())
             {
                 continue;
             }
@@ -651,8 +674,11 @@ fn rename_local_clashes(
     for (i, scope, j, y) in todo {
         let m = &mut modules[i];
         let x = m.defs[j].name.clone();
-        let whole = scope.len() == m.defs.len();
-        let renamed: std::result::Result<Vec<Rc<Def>>, String> = m.defs[scope.clone()]
+        let range = match &scope {
+            Scope::Expansion(r) => r.clone(),
+            Scope::Module => 0..m.defs.len(),
+        };
+        let renamed: std::result::Result<Vec<Rc<Def>>, String> = m.defs[range.clone()]
             .iter()
             .map(|d| {
                 if d.params.iter().any(|p| *p == x || *p == y) {
@@ -670,22 +696,36 @@ fn rename_local_clashes(
                 }))
             })
             .collect();
-        let assumes: std::result::Result<Vec<Ast>, String> = if whole {
-            m.assumes.iter().map(|a| rename(a, &x, &y)).collect()
-        } else {
-            Ok(m.assumes.clone())
+        let assumes: std::result::Result<Vec<Ast>, String> = match scope {
+            Scope::Module => m.assumes.iter().map(|a| rename(a, &x, &y)).collect(),
+            Scope::Expansion(_) => Ok(m.assumes.clone()),
         };
         // a binder of the name leaves the clash for check_one_definition to refuse
         let (Ok(renamed), Ok(assumes)) = (renamed, assumes) else {
             continue;
         };
-        m.defs.splice(scope, renamed);
+        m.defs.splice(range, renamed);
         m.assumes = assumes;
-        if let Some(o) = m.origins.get(&x).cloned() {
-            m.origins.insert(y, o);
-            if !m.defs.iter().any(|d| d.name == x) {
-                m.origins.remove(&x);
-            }
+        // the renamed definition keeps its origin, so a scoped override still finds it; a
+        // definition of the old name left outside every expansion is the module's own, which
+        // has none
+        let origin = m
+            .origins
+            .get(&x)
+            .cloned()
+            .unwrap_or_else(|| (m.name.clone(), x.clone()));
+        m.origins.insert(y.clone(), origin);
+        let groups = &locals[&m.name].groups;
+        let expanded_x = m
+            .defs
+            .iter()
+            .enumerate()
+            .any(|(k, d)| d.name == x && groups.iter().any(|g| g.range.contains(&k)));
+        if !expanded_x {
+            m.origins.remove(&x);
+        }
+        if let Some(set) = fresh.remove(&(m.name.clone(), x.clone())) {
+            fresh.insert((m.name.clone(), y), set);
         }
     }
 }
@@ -1182,6 +1222,9 @@ fn compile_staged(
         base: cfg,
         scoped_values,
     } = cfg::parse(&cfg_src).map_err(|e| eyre!(e))?;
+    // before the cfg's scoped overrides, which find a renamed definition by its origin and
+    // then put the root module's names into it
+    rename_local_clashes(&mut modules, &mut uses, &name);
     for (m, x, y) in &cfg.scoped_substitutions {
         scope_subst(&mut modules, m, x, y)?;
     }
@@ -1205,14 +1248,7 @@ fn compile_staged(
         }
         cfg::scope_value(&mut modules, s).map_err(|e| eyre!(e))?;
     }
-    // after the cfg's scoped overrides, which name a definition by its name where it was
-    // written and can tell apart two definitions that were alike
-    let substituted = cfg
-        .scoped_substitutions
-        .iter()
-        .map(|(_, _, y)| y.as_str())
-        .collect();
-    rename_local_clashes(&mut modules, &uses.locals, &name, &substituted);
+    // after the cfg's scoped overrides, which can tell apart two definitions that were alike
     check_one_definition(&modules)?;
     if cfg.view.is_some() {
         // TLC keeps the first state it reaches with each view, so which state stands for a
@@ -2315,6 +2351,9 @@ mod tests {
         r
     }
 
+    /// A case name, its modules (name, body), and its cfg
+    type CfgCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
+
     /// A case name, its modules (name, body), its cfg, and what the refusal must mention
     type Case<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str, &'a str);
 
@@ -2670,6 +2709,20 @@ mod tests {
                 ],
                 behavior,
                 "parameter y of INSTANCE C is already a name of Main",
+            ),
+            // the value tells A's LOCAL Val apart from B's, which one namespace cannot
+            (
+                "local",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS A, B\nVARIABLE x\nInit == x = Read\nNext == UNCHANGED x",
+                    ),
+                    ("A", "LOCAL Val == 0\nRead == Val"),
+                    ("B", "Val == 0"),
+                ],
+                "CONSTANT Val = [A]1\nINIT Init\nNEXT Next\n",
+                "Val is defined in both A and B",
             ),
             // TLC: semantic errors even though nothing uses P
             (
@@ -3280,6 +3333,19 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                     ),
                 ],
             ),
+            // the instance's LOCAL Pick is not the Pick Main's ASSUME reads, even when the
+            // instance brings all of Main's definitions
+            (
+                "assume",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Outer\nINSTANCE Inner\nASSUME Pick = 9 /\\ Read = 1",
+                    ),
+                    ("Outer", "Pick == 9"),
+                    ("Inner", "LOCAL Pick == 1\nRead == Pick"),
+                ],
+            ),
             // the bundled Bags' LOCAL Sum, beside a Sum of Main's own, as in Huang
             (
                 "bags",
@@ -3293,20 +3359,38 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             let r = compile_main(case, files, "");
             assert!(r.is_ok(), "{case}: {r:?}");
         }
-        // TLC: true; the cfg's value is A's LOCAL Val, which B's Val, beside it, keeps apart from
-        let r = compile_main(
-            "localvalue",
-            &[
-                (
-                    "Main",
-                    "EXTENDS A, B\nVARIABLE x\nInit == x = Read\nNext == UNCHANGED x\nASSUME Read = 1 /\\ Val = 0",
-                ),
-                ("A", "LOCAL Val == 0\nRead == Val"),
-                ("B", "Val == 0"),
-            ],
-            "CONSTANT Val = [A]1\nINIT Init\nNEXT Next\n",
-        );
-        assert!(r.is_ok(), "localvalue: {r:?}");
+        // with a cfg's scoped overrides, which find a renamed definition by where it was written
+        let with_cfg: &[CfgCase] = &[
+            // TLC: true; the substituted Cap is Main's, not Lib's LOCAL Cap
+            (
+                "scopedcfg",
+                &[
+                    ("Main", "EXTENDS Naturals, Lib\nCap == 4\nASSUME Use = 4"),
+                    (
+                        "Lib",
+                        "EXTENDS Naturals\nLOCAL Cap == 6\nLimit == 3\nUse == Limit + 0 * Cap",
+                    ),
+                ],
+                "CONSTANT Limit <- [Lib] Cap\n",
+            ),
+            // TLC: true; the value is Lib's LOCAL Pick's, beside Main's own Pick and Other's
+            (
+                "scopedvalue",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Other\nINSTANCE Lib\nPick == 9\nASSUME Read = 2 /\\ Pick = 9 /\\ OtherPick = 3",
+                    ),
+                    ("Lib", "LOCAL Pick == 1\nRead == Pick"),
+                    ("Other", "LOCAL Pick == 3\nOtherPick == Pick"),
+                ],
+                "CONSTANT Pick = [Lib]2\n",
+            ),
+        ];
+        for (case, files, cfg) in with_cfg {
+            let r = compile_main(case, files, cfg);
+            assert!(r.is_ok(), "{case}: {r:?}");
+        }
     }
 
     /// Clashes the generator cannot rename apart, which it refuses rather than read as one
@@ -3360,18 +3444,21 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                 "",
                 "++ is defined in both Lib and Main",
             ),
-            // TLC: true; the cfg's Cap is Main's, which renaming Lib's LOCAL Cap would capture
+            // TLC: true; Mid's constant Pick, which the WITH substitutes, is no LOCAL of Inner's,
+            // but the expansion has already put 5 in Inner's uses of its LOCAL Pick
             (
-                "scopedcfg",
+                "withconstant",
                 &[
-                    ("Main", "EXTENDS Naturals, Lib\nCap == 4\nASSUME Use = 4"),
                     (
-                        "Lib",
-                        "EXTENDS Naturals\nLOCAL Cap == 6\nLimit == 3\nUse == Limit + 0 * Cap",
+                        "Main",
+                        "EXTENDS Global\nINSTANCE Mid WITH Pick <- 5\nASSUME Read = 1",
                     ),
+                    ("Global", "Pick == 9"),
+                    ("Mid", "CONSTANT Pick\nINSTANCE Inner\nMidRead == Pick"),
+                    ("Inner", "LOCAL Pick == 1\nRead == Pick"),
                 ],
-                "CONSTANT Limit <- [Lib] Cap\n",
-                "Cap is defined in both Lib and Main",
+                "",
+                "Pick is defined in both Global and Main",
             ),
         ];
         for (case, files, cfg, want) in cases {
