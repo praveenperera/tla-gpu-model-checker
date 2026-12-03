@@ -787,7 +787,7 @@ impl AutoArgs {
         // the table starts at no more than a quarter of the budget, leaving room for the
         // frontier and the doubled table
         let fit = (ram / 8 / 4).max(16);
-        let start = self.auto_start.min(1 << (63 - fit.leading_zeros()));
+        let start = self.auto_start.min(MAX_AUTO_SLOTS).min(1 << (63 - fit.leading_zeros()));
         Ok(Auto { start, ram, dir: self.auto_spill_dir.clone().unwrap_or_else(std::env::temp_dir) })
     }
 }
@@ -1074,10 +1074,21 @@ fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing) -> Result<
         let mut part = Part::<P::St>::default();
         let mut from = 0;
         loop {
-            // a finished level reports its errors before the table grows or spills; the next
-            // level grows it first if it needs to
-            if from == chunks.len() && part.pending.is_empty() {
-                break;
+            // a finished level reports its errors before the table grows or spills, counting the
+            // states still waiting for room: each is new, or already in the table and checked;
+            // the next level grows the table first if it needs to
+            if from == chunks.len() {
+                for s in &part.pending {
+                    let code = P::invariants_hold(s);
+                    if code != 0 {
+                        part.err |= ERR_INVARIANT;
+                        part.inv = first_failure(part.inv, code);
+                    }
+                }
+
+                if part.pending.is_empty() || part.err != 0 {
+                    break;
+                }
             }
 
             let mut trip = u64::MAX;
@@ -1087,7 +1098,7 @@ fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing) -> Result<
                 let frontier = (width + part.added + part.pending.len() as u64) * st_bytes;
                 // the old table stays until the doubled one holds its keys, and slot_of takes at
                 // most 2^32 slots
-                let can_grow = 3 * cap * 8 + frontier <= a.ram && cap < MAX_AUTO_SLOTS;
+                let can_grow = 3 * cap * 8 + frontier <= a.ram && cap * 2 <= MAX_AUTO_SLOTS;
                 let fill = (cap as f64 * if can_grow { GROW_LOAD } else { FULL_LOAD }) as u64;
                 let held = tot.distinct + part.added;
                 let over = cap * 8 + frontier >= a.ram;
