@@ -7,10 +7,12 @@ use std::time::Instant;
 use warpspec_lir::Dialect;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
-use crate::backend::{Backend, BackendChoice};
+use crate::backend::{Backend, BackendChoice, GpuSetup};
 use crate::cache::{self, Cache};
+use crate::cc_toolchain;
 use crate::eligibility::{self, Gpu};
 use crate::generator::{self, GenFlags, Generated};
+use crate::nvrtc_install;
 use crate::outcome::{Failure, Stop, StopKind, Verdict, parse_runner};
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, RunPlan, Search, Simulate};
@@ -127,6 +129,8 @@ pub struct CheckOptions {
     pub generator: GenFlags,
     /// `--dfid`: search depth first to behaviors of at most this many states
     pub dfid: Option<NonZeroU32>,
+    /// Report no deadlock whatever the cfg says, a runner flag that keeps the cache key
+    pub no_deadlock: bool,
     pub no_trace: bool,
     pub trace_limit: Option<u64>,
     /// `--continue`: search on past every failure and report them all
@@ -135,6 +139,8 @@ pub struct CheckOptions {
     pub no_cache: bool,
     /// Compile and cache the runner without running it
     pub build_only: bool,
+    /// `--install-nvrtc`: download NVRTC from NVIDIA, when none is found, without asking
+    pub install_nvrtc: bool,
     /// Progress lines on stderr
     pub progress: bool,
 }
@@ -215,7 +221,16 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
                 (BackendChoice::Auto, Some(_)) => BackendChoice::Cpu,
                 (b, _) => b,
             };
-            let backend = match Backend::resolve(choice) {
+            let setup = GpuSetup {
+                cache_root: &cache.root,
+                nvrtc: nvrtc_consent(
+                    opts,
+                    std::env::var("WARPSPEC_INSTALL_NVRTC").ok().as_deref(),
+                    cc_toolchain::interactive(),
+                ),
+                progress: opts.progress,
+            };
+            let backend = match Backend::resolve(choice, setup) {
                 Ok(b) => b,
                 Err((gpu, missing)) => {
                     eligibility::off_gpu(opts, report, gpu, vec![missing])?;
@@ -228,6 +243,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     if let Some(n) = note {
         note_to(report, opts, n);
     }
+    let backend = eligibility::unless_unsupported(opts, report, backend)?;
     if matches!(backend, Backend::Cpu) && opts.frontier.is_some() {
         // only the auto choice gets here: clap refuses --frontier with --cpu
         let n = "--frontier sizes the GPU frontier; the CPU run ignores it".to_string();
@@ -308,7 +324,17 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
         let _ = cache.record(&k.key, &generated);
     }
     report.timings.generate_s = generated.seconds;
-    report.model_summary = generated.summary.clone();
+    // the summary states the cfg's deadlock check, which --no-deadlock overrides at run time
+    report.model_summary = generated.summary.as_ref().map(|s| {
+        if opts.no_deadlock {
+            s.replace(
+                "deadlock check true",
+                "deadlock check false (--no-deadlock)",
+            )
+        } else {
+            s.clone()
+        }
+    });
     for n in &generated.notes {
         if opts.progress {
             eprintln!("warpspec: note: {n}");
@@ -440,7 +466,22 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     if let Search::Bfs(b) = &mut plan.search {
         b.auto_spill_dir = Some(cache.root.join("spill"));
     }
-    let output = runner::run(&built.path, &plan)?;
+    let output = match (runner::run(&built.path, &plan), &cuda_found) {
+        (Ok(o), _) => o,
+        // the trace is extra: the GPU's verdict stands without it
+        (Err(e), Some(found)) => {
+            note_to(
+                report,
+                opts,
+                format!(
+                    "no counterexample trace: the CPU runner that reconstructs it did not run: {}",
+                    e.message
+                ),
+            );
+            return Ok(found.verdict.clone());
+        }
+        (Err(e), None) => return Err(e),
+    };
     let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
     if opts.continue_search {
         continued(report, opts, &mut parsed.verdict);
@@ -615,6 +656,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
     RunPlan {
         threads: opts.threads.count(),
         skip_liveness: opts.generator.skip_liveness,
+        no_deadlock: opts.no_deadlock,
         no_trace: opts.no_trace,
         search,
     }
@@ -654,6 +696,17 @@ pub fn gen_only(
         eprintln!("note: {n}");
     }
     Ok(())
+}
+
+/// Consent to download NVRTC: `--install-nvrtc` or `WARPSPEC_INSTALL_NVRTC` (`env`) grant
+/// it, and only a run with progress on a terminal asks; `--json` turns progress off, so a JSON
+/// check never prompts, even at a terminal
+pub fn nvrtc_consent(
+    opts: &CheckOptions,
+    env: Option<&str>,
+    interactive: bool,
+) -> cc_toolchain::Consent {
+    nvrtc_install::consent(opts.install_nvrtc, env, opts.progress && interactive)
 }
 
 #[cfg(test)]

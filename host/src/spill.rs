@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::Totals;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};
-use crate::generated::{Spec, check};
+use crate::generated::{Spec, check, mask_deadlock};
 use tier::{Checkpoints, Handover, Put, Resume, Save, Shape};
 pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
 
@@ -76,10 +76,12 @@ pub(crate) fn fingerprints<P: Spec>(words: &[u64], threads: usize) -> Vec<u64> {
     pieces.concat()
 }
 
-/// Runs the shared level loop on `eng` for the model `P`, as `tier::search` describes
-pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
+/// Runs the shared level loop on `eng` for the model `P`, as `tier::search` describes,
+/// reporting deadlocks when `deadlock`; the engines find them as the cfg says
+pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool) -> Result<(Totals, Value, bool)> {
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
-    let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check::<P> };
+    let check = |err: u64, inv: u32| check::<P>(mask_deadlock(err, deadlock), inv);
+    let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL };
     let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
 }
@@ -101,6 +103,8 @@ pub(crate) struct Handed<P: Spec> {
     pub pending: Vec<P::St>,
     /// What expanding the states before `at` counted, its errors as expansion errors
     pub acc: Counts,
+    /// Whether the run reports a state with no successor as a deadlock
+    pub deadlock: bool,
 }
 
 /// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
@@ -137,7 +141,10 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         pending,
         acc: r.acc,
     };
-    let (t, report) = tier::resume(eng, P::W, &check::<P>, store, ram, threads, h)?;
+    let deadlock = r.deadlock;
+    let check = |err: u64, inv: u32| check::<P>(mask_deadlock(err, deadlock), inv);
+    let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL };
+    let (t, report) = tier::resume(eng, &shape, store, ram, threads, h)?;
     Ok((totals(&t), report))
 }
 

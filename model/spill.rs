@@ -123,6 +123,9 @@ pub struct Shape<'a> {
     /// Turns a level's error bits and failed-invariant code (0 for none) into the run's error,
     /// or Ok when they stop nothing
     pub check: &'a dyn Fn(u64, u32) -> Result<()>,
+    /// The error bit `check` reads as a level table or candidate buffer too small for one
+    /// state's successors
+    pub table_full: u64,
 }
 
 /// The totals a search reached, as the summaries and checkpoints report them
@@ -159,10 +162,10 @@ impl Faults {
     }
 }
 
-/// What an engine counted while expanding one chunk. The errors stay split by where they
-/// were found, because the plain searches report a level's expansion errors before the ones
-/// found checking the states it reached: the CPU's checks invariants then, while the GPU's
-/// expand kernel checks them itself, so on the GPU they are expansion errors
+/// What an engine counted while expanding one chunk, with its errors split by where they were
+/// found: the CPU engine checks invariants on the states the expansion reached, while the
+/// GPU's expand kernel checks them itself, so on the GPU they are expansion errors. A level
+/// reports them together
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Counts {
     pub gen_all: u64,
@@ -213,11 +216,16 @@ pub trait Engine {
     /// lacks, with their invariants checked unless the engine leaves that to `check_new`
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded>;
     /// The faults of the new states `words` holds, misses no run holds, for an engine whose
-    /// `expand` left their invariants unchecked. Under a VIEW or SYMMETRY a miss may share its
+    /// `expand` left their invariants unchecked. Under a SYMMETRY a miss may share its
     /// fingerprint with a visited state in a run, and break an invariant that state holds; TLC
     /// never checks such a state
     fn check_new(&mut self, _words: &[u64]) -> Result<Faults> {
         Ok(Faults::default())
+    }
+    /// Whether `check_new` checks the new states' invariants, rather than `expand` every
+    /// miss's
+    fn checks_new(&self) -> bool {
+        false
     }
     /// Makes the level table bigger after one state's successors overflowed it, so that state
     /// can run again; false when the engine cannot
@@ -1017,6 +1025,7 @@ struct Search<'e, E: Engine + ?Sized> {
     /// Words a state takes
     w: usize,
     check: &'e dyn Fn(u64, u32) -> Result<()>,
+    table_full: u64,
     store: Store,
     /// Keys the hot tier may hold: an upper bound, as an insert that ran out of entries may
     /// have added part of its batch
@@ -1034,9 +1043,6 @@ struct Search<'e, E: Engine + ?Sized> {
     streak: u32,
     threads: usize,
     levels: Option<Vec<Value>>,
-    /// Whether a level reports its expansion's errors and the reached states' together, as the
-    /// plain CPU search does, rather than the expansion's first, as the compact searches do
-    merged: bool,
 }
 
 /// Writes states into a frontier: a `Handover`'s states, put once
@@ -1078,7 +1084,7 @@ impl Put for Filling<'_> {
 /// the tier's report and whether the run paused at a checkpoint
 pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, threads: usize, levels: bool, mut ck: Option<&mut dyn Checkpoints>) -> Result<(SpillTotals, Value, bool)> {
     let w = shape.w;
-    let mut s = Search::new(eng, w, shape.check, Store::new(cfg, threads)?, cfg.ram, threads);
+    let mut s = Search::new(eng, shape, Store::new(cfg, threads)?, cfg.ram, threads);
     s.levels = levels.then(Vec::new);
     let (tot, cur) = match ck.as_deref_mut().and_then(|c| c.take_resume()) {
         Some(l) => {
@@ -1107,11 +1113,11 @@ pub fn search<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, cfg: &Config, thre
 }
 
 /// Carries on the search `h` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs, for a model of states `w` words wide whose level errors `check` turns into
-/// the run's error; the totals and the tier's report. `ram` is the store's host-memory budget
-pub fn resume<E: Engine + ?Sized>(eng: &mut E, w: usize, check: &dyn Fn(u64, u32) -> Result<()>, store: Store, ram: u64, threads: usize, h: Handover) -> Result<(SpillTotals, Value)> {
-    let mut s = Search::new(eng, w, check, store, ram, threads);
-    s.merged = true;
+/// far in its runs, for the model `shape` describes (whose Init, run before, it does not take);
+/// the totals and the tier's report. `ram` is the store's host-memory budget
+pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram: u64, threads: usize, h: Handover) -> Result<(SpillTotals, Value)> {
+    let w = shape.w;
+    let mut s = Search::new(eng, shape, store, ram, threads);
     let mut tot = h.tot;
     let mut cur = Frontier::new(w, s.chunk);
     (h.cur)(&mut Filling { f: &mut cur, store: &mut s.store })?;
@@ -1120,7 +1126,7 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, w: usize, check: &dyn Fn(u64, u32
     // is dropped as a duplicate
     let mut next = Frontier::new(w, s.chunk);
     (h.next)(&mut Filling { f: &mut next, store: &mut s.store })?;
-    // the waiting successors are misses of the empty hot tier, checked as the filter checks them
+    // the waiting successors are misses of the empty hot tier
     let (c, cur) = s.level(cur, next, h.pending, h.acc, h.seed, tot.depth)?;
     // `h.tot` counts Init's generated states already, and the seed level's engine counts none
     tot.gen_all += c.gen_all;
@@ -1132,14 +1138,16 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, w: usize, check: &dyn Fn(u64, u32
 }
 
 impl<'e, E: Engine + ?Sized> Search<'e, E> {
-    /// A loop that reports no level times and checks a level's errors as the compact searches do
-    fn new(eng: &'e mut E, w: usize, check: &'e dyn Fn(u64, u32) -> Result<()>, store: Store, ram: u64, threads: usize) -> Self {
+    /// A loop that reports no level times
+    fn new(eng: &'e mut E, shape: &Shape<'e>, store: Store, ram: u64, threads: usize) -> Self {
+        let w = shape.w;
         let g = eng.geo();
         let chunk = eng.chunk().max(1);
         let per_miss = (w * 8 + 16) as u64;
         Search {
             w,
-            check,
+            check: shape.check,
+            table_full: shape.table_full,
             store,
             held: 0,
             limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
@@ -1150,7 +1158,6 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             streak: 0,
             threads: threads.max(1),
             levels: None,
-            merged: false,
             eng,
         }
     }
@@ -1192,6 +1199,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
 
         Ok((tot, report, paused))
     }
+
     /// Expands every state of `cur`, a level at `depth`, onto `next` (which may already hold
     /// some of the level's new states, with `misses` and `acc` what was found before); what the
     /// expansion counted and the next level. A level's errors are reported once all of it has
@@ -1199,21 +1207,25 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     fn level(&mut self, mut cur: Frontier, mut next: Frontier, mut misses: Misses, mut acc: Counts, seed: bool, depth: u64) -> Result<(Counts, Frontier)> {
         let t = Instant::now();
         let width = cur.states;
+        let mut full = false;
         while let Some(words) = cur.pop(&mut self.store)? {
-            self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
+            self.expand(&words, seed, &mut misses, &mut acc, &mut next, &mut full)?;
         }
 
-        self.drain(&mut misses, &mut acc, &mut next)?;
+        // the level's errors together, so a deadlock or a failed invariant outranks an overflow
+        // whichever chunk found it, and any of them a full table. They are checked before
+        // anything more is written, so a failing write cannot take the place of the failure
+        if full {
+            eprintln!("one state's successors overflow the level table (--slots) or the candidate buffer (--candidates)");
+        }
+        // the last misses' invariants count among the level's errors, which only the runs'
+        // reads come before
+        let fresh = if self.settled(&acc, full) { Misses::default() } else { self.sift(&mut misses, &mut acc)? };
+        let f = self.faults(&acc, full);
+        (self.check)(f.err, f.inv)?;
+        self.commit(fresh, &mut next)?;
         next.seal(&mut self.store)?;
         self.eng.end_level()?;
-        if self.merged {
-            let mut f = acc.expand;
-            f.add(acc.reached);
-            (self.check)(f.err, f.inv)?;
-        } else {
-            (self.check)(acc.expand.err, acc.expand.inv)?;
-            (self.check)(acc.reached.err, acc.reached.inv)?;
-        }
         if let Some(l) = &mut self.levels {
             let ms = t.elapsed().as_secs_f64() * 1e3;
             eprintln!("level {depth} states {width} new {} ms {ms:.3}", next.states);
@@ -1226,8 +1238,10 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// Expands one chunk in spans of `span` states, running a span again in halves when the
     /// engine overflows; the span stays small while the model's branching needs it, as each
     /// overflow costs a wasted expansion. A batch of misses drains into `next` once it is full,
-    /// after any span, so a chunk's misses never gather past one batch and one span
-    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses, acc: &mut Counts, next: &mut Frontier) -> Result<()> {
+    /// after any span, so a chunk's misses never gather past one batch and one span, unless the
+    /// level already stops the run, when they are dropped. Sets `full` when a single state's
+    /// successors overflow the engine, which stops the run once the level is done
+    fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: &mut bool) -> Result<()> {
         const GROW_AFTER: u32 = 16;
         let w = self.w;
         let n = words.len() / w;
@@ -1238,7 +1252,12 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                 Expanded::Done(c) => {
                     acc.add(c);
                     a = b;
-                    if out.fps.len() >= self.batch {
+                    if self.settled(acc, *full) {
+                        // the level ends the run, so nothing more goes to the store, where a
+                        // failing write could take the place of the failure
+                        out.words.clear();
+                        out.fps.clear();
+                    } else if out.fps.len() >= self.batch {
                         self.drain(out, acc, next)?;
                     }
 
@@ -1254,9 +1273,11 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     self.streak = 0;
                 }
                 Expanded::Overflow(f) if b - a == 1 => {
-                    (self.check)(f.err, f.inv)?;
-                    eprintln!("one state's successors overflow the level table (--slots) or the candidate buffer (--candidates)");
-                    bail!("checker error: table full");
+                    // a state of the level that deadlocks or fails an invariant outranks the
+                    // full table, as in the plain search; this state's successors are dropped
+                    acc.expand.add(f);
+                    *full = true;
+                    a = b;
                 }
                 Expanded::Overflow(_) => {
                     self.store.stats.reruns += 1;
@@ -1269,13 +1290,44 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         Ok(())
     }
 
+    /// The errors a level found so far, `full` when one state's successors overflowed
+    fn faults(&self, acc: &Counts, full: bool) -> Faults {
+        let mut f = acc.expand;
+        f.add(acc.reached);
+        if full {
+            f.err |= self.table_full;
+        }
+        f
+    }
+
+    /// Whether the errors a level found so far stop the run once it ends
+    fn stops(&self, acc: &Counts, full: bool) -> bool {
+        let f = self.faults(acc, full);
+        f.err != 0 && (self.check)(f.err, f.inv).is_err()
+    }
+
+    /// Whether the errors a level found so far are the ones the run stops with, so its misses
+    /// need no more sifting. Under `check_new` they never are: a new state's failed invariant
+    /// outranks an overflow or a full table and an earlier invariant a later one, and only
+    /// states the hot tier holds stay out of later batches, so the level drains to its end
+    fn settled(&self, acc: &Counts, full: bool) -> bool {
+        !self.eng.checks_new() && self.stops(acc, full)
+    }
+
     /// Drops the misses some run or an earlier miss of the batch holds, appends the rest to
     /// `next` in the order they were found, counts their faults in `acc` and adds them to the
     /// hot tier
     fn drain(&mut self, m: &mut Misses, acc: &mut Counts, next: &mut Frontier) -> Result<()> {
+        let fresh = self.sift(m, acc)?;
+        self.commit(fresh, next)
+    }
+
+    /// Takes the misses no run or earlier miss of the batch holds out of `m`, in the order they
+    /// were found, and counts their faults in `acc`
+    fn sift(&mut self, m: &mut Misses, acc: &mut Counts) -> Result<Misses> {
         let n = m.fps.len();
         if n == 0 {
-            return Ok(());
+            return Ok(Misses::default());
         }
 
         self.store.stats.batches += 1;
@@ -1299,17 +1351,22 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
 
         let w = self.w;
         let fresh = keep.iter().filter(|&&k| k).count();
-        let (mut words, mut fps) = (Vec::with_capacity(fresh * w), Vec::with_capacity(fresh));
+        let mut out = Misses { words: Vec::with_capacity(fresh * w), fps: Vec::with_capacity(fresh) };
         for (i, _) in keep.iter().enumerate().filter(|(_, k)| **k) {
-            words.extend_from_slice(&m.words[i * w..(i + 1) * w]);
-            fps.push(m.fps[i]);
+            out.words.extend_from_slice(&m.words[i * w..(i + 1) * w]);
+            out.fps.push(m.fps[i]);
         }
 
         m.words.clear();
         m.fps.clear();
-        acc.reached.add(self.eng.check_new(&words)?);
-        next.push(&mut self.store, &words)?;
-        self.insert(&words, &fps)
+        acc.reached.add(self.eng.check_new(&out.words)?);
+        Ok(out)
+    }
+
+    /// Appends new states to `next` and adds them to the hot tier
+    fn commit(&mut self, fresh: Misses, next: &mut Frontier) -> Result<()> {
+        next.push(&mut self.store, &fresh.words)?;
+        self.insert(&fresh.words, &fresh.fps)
     }
 
     /// Adds new states to the hot tier, flushing it whenever it would pass `limit`
@@ -1383,6 +1440,67 @@ mod tests {
 
     fn dir(name: &str) -> PathBuf {
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/spill-tests").join(name)
+    }
+
+    /// An engine over one-word states whose successor is the state plus one and fails an
+    /// invariant; on its first expansion past Init it deletes the spill directory, as a disk
+    /// lost mid-search would, so every later write fails
+    struct LosesDisk {
+        dir: PathBuf,
+    }
+
+    impl Engine for LosesDisk {
+        fn chunk(&self) -> usize {
+            1
+        }
+
+        fn geo(&self) -> cset::Geo {
+            cset::Geo::new(cset::MIN_NB)
+        }
+
+        fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+            let mut c = Counts::default();
+            for &x in words {
+                let next = if seed { x } else { x + 1 };
+                out.words.push(next);
+                out.fps.push(next.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                c.gen_all += 1;
+                c.gen_in += 1;
+            }
+            if !seed {
+                std::fs::remove_dir_all(&self.dir)?;
+                c.reached = Faults { err: 1, inv: 1 };
+            }
+            Ok(Expanded::Done(c))
+        }
+
+        fn end_level(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _words: &[u64], _fps: &[u64]) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn flush_hot(&mut self, _piece: u64, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A level's failure is the run's error even when the disk fails as the level ends
+    #[test]
+    fn a_failed_write_cannot_hide_the_level_s_failure() {
+        let cfg = Config { dir: dir("loses-disk"), ram: 0 };
+        let mut eng = LosesDisk { dir: cfg.dir.clone() };
+        let check = |err: u64, inv: u32| -> Result<()> {
+            if err != 0 {
+                bail!("checker error: invariant {inv} violated");
+            }
+            Ok(())
+        };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8 };
+        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
+        assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
 
     #[test]

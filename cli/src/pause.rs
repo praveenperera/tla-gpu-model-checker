@@ -3,9 +3,6 @@
 //! and waits to print the paused report: the runner pauses at its next level boundary, and a
 //! second Ctrl-C stops it at once. On Linux the runner also pauses if this process dies. On
 //! Windows the console sends Ctrl-C to both processes, so this one only ignores it
-//!
-//! A runner that may spill (`hold_quiet`) stops at a signal as it always did, and this process
-//! outlives it, quietly, to remove the spill directory the runner left
 
 /// Restores the default handling when the runner has exited
 pub struct Guard(());
@@ -21,15 +18,9 @@ const STOPPING: &str = "\nwarpspec: stopping; the last checkpoint is kept\n";
 #[cfg(any(unix, windows))]
 static SEEN: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
-/// Whether the runner stops at a signal rather than pausing, so there is nothing to print
-#[cfg(any(unix, windows))]
-static QUIET: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-
 #[cfg(any(unix, windows))]
 fn notice() -> &'static str {
-    if QUIET.load(std::sync::atomic::Ordering::SeqCst) {
-        ""
-    } else if SEEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
+    if SEEN.swap(true, std::sync::atomic::Ordering::SeqCst) {
         STOPPING
     } else {
         PAUSING
@@ -40,11 +31,15 @@ fn notice() -> &'static str {
 mod imp {
     use std::os::unix::process::CommandExt;
     use std::process::Command;
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicI32, Ordering};
 
     static CHILD: AtomicI32 = AtomicI32::new(0);
     /// A signal that came before the runner's pid was known, to pass on once it is
     static PENDING: AtomicI32 = AtomicI32::new(0);
+    /// The SIGINT and SIGTERM handlers `install` replaced, which `restore` puts back
+    static SAVED: Mutex<Option<[libc::sigaction; 2]>> = Mutex::new(None);
+    const HELD: [libc::c_int; 2] = [libc::SIGINT, libc::SIGTERM];
 
     extern "C" fn on_int(sig: libc::c_int) {
         let msg = super::notice().as_bytes();
@@ -64,6 +59,13 @@ mod imp {
     }
 
     pub fn install() {
+        // SAFETY: sigaction only reads the current handlers into zeroed structs
+        let saved = HELD.map(|sig| unsafe {
+            let mut old: libc::sigaction = std::mem::zeroed();
+            libc::sigaction(sig, std::ptr::null(), &mut old);
+            old
+        });
+        *SAVED.lock().unwrap_or_else(|e| e.into_inner()) = Some(saved);
         // SAFETY: the handlers only read atomics and call write or kill, which are
         // async-signal-safe
         unsafe {
@@ -116,10 +118,13 @@ mod imp {
     pub fn restore() {
         CHILD.store(0, Ordering::SeqCst);
         PENDING.store(0, Ordering::SeqCst);
-        // SAFETY: restores the default dispositions
-        unsafe {
-            libc::signal(libc::SIGINT, libc::SIG_DFL);
-            libc::signal(libc::SIGTERM, libc::SIG_DFL);
+        // the handlers from before `install`, which kill the child groups `crate::proc` runs
+        let Some(saved) = SAVED.lock().unwrap_or_else(|e| e.into_inner()).take() else {
+            return;
+        };
+        for (sig, old) in HELD.iter().zip(&saved) {
+            // SAFETY: `old` is a disposition sigaction gave back
+            unsafe { libc::sigaction(*sig, old, std::ptr::null_mut()) };
         }
     }
 }
@@ -171,13 +176,6 @@ pub fn hold() -> Guard {
     Guard(())
 }
 
-/// `hold`, for a runner that stops at the signals this process passes on, with no notice
-pub fn hold_quiet() -> Guard {
-    #[cfg(any(unix, windows))]
-    QUIET.store(true, std::sync::atomic::Ordering::SeqCst);
-    hold()
-}
-
 impl Guard {
     /// Passes the signals this process gets on to the runner `pid`
     pub fn forward_to(&self, pid: u32) {
@@ -193,7 +191,5 @@ pub fn own_group(cmd: &mut std::process::Command) {
 impl Drop for Guard {
     fn drop(&mut self) {
         imp::restore();
-        #[cfg(any(unix, windows))]
-        QUIET.store(false, std::sync::atomic::Ordering::SeqCst);
     }
 }

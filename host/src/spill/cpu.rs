@@ -8,7 +8,7 @@ use std::time::Instant;
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Handed, Misses, Store, decode, par_sort, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Store, decode, first_failure, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
 use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
@@ -98,12 +98,20 @@ impl<P: Spec> Engine for Cpu<P> {
 
         if full {
             // every key in the level table came from this chunk, so clearing their slots
-            // empties it
-            for &(_, _, slot) in cands.iter().flatten() {
+            // empties it. The successors it kept are checked first, as the GPU kernels check
+            // theirs, so a failed invariant still outranks the full table
+            let mut err = c.expand.err & (ERR_DEADLOCK | ERR_ENCODING);
+            let mut inv = 0;
+            for &(ref s, _, slot) in cands.iter().flatten() {
                 level.0[slot].store(0, Ordering::Relaxed);
+                let code = P::invariants_hold(s);
+                if code != 0 {
+                    err |= ERR_INVARIANT;
+                    inv = first_failure(inv, code);
+                }
             }
 
-            return Ok(Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING), inv: 0 }));
+            return Ok(Expanded::Overflow(Faults { err, inv }));
         }
 
         let hot = &self.hot;
@@ -134,6 +142,10 @@ impl<P: Spec> Engine for Cpu<P> {
             a.add(f);
             a
         }))
+    }
+
+    fn checks_new(&self) -> bool {
+        true
     }
 
     fn grow_level(&mut self) -> Result<bool> {
@@ -227,13 +239,13 @@ pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: H
 
 /// `gen-cpu-bfs --compact <nb> --spill`: the hot tier holds `nb` buckets and the level table
 /// `slots` slots, and a frontier chunk `slots / 8` states
-pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs) -> Result<Value> {
-    let mut ck = Session::open::<P>(ck, Mode::Spill)?;
+pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cfg: &Config, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
+    let mut ck = Session::open::<P>(ck, Mode::Spill, deadlock)?;
     let t_alloc = Instant::now();
     let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8).max(1) as usize, grow: false, _p: PhantomData };
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
-    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut())?;
+    let (tot, spill, paused) = search::<P, _>(&mut eng, cfg, threads, false, ck.as_mut(), deadlock)?;
     let secs = start.elapsed().as_secs_f64();
     let g = eng.hot.g;
     let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()}, "spill": spill}));

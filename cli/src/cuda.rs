@@ -19,7 +19,7 @@ use crate::cache::Cache;
 use crate::check::{CheckOptions, describe, note_to};
 use crate::eligibility::{Gpu, off_gpu};
 use crate::outcome::{
-    EvalError, RunnerOutcome, Stop, StopKind, Verdict, level_failures, parse_runner,
+    EvalError, OverflowSite, RunnerOutcome, Stop, StopKind, Verdict, level_failures, parse_runner,
 };
 use crate::report::{CacheInfo, Draft};
 
@@ -53,10 +53,22 @@ impl Found {
     /// way, on whichever of them TLC's order meets first; anything else is a disagreement
     pub fn settle(self, cpu: &RunnerOutcome) -> Result<(Verdict, Vec<String>), Stop> {
         let gpu = Gpu::Cuda.name();
-        let same = |v: &Verdict| format!("{:?}", cpu.verdict) == format!("{v:?}");
-        let (verdict, found) = if same(&self.verdict) {
-            (
+        // the trace is extra: a rerun that stopped before a verdict of the model, out of memory
+        // or on a limit of its own, leaves the GPU's verdict standing
+        if let Verdict::Stopped(stop) = &cpu.verdict {
+            return Ok((
                 self.verdict,
+                vec![format!(
+                    "the {gpu} search found the violation; no counterexample trace: the CPU runner, rerun for it, stopped first: {}",
+                    stop.message
+                )],
+            ));
+        }
+        let same = |v: &Verdict| same_failure(v, &cpu.verdict);
+        let (verdict, found) = if same(&self.verdict) {
+            // the CPU's, which names the action of an overflow in Next
+            (
+                cpu.verdict.clone(),
                 format!("the {gpu} search found the violation"),
             )
         } else if self.level.iter().any(same) {
@@ -95,6 +107,18 @@ impl Found {
     }
 }
 
+/// Whether the CPU runner's verdict `cpu` is the failure `gpu` the search reported: the same,
+/// but for the action of an overflow in Next, which only the CPU runner's trace names
+fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
+    let next = |v: &Verdict| {
+        matches!(
+            v,
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
+        )
+    };
+    (next(gpu) && next(cpu)) || format!("{gpu:?}") == format!("{cpu:?}")
+}
+
 /// The lowered model the generator wrote to `cu`, with its metadata beside it as .json; the
 /// generator writes them only for a model its GPU eligibility leaves on CUDA
 fn load(cu: &Path) -> Result<Model, Stop> {
@@ -106,8 +130,10 @@ fn load(cu: &Path) -> Result<Model, Stop> {
             )
         })
     };
-    let meta: ModelMeta =
-        serde_json::from_str(&read(&cu.with_extension("json"))?).map_err(|e| {
+    // through `parse`, which reads an older generator's metadata too
+    let meta = serde_json::from_str(&read(&cu.with_extension("json"))?)
+        .and_then(ModelMeta::parse)
+        .map_err(|e| {
             Stop::new(
                 StopKind::Generation,
                 format!("the CUDA C++ model's metadata: {e}"),
@@ -137,9 +163,9 @@ pub fn stage(
     backend: Backend,
     cache: &Cache,
 ) -> Result<Stage, Stop> {
-    let (tc, library) = match &backend {
+    let (tc, nvrtc) = match &backend {
         Backend::Gpu(tc) => match &tc.build {
-            CudaBuild::Nvrtc { library } => (tc.clone(), library.clone()),
+            CudaBuild::Nvrtc(nvrtc) => (tc.clone(), nvrtc.clone()),
             CudaBuild::Oxide(_) => return Ok(Stage::Then(backend, None)),
         },
         _ => return Ok(Stage::Then(backend, None)),
@@ -148,21 +174,31 @@ pub fn stage(
     // the hook for GPU liveness: a model whose PROPERTIES need the liveness pass never gets
     // here (the generator's eligibility sends it to the CPU), so a GPU liveness pass would
     // lift that blocker for CUDA and run after the safety search below
-    debug_assert!(!model.meta.live || opts.generator.skip_liveness);
+    debug_assert!(!model.meta.live() || opts.generator.skip_liveness);
 
     let cache_dir = (!opts.no_cache).then(|| cache.root.join("cuda"));
     if opts.progress {
         eprintln!("warpspec: compiling the model for {} with NVRTC", tc.arch);
     }
-    let kernels = match warpspec_cuda::compile(&model, &tc.arch, cache_dir.as_deref()) {
+    let library = format!("{}, {}", nvrtc.path, nvrtc.source.name());
+    let kernels = match warpspec_cuda::compile(&nvrtc, &model, &tc.arch, cache_dir.as_deref()) {
         Ok(k) => k,
         Err(e @ CompileError::UnsupportedArch { .. }) => {
+            // the download is worth naming only when a pinned release compiles for the GPU
+            let download = crate::nvrtc_install::capability(&tc.arch)
+                .is_some_and(crate::nvrtc_install::offers)
+                && std::env::var_os("WARPSPEC_NVRTC").is_none_or(|v| v.is_empty());
             let b = Blocker::new(
                 Kind::Device,
                 format!("{e} ({library})"),
                 format!(
-                    "set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}, or install a CUDA toolkit whose NVRTC supports it and point CUDA_HOME or WARPSPEC_NVRTC at it",
-                    tc.arch
+                    "set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}, {}or install a CUDA toolkit whose NVRTC supports it and point CUDA_HOME or WARPSPEC_NVRTC at it",
+                    tc.arch,
+                    if download {
+                        "pass --install-nvrtc (or run `warpspec install-nvrtc`) to download an NVRTC that does, "
+                    } else {
+                        ""
+                    }
                 ),
             )
             .about(SubjectKind::Env, "WARPSPEC_ARCH");
@@ -255,7 +291,7 @@ pub fn stage(
         parsed.verdict,
         Verdict::Violated { .. }
             | Verdict::Deadlock
-            | Verdict::Error(EvalError::Invariant(_) | EvalError::EncodingOverflow(Some(_)))
+            | Verdict::Error(EvalError::Invariant(_) | EvalError::EncodingOverflow(_))
     );
     Ok(if violation && !opts.no_trace {
         Stage::Then(
@@ -413,5 +449,69 @@ mod tests {
 
         let err = found().settle(&cpu).expect_err("the level had no deadlock");
         assert!(err.message.contains("disagree"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_rerun_that_stops_first_keeps_the_gpu_verdict() {
+        let overflow = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+            action: None,
+        }));
+        let gpu = Found {
+            level: vec![overflow.clone()],
+            verdict: overflow,
+        };
+        // the CPU runner, out of memory, dies before it reaches the failure
+        let cpu = parse_runner(false, "", "memory allocation of 68719476736 bytes failed\n");
+        assert!(
+            matches!(cpu.verdict, Verdict::Stopped(_)),
+            "{:?}",
+            cpu.verdict
+        );
+        let (v, notes) = gpu.settle(&cpu).expect("the GPU's verdict stands");
+        assert!(
+            matches!(
+                v,
+                Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+                    action: None
+                }))
+            ),
+            "{v:?}"
+        );
+        assert_eq!(v.exit_code(), 75);
+        assert_eq!(notes.len(), 1, "{notes:?}");
+        assert!(
+            notes[0]
+                .contains("no counterexample trace: the CPU runner, rerun for it, stopped first: ")
+                && notes[0].contains("memory allocation"),
+            "{notes:?}"
+        );
+    }
+
+    #[test]
+    fn an_overflow_in_next_takes_the_action_the_cpu_trace_names() {
+        let overflow = |action: Option<&str>| {
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+                action: action.map(String::from),
+            }))
+        };
+        let gpu = Found {
+            level: level_failures("Error: \n   0: checker error: encoding overflow\n"),
+            verdict: overflow(None),
+        };
+        assert_eq!(
+            format!("{:?}", gpu.level),
+            format!("{:?}", [overflow(None)])
+        );
+        let cpu = parse_runner(
+            false,
+            r#"{"violation":{"kind":"encoding overflow","name":"Div"},"trace":[{"state":1,"action":"Initial predicate","vars":{"x":0}}]}"#,
+            "Error: \n   0: checker error: encoding overflow\n",
+        );
+        let (v, notes) = gpu.settle(&cpu).expect("the searches agree");
+        assert_eq!(format!("{v:?}"), format!("{:?}", overflow(Some("Div"))));
+        assert_eq!(
+            notes,
+            ["the CUDA search found the violation; the CPU runner reconstructed its trace"]
+        );
     }
 }
