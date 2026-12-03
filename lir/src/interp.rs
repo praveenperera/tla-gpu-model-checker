@@ -140,9 +140,10 @@ pub trait Sink {
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 
 /// How much stack one [`Interp::call`] may take before a nested call reports running out
-/// rather than overflow its thread's stack: half of a spawned thread's default 2 MiB. The
-/// models do not recurse, so only a runaway recursion reaches it
-pub const STACK_BUDGET: usize = 1 << 20;
+/// rather than overflow its thread's stack, small enough that a thread of 512 KiB keeps
+/// room for the frame past the check. The models do not recurse: the deepest checked-in
+/// search reaches about 43 KiB in an unoptimized build
+pub const STACK_BUDGET: usize = 192 << 10;
 
 /// An interpreter over one module, whose constants it evaluates once
 pub struct Interp<'m> {

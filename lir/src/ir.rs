@@ -392,7 +392,7 @@ impl Expr {
     }
 
     /// Whether `f` holds for it or any expression inside it, a block's statements aside
-    fn any(&self, f: &impl Fn(&Expr) -> bool) -> bool {
+    pub(crate) fn any(&self, f: &impl Fn(&Expr) -> bool) -> bool {
         if f(self) {
             return true;
         }

@@ -14,7 +14,8 @@
 //! those operands to int. An expression block becomes an immediately invoked lambda whose
 //! `return` is its [`Stmt::Exit`]; a dialect without lambdas would hoist it first
 
-use std::collections::BTreeSet;
+use std::cell::RefCell;
+use std::collections::{BTreeSet, HashMap};
 use std::fmt::Write as _;
 
 use crate::gpu::{Blocker, Kind};
@@ -397,6 +398,8 @@ struct FnEmitter<'a> {
     e: &'a mut Emitter,
     m: &'a Module,
     f: &'a Func,
+    /// Each reference local's root, the local it names through references to references
+    aliases: HashMap<u32, u32>,
     d: Dialect,
     out: String,
     ind: usize,
@@ -411,6 +414,7 @@ impl<'a> FnEmitter<'a> {
             e,
             m,
             f,
+            aliases: aliases(f),
             d,
             out: String::new(),
             ind: 1,
@@ -586,7 +590,14 @@ impl<'a> FnEmitter<'a> {
     fn place(&mut self, p: &Place) -> R<String> {
         Ok(match p {
             Place::Local(l) => self.name(*l)?.to_string(),
-            Place::Index(b, i) => format!("{}[{}]", self.place(b)?, self.expr(i)?),
+            Place::Index(b, i) => {
+                if i.has_call() || b.any(&Expr::has_call) {
+                    let mut t = Touch::default();
+                    t.indices(self.m, b);
+                    self.ordered(&[t, Touch::of(self.m, i)])?;
+                }
+                format!("{}[{}]", self.place(b)?, self.expr(i)?)
+            }
             Place::Field(b, j) => format!("{}.f{j}", self.place(b)?),
         })
     }
@@ -788,6 +799,22 @@ impl<'a> FnEmitter<'a> {
     }
 
     fn ordered(&self, ts: &[Touch]) -> R<()> {
+        // a reference touches the local it names
+        let root = |l: &u32| {
+            let mut l = *l;
+            while let Some(r) = self.aliases.get(&l) {
+                l = *r;
+            }
+            l
+        };
+        let ts = ts
+            .iter()
+            .map(|t| Touch {
+                reads: t.reads.iter().map(root).collect(),
+                writes: t.writes.iter().map(root).collect(),
+                sink: t.sink,
+            })
+            .collect::<Vec<_>>();
         for (k, a) in ts.iter().enumerate() {
             if ts[k + 1..].iter().any(|b| a.clashes(b)) {
                 return Err(
@@ -1093,4 +1120,73 @@ impl Touch {
             Stmt::Break | Stmt::Continue | Stmt::Return(None) | Stmt::Exit { value: None, .. } => {}
         }
     }
+}
+
+/// Each reference local of `f` and the local its place lies in, from its `let`, in
+/// expression blocks too
+fn aliases(f: &Func) -> HashMap<u32, u32> {
+    fn block(b: &Block, out: &RefCell<HashMap<u32, u32>>) {
+        for s in &b.stmts {
+            match s {
+                Stmt::LetRef { local, place, .. } => {
+                    out.borrow_mut().insert(local.0, place.root().0);
+                    indices(place, out);
+                }
+                Stmt::Let { init: e, .. }
+                | Stmt::Expr(e)
+                | Stmt::Return(Some(e))
+                | Stmt::Exit { value: Some(e), .. } => {
+                    expr(e, out);
+                }
+                Stmt::Assign { place, value } => {
+                    indices(place, out);
+                    expr(value, out);
+                }
+                Stmt::If { cond, then, els } => {
+                    expr(cond, out);
+                    block(then, out);
+                    if let Some(els) = els {
+                        block(els, out);
+                    }
+                }
+                Stmt::While { cond, body } => {
+                    expr(cond, out);
+                    block(body, out);
+                }
+                Stmt::Loop { body } | Stmt::Labeled { body, .. } | Stmt::Block(body) => {
+                    block(body, out)
+                }
+                Stmt::Switch { scrutinee, arms } => {
+                    expr(scrutinee, out);
+                    arms.iter().for_each(|a| block(&a.body, out));
+                }
+                Stmt::Break
+                | Stmt::Continue
+                | Stmt::Return(None)
+                | Stmt::Exit { value: None, .. } => {}
+            }
+        }
+    }
+    fn indices(p: &Place, out: &RefCell<HashMap<u32, u32>>) {
+        match p {
+            Place::Local(_) => {}
+            Place::Index(b, i) => {
+                indices(b, out);
+                expr(i, out);
+            }
+            Place::Field(b, _) => indices(b, out),
+        }
+    }
+    // visits every expression block in `e`; always false, so `any` walks all of it
+    fn expr(e: &Expr, out: &RefCell<HashMap<u32, u32>>) -> bool {
+        e.any(&|x| {
+            if let ExprKind::Block { body, .. } = &x.kind {
+                block(body, out);
+            }
+            false
+        })
+    }
+    let out = RefCell::new(HashMap::new());
+    block(&f.body, &out);
+    out.into_inner()
 }

@@ -569,9 +569,12 @@ fn regression_interpreter_bounds_recursion() {
     let it = Interp::new(&m).unwrap();
     let call = |a: u32| it.call("rec", &mut [Value::Int(I::U32, a.into())], None);
     assert_eq!(call(0), Ok(Value::Int(I::U32, 0)));
-    assert!(call(4).is_ok());
-    // a test thread has a spawned thread's 2 MiB of stack, which the budget stays within
+    assert!(call(2).is_ok());
     assert_eq!(call(u32::MAX), Err(warpspec_lir::interp::Error::OutOfFuel));
+    // the budget leaves a thread of 512 KiB room to return
+    let small = std::thread::Builder::new().stack_size(512 << 10);
+    let r = std::thread::scope(|s| small.spawn_scoped(s, || call(u32::MAX)).unwrap().join());
+    assert_eq!(r.unwrap(), Err(warpspec_lir::interp::Error::OutOfFuel));
 }
 
 /// A write through a shared reference changed the caller's value; Rust refuses it, so the
@@ -659,6 +662,22 @@ fn regression_side_effects_run_once() {
                 case::Ret::Int(I::U64),
                 "let mut i = a % 8;\n    let hit = matches!(step(&mut i), 1 | 4 | 10..=13);\n    let low = matches!(step(&mut i) % 16, 0..=3);\n    (hit as u64) | (low as u64) << 1 | i << 2",
             ),
+            // the right operand and earlier indices are read before an index that calls
+            probe(
+                "once_order",
+                "",
+                &[I::U64],
+                case::Ret::Int(I::U64),
+                "let mut q = [1u64, 2, 3, 4];\n    let mut i = a % 4;\n    q[(step(&mut i) % 4) as usize] += i;\n    let mut g = [[0u64; 4]; 4];\n    g[(i % 4) as usize][(step(&mut i) % 4) as usize] += i;\n    q[0] ^ q[1] << 8 ^ q[2] << 16 ^ q[3] << 24 ^ g[0][1] << 32 ^ g[1][0] << 40 ^ g[2][3] << 48 ^ g[3][2] << 56 ^ i",
+            ),
+            // a temporary takes no source name, and no two locals share a C name
+            probe(
+                "once_names",
+                "",
+                &[I::U64],
+                case::Ret::Int(I::U64),
+                "let ws_t = 77u64;\n    let mut i = a;\n    let mut q = [0u64; 4];\n    q[(step(&mut i) % 4) as usize] += 1;\n    let hit = matches!(step(&mut i), 4..=9);\n    let x = a;\n    let x = x ^ 1;\n    let x_1 = 5u64;\n    ws_t ^ x ^ x_1 << 8 ^ (hit as u64) << 16 ^ q[0] << 20 ^ q[1] << 24",
+            ),
         ],
         "reg-once",
     );
@@ -686,6 +705,9 @@ fn regression_open_operand_order_refused() {
         "bump(&mut x).min(x)",
         "{ let mut q = [x; 3]; q[(x % 3) as usize] = bump(&mut x); q[0] }",
         "pair(x, { x += 1; x })",
+        "let r = &x; pair(*r, bump(&mut x))",
+        "let r = &mut x; pair(bump(r), x)",
+        "let mut g = [[x; 2]; 2]; g[(x % 2) as usize][(bump(&mut x) % 2) as usize] = 1; g[0][0]",
     ];
     for body in refused {
         let src = format!(

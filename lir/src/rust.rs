@@ -812,20 +812,27 @@ impl<'m> FnCx<'m> {
     /// A new local for a binding of `n`: Rust shadows freely, C forbids redeclaring in one
     /// scope and C++ resolves `T& t = t` to the new `t`, so every binding gets its own name
     fn bind(&mut self, n: &str, ty: T) -> Local {
-        let base = safe_ident(n);
-        let c = self.used.entry(base.clone()).or_insert(0);
-        *c += 1;
-        let name = if *c == 1 {
-            base
-        } else {
-            format!("{base}_{}", *c - 1)
-        };
-        let local = Local(self.locals.len() as u32);
-        self.locals.push((name, ty.clone()));
+        let local = self.fresh(n, ty.clone());
         self.scopes
             .last_mut()
             .unwrap()
             .push((n.to_string(), Binding { local, ty }));
+        local
+    }
+
+    /// A new local named after `n` that no source name resolves to, its C name unlike any
+    /// other local's, a source `x_1` beside two `x` included
+    fn fresh(&mut self, n: &str, ty: T) -> Local {
+        let base = safe_ident(n);
+        let mut name = base.clone();
+        while self.used.contains_key(&name) {
+            let c = self.used.get_mut(&base).unwrap();
+            *c += 1;
+            name = format!("{base}_{c}");
+        }
+        self.used.insert(name.clone(), 0);
+        let local = Local(self.locals.len() as u32);
+        self.locals.push((name, ty));
         local
     }
 
@@ -1216,13 +1223,19 @@ impl<'m> FnCx<'m> {
                     return Err("a compound assignment that is not a binary operation".into());
                 };
                 // on integers Rust evaluates the right operand before the place, and the
-                // place once though the assignment reads and writes it
-                let r = if r.has_call() {
+                // place once though the assignment reads and writes it: when an index calls,
+                // the right operand and every index are bound first, in that order
+                let calls = try_place(&l).is_some_and(|p| p.any(&Expr::has_call));
+                let r = if r.has_call() || (calls && !matches!(r.kind, ExprKind::Int(_))) {
                     self.temp(*r, out)?
                 } else {
                     *r
                 };
-                let once = self.once(l.clone(), out)?;
+                let once = if calls {
+                    self.once(l.clone(), out)?
+                } else {
+                    l.clone()
+                };
                 let read = if once == l {
                     *read
                 } else if *read == l {
@@ -1672,7 +1685,7 @@ impl<'m> FnCx<'m> {
             t => return Err(format!("a temporary of {t:?}")),
         };
         let ty = e.ty.clone();
-        let local = self.bind("ws_t", t);
+        let local = self.fresh("ws_t", t);
         out.stmts.push(Stmt::Let { local, init: e });
         Ok(Expr {
             kind: ExprKind::Local(local),
@@ -1680,16 +1693,17 @@ impl<'m> FnCx<'m> {
         })
     }
 
-    /// Place expression `l` with each index that calls bound to a temporary first, in the
-    /// order Rust evaluates them, so reading and writing it evaluates each once
+    /// Place expression `l` with each index bound to a temporary first, in the order Rust
+    /// evaluates them, so reading and writing it evaluates each once, and an index that
+    /// calls cannot change what an earlier one reads
     fn once(&mut self, l: Expr, out: &mut Block) -> R<Expr> {
         Ok(match l.kind {
             ExprKind::Index(a, i) => {
                 let a = self.once(*a, out)?;
-                let i = if i.has_call() {
-                    self.temp(*i, out)?
-                } else {
+                let i = if matches!(i.kind, ExprKind::Int(_)) {
                     *i
+                } else {
+                    self.temp(*i, out)?
                 };
                 Expr {
                     kind: ExprKind::Index(Box::new(a), Box::new(i)),
