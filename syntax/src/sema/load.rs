@@ -68,8 +68,8 @@ pub struct SourceFile {
     /// Whether it is one of the standard modules built into this crate, rather than a file or
     /// one of the library's in-memory modules
     pub standard: bool,
-    /// The file it was read from: `None` for a standard or in-memory module, and for a module
-    /// copied out of the root module's file
+    /// The file it was read from, the root module's file for a module copied out of it;
+    /// `None` for a standard or in-memory module
     pub path: Option<PathBuf>,
     /// The text it was parsed from
     pub text: Rc<str>,
@@ -102,6 +102,7 @@ pub fn load(path: &Path, library: &Library) -> Result<Vec<SourceFile>, Vec<Diagn
             .chain(library.dirs().iter().cloned())
             .collect(),
         root_src: root_src.clone(),
+        root_path: path.to_path_buf(),
         modules: library
             .modules()
             .map(|(name, src)| (name.to_owned(), src.to_owned()))
@@ -161,6 +162,7 @@ struct ModPtr {
 struct Spec {
     dirs: Vec<PathBuf>,
     root_src: String,
+    root_path: PathBuf,
     /// The library's in-memory modules
     modules: Vec<(String, String)>,
     units: Vec<ParseUnit>,
@@ -256,7 +258,8 @@ impl Spec {
                         .map(|&(_, src)| (Cow::Borrowed(src), true, None))
                 })
                 .or_else(|| {
-                    extract_module(&self.root_src, name).map(|src| (Cow::Owned(src), false, None))
+                    extract_module(&self.root_src, name)
+                        .map(|src| (Cow::Owned(src), false, Some(self.root_path.clone())))
                 }),
         };
         let importer_name = self.mods[importer].name.clone();

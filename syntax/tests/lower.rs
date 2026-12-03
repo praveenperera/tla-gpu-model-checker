@@ -563,6 +563,7 @@ Z == 0
             module: module.to_owned(),
             subs: subs.into_iter().map(|(x, e)| (x.to_owned(), e)).collect(),
             local,
+            bound: vec![],
         };
     // the LET's instance comes last, brought to module level
     assert_eq!(
@@ -646,6 +647,11 @@ fn lowering_errors() {
             .collect::<Vec<_>>(),
         [("I", "A")]
     );
+    // the one kept carries the names bound around either
+    let m = lower_src(
+        "---- MODULE Test ----\nA1(x) == LET I == INSTANCE A IN I!F\nB1 == \\E y \\in {1} : LET I == INSTANCE A IN I!F\n====",
+    );
+    assert_eq!(m.instances[0].bound, ["x", "y"]);
     let err = parse_module("Test", &lets("B")).unwrap_err();
     assert_eq!(
         err.message,
@@ -771,6 +777,7 @@ C == INSTANCE Inner WITH ctr <- c, Max <- 2
         module: "Inner".into(),
         subs: vec![("ctr".into(), id("c"))],
         local: false,
+        bound: vec![],
     };
     let x = lower::expand(&bare, std::slice::from_ref(&inner)).unwrap();
     assert_eq!(x.defs[0].name, "Inner!__sub_ctr");
@@ -799,15 +806,60 @@ Shadow(F) == F
         module: "Ops".into(),
         subs: vec![("F".into(), e)],
         local: false,
+        bound: vec![],
     };
     assert_eq!(
         lower::expand(&with(id("G")), std::slice::from_ref(&ops)).unwrap_err(),
-        "INSTANCE Ops: WITH substitutes F, which Read applies as an operator"
+        "INSTANCE Ops: WITH substitutes F, which Read uses as an operator"
     );
+    assert_eq!(ops.constant_arity.get("F"), Some(&1));
     // F <- F keeps naming the instantiating module's F
     let x = lower::expand(&with(id("F")), std::slice::from_ref(&ops)).unwrap();
     assert_eq!(x.defs[1].name, "I!Read");
     assert_eq!(x.defs[1].body, apply("F", vec![num(1)]));
+    // so for an infix operator constant, and for one passed to another operator
+    let infix = lower_src(
+        r#"---- MODULE Infix ----
+CONSTANT _ ++ _
+Read == 1 ++ 2
+===="#,
+    );
+    let sub = |module: &str, x: &str| Instance {
+        name: "I".into(),
+        params: vec![],
+        module: module.into(),
+        subs: vec![(x.into(), id("G"))],
+        local: false,
+        bound: vec![],
+    };
+    assert_eq!(
+        lower::expand(&sub("Infix", "++"), std::slice::from_ref(&infix)).unwrap_err(),
+        "INSTANCE Infix: WITH substitutes ++, which Read uses as an operator"
+    );
+    let passed = lower_src(
+        r#"---- MODULE Passed ----
+CONSTANT F(_)
+Run(Op(_)) == Op(1)
+Read == Run(F)
+===="#,
+    );
+    assert_eq!(
+        lower::expand(&sub("Passed", "F"), std::slice::from_ref(&passed)).unwrap_err(),
+        "INSTANCE Passed: WITH substitutes F, which Read uses as an operator"
+    );
+    // a LET instance whose implicit substitution would take a name bound around it
+    let consts = lower_src("---- MODULE M ----\nCONSTANT C\nD == C\n====");
+    let outer = lower_src(
+        "---- MODULE Test ----\nA == LET C == 1 I == INSTANCE M IN I!D\nB == LET J == INSTANCE M IN J!D\n====",
+    );
+    assert_eq!(outer.instances[0].bound, ["C"]);
+    assert_eq!(
+        lower::expand(&outer.instances[0], std::slice::from_ref(&consts)).unwrap_err(),
+        "INSTANCE M in a LET: C would be substituted by the C bound around it, which module level cannot see"
+    );
+    // with nothing named C around it, C is the instantiating module's
+    let x = lower::expand(&outer.instances[1], std::slice::from_ref(&consts)).unwrap();
+    assert_eq!(x.defs[0].body, id("C"));
 }
 
 /// The modules SANY accepts in `results/syntax/sany-parity.tsv`, the parity harness's last run
@@ -875,7 +927,7 @@ fn every_accepted_spec_lowers() {
 fn keeps_units(parsed: &warpspec_syntax::ast::Module, lowered: &Module) -> Result<(), String> {
     use warpspec_syntax::ast::Unit;
     let spelled = |n: &str| spelling(n).unwrap_or(n).to_owned();
-    let (mut constants, mut variables, mut defs, mut inner) = (vec![], vec![], vec![], 0);
+    let (mut constants, mut variables, mut defs, mut inner) = (vec![], vec![], vec![], vec![]);
     for unit in &parsed.units {
         match unit {
             Unit::Constants { decls, .. } => {
@@ -885,7 +937,7 @@ fn keeps_units(parsed: &warpspec_syntax::ast::Module, lowered: &Module) -> Resul
                 variables.extend(names.iter().map(|n| n.name.to_string()))
             }
             Unit::Def(d) => defs.push(spelled(&d.name.name)),
-            Unit::Module(_) => inner += 1,
+            Unit::Module(m) => inner.push(&**m),
             _ => {}
         }
     }
@@ -907,11 +959,15 @@ fn keeps_units(parsed: &warpspec_syntax::ast::Module, lowered: &Module) -> Resul
     }) {
         return Err(format!("the definition {d}"));
     }
-    if lowered.inner.len() != inner {
+    if lowered.inner.len() != inner.len() {
         return Err(format!(
-            "{inner} inner modules, kept {}",
+            "{} inner modules, kept {}",
+            inner.len(),
             lowered.inner.len()
         ));
+    }
+    for (parsed, lowered) in inner.into_iter().zip(&lowered.inner) {
+        keeps_units(parsed, lowered).map_err(|e| format!("{} {e}", lowered.name))?;
     }
     Ok(())
 }

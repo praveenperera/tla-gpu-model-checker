@@ -12,8 +12,10 @@
 //!
 //! A bare `INSTANCE M` does the same with no `I!` prefix, naming its substitutions
 //! `M!__sub_x`. A parameterized instance's parameters are left to the caller. An operator
-//! constant `F(_)` of M that WITH substitutes, other than by `F <- F`, cannot be expanded
-//! where M applies it, since `I!__sub_F` takes no arguments; that is an error
+//! constant `F(_)` or `_ ++ _` of M that WITH substitutes, other than by `F <- F`, cannot be
+//! expanded where M applies it or passes it on, since `I!__sub_F` takes no arguments; that is
+//! an error. So is an instance brought from a LET whose implicit substitution would take a
+//! name bound around it, which module level cannot see
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
@@ -36,6 +38,8 @@ struct Rewrite {
     prefix: String,
     defs: HashSet<String>,
     subs: HashMap<String, String>,
+    /// The operator constants substituted other than by themselves
+    operators: HashSet<String>,
     /// The names substituted by themselves, `F <- F`, whose applications keep naming the
     /// instantiating module's F, as TLA+ means
     identity: HashSet<String>,
@@ -94,20 +98,31 @@ impl Rewrite {
         v.iter().map(|x| self.ast(x, bound)).collect()
     }
 
+    /// Records that the definition being rewritten uses the substituted operator `n`
+    fn operator_use(&self, n: &str, bound: &[String]) {
+        if !bound.iter().any(|b| b == n) && !self.identity.contains(n) {
+            let mut applied = self.applied.borrow_mut();
+            if applied.is_none() {
+                *applied = Some((n.to_owned(), self.current.borrow().clone()));
+            }
+        }
+    }
+
     fn ast(&self, a: &Ast, bound: &mut Vec<String>) -> Ast {
         let b = |x: Ast| Box::new(x);
         match a {
             Ast::Num(_) | Ast::Str(_) | Ast::Bool(_) | Ast::At => a.clone(),
-            Ast::Ident(n) => Ast::Ident(self.name(n, bound).unwrap_or_else(|| n.clone())),
+            Ast::Ident(n) => {
+                // an operator constant passed as an argument
+                if self.operators.contains(n) {
+                    self.operator_use(n, bound);
+                }
+                Ast::Ident(self.name(n, bound).unwrap_or_else(|| n.clone()))
+            }
             Ast::Apply(n, args) => {
                 // `I!__sub_F` takes no arguments, so an applied F cannot become it
                 let renamed = if self.subs.contains_key(n) {
-                    if !bound.iter().any(|b| b == n) && !self.identity.contains(n) {
-                        let mut applied = self.applied.borrow_mut();
-                        if applied.is_none() {
-                            *applied = Some((n.clone(), self.current.borrow().clone()));
-                        }
-                    }
+                    self.operator_use(n, bound);
                     None
                 } else {
                     self.name(n, bound)
@@ -120,7 +135,12 @@ impl Rewrite {
             Ast::Neg(x) => Ast::Neg(b(self.ast(x, bound))),
             Ast::And(v) => Ast::And(self.all(v, bound)),
             Ast::Or(v) => Ast::Or(self.all(v, bound)),
-            Ast::Bin(op, l, r) => Ast::Bin(op, b(self.ast(l, bound)), b(self.ast(r, bound))),
+            Ast::Bin(op, l, r) => {
+                if self.subs.contains_key(*op) {
+                    self.operator_use(op, bound);
+                }
+                Ast::Bin(op, b(self.ast(l, bound)), b(self.ast(r, bound)))
+            }
             Ast::Product(v) => Ast::Product(self.all(v, bound)),
             Ast::Prefix(op, x) => Ast::Prefix(op, b(self.ast(x, bound))),
             Ast::If(c, t, e) => Ast::If(
@@ -213,8 +233,9 @@ impl Rewrite {
 /// its own instances already expanded into its definitions
 ///
 /// Fails when WITH substitutes a name that no module of the group declares as a constant or
-/// variable, and when it substitutes an operator constant that the group applies to
-/// arguments, other than by itself (`F <- F`). The instance's parameters are not threaded through the definitions; a caller
+/// variable, when it substitutes an operator constant that the group applies or passes on,
+/// other than by itself (`F <- F`), and when the instance comes from a LET and its implicit
+/// substitutions would take a name bound around it ([`Instance::bound`]). The instance's parameters are not threaded through the definitions; a caller
 /// that supports parameterized instances adds them
 pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
     let prefix = if inst.name.is_empty() {
@@ -232,6 +253,17 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
     } else {
         &inst.name
     };
+    // a LET instance's implicit substitutions would take the names bound around it
+    if let Some(x) = group
+        .iter()
+        .flat_map(|m| m.constants.iter().chain(m.variables.iter()))
+        .find(|x| inst.bound.binary_search(x).is_ok() && !inst.subs.iter().any(|(y, _)| y == *x))
+    {
+        return Err(format!(
+            "INSTANCE {} in a LET: {x} would be substituted by the {x} bound around it, which module level cannot see",
+            inst.module
+        ));
+    }
     let mut subs = HashMap::new();
     let mut defs = Vec::new();
     for (x, e) in &inst.subs {
@@ -250,6 +282,20 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         }));
         subs.insert(x.clone(), name);
     }
+    let identity: HashSet<String> = inst
+        .subs
+        .iter()
+        .filter(|(x, e)| matches!(e, Ast::Ident(y) if y == x))
+        .map(|(x, _)| x.clone())
+        .collect();
+    let operators = inst
+        .subs
+        .iter()
+        .map(|(x, _)| x)
+        .filter(|x| !identity.contains(*x))
+        .filter(|x| group.iter().any(|m| m.constant_arity.contains_key(*x)))
+        .cloned()
+        .collect();
     let rw = Rewrite {
         prefix: prefix.clone(),
         defs: group
@@ -257,12 +303,8 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
             .flat_map(|m| m.defs.iter().map(|d| d.name.clone()))
             .collect(),
         subs,
-        identity: inst
-            .subs
-            .iter()
-            .filter(|(x, e)| matches!(e, Ast::Ident(y) if y == x))
-            .map(|(x, _)| x.clone())
-            .collect(),
+        operators,
+        identity,
         applied: RefCell::new(None),
         current: RefCell::new(String::new()),
     };
@@ -288,7 +330,7 @@ pub fn expand(inst: &Instance, group: &[Module]) -> Result<Expanded, String> {
         .collect();
     if let Some((x, def)) = rw.applied.into_inner() {
         return Err(format!(
-            "INSTANCE {}: WITH substitutes {x}, which {def} applies as an operator",
+            "INSTANCE {}: WITH substitutes {x}, which {def} uses as an operator",
             inst.module
         ));
     }

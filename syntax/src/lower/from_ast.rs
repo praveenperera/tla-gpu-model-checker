@@ -1,5 +1,6 @@
 //! Lowering a parsed module, one syntax node at a time (see [`super`] for the rules)
 
+use std::collections::BTreeSet;
 use std::rc::Rc;
 
 use crate::ast::{
@@ -46,6 +47,30 @@ fn name(name: &str) -> String {
     spelling(name).unwrap_or(name).to_owned()
 }
 
+/// Adds the names `a` binds anywhere: LET definitions and their parameters, quantified and
+/// other bound names, and LAMBDA parameters
+fn bound_names(a: &Ast, out: &mut BTreeSet<String>) {
+    fn bounds(bs: &[Bound], out: &mut BTreeSet<String>) {
+        out.extend(bs.iter().flat_map(|b| b.names.iter().cloned()));
+    }
+    match a {
+        Ast::Let(defs, _) => {
+            for d in defs {
+                out.insert(d.name.clone());
+                out.extend(d.params.iter().cloned());
+                bound_names(&d.body, out);
+            }
+        }
+        Ast::Quant(_, bs, _) | Ast::SetMap(_, bs) | Ast::FuncCons(bs, _) => bounds(bs, out),
+        Ast::Choose(b, _) | Ast::SetFilter(b, _) => bounds(std::slice::from_ref(&**b), out),
+        Ast::Lambda(ps, _) => out.extend(ps.iter().cloned()),
+        _ => {}
+    }
+    for c in children(a) {
+        bound_names(c, out);
+    }
+}
+
 /// Lowers `module` and its inner modules
 pub fn module(module: &ast::Module) -> R<Module> {
     let mut lowerer = Lowerer {
@@ -58,13 +83,33 @@ pub fn module(module: &ast::Module) -> R<Module> {
         ..Module::default()
     };
     for unit in &module.units {
+        let (hoisted, defs, assumes) = (lowerer.hoisted.len(), out.defs.len(), out.assumes.len());
         lowerer.unit(unit, &mut out)?;
+        if lowerer.hoisted.len() > hoisted {
+            // the names bound anywhere in the unit, a superset of those around each LET
+            // instance in it, which implicit substitution could take
+            let mut bound = BTreeSet::new();
+            for def in &out.defs[defs..] {
+                bound.extend(def.params.iter().cloned());
+                bound_names(&def.body, &mut bound);
+            }
+            for a in &out.assumes[assumes..] {
+                bound_names(a, &mut bound);
+            }
+            for (inst, _) in &mut lowerer.hoisted[hoisted..] {
+                inst.bound = bound.iter().cloned().collect();
+            }
+        }
     }
     for (inst, range) in std::mem::take(&mut lowerer.hoisted) {
         // at module level, two LET instances named alike share their `I!D` names, which is
         // harmless only when they instantiate the same module
-        match out.instances.iter().find(|i| i.name == inst.name) {
-            Some(other) if other.module == inst.module => {}
+        match out.instances.iter_mut().find(|i| i.name == inst.name) {
+            Some(other) if other.module == inst.module => {
+                let mut bound: BTreeSet<String> = other.bound.drain(..).collect();
+                bound.extend(inst.bound);
+                other.bound = bound.into_iter().collect();
+            }
             Some(other) => {
                 return Err(lowerer.error(
                     range,
@@ -102,9 +147,12 @@ impl Lowerer {
                 }
             }
             Unit::Constants { decls, .. } => {
-                for c in decls {
-                    let c = name(&c.name.name);
+                for decl in decls {
+                    let c = name(&decl.name.name);
                     out.decls.push(sym(c.clone(), false, false));
+                    if decl.arity > 0 {
+                        out.constant_arity.insert(c.clone(), decl.arity);
+                    }
                     out.constants.push(c);
                 }
             }
@@ -194,6 +242,7 @@ impl Lowerer {
             module: instance.module.name.to_string(),
             subs,
             local,
+            bound: Vec::new(),
         })
     }
 

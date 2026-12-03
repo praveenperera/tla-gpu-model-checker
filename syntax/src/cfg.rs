@@ -4,15 +4,16 @@
 //!
 //! | Keyword | Entries |
 //! |---|---|
-//! | `CONSTANT`, `CONSTANTS` | `X = v`, `X = [M] v`, `X <- Y`, `X <- [M] Y`, `F(a, b) = v` |
+//! | `CONSTANT`, `CONSTANTS` | `X = v`, `X = [M] v`, `X <- Y`, `X <- [M] Y`, `F(a, b) = v`, `F(a, b) = [M] v` |
 //! | `INIT`, `NEXT`, `SPECIFICATION`, `SYMMETRY`, `VIEW`, `ALIAS`, `_PERIODIC` | one name |
 //! | `INVARIANT(S)`, `PROPERTY`/`PROPERTIES`, `CONSTRAINT(S)`, `ACTION_CONSTRAINT(S)`, `POSTCONDITION(S)` | names |
 //! | `CHECK_DEADLOCK` | `TRUE` or `FALSE` |
 //!
 //! A value `v` is a natural number up to 2147483647, a string without escape sequences,
 //! `TRUE`, `FALSE`, a model value (any other name), or a set `{...}` of values separated by
-//! commas; as in TLC, there are no negative numbers and no tuples. The constant or definition
-//! an entry names may be qualified, `I!D`. Comments are TLA+'s `\*` and nested `(* *)`. A
+//! commas; as in TLC, there are no negative numbers and no tuples. A name may be an operator
+//! symbol, such as `++` or `\\oplus`, and the constant or definition an entry names may be
+//! qualified, `I!D`. Comments are TLA+'s `\*` and nested `(* *)`. A
 //! section keyword starts a section only where an entry could start, so `S = {NEXT}` is the set
 //! of the model value `NEXT`. A list section given twice adds to the first; a single-name
 //! section may be given once, as TLC requires. `TYPE` and `TYPE_CONSTRAINT`, which TLC still
@@ -169,13 +170,16 @@ pub enum Constant {
         /// Y
         by: Name,
     },
-    /// `F(a, b) = v`: the value v of the operator constant F at the arguments a, b, which TLC
-    /// looks up in a table of every such entry for F
+    /// `F(a, b) = v`, or `F(a, b) = [M] v`: the value v of the operator constant F at the
+    /// arguments a, b, which TLC looks up in a table of every such entry for F, or with a
+    /// module scope, of module M's definition F
     Point {
         /// F
         name: Name,
         /// The arguments, at least one
         args: Vec<Value>,
+        /// M, when scoped
+        module: Option<Name>,
         /// v
         value: Value,
     },
@@ -407,11 +411,15 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
             });
             let end = j + 1;
             advance(&mut i, end, &mut line, &mut col);
-        } else if let Some(sym) = SYMBOLS.iter().find(|s| {
-            s.chars()
-                .enumerate()
-                .all(|(k, ch)| chars.get(i + k) == Some(&ch))
-        }) {
+        } else if let Some(op) = operator_at(&chars, i) {
+            let width = op.chars().count() as u32;
+            out.push(Token {
+                tok: Tok::Ident(op.to_owned()),
+                range: at(line, col, col + width - 1),
+            });
+            let j = i + op.chars().count();
+            advance(&mut i, j, &mut line, &mut col);
+        } else if let Some(sym) = SYMBOLS.iter().find(|s| starts_with(&chars, i, s)) {
             let width = sym.len() as u32;
             out.push(Token {
                 tok: Tok::Sym(sym),
@@ -428,6 +436,36 @@ fn lex(src: &str) -> Result<Vec<Token>, Error> {
         range: at(line, col, col),
     });
     Ok(out)
+}
+
+fn starts_with(chars: &[char], i: usize, s: &str) -> bool {
+    s.chars()
+        .enumerate()
+        .all(|(k, ch)| chars.get(i + k) == Some(&ch))
+}
+
+/// The operator symbol at `i`, such as `++` or `\oplus`, which TLC reads as a name: the
+/// longest spelling of an operator there, when it is longer than any of the config's own
+/// symbols there
+fn operator_at(chars: &[char], i: usize) -> Option<&'static str> {
+    let symbol = SYMBOLS
+        .iter()
+        .filter(|s| starts_with(chars, i, s))
+        .map(|s| s.len())
+        .max()
+        .unwrap_or(0);
+    crate::ops::spellings()
+        .filter(|op| !op.starts_with(|c: char| c.is_alphanumeric() || c == '$'))
+        .filter(|op| starts_with(chars, i, op))
+        // a backslash operator ends where its word does, so `\opluss` is not `\oplus`
+        .filter(|op| {
+            !(op.starts_with('\\') && op[1..].starts_with(char::is_alphabetic))
+                || !chars
+                    .get(i + op.chars().count())
+                    .is_some_and(|c| c.is_ascii_alphanumeric())
+        })
+        .max_by_key(|op| op.chars().count())
+        .filter(|op| op.chars().count() > symbol)
 }
 
 /// The sections a keyword opens
@@ -607,8 +645,9 @@ impl Parser {
 
     /// The one entry of a single-name section, after its keyword
     fn single(&mut self, section: Section, keyword: &str) -> Result<(), Error> {
+        // TLC takes the next name even when it is a keyword, as in `INIT NEXT`
         let name = match &self.peek().tok {
-            Tok::Ident(word) if self::section(word).is_none() => self.name()?,
+            Tok::Ident(_) => self.name()?,
             _ => return self.unexpected(&format!("a name after {keyword}")),
         };
         let config = &mut self.config;
@@ -676,13 +715,30 @@ impl Parser {
             }
             self.expect(")")?;
             self.expect("=")?;
+            let module = self.scope()?;
             let value = self.value()?;
-            return Ok(Constant::Point { name, args, value });
+            return Ok(Constant::Point {
+                name,
+                args,
+                module,
+                value,
+            });
         }
         if self.is("<-") {
             self.bump();
             let module = self.scope()?;
-            let by = self.name()?;
+            // TLC reads a number here as a name, which then names no definition
+            let by = match &self.peek().tok {
+                Tok::Num(digits) => {
+                    let by = Name {
+                        name: digits.clone(),
+                        range: self.peek().range,
+                    };
+                    self.bump();
+                    by
+                }
+                _ => self.name()?,
+            };
             return Ok(Constant::Replace { name, module, by });
         }
         self.expect("=")?;

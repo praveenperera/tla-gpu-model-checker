@@ -184,6 +184,10 @@ pub struct Instance {
     pub subs: Vec<(String, Ast)>,
     /// Whether it is LOCAL
     pub local: bool,
+    /// For an instance brought from a LET, the names bound in the definition around it,
+    /// sorted: a superset of the local names its implicit substitutions could take, which
+    /// module level cannot see, so [`expand`] refuses one; empty for any other instance
+    pub bound: Vec<String>,
 }
 
 /// A module-level declaration, in source order, as SANY adds it to the module's symbol table
@@ -216,8 +220,11 @@ pub struct Module {
     pub name: String,
     /// The modules named by EXTENDS, in order
     pub extends: Vec<String>,
-    /// The declared constants, in order, without their arities
+    /// The declared constants, in order
     pub constants: Vec<String>,
+    /// The arity of each constant declared with arguments, `F(_, _)` or `_ ++ _`; any other
+    /// constant takes none
+    pub constant_arity: HashMap<String, usize>,
     /// The declared variables, in order
     pub variables: Vec<String>,
     /// The definitions, in order; a recursive function definition is two (see [`lower`])

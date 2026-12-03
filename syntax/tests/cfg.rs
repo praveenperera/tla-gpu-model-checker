@@ -69,9 +69,15 @@ fn entries(config: &Config) -> Vec<String> {
                 module: Some(m),
                 by,
             } => format!("{name} <- [{m}] {by}"),
-            Constant::Point { name, args, value } => {
+            Constant::Point {
+                name,
+                args,
+                module,
+                value,
+            } => {
                 let args: Vec<String> = args.iter().map(Value::to_string).collect();
-                format!("{name}({}) = {value}", args.join(", "))
+                let scope = module.as_ref().map_or(String::new(), |m| format!("[{m}] "));
+                format!("{name}({}) = {scope}{value}", args.join(", "))
             }
         })
         .collect()
@@ -254,6 +260,11 @@ CONSTANTS
   I ! D <- H
   Table(1, a) = "one"
   Table({2}, TRUE) = 2
+  Table(3) = [Lib] 4
+  ++ <- Plus
+  J!** <- Times
+  \oplus <- Plus
+  K <- 3
 INVARIANT Inv1 Inv2
 INVARIANTS Inv3
 CONSTRAINT Bound
@@ -261,7 +272,8 @@ ACTION_CONSTRAINTS Step
 POSTCONDITION Done
 POSTCONDITIONS Checked
 CHECK_DEADLOCK TRUE
-INIT Init
+INIT NEXT
+NEXT Step
 "#;
     let c = cfg::parse("Test.cfg", src).unwrap();
     assert_eq!(
@@ -292,6 +304,12 @@ INIT Init
             "I!D <- H",
             "Table(1, a) = \"one\"",
             "Table({2}, TRUE) = 2",
+            "Table(3) = [Lib] 4",
+            // TLC reads an operator symbol as a name, and a number as a replacement's name
+            "++ <- Plus",
+            "J!** <- Times",
+            "\\oplus <- Plus",
+            "K <- 3",
         ]
     );
     // a qualified name spans its parts
@@ -302,7 +320,9 @@ INIT Init
     assert_eq!(names(&c.constraints), ["Bound"]);
     assert_eq!(names(&c.action_constraints), ["Step"]);
     assert_eq!(names(&c.postconditions), ["Done", "Checked"]);
-    assert_eq!(name(&c.init), Some("Init"));
+    // a single-name section takes the name after it even when it is a keyword
+    assert_eq!(name(&c.init), Some("NEXT"));
+    assert_eq!(name(&c.next), Some("Step"));
     assert_eq!(c.deadlock, Some(true));
 }
 
@@ -367,7 +387,12 @@ fn malformed_configs_fail_where_they_go_wrong() {
         ),
         (
             "INIT\nNEXT Next\n",
-            "expected a name after INIT, found NEXT",
+            "expected a section keyword after INIT's name, found Next",
+            (2, 6),
+        ),
+        (
+            "INIT\n",
+            "expected a name after INIT, found the end of the file",
             (2, 1),
         ),
         (
@@ -391,7 +416,7 @@ fn malformed_configs_fail_where_they_go_wrong() {
             "a config value cannot be a tuple",
             (1, 14),
         ),
-        ("CONSTANT N <- 3\n", "expected a name, found 3", (1, 15)),
+        ("CONSTANT N <- {}\n", "expected a name, found {", (1, 15)),
         (
             "CONSTANT N <- I!D\n",
             "expected a name or a section keyword, found !",
