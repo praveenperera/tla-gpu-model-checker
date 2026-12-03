@@ -336,9 +336,9 @@ fn probe_gpu() -> Result<(String, String), Blocker> {
         )
     };
     // nvidia-smi took longer to fail on a machine without the driver than a small check
-    // takes, and needs the kernel driver Linux lists under /proc, or WSL's GPU device
-    if cfg!(target_os = "linux") && !driver_visible(Path::new("/")) && which("nvidia-smi").is_some()
-    {
+    // takes, and needs the kernel driver, which Linux shows under /proc and /dev, or WSL's
+    // GPU device
+    if cfg!(target_os = "linux") && driver_absent(Path::new("/")) && which("nvidia-smi").is_some() {
         return Err(no_driver());
     }
     let smi = crate::proc::output(
@@ -354,11 +354,20 @@ fn probe_gpu() -> Result<(String, String), Blocker> {
     }
 }
 
-/// Whether the system under `root` shows an NVIDIA driver nvidia-smi could reach: the kernel
-/// module's /proc entry, or WSL's GPU device, through which WSL's nvidia-smi reaches the
-/// Windows driver
-fn driver_visible(root: &Path) -> bool {
-    root.join("proc/driver/nvidia").exists() || root.join("dev/dxg").exists()
+/// Whether the system under `root` surely has no NVIDIA driver nvidia-smi could reach: none
+/// of the kernel module's /proc entry, its control and first GPU devices, which a container
+/// may be given without that /proc entry, or WSL's GPU device, through which WSL's nvidia-smi
+/// reaches the Windows driver. A path that cannot be checked, as a restricted /proc leaves
+/// it, might be there, so nvidia-smi decides
+fn driver_absent(root: &Path) -> bool {
+    [
+        "proc/driver/nvidia",
+        "dev/nvidiactl",
+        "dev/nvidia0",
+        "dev/dxg",
+    ]
+    .iter()
+    .all(|p| matches!(root.join(p).try_exists(), Ok(false)))
 }
 
 /// The device and PTX target from nvidia-smi's `name, compute_cap` rows. The runner uses
@@ -426,15 +435,37 @@ mod tests {
     use super::*;
 
     #[test]
-    fn a_driver_shows_in_proc_or_as_wsl_s_gpu_device() {
+    fn a_driver_shows_in_proc_or_dev_or_as_wsl_s_gpu_device() {
         let root = tempfile::tempdir().unwrap();
-        assert!(!driver_visible(root.path()));
-        std::fs::create_dir_all(root.path().join("dev")).unwrap();
-        std::fs::write(root.path().join("dev/dxg"), "").unwrap();
-        assert!(driver_visible(root.path()));
+        assert!(driver_absent(root.path()));
+        for marker in [
+            "proc/driver/nvidia",
+            "dev/nvidiactl",
+            "dev/nvidia0",
+            "dev/dxg",
+        ] {
+            let root = tempfile::tempdir().unwrap();
+            let path = root.path().join(marker);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(&path, "").unwrap();
+            assert!(!driver_absent(root.path()), "{marker}");
+        }
+    }
+
+    /// A /proc the check cannot look into might hold the driver
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_proc_is_not_taken_as_no_driver() {
+        use std::os::unix::fs::PermissionsExt;
         let root = tempfile::tempdir().unwrap();
-        std::fs::create_dir_all(root.path().join("proc/driver/nvidia")).unwrap();
-        assert!(driver_visible(root.path()));
+        let proc = root.path().join("proc");
+        std::fs::create_dir_all(proc.join("driver")).unwrap();
+        std::fs::set_permissions(&proc, std::fs::Permissions::from_mode(0o000)).unwrap();
+        // root reads it anyway, so the case exists only for other users
+        let blocked = std::fs::read_dir(&proc).is_err();
+        let absent = driver_absent(root.path());
+        std::fs::set_permissions(&proc, std::fs::Permissions::from_mode(0o755)).unwrap();
+        assert_eq!(absent, !blocked);
     }
 
     #[test]

@@ -96,7 +96,8 @@ fn find() -> Result<PathBuf, Stop> {
 /// Generates the model for `spec` and `cfg` into `out`; with `gpu` also what keeps it off
 /// the GPU there (`--gpu-eligibility`), and with `lowering` its MSL or CUDA C++ there
 /// (metadata beside it as .json). `bundled` is the directory holding the generator's own modules,
-/// searched after the spec's directory and `--lib`
+/// searched after the spec's directory and `--lib`. `cancel` kills the generator from another
+/// thread, which fails the generation
 #[allow(clippy::too_many_arguments)]
 pub fn generate(
     bin: &Path,
@@ -107,6 +108,7 @@ pub fn generate(
     lowering: Option<(Dialect, &Path)>,
     flags: &GenFlags,
     bundled: &Path,
+    cancel: Option<&crate::proc::Cancel>,
 ) -> Result<Generated, Verdict> {
     let dir = spec_dir(spec);
     let mut cmd = Command::new(bin);
@@ -142,8 +144,11 @@ pub fn generate(
     }
 
     let start = Instant::now();
-    let output = crate::proc::output(&mut cmd)
-        .map_err(|e| Stop::new(StopKind::Usage, format!("run {}: {e}", bin.display())))?;
+    let output = match cancel {
+        Some(c) => crate::proc::output_until(&mut cmd, c),
+        None => crate::proc::output(&mut cmd),
+    }
+    .map_err(|e| Stop::new(StopKind::Usage, format!("run {}: {e}", bin.display())))?;
     let seconds = start.elapsed().as_secs_f64();
     let stderr = String::from_utf8_lossy(&output.stderr);
     if !output.status.success() {

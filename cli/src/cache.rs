@@ -79,7 +79,7 @@ impl Cache {
     /// Lowercase hex SHA-256 of the executable at `path` when an earlier `exe_digest` of the
     /// file as it is now remembered it, which takes no reading of the file
     pub fn known_exe_digest(&self, path: &Path) -> Option<String> {
-        let id = file_identity(path)?;
+        let id = memo_identity(path)?;
         let text = std::fs::read_to_string(self.digest_memo(&id)).ok()?;
         let (who, digest) = text.split_once('\n')?;
         (who == id && digest.len() == 64).then(|| digest.to_string())
@@ -94,7 +94,7 @@ impl Cache {
         if let Some(d) = self.known_exe_digest(path) {
             return Some(d);
         }
-        let id = file_identity(path)?;
+        let id = memo_identity(path);
         let bytes = std::fs::read(path).ok()?;
         if bytes.starts_with(b"#!") {
             return None;
@@ -102,7 +102,9 @@ impl Cache {
         let digest = hash_bytes(&bytes);
         // the file may have changed while it was read, so the memo is kept only when its
         // identity is still the one read before
-        if file_identity(path).as_deref() == Some(id.as_str()) {
+        if let Some(id) = id
+            && memo_identity(path).as_deref() == Some(id.as_str())
+        {
             let _ = write_atomic(&self.digest_memo(&id), format!("{id}\n{digest}").as_bytes());
         }
         Some(digest)
@@ -232,6 +234,17 @@ pub fn hash_parts<'a>(parts: impl IntoIterator<Item = &'a [u8]>) -> String {
     h.finalize().iter().map(|b| format!("{b:02x}")).collect()
 }
 
+/// The identity a digest is remembered under: `file_identity` where it includes the file's
+/// inode and change time. Windows exposes neither on stable Rust, and a file replaced there
+/// with its old size and modification time would keep the old digest, so it hashes every time
+fn memo_identity(path: &Path) -> Option<String> {
+    if cfg!(unix) {
+        file_identity(path)
+    } else {
+        None
+    }
+}
+
 /// What identifies the file at `path` without reading it: its path, size and modification
 /// time, and on Unix its device, inode and change time, which no tool sets back, so a file
 /// rewritten in place with its old size and modification time still gets another
@@ -305,7 +318,9 @@ mod tests {
             one,
             "a738335ecd000a6b220df198f739ba0da3a23e8124749c2384fd3d1ac6fcff31"
         );
-        assert_eq!(cache.known_exe_digest(&exe).as_deref(), Some(one.as_str()));
+        // Windows remembers nothing, so it hashes every check
+        let remembered = cfg!(unix).then_some(one.as_str());
+        assert_eq!(cache.known_exe_digest(&exe).as_deref(), remembered);
 
         // the same length, so only the file's identity tells the two apart
         std::fs::write(&exe, b"generator two").unwrap();

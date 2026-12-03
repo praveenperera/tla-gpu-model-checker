@@ -876,6 +876,10 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
     );
     assert!(Path::new(msl).exists() && meta.exists());
 
+    // only the C lowering writes the IR, so a refused MSL lowering leaves a `.lir` beside it
+    let lir = Path::new(msl).with_extension("lir");
+    std::fs::write(&lir, "not the generator's").expect("write the file");
+
     // box's 15 records take 124 bits, which Metal's 64-bit integers cannot hold
     let v = generate(
         "specs/regress/VariantMsgs.tla",
@@ -905,6 +909,10 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
     assert!(
         !Path::new(msl).exists() && !meta.exists(),
         "no MSL, not even the last model's, for a model Metal cannot hold"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&lir).expect("the file beside the MSL"),
+        "not the generator's"
     );
 
     // the eligibility file may not take the MSL metadata's place
@@ -4340,7 +4348,7 @@ fn each_generators_c_lowering_is_cached_apart() {
 
 /// The JIT loads the IR the generator wrote beside its C lowering instead of lowering the Rust
 /// model again, and lowers the model itself, to the same counts, when the file is of another
-/// build's IR or not IR at all
+/// build's IR, was lowered from other generated Rust, or is not IR at all
 #[test]
 fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -4394,10 +4402,18 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
         "{v}"
     );
 
-    // another build's IR, and a file that is not IR, leave the JIT to lower the model
+    // another build's IR, IR lowered from other generated Rust (the broken IR above, so it
+    // would fail the check if the JIT ran it), and a file that is not IR leave the JIT to
+    // lower the model
     let mut other = ir.clone();
     other["format"] = Value::String("0000000000000000".into());
-    for text in [other.to_string(), "not the IR".to_string()] {
+    let mut foreign = empty.clone();
+    foreign["source"] = Value::String("0".repeat(64));
+    for text in [
+        other.to_string(),
+        foreign.to_string(),
+        "not the IR".to_string(),
+    ] {
         std::fs::write(&lir, text).expect("write the IR");
         let (code, v) = check();
         assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");

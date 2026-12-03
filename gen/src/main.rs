@@ -2125,7 +2125,7 @@ fn main() -> Result<()> {
                 // leaves none, and they lower the Rust model themselves
                 if *dialect == Dialect::C {
                     let lir = path.with_extension("lir");
-                    match warpspec_lir::wire::to_string(&low.module) {
+                    match warpspec_lir::wire::to_string(&low.module, &src) {
                         Some(text) => std::fs::write(&lir, text)?,
                         None => remove_stale(&lir)?,
                     }
@@ -2149,12 +2149,13 @@ fn main() -> Result<()> {
                 refused.push((*dialect, live));
             }
             Err(b) => {
-                // a caller that loads the paths must not find an earlier model's code there
-                for p in [
-                    path.to_path_buf(),
-                    path.with_extension("json"),
-                    path.with_extension("lir"),
-                ] {
+                // a caller that loads the paths must not find an earlier model's code there;
+                // only the C lowering writes the IR, so only it removes a `.lir`
+                let lir = (*dialect == Dialect::C).then(|| path.with_extension("lir"));
+                for p in [path.to_path_buf(), path.with_extension("json")]
+                    .into_iter()
+                    .chain(lir)
+                {
                     remove_stale(&p)?;
                 }
                 // the liveness PROPERTIES would not lift the refusal, so it stands alone

@@ -239,7 +239,8 @@ fn msl_refuses_wide_integers_with_a_blocker() {
 }
 
 /// Every checked-in safety model reads back from the file the generator writes beside its C
-/// lowering as the module it lowered to, and a file of another IR is refused
+/// lowering as the module it lowered to, and a file of another IR, or lowered from other
+/// generated Rust, is refused
 #[test]
 fn every_safety_model_round_trips_through_the_wire_format() {
     let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
@@ -250,12 +251,13 @@ fn every_safety_model_round_trips_through_the_wire_format() {
     let mut read = 0;
     let mut failed = Vec::new();
     for name in &names {
-        let m = lower(&model(name)).expect("lowers");
-        let Some(text) = warpspec_lir::wire::to_string(&m) else {
+        let src = model(name);
+        let m = lower(&src).expect("lowers");
+        let Some(text) = warpspec_lir::wire::to_string(&m, &src) else {
             assert_ne!(m.live, warpspec_lir::ir::Liveness::Off, "{name}");
             continue;
         };
-        match warpspec_lir::wire::from_str(&text) {
+        match warpspec_lir::wire::from_str(&text, &src) {
             Ok(back) if back == m => read += 1,
             Ok(_) => failed.push(format!("{name}: reads back as another module")),
             Err(e) => failed.push(format!("{name}: {e}")),
@@ -264,8 +266,11 @@ fn every_safety_model_round_trips_through_the_wire_format() {
     assert!(failed.is_empty(), "{}", failed.join("\n"));
     assert!(read >= 20, "only {read} safety models");
 
-    let text = warpspec_lir::wire::to_string(&lower(&model("ewd998_n3")).unwrap()).unwrap();
+    let src = model("ewd998_n3");
+    let text = warpspec_lir::wire::to_string(&lower(&src).unwrap(), &src).unwrap();
     let other = text.replacen(&warpspec_lir::wire::format(), "0000000000000000", 1);
-    let e = warpspec_lir::wire::from_str(&other).unwrap_err();
+    let e = warpspec_lir::wire::from_str(&other, &src).unwrap_err();
     assert!(e.contains("IR 0000000000000000"), "{e}");
+    let e = warpspec_lir::wire::from_str(&text, &model("ewd998_n4")).unwrap_err();
+    assert_eq!(e, "the lowered model is of other generated Rust");
 }

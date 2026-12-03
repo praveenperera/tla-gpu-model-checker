@@ -242,9 +242,14 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
             };
             if choice == BackendChoice::Auto && opts.cpu_backend.wants_lowering() {
                 let plan = plan.clone();
-                speculative = Some(Speculative(Some(std::thread::spawn(move || {
-                    generate_for(&plan, &Backend::Cpu, true)
-                }))));
+                let cancel = crate::proc::Cancel::default();
+                let stop = cancel.clone();
+                speculative = Some(Speculative {
+                    run: Some(std::thread::spawn(move || {
+                        generate_for(&plan, &Backend::Cpu, true, Some(&stop))
+                    })),
+                    cancel,
+                });
             }
             let setup = GpuSetup {
                 cache_root: &cache.root,
@@ -292,12 +297,14 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     let ready = speculative
         .as_mut()
         .filter(|_| zero)
-        .and_then(|s| s.0.take());
+        .and_then(|s| s.run.take());
+    // a GPU check stops the CPU's generator now rather than waiting out its run
+    drop(speculative);
     let generation = match ready {
         Some(t) => t
             .join()
-            .unwrap_or_else(|_| generate_for(&plan, &backend, zero)),
-        None => generate_for(&plan, &backend, zero),
+            .unwrap_or_else(|_| generate_for(&plan, &backend, zero, None)),
+        None => generate_for(&plan, &backend, zero, None),
     };
     let Generation {
         files,
@@ -584,13 +591,17 @@ struct Generation {
     inputs_hit: bool,
 }
 
-/// The CPU's generation running beside the GPU probe; joined when dropped unused, so its
-/// scratch space and generator are gone before the check ends
-struct Speculative(Option<std::thread::JoinHandle<Result<Generation, Verdict>>>);
+/// The CPU's generation running beside the GPU probe. Dropped unused, it kills the generator
+/// and joins the thread, so its scratch space is gone and no generator outlives the choice
+struct Speculative {
+    run: Option<std::thread::JoinHandle<Result<Generation, Verdict>>>,
+    cancel: crate::proc::Cancel,
+}
 
 impl Drop for Speculative {
     fn drop(&mut self) {
-        if let Some(t) = self.0.take() {
+        if let Some(t) = self.run.take() {
+            self.cancel.cancel();
             let _ = t.join();
         }
     }
@@ -601,7 +612,12 @@ impl Drop for Speculative {
 /// unchanged; otherwise the generator writes into scratch space and the cache is keyed on
 /// what came out, which covers every module and flag it read. A generator failure is the
 /// check's verdict
-fn generate_for(plan: &GenPlan, backend: &Backend, zero: bool) -> Result<Generation, Verdict> {
+fn generate_for(
+    plan: &GenPlan,
+    backend: &Backend,
+    zero: bool,
+    cancel: Option<&crate::proc::Cancel>,
+) -> Result<Generation, Verdict> {
     let cache = &plan.cache;
     let scratch = cache
         .scratch("gen")
@@ -681,6 +697,7 @@ fn generate_for(plan: &GenPlan, backend: &Backend, zero: bool) -> Result<Generat
         lowering,
         &plan.flags,
         &plan.modules,
+        cancel,
     )?;
     // the record only saves the next check the generator run, so failing to write it fails
     // nothing. Inputs that changed while the generator ran may not be what it read, so the
@@ -747,6 +764,7 @@ fn lower_for_cpu(
         Some((Dialect::C, &files.c)),
         &plan.flags,
         &plan.modules,
+        None,
     )
     .map_err(|v| {
         format!(
@@ -1130,6 +1148,7 @@ pub fn gen_only(
         None,
         flags,
         &bundled.modules_dir(),
+        None,
     )?;
     eprintln!(
         "{}: {}",

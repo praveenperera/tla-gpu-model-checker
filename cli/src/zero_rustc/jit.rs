@@ -66,11 +66,11 @@ fn leak_names<'a>(names: impl Iterator<Item = &'a str>) -> (*const StrRef, usize
 }
 
 /// The IR of the generated model `src`: the generator's, from the `.lir` beside its
-/// `description` when this build reads it, else lowered from `src` here
+/// `description` when this build reads it and it was lowered from `src`, else lowered here
 fn module(src: &str, description: &Path) -> Result<Module> {
     let lir = super::ModelFiles::lir_of(description);
     if let Ok(text) = std::fs::read_to_string(&lir)
-        && let Ok(m) = warpspec_lir::wire::from_str(&text)
+        && let Ok(m) = warpspec_lir::wire::from_str(&text, src)
     {
         return Ok(m);
     }
