@@ -208,6 +208,42 @@
       ]
     },
     {
+      "path": "specs/regress/SymAcross.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymAcross.cfg",
+          "result": "success",
+          "distinctStates": 24,
+          "totalStates": 93,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymZeroWidth.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymZeroWidth.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymSingleton.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymSingleton.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 5,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
       "path": "specs/regress/StageMemo.tla",
       "models": [
         {

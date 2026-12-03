@@ -239,29 +239,33 @@ impl Emit<'_> {
         (o, zero)
     }
 
-    /// Whether `p` leaves every value of `t` unchanged
+    /// Whether `p` leaves every value of `t` unchanged; an error when it takes some value of
+    /// `t` outside `t`. Every part is checked, a zero-width one included, since a part `p`
+    /// fixes can still be one whose image is missing
     fn fixed(&self, t: &Ty, path: &str) -> R<bool> {
         Ok(match t {
             Ty::Int { .. } | Ty::Bool => true,
             Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, self.p, path)?),
             Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
-                for (_, t) in fs {
-                    if !self.fixed(t, path)? {
-                        return Ok(false);
-                    }
+                let mut all = true;
+                for (n, t) in fs {
+                    all &= self.fixed(t, &format!("{path}.{n}"))?;
                 }
-                true
+                all
             }
             Ty::Fun(kv) => {
-                if kv.iter().any(|(k, _)| apply(k, self.p) != *k) {
-                    return Ok(false);
-                }
-                for (_, t) in kv {
-                    if !self.fixed(t, path)? {
-                        return Ok(false);
+                let mut all = true;
+                for (k, t) in kv {
+                    let k2 = apply(k, self.p);
+                    if !kv.iter().any(|(k, _)| *k == k2) {
+                        return Err(format!(
+                            "{path}: domain holds {k} but not its symmetric image {k2}"
+                        ));
                     }
+                    all &= k2 == *k;
+                    all &= self.fixed(t, &format!("{path}[{k}]"))?;
                 }
-                true
+                all
             }
             Ty::Seq { elem, .. } => self.fixed(elem, path)?,
         })
@@ -270,10 +274,8 @@ impl Emit<'_> {
     /// Moves the image of the value of type `t` packed at `a` into `b`, inside one leaf;
     /// `conds` say when the value is present at all
     fn leaf(&mut self, t: &Ty, a: &Pos, b: &Pos, conds: &[Cond], path: &str) -> R<()> {
-        if a.width == 0 {
-            return Ok(());
-        }
-        if self.fixed(t, path)? {
+        // a zero-width value has no bits to move, but its type must still hold its image
+        if self.fixed(t, path)? || a.width == 0 {
             self.copy(a, b);
             return Ok(());
         }
@@ -336,6 +338,10 @@ impl Emit<'_> {
                 let lw = crate::ty::clog2(*cap as u128 + 1);
                 let ew = elem.width()?;
                 self.copy(&sub(a, 0, lw), &sub(b, 0, lw));
+                if ew == 0 {
+                    // only the length is stored, and `fixed` has checked the elements' images
+                    return Ok(());
+                }
                 for i in 0..*cap as u32 {
                     // a sequence of nonzero-width elements fits one word, so its length is
                     // below 64 and every length code has a bit in the mask
