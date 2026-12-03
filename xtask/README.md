@@ -35,6 +35,29 @@ replaced an environment variable of the old scripts still reads that variable.
 | `scripts/cpu-submit.sh` | `cargo xtask submit cpu` |
 | `scripts/gpu-submit.sh` | `cargo xtask submit gpu` |
 
+## Validating counterexamples against TLC
+
+`cargo xtask verify validate-traces` runs `warpspec check --cpu --json` on the regression
+fixtures TLC fails, the corpus models whose TLC verdict is an invariant, deadlock or
+liveness failure, and every fuzz campaign's regression candidates. It then checks each
+safety trace and liveness lasso the reports carry with TLC, through a generated wrapper
+module and config per case. A safety trace must start in an initial state, take only steps
+of the next-state relation (each the action warpspec names), keep every invariant and
+constraint until its last state, and end in the reported violation, evaluation error or
+deadlock. A lasso must be a fair behavior of the `SPECIFICATION`, closing step included,
+that violates the property. `docs/architecture.md` describes the encoding.
+
+It needs a release `warpspec` with `tla-gpu-gen` beside it (`--warpspec`, default
+`$CARGO_TARGET_DIR/release/warpspec`, else `target/release/warpspec`) and
+`tools/tla2tools.jar` (`--tools`; from a linked worktree, the main checkout's `tools/`).
+It writes `results/gen/trace-validate.tsv`, keeps each case's TLC files under
+`target/trace-validate/`, and exits nonzero when any counterexample fails. `--cfgs` checks
+only the given cfgs, `--report out.json` validates saved reports (whose `spec` and `cfg`
+fields name the model) without running warpspec, and `--jobs` (4) sets how many cases run
+at once. `xtask/tests/trace_validate.rs` corrupts traces (a wrong initial state, an
+illegal step, a mislabelled step, a last state that does not violate, a broken or unfair
+lasso) and checks that each fails with the expected diagnosis; it needs `java` and the jar.
+
 ## The sharded GPU verification bundle
 
 `verify gpu-build` packs the corpus models that passed on the CPU first-fit-decreasing
