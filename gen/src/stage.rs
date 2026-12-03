@@ -934,15 +934,69 @@ fn top(v: &V) -> Option<Top> {
     })
 }
 
-/// How an equality treats two values TLC cannot compare
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Cmp {
-    /// As unequal, as a lookup among a universe's members asks
-    Loose,
-    /// As TLC's evaluation error
-    Strict,
-    /// As equal, so the result is false only where the two are unequal without an error
-    OrError,
+/// TLA+'s `a = b` as TLC evaluates it, which is equal, unequal, or an evaluation error
+#[derive(Clone, Debug)]
+struct Tri {
+    /// Whether the two are equal, false wherever `err` holds
+    eq: V,
+    /// Whether TLC stops on comparing the two
+    err: V,
+}
+
+impl Tri {
+    fn val(eq: V) -> Self {
+        Tri {
+            eq,
+            err: V::C(CV::Bool(false)),
+        }
+    }
+
+    fn stop() -> Self {
+        Tri {
+            eq: V::C(CV::Bool(false)),
+            err: V::C(CV::Bool(true)),
+        }
+    }
+}
+
+/// Two records' field sets and fields
+type VarSides = ((V, Vec<(String, V)>), (V, Vec<(String, V)>));
+
+/// Universes up to this size have every pair of members checked for one TLC stops on
+const PAIRWISE: usize = 256;
+
+/// The pairs of a universe's members TLC stops on comparing, as groups of members each
+/// paired with the same members: every pair for a small universe, and for a larger one the
+/// pairs of members of two kinds TLC cannot compare
+fn stop_pairs(u: &Univ) -> Vec<(Vec<usize>, Vec<usize>)> {
+    let kinds: Vec<Top> = u.list.iter().map(top_cv).collect();
+    let scalar = |c: &CV| !matches!(c, CV::Tup(_) | CV::Rec(_) | CV::Fun(_) | CV::Set(_));
+    let n = u.list.len();
+    let mut rows: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
+    for i in 0..n {
+        let js: Vec<usize> = (0..n)
+            .filter(|&j| match clash(kinds[i], kinds[j]) {
+                Some(c) => c == Clash::Error,
+                None if n > PAIRWISE || scalar(&u.list[i]) && scalar(&u.list[j]) => false,
+                None => cv_tlc_eq(&u.list[i], &u.list[j]).is_err(),
+            })
+            .collect();
+        if !js.is_empty() {
+            rows.entry(js).or_default().push(i);
+        }
+    }
+    rows.into_iter().map(|(js, is)| (is, js)).collect()
+}
+
+/// Whether TLC may stop on comparing two values of type `t`
+fn may_stop(t: &Ty) -> bool {
+    match t {
+        Ty::Int { .. } | Ty::Bool => false,
+        Ty::Enum(u) | Ty::Set(u) => !stop_pairs(u).is_empty(),
+        Ty::Rec(fs) | Ty::Var { fields: fs, .. } => fs.iter().any(|(_, t)| may_stop(t)),
+        Ty::Fun(fs) => fs.iter().any(|(_, t)| may_stop(t)),
+        Ty::Seq { elem, .. } => may_stop(elem),
+    }
 }
 
 /// What TLC's `=` makes of two values that it does not compare by value
@@ -973,7 +1027,7 @@ fn clash_error(a: &V, b: &V) -> String {
 /// TLA+'s `x = y` on two constants as TLC evaluates it: kinds first, then an aggregate's
 /// members in order, stopping at the first that differs, so a member past it that TLC
 /// cannot compare raises no error. Members keyed other than by integers, such as a record's
-/// fields, are in an order TLC does not share (see `Gen::members_eq`), so one that cannot be
+/// fields, are in an order TLC does not share (see `Gen::members_tri`), so one that cannot be
 /// compared is an error only when no other member differs
 fn cv_tlc_eq(x: &CV, y: &CV) -> R<bool> {
     if let Some(c) = clash(top_cv(x), top_cv(y)) {
@@ -1549,47 +1603,53 @@ impl<'a> Gen<'a> {
     /// Whether `a` and `b` are the same value, where values of different kinds are simply
     /// different, as a lookup of a runtime value among a universe's members asks
     pub fn eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
-        self.eq_in(cx, a, b, Cmp::Loose)
+        self.eq_in(cx, a, b)
     }
 
     /// TLA+'s `a = b` as TLC evaluates it: values of different kinds are unequal where one is
     /// an untyped model value, and an evaluation error otherwise, also inside aggregates
     pub fn tlc_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
-        self.eq_in(cx, a, b, Cmp::Strict)
+        if let (Some(x), Some(y)) = (top(a), top(b))
+            && clash(x, y) == Some(Clash::Error)
+        {
+            return Err(clash_error(a, b));
+        }
+        if let (V::C(x), V::C(y)) = (a, b) {
+            return Ok(V::C(CV::Bool(cv_tlc_eq(x, y)?)));
+        }
+        let t = self.tri(cx, a, b)?;
+        // TLC stops wherever it compares the two, which is a run's error rather than the
+        // generator's
+        let ok = self.not(cx, t.err)?;
+        if !matches!(ok, V::C(CV::Bool(true))) {
+            self.check(cx, bv(&ok)?, Kind::Error);
+        }
+        Ok(t.eq)
     }
 
-    fn eq_in(&self, cx: &mut Cx, a: &V, b: &V, cmp: Cmp) -> R<V> {
+    fn eq_in(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         use V::*;
         // values of two kinds compare by kind alone, before any arm compares them by value
         if let (Some(x), Some(y)) = (top(a), top(b))
-            && let Some(c) = clash(x, y)
+            && clash(x, y).is_some()
         {
-            return match (c, cmp) {
-                (Clash::Error, Cmp::Strict) => Err(clash_error(a, b)),
-                (Clash::Error, Cmp::OrError) => Ok(C(CV::Bool(true))),
-                _ => Ok(C(CV::Bool(false))),
-            };
+            return Ok(C(CV::Bool(false)));
         }
         // before the arms for Booleans and enums, which would find any record unequal to
         // them; an enum of mixed kinds is compared member by member below
         if (matches!(a, Var(..)) || matches!(b, Var(..)))
             && !matches!((a, b), (E(..), _) | (_, E(..)))
         {
-            return self.var_eq(cx, a, b, cmp);
+            return self.var_eq(cx, a, b);
         }
         Ok(match (a, b) {
-            (C(x), C(y)) => C(CV::Bool(if cmp == Cmp::Strict {
-                cv_tlc_eq(x, y)?
-            } else if cmp == Cmp::OrError {
-                match cv_tlc_eq(x, y) {
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => true,
-                    r => r?,
-                }
-            } else if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
-                set_eq(x, y)?
-            } else {
-                x == y
-            })),
+            (C(x), C(y)) => C(CV::Bool(
+                if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
+                    set_eq(x, y)?
+                } else {
+                    x == y
+                },
+            )),
             (I(_), I(_)) | (I(_), C(CV::Int(_))) | (C(CV::Int(_)), I(_)) => {
                 // disjoint bounds decide it
                 if let (Some((alo, ahi)), Some((blo, bhi))) = (self.irange(a), self.irange(b))
@@ -1607,82 +1667,23 @@ impl<'a> Gen<'a> {
                 }
                 _ => C(CV::Bool(false)),
             },
-            (E(u, c), C(x)) | (C(x), E(u, c)) => {
-                // in a universe of mixed kinds, TLC stops on the members it cannot compare
-                // with x, so holding one of them is an error
-                let tx = top_cv(x);
-                let mut hits: Vec<usize> = u.idx.get(x).copied().into_iter().collect();
-                for (i, y) in u.list.iter().enumerate() {
-                    if clash(top_cv(y), tx) == Some(Clash::Error) {
-                        match cmp {
-                            Cmp::Strict => self.check(cx, format!("{c} != {i}"), Kind::Error),
-                            Cmp::OrError => hits.push(i),
-                            Cmp::Loose => {}
-                        }
-                    }
-                }
-                match &hits[..] {
-                    [] => C(CV::Bool(false)),
-                    [i] => B(self.t(cx, "bool", format!("{c} == {i}"))),
-                    _ => {
-                        let ix: Vec<String> = hits.iter().map(|i| i.to_string()).collect();
-                        B(self.t(cx, "bool", format!("matches!({c}, {})", ix.join(" | "))))
-                    }
-                }
-            }
-            (E(u, c), E(w, d)) if u == w => {
-                // in a universe of mixed kinds, holding two members TLC cannot compare is
-                // its error
-                let mut clashes = Vec::new();
-                if cmp != Cmp::Loose && top(a).is_none() {
-                    let kinds: Vec<Top> = u.list.iter().map(top_cv).collect();
-                    let mut seen: Vec<Top> = Vec::new();
-                    for k in &kinds {
-                        if !seen.contains(k) {
-                            seen.push(*k);
-                        }
-                    }
-                    let is = |k: Top, v: &str| {
-                        let ix: Vec<String> = (0..kinds.len())
-                            .filter(|&i| kinds[i] == k)
-                            .map(|i| i.to_string())
-                            .collect();
-                        format!("matches!({v}, {})", ix.join(" | "))
-                    };
-                    for &p in &seen {
-                        for &q in &seen {
-                            if clash(p, q) == Some(Clash::Error) {
-                                let both = format!("({} && {})", is(p, c), is(q, d));
-                                if cmp == Cmp::Strict {
-                                    self.check(cx, format!("!{both}"), Kind::Error);
-                                } else {
-                                    clashes.push(both);
-                                }
-                            }
-                        }
-                    }
-                }
-                let same = std::iter::once(format!("{c} == {d}")).chain(clashes);
-                B(self.t(cx, "bool", same.collect::<Vec<_>>().join(" || ")))
-            }
+            (E(u, c), C(x)) | (C(x), E(u, c)) => match u.idx.get(x) {
+                None => C(CV::Bool(false)),
+                Some(i) => B(self.t(cx, "bool", format!("{c} == {i}"))),
+            },
+            (E(u, c), E(w, d)) if u == w => B(self.t(cx, "bool", format!("{c} == {d}"))),
             (E(u, c), other) | (other, E(u, c)) => {
-                // compare element by element of the universe; a member TLC cannot compare
-                // with the other side is an error where the value is that member
+                // compare element by element of the universe
                 let mut acc = C(CV::Bool(false));
                 for (i, x) in u.list.iter().enumerate() {
                     let hit = format!("{c} == {i}");
-                    let same = Self::under(cx, &hit, true, |cx| {
-                        self.eq_in(cx, &C(x.clone()), other, cmp)
-                    });
+                    let same =
+                        Self::under(cx, &hit, true, |cx| self.eq_in(cx, &C(x.clone()), other));
                     let same = match same {
                         Ok(v) => v,
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                            if cmp == Cmp::OrError {
-                                C(CV::Bool(true))
-                            } else {
-                                self.check(cx, format!("{c} != {i}"), Kind::Error);
-                                continue;
-                            }
+                            self.check(cx, format!("{c} != {i}"), Kind::Error);
+                            continue;
                         }
                         Err(m) => return Err(m),
                     };
@@ -1692,7 +1693,7 @@ impl<'a> Gen<'a> {
                 }
                 acc
             }
-            (Var(..), _) | (_, Var(..)) => self.var_eq(cx, a, b, cmp)?,
+            (Var(..), _) | (_, Var(..)) => self.var_eq(cx, a, b)?,
             (Seq(t, c), Seq(t2, d)) if t == t2 => B(self.t(cx, "bool", format!("{c} == {d}"))),
             (Seq(t, c), Seq(t2, d)) if Self::seq_kin(t, t2) => {
                 let w = Self::seq_wider(t, t2);
@@ -1703,7 +1704,7 @@ impl<'a> Gen<'a> {
             (Seq(t, c), Seq(t2, d)) => {
                 // different element types: equal lengths, then equal elements up to the length
                 let (la, lb) = (self.seq_len(cx, t, c), self.seq_len(cx, t2, d));
-                let mut acc = self.eq_in(cx, &la, &lb, cmp)?;
+                let mut acc = self.eq_in(cx, &la, &lb)?;
                 for k in 1..=Self::seq_parts(t).2.min(Self::seq_parts(t2).2) {
                     let k = C(CV::Int(k as i64));
                     acc = self.and_eq(cx, acc, |cx| {
@@ -1711,7 +1712,7 @@ impl<'a> Gen<'a> {
                         let same = self.and_eq(cx, inside.clone(), |cx| {
                             let x = self.seq_at(cx, t, c, &k)?;
                             let y = self.seq_at(cx, t2, d, &k)?;
-                            self.eq_in(cx, &x, &y, cmp)
+                            self.eq_in(cx, &x, &y)
                         })?;
                         let outside = self.not(cx, inside)?;
                         self.or(cx, outside, same)
@@ -1732,11 +1733,11 @@ impl<'a> Gen<'a> {
                     return Ok(C(CV::Bool(false)));
                 }
                 let len = self.seq_len(cx, t, c);
-                let mut acc = self.eq_in(cx, &len, &C(CV::Int(n as i64)), cmp)?;
+                let mut acc = self.eq_in(cx, &len, &C(CV::Int(n as i64)))?;
                 for (i, (_, x)) in g.iter().enumerate() {
                     acc = self.and_eq(cx, acc, |cx| {
                         let e = self.seq_at(cx, t, c, &C(CV::Int(i as i64 + 1)))?;
-                        self.eq_in(cx, &e, x, cmp)
+                        self.eq_in(cx, &e, x)
                     })?;
                 }
                 acc
@@ -1770,7 +1771,7 @@ impl<'a> Gen<'a> {
             (X(_), _) | (_, X(_)) => {
                 let x = self.materialize(cx, a)?;
                 let y = self.materialize(cx, b)?;
-                return self.eq_in(cx, &x, &y, cmp);
+                return self.eq_in(cx, &x, &y);
             }
             _ => {
                 let (Some(g), Some(h)) = (graph(a), graph(b)) else {
@@ -1781,102 +1782,301 @@ impl<'a> Gen<'a> {
                 if ka != kb {
                     return Ok(C(CV::Bool(false)));
                 }
-                // integer keys are in the order TLC compares them; other keys, such as a
-                // record's field names, are in an order TLC does not share
-                let ordered = ka.iter().all(|k| matches!(k, CV::Int(_)));
                 let items: Vec<(V, V, V)> = g
                     .into_iter()
                     .zip(h)
                     .map(|((_, x), (_, y))| (C(CV::Bool(true)), x, y))
                     .collect();
-                self.members_eq(cx, &items, cmp, ordered)?
+                self.members_eq(cx, &items)?
             }
         })
     }
 
     /// Whether two aggregates are equal member by member, each item being whether both have
-    /// the member and its two values. TLC compares members in its order of their keys and
-    /// stops at the first that differs, raising an evaluation error only on a member it
-    /// reaches, so with `ordered` an item is staged only where every item before it is
-    /// equal. TLC orders strings, and so a record's fields, by when it first read each one
-    /// anywhere in the modules, which is not known here: unordered, a member's error is raised
-    /// where no other member is unequal without an error, as TLC then stops on an error in
-    /// any order, and a model whose error depends on that order is checked as if TLC stopped
-    /// at a difference first
-    fn members_eq(&self, cx: &mut Cx, items: &[(V, V, V)], cmp: Cmp, ordered: bool) -> R<V> {
-        // whether each member is equal or TLC stops on comparing it, member by member, as
-        // a member's own error is no difference TLC could stop at first
-        let or_error = |cx: &mut Cx, has: &V, x: &V, y: &V| {
-            self.where_has(cx, has, |cx| match self.eq_in(cx, x, y, Cmp::OrError) {
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(V::C(CV::Bool(true))),
-                r => r,
-            })
-        };
-        if cmp == Cmp::OrError {
-            let mut acc = V::C(CV::Bool(true));
-            for (has, x, y) in items {
-                let e = or_error(cx, has, x, y)?;
-                acc = self.and(cx, acc, e)?;
-            }
-            return Ok(acc);
-        }
-        if ordered || cmp == Cmp::Loose {
-            let mut acc = V::C(CV::Bool(true));
-            for (has, x, y) in items {
-                acc = self.and_eq(cx, acc, |cx| {
-                    self.where_has(cx, has, |cx| self.eq_in(cx, x, y, cmp))
-                })?;
-            }
-            return Ok(acc);
-        }
-        // each member's equality with values of two kinds simply unequal, which is TLC's
-        // answer wherever it does not stop
-        let mut loose = Vec::new();
-        let mut reach = Vec::new();
+    /// the member and its two values, a member staged only where every one before it is
+    /// equal
+    fn members_eq(&self, cx: &mut Cx, items: &[(V, V, V)]) -> R<V> {
+        let mut acc = V::C(CV::Bool(true));
         for (has, x, y) in items {
-            let e = self.where_has(cx, has, |cx| match self.eq_in(cx, x, y, Cmp::Loose) {
-                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(V::C(CV::Bool(false))),
-                r => r,
+            acc = self.and_eq(cx, acc, |cx| {
+                self.where_has(cx, has, |cx| self.eq_in(cx, x, y))
             })?;
-            loose.push(e);
-            reach.push(or_error(cx, has, x, y)?);
         }
-        for (i, (has, x, y)) in items.iter().enumerate() {
-            let mut guard = has.clone();
-            for (j, r) in reach.iter().enumerate() {
-                if j != i {
-                    guard = self.and(cx, guard, r.clone())?;
-                }
+        Ok(acc)
+    }
+
+    /// TLA+'s `a = b` as TLC evaluates it, as whether TLC stops on it and otherwise its value,
+    /// so an aggregate can tell a member that differs from one TLC stops on
+    fn tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Tri> {
+        use V::*;
+        let no = || C(CV::Bool(false));
+        if let (Some(x), Some(y)) = (top(a), top(b))
+            && let Some(c) = clash(x, y)
+        {
+            return Ok(match c {
+                Clash::Error => Tri::stop(),
+                Clash::Unequal => Tri::val(no()),
+            });
+        }
+        if (matches!(a, Var(..)) || matches!(b, Var(..)))
+            && !matches!((a, b), (E(..), _) | (_, E(..)))
+        {
+            return self.var_tri(cx, a, b);
+        }
+        Ok(match (a, b) {
+            (C(x), C(y)) => match cv_tlc_eq(x, y) {
+                Ok(e) => Tri::val(C(CV::Bool(e))),
+                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Tri::stop(),
+                Err(m) => return Err(m),
+            },
+            // integers and Booleans of one kind, which TLC compares by value
+            (I(_) | B(_), _) | (_, I(_) | B(_)) if !matches!((a, b), (E(..), _) | (_, E(..))) => {
+                Tri::val(self.eq_in(cx, a, b)?)
             }
-            // staged only for the checks it raises; its value is the loose one
-            match &guard {
-                V::C(CV::Bool(false)) => {}
-                // TLC stops wherever it compares the two, which is a run's error rather
-                // than the generator's
-                V::C(_) => match self.eq_in(cx, x, y, Cmp::Strict) {
-                    Ok(_) => {}
-                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                        self.check(cx, "false".into(), Kind::Error);
-                    }
-                    Err(m) => return Err(m),
-                },
-                _ => {
-                    let g = bv(&guard)?;
-                    match Self::under(cx, &g, true, |cx| self.eq_in(cx, x, y, Cmp::Strict)) {
-                        Ok(_) => {}
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                            self.check(cx, format!("!({g})"), Kind::Error);
-                        }
+            (E(u, c), C(x)) | (C(x), E(u, c)) => {
+                // TLC compares x with the member the enum holds, which may be equal, unequal,
+                // or a value it stops on, even one of the same kind such as `<<"s">>` and `<<1>>`
+                let (mut same, mut stop) = (Vec::new(), Vec::new());
+                for (i, y) in u.list.iter().enumerate() {
+                    match cv_tlc_eq(y, x) {
+                        Ok(true) => same.push(i),
+                        Ok(false) => {}
+                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => stop.push(i),
                         Err(m) => return Err(m),
                     }
                 }
+                Tri {
+                    eq: self.one_of(cx, c, &same),
+                    err: self.one_of(cx, c, &stop),
+                }
+            }
+            (E(u, c), E(w, d)) if u == w => {
+                let eq = B(self.t(cx, "bool", format!("{c} == {d}")));
+                let mut alts = Vec::new();
+                for (is, js) in stop_pairs(u) {
+                    let p = self.one_of(cx, c, &is);
+                    let q = self.one_of(cx, d, &js);
+                    let both = self.and(cx, p, q)?;
+                    alts.push(both);
+                }
+                let mut err = no();
+                for x in alts {
+                    err = self.or(cx, err, x)?;
+                }
+                Tri { eq, err }
+            }
+            (E(u, c), other) | (other, E(u, c)) => {
+                // member by member of the universe, each where the enum holds it
+                let (mut eq, mut err) = (no(), no());
+                for (i, x) in u.list.iter().enumerate() {
+                    let hit = B(self.t(cx, "bool", format!("{c} == {i}")));
+                    let t = self.tri_where(cx, &hit, |cx| self.tri(cx, &C(x.clone()), other))?;
+                    let e = self.and(cx, hit.clone(), t.eq)?;
+                    eq = self.or(cx, eq, e)?;
+                    let s = self.and(cx, hit, t.err)?;
+                    err = self.or(cx, err, s)?;
+                }
+                Tri { eq, err }
+            }
+            (Var(..), _) | (_, Var(..)) => self.var_tri(cx, a, b)?,
+            // packed alike, the two compare as raw bits unless TLC may stop on two elements
+            (Seq(t, _), Seq(t2, _))
+                if (t == t2 || Self::seq_kin(t, t2)) && !may_stop(t) && !may_stop(t2) =>
+            {
+                Tri::val(self.eq_in(cx, a, b)?)
+            }
+            (Seq(t, c), Seq(t2, d)) => {
+                // equal lengths, then element by element up to the length
+                let (la, lb) = (self.seq_len(cx, t, c), self.seq_len(cx, t2, d));
+                let same = self.eq_in(cx, &la, &lb)?;
+                let n = Self::seq_parts(t).2.min(Self::seq_parts(t2).2);
+                self.ordered_tri(
+                    cx,
+                    same,
+                    n,
+                    |cx, k| self.arith(cx, "<=", C(CV::Int(k as i64 + 1)), la.clone()),
+                    |cx, k| {
+                        let k = C(CV::Int(k as i64 + 1));
+                        Ok((self.seq_at(cx, t, c, &k)?, self.seq_at(cx, t2, d, &k)?))
+                    },
+                )?
+            }
+            (Seq(t, c), other) | (other, Seq(t, c)) => {
+                // a function whose domain is not 1..n is no sequence
+                let Some(g) = seq_graph(other) else {
+                    return Ok(Tri::val(no()));
+                };
+                let n = g.len();
+                let Ty::Seq { cap, .. } = &**t else {
+                    unreachable!()
+                };
+                if n > cap.unwrap() {
+                    return Ok(Tri::val(no()));
+                }
+                let len = self.seq_len(cx, t, c);
+                let same = self.eq_in(cx, &len, &C(CV::Int(n as i64)))?;
+                self.ordered_tri(
+                    cx,
+                    same,
+                    n,
+                    |_, _| Ok(C(CV::Bool(true))),
+                    |cx, k| {
+                        let e = self.seq_at(cx, t, c, &C(CV::Int(k as i64 + 1)))?;
+                        Ok((e, g[k].1.clone()))
+                    },
+                )?
+            }
+            (Set(..) | Elems(_), _) | (_, Set(..) | Elems(_)) => Tri {
+                eq: self.eq_in(cx, a, b)?,
+                err: self.set_stops(cx, a, b)?,
+            },
+            (X(_), _) | (_, X(_)) => {
+                let x = self.materialize(cx, a)?;
+                let y = self.materialize(cx, b)?;
+                return self.tri(cx, &x, &y);
+            }
+            _ => {
+                let (Some(g), Some(h)) = (graph(a), graph(b)) else {
+                    return Err(format!("cannot compare {a:?} and {b:?}"));
+                };
+                let ka: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+                let kb: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
+                if ka != kb {
+                    return Ok(Tri::val(no()));
+                }
+                // integer keys are in the order TLC compares them; other keys, such as a
+                // record's field names, are in an order TLC does not share
+                if ka.iter().all(|k| matches!(k, CV::Int(_))) {
+                    self.ordered_tri(
+                        cx,
+                        C(CV::Bool(true)),
+                        g.len(),
+                        |_, _| Ok(C(CV::Bool(true))),
+                        |_, k| Ok((g[k].1.clone(), h[k].1.clone())),
+                    )?
+                } else {
+                    let items: Vec<(V, V, V)> = g
+                        .into_iter()
+                        .zip(h)
+                        .map(|((_, x), (_, y))| (C(CV::Bool(true)), x, y))
+                        .collect();
+                    self.members_tri(cx, &items)?
+                }
+            }
+        })
+    }
+
+    /// `c` as one of the members `ix` of its universe
+    fn one_of(&self, cx: &mut Cx, c: &str, ix: &[usize]) -> V {
+        match ix {
+            [] => V::C(CV::Bool(false)),
+            [i] => V::B(self.t(cx, "bool", format!("{c} == {i}"))),
+            _ => {
+                let ix: Vec<String> = ix.iter().map(|i| i.to_string()).collect();
+                V::B(self.t(cx, "bool", format!("matches!({c}, {})", ix.join(" | "))))
             }
         }
-        let mut acc = V::C(CV::Bool(true));
-        for l in loose {
-            acc = self.and(cx, acc, l)?;
+    }
+
+    /// `f` staged where `guard` holds, an evaluation error it raises being TLC's stop there
+    fn tri_where(&self, cx: &mut Cx, guard: &V, f: impl FnOnce(&mut Cx) -> R<Tri>) -> R<Tri> {
+        let r = match guard {
+            // never read where the guard fails
+            V::C(CV::Bool(false)) => return Ok(Tri::val(V::C(CV::Bool(true)))),
+            V::C(_) => f(cx),
+            _ => {
+                let g = bv(guard)?;
+                Self::under(cx, &g, true, f)
+            }
+        };
+        match r {
+            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(Tri::stop()),
+            r => r,
         }
-        Ok(acc)
+    }
+
+    /// Members TLC compares in order, stopping at the first that differs or that it cannot
+    /// compare, after `same` (such as equal lengths): member `k` is compared where `has(k)`,
+    /// its values `vals(k)` staged only where every member before it is equal, so an error
+    /// past the first difference is never raised and one before it is never masked
+    fn ordered_tri(
+        &self,
+        cx: &mut Cx,
+        same: V,
+        n: usize,
+        mut has: impl FnMut(&mut Cx, usize) -> R<V>,
+        mut vals: impl FnMut(&mut Cx, usize) -> R<(V, V)>,
+    ) -> R<Tri> {
+        let (mut eq, mut err) = (same, V::C(CV::Bool(false)));
+        for k in 0..n {
+            if matches!(eq, V::C(CV::Bool(false))) {
+                break;
+            }
+            let h = has(cx, k)?;
+            let guard = self.and(cx, eq.clone(), h.clone())?;
+            let t = self.tri_where(cx, &guard, |cx| {
+                let (x, y) = vals(cx, k)?;
+                self.tri(cx, &x, &y)
+            })?;
+            let stop = self.and(cx, guard, t.err)?;
+            err = self.or(cx, err, stop)?;
+            let lacks = self.not(cx, h)?;
+            let fine = self.or(cx, lacks, t.eq)?;
+            eq = self.and(cx, eq, fine)?;
+        }
+        Ok(Tri { eq, err })
+    }
+
+    /// Members in an order TLC does not share, such as a record's fields, which TLC orders by
+    /// when it first read each name anywhere in the modules: each item is whether both have
+    /// the member and its two values. A member's error is raised where no other member
+    /// differs without an error, as TLC then stops on an error in any order, and a model
+    /// whose error depends on that order is checked as if TLC stopped at a difference first
+    fn members_tri(&self, cx: &mut Cx, items: &[(V, V, V)]) -> R<Tri> {
+        let t = || V::C(CV::Bool(true));
+        let (mut eq, mut settled, mut stops) = (t(), t(), V::C(CV::Bool(false)));
+        for (has, x, y) in items {
+            let m = self.tri_where(cx, has, |cx| self.tri(cx, x, y))?;
+            let lacks = self.not(cx, has.clone())?;
+            let fine = self.or(cx, lacks, m.eq)?;
+            eq = self.and(cx, eq, fine.clone())?;
+            let fine_or_stop = self.or(cx, fine, m.err.clone())?;
+            settled = self.and(cx, settled, fine_or_stop)?;
+            let stop = self.and(cx, has.clone(), m.err)?;
+            stops = self.or(cx, stops, stop)?;
+        }
+        let err = self.and(cx, settled, stops)?;
+        Ok(Tri { eq, err })
+    }
+
+    /// Where TLC stops comparing two sets: of equal size, TLC compares their elements in
+    /// order, so two nonempty sets where every element one may hold is a value TLC cannot
+    /// compare with any the other may hold, such as `{0}` and `{"s"}` or `{<<1>>}` and
+    /// `{<<"s">>}`, stop it at the first. Where only some pairs stop it, which depends on
+    /// the order of the elements the two hold, it is not raised
+    fn set_stops(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+        let elems = |v: &V| -> Option<Vec<CV>> {
+            match v {
+                V::C(c) => c.elems().ok(),
+                V::Set(u, _) => Some(u.list.clone()),
+                _ => None,
+            }
+        };
+        let (Some(xs), Some(ys)) = (elems(a), elems(b)) else {
+            return Ok(V::C(CV::Bool(false)));
+        };
+        let stops = |x: &CV, y: &CV| matches!(cv_tlc_eq(x, y), Err(m) if m.starts_with(crate::cv::EVAL_ERROR));
+        if xs.is_empty()
+            || ys.is_empty()
+            || xs.len() * ys.len() > PAIRWISE * PAIRWISE
+            || !xs.iter().all(|x| ys.iter().all(|y| stops(x, y)))
+        {
+            return Ok(V::C(CV::Bool(false)));
+        }
+        let (na, nb) = (self.card(cx, a)?, self.card(cx, b)?);
+        let size = self.eq_in(cx, &na, &nb)?;
+        let some = self.arith(cx, "<=", V::C(CV::Int(1)), na)?;
+        self.and(cx, size, some)
     }
 
     /// `has => f`, with `f` staged only where `has` holds
@@ -1962,48 +2162,76 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// Equality where a side is a variant record: the same field set, and the same value in
-    /// each field that set has, so a field the records lack is never compared
-    fn var_eq(&self, cx: &mut Cx, a: &V, b: &V, cmp: Cmp) -> R<V> {
+    /// The two sides of an equality where one is a variant record, as their field sets and
+    /// fields; Err where TLC stops on comparing them, and None where they are simply unequal
+    fn var_sides(a: &V, b: &V) -> Result<Option<VarSides>, ()> {
         let parts = |v: &V| match v {
             V::Var(..) | V::Rec(_) | V::Fun(_) | V::C(_) | V::Tup(_) | V::Seq(..) => {
                 Ok(rec_parts(v))
             }
-            _ => Err(clash_error(a, b)),
+            _ => Err(()),
         };
         // TLC finds a record unequal to an untyped model value and stops on comparing it with
         // anything else that is not a record, such as an integer, a typed model value or a
-        // function on other keys, which is refused rather than raised
+        // function on other keys
         let untyped = |v: &V| matches!(v, V::C(CV::Model(m)) if model_type(m).is_none());
-        let parts = match (parts(a), parts(b)) {
-            (Ok(x), Ok(y)) => (x, y),
-            _ if cmp == Cmp::OrError => return Ok(V::C(CV::Bool(true))),
-            (x, y) => (x?, y?),
-        };
-        let (Some((sa, fa)), Some((sb, fb))) = parts else {
-            if untyped(a) || untyped(b) {
-                return Ok(V::C(CV::Bool(false)));
-            }
-            if cmp == Cmp::OrError {
-                return Ok(V::C(CV::Bool(true)));
-            }
-            return Err(clash_error(a, b));
-        };
-        let same = self.eq_in(cx, &sa, &sb, cmp)?;
+        match (parts(a)?, parts(b)?) {
+            (Some(x), Some(y)) => Ok(Some((x, y))),
+            _ if untyped(a) || untyped(b) => Ok(None),
+            _ => Err(()),
+        }
+    }
+
+    /// The fields two records of field sets `sa` and `sb`, the same where `same`, both have
+    fn shared_fields(
+        &self,
+        cx: &mut Cx,
+        same: &V,
+        (sa, fa): &(V, Vec<(String, V)>),
+        fb: &[(String, V)],
+    ) -> R<Vec<(V, V, V)>> {
         let mut items = Vec::new();
-        for (n, x) in &fa {
+        for (n, x) in fa {
             let Some((_, y)) = fb.iter().find(|(m, _)| m == n) else {
                 continue;
             };
             // with the same field set, the field is in both or in neither
-            let has = self.has_field(cx, &sa, n)?;
+            let has = self.has_field(cx, sa, n)?;
             let has = self.and(cx, same.clone(), has)?;
             if !matches!(has, V::C(CV::Bool(false))) {
                 items.push((has, x.clone(), y.clone()));
             }
         }
-        let fields = self.members_eq(cx, &items, cmp, false)?;
+        Ok(items)
+    }
+
+    /// Equality where a side is a variant record: the same field set, and the same value in
+    /// each field that set has, so a field the records lack is never compared
+    fn var_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+        let Some((x, (sb, fb))) = Self::var_sides(a, b).map_err(|()| clash_error(a, b))? else {
+            return Ok(V::C(CV::Bool(false)));
+        };
+        let same = self.eq_in(cx, &x.0, &sb)?;
+        let items = self.shared_fields(cx, &same, &x, &fb)?;
+        let fields = self.members_eq(cx, &items)?;
         self.and(cx, same, fields)
+    }
+
+    /// `var_eq` as TLC evaluates it, a field it stops on being its error (see `members_tri`)
+    fn var_tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Tri> {
+        let Ok(sides) = Self::var_sides(a, b) else {
+            return Ok(Tri::stop());
+        };
+        let Some((x, (sb, fb))) = sides else {
+            return Ok(Tri::val(V::C(CV::Bool(false))));
+        };
+        let same = self.eq_in(cx, &x.0, &sb)?;
+        let items = self.shared_fields(cx, &same, &x, &fb)?;
+        let fields = self.members_tri(cx, &items)?;
+        Ok(Tri {
+            eq: self.and(cx, same, fields.eq)?,
+            err: fields.err,
+        })
     }
 
     /// A variant record `x` in the record set `[n : s, ...]`, tested per field set `x` may
@@ -2665,6 +2893,15 @@ impl<'a> Gen<'a> {
     fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
         let (a, b) = match (&a, &b) {
             (V::X(_), _) | (_, V::X(_)) => (self.materialize(cx, &a)?, self.materialize(cx, &b)?),
+            _ => (a, b),
+        };
+        // an enum over constant sets beside a runtime bitset becomes a bitset over its
+        // elements before the bitset's universe is taken for both, as no universe fits an
+        // enum's index
+        let (a, b) = match (&a, &b) {
+            (V::E(..), V::Set(..)) | (V::Set(..), V::E(..)) => {
+                (self.enum_as_set(cx, a)?, self.enum_as_set(cx, b)?)
+            }
             _ => (a, b),
         };
         if let (V::C(x), V::C(y)) = (&a, &b) {
@@ -4702,6 +4939,8 @@ impl<'a> Gen<'a> {
             return self.read_var(cx, n);
         }
         if cx.primed && is_fresh(&cx.fresh, n) {
+            // a read of the state the ENABLED is trying, which no memo may outlive
+            self.state_reads.set(self.state_reads.get() + 1);
             cx.used_prime = true;
             return cx.assigns.get(n).cloned().ok_or(format!(
                 "{n}' read under ENABLED before the action assigns it"

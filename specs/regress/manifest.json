@@ -1704,6 +1704,84 @@
           "stateDepth": 6
         }
       ]
+    },
+    {
+      "path": "specs/regress/MemoEnabledInstance.tla",
+      "models": [
+        {
+          "path": "specs/regress/MemoEnabledInstance.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecordFieldsNestedError.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordFieldsNestedError.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/EnumTupleKindError.tla",
+      "models": [
+        {
+          "path": "specs/regress/EnumTupleKindError.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SeqElemKindError.tla",
+      "models": [
+        {
+          "path": "specs/regress/SeqElemKindError.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetElemKindError.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetElemKindError.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/IntPromoteUnreached.tla",
+      "models": [
+        {
+          "path": "specs/regress/IntPromoteUnreached.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/CupBitsetIntoEnum.tla",
+      "models": [
+        {
+          "path": "specs/regress/CupBitsetIntoEnum.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 4,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetTupleKindError.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetTupleKindError.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }

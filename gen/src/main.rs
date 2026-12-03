@@ -1182,7 +1182,9 @@ fn compile(
     reach: &BTreeMap<Rc<str>, Reach>,
 ) -> Result<(Model, Report)> {
     cv::UNDECIDED_ORDER.with(|u| u.take());
-    let res = compile_staged(args, extra, reach);
+    let mut promoted = false;
+    let res = compile_staged(args, extra, reach, &mut promoted)
+        .map_err(|e| if promoted { Promoted(e).into() } else { e });
     // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
     // whether two forms of one set are equal, so neither the model nor an error such as a
     // false ASSUME would be TLC's
@@ -1198,6 +1200,7 @@ fn compile_staged(
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
+    promoted: &mut bool,
 ) -> Result<(Model, Report)> {
     let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
     let name = args.spec.file_stem().unwrap().to_string_lossy().to_string();
@@ -1478,6 +1481,9 @@ fn compile_staged(
                     .cloned()
                     .unwrap_or_default();
                 let t = Ty::infer(v, &vals, extra, args.int_bits, !args.int_leaves_stay_ints).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                // Init gives it only integers, so the enum is one Next's other values made
+                *promoted |=
+                    matches!(t, Ty::Enum(_)) && vals.iter().all(|x| matches!(x, CV::Int(_)));
                 notes.push(format!(
                     "{v}: type inferred from Init and widened from Next ({})",
                     describe(&t)
@@ -1938,25 +1944,55 @@ impl std::fmt::Display for StillWidening {
 
 impl std::error::Error for StillWidening {}
 
+/// Generation failed with an integer leaf typed as an enum of the other values Next stores
+#[derive(Debug)]
+struct Promoted(color_eyre::eyre::Report);
+
+impl std::fmt::Display for Promoted {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{:#}", self.0)
+    }
+}
+
+impl std::error::Error for Promoted {}
+
 /// Generates the model. A leaf Init gives integers that Next also gives a model value or a
 /// string is typed as an enum of every value it stores, which only settles when Next's
 /// arithmetic on it does: a counter guarded by `x < 3` adds `x + 1` for every member, since
-/// staging does not see the guard. When the rounds never settle, the leaves stay integers, and
-/// storing a value of another kind there stops the run as an overflow
+/// staging does not see the guard. When the rounds never settle, or the enum fails generation,
+/// say because Next also stores an integer of a range too wide to list, the leaves stay
+/// integers, and storing a value of another kind there stops the run as an overflow
 fn generate(args: &Args) -> Result<(Model, Report)> {
-    match generate_rounds(args) {
-        Err(e) if e.downcast_ref::<StillWidening>().is_some() && !args.int_leaves_stay_ints => {
-            let args = Args {
-                int_leaves_stay_ints: true,
-                ..args.clone()
-            };
-            let (model, mut report) = generate_rounds(&args)?;
-            report.notes.push(
-                "integer leaves that Next also stores other kinds of values into stay integers, so storing one stops the run as an overflow: typing them as enums kept widening".into(),
-            );
+    if args.int_leaves_stay_ints {
+        return generate_rounds(args);
+    }
+    let first = match generate_rounds(args) {
+        Err(e) => e,
+        out => return out,
+    };
+    let why = if first.downcast_ref::<StillWidening>().is_some() {
+        "typing them as enums kept widening".to_string()
+    } else if let Some(p) = first.downcast_ref::<Promoted>() {
+        format!("typing them as enums failed: {p}")
+    } else {
+        return Err(first);
+    };
+    let ints = Args {
+        int_leaves_stay_ints: true,
+        ..args.clone()
+    };
+    match generate_rounds(&ints) {
+        Ok((model, mut report)) => {
+            report.notes.push(format!(
+                "integer leaves that Next also stores other kinds of values into stay integers, so storing one stops the run as an overflow: {why}"
+            ));
             Ok((model, report))
         }
-        out => out,
+        // the enum's own failure, which the leaves staying integers did not get past
+        Err(_) => match first.downcast::<Promoted>() {
+            Ok(Promoted(e)) => Err(e),
+            Err(e) => Err(e),
+        },
     }
 }
 
