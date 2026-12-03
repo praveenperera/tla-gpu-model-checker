@@ -707,6 +707,7 @@ fn regression_open_operand_order_refused() {
         "pair(x, { x += 1; x })",
         "let r = &x; pair(*r, bump(&mut x))",
         "let r = &mut x; pair(bump(r), x)",
+        "let r = &mut x; pair(*r, bump(&mut x))",
         "let mut g = [[x; 2]; 2]; g[(x % 2) as usize][(bump(&mut x) % 2) as usize] = 1; g[0][0]",
     ];
     for body in refused {
