@@ -1607,6 +1607,18 @@
       ]
     },
     {
+      "path": "specs/regress/SymEmptySeq.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymEmptySeq.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 4,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
       "path": "specs/regress/SanyFront.tla",
       "models": [
         {

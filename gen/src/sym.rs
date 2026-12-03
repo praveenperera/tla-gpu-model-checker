@@ -267,6 +267,8 @@ impl Emit<'_> {
                 }
                 all
             }
+            // a sequence bounded to length 0 is only `<<>>`, so its element type holds nothing
+            Ty::Seq { cap: Some(0), .. } => true,
             Ty::Seq { elem, .. } => self.fixed(elem, path)?,
         })
     }

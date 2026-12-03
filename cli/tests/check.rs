@@ -2163,6 +2163,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ("SymZeroWidth", (2, 3, 2)),
         ("SymShapes", (131, 17031, 3)),
         ("SymShapeSet", (131, 17031, 3)),
+        ("SymEmptySeq", (1, 4, 1)),
     ] {
         for backend in ["jit", "c", "rustc"] {
             let o = run(&[
