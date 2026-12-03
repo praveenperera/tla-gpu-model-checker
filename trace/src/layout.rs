@@ -223,13 +223,49 @@ impl Layout {
         }
     }
 
+    /// Every value is packed into at most 128 bits, so a type whose parts need more, or a
+    /// sequence that could decode more elements than its bits hold, is no layout the
+    /// generator writes; refusing it bounds what decoding one value builds
     fn check_ty(&self, ty: &Ty) -> Result<(), String> {
+        let fits = |what: &str, bits: Option<u64>| match bits {
+            Some(b) if b <= 128 => Ok(()),
+            _ => Err(format!("{what} needs more than 128 bits")),
+        };
         match ty {
             Ty::Int { .. } | Ty::Bool => Ok(()),
-            Ty::Enum { univ } | Ty::Set { univ, .. } => self.check_univ(*univ),
-            Ty::Seq { elem, .. } => self.check_ty(elem),
-            Ty::Var { fields, .. } => fields.iter().try_for_each(|f| self.check_ty(&f.ty)),
-            Ty::Map(m) => m.members().try_for_each(|f| self.check_ty(&f.ty)),
+            Ty::Enum { univ } => self.check_univ(*univ),
+            Ty::Set { univ, len } => {
+                fits("a set", Some(u64::from(*len)))?;
+                self.check_univ(*univ)
+            }
+            Ty::Seq {
+                elem,
+                cap,
+                len_bits,
+                elem_bits,
+            } => {
+                // a zero-bit element still costs a value per element decoded
+                let body = cap.checked_mul(u64::from((*elem_bits).max(1)));
+                fits(
+                    "a sequence",
+                    body.and_then(|b| b.checked_add(u64::from(*len_bits))),
+                )?;
+                self.check_ty(elem)
+            }
+            Ty::Var { tag_bits, fields } => {
+                let total = fields.iter().try_fold(u64::from(*tag_bits), |t, f| {
+                    t.checked_add(u64::from(f.bits))
+                });
+                fits("a variant record", total)?;
+                fields.iter().try_for_each(|f| self.check_ty(&f.ty))
+            }
+            Ty::Map(m) => {
+                let total = m
+                    .members()
+                    .try_fold(0u64, |t, f| t.checked_add(u64::from(f.bits)));
+                fits("a record or function", total)?;
+                m.members().try_for_each(|f| self.check_ty(&f.ty))
+            }
         }
     }
 
@@ -524,6 +560,18 @@ mod tests {
             })
             .is_err()
         );
+        // a 32-bit length over one-bit elements would decode billions of them
+        let e = bad(Lay::Leaf {
+            at: pos(0, 0, 32),
+            ty: Ty::Seq {
+                elem: Box::new(Ty::Bool),
+                cap: u64::from(u32::MAX),
+                len_bits: 32,
+                elem_bits: 1,
+            },
+        })
+        .unwrap_err();
+        assert!(e.contains("a sequence needs more than 128 bits"), "{e}");
         let json = r#"{"words":1,"vars":[{"name":"v","lay":{"Leaf":{"at":{"word":2,"off":0,"width":1},"ty":"Bool"}}}],"slots":[],"univs":[]}"#;
         let e = serde_json::from_str::<Layout>(json)
             .unwrap_err()

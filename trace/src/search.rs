@@ -156,9 +156,10 @@ impl Level {
 }
 
 /// Finds a shortest path to a state that fails as `target` says, keeping at most `limit`
-/// states. A state failing with the reported invariant code ends the path even when another
-/// invariant fails at the same depth: the run may have stopped on it before it saw the rest
-/// of its level
+/// states and buffering at most `limit` successors of a level, under the CPU runner's rules
+/// so both find a trace, or pass the limit, on the same models. A state failing with the
+/// reported invariant code ends the path even when another invariant fails at the same
+/// depth: the run may have stopped on it before it saw the rest of its level
 pub fn reconstruct<X: Expand>(
     x: &mut X,
     target: Target,
@@ -167,25 +168,24 @@ pub fn reconstruct<X: Expand>(
     let w = x.words().max(1);
     let hit = |code: u32| matches!(target, Target::Invariant(want) if code == want);
     let mut seen = FpSet::default();
-    let mut total = 0u64;
     let mut levels: Vec<Level> = Vec::new();
 
     let init = x.init().map_err(Error::Expand)?;
     let mut first = Level::default();
-    let mut end = None;
+    let mut bad = None;
     for i in 0..init.len() {
         if seen.insert(init.fingerprints[i]) {
-            if end.is_none() && hit(init.codes[i]) {
-                end = Some((0, first.len(w)));
+            if bad.is_none() && hit(init.codes[i]) {
+                bad = Some(first.len(w));
             }
             first
                 .words
                 .extend_from_slice(&init.words[i * w..(i + 1) * w]);
             first.parents.push(usize::MAX);
             first.slots.push(u32::MAX);
-            total += 1;
         }
     }
+    let mut total = first.len(w) as u64;
     if total > limit {
         return Err(Error::Limit(limit));
     }
@@ -193,19 +193,25 @@ pub fn reconstruct<X: Expand>(
 
     // (level, index) of the state the trace ends in
     let end = loop {
-        if let Some(e) = end {
-            break e;
-        }
         let d = levels.len() - 1;
+        if let Some(i) = bad {
+            break (d, i);
+        }
         let n = levels[d].len(w);
         if n == 0 {
             return Err(Error::Unreached(total));
         }
 
+        // as the runner does, the level's successors not seen before it count against the
+        // limit before they are deduplicated, and past it a deadlock search only looks on
+        // for a state with no successor
         let mut next = Level::default();
+        let mut fresh = FpSet::default();
+        let mut held = 0u64;
+        let mut dead = None;
         let run = x.max_run().max(1);
         let mut start = 0;
-        while start < n && end.is_none() {
+        while start < n {
             let len = run.min(n - start);
             let out = x
                 .expand(&levels[d].words[start * w..(start + len) * w])
@@ -218,30 +224,45 @@ pub fn reconstruct<X: Expand>(
             // the run reports a deadlock only when the level's successors hold every
             // invariant, so a deadlocked state in this level ends the path
             if let (Target::Deadlock, Some(i)) = (target, out.dead) {
-                end = Some((d, start + i));
+                dead = Some(start + i);
                 break;
             }
             let kids = &out.kids;
             for k in 0..kids.len() {
-                if !seen.insert(kids.fingerprints[k]) {
+                if held > limit {
+                    break;
+                }
+                let fp = kids.fingerprints[k];
+                if seen.contains(&fp) {
                     continue;
                 }
-                if hit(kids.codes[k]) {
-                    end = Some((d + 1, next.len(w)));
+                held += 1;
+                if !fresh.insert(fp) {
+                    continue;
+                }
+                if bad.is_none() && hit(kids.codes[k]) {
+                    bad = Some(next.len(w));
                 }
                 next.words
                     .extend_from_slice(&kids.words[k * w..(k + 1) * w]);
                 next.parents.push(start + out.parents[k] as usize);
                 next.slots.push(out.slots[k]);
-                total += 1;
-                if total > limit {
-                    return Err(Error::Limit(limit));
-                }
-                if end.is_some() {
-                    break;
-                }
+            }
+            if held > limit && target != Target::Deadlock {
+                return Err(Error::Limit(limit));
             }
             start += out.done;
+        }
+        if let Some(i) = dead {
+            break (d, i);
+        }
+        if held > limit {
+            return Err(Error::Limit(limit));
+        }
+        seen.extend(fresh);
+        total += next.len(w) as u64;
+        if total > limit {
+            return Err(Error::Limit(limit));
         }
         levels.push(next);
     };
@@ -363,6 +384,25 @@ mod tests {
         let d = reconstruct(&mut counter(&[1], 9, 100, 1), Target::Deadlock, 100).unwrap();
         assert_eq!(d.states.last(), Some(&vec![9]));
         assert_eq!(d.states.len(), 5);
+    }
+
+    #[test]
+    fn applies_the_limit_as_the_cpu_runner_does() {
+        // a deadlock later in a level is still found once the level's successors pass the
+        // limit: 1, 2, 5 and 6 are four successors over a limit of 3, and 9 deadlocks
+        let d = reconstruct(&mut counter(&[0, 4, 9], 9, 100, 1), Target::Deadlock, 3).unwrap();
+        assert_eq!(d.states, vec![vec![9]]);
+        let e = reconstruct(&mut counter(&[0, 4, 9], 9, 6, 1), Target::Invariant(1), 3);
+        assert!(matches!(e, Err(Error::Limit(3))), "{e:?}");
+        // successors added after the level's states count only once the level is done
+        let d = reconstruct(&mut counter(&[0, 9], 9, 100, 1), Target::Deadlock, 2).unwrap();
+        assert_eq!(d.states, vec![vec![9]]);
+        // a failure in a level whose states pass the limit is not reached, even when it is
+        // the level's first new state: 0 -> [1, 2] holds three states
+        let e = reconstruct(&mut counter(&[0], 9, 1, 1), Target::Invariant(1), 2).unwrap_err();
+        assert!(matches!(e, Error::Limit(2)), "{e}");
+        let p = reconstruct(&mut counter(&[0], 9, 1, 1), Target::Invariant(1), 3).unwrap();
+        assert_eq!(p.states, vec![vec![0], vec![1]]);
     }
 
     #[test]

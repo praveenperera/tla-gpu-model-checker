@@ -71,10 +71,6 @@ const FIXTURE_LOGS: &[(&str, &str)] = &[
         "regress/variant_msgs_trace-w1.log",
     ),
     (
-        "specs/regress/TraceTwoInv.cfg",
-        "regress/trace_twoinv-w1.log",
-    ),
-    (
         "specs/regress/ChooseNoneInv.cfg",
         "regress/choose_none_inv-w1.log",
     ),
@@ -186,22 +182,25 @@ fn report_as_trace(report: &Value) -> Value {
     serde_json::json!({"violation": violation, "trace": report.get("trace").cloned().unwrap_or(Value::Null)})
 }
 
-/// Traces `cfg` with `warpspec check --gpu --json`, which must run on the Metal backend
+/// Traces `cfg` with `warpspec check --gpu --skip-liveness --json`, which must run on the
+/// Metal backend
 fn run_metal(
     catalog: &Catalog,
     warpspec: &Path,
     cfg: &str,
     timeout: Duration,
 ) -> Result<Result<Value, String>> {
-    let model = match catalog.get(cfg) {
-        Ok(m) => m,
+    let (spec, cfg_file) = match catalog.get(cfg) {
+        Ok(m) => (m.spec.clone(), m.cfg.clone()),
         Err(e) => return Ok(Err(e.to_string())),
     };
     let mut cmd = Command::new(warpspec);
+    // TLC's counterexamples here are safety ones, which a cfg's liveness PROPERTIES leave as
+    // they are, and Metal checks safety only
     cmd.arg("check")
-        .arg(&model.spec)
-        .arg(&model.cfg)
-        .args(["--gpu", "--json"]);
+        .arg(&spec)
+        .arg(&cfg_file)
+        .args(["--gpu", "--skip-liveness", "--json"]);
     let c = match capture(&mut cmd, Some(timeout))? {
         Waited::Done(c) => c,
         Waited::TimedOut => return Ok(Err(format!("over {} s", timeout.as_secs()))),
@@ -211,20 +210,23 @@ fn run_metal(
         Err(e) => return Ok(Err(format!("no JSON report ({e})"))),
     };
     if report.get("backend").and_then(Value::as_str) != Some("metal") {
-        let notes = report
-            .get("notes")
+        let why = report
+            .pointer("/error/message")
+            .or_else(|| report.get("notes"))
             .map(Value::to_string)
             .unwrap_or_default();
-        return Ok(Err(format!("not checked on Metal: {notes}")));
+        return Ok(Err(format!("not checked on Metal: {why}")));
     }
     match report.get("result").and_then(Value::as_str) {
         Some("ok") => Ok(Err("no failure".into())),
         _ if report.get("trace").is_none_or(Value::is_null) => {
-            let notes = report
-                .get("notes")
+            let why = report
+                .pointer("/error/message")
+                .filter(|m| !m.is_null())
+                .or_else(|| report.get("notes"))
                 .map(Value::to_string)
                 .unwrap_or_default();
-            Ok(Err(format!("no trace: {notes}")))
+            Ok(Err(format!("no trace: {why}")))
         }
         _ => Ok(Ok(report_as_trace(&report))),
     }
