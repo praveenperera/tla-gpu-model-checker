@@ -227,11 +227,13 @@ fn classify(out: &str, module: &str) -> TlcError {
     if out.contains("Model checking completed. No error has been found.") {
         return TlcError::None;
     }
-    // an error evaluating an invariant in an initial state names no invariant, only the
-    // expressions TLC was in
-    if out.contains("While working on the initial state:")
-        && let Some(name) = evaluating(out, module)
-    {
+    // an error evaluating an invariant or constraint in an initial state names neither,
+    // only the expressions TLC was in, and the constraints' error leaves the initial
+    // states unfinished
+    let initial = out.contains("While working on the initial state:")
+        || (out.contains("Computing initial states...")
+            && !out.contains("Finished computing initial states"));
+    if initial && let Some(name) = evaluating(out, module) {
         return TlcError::InvariantEval(name);
     }
     let tail: Vec<&str> = out.lines().rev().take(6).collect();
@@ -691,6 +693,19 @@ fn pinned(tlc_get: &str, upto: usize) -> String {
     }
 }
 
+/// `then` if TLC gets past the `constraints` before it, which it evaluates in order until
+/// one is FALSE: in the step's new state when `primed`
+fn reached(constraints: &[String], then: &str, primed: bool) -> String {
+    if constraints.is_empty() {
+        return format!("({then})");
+    }
+    let prime = if primed { "'" } else { "" };
+    format!(
+        "(IF ({}){prime} THEN ({then}) ELSE TRUE)",
+        conj(constraints)
+    )
+}
+
 /// Whether two states give every variable the same value
 fn same_state(a: &State, b: &State) -> bool {
     a.vars().iter().all(|(var, x)| {
@@ -868,20 +883,29 @@ pub fn validate_safety(
         let _ = writeln!(module, "{name} == {guarded} => ({c})");
         invariants.push(name);
     }
-    // TLC decides whether to explore a new state, its CONSTRAINTs and ACTION_CONSTRAINTs,
-    // before it checks the state's invariants, so at a violating last state they must
-    // evaluate, whatever their value
-    let last_step = target.is_some() && n > 1;
-    if last_step {
+    // TLC decides whether to explore a new state, initial ones included, before it checks
+    // the state's invariants: it evaluates the CONSTRAINTs in order up to the first that is
+    // FALSE, then, only if none is, the ACTION_CONSTRAINTs the same way. So at a violating
+    // last state the ones it reaches must evaluate, whatever their value
+    if target.is_some() {
         for (j, c) in model.cfg.constraints.iter().enumerate() {
             let name = checks.add(
                 format!("{MODULE}_ConEval{j}"),
                 Check::ConstraintEval(c.clone()),
             );
-            let _ = writeln!(module, "{name} == {MODULE}_AtLast => (({c}) \\/ TRUE)");
+            let _ = writeln!(
+                module,
+                "{name} == {MODULE}_AtLast => {}",
+                reached(
+                    &model.cfg.constraints[..j],
+                    &format!("({c}) \\/ TRUE"),
+                    false
+                )
+            );
             invariants.push(name);
         }
     }
+    let last_step = target.is_some() && n > 1;
     if first_failure {
         for (j, c) in state_checks.iter().enumerate() {
             let name = checks.add(
@@ -939,9 +963,13 @@ pub fn validate_safety(
         let name = checks.add(format!("{MODULE}_ActConEval"), Check::ActionConstraintEval);
         let _ = writeln!(
             module,
-            "{name} == [][{} => (({}) \\/ TRUE)]_{vars}",
+            "{name} == [][{} => {}]_{vars}",
             pair(n - 1),
-            conj(&model.cfg.action_constraints)
+            reached(
+                &model.cfg.constraints,
+                &format!("({}) \\/ TRUE", conj(&model.cfg.action_constraints)),
+                true
+            )
         );
         properties.push(name);
     }
@@ -1138,7 +1166,8 @@ fn diagnose_safety(
     checks: &Checks,
     label_of: &dyn Fn(usize) -> String,
 ) -> String {
-    let level = run.level;
+    // an error while TLC computes the initial states leaves it at no level yet
+    let level = run.level.max(1);
     let at = location(run);
     match err {
         TlcError::Invariant(name) | TlcError::InvariantEval(name) => {
@@ -1396,8 +1425,28 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     };
     match &run.error {
         TlcError::None if run.distinct == Some(len as u64) => {
-            if model.cfg.check_deadlock && lasso.closing == Closing::Stutter {
-                deadlock_free(oracle, model, &info, &values, &steps, &states, work)?;
+            if model.cfg.check_deadlock {
+                // a step to the same state is a stutter, which a deadlocked state allows,
+                // so each state the lasso repeats must have a successor of its own
+                let mut repeated: Vec<usize> = Vec::new();
+                for k in 0..len {
+                    let next = if k + 1 < len { k + 1 } else { back - 1 };
+                    if same_state(&steps[k].state, &steps[next].state)
+                        && !repeated
+                            .iter()
+                            .any(|&j| same_state(&steps[j].state, &steps[k].state))
+                    {
+                        repeated.push(k);
+                    }
+                }
+                for (round, &k) in repeated.iter().enumerate() {
+                    let dir = if repeated.len() == 1 {
+                        work.join("deadlock")
+                    } else {
+                        work.join(format!("deadlock{}", round + 1))
+                    };
+                    deadlock_free(oracle, model, &info, &values, &steps[..=k], &states, &dir)?;
+                }
             }
             Ok(format!(
                 "TLC confirms the lasso ({} + {}) is a fair behavior of {spec_name} that violates {}; {}",
@@ -1503,9 +1552,9 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
     }
 }
 
-/// Checks that the state a lasso stutters on forever, its last, has a successor: TLC
-/// reports a deadlock there before it looks for a lasso. The other states step on along the
-/// lasso, so they have one
+/// Checks that the last of `steps`, a state the lasso repeats, has a successor: TLC reports
+/// a deadlock there before it looks for a lasso. A state the lasso leaves for another has
+/// one, as the lasso's steps are the next-state action's
 fn deadlock_free(
     oracle: &Oracle,
     model: &Model,
@@ -1513,9 +1562,9 @@ fn deadlock_free(
     values: &Values,
     steps: &[&Step],
     states: &[Rendered],
-    work: &Path,
+    dir: &Path,
 ) -> Result<(), String> {
-    // a simple path to the last state, as pinning levels needs
+    // a simple path to the state, as pinning levels needs
     let mut path: Vec<usize> = Vec::new();
     for (k, step) in steps.iter().enumerate() {
         if let Some(i) = path
@@ -1540,23 +1589,16 @@ fn deadlock_free(
         "{MODULE}_Pinned == {}",
         pinned(info.tlc_get, path.len())
     );
-    module.push_str(
-        "====
-",
-    );
+    module.push_str("====\n");
     let mut cfg = cfg_header(model, values, false);
-    let _ = writeln!(
-        cfg,
-        "CONSTRAINT {MODULE}_Pinned
-CHECK_DEADLOCK TRUE"
-    );
-    let run = oracle.run(model, &work.join("deadlock"), &module, &cfg)?;
+    let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned\nCHECK_DEADLOCK TRUE");
+    let run = oracle.run(model, dir, &module, &cfg)?;
     let at = location(&run);
     let last = steps.len();
     match &run.error {
         TlcError::None => Ok(()),
         TlcError::Deadlock => Err(format!(
-            "lasso state {last}, which the lasso stutters on forever, has no successor, so TLC reports a deadlock there before it looks for a lasso{at}"
+            "lasso state {last}, which the lasso repeats, has no successor, so TLC reports a deadlock there before it looks for a lasso{at}"
         )),
         TlcError::Other(text) => Err(format!(
             "TLC fails on the path to lasso state {last}: {}{at}",

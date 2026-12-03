@@ -47,9 +47,10 @@ next-state relation (each the action warpspec names, which must be an operator o
 spec), keep every invariant, constraint and PROPERTY clause TLC checks at a state or step
 (split as TLC splits it) until its last state, and end in the reported violation,
 evaluation error or deadlock (which `CHECK_DEADLOCK FALSE` rules out). Every trace of a
-`--continue` report is checked. A lasso must be a fair behavior of the `SPECIFICATION`,
-closing step included, that violates the property, and with deadlock checking on it may not
-stutter forever on a deadlock. `docs/architecture.md` describes the encoding.
+`--continue` report is checked, and its top level must repeat the list's first failure. A
+lasso must be a fair behavior of the `SPECIFICATION`, closing step included, that violates
+the property, and with deadlock checking on it may not step to itself from a deadlocked
+state. `docs/architecture.md` describes the encoding.
 
 It needs a release `warpspec` with `tla-gpu-gen` beside it (`--warpspec`, default
 `$CARGO_TARGET_DIR/release/warpspec`, else `target/release/warpspec`) and
@@ -64,10 +65,12 @@ illegal step, a mislabelled or unknown action, a missing variable, a model value
 like a constant, a last state that does not violate, a violation of an aliased `[]P`
 property or one reached through a call or a `<-` replacement, an earlier action-property
 violation, a deadlock the config does not check, a lasso stuck on a deadlock, a bad trace in
-a `--continue` report, a lasso step outside the next-state action, a constraint that fails
-to evaluate at the last state, an evaluation error credited to the wrong clause, a broken or
-unfair lasso) and checks that each fails with the
-expected diagnosis; it needs `java` and the jar.
+a `--continue` report or a top level that does not repeat its first failure, a lasso step
+outside the next-state action or the action of a `SPECIFICATION` reached through an
+instance, a constraint that fails to evaluate at the last or initial state, an evaluation
+error credited to the wrong clause, a broken or unfair lasso) and checks that each fails
+with the expected diagnosis, while a constraint TLC skips after one that is FALSE may fail
+to evaluate; it needs `java` and the jar.
 
 ## The sharded GPU verification bundle
 

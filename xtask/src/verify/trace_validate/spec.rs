@@ -247,6 +247,9 @@ struct Splitter<'a> {
     cfg: &'a TlcCfg,
     property: String,
     found: Vec<(String, String, Pending)>,
+    /// Whether to find the `[][A]_v` clauses of definitions TLC reaches through an
+    /// instance, as the next-state action of the behavior needs, rather than only look
+    through: bool,
 }
 
 impl<'a> Splitter<'a> {
@@ -454,6 +457,13 @@ impl<'a> Splitter<'a> {
             return Ok(());
         }
         if let Some(source) = def.source() {
+            if self.through && args.is_empty() {
+                let prefix: String = parts[..parts.len() - 1]
+                    .iter()
+                    .map(|p| format!("{p}!"))
+                    .collect();
+                return self.actions_through(source, &prefix, name, depth + 1);
+            }
             // the wrapper cannot write the instance's substitutions, so this only looks
             return self.look(source, &BTreeSet::new(), depth + 1);
         }
@@ -484,6 +494,89 @@ impl<'a> Splitter<'a> {
 }
 
 impl<'a> Splitter<'a> {
+    /// Finds the `[][A]_v` clauses of the body of `def`, which TLC reaches through the
+    /// instance `prefix` names from the root (`I!`, or nothing for an unnamed one). An `A`
+    /// that names an operator of the instance's module is written as `prefix` and that
+    /// name, which reaches it with the instance's substitutions; any other `A` cannot be
+    fn actions_through(
+        &mut self,
+        def: DefRef<'a>,
+        prefix: &str,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("{name} nests definitions too deep to follow"));
+        }
+        let def = def.source().unwrap_or(def);
+        let (_, _, body) = self
+            .body_of(def)
+            .ok_or_else(|| Self::unwritable_next(name))?;
+        let module = def
+            .defined_in()
+            .ok_or_else(|| Self::unwritable_next(name))?;
+        self.actions_at(body, module, prefix, name, depth)
+    }
+
+    fn actions_at(
+        &mut self,
+        expr: &Expr,
+        module: ModuleRef<'a>,
+        prefix: &str,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        // a zero-arity operator of the instance's module that `e` names alone
+        let operator = |e: &Expr| {
+            let ExprKind::Name(id) = &unparen(e).kind else {
+                return None;
+            };
+            let [elem] = id.path.as_slice() else {
+                return None;
+            };
+            let PathKind::Name(ident) = &elem.kind else {
+                return None;
+            };
+            if elem.args.is_some() {
+                return None;
+            }
+            let def = module.definition(&ident.name)?;
+            (def.arity() == 0).then(|| (ident.name.to_string(), def))
+        };
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.actions_at(inner, module, prefix, name, depth),
+            ExprKind::Conj(items) => items
+                .iter()
+                .try_for_each(|item| self.actions_at(item, module, prefix, name, depth)),
+            ExprKind::Infix(op, a, b) if matches!(&*op.name, "/\\" | "\\land") => {
+                self.actions_at(a, module, prefix, name, depth)?;
+                self.actions_at(b, module, prefix, name, depth)
+            }
+            ExprKind::Prefix(op, inner) if &*op.name == "[]" => {
+                let ExprKind::Action {
+                    square: true,
+                    action,
+                    ..
+                } = &unparen(inner).kind
+                else {
+                    return Ok(());
+                };
+                let (op, _) = operator(action).ok_or_else(|| Self::unwritable_next(name))?;
+                self.push(
+                    name,
+                    Pending::Action(format!("\n{prefix}{op}"), String::new()),
+                );
+                Ok(())
+            }
+            ExprKind::Name(_) => match operator(expr) {
+                Some((_, def)) => self.actions_through(def, prefix, name, depth + 1),
+                None => Ok(()),
+            },
+            // initial predicates and fairness hold no next-state action
+            _ => Ok(()),
+        }
+    }
+
     /// Looks through the body of `def`, which TLC reaches through an instance: passes when
     /// TLC would find only temporal clauses there, which only a lasso is checked against
     fn look(&self, def: DefRef<'a>, bound: &BTreeSet<String>, depth: usize) -> Result<(), String> {
@@ -496,6 +589,12 @@ impl<'a> Splitter<'a> {
         let mut bound = bound.clone();
         bound.extend(params.iter().map(|p| p.name.name.to_string()));
         self.look_at(body, module, &bound, def.name(), depth)
+    }
+
+    fn unwritable_next(name: &str) -> String {
+        format!(
+            "the next-state action of {name} comes through an instance as an action the validator cannot write"
+        )
     }
 
     fn hidden(name: &str) -> String {
@@ -625,6 +724,7 @@ impl SpecInfo {
             cfg,
             property: String::new(),
             found: Vec::new(),
+            through: false,
         };
         let mut split = Ok(());
         for property in &cfg.properties {
@@ -641,6 +741,7 @@ impl SpecInfo {
             Behavior::InitNext { next, .. } => Ok(format!("\n{next}")),
             Behavior::Specification(spec) => {
                 splitter.property = spec.clone();
+                splitter.through = true;
                 splitter.walk_config_name(spec).and_then(|()| {
                     let actions: Vec<&String> = splitter
                         .found

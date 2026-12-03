@@ -51,6 +51,8 @@ SmallStep == x' < 3
 Below2 == x' < 2
 Gate == IF x = 3 THEN 1 \div 0 = 0 ELSE TRUE
 StepGate == IF x' = 3 THEN 1 \div 0 = 0 ELSE TRUE
+NonZero == x # 0
+ZeroGate == 1 \div x > 0
 Okay == [](x < 9)
 Broken == [](IF x = 1 THEN 1 \div 0 = 0 ELSE TRUE)
 Combo == Okay /\ Broken /\ Okay
@@ -837,22 +839,33 @@ EXTENDS Naturals
 VARIABLE x
 Init == x = 0
 Inc == x < 1 /\ x' = x + 1
+Keep == UNCHANGED x
 Spec == Init /\ [][Inc]_x
 ReachesTwo == <>(x = 2)
 ====
 ";
     let report = lasso("ReachesTwo", &counts(&[0]), &inc(&[1]), "Stuttering");
-    let c = Counter::with_spec("Stuck", spec, "SPECIFICATION Spec\nPROPERTY ReachesTwo\n");
-    assert_fail(
-        &c.check(&report),
-        "lasso state 2, which the lasso stutters on forever, has no successor",
+    // the same behavior, its stutter on the deadlock written as a step of its own
+    let unrolled = lasso(
+        "ReachesTwo",
+        &counts(&[0]),
+        &[("Inc", json!({"x": "1"})), ("Keep", json!({"x": "1"}))],
+        "Keep",
     );
+    let c = Counter::with_spec("Stuck", spec, "SPECIFICATION Spec\nPROPERTY ReachesTwo\n");
+    for report in [&report, &unrolled] {
+        assert_fail(
+            &c.check(report),
+            "lasso state 2, which the lasso repeats, has no successor",
+        );
+    }
     let c = Counter::with_spec(
         "Stuck",
         spec,
         "SPECIFICATION Spec\nPROPERTY ReachesTwo\nCHECK_DEADLOCK FALSE\n",
     );
     assert_pass(&c.check(&report));
+    assert_pass(&c.check(&unrolled));
 }
 
 #[test]
@@ -930,11 +943,53 @@ fn checks_the_top_level_trace_of_a_continued_search() {
     // a good entry in the list does not vouch for a corrupt top-level trace
     assert_fail(
         &c.check(&report(&bad, entry)),
-        "step 3 -> 4 (Inc) is not a step of the model",
+        "malformed: the top-level `trace` is not the trace of `violations[0]`",
     );
     assert_fail(
         &c.check(&report(&bad, json!([]))),
         "step 3 -> 4 (Inc) is not a step of the model",
+    );
+}
+
+#[test]
+fn rejects_continued_reports_warpspec_does_not_write() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Tiny Low\n");
+    let tiny = steps(&counts(&[0, 1, 2]));
+    let low = steps(&counts(&[0, 1, 2, 3]));
+    let entry =
+        json!({"kind": "invariant", "name": "Tiny", "states": 1, "depth": 3, "trace": tiny});
+    // an empty list is a search that found nothing, so a trace beside it is a first
+    // failure's, and Low's passes the state that fails Tiny
+    assert_fail(
+        &c.check(&json!({
+            "result": "violation",
+            "violation": {"property": "Low"},
+            "trace": low,
+            "violations": [],
+        })),
+        "state 3 violates Tiny before the end of the trace",
+    );
+    // the top level repeats the list's first failure
+    assert_fail(
+        &c.check(&json!({
+            "result": "violation",
+            "violation": {"property": "Low"},
+            "violations": [entry],
+        })),
+        "malformed: the top level reports invariant Low but `violations[0]` lists invariant Tiny",
+    );
+    assert_fail(
+        &c.check(&json!({"result": "ok", "trace": tiny, "violations": [entry]})),
+        "malformed: the report's result `ok` is not the failure `violations[0]` lists",
+    );
+    // a report that passes carries no trace
+    assert_fail(
+        &c.check(&json!({"result": "ok", "trace": steps(&counts(&[55])), "violations": []})),
+        "malformed: a report that passes carries a `trace`",
+    );
+    assert_eq!(
+        c.check(&json!({"result": "ok", "violations": []})).verdict,
+        RowVerdict::Skip
     );
 }
 
@@ -977,6 +1032,74 @@ fn refutes_a_last_state_whose_constraints_fail_to_evaluate() {
     assert_fail(
         &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
         "evaluating the ACTION_CONSTRAINT on step 3 -> 4 is an error",
+    );
+}
+
+#[test]
+fn evaluates_constraints_only_as_far_as_tlc_does() {
+    let low = invariant("Low", &counts(&[0, 1, 2, 3]));
+    // TLC stops at the first CONSTRAINT that is FALSE, and only then reaches the
+    // ACTION_CONSTRAINTs, so x = 3 failing Below3 spares Gate and StepGate
+    for cfg in [
+        "CONSTRAINT Below3 Gate\n",
+        "CONSTRAINT Below3\nACTION_CONSTRAINT StepGate\n",
+    ] {
+        let c = Counter::new(&format!("INIT Init\nNEXT Next\nINVARIANT Low\n{cfg}"));
+        assert_pass(&c.check(&low));
+    }
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nCONSTRAINT Gate Below3\n");
+    assert_fail(
+        &c.check(&low),
+        "evaluating CONSTRAINT Gate in state 4 is an error",
+    );
+    // TLC evaluates the constraints of an initial state before its invariants too
+    let zero = invariant("NonZero", &counts(&[0]));
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT NonZero\n");
+    assert_pass(&c.check(&zero));
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT NonZero\nCONSTRAINT ZeroGate\n");
+    assert_fail(
+        &c.check(&zero),
+        "evaluating CONSTRAINT ZeroGate in state 1 is an error",
+    );
+}
+
+#[test]
+fn follows_a_specification_through_an_instance() {
+    let toggler = r"---- MODULE Toggler ----
+EXTENDS Naturals
+VARIABLE y
+Init == y = 0
+Toggle == y' = 1 - y
+Behavior == Init /\ [][Toggle]_y
+====
+";
+    let spec = r"---- MODULE Wrapped ----
+EXTENDS Naturals
+VARIABLES x, z
+I == INSTANCE Toggler WITH y <- x
+Spec == I!Behavior /\ z = 0
+Flip == z' = 1 - z /\ x' = x
+Live == <>(x = 2)
+====
+";
+    let c = Counter::with_spec("Wrapped", spec, "SPECIFICATION Spec\nPROPERTY Live\n");
+    std::fs::write(c.dir.path().join("Toggler.tla"), toggler).expect("write instance");
+    let st = |x: i64, z: i64| json!({"x": x.to_string(), "z": z.to_string()});
+    assert_pass(&c.check(&lasso(
+        "Live",
+        &[],
+        &[("Initial predicate", st(0, 0)), ("I!Toggle", st(1, 0))],
+        "I!Toggle",
+    )));
+    // the instance's subscript lets z change, but TLC only takes Toggle's steps
+    assert_fail(
+        &c.check(&lasso(
+            "Live",
+            &[],
+            &[("Initial predicate", st(0, 0)), ("Flip", st(0, 1))],
+            "Flip",
+        )),
+        "step 1 -> 2 is not a step of the next-state action",
     );
 }
 

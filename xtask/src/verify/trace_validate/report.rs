@@ -235,7 +235,7 @@ fn parse_safety(report: &Value, witness: Witness) -> Result<Parsed, String> {
 }
 
 /// The traces of a `--continue` report's `violations`, each a path to the first state that
-/// fails that way; the top-level trace repeats one of them
+/// fails that way; the top level repeats the first
 fn parse_continued(list: &[Value]) -> Result<Parsed, String> {
     let mut out = Vec::new();
     let mut untraced = Vec::new();
@@ -335,40 +335,69 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
 /// Reads the counterexample from a `warpspec check --json` report; an `Err` names what is
 /// malformed about it
 pub fn parse_report(report: &Value) -> Result<Parsed, String> {
-    let primary = parse_primary(report)?;
     let Some(list) = field(report, "violations") else {
-        return Ok(primary);
+        return parse_primary(report);
     };
     let list = list
         .as_array()
         .ok_or_else(|| "`violations` is not a list".to_string())?;
-    // a --continue report's top-level trace is its first failure's, found by the same
-    // search: it is checked as such, beside the list, so neither can stand in for the other
-    let mut all = match primary {
-        Parsed::Counterexamples(cxs) => cxs
-            .into_iter()
-            .map(|cx| match cx {
-                Counterexample::Safety(t) => Counterexample::Safety(SafetyTrace {
-                    search: Search::Continue,
-                    ..t
-                }),
-                lasso => lasso,
-            })
-            .collect(),
-        Parsed::NoTrace(_) => Vec::new(),
+    // a --continue search that finds nothing lists nothing and passes, so the top level
+    // alone says what the run found, and a trace there is a first failure's
+    let Some(first) = list.first() else {
+        return parse_primary(report);
     };
-    match parse_continued(list)? {
-        Parsed::Counterexamples(cxs) => {
-            for cx in cxs {
-                if !all.contains(&cx) {
-                    all.push(cx);
-                }
+    // warpspec copies the list's first failure, the one that sets the exit code, to the top
+    // level, so a top level that says anything else is not a report it writes
+    let listed = (text(first, "kind"), text(first, "name"));
+    let Some(top) = top_failure(report) else {
+        return Err(format!(
+            "the report's result `{}` is not the failure `violations[0]` lists",
+            text(report, "result").unwrap_or("?")
+        ));
+    };
+    if (Some(top.0), top.1) != listed {
+        return Err(format!(
+            "the top level reports {} but `violations[0]` lists {}",
+            failure_text(Some(top.0), top.1),
+            failure_text(listed.0, listed.1)
+        ));
+    }
+    if field(report, "trace") != field(first, "trace") {
+        return Err("the top-level `trace` is not the trace of `violations[0]`".into());
+    }
+    parse_continued(list)
+}
+
+/// The failure a report's top level names, as a `--continue` list gives its `kind` and
+/// `name`; `None` for a verdict no list entry has
+fn top_failure(report: &Value) -> Option<(&str, Option<&str>)> {
+    match text(report, "result")? {
+        "violation" => {
+            let violation = field(report, "violation")?;
+            match text(violation, "kind") {
+                None | Some("invariant") => Some(("invariant", text(violation, "property"))),
+                Some(_) => None,
             }
         }
-        Parsed::NoTrace(why) if all.is_empty() => return Ok(Parsed::NoTrace(why)),
-        Parsed::NoTrace(_) => {}
+        "deadlock" => Some(("deadlock", None)),
+        "error" => {
+            let error = field(report, "error")?;
+            match text(error, "kind")? {
+                kind @ ("evaluation" | "encoding_overflow") => {
+                    Some((kind, text(error, "invariant")))
+                }
+                _ => None,
+            }
+        }
+        _ => None,
     }
-    Ok(Parsed::Counterexamples(all))
+}
+
+fn failure_text(kind: Option<&str>, name: Option<&str>) -> String {
+    match name {
+        Some(name) => format!("{} {name}", kind.unwrap_or("a nameless failure")),
+        None => kind.unwrap_or("a nameless failure").to_string(),
+    }
 }
 
 /// The counterexample a report's `result`, `violation`, `error`, `trace` and `lasso_trace`
@@ -405,6 +434,13 @@ fn parse_primary(report: &Value) -> Result<Parsed, String> {
                 ))),
             }
         }
+        "ok" => match ["violation", "error", "trace", "lasso_trace"]
+            .into_iter()
+            .find(|key| field(report, key).is_some())
+        {
+            Some(key) => Err(format!("a report that passes carries a `{key}`")),
+            None => Ok(Parsed::NoTrace("result ok".into())),
+        },
         other => Ok(Parsed::NoTrace(format!("result {other}"))),
     }
 }
