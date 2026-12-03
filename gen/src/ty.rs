@@ -150,6 +150,15 @@ pub const WIDE_BITS: u32 = 128;
 /// below that a sequence holds what one word fits
 const MIN_UNBOUNDED_SEQ: usize = 8;
 
+/// Where a value is stored, which bounds how wide a sequence there may grow
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Room {
+    /// its own leaves, so a sequence may take two words
+    TwoWords,
+    /// inside one leaf, a sequence's element or a variant record's field
+    OneWord,
+}
+
 /// The longest sequence of `ew`-bit elements, length field included, that `bits` hold
 fn seq_fit(ew: u32, bits: u32) -> usize {
     (1..=bits as usize)
@@ -782,6 +791,10 @@ impl Ty {
     /// Fills integer bounds the type and constraints left open: `slack` bits counted from
     /// the known side, or centred on zero when neither side is known
     pub fn close(&mut self, slack: u32, path: &str, notes: &mut Vec<String>) -> R<()> {
+        self.close_in(slack, path, notes, Room::TwoWords)
+    }
+
+    fn close_in(&mut self, slack: u32, path: &str, notes: &mut Vec<String>, room: Room) -> R<()> {
         match self {
             Ty::Int { lo, hi, .. } => {
                 let span = (1i64 << slack) - 1;
@@ -809,21 +822,24 @@ impl Ty {
                 }
                 Ok(())
             }
-            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => fs
+            Ty::Rec(fs) => fs
                 .iter_mut()
-                .try_for_each(|(n, t)| t.close(slack, &format!("{path}.{n}"), notes)),
+                .try_for_each(|(n, t)| t.close_in(slack, &format!("{path}.{n}"), notes, room)),
+            Ty::Var { fields, .. } => fields.iter_mut().try_for_each(|(n, t)| {
+                t.close_in(slack, &format!("{path}.{n}"), notes, Room::OneWord)
+            }),
             Ty::Fun(kv) => kv
                 .iter_mut()
-                .try_for_each(|(k, t)| t.close(slack, &format!("{path}[{k}]"), notes)),
+                .try_for_each(|(k, t)| t.close_in(slack, &format!("{path}[{k}]"), notes, room)),
             Ty::Seq { elem, cap, .. } => {
-                elem.close(slack, &format!("{path}[_]"), notes)?;
+                elem.close_in(slack, &format!("{path}[_]"), notes, Room::OneWord)?;
                 if cap.is_none() {
                     // like an unbounded int: the longest sequence one word holds, or two
                     // words when one holds too few to be likely enough, with Append's
                     // overflow check stopping a run that outgrows it
                     let ew = elem.width()?;
                     let mut fit = seq_fit(ew, 64);
-                    if fit < MIN_UNBOUNDED_SEQ && ew <= 64 {
+                    if fit < MIN_UNBOUNDED_SEQ && ew <= 64 && room == Room::TwoWords {
                         fit = fit.max(seq_fit(ew, WIDE_BITS));
                     }
                     if fit == 0 {

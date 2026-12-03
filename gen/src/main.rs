@@ -3398,5 +3398,23 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             format!("{err:?}").contains("a sequence of 134 bits does not fit 128 bits"),
             "{err:?}"
         );
+        // an unbounded sequence that is another's element stays in one word, as it must
+        let nested = compile_report(
+            "nested",
+            &[(
+                "Main",
+                "EXTENDS Naturals, Sequences\nVARIABLE s\nTypeOK == s \\in Seq(Seq(0..1023)) /\\ Len(s) <= 1\nInit == s = <<>>\nNext == s' = IF Len(s) = 0 THEN << <<1023>> >> ELSE <<>>",
+            )],
+            cfg,
+        )
+        .expect("a nested sequence generates");
+        assert!(
+            nested
+                .notes
+                .iter()
+                .any(|n| n.contains("s[_]: no length bound; encoded up to length 6")),
+            "{:?}",
+            nested.notes
+        );
     }
 }
