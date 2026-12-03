@@ -99,6 +99,9 @@ pub struct ModelFiles {
     pub c: PathBuf,
     /// The description beside it
     pub description: PathBuf,
+    /// The IR the generator wrote the C from, which the JIT loads rather than lowering the
+    /// Rust model again; a generator that writes none leaves the JIT to lower it
+    pub lir: PathBuf,
 }
 
 impl ModelFiles {
@@ -108,6 +111,7 @@ impl ModelFiles {
             rust: dir.join("model.rs"),
             c: dir.join("model.c"),
             description: dir.join("model.json"),
+            lir: dir.join("model.lir"),
         }
     }
 
@@ -121,7 +125,13 @@ impl ModelFiles {
             rust: model_dir.join("model.rs"),
             c: dir.join("model.c"),
             description: dir.join("model.json"),
+            lir: dir.join("model.lir"),
         }
+    }
+
+    /// The IR beside `description`, where the generator writes it
+    pub fn lir_of(description: &Path) -> PathBuf {
+        description.with_extension("lir")
     }
 
     /// The directory of the lowering, where the JIT's verification and the C library go

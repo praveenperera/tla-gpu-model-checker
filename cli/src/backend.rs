@@ -329,20 +329,36 @@ pub fn gpu_arch() -> Option<String> {
 
 /// The GPU's name and PTX target, from nvidia-smi
 fn probe_gpu() -> Result<(String, String), Blocker> {
+    let no_driver = || {
+        missing(
+            "no NVIDIA GPU found (nvidia-smi cannot reach a driver)",
+            "load the NVIDIA kernel driver; `nvidia-smi` should list the GPU",
+        )
+    };
+    // nvidia-smi took longer to fail on a machine without the driver than a small check
+    // takes, and needs the kernel driver Linux lists under /proc, or WSL's GPU device
+    if cfg!(target_os = "linux") && !driver_visible(Path::new("/")) && which("nvidia-smi").is_some()
+    {
+        return Err(no_driver());
+    }
     let smi = crate::proc::output(
         Command::new("nvidia-smi").args(["--query-gpu=name,compute_cap", "--format=csv,noheader"]),
     );
     match smi {
         Ok(o) if o.status.success() => gpu_target(&String::from_utf8_lossy(&o.stdout)),
-        Ok(_) => Err(missing(
-            "no NVIDIA GPU found (nvidia-smi cannot reach a driver)",
-            "load the NVIDIA kernel driver; `nvidia-smi` should list the GPU",
-        )),
+        Ok(_) => Err(no_driver()),
         Err(_) => Err(missing(
             "no NVIDIA GPU found (nvidia-smi is not installed)",
             "install the NVIDIA driver, which provides nvidia-smi",
         )),
     }
+}
+
+/// Whether the system under `root` shows an NVIDIA driver nvidia-smi could reach: the kernel
+/// module's /proc entry, or WSL's GPU device, through which WSL's nvidia-smi reaches the
+/// Windows driver
+fn driver_visible(root: &Path) -> bool {
+    root.join("proc/driver/nvidia").exists() || root.join("dev/dxg").exists()
 }
 
 /// The device and PTX target from nvidia-smi's `name, compute_cap` rows. The runner uses
@@ -408,6 +424,18 @@ fn which(name: &str) -> Option<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_driver_shows_in_proc_or_as_wsl_s_gpu_device() {
+        let root = tempfile::tempdir().unwrap();
+        assert!(!driver_visible(root.path()));
+        std::fs::create_dir_all(root.path().join("dev")).unwrap();
+        std::fs::write(root.path().join("dev/dxg"), "").unwrap();
+        assert!(driver_visible(root.path()));
+        let root = tempfile::tempdir().unwrap();
+        std::fs::create_dir_all(root.path().join("proc/driver/nvidia")).unwrap();
+        assert!(driver_visible(root.path()));
+    }
 
     #[test]
     fn gpu_target_needs_one_architecture() {

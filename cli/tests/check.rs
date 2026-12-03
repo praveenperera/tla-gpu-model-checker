@@ -4339,6 +4339,73 @@ fn each_generators_c_lowering_is_cached_apart() {
     assert_eq!(lowerings, 2, "one lowering per generator");
 }
 
+/// The JIT loads the IR the generator wrote beside its C lowering instead of lowering the Rust
+/// model again, and lowers the model itself, to the same counts, when the file is of another
+/// build's IR or not IR at all
+#[test]
+fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cache = dir.path().join("cache");
+    let check = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "specs/regress/ChooseOrderVar.tla",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+            ])
+            .arg("--cache-dir")
+            .arg(&cache)
+            .env("WARPSPEC_GEN", generator())
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    let (code, v) = check();
+    assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    let model_dir = Path::new(v["cache"]["dir"].as_str().expect("a model dir")).to_path_buf();
+    let lowering = std::fs::read_dir(model_dir.join("zero"))
+        .expect("the lowering")
+        .next()
+        .expect("one lowering")
+        .expect("a directory entry")
+        .path();
+    let lir = lowering.join("model.lir");
+    let ir: Value =
+        serde_json::from_str(&std::fs::read_to_string(&lir).expect("the generator's IR"))
+            .expect("the IR is JSON");
+    assert!(
+        ir["funcs"].as_array().is_some_and(|f| !f.is_empty()),
+        "{ir}"
+    );
+
+    // the runner compiles what the file holds: IR with no functions fails the check
+    let mut empty = ir.clone();
+    empty["funcs"] = Value::Array(Vec::new());
+    std::fs::write(&lir, empty.to_string()).expect("write the IR");
+    let (code, v) = check();
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"].to_string().contains("successors"),
+        "{v}"
+    );
+
+    // another build's IR, and a file that is not IR, leave the JIT to lower the model
+    let mut other = ir.clone();
+    other["format"] = Value::String("0000000000000000".into());
+    for text in [other.to_string(), "not the IR".to_string()] {
+        std::fs::write(&lir, text).expect("write the IR");
+        let (code, v) = check();
+        assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
+        assert_eq!(v["cache"]["inputs_hit"], true, "{v}");
+    }
+}
+
 /// A generator from before `--emit-c` stops a zero-rustc check with what to do, not with
 /// the generator's own usage error
 #[cfg(unix)]

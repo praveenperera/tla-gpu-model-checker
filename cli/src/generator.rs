@@ -38,7 +38,7 @@ pub struct Generated {
     /// generation without it cannot stand in for such a check's
     #[serde(default)]
     pub gpu_blockers: Option<Vec<Blocker>>,
-    /// The SHA-256 of the C lowering and its description, when the run lowered the model for
+    /// The SHA-256 of the C lowering, its description and its IR, when the run lowered the model for
     /// the zero-rustc CPU backends; the cache stores them under it, since another generator
     /// may lower the same Rust model differently
     #[serde(default)]
@@ -192,6 +192,13 @@ pub fn generate(
                 h.update((bytes.len() as u64).to_le_bytes());
                 h.update(&bytes);
             }
+            // the IR, which a generator older than it does not write, is hashed when it is
+            // there, so a lowering with it is cached apart from one without
+            if let Ok(bytes) = std::fs::read(c.with_extension("lir")) {
+                h.update(b"lir");
+                h.update((bytes.len() as u64).to_le_bytes());
+                h.update(&bytes);
+            }
             Some(hex(&h.finalize()))
         }
         _ => None,
@@ -232,22 +239,38 @@ fn lib_dirs<'a>(flags: &'a GenFlags, bundled: &'a Path) -> impl Iterator<Item = 
         .map(|lib| std::path::absolute(lib).unwrap_or_else(|_| lib.to_path_buf()))
 }
 
-/// The cache key for one set of generator inputs, from `input_key`
+/// What the generator reads for one set of inputs, from `input_key`; with the generator's
+/// digest, the key its generation is recorded under (`key`)
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InputKey {
-    /// Files the generation under the inputs' bytes
-    pub key: String,
+    /// The inputs' bytes, apart from the generator's own
+    content: String,
     /// Also covers each file's length and modification time, which a save changes even when
-    /// it restores earlier bytes
+    /// it restores earlier bytes, and the generator executable's identity
     stamp: String,
 }
 
-/// A key over everything the generator reads for `spec` and `cfg`, or `None` when some of it
-/// cannot be read or `bin` is a script that launches the generator. The generator reads the
-/// cfg, `<dir>/<Module>.tla` for each module the spec extends or instances in each directory
-/// it searches (the spec's, then `lib_dirs`), and the modules built into its executable. The
-/// key covers the executable, the flags, the cfg and every `.tla` file directly in those
-/// directories, so editing, adding or removing any module the spec could load changes it
+impl InputKey {
+    /// The key a generation by the executable whose SHA-256 is `bin_digest`
+    /// (`Cache::exe_digest`) is recorded under
+    pub fn key(&self, bin_digest: &str) -> String {
+        crate::cache::hash_parts([
+            b"warpspec generator inputs v3".as_slice(),
+            bin_digest.as_bytes(),
+            self.content.as_bytes(),
+        ])
+    }
+}
+
+/// What the generator reads for `spec` and `cfg`, or `None` when some of it cannot be read or
+/// `bin` is a script that launches the generator. The generator reads the cfg,
+/// `<dir>/<Module>.tla` for each module the spec extends or instances in each directory it
+/// searches (the spec's, then `lib_dirs`), and the modules built into its executable. The
+/// key covers the executable (`InputKey::key`), the flags, the cfg and every `.tla` file
+/// directly in those directories, so editing, adding or removing any module the spec could
+/// load changes it. The executable's bytes are not read here: hashing them took longer than
+/// the rest of a check, so `Cache::exe_digest` remembers them, and a check that has no
+/// digest yet hashes it while the generator runs
 pub fn input_key(
     bin: &Path,
     spec: &Path,
@@ -270,6 +293,8 @@ pub fn input_key(
         h.update(bytes);
     };
     let mut stamps = Sha256::new();
+    // a generator replaced while it ran may not have written what the key would name
+    stamps.update(crate::cache::file_identity(bin)?.as_bytes());
     let mut read = |path: &Path| -> Option<Vec<u8>> {
         let meta = std::fs::metadata(path).ok()?;
         let modified = meta
@@ -282,12 +307,6 @@ pub fn input_key(
         stamps.update(modified.as_nanos().to_le_bytes());
         std::fs::read(path).ok()
     };
-    part(b"warpspec generator inputs v2");
-    let exe = read(bin)?;
-    if exe.starts_with(b"#!") {
-        return None;
-    }
-    part(&Sha256::digest(&exe));
     part(spec.as_os_str().as_encoded_bytes());
     part(cfg.as_os_str().as_encoded_bytes());
     part(&read(cfg)?);
@@ -328,10 +347,10 @@ pub fn input_key(
             part(&read(&m)?);
         }
     }
-    let key = hex(&h.finalize());
-    stamps.update(key.as_bytes());
+    let content = hex(&h.finalize());
+    stamps.update(content.as_bytes());
     Some(InputKey {
-        key,
+        content,
         stamp: hex(&stamps.finalize()),
     })
 }

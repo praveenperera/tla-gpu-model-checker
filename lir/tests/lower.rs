@@ -237,3 +237,35 @@ fn msl_refuses_wide_integers_with_a_blocker() {
     assert!(emit(&m, Dialect::Cuda).is_ok());
     assert_eq!(lower(&model("ewd998_n3")).unwrap().widest_int(), 64);
 }
+
+/// Every checked-in safety model reads back from the file the generator writes beside its C
+/// lowering as the module it lowered to, and a file of another IR is refused
+#[test]
+fn every_safety_model_round_trips_through_the_wire_format() {
+    let mut names: Vec<String> = std::fs::read_dir(root().join("model/gen"))
+        .expect("model/gen")
+        .filter_map(|e| Some(e.ok()?.path().file_stem()?.to_string_lossy().into_owned()))
+        .collect();
+    names.sort();
+    let mut read = 0;
+    let mut failed = Vec::new();
+    for name in &names {
+        let m = lower(&model(name)).expect("lowers");
+        let Some(text) = warpspec_lir::wire::to_string(&m) else {
+            assert_ne!(m.live, warpspec_lir::ir::Liveness::Off, "{name}");
+            continue;
+        };
+        match warpspec_lir::wire::from_str(&text) {
+            Ok(back) if back == m => read += 1,
+            Ok(_) => failed.push(format!("{name}: reads back as another module")),
+            Err(e) => failed.push(format!("{name}: {e}")),
+        }
+    }
+    assert!(failed.is_empty(), "{}", failed.join("\n"));
+    assert!(read >= 20, "only {read} safety models");
+
+    let text = warpspec_lir::wire::to_string(&lower(&model("ewd998_n3")).unwrap()).unwrap();
+    let other = text.replacen(&warpspec_lir::wire::format(), "0000000000000000", 1);
+    let e = warpspec_lir::wire::from_str(&other).unwrap_err();
+    assert!(e.contains("IR 0000000000000000"), "{e}");
+}
