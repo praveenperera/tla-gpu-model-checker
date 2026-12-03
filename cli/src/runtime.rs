@@ -70,7 +70,17 @@ pub fn shared(cache: &Cache) -> Result<SharedTree> {
         std::fs::create_dir_all(root.parent().expect("runtime/<hash> has a parent"))?;
         // another process may have finished the same tree first; either copy is identical
         if std::fs::rename(tmp.path(), &root).is_err() && !root.join(".complete").is_file() {
-            color_eyre::eyre::bail!("could not write the runtime sources to {}", root.display());
+            // a finished tree only ever arrives whole by rename, so one without its marker
+            // never finished or was pruned since, as a CI cache's cleanup of target/ prunes
+            // it, and it moves aside for ours rather than blocking every later check
+            let stale = cache.scratch("runtime-stale")?;
+            let _ = std::fs::rename(&root, stale.path().join("tree"));
+            if std::fs::rename(tmp.path(), &root).is_err() && !root.join(".complete").is_file() {
+                color_eyre::eyre::bail!(
+                    "could not write the runtime sources to {}",
+                    root.display()
+                );
+            }
         }
     }
 

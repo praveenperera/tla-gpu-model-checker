@@ -150,6 +150,36 @@ fn deadlock_exits_11() {
     assert!(stdout(&human).contains("Error: Deadlock reached."));
 }
 
+/// A runtime tree pruned of its completion marker, as a CI cache's cleanup of `target/`
+/// leaves it, is replaced by the next check rather than failing every check after it
+#[test]
+fn a_pruned_runtime_tree_is_rewritten() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let check = || {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args(["check", "cli/tests/specs/Jugs.tla", "--cpu", "--json"])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_GEN", generator())
+            .current_dir(repo());
+        json(&cmd.output().expect("run warpspec"))
+    };
+    assert_eq!(check()["result"], "violation");
+    let trees: Vec<PathBuf> = std::fs::read_dir(cache.path().join("runtime"))
+        .expect("a runtime directory")
+        .map(|e| e.expect("an entry").path())
+        .collect();
+    assert_eq!(trees.len(), 1, "{trees:?}");
+    let tree = &trees[0];
+    std::fs::remove_file(tree.join(".complete")).expect("the marker");
+    std::fs::remove_dir_all(tree.join("host")).expect("the host sources");
+
+    let v = check();
+    assert_eq!(v["result"], "violation", "{v}");
+    assert!(tree.join(".complete").is_file());
+    assert!(tree.join("host/Cargo.toml").is_file());
+}
+
 #[test]
 fn false_assumption_exits_10() {
     let out = run(&[
