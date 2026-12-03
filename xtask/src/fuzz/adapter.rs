@@ -367,22 +367,39 @@ pub struct AdapterOpts {
     pub archive: Option<PathBuf>,
 }
 
-/// The archive directory name for a module: the digest of its text without whitespace or
-/// EXTENDS lines, which `fuzztla print` and the file FuzzTLA writes may lay out differently
+/// The archive directory name for a module: the digest of its text without EXTENDS lines or
+/// whitespace outside string literals, which `fuzztla print` and the file FuzzTLA writes may
+/// lay out differently
 pub fn archive_key(module: &str) -> String {
-    words_digest(module.lines().filter(|l| !l.starts_with("EXTENDS")))
+    let mut hasher = Sha256::new();
+    for line in module.lines().filter(|l| !l.starts_with("EXTENDS")) {
+        // whitespace inside a string literal is part of the value, so it stays
+        let mut in_string = false;
+        let mut escaped = false;
+        for c in line.chars() {
+            if in_string {
+                if c == '"' && !escaped {
+                    in_string = false;
+                }
+                escaped = !escaped && c == '\\';
+            } else if c == '"' {
+                in_string = true;
+                escaped = false;
+            } else if c.is_whitespace() {
+                continue;
+            }
+            hasher.update(c.encode_utf8(&mut [0; 4]).as_bytes());
+        }
+    }
+    format!("{:x}", hasher.finalize())[..16].to_string()
 }
 
 /// The archive directory name for a cfg under its module's: FuzzTLA checks one module text
 /// under cfgs that differ in whether they name the property, so the module alone cannot
 /// tell which cfg an entry was checked with
 pub fn cfg_key(cfg: &str) -> String {
-    words_digest(cfg.lines())
-}
-
-fn words_digest<'a>(lines: impl Iterator<Item = &'a str>) -> String {
     let mut hasher = Sha256::new();
-    for word in lines.flat_map(str::split_whitespace) {
+    for word in cfg.split_whitespace() {
         hasher.update(word.as_bytes());
     }
     format!("{:x}", hasher.finalize())[..16].to_string()
@@ -401,6 +418,32 @@ pub fn without_deadlock(cfg: &str) -> String {
         .collect();
     out.push_str("CHECK_DEADLOCK FALSE\n");
     out
+}
+
+/// The `warpspec check` of `module` under `cfg`, with the generator pinned next to
+/// `opts.warpspec`: warpspec takes `$WARPSPEC_GEN` before its own directory, and one
+/// inherited from the caller could name a checkout's build that changes under a campaign
+pub fn warpspec_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Command {
+    let mut cmd = Command::new(&opts.warpspec);
+    cmd.arg("check")
+        .arg(module)
+        .arg(cfg)
+        .args([
+            "--cpu",
+            "--threads",
+            "1",
+            "--json",
+            "--no-trace",
+            "--no-cache",
+        ])
+        // 128 MB of fingerprint table: a generated module's steps are bounded, and a full
+        // table is a refusal, not a wrong answer
+        .args(["--slots", "2^24"])
+        .arg("--cache-dir")
+        .arg(&opts.cache_dir)
+        .env("WARPSPEC_GEN", opts.warpspec.with_file_name("tla-gpu-gen"))
+        .env_remove("WARPSPEC_CACHE_DIR");
+    cmd
 }
 
 /// Checks `module` under `cfg` with warpspec on one CPU thread
@@ -424,24 +467,7 @@ pub fn check(opts: &AdapterOpts, cfg: &Path, module: &Path) -> Result<Outcome> {
         None => None,
     };
 
-    let mut cmd = Command::new(&opts.warpspec);
-    cmd.arg("check")
-        .arg(module)
-        .arg(&ours)
-        .args([
-            "--cpu",
-            "--threads",
-            "1",
-            "--json",
-            "--no-trace",
-            "--no-cache",
-        ])
-        // 128 MB of fingerprint table: a generated module's steps are bounded, and a full
-        // table is a refusal, not a wrong answer
-        .args(["--slots", "2^24"])
-        .arg("--cache-dir")
-        .arg(&opts.cache_dir)
-        .env_remove("WARPSPEC_CACHE_DIR");
+    let mut cmd = warpspec_command(opts, module, &ours);
     if let Some(dir) = module.parent() {
         cmd.current_dir(dir);
     }
@@ -484,6 +510,41 @@ mod tests {
     use super::*;
 
     const PASS_REPORT: &str = r#"{"result":"ok","exit_code":0,"stats":{"init":1,"distinct":7,"generated":12,"depth":3,"widest_level":2,"seconds":0.1,"distinct_per_s":1.0,"generated_per_s":1.0}}"#;
+
+    #[test]
+    fn the_check_runs_the_pinned_generator() {
+        let opts = AdapterOpts {
+            warpspec: PathBuf::from("/pinned/warpspec"),
+            cache_dir: PathBuf::from("/cache"),
+            timeout: Duration::from_secs(1),
+            archive: None,
+        };
+        let cmd = warpspec_command(&opts, Path::new("M.tla"), Path::new("M.cfg"));
+        let envs: Vec<_> = cmd.get_envs().collect();
+        assert!(envs.contains(&(
+            "WARPSPEC_GEN".as_ref(),
+            Some(Path::new("/pinned/tla-gpu-gen").as_os_str())
+        )));
+        assert!(envs.contains(&("WARPSPEC_CACHE_DIR".as_ref(), None)));
+    }
+
+    #[test]
+    fn archive_keys_ignore_layout_but_not_string_contents() {
+        let key = archive_key("Init == x = \"a b\"\nNext == x' = <<1, 2>>\n");
+        assert_eq!(
+            key,
+            archive_key("Init ==\n  x = \"a b\"\nNext ==   x' = <<1,2>>\n")
+        );
+        assert_ne!(
+            key,
+            archive_key("Init == x = \"ab\"\nNext == x' = <<1, 2>>\n")
+        );
+        // an escaped quote does not end the string
+        assert_ne!(
+            archive_key("x = \"a\\\" b\""),
+            archive_key("x = \"a\\\"b\"")
+        );
+    }
 
     #[test]
     fn pass_prints_tlc_statistics() {
