@@ -794,7 +794,8 @@ mod tests {
         assert_eq!(lowered(&oxide), None);
         assert_eq!(lowered(&Backend::Cpu), None);
 
-        // a simulation takes --no-deadlock on the lowered kernels, and leaves cuda-oxide
+        // a simulation takes --no-deadlock on the lowered kernels; cuda-oxide never gets
+        // here, as resolving the backend refuses it a simulation (backend::oxide_choice)
         let sim = opts(&["--simulate", "--no-deadlock"]);
         let mut report = Draft::new(None);
         assert!(matches!(
@@ -802,21 +803,5 @@ mod tests {
             Ok(Backend::Cpu)
         ));
         assert!(report.gpu_ineligible.is_none());
-        assert!(matches!(
-            unless_unsupported(&sim, &mut report, oxide.clone()),
-            Ok(Backend::Cpu)
-        ));
-        let off = report.gpu_ineligible.expect("cuda-oxide has no simulation");
-        assert_eq!(
-            off.blockers[0].subject.as_ref().map(|s| s.name.as_str()),
-            Some("WARPSPEC_CUDA_BACKEND")
-        );
-        let stop = unless_unsupported(
-            &opts(&["--simulate", "--gpu"]),
-            &mut Draft::new(None),
-            oxide,
-        )
-        .expect_err("--gpu refuses it");
-        assert!(stop.message.contains("cuda-oxide"), "{}", stop.message);
     }
 }

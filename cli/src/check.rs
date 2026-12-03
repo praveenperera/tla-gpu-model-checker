@@ -232,6 +232,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
             cc_toolchain::interactive(),
         ),
         progress: opts.progress,
+        simulate: opts.simulate.is_some(),
     };
     let backend = match Backend::resolve(choice, setup) {
         Ok(b) => b,
@@ -430,9 +431,11 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
             );
         }
 
+        // a GPU simulation's replay runs one behavior with the drivers any CPU runner holds,
+        // so it needs no cargo either
         if matches!(backend, Backend::Cpu)
             && opts.cpu_backend.wants_lowering()
-            && cuda_found.is_none()
+            && cuda_found.as_ref().is_none_or(|f| f.replay.is_some())
         {
             let stage = if zero {
                 zero_rustc_stage(opts, report, &cache, &generated, &c_lib, &model_dir)?

@@ -4156,6 +4156,74 @@ fn checks_run_without_cargo_on_path() {
     assert_eq!(v["cpu_backend"], "jit", "{v}");
 }
 
+/// A GPU simulation's trace replays its failing behavior on the CPU runner
+/// (`gen-cpu-simulate --replay`), which the zero-rustc runner runs with no cargo on PATH:
+/// the behavior it walks alone is the one the whole run reported, with the same trace
+#[test]
+fn simulation_replays_without_cargo_on_path() {
+    let path = path_without_cargo();
+    let cache = tempfile::tempdir().expect("temp dir");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "cli/tests/specs/Jugs.tla",
+            "--simulate",
+            "--seed",
+            "3",
+            "--cpu",
+            "--json",
+        ])
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .env("WARPSPEC_GEN", generator())
+        .env("PATH", &path)
+        .env_remove("WARPSPEC_CACHE_DIR")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    let run = json(&out);
+    assert_eq!(out.status.code(), Some(12), "{run}");
+    assert_eq!(run["cpu_backend"], "jit", "{run}");
+    let failing = run["simulation"]["failing_trace"]
+        .as_u64()
+        .expect("a failing behavior");
+
+    // the model and its C lowering, as a check that handed its model to the CPU lowers it
+    let dir = tempfile::tempdir().expect("temp dir");
+    let model = dir.path().join("model.rs");
+    let lowered = Command::new(generator())
+        .arg(repo().join("cli/tests/specs/Jugs.tla"))
+        .arg(repo().join("cli/tests/specs/Jugs.cfg"))
+        .arg(&model)
+        .arg("--emit-c")
+        .arg(dir.path().join("model.c"))
+        .output()
+        .expect("run the generator");
+    assert!(
+        lowered.status.success(),
+        "{}",
+        String::from_utf8_lossy(&lowered.stderr)
+    );
+    let replay = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("__runner")
+        .arg("--model")
+        .arg(&model)
+        .arg("--description")
+        .arg(dir.path().join("model.json"))
+        .args(["--", "gen-cpu-simulate", "--installed", "--threads", "1"])
+        .args(["--num-traces", "10000", "--depth", "100", "--seed", "3"])
+        .args(["--replay", &failing.to_string()])
+        .env("PATH", &path)
+        .output()
+        .expect("run the zero-rustc runner");
+    let v: Value = serde_json::from_str(stdout(&replay).trim())
+        .unwrap_or_else(|e| panic!("{e}: {}", stdout(&replay)));
+    assert!(!replay.status.success(), "{v}");
+    assert_eq!(v["simulation"]["failing_trace"], failing, "{v}");
+    assert_eq!(v["trace"], run["trace"], "{v}");
+}
+
 /// `auto` checks a model the zero-rustc backends cannot lower with rustc and says why; an
 /// explicit `jit` or `c` refuses it with what to change; a bad variable is a usage error
 #[test]

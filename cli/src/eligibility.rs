@@ -92,25 +92,15 @@ pub fn off_gpu(
 
 /// `backend`, or the CPU when a flag asks a GPU backend for what it does not support yet;
 /// `--gpu` refuses the flag instead. A simulation walks on the lowered kernels, which take
-/// `--no-deadlock` at run time, and cuda-oxide's runner has no simulation
+/// `--no-deadlock` at run time; cuda-oxide, which has none, is refused it when the backend
+/// is resolved (`backend::detect_gpu`)
 pub fn unless_unsupported(
     opts: &CheckOptions,
     report: &mut Draft,
     backend: Backend,
 ) -> Result<Backend, Stop> {
     if opts.simulate.is_some() {
-        return Ok(match &backend {
-            Backend::Gpu(tc) if matches!(tc.build, CudaBuild::Oxide(_)) => {
-                off_gpu(
-                    opts,
-                    report,
-                    Gpu::Cuda,
-                    vec![crate::gpu_sim::oxide_blocker()],
-                )?;
-                Backend::Cpu
-            }
-            _ => backend,
-        });
+        return Ok(backend);
     }
     Ok(match lowered(&backend) {
         Some(gpu) if leaves_gpu(opts, report, gpu)? => Backend::Cpu,
