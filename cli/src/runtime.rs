@@ -2,7 +2,7 @@
 //! written out under the cache so `warpspec` needs no repository checkout to compile a runner
 
 use std::path::{Path, PathBuf};
-use std::sync::OnceLock;
+use std::sync::{Mutex, OnceLock};
 
 use color_eyre::eyre::{Result, WrapErr};
 
@@ -62,27 +62,40 @@ fn shared_file(rel: &str) -> bool {
 
 /// The shared tree under `runtime/<hash>/`, written once
 pub fn shared(cache: &Cache) -> Result<SharedTree> {
-    let root = cache.runtime_dir(hash());
-    if !root.join(".complete").is_file() {
-        let tmp = cache.scratch("runtime")?;
-        write_files(tmp.path(), shared_file)?;
-        std::fs::write(tmp.path().join(".complete"), hash())?;
-        std::fs::create_dir_all(root.parent().expect("runtime/<hash> has a parent"))?;
-        // another process may have finished the same tree first; either copy is identical
-        if std::fs::rename(tmp.path(), &root).is_err() && !root.join(".complete").is_file() {
-            // a finished tree only ever arrives whole by rename, so one without its marker
-            // never finished or was pruned since, as a CI cache's cleanup of target/ prunes
-            // it, and it moves aside for ours rather than blocking every later check
-            let stale = cache.scratch("runtime-stale")?;
-            let _ = std::fs::rename(&root, stale.path().join("tree"));
-            if std::fs::rename(tmp.path(), &root).is_err() && !root.join(".complete").is_file() {
-                color_eyre::eyre::bail!(
-                    "could not write the runtime sources to {}",
-                    root.display()
-                );
-            }
-        }
+    let hash = hash();
+    let root = cache.runtime_dir(hash);
+    if root.join(".complete").is_file() {
+        return Ok(SharedTree { root });
     }
+
+    // serialize concurrent repairs of one runtime hash so a process that saw a pruned tree
+    // before another finished installing it never moves the new tree aside
+    static LOCK: Mutex<()> = Mutex::new(());
+    let _in_process = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let _lock = cache.runtime_lock(hash)?;
+
+    if root.join(".complete").is_file() {
+        return Ok(SharedTree { root });
+    }
+
+    let tmp = cache.scratch("runtime")?;
+    write_files(tmp.path(), shared_file)?;
+    std::fs::write(tmp.path().join(".complete"), hash)?;
+    std::fs::create_dir_all(root.parent().expect("runtime/<hash> has a parent"))?;
+    if root.symlink_metadata().is_ok() {
+        // a finished tree only ever arrives whole by rename, so one without its marker never
+        // finished or was pruned since, as a CI cache's cleanup of target/ prunes it, and it
+        // moves aside under the lock rather than blocking every later check
+        let stale = cache.scratch("runtime-stale")?;
+        std::fs::rename(&root, stale.path().join("tree")).wrap_err_with(|| {
+            format!(
+                "move incomplete runtime sources aside from {}",
+                root.display()
+            )
+        })?;
+    }
+    std::fs::rename(tmp.path(), &root)
+        .wrap_err_with(|| format!("could not write the runtime sources to {}", root.display()))?;
 
     Ok(SharedTree { root })
 }
