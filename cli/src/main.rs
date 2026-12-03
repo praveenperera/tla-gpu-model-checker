@@ -61,8 +61,8 @@ enum Cmd {
 #[derive(Args)]
 struct ToolchainArgs {
     /// Download the pinned Zig release when no C compiler is found, without asking (also
-    /// WARPSPEC_INSTALL_ZIG=1). Otherwise only an interactive terminal is asked, and a
-    /// non-interactive run never downloads
+    /// WARPSPEC_INSTALL_ZIG set to 1, true or yes). Otherwise only an interactive terminal is
+    /// asked, so a non-interactive run downloads only with this flag or that variable
     #[arg(long)]
     install_zig: bool,
     /// Print one JSON object on stdout instead of a line of text

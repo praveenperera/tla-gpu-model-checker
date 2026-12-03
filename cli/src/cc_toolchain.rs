@@ -8,9 +8,9 @@
 //! 3. `zig` on PATH, then a Zig warpspec installed before under
 //!    `<cache>/toolchains/zig-<ZIG_VERSION>/`, run as `zig cc`
 //! 4. a pinned official Zig release, downloaded into that directory, only with consent:
-//!    `--install-zig` or `WARPSPEC_INSTALL_ZIG=1`, or a yes at a prompt on an interactive
-//!    terminal. Without consent nothing is downloaded and the outcome is `Unavailable`, so the
-//!    caller can fall back to a backend that needs no C compiler
+//!    `--install-zig` or `WARPSPEC_INSTALL_ZIG` set to `1`, `true` or `yes`, or a yes at a
+//!    prompt on an interactive terminal. Without consent nothing is downloaded and the outcome
+//!    is `Unavailable`, so the caller can fall back to a backend that needs no C compiler
 //!
 //! The download is checked against the SHA-256 pinned below before it is unpacked, and
 //! unpacked into a staging directory renamed into place, so an interrupted or concurrent
@@ -236,13 +236,29 @@ impl Env {
         }
     }
 
-    /// The first `name` on PATH that is a file, adding the executable suffix on Windows
+    /// The first `name` on PATH that is an executable file, adding the executable suffix on
+    /// Windows, so a stray non-executable `cc` does not hide a working one later on PATH
     pub fn which(&self, name: &str) -> Option<PathBuf> {
         let file = format!("{name}{}", std::env::consts::EXE_SUFFIX);
         self.path
             .iter()
             .map(|d| d.join(&file))
-            .find(|p| p.is_file())
+            .find(|p| is_executable(p))
+    }
+}
+
+/// Whether `path` is a file this user's shell would run
+fn is_executable(path: &Path) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        path.metadata()
+            .is_ok_and(|m| m.is_file() && m.permissions().mode() & 0o111 != 0)
+    }
+    // Windows runs any file with an executable suffix
+    #[cfg(not(unix))]
+    {
+        path.is_file()
     }
 }
 
@@ -812,6 +828,30 @@ mod tests {
             kind: ArchiveKind::TarXz,
         };
         (release, archive)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn which_skips_files_that_are_not_executable() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        let (first, second) = (root.path().join("a"), root.path().join("b"));
+        for (dir, mode) in [(&first, 0o644), (&second, 0o755)] {
+            std::fs::create_dir(dir).unwrap();
+            let cc = dir.join("cc");
+            std::fs::write(&cc, "#!/bin/sh\n").unwrap();
+            std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(mode)).unwrap();
+        }
+        let env = Env {
+            path: vec![first.clone(), second.clone()],
+            ..Env::default()
+        };
+        assert_eq!(env.which("cc"), Some(second.join("cc")));
+        assert_eq!(env.which("clang"), None);
+        // a directory named like the program is not it either
+        std::fs::create_dir(first.join("clang")).unwrap();
+        assert_eq!(env.which("clang"), None);
     }
 
     #[test]

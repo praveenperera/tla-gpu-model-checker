@@ -320,6 +320,10 @@ pub fn installed_width() -> usize {
 }
 
 /// Opens the model library at `path`, checks it and installs it
+///
+/// The loader checks every pointer and length the table gives, but cannot tell a dangling
+/// pointer from a live one: the library must export a `ModelVTable` whose pointers all point
+/// at readable memory of the lengths they claim, as the ABI requires
 pub fn load(path: &Path) -> Result<()> {
     // dlopen searches the library path for a name without a slash, not the working directory
     let path = &std::path::absolute(path).wrap_err_with(|| format!("resolve {}", path.display()))?;
@@ -361,6 +365,8 @@ unsafe fn items<'a, T>(ptr: *const T, len: usize, what: &str) -> Result<&'a [T]>
     }
     ensure!(!ptr.is_null(), "{what}: null pointer for {len} entries");
     ensure!(ptr.is_aligned(), "{what}: misaligned pointer");
+    // from_raw_parts requires the slice to span at most isize::MAX bytes
+    ensure!(len.checked_mul(size_of::<T>()).is_some_and(|b| b <= isize::MAX as usize), "{what}: {len} entries exceed the largest slice");
     // SAFETY: the caller's contract
     Ok(unsafe { std::slice::from_raw_parts(ptr, len) })
 }
@@ -1309,6 +1315,7 @@ mod tests {
         refuse(&|v, _| v.init = Some(null_init), "init emitted a null state");
         refuse(&|v, _| v.init = Some(misaligned_init), "init emitted a misaligned state");
         refuse(&|_, m| m.var_names = std::ptr::null(), "var_names: null pointer");
+        refuse(&|_, m| m.n_vars = usize::MAX, "entries exceed the largest slice");
         refuse(&|_, m| m.name = StrRef { ptr: b"\xff".as_ptr(), len: 1 }, "name is not UTF-8");
         assert!(unsafe { install(std::ptr::null(), None, ModelCode::Library(0)) }.is_err());
 
