@@ -63,7 +63,7 @@
 - Add chaos-sizing tests (`host/tests/chaos.rs`): generated models at 1, 4 and many threads under a 97%-load table, a near-full compact set, and a 16-bucket compact set spilling to host budgets of 0 and 1 MiB must give the same counts, or the same violation or deadlock with a counterexample of the same length, and a capacity one state short must stop cleanly with `table full` or `compact set full` at every thread count
 - Add metamorphic tests for `warpspec check` (`cli/tests/metamorphic.rs`): two specs checked at `--int-bits` widths from 8 to 32, under the default table, a tight `--slots`, `--compact` and `--compact --spill` with tiny `--spill-ram`, at 1, 4 and many threads, match TLC's counts, exit codes, and violation and deadlock depths in every combination, and their traces replay under the spec's actions
 - Add `cargo xtask verify stress`, which reruns the chaos, forced-spill and metamorphic suites with larger models, every spill budget, a thread list and repeats, and `cargo xtask verify sanitizers`, which runs the host's unit, chaos and forced-spill tests under AddressSanitizer and ThreadSanitizer on a nightly toolchain
-- `cargo xtask verify gpu-suite` (and the regression phases of `verify gpu-run`) runs each compute-sanitizer gate under `racecheck` and `synccheck` as well as `memcheck`, and a finding in `gencheck` now fails the job; `--sanitizers` (`GPU_SANITIZERS`) picks a subset
+- `cargo xtask verify gpu-suite` (and the regression phases of `verify gpu-run`) runs each compute-sanitizer gate under `racecheck` and `synccheck` as well as `memcheck`, and a finding in `gencheck` now fails the job; `--sanitizers` (`GPU_SANITIZERS`) picks a subset, which `verify gpu-modal` passes on to its Modal container
 
 ## [0.1.0] - 2026-12-01
 

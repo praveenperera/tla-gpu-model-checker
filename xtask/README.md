@@ -100,6 +100,8 @@ nightly toolchain with `rust-src` and says how to install whichever is missing.
 `--sanitizers memcheck` (`GPU_SANITIZERS`, which `verify gpu-run` reads too) runs a subset.
 The suite's dry pass checks each tool's flags on `/bin/true` before the suite runs anything
 on the GPU, and `verify gpu-run` refuses a bad `GPU_SANITIZERS` before its corpus pass.
+`verify gpu-modal --sanitizers` (or `GPU_SANITIZERS`) passes the list to the Modal
+container's `verify gpu-run`.
 
 ## The sharded GPU verification bundle
 

@@ -509,6 +509,52 @@ fn gpu_suite_fails_gencheck_on_a_sanitizer_finding() {
     assert_eq!(o.status.code(), Some(0), "{out}");
 }
 
+/// A fake `modal` that writes each argument on its own line to `$FAKE_MODAL_LOG`
+const FAKE_MODAL: &str = "#!/bin/sh\nprintf '%s\\n' \"$@\" > \"$FAKE_MODAL_LOG\"\n";
+
+#[test]
+fn gpu_modal_forwards_the_sanitizer_list_to_the_container() {
+    let tmp = tempfile::tempdir().unwrap();
+    script(tmp.path(), "modal", FAKE_MODAL);
+    let log = tmp.path().join("modal.log");
+    let run = |envs: &[(&str, &str)]| {
+        let _ = fs::remove_file(&log);
+        let mut all = vec![("FAKE_MODAL_LOG", log.to_str().unwrap())];
+        all.extend_from_slice(envs);
+        let o = xtask_env(
+            &["--root", repo().to_str().unwrap(), "verify", "gpu-modal"],
+            Some(tmp.path()),
+            &all,
+        );
+        (o, fs::read_to_string(&log).unwrap_or_default())
+    };
+    let script_path = repo().join("scripts/gpu_verify_modal.py");
+
+    let (o, args) = run(&[("GPU_SANITIZERS", "synccheck,memcheck")]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert_eq!(
+        args.lines().collect::<Vec<_>>(),
+        [
+            "run",
+            script_path.to_str().unwrap(),
+            "--sanitizers",
+            "memcheck,synccheck"
+        ]
+    );
+
+    let (o, args) = run(&[]);
+    assert!(o.status.success(), "{}", text(&o.stderr));
+    assert!(
+        args.ends_with("--sanitizers\nmemcheck,racecheck,synccheck\n"),
+        "{args}"
+    );
+
+    // a bad list stops before modal starts a container
+    let (o, args) = run(&[("GPU_SANITIZERS", "initcheck")]);
+    assert!(!o.status.success());
+    assert_eq!(args, "");
+}
+
 #[test]
 fn gpu_suite_refuses_a_host_without_args_only_mode() {
     let tmp = tempfile::tempdir().unwrap();

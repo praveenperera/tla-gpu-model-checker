@@ -172,6 +172,10 @@ pub enum VerifyCmd {
         /// Where the results go (default results/gpu/modal-l40s)
         #[arg(long)]
         out: Option<PathBuf>,
+        /// compute-sanitizer tools the bundle's regression gates run the host under:
+        /// memcheck,racecheck,synccheck
+        #[arg(long, env = "GPU_SANITIZERS", default_value_t = CudaSanitizers::default())]
+        sanitizers: CudaSanitizers,
     },
     /// One GPU-queue job of benchmark and regression phases
     GpuSuite(SuiteArgs),
@@ -609,11 +613,16 @@ pub fn run(cli: Cli) -> Result<ExitCode> {
                 bundle::gpu_build(&root, &opts)?;
             }
             VerifyCmd::GpuRun { .. } => unreachable!("handled before the root is needed"),
-            VerifyCmd::GpuModal { bundle, out } => {
+            VerifyCmd::GpuModal {
+                bundle,
+                out,
+                sanitizers,
+            } => {
                 return Ok(code(bundle::gpu_modal(
                     &root,
                     bundle.as_deref(),
                     out.as_deref(),
+                    &sanitizers,
                 )?));
             }
             VerifyCmd::GpuSuite(a) => {
