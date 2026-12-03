@@ -199,7 +199,8 @@
         },
         {
           "path": "specs/regress/SymMutexSFStarve.cfg",
-          "result": "success",
+          "result": "liveness failure",
+          "soundResult": "success",
           "distinctStates": 21,
           "totalStates": 55,
           "stateDepth": 11
@@ -215,7 +216,11 @@
       "models": [
         {
           "path": "specs/regress/SymEdges.cfg",
-          "result": "liveness failure: Prop"
+          "result": "success",
+          "soundResult": "liveness failure: Prop",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
         }
       ]
     },
@@ -1524,7 +1529,8 @@
       "models": [
         {
           "path": "specs/regress/SymFairExit.cfg",
-          "result": "success",
+          "result": "liveness failure: Prop",
+          "soundResult": "success",
           "distinctStates": 4,
           "totalStates": 8,
           "stateDepth": 3
@@ -1546,6 +1552,27 @@
         {
           "path": "specs/regress/SymTwist.cfg",
           "result": "liveness failure: Prop"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymMixed.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymMixed.cfg",
+          "result": "liveness failure: Live"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymShapes.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymShapes.cfg",
+          "result": "success",
+          "distinctStates": 131,
+          "totalStates": 17031,
+          "stateDepth": 3
         }
       ]
     },

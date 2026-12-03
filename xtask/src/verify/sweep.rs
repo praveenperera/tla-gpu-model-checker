@@ -13,7 +13,7 @@ use std::time::Duration;
 use color_eyre::eyre::{Result, bail, eyre};
 
 use super::{Agreement, Got, Oracle, Outcome, parse_run};
-use crate::util::{self, Catalog, Waited, capture, py_splitlines, py_strip, say};
+use crate::util::{self, Catalog, ManifestModel, Waited, capture, py_splitlines, py_strip, say};
 
 /// The sweep's settings, each with the environment variable the Python script read
 #[derive(Clone, Debug)]
@@ -151,6 +151,27 @@ pub fn judge(oracle: &Oracle, got: &Got, safety_only: bool) -> (String, String) 
 
     exp.push_str(&oracle.source_suffix());
     (exp, verdict)
+}
+
+/// `verdict`, or `SOUND (TLC: ...)` when the run disagrees with TLC but reports the model's
+/// `soundResult`, a verdict TLC gets wrong. Such a row does not count as agreeing with TLC
+pub fn sound(m: &ManifestModel, got: &Got, expected: &str, verdict: String) -> Result<String> {
+    let Some(s) = &m.sound else {
+        return Ok(verdict);
+    };
+    let want = Outcome::from_result(s, m.counts);
+    if let Outcome::Other(_) = want {
+        bail!(
+            "{}: the manifest's soundResult {s:?} is not a verdict",
+            m.cfg_path
+        );
+    }
+    Ok(match want.compare(got) {
+        Agreement::Exact | Agreement::OutcomeOnly if verdict == "FAIL" => {
+            format!("SOUND (TLC: {expected})")
+        }
+        _ => verdict,
+    })
 }
 
 /// The expected column for a model that never ran
@@ -368,6 +389,7 @@ impl Sweep<'_> {
         let safety_only =
             self.opts.spill.is_some() || util::first_chars(&head, 4000).contains("SAFETY ONLY");
         let (expected, verdict) = judge(&oracle, &got, safety_only);
+        let verdict = sound(self.catalog.get(&g.cfg)?, &got, &expected, verdict)?;
         Ok(row(expected, got.to_string(), &verdict))
     }
 
