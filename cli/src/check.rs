@@ -8,7 +8,7 @@ use crate::backend::{Backend, BackendChoice};
 use crate::cache::{self, Cache};
 use crate::generator::{self, GenFlags};
 use crate::outcome::{Failure, Stop, StopKind, Verdict, parse_runner};
-use crate::report::{CacheInfo, Draft, Report, Simulation};
+use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildPlan, RunPlan, Search, Simulate};
 use crate::runtime;
 
@@ -164,6 +164,9 @@ impl Inputs {
 pub fn run(opts: CheckOptions) -> Report {
     let start = Instant::now();
     let mut draft = Draft::new(Some(&opts.spec));
+    if opts.simulate.is_some() {
+        draft.mode = Mode::Simulate;
+    }
     let verdict = run_into(&opts, &mut draft).unwrap_or_else(Verdict::Stopped);
     draft.timings.total_s = start.elapsed().as_secs_f64();
     Report { draft, verdict }

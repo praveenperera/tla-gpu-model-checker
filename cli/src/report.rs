@@ -17,6 +17,22 @@ pub struct CacheInfo {
     pub dir: Option<PathBuf>,
 }
 
+/// Whether a check searches every reachable state or walks random behaviors (`--simulate`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Exhaustive,
+    Simulate,
+}
+
+impl Mode {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Exhaustive => "exhaustive",
+            Self::Simulate => "simulate",
+        }
+    }
+}
+
 /// A `--simulate` check: what it asked for, and what the runner measured once it ran
 #[derive(Debug)]
 pub struct Simulation {
@@ -62,7 +78,8 @@ pub struct Draft {
     pub backend: Option<&'static str>,
     pub threads: Option<usize>,
     pub device: Option<String>,
-    /// Set for a `--simulate` check, from before it runs
+    pub mode: Mode,
+    /// Set for a `--simulate` check once its options parsed, from before it runs
     pub simulation: Option<Simulation>,
     pub notes: Vec<String>,
     /// ASSUMEs the generator left unchecked, which TLC would evaluate
@@ -98,6 +115,7 @@ impl Draft {
             backend: None,
             threads: None,
             device: None,
+            mode: Mode::Exhaustive,
             simulation: None,
             notes: Vec::new(),
             unchecked_assumptions: Vec::new(),
@@ -166,7 +184,7 @@ impl Report {
             "version": env!("CARGO_PKG_VERSION"),
             "result": self.verdict.label(),
             "exit_code": self.verdict.exit_code(),
-            "mode": if self.draft.simulation.is_some() { "simulate" } else { "exhaustive" },
+            "mode": self.draft.mode.name(),
             "spec": path(&self.draft.spec).or_else(|| path(&self.draft.spec_arg)),
             "cfg": path(&self.draft.cfg),
             "backend": self.draft.backend,
@@ -225,10 +243,9 @@ impl Report {
                 (_, Some(t), None) => format!("on the CPU ({t} threads)"),
                 _ => "on the CPU".to_string(),
             };
-            let verb = if self.draft.simulation.is_some() {
-                "simulating"
-            } else {
-                "checking"
+            let verb = match self.draft.mode {
+                Mode::Simulate => "simulating",
+                Mode::Exhaustive => "checking",
             };
             println!(
                 "warpspec {}: {verb} {spec} with {cfg} {on}",
@@ -273,7 +290,11 @@ impl Report {
                 }
             }
             Verdict::Error(e) => {
-                println!("{}", describe(&self.verdict));
+                // a trace leading to the error starts with the error's own heading
+                match &self.draft.trace_text {
+                    Some(t) => println!("{t}"),
+                    None => println!("{}", describe(&self.verdict)),
+                }
                 if let Some(h) = eval_hint(e) {
                     println!("hint: {h}");
                 }

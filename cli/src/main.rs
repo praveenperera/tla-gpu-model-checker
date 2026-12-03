@@ -204,8 +204,12 @@ fn main() -> ExitCode {
             }
             // a script that asked for JSON gets its one object even when the flags are wrong
             if std::env::args_os().skip(1).any(|a| a == "--json") {
+                let mut draft = report::Draft::new(None);
+                if std::env::args_os().skip(1).any(|a| a == "--simulate") {
+                    draft.mode = report::Mode::Simulate;
+                }
                 let report = report::Report {
-                    draft: report::Draft::new(None),
+                    draft,
                     verdict: Stop::new(StopKind::Usage, usage_message(&e)).into(),
                 };
                 println!("{}", report.to_json());

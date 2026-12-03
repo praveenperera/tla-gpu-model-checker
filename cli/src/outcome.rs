@@ -584,9 +584,11 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 .into()
         }
         // the simulator refuses a model whose PROPERTIES need the liveness pass
-        None if msg.starts_with("--simulate ") => Stop::new(StopKind::Usage, msg)
-            .with_hint("pass --skip-liveness to simulate the invariants and deadlock only")
-            .into(),
+        None if msg.starts_with("--simulate ") && msg.contains("--skip-liveness") => {
+            Stop::new(StopKind::Usage, msg)
+                .with_hint("pass --skip-liveness to simulate the invariants and deadlock only")
+                .into()
+        }
         None if msg.contains("--skip-liveness") => Stop::new(StopKind::Runner, msg)
             .with_hint("rerun with --skip-liveness to check safety only")
             .into(),

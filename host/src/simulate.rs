@@ -112,8 +112,8 @@ struct Failure<St> {
 
 /// How one behavior ended
 enum Walk<St> {
-    /// It ran `steps` steps, to the depth bound or to a state with no successor the CONSTRAINT
-    /// keeps (a deadlock the cfg does not check)
+    /// It ran `steps` steps, to the depth bound or, when the cfg does not check deadlock, to a
+    /// state with no successor the CONSTRAINT keeps
     Done { steps: u64 },
     Failed(Failure<St>),
     /// A lower-numbered behavior failed, so this one no longer counts
@@ -183,7 +183,9 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
         if bad.is_some() {
             err |= ERR_INVARIANT;
         }
-        if n == 0 && P::CHECK_DEADLOCK {
+        // TLC's simulator reports a deadlock at a state whose successors the CONSTRAINT all
+        // prunes too, where its search reports none
+        if (n == 0 || ex.kept.is_empty()) && P::CHECK_DEADLOCK {
             err |= ERR_DEADLOCK;
         }
         if err != 0 {
@@ -214,6 +216,7 @@ struct BlockOut<St> {
 /// Walks `plan.traces` behaviors on `threads` workers; the totals of every behavior before the
 /// first that failed, and that failure
 fn run_walks<P: Spec>(plan: Plan, threads: usize) -> (Tally, Option<Failure<P::St>>) {
+    let threads = threads.max(1);
     // a few hundred blocks a worker keep every worker busy to the end, and the blocks few
     let size = (plan.traces / (threads as u64 * 256)).clamp(1, 1 << 12);
     let blocks = plan.traces.div_ceil(size);
@@ -221,7 +224,7 @@ fn run_walks<P: Spec>(plan: Plan, threads: usize) -> (Tally, Option<Failure<P::S
     // the lowest block with a failure, u64::MAX while there is none
     let stop = AtomicU64::new(u64::MAX);
     let outs: Vec<BlockOut<P::St>> = std::thread::scope(|sc| {
-        let handles: Vec<_> = (0..threads.max(1))
+        let handles: Vec<_> = (0..threads)
             .map(|_| {
                 sc.spawn(|| {
                     let mut mine = Vec::new();
@@ -315,8 +318,9 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         return Err(stopped::<P>(f, !args.trace.no_trace, summary(&Tally::default(), None)));
     }
 
+    // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
     if P::init().is_empty() {
-        return Ok(summary(&Tally::default(), None));
+        bail!("no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk");
     }
 
     match run_walks::<P>(plan, threads) {
@@ -433,5 +437,7 @@ mod tests {
         assert!(s["states_generated"].as_u64().expect("states") > 300, "{v}");
         assert!(s["max_depth_reached"].as_u64().expect("depth") <= 40, "{v}");
         assert_eq!(counts(&v), counts(&simulate("voting", 1, sim).expect("Voting's invariant holds")));
+        // the runner's own --threads 0 runs on one worker
+        assert_eq!(counts(&v), counts(&simulate("voting", 0, sim).expect("Voting's invariant holds")));
     }
 }

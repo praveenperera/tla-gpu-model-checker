@@ -1618,5 +1618,80 @@ fn simulate_refuses_gpu_and_unchecked_properties_with_hints() {
         "--json",
     ]);
     assert_eq!(bfs_flag.status.code(), Some(1));
-    assert_eq!(json(&bfs_flag)["error"]["kind"], "usage");
+    let v = json(&bfs_flag);
+    assert_eq!(v["error"]["kind"], "usage");
+    assert_eq!(v["mode"], "simulate");
+}
+
+#[test]
+fn simulate_follows_tlcs_simulator_at_its_edges() {
+    // an Init no state satisfies has no behavior to walk, which is no pass
+    let empty = run(&[
+        "check",
+        "specs/regress/ParamAssume.tla",
+        "specs/regress/ParamAssume.cfg",
+        "--simulate",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(empty.status.code(), Some(1), "{}", stdout(&empty));
+    let v = json(&empty);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("no initial state"),
+        "{v}"
+    );
+
+    // TLC's simulator calls a state whose successors the CONSTRAINT all prunes a deadlock
+    let pruned = run(&[
+        "check",
+        "specs/regress/Compose.tla",
+        "specs/regress/Compose.cfg",
+        "--simulate",
+        "--seed",
+        "1",
+        "--num-traces",
+        "2",
+        "--depth",
+        "20",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(pruned.status.code(), Some(11), "{}", stdout(&pruned));
+    let v = json(&pruned);
+    let last = &v["trace"]
+        .as_array()
+        .expect("the behavior's states")
+        .last()
+        .expect("a state")["vars"];
+    assert_eq!(
+        (&last["x"], &last["y"]),
+        (&serde_json::json!(6), &serde_json::json!(3)),
+        "{v}"
+    );
+
+    // an error evaluating an invariant prints the behavior that leads to it
+    let eval = run(&[
+        "check",
+        "specs/regress/SearchOrder.tla",
+        "specs/regress/SearchOrderEmptyBound.cfg",
+        "--simulate",
+        "--seed",
+        "1",
+        "--cpu",
+    ]);
+    let text = stdout(&eval);
+    assert_eq!(eval.status.code(), Some(76), "{text}");
+    assert_eq!(
+        text.matches("Evaluating invariant InvEmptyBound failed")
+            .count(),
+        1,
+        "{text}"
+    );
+    assert!(
+        text.contains("State 1: <Initial predicate>\nx = 0"),
+        "{text}"
+    );
 }
