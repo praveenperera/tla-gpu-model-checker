@@ -86,6 +86,8 @@ pub struct CheckOptions {
     pub generator: GenFlags,
     pub no_trace: bool,
     pub trace_limit: Option<u64>,
+    /// `--continue`: search on past every failure and report them all
+    pub continue_search: bool,
     pub cache_dir: Option<PathBuf>,
     pub no_cache: bool,
     /// Compile and cache the runner without running it
@@ -155,7 +157,9 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let tree = runtime::shared(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
 
-    let (backend, note) = Backend::resolve(opts.backend)?;
+    report.continue_search = opts.continue_search;
+    let choice = backend_choice(opts)?;
+    let (backend, note) = Backend::resolve(choice)?;
     if let Some(n) = note {
         note_to(report, opts, n);
     }
@@ -321,6 +325,28 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     Ok(parsed.verdict)
 }
 
+/// The backend `opts` may run on: `--continue` searches on the CPU alone, as the GPU
+/// searches stop at the first failure
+fn backend_choice(opts: &CheckOptions) -> Result<BackendChoice, Stop> {
+    if !opts.continue_search {
+        return Ok(opts.backend);
+    }
+    let usage = |m: &str, hint: &str| Err(Stop::new(StopKind::Usage, m).with_hint(hint));
+    if opts.backend == BackendChoice::Gpu {
+        return usage(
+            "--continue searches on the CPU; the GPU search stops at the first violation",
+            "drop --gpu",
+        );
+    }
+    if opts.compact.is_some() {
+        return usage(
+            "--continue keeps the visited set in the fingerprint table, not the compact set",
+            "drop --compact and size the table with --slots",
+        );
+    }
+    Ok(BackendChoice::Cpu)
+}
+
 pub(crate) fn note_to(report: &mut Draft, opts: &CheckOptions, n: String) {
     if opts.progress {
         eprintln!("warpspec: note: {n}");
@@ -353,6 +379,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
         skip_liveness: opts.generator.skip_liveness,
         no_trace: opts.no_trace,
         trace_limit: opts.trace_limit,
+        continue_search: opts.continue_search,
     }
 }
 

@@ -1,0 +1,315 @@
+//! `--continue`: a CPU search of a generated model that notes each state failing an
+//! invariant, deadlocking or overflowing the state encoding and keeps going, as TLC's
+//! `-continue` does for invariants, then traces the first state of each kind of failure
+//!
+//! The default search stops at the first failure and keeps none of this bookkeeping, so it
+//! pays nothing for this mode. Each kind of failure is one invariant failing as the first in
+//! the cfg's order that fails in a state (TLC reports only that one too), a successor outside
+//! the encoding, or a deadlock. A kind counts its states and the least depth one sits at, and
+//! one trace search after the run leads to the first such state at that depth
+
+use std::collections::BTreeMap;
+use std::time::Instant;
+
+use color_eyre::eyre::Result;
+use serde_json::{Value, json};
+
+use super::{ERR_TABLE_FULL, Totals, check_err};
+use crate::generated::{FpTable, GenSink, InvFailure, Spec, TraceArgs, par_over, summary};
+use crate::trace::{self, Target};
+
+/// One kind of failure the search notes
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum Failure {
+    /// A state whose `invariants_hold` code is this nonzero code
+    Invariant(u32),
+    /// A state with a successor outside the state encoding
+    Overflow,
+    /// A state Next generates no successor from, when the cfg checks deadlock
+    Deadlock,
+}
+
+impl Failure {
+    fn target(self) -> Target {
+        match self {
+            Self::Invariant(code) => Target::Invariant(code),
+            Self::Overflow => Target::Overflow,
+            Self::Deadlock => Target::Deadlock,
+        }
+    }
+}
+
+/// How often a kind of failure occurred
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Seen {
+    /// Distinct states that failed this way
+    states: u64,
+    /// The least depth of one, counting an initial state as 1 as TLC counts a trace's states
+    depth: u64,
+}
+
+/// The failures one worker saw
+#[derive(Default)]
+struct Found(BTreeMap<Failure, Seen>);
+
+impl Found {
+    fn note(&mut self, f: Failure, depth: u64) {
+        let s = self.0.entry(f).or_insert(Seen { states: 0, depth });
+        s.states += 1;
+        s.depth = s.depth.min(depth);
+    }
+
+    fn merge(&mut self, other: Found) {
+        for (f, o) in other.0 {
+            let s = self.0.entry(f).or_insert(Seen { states: 0, depth: o.depth });
+            s.states += o.states;
+            s.depth = s.depth.min(o.depth);
+        }
+    }
+}
+
+/// A level's sink: dedups successors in the table, checks the new ones and notes failures
+struct Sink<'a, P: Spec> {
+    table: &'a FpTable,
+    next: Vec<P::St>,
+    gen_all: u64,
+    gen_in: u64,
+    added: u64,
+    /// The table had no free slot for a new state
+    full: bool,
+    /// Depth of the states this sink takes in
+    depth: u64,
+    /// Whether the state being expanded produced a successor outside the encoding
+    overflowed: bool,
+    found: Found,
+}
+
+impl<'a, P: Spec> Sink<'a, P> {
+    fn new(table: &'a FpTable, depth: u64) -> Self {
+        Self { table, next: Vec::new(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, overflowed: false, found: Found::default() }
+    }
+}
+
+impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
+    fn generated(&mut self) {
+        self.gen_all += 1;
+    }
+
+    fn emit(&mut self, s: &P::St) {
+        self.gen_in += 1;
+        match self.table.insert::<P>(P::fingerprint(s)) {
+            0 => {}
+            1 => {
+                self.added += 1;
+                let code = P::invariants_hold(s);
+                if code != 0 {
+                    self.found.note(Failure::Invariant(code), self.depth);
+                }
+
+                // a failing state is explored on, as TLC's -continue explores it
+                self.next.push(*s);
+            }
+            _ => self.full = true,
+        }
+    }
+
+    fn overflow(&mut self) {
+        self.overflowed = true;
+    }
+}
+
+/// Where a kind of failure goes in the report, which is also its weight for the exit code:
+/// false invariants in the cfg's order, then errors evaluating one, then overflows while
+/// evaluating one, then successors outside the encoding, then deadlocks
+fn rank<P: Spec>(f: Failure) -> (u8, u32) {
+    match f {
+        Failure::Invariant(code) => {
+            let index = code & !(P::INV_EVAL_ERROR | P::INV_OVERFLOW);
+            let class = if code & P::INV_OVERFLOW != 0 {
+                2
+            } else if code & P::INV_EVAL_ERROR != 0 {
+                1
+            } else {
+                0
+            };
+            (class, index)
+        }
+        Failure::Overflow => (3, 0),
+        Failure::Deadlock => (4, 0),
+    }
+}
+
+/// The search: every reachable state, whatever fails in it, and then the failures found
+/// with a trace to the first state of each kind unless `t` asks for none
+pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs) -> Result<Value> {
+    let t_alloc = Instant::now();
+    let table = FpTable::new(slots);
+    let alloc_s = t_alloc.elapsed().as_secs_f64();
+    let start = Instant::now();
+    let mut tot = Totals::default();
+    let mut seed = Sink::<P>::new(&table, 1);
+    for s in P::init() {
+        seed.emit(s);
+    }
+
+    if seed.full {
+        check_err(ERR_TABLE_FULL)?;
+    }
+
+    // Init's states the CONSTRAINT rejects still count as generated, as in TLC
+    tot.gen_all += P::INIT_GENERATED;
+    tot.gen_in += seed.gen_in;
+    tot.distinct += seed.added;
+    let mut found = seed.found;
+    let mut cur: Vec<Vec<P::St>> = vec![seed.next];
+    loop {
+        let width: usize = cur.iter().map(Vec::len).sum();
+        if width == 0 {
+            break;
+        }
+
+        tot.depth += 1;
+        tot.widest = tot.widest.max(width as u64);
+        let depth = tot.depth;
+        let sinks = par_over(&cur, threads, || Sink::<P>::new(&table, depth + 1), |sink, s| {
+            sink.overflowed = false;
+            if P::successors(s, inline, sink) == 0 && P::CHECK_DEADLOCK {
+                sink.found.note(Failure::Deadlock, depth);
+            }
+
+            if sink.overflowed {
+                sink.found.note(Failure::Overflow, depth);
+            }
+        });
+
+        let mut next = Vec::with_capacity(sinks.len());
+        for s in sinks {
+            if s.full {
+                check_err(ERR_TABLE_FULL)?;
+            }
+
+            tot.gen_all += s.gen_all;
+            tot.gen_in += s.gen_in;
+            tot.distinct += s.added;
+            found.merge(s.found);
+            next.push(s.next);
+        }
+
+        cur = next;
+    }
+
+    let secs = start.elapsed().as_secs_f64();
+    let mut failures: Vec<(Failure, Seen)> = found.0.into_iter().collect();
+    failures.sort_by_key(|(f, _)| rank::<P>(*f));
+    let violations = report::<P>(&failures, threads, t)?;
+    let mut out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline, "continue": true}));
+    out["status"] = json!(if failures.is_empty() { "ok" } else { "violations" });
+    out["violations"] = Value::Array(violations);
+    Ok(out)
+}
+
+/// Each failure as the report lists it, with its trace when `t` asks for one; prints each
+/// trace on stderr as TLC prints a counterexample
+fn report<P: Spec>(failures: &[(Failure, Seen)], threads: usize, t: TraceArgs) -> Result<Vec<Value>> {
+    let paths = match (t.no_trace, failures.is_empty()) {
+        (false, false) => {
+            let targets: Vec<Target> = failures.iter().map(|(f, _)| f.target()).collect();
+            trace::reconstruct_all::<P>(&targets, threads, t.trace_limit).into_iter().map(Some).collect()
+        }
+        _ => failures.iter().map(|_| None).collect::<Vec<_>>(),
+    };
+
+    let mut out = Vec::with_capacity(failures.len());
+    for (&(f, seen), path) in failures.iter().zip(paths) {
+        let (inv, kind, name) = match f {
+            Failure::Invariant(code) => {
+                let inv = InvFailure::parse::<P>(code)?;
+                let (kind, name) = match inv {
+                    InvFailure::Violated(n) => ("invariant", n),
+                    InvFailure::EvalError(n) => ("evaluation", n),
+                    InvFailure::Overflow(n) => ("encoding_overflow", n),
+                };
+                (Some(inv), kind, Some(name))
+            }
+            Failure::Overflow => (None, "encoding_overflow", None),
+            Failure::Deadlock => (None, "deadlock", None),
+        };
+        let mut v = json!({"kind": kind, "name": name, "states": seen.states, "depth": seen.depth, "trace": null, "text": null});
+        match path.map(|p| p.and_then(|p| trace::render::<P>(&p, inv))) {
+            Some(Ok(r)) => {
+                eprint!("{}", r.text);
+                v["trace"] = r.json["trace"].clone();
+                v["text"] = json!(r.text);
+            }
+            Some(Err(e)) => {
+                let what = name.map_or_else(|| kind.replace('_', " "), |n| format!("{kind} {n}"));
+                eprintln!("no counterexample trace for {what}: {e}");
+                v["trace_error"] = json!(e.to_string());
+            }
+            None => {}
+        }
+
+        out.push(v);
+    }
+
+    Ok(out)
+}
+
+// the tests run the trace fixtures, which a sweep build leaves out
+#[cfg(all(test, not(feature = "sweep")))]
+mod tests {
+    use super::*;
+    use crate::generated::{trace_deadlock, trace_twoinv};
+
+    fn args(no_trace: bool) -> TraceArgs {
+        TraceArgs { trace: !no_trace, no_trace, trace_limit: 1 << 20 }
+    }
+
+    /// (kind, name, states, depth, the trace's last `x` or `pc`) of each failure
+    fn failures(v: &Value, var: &str) -> Vec<(String, Value, u64, u64, Value)> {
+        v["violations"]
+            .as_array()
+            .expect("violations")
+            .iter()
+            .map(|f| {
+                let last = f["trace"].as_array().and_then(|t| t.last()).map_or(Value::Null, |s| s["vars"][var].clone());
+                (f["kind"].as_str().unwrap().to_string(), f["name"].clone(), f["states"].as_u64().unwrap(), f["depth"].as_u64().unwrap(), last)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_invariant_with_tlc_totals() {
+        // TLC -continue on TraceTwoInv: 7 generated, 3 distinct, depth 2, A and B violated once
+        // each, at x = 2 and x = 1
+        let v = run::<trace_twoinv::Params>(false, 4, 1 << 10, args(false)).unwrap();
+        assert_eq!((v["generated_all"].as_u64(), v["distinct"].as_u64(), v["depth"].as_u64()), (Some(7), Some(3), Some(2)));
+        assert_eq!(v["status"], "violations");
+        assert_eq!(failures(&v, "x"), vec![("invariant".into(), json!("A"), 1, 2, json!(2)), ("invariant".into(), json!("B"), 1, 2, json!(1))]);
+        assert!(v["violations"][1]["text"].as_str().unwrap().starts_with("Error: Invariant B is violated.\n"));
+
+        let bare = run::<trace_twoinv::Params>(false, 1, 1 << 10, args(true)).unwrap();
+        assert!(bare["violations"].as_array().unwrap().iter().all(|f| f["trace"].is_null() && f["text"].is_null()));
+        assert_eq!(bare["violations"][0]["states"], 1);
+    }
+
+    #[test]
+    fn deadlocks_are_counted_and_the_search_goes_on() {
+        // TLC -continue -deadlock on TraceDeadlock explores 13 distinct states to depth 7; TLC
+        // -continue with deadlock checking stops at the first of the two deadlocks
+        let v = run::<trace_deadlock::Params>(false, 3, 1 << 10, args(false)).unwrap();
+        assert_eq!((v["generated_all"].as_u64(), v["distinct"].as_u64(), v["depth"].as_u64()), (Some(15), Some(13), Some(7)));
+        let f = failures(&v, "owner");
+        assert_eq!(f.len(), 1);
+        assert_eq!((f[0].0.as_str(), &f[0].1, f[0].2, f[0].3), ("deadlock", &Value::Null, 2, 3));
+        assert_eq!(f[0].4, json!({"a": "P", "b": "Q"}));
+    }
+
+    #[test]
+    fn ranks_failures_for_the_exit_code() {
+        type P = trace_twoinv::Params;
+        let mut fs = vec![Failure::Deadlock, Failure::Overflow, Failure::Invariant(2 | P::INV_EVAL_ERROR), Failure::Invariant(2), Failure::Invariant(1 | P::INV_OVERFLOW), Failure::Invariant(1)];
+        fs.sort_by_key(|f| rank::<P>(*f));
+        assert_eq!(fs, vec![Failure::Invariant(1), Failure::Invariant(2), Failure::Invariant(2 | P::INV_EVAL_ERROR), Failure::Invariant(1 | P::INV_OVERFLOW), Failure::Overflow, Failure::Deadlock]);
+    }
+}
