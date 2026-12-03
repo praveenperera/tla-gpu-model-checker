@@ -3983,7 +3983,7 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
 }
 
 /// A JSON report without what may differ between two runs of the same check: timings, rates,
-/// the cache, the CPU backend, and the name the runner gives the model
+/// memory, the cache, the CPU backend, and the name the runner gives the model
 fn comparable(mut v: Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
@@ -3993,6 +3993,8 @@ fn comparable(mut v: Value) -> Value {
                         || k.ends_with("_s")
                         || k.ends_with("per_s")
                         || k == "peak_rss"
+                        // half the memory free when the run starts
+                        || k == "ram_budget"
                         || k == "timings"
                         || k == "cache"
                         || k == "cpu_backend")
@@ -4428,6 +4430,67 @@ fn zero_rustc_backends_cache_their_model() {
         stdout(&human).contains("on the CPU (2 threads) with the C model library"),
         "{}",
         stdout(&human)
+    );
+}
+
+/// The JIT takes the liveness pass's tables from the generated model, not from the cached
+/// description beside it: a description whose checks were dropped (edited, or written by
+/// another generator) stops the check instead of passing a property it never checked
+#[test]
+fn a_cached_description_cannot_drop_a_liveness_check() {
+    let cache = tempfile::tempdir().expect("temp dir");
+    let check = || {
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "specs/regress/LiveCounter.tla",
+                "specs/regress/LiveCounterStaysLow.cfg",
+                "--cpu",
+                "--cpu-backend",
+                "jit",
+                "--json",
+                "--cache-dir",
+            ])
+            .arg(cache.path())
+            .env("WARPSPEC_GEN", generator())
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec")
+    };
+    let first = check();
+    assert_eq!(first.status.code(), Some(13), "{}", stdout(&first));
+    // models/<key>/zero/<lowering>/model.json
+    let descs: Vec<PathBuf> = std::fs::read_dir(cache.path().join("models"))
+        .expect("the cache's models")
+        .filter_map(|m| std::fs::read_dir(m.ok()?.path().join("zero")).ok())
+        .flatten()
+        .filter_map(|l| Some(l.ok()?.path().join("model.json")))
+        .filter(|d| d.is_file())
+        .collect();
+    let mut edited = 0;
+    for desc in descs {
+        let text = std::fs::read_to_string(&desc).expect("read the description");
+        let mut d: Value = serde_json::from_str(&text).expect("a description");
+        let checks = &mut d["liveness"]["lowered"]["checks"];
+        assert!(
+            checks.as_array().is_some_and(|c| !c.is_empty()),
+            "StaysLow's check in {}: {d}",
+            desc.display()
+        );
+        *checks = Value::Array(Vec::new());
+        std::fs::write(&desc, d.to_string()).expect("edit the description");
+        edited += 1;
+    }
+    assert_eq!(edited, 1, "one cached description");
+    let second = check();
+    let v = json(&second);
+    assert_ne!(second.status.code(), Some(0), "{v}");
+    assert_ne!(v["result"], "ok", "{v}");
+    assert!(
+        v.to_string().contains("disagree"),
+        "says the tables disagree: {v}"
     );
 }
 

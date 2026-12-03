@@ -307,12 +307,25 @@ fn constant(types: &mut Types, c: &Const, out: &mut String) -> R<()> {
 }
 
 /// The initializer of a constant of type `t`, fully braced
+/// A fully braced zero initializer of `t`, which strict C99 takes where `{ 0 }` warns; an
+/// array's first element stands for the rest
+fn zero_init(t: &Ty) -> String {
+    match t {
+        Ty::Array(e, _) => format!("{{ {{ {} }} }}", zero_init(e)),
+        Ty::Tuple(ts) => {
+            let parts: Vec<String> = ts.iter().map(zero_init).collect();
+            format!("{{ {} }}", parts.join(", "))
+        }
+        Ty::Bool | Ty::Int(_) | Ty::Unit => "0".into(),
+    }
+}
+
 fn const_init(v: &ConstVal, t: &Ty) -> R<String> {
     Ok(match (v, t) {
         (ConstVal::Int(v), Ty::Int(i)) => lit(*i, *v)?,
         (ConstVal::Bool(b), Ty::Bool) => b.to_string(),
         // the stand-in element of an empty array is never read
-        (ConstVal::Array(vs), Ty::Array(..)) if vs.is_empty() => "{ 0 }".into(),
+        (ConstVal::Array(vs), Ty::Array(..)) if vs.is_empty() => zero_init(t),
         (ConstVal::Array(vs), Ty::Array(e, n)) if vs.len() as u64 == *n => {
             let parts = vs.iter().map(|v| const_init(v, e)).collect::<R<Vec<_>>>()?;
             format!("{{ {{ {} }} }}", parts.join(", "))
@@ -1097,6 +1110,10 @@ impl<'a> FnEmitter<'a> {
             }
             ExprKind::Array(parts) => {
                 let t = self.t.name(&e.ty)?;
+                if parts.is_empty() {
+                    // C has no empty initializer; the stand-in element is never read
+                    return Ok(format!("(({t}){})", zero_init(&e.ty)));
+                }
                 let cs = self.operands(&parts.iter().collect::<Vec<_>>())?;
                 format!("(({t}){{{{{}}}}})", cs.join(", "))
             }

@@ -80,7 +80,7 @@ typedef struct {
 typedef struct {
     size_t n_state_atoms;
     size_t n_step_atoms;
-    const ws_str *atom_names; /* state atoms, then step atoms */
+    const ws_str *atom_names; /* exactly n_state_atoms + n_step_atoms: state atoms, then step atoms */
     const ws_fairness *fairness;
     size_t n_fairness;
     const ws_property_atom *init;

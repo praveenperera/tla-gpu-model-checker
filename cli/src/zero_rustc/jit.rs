@@ -3,9 +3,10 @@
 //!
 //! The code is the generated Rust model lowered to warpspec-lir and compiled by
 //! warpspec-cranelift; the names, Init's states and the state decoder come from the
-//! description the generator wrote beside its C lowering ([`Description`]), as do the liveness
-//! pass's tables when the PROPERTIES need one, whose atoms `live_state` and `live_step`
-//! Cranelift compiles too. Every table and the compiled code are leaked: the process runs
+//! description the generator wrote beside its C lowering ([`Description`]). The liveness
+//! pass's tables, when the PROPERTIES need one, come from the generated model's `live` module
+//! with the atoms `live_state` and `live_step` Cranelift compiles, and the description's must
+//! match them. Every table and the compiled code are leaked: the process runs
 //! this one model until it exits
 
 use std::cell::RefCell;
@@ -82,7 +83,7 @@ fn leak_u32s(xs: &[u32]) -> U32Slice {
     }
 }
 
-/// The liveness pass's tables as the model ABI reads them, from the description's, leaked
+/// The liveness pass's tables as the model ABI reads them, leaked
 fn leak_liveness(l: &LiveMeta) -> &'static LivenessTables {
     let props = |ps: &[(String, u32)]| -> &'static [PropertyAtom] {
         Vec::leak(
@@ -147,20 +148,27 @@ fn leak_liveness(l: &LiveMeta) -> &'static LivenessTables {
     }))
 }
 
-/// The liveness atoms of `module`, compiled, checked against the pass `liveness` describes:
-/// `None` for a model without one, and an error, never a model without its checks, when the
-/// atoms do not compile or disagree with the description
-fn compile_live(module: &Module, liveness: Option<&Liveness>) -> Result<Option<LiveModel>> {
+/// The liveness atoms of `module`, compiled, with the pass's tables, both from the generated
+/// model itself: `None` for a model without a pass, and an error, never a model without its
+/// checks, when the atoms do not compile or the description's tables are not the model's
+fn compile_live(
+    module: &Module,
+    liveness: Option<&Liveness>,
+) -> Result<Option<(LiveModel, LiveMeta)>> {
     let live = LiveModel::compile(module)
         .map_err(|e| eyre!("compile the liveness atoms with Cranelift: {e}"))?;
-    match (liveness, &live, &module.live) {
-        (None, None, _) => Ok(None),
-        (Some(Liveness::Lowered(l)), Some(_), warpspec_lir::ir::Liveness::Lowered(m))
-            if u64::from(l.state_atoms) == m.state_atoms
-                && u64::from(l.step_atoms) == m.step_atoms =>
-        {
-            Ok(live)
-        }
+    let tables = match &module.live {
+        warpspec_lir::ir::Liveness::Lowered(l) => Some(
+            l.meta()
+                .map_err(|e| eyre!("the model's liveness atoms: {e}"))?,
+        ),
+        _ => None,
+    };
+    match (liveness, live, tables) {
+        (None, None, None) => Ok(None),
+        // the description is only a cross-check: a cached one edited or from another
+        // generator must not drop or change a check the model has
+        (Some(Liveness::Lowered(d)), Some(live), Some(t)) if *d == t => Ok(Some((live, t))),
         (Some(Liveness::Unsupported(why)), ..) => {
             Err(eyre!("the model's liveness atoms did not lower: {why}"))
         }
@@ -180,11 +188,11 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
     let compiled = CompiledModel::compile(&module)
         .map_err(|e| eyre!("compile the model with Cranelift: {e}"))?;
     let meta = &desc.meta;
-    let live = compile_live(&module, meta.liveness.as_ref())?;
-    let liveness: *const LivenessTables = match &meta.liveness {
-        Some(Liveness::Lowered(l)) => leak_liveness(l),
-        _ => std::ptr::null(),
-    };
+    let (live, liveness): (Option<LiveModel>, *const LivenessTables) =
+        match compile_live(&module, meta.liveness.as_ref())? {
+            Some((live, tables)) => (Some(live), leak_liveness(&tables)),
+            None => (None, std::ptr::null()),
+        };
     if compiled.words() != meta.words {
         return Err(eyre!(
             "the model has {}-word states and its description {}",

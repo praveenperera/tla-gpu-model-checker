@@ -276,7 +276,11 @@ pub fn lower_library(src: &str, name: &str, layout: &Layout) -> Result<Lowered, 
     // runner, whose own `live` module runs it
     let live = match &meta.liveness {
         None => None,
-        Some(Liveness::Lowered(l)) => Some(l),
+        // the table carries the atom names without a length, so it must hold every one
+        Some(Liveness::Lowered(l)) => match l.check() {
+            Ok(()) => Some(l),
+            Err(e) => return Err(refuse(format!("the liveness tables are inconsistent: {e}"))),
+        },
         Some(Liveness::Unsupported(why)) => {
             return Err(Blocker::new(
                 Kind::Liveness,

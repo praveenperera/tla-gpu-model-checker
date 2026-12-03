@@ -111,14 +111,10 @@ pub fn lower_model(src: &str, name: &str, dialect: Dialect) -> Result<Lowered, B
             unsupported(LiveOff::Symmetry)
         }
         // the tables serialize as the host reads them
-        ir::Liveness::Lowered(l) => {
-            match serde_json::to_value(l).and_then(serde_json::from_value::<meta::LiveMeta>) {
-                Ok(l) => (None, Some(meta::Liveness::Lowered(l))),
-                Err(e) => unsupported(LiveOff::Atoms(format!(
-                    "the liveness tables do not parse: {e}"
-                ))),
-            }
-        }
+        ir::Liveness::Lowered(l) => match l.meta() {
+            Ok(l) => (None, Some(meta::Liveness::Lowered(l))),
+            Err(e) => unsupported(LiveOff::Atoms(e)),
+        },
     };
     Ok(Lowered {
         code,
