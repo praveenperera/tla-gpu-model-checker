@@ -3366,6 +3366,57 @@ fn unchanged_inputs_skip_the_generator_and_a_module_edit_reruns_it() {
     assert_eq!(check_with(&lib_arg), (true, 5));
 }
 
+#[test]
+fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let write = |name: &str, text: &str| {
+        std::fs::write(dir.path().join(name), text).expect("write spec file");
+    };
+    write(
+        "Effects.tla",
+        "---- MODULE Effects ----\nEXTENDS Naturals, TLC, Json\nVARIABLE x\n\
+         ASSUME PrintT(<<\"seed\", TLCGet(\"config\").seed>>)\n\
+         ASSUME JsonSerialize(\"out.json\", <<1, 2>>)\n\
+         ASSUME JsonDeserialize(\"out.json\") = <<1, 2>>\n\
+         Init == x = 0\nNext == x' = (x + 1) % 4\n\
+         Inv == x < 3 \\/ JsonSerialize(\"late.json\", <<x>>)\n====\n",
+    );
+    write("Effects.cfg", "INIT Init\nNEXT Next\nINVARIANT Inv\n");
+    let spec = dir.path().join("Effects.tla");
+    // file names resolve against the directory warpspec runs in, as against TLC's
+    let check = || {
+        let out = warpspec(&[
+            "check",
+            spec.to_str().expect("utf-8 path"),
+            "--cpu",
+            "--json",
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+
+    for _ in 0..2 {
+        let (code, v) = check();
+        // the generation prints and writes, so it is never served from the cache
+        assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["<<\"seed\", \"0\">>"]),
+            "{v}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("out.json")).expect("out.json"),
+            "[1,2]"
+        );
+        // the invariant's write is reached at x = 3 and stops the search there
+        assert_eq!(code, Some(76), "{v}");
+        assert_eq!(v["result"], "error", "{v}");
+        assert!(!dir.path().join("late.json").exists());
+    }
+}
+
 // shell-script stand-ins for the tools
 #[cfg(unix)]
 #[test]

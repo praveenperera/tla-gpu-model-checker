@@ -1436,6 +1436,18 @@
           "result": "safety failure: Inv2"
         }
       ]
+    },
+    {
+      "path": "specs/regress/JavaBuiltins.tla",
+      "models": [
+        {
+          "path": "specs/regress/JavaBuiltins.cfg",
+          "result": "success",
+          "distinctStates": 6,
+          "totalStates": 55,
+          "stateDepth": 3
+        }
+      ]
     }
   ]
 }

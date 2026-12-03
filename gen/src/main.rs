@@ -13,6 +13,7 @@
 mod act;
 mod bundled;
 mod cfg;
+mod const_eval;
 mod cv;
 mod emit;
 mod gpu;
@@ -73,6 +74,19 @@ struct Args {
     /// --emit-cuda or --emit-c, what that lowering refused; an empty list when nothing does
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
+    /// The seed `RandomElement` draws from when it is evaluated on constants, which
+    /// `TLCGet("config").seed` reports; the same seed draws the same values
+    #[arg(long, default_value_t = 0)]
+    seed: u64,
+    /// The directory relative file names given to IOUtils, Json and CSV operators resolve
+    /// against, TLC's working directory; the generator's own by default
+    #[arg(long)]
+    io_dir: Option<PathBuf>,
+    /// Evaluate the constants without writing the files their CSV and Json operators write
+    /// or printing what they print, for a second run over inputs a first run already did
+    /// that for
+    #[arg(long)]
+    no_effects: bool,
 }
 
 /// Modules TLC builds in, which are never read from source here
@@ -787,7 +801,13 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module], strict: bool) -> Result
     let mut notes = Vec::new();
     for (i, a) in modules.iter().flat_map(|m| &m.assumes).enumerate() {
         let mut cx = Cx::default();
-        let why = match g.ev(&mut cx, &None, a) {
+        // TLC evaluates an ASSUME once, before any state, so what it prints, draws or sets
+        // through TLC's Java operators stands
+        let name = format!("ASSUME {}", i + 1);
+        g.builtins.enter(const_eval::FrameKind::Assume, &name);
+        let v = g.ev(&mut cx, &None, a);
+        g.builtins.leave(true, &name).map_err(|m| eyre!(m))?;
+        let why = match v {
             // a check raised while staging is an error TLC would report if it were reached
             Ok(_) if !cx.checks.is_empty() => "it raises runtime checks".to_string(),
             Ok(V::C(CV::Bool(true))) => continue,
@@ -865,6 +885,8 @@ pub struct Report {
     pub cfg: String,
     pub notes: Vec<String>,
     pub types: Vec<String>,
+    /// What evaluating the constants printed, wrote and read (`const_eval`)
+    pub io: const_eval::Io,
 }
 
 /// One unrolled action instance
@@ -1309,6 +1331,11 @@ fn compile_staged(
         cont: Default::default(),
         cdot,
         bits: Default::default(),
+        builtins: const_eval::Builtins::new(const_eval::Config {
+            seed: args.seed,
+            deadlock: cfg.check_deadlock,
+            io_dir: args.io_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
+        }),
     };
     let e = |s: String| eyre!(s);
     let no_behavior = cfg.spec.is_none() && cfg.init.is_none() && cfg.next.is_none();
@@ -1903,11 +1930,13 @@ fn compile_staged(
         canon,
         live,
     };
+    notes.extend(g.builtins.take_notes());
     let report = Report {
         spec: args.spec.display().to_string(),
         cfg: args.cfg.display().to_string(),
         notes,
         types: type_lines,
+        io: g.builtins.take_io(),
     };
     Ok((model, report))
 }
@@ -2050,7 +2079,19 @@ fn main() -> Result<()> {
             "--gpu-eligibility lists one backend's blockers; pass one of --emit-msl, --emit-cuda and --emit-c"
         );
     }
-    let (model, report) = generate(&args)?;
+    let (model, report) = generate(&args).map_err(|e| {
+        // a refusal of an operator TLC evaluates for each state says where the spec calls it
+        let msg = format!("{e}");
+        match const_eval::refused_call(&msg).and_then(|op| locate::call_site(&args.spec, &op)) {
+            Some(at) => eyre!("{msg} (at {at})"),
+            None => e,
+        }
+    })?;
+    // TLC prints and writes these before its search, once, so only the final round of
+    // `generate` does
+    if !args.no_effects {
+        report.io.apply().map_err(|m| eyre!(m))?;
+    }
     let src = emit::file(&model, &report);
     // past this size rustc takes many minutes or more; the usual cause is a set operation
     // over a runtime set that the prototype unrolls instead of lowering to a loop
@@ -2179,6 +2220,15 @@ fn main() -> Result<()> {
     );
     for n in &report.notes {
         eprintln!("note: {n}");
+    }
+    // after the summary line, which tools read first
+    if !args.no_effects {
+        for line in &report.io.printed {
+            eprintln!("print: {line}");
+        }
+    }
+    for e in &report.io.effects {
+        eprintln!("effects: {e}");
     }
     Ok(())
 }
@@ -2754,11 +2804,12 @@ mod tests {
                 behavior,
                 "IOUtils!IOExec",
             ),
+            // on constants SetToSeq is computed; on a runtime set the Java's order is not
             (
                 "settoseq",
                 &[(
                     "Main",
-                    "EXTENDS Naturals, SequencesExt\nVARIABLE x\nInit == x = SetToSeq({1, 2})\nNext == x' = x\nInv == TRUE",
+                    "EXTENDS Naturals, SequencesExt\nVARIABLE x, y\nInit == x = 0 /\\ y = <<0>>\nNext == x' = 1 - x /\\ y' = SetToSeq({x})\nInv == TRUE",
                 )],
                 behavior,
                 "SequencesExt!SetToSeq",
@@ -2795,6 +2846,116 @@ mod tests {
                 "{case}: {err}"
             );
         }
+    }
+
+    /// What TLC's Java computes for each state is refused naming the operator and where the
+    /// spec calls it; a file write for a state stops the run where it is reached instead, so
+    /// a model that never reaches it still generates
+    #[test]
+    fn java_operators_for_each_state_are_refused_or_stop_the_run() {
+        let behavior = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let cases: &[Case] = &[
+            (
+                "level",
+                &[(
+                    "Main",
+                    "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == TLCGet(\"level\") < 9",
+                )],
+                behavior,
+                "TLCGet(\"level\") needs",
+            ),
+            (
+                "register",
+                &[(
+                    "Main",
+                    "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x /\\ TLCSet(1, x)\nInv == TRUE",
+                )],
+                behavior,
+                "TLCSet needs",
+            ),
+            // TLC draws again for each state, so the generator draws only for a constant
+            (
+                "draw",
+                &[(
+                    "Main",
+                    "EXTENDS Naturals, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = RandomElement({0, 1})\nInv == TRUE",
+                )],
+                behavior,
+                "RandomElement needs",
+            ),
+            (
+                "draw-state",
+                &[(
+                    "Main",
+                    "EXTENDS Naturals, TLC\nVARIABLE x\nPick == IF x = 0 THEN RandomElement({0, 1}) ELSE 1\nInit == x = 0\nNext == x' = Pick\nInv == TRUE",
+                )],
+                behavior,
+                "each time TLC evaluates Pick",
+            ),
+        ];
+        for (case, files, cfg, want) in cases {
+            let err = compile_main(case, files, cfg)
+                .err()
+                .unwrap_or_else(|| panic!("{case} must be refused"));
+            let err = format!("{err:?}");
+            assert!(
+                err.contains(want) && err.contains(crate::const_eval::PER_STATE),
+                "{case}: {err}"
+            );
+        }
+        // a constant drawn once, as TLC draws it, generates, as does an export the
+        // invariant reaches only if Inv fails, which stops the run there
+        let report = compile_report(
+            "ok",
+            &[(
+                "Main",
+                "EXTENDS Naturals, TLC, Json\nVARIABLE x\nStart == RandomElement({0, 1})\nInit == x = Start\nNext == x' = 1 - x\nInv == x \\in {0, 1} \\/ (JsonSerialize(\"t.json\", <<x>>) /\\ TLCSet(\"exit\", TRUE))",
+            )],
+            behavior,
+        )
+        .expect("generates");
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.starts_with("Json!JsonSerialize for a state stops the run")),
+            "{:?}",
+            report.notes
+        );
+        assert!(report.io.writes.is_empty(), "{:?}", report.io.writes);
+    }
+
+    /// Json and CSV calls in the ASSUMEs read and write files once, after the last round of
+    /// widening, and report it so a cached generation never stands in for them
+    #[test]
+    fn assume_file_operators_write_once_and_read_their_writes() {
+        let dir = std::env::temp_dir().join(format!("tla-gpu-gen-io-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let data = dir.join("in.json");
+        std::fs::write(&data, "{\"n\": 2, \"xs\": [1, 2]}").unwrap();
+        let out = dir.join("out.json");
+        let csv = dir.join("out.csv");
+        let spec = format!(
+            "EXTENDS Naturals, Json, CSV\nVARIABLE x\nIn == JsonDeserialize({:?})\nASSUME In = [n |-> 2, xs |-> <<1, 2>>]\nASSUME JsonSerialize({:?}, <<In.n, In.xs>>) /\\ JsonDeserialize({:?}) = <<2, <<1, 2>>>>\nASSUME CSVWrite(\"%1$s#%2$s\", <<In.n, {{3}}>>, {:?})\nInit == x \\in 1 .. In.n\nNext == x' = x\nInv == TRUE",
+            data.display().to_string(),
+            out.display().to_string(),
+            out.display().to_string(),
+            csv.display().to_string()
+        );
+        let report = compile_report(
+            "io",
+            &[("Main", spec.as_str())],
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        )
+        .expect("generates");
+        // nothing is written until the generator applies the final round's writes
+        assert!(!out.exists() && !csv.exists());
+        report.io.apply().unwrap();
+        assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
+        assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
+        assert!(report.io.effects.iter().any(|e| e.starts_with("reads ")));
+        assert!(report.io.effects.iter().any(|e| e.starts_with("writes ")));
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     /// Each Main is one where the generator's single namespace, or a check it skipped, would

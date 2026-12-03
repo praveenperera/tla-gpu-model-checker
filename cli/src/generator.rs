@@ -18,6 +18,10 @@ pub struct GenFlags {
     pub libs: Vec<PathBuf>,
     pub int_bits: Option<u32>,
     pub skip_liveness: bool,
+    /// Evaluate the constants without writing the files their CSV and Json operators write
+    /// or printing what they print (`--no-effects`), for a second generator run over inputs
+    /// a first run already did that for; not part of the input key, as the model is the same
+    pub no_effects: bool,
 }
 
 /// A model the generator wrote, recorded in the cache under its inputs' key so that a check
@@ -43,6 +47,15 @@ pub struct Generated {
     /// may lower the same Rust model differently
     #[serde(default)]
     pub lowered: Option<String>,
+    /// What the ASSUMEs and constant definitions printed through TLC's Print and PrintT, as
+    /// TLC prints them before its search
+    #[serde(default)]
+    pub prints: Vec<String>,
+    /// What evaluating the constants read or wrote outside the spec and cfg (`effects:`
+    /// lines), such as the environment or a file; a generation with any is never recorded,
+    /// since another run may read or write differently
+    #[serde(default)]
+    pub effects: Vec<String>,
     /// Time the generator took; zero for a recorded generation
     #[serde(skip)]
     pub seconds: f64,
@@ -121,6 +134,14 @@ pub fn generate(
     }
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
+    }
+    if flags.no_effects {
+        cmd.arg("--no-effects");
+    }
+    // TLC resolves the file names its IOUtils, Json and CSV operators take against its working
+    // directory, which for a check is the one warpspec runs in, not the spec's
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.arg("--io-dir").arg(cwd);
     }
     if let Some(g) = gpu {
         cmd.arg("--gpu-eligibility").arg(g);
@@ -202,6 +223,16 @@ pub fn generate(
             format!("read the generated model {}: {e}", out.display()),
         )
     })?;
+    let prints = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("print: "))
+        .map(str::to_string)
+        .collect();
+    let effects = text
+        .lines()
+        .filter_map(|l| l.strip_prefix("effects: "))
+        .map(str::to_string)
+        .collect();
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
         notes,
@@ -209,6 +240,8 @@ pub fn generate(
         summary,
         gpu_blockers,
         lowered,
+        prints,
+        effects,
         seconds,
     })
 }

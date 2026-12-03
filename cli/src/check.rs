@@ -339,7 +339,9 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     // the record only saves the next check the generator run, so failing to write it fails
     // nothing. Inputs that changed while the generator ran may not be what it read, so the
     // key must still match afterwards
-    if let (Some(k), false) = (&before, inputs_hit)
+    // a generation that read the environment or a file, printed or wrote one must run again
+    // on the next check, as TLC does all of that each time it starts
+    if let (Some(k), false, true) = (&before, inputs_hit, generated.effects.is_empty())
         && input_key().as_ref() == Some(k)
     {
         let _ = cache.record(&k.key, &generated);
@@ -362,6 +364,7 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
         }
         report.notes.push(n.clone());
     }
+    report.prints = generated.prints.clone();
     for a in &generated.unchecked_assumptions {
         if opts.progress {
             eprintln!("warpspec: note: {a}");
@@ -628,6 +631,11 @@ fn lower_for_cpu(
 ) -> Result<Generated, String> {
     let dir = files.lowering_dir();
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
+    // the first run already wrote and printed what the constants write and print
+    let flags = GenFlags {
+        no_effects: true,
+        ..opts.generator.clone()
+    };
     let g = generator::generate(
         gen_bin,
         &inputs.spec,
@@ -635,7 +643,7 @@ fn lower_for_cpu(
         &files.rust,
         Some(&dir.join("gpu.json")),
         Some((Dialect::C, &files.c)),
-        &opts.generator,
+        &flags,
         &tree.modules_dir(),
     )
     .map_err(|v| {
@@ -1066,6 +1074,8 @@ mod tests {
             summary: None,
             gpu_blockers,
             lowered: None,
+            prints: Vec::new(),
+            effects: Vec::new(),
             seconds: 0.0,
         }
     }
