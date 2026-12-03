@@ -4751,20 +4751,46 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
         "{ir}"
     );
 
-    // the runner compiles what the file holds: IR with no functions fails the check
+    // the cache hashes the IR with the lowering, so an edited file is regenerated, never run
+    std::fs::write(&lir, "not the IR").expect("write the IR");
+    let (code, v) = check();
+    assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
+    assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
+    std::fs::write(&lir, ir.to_string()).expect("restore the IR");
+
+    // the runner, given the files directly, compiles what the IR file holds, so IR with no
+    // functions fails; another build's IR, IR lowered from other generated Rust (the broken
+    // IR, which would fail if the JIT ran it), and a file that is not IR leave the JIT to
+    // lower the model
+    let model = model_dir.join("model.rs");
+    let files = tempfile::tempdir().expect("temp dir");
+    std::fs::copy(lowering.join("model.json"), files.path().join("model.json"))
+        .expect("copy the description");
+    let runner = |text: &str| {
+        std::fs::write(files.path().join("model.lir"), text).expect("write the IR");
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("__runner")
+            .arg("--model")
+            .arg(&model)
+            .arg("--description")
+            .arg(files.path().join("model.json"))
+            .args(["--", "gen-cpu-bfs", "--installed", "--threads", "1"])
+            .output()
+            .expect("run the runner");
+        (
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).into_owned()
+                + &String::from_utf8_lossy(&out.stderr),
+        )
+    };
+    let (code, out) = runner(&ir.to_string());
+    assert_eq!(code, Some(0), "{out}");
+    assert!(out.contains("\"distinct\":216"), "{out}");
     let mut empty = ir.clone();
     empty["funcs"] = Value::Array(Vec::new());
-    std::fs::write(&lir, empty.to_string()).expect("write the IR");
-    let (code, v) = check();
-    assert_eq!(code, Some(1), "{v}");
-    assert!(
-        v["error"]["message"].to_string().contains("successors"),
-        "{v}"
-    );
-
-    // another build's IR, IR lowered from other generated Rust (the broken IR above, so it
-    // would fail the check if the JIT ran it), and a file that is not IR leave the JIT to
-    // lower the model
+    let (code, out) = runner(&empty.to_string());
+    assert_eq!(code, Some(1), "{out}");
+    assert!(out.contains("successors"), "{out}");
     let mut other = ir.clone();
     other["format"] = Value::String("0000000000000000".into());
     let mut foreign = empty.clone();
@@ -4774,10 +4800,9 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
         foreign.to_string(),
         "not the IR".to_string(),
     ] {
-        std::fs::write(&lir, text).expect("write the IR");
-        let (code, v) = check();
-        assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
-        assert_eq!(v["cache"]["inputs_hit"], true, "{v}");
+        let (code, out) = runner(&text);
+        assert_eq!(code, Some(0), "{out}");
+        assert!(out.contains("\"distinct\":216"), "{out}");
     }
 }
 
