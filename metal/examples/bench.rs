@@ -1,6 +1,6 @@
 //! Times the Metal search of a checked-in model (model/gen/<name>.rs) through the generator's
 //! MSL lowering: `cargo run --release -p warpspec-metal --example bench -- <name> [slots_log2]
-//! [frontier] [group] [runs] [levels] [batch]`; prints one JSON line per run
+//! [frontier] [group] [runs] [levels] [batch] [max_slots_log2]`; prints one JSON line per run
 
 #[cfg(target_os = "macos")]
 #[path = "../../gen/src/emit_msl.rs"]
@@ -22,6 +22,8 @@ fn main() {
         group: arg(3, 256) as usize,
         levels: arg(5, 0) != 0,
         batch: arg(6, u64::from(bfs::BATCH)) as u32,
+        max_slots_log2: arg(7, arg(1, 27)) as u32,
+        grow_load: 0.5,
     };
     let runs = arg(4, 3);
     let path = Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../model/gen/{name}.rs"));
@@ -43,7 +45,7 @@ fn main() {
                 "stop": out.stop.map(|s| s.err), "search_s": out.seconds, "gpu_s": out.gpu_s,
                 "setup_s": out.setup_s, "compile_s": out.compile_s,
                 "slots_log2": opts.slots_log2, "frontier": opts.frontier, "group": opts.group,
-                "batch": opts.batch,
+                "batch": opts.batch, "final_slots_log2": out.slots_log2, "grows": out.grows,
             })
         );
     }

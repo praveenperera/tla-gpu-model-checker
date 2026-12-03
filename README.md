@@ -50,7 +50,7 @@ The depth of the complete state graph search is 61.
 |---|---|
 | `--cpu`, `--gpu` | Pick the driver (defaults to the GPU: Metal on macOS, elsewhere NVIDIA when an NVIDIA GPU and `cuda-oxide` are installed; CPU otherwise) |
 | `--threads N\|auto` | CPU threads (default: one per core) |
-| `--slots N`, `--compact BUCKETS` | Fingerprint table size (8 bytes/slot, `2^27` default) or compact table (~6 bytes/state); both take `2^k` |
+| `--slots N`, `--compact BUCKETS` | Fingerprint table size (8 bytes/slot, `2^27` default; on Metal it grows from `2^22` unless given) or compact table (~6 bytes/state); both take `2^k` |
 | `--lib DIR`, `--int-bits N`, `--skip-liveness` | Generator options |
 | `--no-trace`, `--trace-limit N` | Skip counterexample trace reconstruction, or cap the states a trace search keeps |
 | `--json` | Emit one JSON object on stdout |
@@ -60,7 +60,7 @@ The depth of the complete state graph search is 61.
 
 A GPU check needs an NVIDIA GPU, a CUDA 12.8+ driver, and `cuda-oxide` (`cargo xtask build install-oxide`). The first GPU run compiles the spec's kernels to PTX, which can take a few minutes for large models. To prebuild PTX on a machine without a GPU, run `WARPSPEC_ARCH=sm_120 warpspec check --gpu --build-only Spec.tla`.
 
-On macOS the GPU is Metal. The generator also lowers the model to MSL, which `warpspec` compiles in-process in well under a second, so a Metal check runs no `rustc` and needs no Xcode. Metal checks safety. Under the default backend choice, a model with liveness `PROPERTIES`, `--compact` or `--spill`, or a construct the MSL lowering does not cover, runs on the CPU instead, with a note saying why. `--gpu` refuses it. When Metal finds a violation, the CPU runner is built to reconstruct its counterexample trace (`--no-trace` skips that), and its verdict must match Metal's. With no `--slots` or `--frontier`, a table or frontier that fills restarts the search four times larger, up to the GPU's working set.
+On macOS the GPU is Metal. The generator also lowers the model to MSL, which `warpspec` compiles in-process in well under a second, so a Metal check runs no `rustc` and needs no Xcode. Metal checks safety. Under the default backend choice, a model with liveness `PROPERTIES`, `--compact` or `--spill`, or a construct the MSL lowering does not cover, runs on the CPU instead, with a note saying why. `--gpu` refuses it. When Metal finds a violation, the CPU runner is built to reconstruct its counterexample trace (`--no-trace` skips that), and its verdict must match Metal's. With no `--slots`, the fingerprint table starts at `2^22` slots and grows in place as it fills, up to the GPU's working set. With no `--frontier`, a frontier that fills restarts the search with buffers four times larger.
 
 ## Benchmarks
 

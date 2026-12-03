@@ -20,9 +20,11 @@ use crate::check::{CheckOptions, describe, note_to};
 use crate::outcome::{EvalError, Stop, StopKind, Verdict, parse_runner};
 use crate::report::Draft;
 
-/// The table and frontier a search starts with when the flags leave them out, the CUDA
-/// driver's defaults: 2^27 slots (1 GiB) and 2^24 states a frontier buffer
-const DEFAULT_SLOTS_LOG2: u32 = 27;
+/// The table a search starts with when `--slots` leaves it out: 2^22 slots (32 MiB), which
+/// grows whenever it is half full. A small model then never allocates or clears
+/// more than it needs
+const START_SLOTS_LOG2: u32 = 22;
+/// The CUDA driver's default frontier, 2^24 states a buffer
 const DEFAULT_FRONTIER: u64 = 1 << 24;
 /// Threads per threadgroup
 const GROUP: usize = 256;
@@ -84,13 +86,14 @@ pub struct Ran {
     pub compile_s: f64,
     /// Setup and search
     pub run_s: f64,
-    /// Retries with a larger table or frontier
+    /// Restarts with a larger frontier
     pub notes: Vec<String>,
 }
 
 /// Compiles `model` and, unless `compile_only`, searches it; `slots` and `frontier` as the
-/// flags give them. Without a flag the table or frontier starts at the CUDA default and grows
-/// fourfold when it fills, as far as Metal's working set allows, restarting the search
+/// flags give them. Without `--slots` the table starts small and grows in place as far as
+/// Metal's working set allows; without `--frontier` a frontier that fills restarts the
+/// search with fourfold buffers
 pub fn run(
     model: &Model,
     slots: Option<u64>,
@@ -116,7 +119,7 @@ pub fn run(
     let state_bytes = 8 * model.meta.words as u64;
     let init = model.init_states() as u64;
 
-    let mut k = match slots {
+    let fixed = match slots {
         // the table is a power of two; a count between two is rounded up
         Some(s) => {
             let k = s.next_power_of_two().trailing_zeros().max(MIN_SLOTS_LOG2);
@@ -125,19 +128,26 @@ pub fn run(
                     "--slots: the Metal table holds at most 2^{MAX_SLOTS_LOG2} slots"
                 )));
             }
-            k
+            Some(k)
         }
-        None => DEFAULT_SLOTS_LOG2,
+        None => None,
     };
     let mut cap = frontier.unwrap_or(DEFAULT_FRONTIER.max(init.next_power_of_two()));
+    // a growing table briefly holds the old table beside the new one, a quarter its size
     let fits = |k: u32, cap: u64| {
         let table = 8u64 << k;
         let buf = cap.saturating_mul(state_bytes);
+        let peak = if fixed.is_some() {
+            table
+        } else {
+            table + table / 4
+        };
         k <= MAX_SLOTS_LOG2
             && table <= gpu.max_buffer() as u64
             && buf <= gpu.max_buffer() as u64
-            && table.saturating_add(buf.saturating_mul(2)) <= gpu.working_set()
+            && peak.saturating_add(buf.saturating_mul(2)) <= gpu.working_set()
     };
+    let k = fixed.unwrap_or(START_SLOTS_LOG2);
     if !fits(k, cap) {
         return Err(Stop::new(
             StopKind::Capacity,
@@ -153,12 +163,21 @@ pub fn run(
     let mut compile_s = 0.0;
     let mut run_s = 0.0;
     loop {
+        let max_k = match fixed {
+            Some(k) => k,
+            None => (k..=MAX_SLOTS_LOG2)
+                .rev()
+                .find(|&m| fits(m, cap))
+                .unwrap_or(k),
+        };
         let opts = Options {
             slots_log2: k,
             frontier: cap,
             group: GROUP,
             levels,
             batch: bfs::BATCH,
+            max_slots_log2: max_k,
+            grow_load: 0.5,
         };
         let out = match bfs::run(model, &opts) {
             Ok(o) => o,
@@ -184,20 +203,16 @@ pub fn run(
         run_s += out.setup_s + out.seconds;
 
         if let Some(stop) = out.stop {
-            let grow_table = stop.err & ERR_TABLE_FULL != 0 && slots.is_none();
-            let grow_front = stop.err & ERR_FRONTIER_FULL != 0 && frontier.is_none();
-            let (nk, ncap) = (
-                if grow_table { k + 2 } else { k },
-                if grow_front { cap * 4 } else { cap },
-            );
-            // a fill the flags did not fix restarts the search larger
-            let only_fills = stop.err & !(ERR_TABLE_FULL | ERR_FRONTIER_FULL) == 0;
-            if only_fills && (grow_table || grow_front) && fits(nk, ncap) {
+            // a full frontier lost states the table holds, so only a restart redoes it; a
+            // table that also filled starts over small and grows again
+            let fills = ERR_FRONTIER_FULL | ERR_TABLE_FULL;
+            let grow_front =
+                stop.err & ERR_FRONTIER_FULL != 0 && stop.err & !fills == 0 && frontier.is_none();
+            if grow_front && fits(k, cap * 4) {
+                cap *= 4;
                 notes.push(format!(
-                    "the Metal search filled its {} and restarted with 2^{nk} table slots and {ncap}-state frontiers",
-                    if grow_table { "fingerprint table" } else { "frontier" },
+                    "the Metal search filled its frontier and restarted with {cap}-state frontiers"
                 ));
-                (k, cap) = (nk, ncap);
                 continue;
             }
             return Ok(Ran {
@@ -219,7 +234,8 @@ pub fn run(
             "depth": t.depth, "widest_level": t.widest, "seconds": out.seconds,
             "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
             "extra": {
-                "device": out.device, "slots": 1u64 << k, "frontier": cap,
+                "device": out.device, "slots": 1u64 << out.slots_log2, "frontier": cap,
+                "table_grows": out.grows,
                 "compile_s": out.compile_s, "setup_s": out.setup_s, "gpu_s": out.gpu_s,
                 "levels": out.per_level,
             },

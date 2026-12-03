@@ -26,13 +26,7 @@ fn lowered(name: &str) -> Model {
 
 fn check(name: &str, slots_log2: u32, frontier: u64, want: (u64, u64, u64)) {
     let model = lowered(name);
-    let opts = Options {
-        slots_log2,
-        frontier,
-        group: 256,
-        levels: false,
-        batch: bfs::BATCH,
-    };
+    let opts = Options::fixed(slots_log2, frontier);
     let out = bfs::run(&model, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
     eprintln!(
         "{name}: {:?} search {:.3} s gpu {:.3} s compile {:.3} s",
@@ -111,4 +105,32 @@ fn pc_a4_matches_tlc() {
 #[test]
 fn kvs_medium_matches_tlc() {
     check("kvs_medium", 26, 1 << 23, (17_220_672, 365_609_473, 22));
+}
+
+/// From a 2^18-slot table that may grow, ahead of a fill or (with the load trigger off)
+/// after one, the counts are the fixed table's
+#[test]
+fn growing_tables_keep_tlc_counts() {
+    for (name, want) in [
+        ("kvs_small", (3_409_605, 56_349_379, 23)),
+        ("lm_c8", (2_763_329, 10_216_216, 72)),
+    ] {
+        let model = lowered(name);
+        for grow_load in [0.5, 2.0] {
+            let opts = Options {
+                max_slots_log2: 26,
+                grow_load,
+                ..Options::fixed(18, 1 << 22)
+            };
+            let out = bfs::run(&model, &opts).unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            eprintln!("{name} grow_load {grow_load}: {:?}", out.grows);
+            assert_eq!(out.stop, None, "{name}");
+            assert_eq!(
+                (out.totals.distinct, out.totals.gen_all, out.totals.depth),
+                want,
+                "{name} grow_load {grow_load}"
+            );
+            assert!(!out.grows.is_empty(), "{name}");
+        }
+    }
 }

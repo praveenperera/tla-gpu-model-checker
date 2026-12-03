@@ -121,6 +121,11 @@ struct DevSink {
 
     void emit(thread const State& s) {
         gen_in += 1;
+        // a full table already stopped the level, and near full each probe walks the whole
+        // window
+        if ((err & ERR_TABLE_FULL) != 0) {
+            return;
+        }
         uint r = ws_insert(table, k, fingerprint(s));
         if (r == 2) {
             err |= ERR_TABLE_FULL;
@@ -199,11 +204,22 @@ kernel void ws_seed(
 }
 
 // the control words ws_step keeps between levels: the states in `cur`, whether the search
-// has stopped, and the depth and widest level so far
+// has stopped (1) or paused for the host to grow the table (2), the depth and widest level
+// so far, and the generated counters as they stood before the level `cur` holds
 constant uint CTL_N = 0;
 constant uint CTL_STOPPED = 1;
 constant uint CTL_DEPTH = 2;
 constant uint CTL_WIDEST = 3;
+constant uint CTL_SNAP = 4;
+constant uint STOP_DONE = 1;
+constant uint STOP_PAUSE = 2;
+
+/// ws_step's scalar arguments
+struct StepArgs {
+    ulong grow_at;  // pause once the table holds this many states
+    uint group;     // threads per threadgroup of ws_expand
+    uint pad;
+};
 
 /// Expands every state of `cur` (one BFS level, `ctl[CTL_N]` states) into `next`
 kernel void ws_expand(
@@ -217,7 +233,11 @@ kernel void ws_expand(
     uint tid [[thread_position_in_grid]])
 {
     DevSink sink = ws_sink(table, next, next_len, a);
-    if (tid < ctl[CTL_N]) {
+    // once the table or the frontier filled, the level's counts are dropped and it runs
+    // again or the search stops, so the rest of its states need not be expanded
+    uint full = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed)
+        & (ERR_TABLE_FULL | ERR_FRONTIER_FULL);
+    if (tid < ctl[CTL_N] && full == 0) {
         State s = ws_load(cur + ulong(tid) * WS_W);
         if (successors(s, sink) == 0 && CHECK_DEADLOCK) {
             sink.err |= ERR_DEADLOCK;
@@ -230,32 +250,88 @@ kernel void ws_expand(
 /// `cur`, unless an error or an empty level stopped the search, and writes the threadgroups
 /// the next ws_expand dispatches, 0 once stopped. The host's level loop, moved to the GPU so
 /// that one command buffer can hold many levels
+///
+/// A stop leaves `ctl[CTL_N]` and `next_len` as the last level left them, so that after a
+/// table that filled mid-level the host can grow it and run that level again. Past
+/// `grow_at` states the step still takes the next level but pauses before it, for the host
+/// to grow the table first
 kernel void ws_step(
     device atomic_uint* next_len [[buffer(0)]],
     device atomic_uint* stats [[buffer(1)]],
     device uint* ctl [[buffer(2)]],
     device uint* grid [[buffer(3)]],
-    constant uint& group [[buffer(4)]],
+    constant StepArgs& a [[buffer(4)]],
     uint tid [[thread_position_in_grid]])
 {
     if (tid != 0) {
         return;
     }
+    grid[1] = 1;
+    grid[2] = 1;
     uint n = atomic_load_explicit(next_len, memory_order_relaxed);
     uint err = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed);
     if (ctl[CTL_STOPPED] != 0 || err != 0 || n == 0) {
-        ctl[CTL_STOPPED] = 1;
-        ctl[CTL_N] = 0;
+        if (ctl[CTL_STOPPED] == 0) {
+            ctl[CTL_STOPPED] = STOP_DONE;
+        }
+        grid[0] = 0;
+        return;
+    }
+    ctl[CTL_N] = n;
+    ctl[CTL_DEPTH] += 1;
+    ctl[CTL_WIDEST] = max(ctl[CTL_WIDEST], n);
+    for (uint i = 0; i < 4; i++) {
+        ctl[CTL_SNAP + i] = atomic_load_explicit(stats + i, memory_order_relaxed);
+    }
+    atomic_store_explicit(next_len, 0u, memory_order_relaxed);
+    ulong added = ulong(atomic_load_explicit(stats + ST_ADDED, memory_order_relaxed))
+        | (ulong(atomic_load_explicit(stats + ST_ADDED + 1, memory_order_relaxed)) << 32);
+    if (added >= a.grow_at) {
+        ctl[CTL_STOPPED] = STOP_PAUSE;
         grid[0] = 0;
     } else {
-        ctl[CTL_N] = n;
-        ctl[CTL_DEPTH] += 1;
-        ctl[CTL_WIDEST] = max(ctl[CTL_WIDEST], n);
-        grid[0] = (n + group - 1) / group;
+        grid[0] = (n + a.group - 1) / a.group;
     }
-    grid[1] = 1;
-    grid[2] = 1;
-    atomic_store_explicit(next_len, 0u, memory_order_relaxed);
+}
+
+/// Moves every fingerprint of the `old_k` table `old` into the `k` table `t`. A slot's
+/// words and index give back its whole fingerprint: `hi` encodes the distance from the
+/// key's home slot, whose index is the key's top `old_k` bits. Counts the keys moved in
+/// `moved` and sets bit 0 of `bad` when one cannot be placed or was already there
+kernel void ws_rehash(
+    device const uint* old [[buffer(0)]],
+    device atomic_uint* t [[buffer(1)]],
+    device atomic_uint* moved [[buffer(2)]],
+    device atomic_uint* bad [[buffer(3)]],
+    constant uint2& ks [[buffer(4)]],
+    uint gid [[thread_position_in_grid]])
+{
+    uint old_k = ks.x;
+    uint k = ks.y;
+    ulong i = ulong(gid);
+    uint add = 0;
+    if (i < (1ul << old_k)) {
+        uint hi = old[2 * i];
+        uint lo = old[2 * i + 1];
+        if (hi != 0) {
+            uint sh = 32u - old_k;
+            uint enc = (hi & 0x7fffffffu) - 1u;
+            uint d = (MAX_PROBE - 1u) - (enc >> sh);
+            ulong home = (i - ulong(d)) & ((1ul << old_k) - 1ul);
+            uint hi32 = uint(home << sh) | (enc & ((1u << sh) - 1u));
+            uint lo32 = ((lo & 0x7fffffffu) << 1) | (hi >> 31);
+            ulong fp = (ulong(hi32) << 32) | ulong(lo32);
+            if (ws_insert(t, k, fp) == 1) {
+                add = 1;
+            } else {
+                atomic_fetch_or_explicit(bad, 1u, memory_order_relaxed);
+            }
+        }
+    }
+    uint c = simd_sum(add);
+    if (simd_is_first() && c != 0) {
+        atomic_fetch_add_explicit(moved, c, memory_order_relaxed);
+    }
 }
 
 /// Clears `n` 16-byte blocks: the table is cleared on the GPU, which is faster than the host
