@@ -1,48 +1,97 @@
 //! What the validator needs from the spec itself, read with `warpspec-syntax` rather than by
 //! pattern-matching its text: the variables every state must give, the operators an action
-//! name can call, the state predicate `P` of each `[]P` PROPERTY, which TLC checks as an
-//! invariant, and a copy of the root module that the wrapper modules build on
+//! name can call, the clauses TLC checks at each state or step for every PROPERTY, and a copy
+//! of the root module that the wrapper modules build on
 //!
-//! The wrapper copies the root module under its own name, with `TLC` added to its EXTENDS,
-//! rather than extending it, so the root's `LOCAL` definitions stay in scope and a `[]P`
-//! predicate that uses one means in the wrapper what it means in the spec
+//! The wrapper copies the root module under its own name rather than extending it, so the
+//! root's `LOCAL` definitions stay in scope and a clause that uses one means in the wrapper
+//! what it means in the spec. It reaches TLC's operators through the spec when the spec has
+//! them in scope, and otherwise through a named instance, so it never adds a definition that
+//! could clash with one of the spec's
+//!
+//! TLC splits a PROPERTY into clauses as `SpecProcessor.processConfigProps` does: through
+//! conjunctions, `LET`, definitions without parameters and calls of ones with parameters,
+//! into `[]P` with `P` a state predicate (checked at each state, as an invariant),
+//! `[][A]_v` (checked on each step), state predicates (checked at the initial states) and
+//! temporal formulas (checked only on whole behaviors). Where TLC would split further than
+//! the validator can follow, the split fails rather than leaving a clause unchecked
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fs;
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::{Path, PathBuf};
 
-use warpspec_syntax::ast::{DefKind, Expr, ExprKind, Module, Unit};
-use warpspec_syntax::resolved::Level;
+use warpspec_syntax::ast::{DefKind, Expr, ExprKind, LetItem, Module, OpOrExpr, PathKind, Unit};
+use warpspec_syntax::resolved::{DefRef, Level, ModuleRef};
 use warpspec_syntax::{Checked, Library, Range, check_file};
+
+use super::cfg::TlcCfg;
 
 /// The module a level probe writes beside the TLC runs
 const PROBE: &str = "_TV_Probe";
-/// How many `A == B` aliases a PROPERTY is followed through
-const MAX_ALIASES: usize = 16;
+/// How many definitions deep a PROPERTY is followed
+const MAX_DEPTH: usize = 32;
+/// The named instance of TLC a wrapper uses when the spec does not have TLC in scope
+const TLC_INSTANCE: &str = "_TV_TLC";
+
+/// How TLC checks a clause of a PROPERTY
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ClauseKind {
+    /// `[]P` with `P` a state predicate: `P` at each state, after every INVARIANT
+    Invariant,
+    /// `[][A]_v`: `[A]_v` on each step; the clause's text is `A`
+    Action {
+        /// The subscript `v`
+        sub: String,
+    },
+    /// A state predicate: at each initial state
+    Init,
+}
+
+/// A clause TLC checks at each state, step or initial state for a PROPERTY
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Clause {
+    /// The config PROPERTY it comes from
+    pub property: String,
+    /// The name TLC reports it by: the last operator TLC entered to reach it
+    pub name: String,
+    pub kind: ClauseKind,
+    /// The formula as wrapper text: the source copied with its columns, inside `LET`s that
+    /// bind the parameters and `LET` definitions around it
+    pub text: String,
+}
+
+impl Clause {
+    /// Whether a report naming `name` can mean this clause: TLC names it by the operator it
+    /// sits in, a report may name the PROPERTY
+    pub fn answers_to(&self, name: &str) -> bool {
+        self.name == name || self.property == name
+    }
+}
 
 /// The root module's text around its name, to copy it under another one
 #[derive(Clone, Debug, Default)]
 struct RootCopy {
     /// From the opening dashes up to the module's name
     head: String,
-    /// From after the name up to the closing `====`, with `TLC` extended
+    /// From after the name up to the closing `====`
     tail: String,
+    /// What the copy adds to reach TLC's operators, when the spec does not have them
+    tlc: String,
 }
 
-/// The spec's variables, operators, boxed state predicates and root module
-#[derive(Clone, Debug, Default)]
+/// The spec's variables, operators, PROPERTY clauses and root module
+#[derive(Clone, Debug)]
 pub struct SpecInfo {
     /// Every variable in scope of the root module
     pub variables: BTreeSet<String>,
     /// Each operator in scope with its arity
-    pub arities: BTreeMap<String, usize>,
-    /// For each PROPERTY that is `[]e` (directly or through aliases) with `e` a state
-    /// predicate, the text of `e`
-    pub boxes: BTreeMap<String, String>,
-    /// Each PROPERTY that is `[]e` but whose `e` cannot be written in the root module,
-    /// such as one using a `LOCAL` definition of a module the root extends, with the reason
-    pub opaque: BTreeMap<String, String>,
+    pub arities: std::collections::BTreeMap<String, usize>,
+    /// The clauses of every PROPERTY in config order, temporal ones left out, or why a
+    /// PROPERTY cannot be split as TLC splits it
+    pub clauses: Result<Vec<Clause>, String>,
+    /// How the wrapper calls TLC's `TLCGet`
+    pub tlc_get: &'static str,
     root: RootCopy,
 }
 
@@ -73,29 +122,10 @@ fn find_module<'a>(module: &'a Module, name: &str) -> Option<&'a Module> {
     })
 }
 
-/// The body of the parameterless definition `name` in `module`
-fn body<'a>(module: &'a Module, name: &str) -> Option<&'a Expr> {
-    module.units.iter().find_map(|unit| match unit {
-        Unit::Def(def) if &*def.name.name == name => match &def.kind {
-            DefKind::Op { params, body } if params.is_empty() => Some(body),
-            _ => None,
-        },
-        _ => None,
-    })
-}
-
 fn unparen(expr: &Expr) -> &Expr {
     match &expr.kind {
         ExprKind::Paren(inner) => unparen(inner),
         _ => expr,
-    }
-}
-
-/// `e` when `expr` is `[]e`, through parentheses
-fn boxed(expr: &Expr) -> Option<&Expr> {
-    match &unparen(expr).kind {
-        ExprKind::Prefix(op, inner) if &*op.name == "[]" => Some(inner),
-        _ => None,
     }
 }
 
@@ -136,51 +166,394 @@ fn offsets(text: &str, range: Range) -> Option<(usize, usize)> {
     ))
 }
 
-/// The source text `range` covers
-fn slice(text: &str, range: Range) -> Option<String> {
+/// The source text `range` covers, on a line of its own at its own columns, so a bulleted
+/// `/\` list in it keeps its alignment wherever the copy goes
+fn placed(text: &str, range: Range) -> Option<String> {
     let (from, to) = offsets(text, range)?;
-    text.get(from..to).map(str::to_string)
+    let line_start = text[..from].rfind('\n').map_or(0, |i| i + 1);
+    let pad: String = text[line_start..from]
+        .chars()
+        .map(|c| {
+            if c == '\t' {
+                "\t".to_string()
+            } else {
+                " ".repeat(c.len_utf16())
+            }
+        })
+        .collect();
+    Some(format!("\n{pad}{}", text.get(from..to)?))
 }
 
-/// Splits the root module's text at its name, dropping the closing `====` and adding `TLC`
-/// to its EXTENDS
+/// Splits the root module's text at its name, dropping the closing `====`
 fn root_copy(text: &str, module: &Module) -> Option<RootCopy> {
     let (start, end) = offsets(text, module.range)?;
     let (name_from, name_to) = offsets(text, module.name.range)?;
     let body_end = start + text.get(start..end)?.trim_end_matches('=').len();
-    let has_tlc = module.extends.iter().any(|e| &*e.name == "TLC");
-    let (insert_at, insert) = match module.extends.last() {
-        _ if has_tlc => (name_to, String::new()),
-        Some(last) => (offsets(text, last.range)?.1, ", TLC".to_string()),
-        // after the line that names the module
-        None => (
-            name_to + text.get(name_to..)?.find('\n')?,
-            "\nEXTENDS TLC".to_string(),
-        ),
-    };
-    let mut tail = String::new();
-    tail.push_str(text.get(name_to..insert_at)?);
-    tail.push_str(&insert);
-    tail.push_str(text.get(insert_at..body_end)?);
     Some(RootCopy {
         head: text.get(start..name_from)?.to_string(),
-        tail,
+        tail: text.get(name_to..body_end)?.to_string(),
+        tlc: String::new(),
     })
 }
 
-impl SpecInfo {
-    /// The root module's text renamed `name`, with `TLC` extended and without its closing
-    /// `====`, for a module that adds definitions to the spec
-    pub fn module_head(&self, name: &str) -> String {
-        format!("{}{name}{}\n", self.root.head, self.root.tail)
+/// Where an expression's text comes from and what `LET`s it sits in
+#[derive(Clone)]
+struct Scope<'t> {
+    /// The source file's text
+    text: &'t str,
+    /// `LET` definition lists around it, outermost first, as wrapper text
+    frames: Vec<String>,
+    /// Names those `LET`s bind
+    bound: BTreeSet<String>,
+}
+
+impl<'t> Scope<'t> {
+    fn top(text: &'t str) -> Self {
+        Self {
+            text,
+            frames: Vec::new(),
+            bound: BTreeSet::new(),
+        }
     }
 
-    /// Reads `spec` with `library` after its own directory; `properties` are the config's,
-    /// and `work` holds the probe modules that tell which `[]e` bodies are state predicates
+    /// The text at `range` inside this scope's `LET`s
+    fn wrap(&self, range: Range) -> Result<String, String> {
+        let body = placed(self.text, range).ok_or("cannot locate a formula's text")?;
+        Ok(self
+            .frames
+            .iter()
+            .rev()
+            .fold(body, |acc, frame| format!("LET{frame}\nIN ({acc})")))
+    }
+}
+
+/// A clause found before its level is known
+enum Pending {
+    /// `[]e`: an invariant when `e` is a state predicate, else temporal
+    Boxed(String),
+    /// `[][A]_v`
+    Action(String, String),
+    /// A formula TLC does not split: initial when a state predicate, else temporal;
+    /// `strict` when TLC would split it further than the validator follows
+    Leaf { text: String, strict: bool },
+}
+
+/// Walks PROPERTY formulas as TLC splits them
+struct Splitter<'a> {
+    checked: &'a Checked,
+    root: ModuleRef<'a>,
+    cfg: &'a TlcCfg,
+    property: String,
+    found: Vec<(String, String, Pending)>,
+}
+
+impl<'a> Splitter<'a> {
+    fn push(&mut self, name: &str, pending: Pending) {
+        self.found
+            .push((self.property.clone(), name.to_string(), pending));
+    }
+
+    /// The definition TLC uses for `name`, after the config's `<-` replacements
+    fn replaced(&self, name: &str) -> Result<String, String> {
+        let mut current = name.to_string();
+        for _ in 0..MAX_DEPTH {
+            let home = self
+                .root
+                .definition(&current)
+                .and_then(|d| d.defined_in())
+                .map(|m| m.name().to_string());
+            let Some(r) = self.cfg.replacements.iter().find(|r| {
+                r.name == current && (r.module.is_none() || r.module.as_ref() == home.as_ref())
+            }) else {
+                return Ok(current);
+            };
+            current = r.by.clone();
+        }
+        Err(format!("the config replaces {name} in a cycle"))
+    }
+
+    /// The source text and body of the definition `name` in scope of the root
+    fn definition(
+        &self,
+        name: &str,
+    ) -> Option<(&'a str, &'a [warpspec_syntax::ast::Decl], &'a Expr)> {
+        self.body_of(self.root.definition(name)?)
+    }
+
+    /// The source text and body of a definition that is its own source
+    fn body_of(
+        &self,
+        def: DefRef<'a>,
+    ) -> Option<(&'a str, &'a [warpspec_syntax::ast::Decl], &'a Expr)> {
+        let home = def.defined_in()?;
+        let name = def.name();
+        self.checked.sources().iter().find_map(|file| {
+            let module = find_module(&file.module, home.name())?;
+            module.units.iter().find_map(|unit| match unit {
+                Unit::Def(def) if &*def.name.name == name => match &def.kind {
+                    DefKind::Op { params, body } => Some((&*file.text, params.as_slice(), body)),
+                    _ => None,
+                },
+                _ => None,
+            })
+        })
+    }
+
+    fn walk<'t>(
+        &mut self,
+        expr: &Expr,
+        scope: &Scope<'t>,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("{name} nests definitions too deep to follow"));
+        }
+        match &expr.kind {
+            ExprKind::Paren(inner) => self.walk(inner, scope, name, depth),
+            ExprKind::Conj(items) => items
+                .iter()
+                .try_for_each(|item| self.walk(item, scope, name, depth)),
+            ExprKind::Infix(op, a, b) if matches!(&*op.name, "/\\" | "\\land") => {
+                self.walk(a, scope, name, depth)?;
+                self.walk(b, scope, name, depth)
+            }
+            ExprKind::Prefix(op, inner) if &*op.name == "[]" => {
+                let pending = match &unparen(inner).kind {
+                    ExprKind::Action {
+                        square: true,
+                        action,
+                        sub,
+                    } => Pending::Action(scope.wrap(action.range)?, scope.wrap(sub.range)?),
+                    _ => Pending::Boxed(scope.wrap(inner.range)?),
+                };
+                self.push(name, pending);
+                Ok(())
+            }
+            ExprKind::Let(items, body) => {
+                let mut inner = scope.clone();
+                let mut frame = String::new();
+                for item in items {
+                    match item {
+                        LetItem::Def(def) => {
+                            inner.bound.insert(def.name.name.to_string());
+                            frame.push_str(
+                                &placed(scope.text, def.range).ok_or("cannot locate a LET")?,
+                            );
+                        }
+                        LetItem::Recursive(decls) => {
+                            let texts: Result<Vec<String>, String> = decls
+                                .iter()
+                                .map(|d| {
+                                    placed(scope.text, d.range).ok_or("cannot locate a LET".into())
+                                })
+                                .collect();
+                            frame.push_str(&format!("\nRECURSIVE {}", texts?.join(", ")));
+                        }
+                    }
+                }
+                inner.frames.push(frame);
+                self.walk(body, &inner, name, depth)
+            }
+            ExprKind::Name(id) => self.name(expr, id, scope, name, depth),
+            _ => {
+                let text = scope.wrap(expr.range)?;
+                self.push(
+                    name,
+                    Pending::Leaf {
+                        text,
+                        strict: false,
+                    },
+                );
+                Ok(())
+            }
+        }
+    }
+
+    /// A name, possibly called: TLC enters the definition unless its body is a state
+    /// predicate
+    fn name<'t>(
+        &mut self,
+        expr: &Expr,
+        id: &warpspec_syntax::ast::GeneralId,
+        scope: &Scope<'t>,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        let leaf = |this: &mut Self, strict: bool| -> Result<(), String> {
+            let text = scope.wrap(expr.range)?;
+            this.push(name, Pending::Leaf { text, strict });
+            Ok(())
+        };
+        // `I!Op` names the definition `Op` of the instance `I`; only the last part may
+        // take arguments
+        let mut parts = Vec::new();
+        for (k, elem) in id.path.iter().enumerate() {
+            let PathKind::Name(ident) = &elem.kind else {
+                return leaf(self, true);
+            };
+            if elem.args.is_some() && k + 1 < id.path.len() {
+                return leaf(self, true);
+            }
+            parts.push(&*ident.name);
+        }
+        let written = parts.join("!");
+        if scope.bound.contains(&written) {
+            return leaf(self, true);
+        }
+        let op = if parts.len() == 1 {
+            self.replaced(&written)?
+        } else {
+            written.clone()
+        };
+        let Some(def) = self.root.definition(&op) else {
+            // a constant or variable
+            return leaf(self, op != written);
+        };
+        let last = id.last();
+        let args: Vec<&OpOrExpr> = last.args.iter().flat_map(|a| a.items.iter()).collect();
+        if def.arity() != args.len() {
+            return leaf(self, true);
+        }
+        if args.is_empty() && matches!(def.level(), Some(Level::Constant | Level::State)) {
+            let text = if op == written {
+                scope.wrap(expr.range)?
+            } else {
+                format!("\n{op}")
+            };
+            self.push(
+                name,
+                Pending::Leaf {
+                    text,
+                    strict: false,
+                },
+            );
+            return Ok(());
+        }
+        if let Some(source) = def.source() {
+            // the wrapper cannot write the instance's substitutions, so this only looks
+            return self.look(source, &BTreeSet::new(), depth + 1);
+        }
+        let Some((text, params, body)) = self.definition(&op) else {
+            return leaf(self, true);
+        };
+        let mut inner = Scope::top(text);
+        if !args.is_empty() {
+            let mut frame = String::new();
+            for (param, arg) in params.iter().zip(&args) {
+                let OpOrExpr::Expr(arg) = arg else {
+                    return leaf(self, true);
+                };
+                if param.arity != 0 {
+                    return leaf(self, true);
+                }
+                inner.bound.insert(param.name.name.to_string());
+                frame.push_str(&format!(
+                    "\n{} == ({})",
+                    param.name.name,
+                    scope.wrap(arg.range)?
+                ));
+            }
+            inner.frames.push(frame);
+        }
+        self.walk(body, &inner, &op, depth + 1)
+    }
+}
+
+impl<'a> Splitter<'a> {
+    /// Looks through the body of `def`, which TLC reaches through an instance: passes when
+    /// TLC would find only temporal clauses there, which only a lasso is checked against
+    fn look(&self, def: DefRef<'a>, bound: &BTreeSet<String>, depth: usize) -> Result<(), String> {
+        let def = def.source().unwrap_or(def);
+        if matches!(def.level(), Some(Level::Constant | Level::State)) {
+            return Err(Self::hidden(def.name()));
+        }
+        let (_, params, body) = self.body_of(def).ok_or_else(|| Self::hidden(def.name()))?;
+        let module = def.defined_in().ok_or_else(|| Self::hidden(def.name()))?;
+        let mut bound = bound.clone();
+        bound.extend(params.iter().map(|p| p.name.name.to_string()));
+        self.look_at(body, module, &bound, def.name(), depth)
+    }
+
+    fn hidden(name: &str) -> String {
+        format!(
+            "TLC checks a clause of {name} at a state or step through an instance, which the validator cannot write"
+        )
+    }
+
+    fn look_at(
+        &self,
+        expr: &Expr,
+        module: ModuleRef<'a>,
+        bound: &BTreeSet<String>,
+        name: &str,
+        depth: usize,
+    ) -> Result<(), String> {
+        if depth > MAX_DEPTH {
+            return Err(format!("{name} nests definitions too deep to follow"));
+        }
+        let temporal = |e: &Expr| match &unparen(e).kind {
+            ExprKind::Prefix(op, _) => &*op.name == "<>",
+            ExprKind::Infix(op, _, _) => matches!(&*op.name, "~>" | "-+->"),
+            ExprKind::Fairness { .. } | ExprKind::TemporalQuant { .. } => true,
+            _ => false,
+        };
+        match &expr.kind {
+            _ if temporal(expr) => Ok(()),
+            ExprKind::Paren(inner) => self.look_at(inner, module, bound, name, depth),
+            ExprKind::Conj(items) => items
+                .iter()
+                .try_for_each(|item| self.look_at(item, module, bound, name, depth)),
+            ExprKind::Infix(op, a, b) if matches!(&*op.name, "/\\" | "\\land") => {
+                self.look_at(a, module, bound, name, depth)?;
+                self.look_at(b, module, bound, name, depth)
+            }
+            // `[]<>P` and the like; any other `[]` may be a clause TLC checks at each state
+            ExprKind::Prefix(op, inner) if &*op.name == "[]" && temporal(inner) => Ok(()),
+            ExprKind::Let(items, body) => {
+                let mut bound = bound.clone();
+                bound.extend(items.iter().filter_map(|item| match item {
+                    LetItem::Def(def) => Some(def.name.name.to_string()),
+                    LetItem::Recursive(_) => None,
+                }));
+                self.look_at(body, module, &bound, name, depth)
+            }
+            ExprKind::Name(id) => {
+                let [elem] = id.path.as_slice() else {
+                    return Err(Self::hidden(name));
+                };
+                let PathKind::Name(ident) = &elem.kind else {
+                    return Err(Self::hidden(name));
+                };
+                if bound.contains(&*ident.name) {
+                    return Err(Self::hidden(name));
+                }
+                let def = module
+                    .definition(&ident.name)
+                    .ok_or_else(|| Self::hidden(name))?;
+                self.look(def, &BTreeSet::new(), depth + 1)
+            }
+            _ => Err(Self::hidden(name)),
+        }
+    }
+}
+
+impl SpecInfo {
+    /// The root module's text renamed `name`, with what it needs to reach TLC's operators
+    /// and without its closing `====`, for a module that adds definitions to the spec
+    pub fn module_head(&self, name: &str) -> String {
+        format!(
+            "{}{name}{}\n{}",
+            self.root.head, self.root.tail, self.root.tlc
+        )
+    }
+
+    /// Reads `spec` with `library` after its own directory and splits the PROPERTYs of
+    /// `cfg`; `work` holds the probe module that tells each clause's level
     pub fn load(
         spec: &Path,
         library: &[PathBuf],
-        properties: &[String],
+        cfg: &TlcCfg,
         work: &Path,
     ) -> Result<Self, String> {
         let spec = std::path::absolute(spec).map_err(|e| format!("{}: {e}", spec.display()))?;
@@ -193,151 +566,308 @@ impl SpecInfo {
         let checked = check(&spec, &lib)?;
         let resolved = checked.spec().ok_or("warpspec-syntax resolved no spec")?;
         let root = resolved.root();
-        let root_file = checked
+        let (root_file, root_module) = checked
             .sources()
             .iter()
             .find_map(|file| Some((file, find_module(&file.module, root.name())?)))
             .ok_or("the root module's source is missing")?;
-        let copy = root_copy(&root_file.0.text, root_file.1)
+        let mut copy = root_copy(&root_file.text, root_module)
             .ok_or("cannot locate the root module's text")?;
+        let from_tlc = |op: &str| {
+            root.definition(op)
+                .and_then(|d| d.defined_in())
+                .is_some_and(|m| m.name() == "TLC")
+        };
+        let tlc_get = if from_tlc("TLCGet") {
+            "TLCGet"
+        } else {
+            // the values a trace prints use `:>` and `@@`
+            copy.tlc = format!("{TLC_INSTANCE} == INSTANCE TLC\n");
+            if root.definition(":>").is_none() {
+                copy.tlc
+                    .push_str("_tv_a :> _tv_b == [_tv_x \\in {_tv_a} |-> _tv_b]\n");
+            }
+            if root.definition("@@").is_none() {
+                copy.tlc.push_str(
+                    "_tv_f @@ _tv_g == [_tv_x \\in (DOMAIN _tv_f) \\cup (DOMAIN _tv_g) |-> \
+                     IF _tv_x \\in DOMAIN _tv_f THEN _tv_f[_tv_x] ELSE _tv_g[_tv_x]]\n",
+                );
+            }
+            "_TV_TLC!TLCGet"
+        };
+
+        let mut splitter = Splitter {
+            checked: &checked,
+            root,
+            cfg,
+            property: String::new(),
+            found: Vec::new(),
+        };
+        let mut split = Ok(());
+        for property in &cfg.properties {
+            splitter.property = property.clone();
+            let id = format!("\n{property}");
+            // the config names an operator, which the splitter reads as a name in the root
+            let probe = Scope::top(&id);
+            let expr = Expr {
+                kind: ExprKind::Name(warpspec_syntax::ast::GeneralId {
+                    path: vec![warpspec_syntax::ast::PathElem {
+                        kind: PathKind::Name(warpspec_syntax::ast::Ident {
+                            name: property.as_str().into(),
+                            range: name_range(property),
+                        }),
+                        args: None,
+                        range: name_range(property),
+                    }],
+                    range: name_range(property),
+                }),
+                range: name_range(property),
+            };
+            if let Err(why) = splitter.walk(&expr, &probe, property, 0) {
+                split = Err(format!("PROPERTY {property}: {why}"));
+                break;
+            }
+        }
+        let found = splitter.found;
+
         let mut info = Self {
             variables: root.variables().into_iter().map(|v| v.name).collect(),
             arities: root
                 .definitions()
                 .map(|d| (d.name().to_string(), d.arity()))
                 .collect(),
-            boxes: BTreeMap::new(),
-            opaque: BTreeMap::new(),
+            clauses: Ok(Vec::new()),
+            tlc_get,
             root: copy,
         };
-
-        // each property that is `[]e`, following `P == Q` aliases to the definition of Q
-        let mut candidates = Vec::new();
-        for name in properties {
-            let mut current = name.clone();
-            for _ in 0..MAX_ALIASES {
-                let Some(def) = root.definition(&current) else {
-                    break;
-                };
-                if def.source().is_some() || def.arity() != 0 {
-                    break;
-                }
-                let Some(home) = def.defined_in() else {
-                    break;
-                };
-                let Some((file, expr)) = checked.sources().iter().find_map(|file| {
-                    let module = find_module(&file.module, home.name())?;
-                    Some((file, body(module, &current)?))
-                }) else {
-                    break;
-                };
-                if let Some(inner) = boxed(expr) {
-                    if let Some(text) = slice(&file.text, inner.range) {
-                        candidates.push((name.clone(), text));
-                    }
-                    break;
-                }
-                match &unparen(expr).kind {
-                    ExprKind::Name(id) => match id.simple() {
-                        Some(next) => current = next.name.to_string(),
-                        None => break,
-                    },
-                    _ => break,
-                }
-            }
-        }
-
-        // a probe per body tells whether it is state-level, as TLC needs for an invariant,
-        // and whether it means the same in the root module
         fs::create_dir_all(work).map_err(|e| format!("creating {}: {e}", work.display()))?;
-        let path = work.join(format!("{PROBE}.tla"));
-        for (name, text) in candidates {
-            let probe = format!("{}{PROBE}_Body == {text}\n====\n", info.module_head(PROBE));
-            fs::write(&path, probe).map_err(|e| format!("writing {}: {e}", path.display()))?;
-            let checked = match check(&path, &lib) {
-                Ok(c) => c,
-                Err(why) => {
-                    info.opaque.insert(name, why);
-                    continue;
-                }
-            };
-            let level = checked
-                .spec()
-                .and_then(|s| s.root().definition(&format!("{PROBE}_Body")))
-                .and_then(|d| d.level());
-            if matches!(level, Some(Level::Constant | Level::State)) {
-                info.boxes.insert(name, text);
-            }
-        }
+        let levels = info.levels(&found, work, &lib)?;
+        info.clauses = split.and_then(|()| classify(found, &levels));
         Ok(info)
     }
+
+    /// The level of each pending clause's formula, read from one probe module that defines
+    /// them all; an `Err` when the copy of the root module itself does not check
+    fn levels(
+        &self,
+        found: &[(String, String, Pending)],
+        work: &Path,
+        lib: &Library,
+    ) -> Result<Vec<Result<Level, String>>, String> {
+        let path = work.join(format!("{PROBE}.tla"));
+        let text_of = |p: &Pending| match p {
+            Pending::Boxed(t) | Pending::Leaf { text: t, .. } => t.clone(),
+            Pending::Action(a, v) => format!("({a}) \\/ UNCHANGED ({v})"),
+        };
+        let probe = |defs: &[(usize, String)]| -> Result<Checked, String> {
+            let mut module = self.module_head(PROBE);
+            for (k, text) in defs {
+                module.push_str(&format!("{PROBE}_{k} == ({text})\n"));
+            }
+            module.push_str("====\n");
+            fs::write(&path, module).map_err(|e| format!("writing {}: {e}", path.display()))?;
+            check(&path, lib)
+        };
+        let level = |checked: &Checked, k: usize| {
+            checked
+                .spec()
+                .and_then(|s| s.root().definition(&format!("{PROBE}_{k}")))
+                .and_then(|d| d.level())
+                .ok_or_else(|| "warpspec-syntax gives no level".to_string())
+        };
+        probe(&[]).map_err(|why| format!("the copy of the root module does not check: {why}"))?;
+        let all: Vec<(usize, String)> = found
+            .iter()
+            .enumerate()
+            .map(|(k, (_, _, p))| (k, text_of(p)))
+            .collect();
+        if let Ok(checked) = probe(&all) {
+            return Ok((0..all.len()).map(|k| level(&checked, k)).collect());
+        }
+        // one of them does not check: probe each alone to say which
+        Ok(all
+            .iter()
+            .map(|def| probe(std::slice::from_ref(def)).and_then(|c| level(&c, def.0)))
+            .collect())
+    }
+}
+
+/// A range for a name the config gives, which `Scope::top` places on its own line
+fn name_range(name: &str) -> Range {
+    let width = name.encode_utf16().count() as u32;
+    Range {
+        begin_line: 2,
+        begin_col: 1,
+        end_line: 2,
+        end_col: width.max(1),
+    }
+}
+
+/// Each pending clause by its level, as TLC classifies it; temporal clauses are left out
+fn classify(
+    found: Vec<(String, String, Pending)>,
+    levels: &[Result<Level, String>],
+) -> Result<Vec<Clause>, String> {
+    let mut out = Vec::new();
+    for ((property, name, pending), level) in found.into_iter().zip(levels) {
+        let level = level.clone().map_err(|why| {
+            format!(
+                "PROPERTY {property}: a clause of {name} cannot be written in the wrapper: {why}"
+            )
+        })?;
+        let state = matches!(level, Level::Constant | Level::State);
+        let kind = match &pending {
+            Pending::Boxed(_) if state => ClauseKind::Invariant,
+            Pending::Boxed(_) => continue,
+            Pending::Action(_, sub) => ClauseKind::Action { sub: sub.clone() },
+            Pending::Leaf { .. } if state => ClauseKind::Init,
+            Pending::Leaf { strict: true, .. } => {
+                return Err(format!(
+                    "PROPERTY {property}: TLC splits {name} further than the validator follows (through an instance, a LET or parameter, or a replaced constant)"
+                ));
+            }
+            Pending::Leaf { .. } if level == Level::Action => {
+                return Err(format!(
+                    "PROPERTY {property}: {name} has an action-level clause, which TLC rejects"
+                ));
+            }
+            Pending::Leaf { .. } => continue,
+        };
+        let text = match pending {
+            Pending::Boxed(t) | Pending::Leaf { text: t, .. } | Pending::Action(t, _) => t,
+        };
+        out.push(Clause {
+            property,
+            name,
+            kind,
+            text,
+        });
+    }
+    Ok(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::verify::trace_validate::cfg::parse_cfg;
+
+    fn load(dir: &Path, name: &str, tla: &str, cfg: &str) -> SpecInfo {
+        let spec = dir.join(format!("{name}.tla"));
+        fs::write(&spec, tla).expect("write");
+        let cfg = parse_cfg(cfg).expect("cfg");
+        SpecInfo::load(&spec, &[], &cfg, &dir.join(format!("work-{name}"))).expect("loads")
+    }
+
+    fn kinds(info: &SpecInfo) -> Vec<(String, String, ClauseKind, String)> {
+        info.clauses
+            .clone()
+            .expect("splits")
+            .into_iter()
+            .map(|c| {
+                let flat = |t: &str| t.split_whitespace().collect::<Vec<_>>().join(" ");
+                let kind = match c.kind {
+                    ClauseKind::Action { sub } => ClauseKind::Action { sub: flat(&sub) },
+                    kind => kind,
+                };
+                (c.property, c.name, kind, flat(&c.text))
+            })
+            .collect()
+    }
 
     #[test]
-    fn reads_variables_arities_boxed_predicates_and_the_root_module() {
+    fn splits_properties_as_tlc_does() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let spec = dir.path().join("Box.tla");
-        fs::write(
-            &spec,
+        let info = load(
+            dir.path(),
+            "Box",
             "---- MODULE Box ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = 0\n\
-             Next == x' = x + 1 /\\ y' = y\nStep(p,\n  q) == x' = p /\\ y' = q\nReset\n  == x' = 0 /\\ y' = y\n\
-             LOCAL Small == x < 2\nEarly == [](Small)\nAlias == (Early)\nTabbed ==\t[]  ( x \\in {\"é\", 1} )\n\
-             Live == []<>(x = 0)\nAct == [][x' > x]_x\n====\n",
-        )
-        .expect("write");
-        let props: Vec<String> = ["Alias", "Tabbed", "Live", "Act"]
-            .iter()
-            .map(|s| s.to_string())
-            .collect();
-        let info = SpecInfo::load(&spec, &[], &props, &dir.path().join("work")).expect("loads");
+             Next == x' = x + 1 /\\ y' = y\nStep(p,\n  q) == x' = p /\\ y' = q\n\
+             LOCAL Small == x < 2\nEarly == [](Small)\nAlias == (Early)\n\
+             Bounded(n) == [](x < n) /\\ [][x' >= x]_x\nByCall == Bounded(4)\n\
+             ByLet == LET k == 2 IN [](x < k)\nLive == []<>(x = 0)\nStart == x = 0\n\
+             Both == Live /\\ Start\nReal == [](y = 0)\n====\n",
+            "INIT Init\nNEXT Next\nCONSTANT Swapped <- Real\n\
+             PROPERTY Alias ByCall ByLet Both Swapped\n",
+        );
         assert_eq!(info.variables.iter().collect::<Vec<_>>(), ["x", "y"]);
         assert_eq!(info.arities.get("Step"), Some(&2));
-        assert_eq!(info.arities.get("Reset"), Some(&0));
+        assert_eq!(info.tlc_get, "_TV_TLC!TLCGet");
+        let sub = ClauseKind::Action {
+            sub: "LET n == ( 4) IN ( x)".into(),
+        };
+        let s = |a: &str, b: &str, k: ClauseKind, t: &str| {
+            (a.to_string(), b.to_string(), k, t.to_string())
+        };
         assert_eq!(
-            info.boxes.iter().collect::<Vec<_>>(),
+            kinds(&info),
             [
-                (&"Alias".to_string(), &"(Small)".to_string()),
-                (&"Tabbed".to_string(), &"( x \\in {\"é\", 1} )".to_string()),
+                s("Alias", "Early", ClauseKind::Invariant, "(Small)"),
+                s(
+                    "ByCall",
+                    "Bounded",
+                    ClauseKind::Invariant,
+                    "LET n == ( 4) IN ( (x < n))"
+                ),
+                s("ByCall", "Bounded", sub, "LET n == ( 4) IN ( x' >= x)"),
+                s(
+                    "ByLet",
+                    "ByLet",
+                    ClauseKind::Invariant,
+                    "LET k == 2 IN ( (x < k))"
+                ),
+                // TLC names a clause by the operator it entered, not one it found to be a predicate
+                s("Both", "Both", ClauseKind::Init, "Start"),
+                s("Swapped", "Real", ClauseKind::Invariant, "(y = 0)"),
             ]
         );
-        assert!(info.opaque.is_empty(), "{:?}", info.opaque);
         let head = info.module_head("_TV");
         assert!(
-            head.starts_with("---- MODULE _TV ----\nEXTENDS Naturals, TLC\n"),
+            head.starts_with("---- MODULE _TV ----\nEXTENDS Naturals\n"),
             "{head}"
         );
         assert!(head.contains("LOCAL Small == x < 2"));
+        assert!(head.contains("_TV_TLC == INSTANCE TLC"));
         assert!(!head.contains("===="));
     }
 
     #[test]
-    fn extends_tlc_once_even_without_an_extends_line() {
+    fn uses_the_specs_own_tlc_and_fails_where_tlc_splits_further() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let bare = dir.path().join("Bare.tla");
         fs::write(
-            &bare,
-            "---- MODULE Bare ----\nVARIABLE x\nInit == x = 0\n=====\n",
+            dir.path().join("Inner.tla"),
+            "---- MODULE Inner ----\nEXTENDS Naturals\nVARIABLE x\nSafe == [](x < 3)\n\
+             Fair == WF_x(x' = x + 1) /\\ []<>(x = 0)\nTyped == x \\in Nat\n====\n",
         )
         .expect("write");
-        let info = SpecInfo::load(&bare, &[], &[], &dir.path().join("w1")).expect("loads");
-        assert_eq!(
-            info.module_head("_TV"),
-            "---- MODULE _TV ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\n\n"
+        let info = load(
+            dir.path(),
+            "Outer",
+            "---- MODULE Outer ----\nEXTENDS Naturals, TLC\nVARIABLE x\nI == INSTANCE Inner\n\
+             Init == x = 0\nNext == x' = x + 1\nViaInstance == I!Safe\nLive == I!Fair\n\
+             Type == I!Typed\n====\n",
+            "INIT Init\nNEXT Next\nPROPERTY ViaInstance\n",
         );
-        let tlc = dir.path().join("Has.tla");
-        fs::write(
-            &tlc,
-            "---- MODULE Has ----\nEXTENDS TLC, Naturals\nVARIABLE x\n====",
+        assert_eq!(info.tlc_get, "TLCGet");
+        assert!(!info.module_head("_TV").contains("INSTANCE TLC"));
+        let why = info.clauses.expect_err("does not split");
+        assert!(why.contains("through an instance"), "{why}");
+        // only temporal clauses through the instance, and a state predicate it can write
+        let cfg = parse_cfg("INIT Init\nNEXT Next\nPROPERTY Live Type\n").expect("cfg");
+        let info = SpecInfo::load(
+            &dir.path().join("Outer.tla"),
+            &[],
+            &cfg,
+            &dir.path().join("w2"),
         )
-        .expect("write");
-        let info = SpecInfo::load(&tlc, &[], &[], &dir.path().join("w2")).expect("loads");
+        .expect("loads");
         assert_eq!(
-            info.module_head("_TV"),
-            "---- MODULE _TV ----\nEXTENDS TLC, Naturals\nVARIABLE x\n\n"
+            kinds(&info),
+            [(
+                "Type".to_string(),
+                "Type".to_string(),
+                ClauseKind::Init,
+                "Type".to_string()
+            )]
         );
     }
 }

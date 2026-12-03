@@ -70,10 +70,22 @@ impl fmt::Display for Witness {
     }
 }
 
+/// How the search that printed a trace treats the failing states before its end
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Search {
+    /// It stops at the first failure, as TLC does, so every state before the last passes
+    /// every check
+    FirstFailure,
+    /// It goes on past failing states (`--continue`), so a state before the last may fail
+    /// an invariant or property; it is still expanded
+    Continue,
+}
+
 /// A finite counterexample: an initial state, then one step per state after it
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct SafetyTrace {
     pub witness: Witness,
+    pub search: Search,
     /// Never empty; the first step is [`Action::Initial`] and no other is
     pub steps: Vec<Step>,
 }
@@ -121,8 +133,8 @@ pub enum Counterexample {
 /// What a report holds for the validator
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Parsed {
-    /// A counterexample to validate
-    Counterexample(Counterexample),
+    /// The counterexamples to validate: one, or each failure a `--continue` run traced
+    Counterexamples(Vec<Counterexample>),
     /// No counterexample: a pass, or a verdict warpspec prints no trace for
     NoTrace(String),
 }
@@ -190,9 +202,14 @@ fn parse_steps(steps: &[Value], first: usize) -> Result<Vec<Step>, String> {
     Ok(out)
 }
 
-fn parse_safety(report: &Value, witness: Witness) -> Result<Parsed, String> {
-    let Some(trace) = field(report, "trace") else {
-        return Ok(Parsed::NoTrace(format!("{witness} without a trace")));
+/// The safety trace in `trace`, `None` when it is null or missing
+fn safety_trace(
+    trace: Option<&Value>,
+    witness: Witness,
+    search: Search,
+) -> Result<Option<SafetyTrace>, String> {
+    let Some(trace) = trace else {
+        return Ok(None);
     };
     let steps = trace
         .as_array()
@@ -200,12 +217,62 @@ fn parse_safety(report: &Value, witness: Witness) -> Result<Parsed, String> {
     if steps.is_empty() {
         return Err("`trace` is empty".into());
     }
-    Ok(Parsed::Counterexample(Counterexample::Safety(
-        SafetyTrace {
-            witness,
-            steps: parse_steps(steps, 1)?,
+    Ok(Some(SafetyTrace {
+        witness,
+        search,
+        steps: parse_steps(steps, 1)?,
+    }))
+}
+
+fn parse_safety(report: &Value, witness: Witness) -> Result<Parsed, String> {
+    let what = witness.to_string();
+    Ok(
+        match safety_trace(field(report, "trace"), witness, Search::FirstFailure)? {
+            Some(t) => Parsed::Counterexamples(vec![Counterexample::Safety(t)]),
+            None => Parsed::NoTrace(format!("{what} without a trace")),
         },
-    )))
+    )
+}
+
+/// The traces of a `--continue` report's `violations`, each a path to the first state that
+/// fails that way; the top-level trace repeats one of them
+fn parse_continued(list: &[Value]) -> Result<Parsed, String> {
+    let mut out = Vec::new();
+    let mut untraced = Vec::new();
+    for (k, v) in list.iter().enumerate() {
+        let name = text(v, "name");
+        let witness = match (text(v, "kind"), name) {
+            (Some("invariant"), Some(n)) => Witness::Invariant(n.to_string()),
+            (Some("evaluation"), Some(n)) => Witness::InvariantError(n.to_string()),
+            (Some("deadlock"), _) => Witness::Deadlock,
+            (Some("encoding_overflow"), _) => {
+                untraced.push("an encoding overflow".to_string());
+                continue;
+            }
+            (kind, _) => {
+                return Err(format!(
+                    "`violations[{k}]` is a {} failure TLC has no counterpart for",
+                    kind.unwrap_or("nameless")
+                ));
+            }
+        };
+        let what = witness.to_string();
+        match safety_trace(field(v, "trace"), witness, Search::Continue)
+            .map_err(|e| format!("`violations[{k}]`: {e}"))?
+        {
+            Some(t) => out.push(Counterexample::Safety(t)),
+            None => untraced.push(format!("{what} without a trace")),
+        }
+    }
+    Ok(if out.is_empty() {
+        Parsed::NoTrace(if untraced.is_empty() {
+            "a --continue run without failures".into()
+        } else {
+            untraced.join(", ")
+        })
+    } else {
+        Parsed::Counterexamples(out)
+    })
 }
 
 fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
@@ -262,13 +329,19 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
             out.loop_back()
         ));
     }
-    Ok(Parsed::Counterexample(Counterexample::Lasso(out)))
+    Ok(Parsed::Counterexamples(vec![Counterexample::Lasso(out)]))
 }
 
 /// Reads the counterexample from a `warpspec check --json` report; an `Err` names what is
 /// malformed about it
 pub fn parse_report(report: &Value) -> Result<Parsed, String> {
     let result = text(report, "result").ok_or_else(|| "the report has no `result`".to_string())?;
+    if let Some(list) = field(report, "violations") {
+        let list = list
+            .as_array()
+            .ok_or_else(|| "`violations` is not a list".to_string())?;
+        return parse_continued(list);
+    }
     match result {
         "violation" => {
             let violation = field(report, "violation").ok_or("a violation with no `violation`")?;

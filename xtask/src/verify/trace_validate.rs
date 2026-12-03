@@ -171,7 +171,7 @@ pub fn validate_report(
             );
         }
     };
-    let cx = match parsed {
+    let cxs = match parsed {
         Parsed::NoTrace(why) => {
             return if expect == Expect::Any {
                 row("-".into(), "-".into(), RowVerdict::Skip, why)
@@ -184,19 +184,32 @@ pub fn validate_report(
                 )
             };
         }
-        Parsed::Counterexample(cx) => cx,
+        Parsed::Counterexamples(cxs) => cxs,
     };
-    let (what, states) = match &cx {
+    let describe = |cx: &Counterexample| match cx {
         Counterexample::Safety(t) => (t.witness.to_string(), t.steps.len().to_string()),
         Counterexample::Lasso(l) => (
             format!("lasso {}", l.property),
             format!("{}+{}", l.stem.len(), l.cycle.len()),
         ),
     };
-    let kind_ok = !matches!(
-        (expect, &cx),
-        (Expect::Safety, Counterexample::Lasso(_)) | (Expect::Lasso, Counterexample::Safety(_))
-    );
+    let described: Vec<(String, String)> = cxs.iter().map(describe).collect();
+    let what = described
+        .iter()
+        .map(|(w, _)| w.as_str())
+        .collect::<Vec<_>>()
+        .join("; ");
+    let states = described
+        .iter()
+        .map(|(_, n)| n.as_str())
+        .collect::<Vec<_>>()
+        .join(",");
+    let kind_ok = cxs.iter().all(|cx| {
+        !matches!(
+            (expect, cx),
+            (Expect::Safety, Counterexample::Lasso(_)) | (Expect::Lasso, Counterexample::Safety(_))
+        )
+    });
     if !kind_ok {
         return row(
             what,
@@ -224,13 +237,57 @@ pub fn validate_report(
         spec,
         cfg: &tlc_cfg,
     };
-    let verdict = match &cx {
-        Counterexample::Safety(t) => oracle::validate_safety(oracle, &model, t, work),
-        Counterexample::Lasso(l) => oracle::validate_lasso(oracle, &model, l, work),
-    };
-    match verdict {
-        Ok(detail) => row(what, states, RowVerdict::Pass, detail),
-        Err(detail) => row(what, states, RowVerdict::Fail, detail),
+    let verdicts: Vec<oracle::Verdict> = cxs
+        .iter()
+        .enumerate()
+        .map(|(k, cx)| {
+            // a --continue report's traces each get a directory of their own
+            let work = if cxs.len() == 1 {
+                work.to_path_buf()
+            } else {
+                work.join(format!("cx{}", k + 1))
+            };
+            match cx {
+                Counterexample::Safety(t) => oracle::validate_safety(oracle, &model, t, &work),
+                Counterexample::Lasso(l) => oracle::validate_lasso(oracle, &model, l, &work),
+            }
+        })
+        .collect();
+    if let [verdict] = verdicts.as_slice() {
+        return match verdict {
+            Ok(detail) => row(what, states, RowVerdict::Pass, detail.clone()),
+            Err(detail) => row(what, states, RowVerdict::Fail, detail.clone()),
+        };
+    }
+    let total = verdicts.len();
+    let failed: Vec<String> = described
+        .iter()
+        .zip(&verdicts)
+        .filter_map(|((w, _), v)| v.as_ref().err().map(|why| format!("{w}: {why}")))
+        .collect();
+    if failed.is_empty() {
+        let passed: Vec<String> = described
+            .iter()
+            .zip(&verdicts)
+            .filter_map(|((w, _), v)| v.as_ref().ok().map(|d| format!("{w}: {d}")))
+            .collect();
+        row(
+            what,
+            states,
+            RowVerdict::Pass,
+            format!("all {total} traces confirmed; {}", passed.join("; ")),
+        )
+    } else {
+        row(
+            what,
+            states,
+            RowVerdict::Fail,
+            format!(
+                "{} of {total} traces fail; {}",
+                failed.len(),
+                failed.join("; ")
+            ),
+        )
     }
 }
 

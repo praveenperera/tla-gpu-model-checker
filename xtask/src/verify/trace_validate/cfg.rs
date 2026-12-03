@@ -10,11 +10,22 @@ pub enum Behavior {
     Specification(String),
 }
 
+/// A `CONSTANT name <- by` entry, which makes TLC use the definition of `by` for `name`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Replacement {
+    pub name: String,
+    /// The module whose `name` it replaces, for `name <- [M] by`
+    pub module: Option<String>,
+    pub by: String,
+}
+
 /// The parts of a TLC config the validator needs
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlcCfg {
     /// Each `CONSTANT` entry, written back as config text
     pub constants: Vec<String>,
+    /// The `<-` entries among the constants
+    pub replacements: Vec<Replacement>,
     pub behavior: Behavior,
     /// `INVARIANT` names in config order
     pub invariants: Vec<String>,
@@ -95,6 +106,18 @@ pub fn parse_cfg(text: &str) -> Result<TlcCfg, String> {
     };
     Ok(TlcCfg {
         constants: config.constants.iter().map(constant).collect(),
+        replacements: config
+            .constants
+            .iter()
+            .filter_map(|c| match c {
+                Constant::Replace { name, module, by } => Some(Replacement {
+                    name: name.name.clone(),
+                    module: module.as_ref().map(|m| m.name.clone()),
+                    by: by.name.clone(),
+                }),
+                _ => None,
+            })
+            .collect(),
         behavior,
         invariants: names(&config.invariants),
         properties: names(&config.properties),
@@ -135,6 +158,14 @@ mod tests {
                 "S = \"a b\"",
                 "G = [M] g"
             ]
+        );
+        assert_eq!(
+            cfg.replacements,
+            [Replacement {
+                name: "F".into(),
+                module: None,
+                by: "Def".into()
+            }]
         );
         assert!(!cfg.check_deadlock);
         assert!(

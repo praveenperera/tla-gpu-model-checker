@@ -43,6 +43,12 @@ Early == [](x < 2)
 EarlyAlias == (Early)
 LOCAL Small == x < 2
 SmallEarly == [](Small)
+Bounded(n) == [](x < n)
+ByCall == Bounded(2)
+Loose == [](x < 9)
+Slow == [][x' <= 1]_x
+SmallStep == x' < 3
+Below2 == x' < 2
 Fair == Init /\ [][Next]_x /\ WF_x(Next)
 Unfair == Init /\ [][Next]_x
 ReachesFive == <>(x = 5)
@@ -715,7 +721,11 @@ fn refutes_action_names_that_are_no_step_of_the_spec() {
 
 #[test]
 fn checks_box_properties_through_aliases_and_local_definitions() {
-    for prop in ["EarlyAlias", "SmallEarly"] {
+    // TLC names a clause by the operator it sits in
+    for (prop, name) in [
+        ("EarlyAlias", "Early (of PROPERTY EarlyAlias)"),
+        ("SmallEarly", "SmallEarly"),
+    ] {
         let c = Counter::new(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n"));
         assert_pass(&c.check(&invariant(prop, &counts(&[0, 1, 2]))));
         let c = Counter::new(&format!(
@@ -723,7 +733,7 @@ fn checks_box_properties_through_aliases_and_local_definitions() {
         ));
         assert_fail(
             &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
-            &format!("state 3 violates {prop} before the end of the trace"),
+            &format!("state 3 violates {name} before the end of the trace"),
         );
     }
 }
@@ -742,7 +752,7 @@ fn refutes_a_box_property_it_cannot_write_outside_its_module() {
     .expect("write Base");
     assert_fail(
         &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
-        "PROPERTY Hidden is []P, but P cannot be checked outside its module",
+        "PROPERTY Hidden: a clause of Hidden cannot be written in the wrapper",
     );
 }
 
@@ -768,4 +778,128 @@ Never == FALSE
         &c.check(&at("<<NEXT, NEXT>>")),
         "state 1 is not an initial state",
     );
+}
+
+#[test]
+fn checks_box_properties_through_calls_and_config_replacements() {
+    let c = Counter::new("INIT Init\nNEXT Next\nPROPERTY ByCall\n");
+    assert_pass(&c.check(&invariant("ByCall", &counts(&[0, 1, 2]))));
+    // TLC reports the clause by the operator called
+    assert_pass(&c.check(&invariant("Bounded", &counts(&[0, 1, 2]))));
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nPROPERTY ByCall\n");
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "state 3 violates Bounded (of PROPERTY ByCall) before the end of the trace",
+    );
+    // `Loose <- Early` makes TLC check Early's x < 2 for Loose
+    let c = Counter::new(
+        "CONSTANT Loose <- Early\nINIT Init\nNEXT Next\nINVARIANT Low\nPROPERTY Loose\n",
+    );
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "state 3 violates Early (of PROPERTY Loose) before the end of the trace",
+    );
+}
+
+#[test]
+fn checks_action_properties_on_every_step_tlc_expands() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nPROPERTY Slow\n");
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "step 2 -> 3 violates the action property Slow before the end of the trace",
+    );
+    // TLC checks the violating last state's invariants before the step into it
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Tiny\nPROPERTY Slow\n");
+    assert_pass(&c.check(&invariant("Tiny", &counts(&[0, 1, 2]))));
+}
+
+#[test]
+fn lets_the_violating_last_step_break_the_action_constraint() {
+    // TLC checks invariants on a successor the ACTION_CONSTRAINT keeps it from exploring
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nACTION_CONSTRAINT SmallStep\n");
+    assert_pass(&c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))));
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nACTION_CONSTRAINT Below2\n");
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "step 2 -> 3 violates the ACTION_CONSTRAINT",
+    );
+}
+
+#[test]
+fn refutes_a_lasso_that_stutters_on_a_deadlock() {
+    let spec = r"---- MODULE Stuck ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Inc == x < 1 /\ x' = x + 1
+Spec == Init /\ [][Inc]_x
+ReachesTwo == <>(x = 2)
+====
+";
+    let report = lasso("ReachesTwo", &counts(&[0]), &inc(&[1]), "Stuttering");
+    let c = Counter::with_spec("Stuck", spec, "SPECIFICATION Spec\nPROPERTY ReachesTwo\n");
+    assert_fail(
+        &c.check(&report),
+        "lasso state 2, which the lasso stutters on forever, has no successor",
+    );
+    let c = Counter::with_spec(
+        "Stuck",
+        spec,
+        "SPECIFICATION Spec\nPROPERTY ReachesTwo\nCHECK_DEADLOCK FALSE\n",
+    );
+    assert_pass(&c.check(&report));
+}
+
+#[test]
+fn checks_every_trace_of_a_continued_search() {
+    // with --continue, the trace to Low's first failure passes the state that fails Tiny
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low Tiny\n");
+    let report = |low: &[i64]| {
+        let tiny = steps(&counts(&[0, 1, 2]));
+        json!({
+            "result": "violation",
+            "violation": {"property": "Tiny"},
+            "trace": tiny,
+            "violations": [
+                {"kind": "invariant", "name": "Tiny", "states": 1, "depth": 3, "trace": tiny},
+                {"kind": "invariant", "name": "Low", "states": 3, "depth": 4, "trace": steps(&counts(low))},
+                {"kind": "encoding_overflow", "name": null, "states": 1, "depth": 2, "trace": null},
+            ],
+        })
+    };
+    let row = c.check(&report(&[0, 1, 2, 3]));
+    assert_pass(&row);
+    assert_eq!(row.counterexample, "invariant Tiny; invariant Low");
+    assert!(
+        row.detail.starts_with("all 2 traces confirmed"),
+        "{}",
+        row.detail
+    );
+    assert_fail(
+        &c.check(&report(&[0, 1, 2])),
+        "1 of 2 traces fail; invariant Low: state 3 satisfies Low",
+    );
+    assert_fail(
+        &c.check(&report(&[0, 2, 3])),
+        "invariant Low: step 1 -> 2 (Inc) is not a step of the model",
+    );
+}
+
+#[test]
+fn reaches_tlc_without_clashing_with_the_specs_definitions() {
+    // `Any` is also an operator of TLC, which the spec does not extend
+    let spec = r"---- MODULE Clash ----
+EXTENDS Naturals
+VARIABLE f
+Any == 0
+Init == f = [p \in {1, 2} |-> Any]
+Inc == f[1] < 2 /\ f' = [f EXCEPT ![1] = f[1] + 1]
+Next == Inc
+Low == f[1] < 2
+====
+";
+    let c = Counter::with_spec("Clash", spec, "INIT Init\nNEXT Next\nINVARIANT Low\n");
+    let f = |a: i64| json!({"f": format!("(1 :> {a} @@ 2 :> 0)")});
+    let trace = [("Initial predicate", f(0)), ("Inc", f(1)), ("Inc", f(2))];
+    assert_pass(&c.check(&invariant("Low", &trace)));
 }
