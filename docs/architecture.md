@@ -290,7 +290,6 @@ cargo xtask build ptx sm_120   # or sm_89 for an L40S; older-arch PTX JITs forwa
 | `cli/` | `warpspec`, the one-command CLI: generate, compile into a cached runner, run and report |
 | `host/` | The CPU and GPU (`--features gpu`) BFS drivers and the CPU depth-first iterative deepening driver; prints one JSON object per run |
 | `kernels/` | The cuda-oxide kernel crate and the committed PTX |
-| `vendor/tla-mc/` | tla-mc 0.2.2's library, which `gen/` parses with, patched to build on Windows |
 | `metal/` | `warpspec-metal`, the Metal driver: an objc2-metal runtime, the MSL prelude and BFS kernels, and a hand-ported golden EWD998 |
 | `specs/` | Specs and configs from tlaplus/Examples, local configs, and generator regression fixtures (`specs/regress/`) |
 | `npm/` | The `warpspec` npm package, its four platform packages and `npm/scripts/npm.mjs`, which versions, stages, smoke-tests and publishes them |
