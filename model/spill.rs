@@ -18,7 +18,7 @@
 //! It uses nothing else outside std, and declares no file modules of its own, since those would
 //! resolve against the includer's directory
 
-use std::collections::VecDeque;
+use std::collections::{HashSet, VecDeque};
 use std::fs::{File, OpenOptions};
 use std::io::{BufWriter, Write};
 use std::path::PathBuf;
@@ -188,11 +188,12 @@ impl Counts {
 /// How expanding one chunk went
 pub enum Expanded {
     Done(Counts),
-    /// The level table or the candidate buffer overflowed: the engine kept nothing of the
-    /// chunk, counted nothing and cleared the level table, so the chunk can run again in parts.
-    /// It carries the spec's errors (deadlock, an encoding overflow, a failed invariant) the
-    /// expansion had already found, which a span of one state, unable to run again, reports
-    /// before the overflow
+    /// The level table or the candidate buffer overflowed: the engine counted nothing and
+    /// cleared the level table, so the chunk can run again in parts. It carries the spec's
+    /// errors (deadlock, an encoding overflow, a failed invariant) the expansion had already
+    /// found, which a span of one state, unable to run again, reports before the overflow.
+    /// Misses it appended stay only for such a span, whose kept successors the tier then
+    /// checks as new states
     Overflow(Faults),
 }
 
@@ -201,6 +202,14 @@ pub enum Expanded {
 pub struct Misses {
     pub words: Vec<u64>,
     pub fps: Vec<u64>,
+}
+
+impl Misses {
+    /// Keeps the first `n` misses of `w` words each
+    pub fn truncate(&mut self, n: usize, w: usize) {
+        self.words.truncate(n * w);
+        self.fps.truncate(n);
+    }
 }
 
 /// The device side of the search: the hot tier, the level table and the kernels (or their CPU
@@ -1043,6 +1052,10 @@ struct Search<'e, E: Engine + ?Sized> {
     streak: u32,
     threads: usize,
     levels: Option<Vec<Value>>,
+    /// The new states of a level whose errors already stop the run, which go neither to the
+    /// next frontier nor to the hot tier, so that no failing write can take the place of the
+    /// failure, but which later batches of the level must still drop
+    withheld: HashSet<u64>,
 }
 
 /// Writes states into a frontier: a `Handover`'s states, put once
@@ -1158,6 +1171,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             streak: 0,
             threads: threads.max(1),
             levels: None,
+            withheld: HashSet::new(),
             eng,
         }
     }
@@ -1224,6 +1238,8 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         let f = self.faults(&acc, full);
         (self.check)(f.err, f.inv)?;
         self.commit(fresh, &mut next)?;
+        // the run stops whenever this level withheld states
+        self.withheld.clear();
         next.seal(&mut self.store)?;
         self.eng.end_level()?;
         if let Some(l) = &mut self.levels {
@@ -1248,6 +1264,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         let mut a = 0;
         while a < n {
             let b = (a + self.span).min(n);
+            let kept = out.fps.len();
             match self.eng.expand(&words[a * w..b * w], seed, out)? {
                 Expanded::Done(c) => {
                     acc.add(c);
@@ -1258,7 +1275,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                         out.words.clear();
                         out.fps.clear();
                     } else if out.fps.len() >= self.batch {
-                        self.drain(out, acc, next)?;
+                        self.drain(out, acc, next, *full)?;
                     }
 
                     self.streak += 1;
@@ -1269,17 +1286,20 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                 }
                 Expanded::Overflow(_) if b - a == 1 && self.eng.grow_level()? => {
                     // the state runs again whole, its successors' faults found again
+                    out.truncate(kept, w);
                     self.store.stats.reruns += 1;
                     self.streak = 0;
                 }
                 Expanded::Overflow(f) if b - a == 1 => {
                     // a state of the level that deadlocks or fails an invariant outranks the
-                    // full table, as in the plain search; this state's successors are dropped
+                    // full table, as in the plain search; this state's successors the engine
+                    // did not keep as misses are dropped
                     acc.expand.add(f);
                     *full = true;
                     a = b;
                 }
                 Expanded::Overflow(_) => {
+                    out.truncate(kept, w);
                     self.store.stats.reruns += 1;
                     self.span = (b - a) / 2;
                     self.streak = 0;
@@ -1314,16 +1334,22 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
         !self.eng.checks_new() && self.stops(acc, full)
     }
 
-    /// Drops the misses some run or an earlier miss of the batch holds, appends the rest to
-    /// `next` in the order they were found, counts their faults in `acc` and adds them to the
-    /// hot tier
-    fn drain(&mut self, m: &mut Misses, acc: &mut Counts, next: &mut Frontier) -> Result<()> {
+    /// Drops the misses some run or an earlier miss of the batch holds, counts the faults of the
+    /// rest in `acc`, and appends them to `next` in the order they were found and adds them to
+    /// the hot tier, unless the level's errors so far stop the run (`full` as `faults` takes
+    /// it), when they are withheld
+    fn drain(&mut self, m: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: bool) -> Result<()> {
         let fresh = self.sift(m, acc)?;
+        if self.stops(acc, full) {
+            self.withheld.extend(fresh.fps);
+            return Ok(());
+        }
+
         self.commit(fresh, next)
     }
 
-    /// Takes the misses no run or earlier miss of the batch holds out of `m`, in the order they
-    /// were found, and counts their faults in `acc`
+    /// Takes the misses that no run, earlier miss of the batch or withheld state holds out of
+    /// `m`, in the order they were found, and counts their faults in `acc`
     fn sift(&mut self, m: &mut Misses, acc: &mut Counts) -> Result<Misses> {
         let n = m.fps.len();
         if n == 0 {
@@ -1343,7 +1369,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                 self.store.lookup(&q)?
             };
             for (p, f) in pairs.iter().zip(found) {
-                if !f {
+                if !f && !self.withheld.contains(&p.0) {
                     keep[p.1 as usize] = true;
                 }
             }
@@ -1492,6 +1518,81 @@ mod tests {
     fn a_failed_write_cannot_hide_the_level_s_failure() {
         let cfg = Config { dir: dir("loses-disk"), ram: 0 };
         let mut eng = LosesDisk { dir: cfg.dir.clone() };
+        let check = |err: u64, inv: u32| -> Result<()> {
+            if err != 0 {
+                bail!("checker error: invariant {inv} violated");
+            }
+            Ok(())
+        };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8 };
+        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
+        assert_eq!(err.to_string(), "checker error: invariant 1 violated");
+    }
+
+    /// An engine over one-word states whose new states' invariants `check_new` checks: Init's
+    /// state has a batch's worth of successors, and checking them fails an invariant and
+    /// deletes the spill directory, as a disk lost or full just then would, so writing them
+    /// to the next frontier fails
+    struct LosesDiskOnCheck {
+        dir: PathBuf,
+    }
+
+    impl Engine for LosesDiskOnCheck {
+        fn chunk(&self) -> usize {
+            1
+        }
+
+        fn geo(&self) -> cset::Geo {
+            cset::Geo::new(cset::MIN_NB)
+        }
+
+        fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+            let mut c = Counts::default();
+            for &x in words {
+                let n = if seed { 1 } else { MIN_BATCH as u64 + 1 };
+                for i in 0..n {
+                    let next = if seed { x } else { x + 1 + i };
+                    out.words.push(next);
+                    out.fps.push(next.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                    c.gen_all += 1;
+                    c.gen_in += 1;
+                }
+            }
+            Ok(Expanded::Done(c))
+        }
+
+        fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+            if words.iter().all(|&x| x == 0) {
+                return Ok(Faults::default());
+            }
+
+            let _ = std::fs::remove_dir_all(&self.dir);
+            Ok(Faults { err: 1, inv: 1 })
+        }
+
+        fn checks_new(&self) -> bool {
+            true
+        }
+
+        fn end_level(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _words: &[u64], _fps: &[u64]) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn flush_hot(&mut self, _piece: u64, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A batch drained partway through a level whose states fail an invariant goes to no
+    /// file, so a failing write cannot take the failure's place
+    #[test]
+    fn a_failed_write_cannot_hide_a_failure_found_mid_level() {
+        let cfg = Config { dir: dir("loses-disk-on-check"), ram: 0 };
+        let mut eng = LosesDiskOnCheck { dir: cfg.dir.clone() };
         let check = |err: u64, inv: u32| -> Result<()> {
             if err != 0 {
                 bail!("checker error: invariant {inv} violated");

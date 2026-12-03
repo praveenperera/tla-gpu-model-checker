@@ -8,7 +8,7 @@ use std::time::Instant;
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Store, decode, first_failure, par_sort, search};
+use super::{Config, Counts, Engine, Expanded, Faults, Handed, MIN_PIECE, Misses, Store, decode, par_sort, search};
 use crate::checkpoint::{CheckpointArgs, Mode, Session};
 use crate::cset;
 use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, par_over, peak_rss, summary};
@@ -96,25 +96,24 @@ impl<P: Spec> Engine for Cpu<P> {
             cands.extend(s.cand.0);
         }
 
+        let hot = &self.hot;
         if full {
             // every key in the level table came from this chunk, so clearing their slots
-            // empties it. The successors it kept are checked first, as the GPU kernels check
-            // theirs, so a failed invariant still outranks the full table
-            let mut err = c.expand.err & (ERR_DEADLOCK | ERR_ENCODING);
-            let mut inv = 0;
-            for &(ref s, _, slot) in cands.iter().flatten() {
+            // empties it. The successors it kept that the hot tier lacks go out as misses,
+            // which the tier keeps only when this state runs no more, so their invariants are
+            // checked once the runs show which are new and a failed one still outranks the
+            // full table
+            for &(ref s, fp, slot) in cands.iter().flatten() {
                 level.0[slot].store(0, Ordering::Relaxed);
-                let code = P::invariants_hold(s);
-                if code != 0 {
-                    err |= ERR_INVARIANT;
-                    inv = first_failure(inv, code);
+                if !hot.has(fp) {
+                    out.words.extend_from_slice(s.as_ref());
+                    out.fps.push(fp);
                 }
             }
 
-            return Ok(Expanded::Overflow(Faults { err, inv }));
+            return Ok(Expanded::Overflow(Faults { err: c.expand.err & (ERR_DEADLOCK | ERR_ENCODING), inv: 0 }));
         }
 
-        let hot = &self.hot;
         // the misses' invariants are checked once the runs show which are new, in `check_new`
         let fresh = par(&cands, self.threads, Fresh::default, |f, &(s, fp, slot)| {
             level.0[slot].store(0, Ordering::Relaxed);

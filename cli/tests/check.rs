@@ -100,14 +100,14 @@ fn spill_to_files_keeps_tlc_counts() {
     );
 }
 
-/// The JSON summary a `gen-cpu-bfs` of `spec`'s runner prints with `args`, built by
-/// `warpspec check --build-only`, and whether it succeeded
-fn runner_bfs(spec: &str, args: &[&str]) -> (bool, Value) {
+/// What a `gen-cpu-bfs` of `spec`'s runner, built by `warpspec check --build-only`, gives
+/// with `args`
+fn runner_bfs_output(spec: &str, args: &[&str]) -> Output {
     let built = run(&["check", spec, "--cpu", "--build-only", "--json"]);
     let v = json(&built);
     assert_eq!(built.status.code(), Some(0), "{v}");
     let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
-    let out = Command::new(runner)
+    Command::new(runner)
         .args([
             "gen-cpu-bfs",
             "--model",
@@ -117,7 +117,12 @@ fn runner_bfs(spec: &str, args: &[&str]) -> (bool, Value) {
         ])
         .args(args)
         .output()
-        .expect("run the runner");
+        .expect("run the runner")
+}
+
+/// The JSON summary `runner_bfs_output` prints, and whether it succeeded
+fn runner_bfs(spec: &str, args: &[&str]) -> (bool, Value) {
+    let out = runner_bfs_output(spec, args);
     let summary = stdout(&out)
         .lines()
         .last()
@@ -185,6 +190,52 @@ fn symmetry_keeps_inits_first_state_of_an_orbit_on_any_thread_count() {
             assert_eq!(runner_counts(&v), (600, 1800, 1), "{args:?}");
         }
     }
+}
+
+#[test]
+fn a_full_level_table_checks_only_new_successors() {
+    // the level table holds one of the state's two successors, the copy of Init's state
+    // that breaks Inv, and a visited state stands for it, so the run stops on the full
+    // table alone
+    let spec = "cli/tests/specs/SymFan.tla";
+    let dir = target().join("symfan-spill");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    let spill = |slots| {
+        let mut args = vec![
+            "--threads",
+            "2",
+            "--compact",
+            "16",
+            "--slots",
+            slots,
+            "--spill",
+        ];
+        args.extend([dir.to_str().expect("utf-8"), "--spill-ram", "0"]);
+        args
+    };
+    let (ok, v) = runner_bfs(spec, &spill("64"));
+    assert!(ok, "{v}");
+    assert_eq!(runner_counts(&v), (7, 9, 7));
+    let out = runner_bfs_output(spec, &spill("1"));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(stderr.contains("checker error: table full"), "{stderr}");
+    assert!(!stderr.contains("Inv"), "{stderr}");
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
+
+#[test]
+fn a_level_waiting_on_a_full_table_ends_promptly() {
+    // most of the level waits for room in the table, and the states that wait are checked
+    // in one pass over it, where probing the nearly full table for each took seconds
+    let spec = "cli/tests/specs/FanFill.tla";
+    let (ok, v) = runner_bfs(spec, &["--threads", "4", "--auto-start", "131072"]);
+    assert!(ok, "{v}");
+    assert_eq!(runner_counts(&v), (308_224, 615_424, 2));
+    assert!(v["extra"]["auto"]["grows"].as_u64() >= Some(1), "{v}");
+    let secs = v["seconds"].as_f64().expect("seconds");
+    assert!(secs < 5.0, "{secs} s");
 }
 
 #[test]
@@ -3340,6 +3391,86 @@ impl Drop for KillOnPanic {
                 libc::kill(pid, libc::SIGKILL);
             }
         }
+    }
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_checkpointing_spill_killed_by_a_signal_leaves_no_spill_directory() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+
+    // a checkpointing runner pauses on SIGINT and SIGTERM, but SIGHUP and SIGQUIT kill it,
+    // and warpspec removes the spill directory it leaves before dying of the signal too
+    let log = target().join("checkpoint_spill_signal.log");
+    for sig in [libc::SIGHUP, libc::SIGQUIT] {
+        let spill = fresh_dir(&format!("checkpoint-spill-sig{sig}"));
+        std::fs::create_dir_all(&spill).expect("spill dir");
+        let ck = fresh_dir(&format!("checkpoint-spill-sig{sig}-ck"));
+        let mut cmd = warpspec(&[
+            "check",
+            "cli/tests/specs/Slow.tla",
+            "--cpu",
+            "--threads",
+            "2",
+            "--compact",
+            "1024",
+            "--slots",
+            "2^10",
+            "--spill",
+            spill.to_str().expect("utf-8"),
+            "--spill-ram",
+            "0",
+            "--checkpoint",
+            ck.to_str().expect("utf-8"),
+        ]);
+        // SIGQUIT's default also dumps core, which the test has no use for
+        // SAFETY: setrlimit is a plain system call, safe between fork and exec
+        unsafe {
+            cmd.pre_exec(|| {
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).expect("create the log"))
+            .spawn()
+            .expect("spawn warpspec");
+        let mut guard = KillOnPanic(Some(child.id() as i32));
+        let start = Instant::now();
+        while !std::fs::read_dir(&spill)
+            .expect("spill dir")
+            .flatten()
+            .any(|e| {
+                e.file_name()
+                    .to_string_lossy()
+                    .starts_with("warpspec-spill-")
+            })
+        {
+            assert!(
+                start.elapsed() < std::time::Duration::from_secs(900),
+                "no spill directory appeared: {}",
+                std::fs::read_to_string(&log).unwrap_or_default()
+            );
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // SAFETY: kill has no memory-safety preconditions
+        assert_eq!(unsafe { libc::kill(child.id() as i32, sig) }, 0);
+        let status = child.wait().expect("wait for warpspec");
+        guard.0 = None;
+        assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
+        let left: Vec<_> = std::fs::read_dir(&spill)
+            .expect("spill dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "signal {sig} left {left:?}");
     }
 }
 

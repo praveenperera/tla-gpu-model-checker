@@ -313,12 +313,15 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
             .map_err(failed)?;
         pause.forward_to(child.id());
         // SIGHUP and SIGQUIT, which the runner does not pause on, kill its group as they
-        // kill every other child's, and Ctrl-Z stops it with this process
+        // kill every other child's, and Ctrl-Z stops it with this process. This process
+        // dies of them only once it has removed the spill directory the runner could not
+        let deferred = crate::proc::Deferred::start();
         let registered = crate::proc::Registered::new(child.id());
         let pid = child.id();
         let out = child.wait_with_output().map_err(failed)?;
         drop(registered);
         remove_spill_dirs(&spills, pid);
+        drop(deferred);
         out
     } else if !spills.is_empty() {
         // a signal kills the runner, which then cannot remove its spill directory as it does

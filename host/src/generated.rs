@@ -5,7 +5,7 @@
 //! compact table of model/cset.rs and run each level in three phases: expand into a
 //! level-only 8-byte table, filter out what the compact set holds, insert the rest
 
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
@@ -646,24 +646,28 @@ impl FpTable {
         self.insert_within::<P>(fp, MAX_PROBE)
     }
 
-    /// Whether the table holds `fp`, probing until an empty slot or every slot
-    fn contains<P: Spec>(&self, fp: u64) -> bool {
-        let cap = self.0.len() as u64;
-        let mut i = P::slot_of(fp, cap);
-        for _ in 0..cap {
-            match self.0[i as usize].load(Ordering::Relaxed) {
-                0 => return false,
-                k if k == fp => return true,
-                _ => {}
-            }
-
-            i += 1;
-            if i == cap {
-                i = 0;
-            }
+    /// The first of `states` with each fingerprint the table lacks. States wait for room only
+    /// once the table is nearly full, where probing for each absent fingerprint could cross
+    /// most of the table, so one pass over its slots finds the fingerprints it holds instead
+    fn lacks<'s, P: Spec>(&self, states: &'s [P::St], threads: usize) -> Vec<&'s P::St> {
+        let mut first: HashMap<u64, &P::St> = HashMap::with_capacity(states.len());
+        for s in states {
+            first.entry(P::fingerprint(s)).or_insert(s);
+        }
+        if first.is_empty() {
+            return Vec::new();
         }
 
-        false
+        let held = par_over(&[&self.0[..]], threads, Vec::new, |v, slot| {
+            let k = slot.load(Ordering::Relaxed);
+            if k != 0 && first.contains_key(&k) {
+                v.push(k);
+            }
+        });
+        for k in held.into_iter().flatten() {
+            first.remove(&k);
+        }
+        first.into_values().collect()
     }
 
     /// `insert_at`, reporting the table full after `probes` probes
@@ -1471,13 +1475,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // an invariant that state holds, and TLC checks only the state it keeps; the next
             // level grows the table first if it needs to
             if from == chunks.len() {
-                let mut seen = HashSet::with_capacity(part.pending.len());
-                for s in &part.pending {
-                    let fp = P::fingerprint(s);
-                    if !seen.insert(fp) || table.contains::<P>(fp) {
-                        continue;
-                    }
-
+                for s in table.lacks::<P>(&part.pending, threads) {
                     let code = P::invariants_hold(s);
                     if code != 0 {
                         part.err |= ERR_INVARIANT;
