@@ -113,6 +113,65 @@ fn c_model_runs_under_continue_and_dfid() {
     assert_eq!(v["dfid"]["complete"], true);
 }
 
+/// A checkpoint of a model library resumes under the same library, with TLC's counts or the
+/// whole trace from Init, and is refused under another library
+#[test]
+fn c_model_checkpoints_resume_under_the_same_library() {
+    let plain = build("diehard_ckpt", &[]);
+    // the same model built another way is other bytes, so it may not resume the checkpoint
+    let rebuilt = build("diehard_ckpt_o0", &["-O0"]);
+    let solved = build("diehard_ckpt_notsolved", &["-DWS_NOT_SOLVED"]);
+    let dir = |name: &str| {
+        let d = PathBuf::from(env!("CARGO_TARGET_TMPDIR")).join("model_abi_ckpt").join(name);
+        let _ = std::fs::remove_dir_all(&d);
+        std::fs::create_dir_all(d.parent().unwrap()).unwrap();
+        d
+    };
+    // a checkpoint at this depth pauses the run, as SIGINT would
+    let pause = |lib: &Path, d: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host"))
+            .args(["gen-cpu-bfs", "--threads", "2", "--checkpoint-interval", "0", "--lib"])
+            .arg(lib)
+            .arg("--checkpoint")
+            .arg(d)
+            .env("TLAGPU_PAUSE_AT_DEPTH", "3")
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(3), "{}", String::from_utf8_lossy(&out.stderr));
+    };
+    let recover = |lib: &Path, d: &Path| host(&["gen-cpu-bfs", "--lib", lib.to_str().unwrap(), "--recover", d.to_str().unwrap()]);
+
+    let d = dir("plain");
+    pause(&plain, &d);
+    let (ok, _, stderr) = recover(&rebuilt, &d);
+    assert!(!ok && stderr.contains("the --lib library differs"), "another library must not resume it: {stderr}");
+    let (ok, _, stderr) = recover(&solved, &d);
+    assert!(!ok && stderr.contains("its invariants is"), "{stderr}");
+    let (ok, v, stderr) = recover(&plain, &d);
+    assert!(ok, "{stderr}");
+    assert_eq!(counts(&v), (16, 97, 8));
+
+    let d = dir("notsolved");
+    pause(&solved, &d);
+    let (ok, v, stderr) = recover(&solved, &d);
+    assert!(!ok);
+    assert!(stderr.starts_with("Error: Invariant NotSolved is violated."), "{stderr}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(7), "the trace starts at Init: {v}");
+    assert_eq!(v["trace"][6]["vars"], serde_json::json!({"big": 4, "small": 3}));
+}
+
+/// `gen-cpu-simulate` walks a model library's behaviors as it walks the compiled-in DieHard's
+#[test]
+fn c_model_simulates_like_the_compiled_model() {
+    let lib = build("diehard_sim", &["-DWS_NOT_SOLVED"]);
+    let sim = ["--num-traces", "500", "--depth", "30", "--seed", "7", "--threads", "1"];
+    let (ok, v, _) = host(&[&["gen-cpu-simulate", "--lib", lib.to_str().unwrap()][..], &sim].concat());
+    let (want_ok, want, _) = host(&[&["gen-cpu-simulate", "--model", "trace_diehard"][..], &sim].concat());
+    assert!(!ok && !want_ok, "the jugs reach 4 gallons");
+    assert_eq!(v["violation"], serde_json::json!({"kind": "invariant", "name": "NotSolved"}));
+    assert_eq!(v["trace"], want["trace"]);
+}
+
 #[test]
 fn model_libraries_are_cpu_only_and_checked() {
     let lib = build("diehard_gpu", &[]);

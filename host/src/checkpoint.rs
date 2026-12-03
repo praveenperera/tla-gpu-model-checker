@@ -578,7 +578,7 @@ fn load(dir: &Path, id: &Value) -> Result<Loaded> {
             let got = saved.get(k).unwrap_or(&Value::Null);
             if got != want {
                 let why = match k.as_str() {
-                    "source_hash" => "the checkpoint is of a different model: the spec, its cfg or a generator flag such as --int-bits differs from the run that saved it".to_string(),
+                    "source_hash" => "the checkpoint is of a different model: the spec, its cfg, a generator flag such as --int-bits or the --lib library differs from the run that saved it".to_string(),
                     _ => format!("the checkpoint is of a different model: its {k} is {got}, this model's is {want}"),
                 };
                 return Err(bad(&why));

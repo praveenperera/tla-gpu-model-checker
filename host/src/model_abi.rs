@@ -35,7 +35,7 @@ use std::sync::{Mutex, OnceLock};
 
 use color_eyre::eyre::{Result, WrapErr, bail, ensure, eyre};
 
-use crate::generated::{GenSink, LiveCheck, LiveMeta, Spec, SpecMeta};
+use crate::generated::{GenSink, LiveCheck, LiveMeta, ModelCode, Spec, SpecMeta};
 use crate::trace;
 
 /// The version of the table layout this runner reads
@@ -323,6 +323,8 @@ pub fn installed_width() -> usize {
 pub fn load(path: &Path) -> Result<()> {
     // dlopen searches the library path for a name without a slash, not the working directory
     let path = &std::path::absolute(path).wrap_err_with(|| format!("resolve {}", path.display()))?;
+    // a checkpoint of this library resumes only under the same bytes
+    let code = ModelCode::Library(crate::checkpoint::fnv(&std::fs::read(path).wrap_err_with(|| format!("read model library {}", path.display()))?));
     // SAFETY: loading a library runs its initializers; the user asked for this library
     let lib = unsafe { libloading::Library::new(path) }.wrap_err_with(|| format!("load model library {}", path.display()))?;
     let vt = {
@@ -332,19 +334,19 @@ pub fn load(path: &Path) -> Result<()> {
         unsafe { entry() }
     };
     // SAFETY: the library stays mapped while `install` reads the table, and then for good
-    unsafe { install(vt, Some(lib)) }.wrap_err_with(|| format!("model library {}", path.display()))
+    unsafe { install(vt, Some(lib), code) }.wrap_err_with(|| format!("model library {}", path.display()))
 }
 
-/// Checks the table at `vt` and installs its model in place of any installed before. Every
-/// call into the model checks it fits the width its driver runs at, so a replacement never
-/// hands a callback a state shorter than the model reads
+/// Checks the table at `vt` and installs its model, identified by `code`, in place of any
+/// installed before. Every call into the model checks it fits the width its driver runs at, so
+/// a replacement never hands a callback a state shorter than the model reads
 ///
 /// # Safety
 /// `vt` must be null or point at a `ModelVTable` whose pointers, and the callbacks' behavior,
 /// follow the ABI, valid for as long as the process runs or `lib` is mapped
-pub unsafe fn install(vt: *const ModelVTable, lib: Option<libloading::Library>) -> Result<()> {
+pub unsafe fn install(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode) -> Result<()> {
     // SAFETY: the caller's contract
-    let loaded = unsafe { parse(vt, lib)? };
+    let loaded = unsafe { parse(vt, lib, code)? };
     CURRENT.store(Box::into_raw(Box::new(loaded)), Ordering::Release);
     Ok(())
 }
@@ -398,7 +400,7 @@ fn intern(s: &str) -> &'static str {
 
 /// # Safety
 /// As `install`
-unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>) -> Result<Loaded> {
+unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: ModelCode) -> Result<Loaded> {
     let version = vt.cast::<u32>();
     ensure!(!version.is_null() && version.is_aligned(), "{ENTRY_SYMBOL} returned an invalid table pointer");
     // SAFETY: every version's table starts with its version, so these 4 bytes are the table's
@@ -441,6 +443,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>) -> Res
 
     let meta: &'static SpecMeta = Box::leak(Box::new(SpecMeta {
         name,
+        code,
         check_deadlock: m.check_deadlock,
         init_generated: m.init_generated,
         invariant_names,
@@ -915,6 +918,7 @@ mod tests {
     use serde_json::Value;
 
     use super::*;
+    use crate::checkpoint::CheckpointArgs;
     use crate::generated::{self, GenArgs, Stopped, TraceArgs};
     use crate::spill::SpillArgs;
 
@@ -1200,8 +1204,9 @@ mod tests {
     }
 
     /// `P` run compiled in and through the ABI at its own width and at `wide` words, with and
-    /// without its own fingerprint, must end the same way; and under `--continue` and `--dfid`
-    /// too unless `bfs_only`, for a model whose whole state space is slow to search
+    /// without its own fingerprint, must end the same way; and under `--continue`, `--dfid` and
+    /// a seeded `--simulate` too unless `bfs_only`, for a model whose whole state space is slow
+    /// to search
     fn same<P: Spec>(compact: Option<u64>, wide: bool) {
         same_with::<P>(compact, wide, false);
     }
@@ -1210,26 +1215,43 @@ mod tests {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let spill = SpillArgs { spill: None, spill_ram: None };
         let name = P::meta().name;
-        let want = outcome(generated::cpu_run(&args(Some(name), false), 4, 1 << 23, compact, &spill));
+        let want = outcome(generated::cpu_run(&args(Some(name), false), 4, 1 << 23, compact, &spill, &CheckpointArgs::default()));
         let t = args(None, true).trace;
         // --continue and --dfid run the same model through their own drivers
-        let others = (!bfs_only).then(|| (outcome(crate::continue_check::run::<P>(false, 4, 1 << 23, t)), outcome(crate::dfid::run::<P>(false, 6, true))));
+        // a fixed seed walks the same behaviors on one worker, so both runs see the same states
+        let sim = crate::simulate::SimArgs { num_traces: 200, depth: 20, seed: Some(11) };
+        let safety = GenArgs { skip_liveness: true, ..args(None, true) };
+        let others = (!bfs_only).then(|| {
+            (
+                outcome(crate::continue_check::run::<P>(false, 4, 1 << 23, t)),
+                outcome(crate::dfid::run::<P>(false, 6, true)),
+                outcome(crate::simulate::run::<P>(&safety, 1, &sim)),
+            )
+        });
+        if let Some(runs) = &others {
+            for r in [&runs.0, &runs.1, &runs.2] {
+                assert!(!r.starts_with("error"), "{name}: {r}");
+            }
+        }
         for own_fp in [true, false] {
-            unsafe { install(Bridge::<P>::vtable(own_fp), None) }.unwrap();
+            unsafe { install(Bridge::<P>::vtable(own_fp), None, P::meta().code) }.unwrap();
             assert_eq!(installed_width(), width_for(P::W).unwrap());
-            let got = outcome(generated::cpu_run(&args(None, true), 4, 1 << 23, compact, &spill));
+            let got = outcome(generated::cpu_run(&args(None, true), 4, 1 << 23, compact, &spill, &CheckpointArgs::default()));
             assert_eq!(got, want, "{name} through the ABI (own fingerprint: {own_fp})");
-            if let Some((want_continue, want_dfid)) = &others {
+            if let Some((want_continue, want_dfid, want_sim)) = &others {
                 let got = outcome(with_dynamic!(D, crate::continue_check::run::<D>(false, 4, 1 << 23, t)));
                 assert_eq!(&got, want_continue, "{name} --continue through the ABI (own fingerprint: {own_fp})");
                 let got = outcome(with_dynamic!(D, crate::dfid::run::<D>(false, 6, true)));
                 assert_eq!(&got, want_dfid, "{name} --dfid through the ABI (own fingerprint: {own_fp})");
+                let got = outcome(with_dynamic!(D, crate::simulate::run::<D>(&safety, 1, &sim)));
+                assert_eq!(&got, want_sim, "{name} --simulate through the ABI (own fingerprint: {own_fp})");
             }
             if wide {
                 // a width past the model's own pads its states with zero words
                 let t = args(None, true).trace;
-                let got = outcome(generated::traced::<DynamicSpec<9>>(generated::cpu_bfs_of::<DynamicSpec<9>>(false, 4, 1 << 16), t, 4));
-                let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, 1 << 16), t, 4));
+                let none = CheckpointArgs::default();
+                let got = outcome(generated::traced::<DynamicSpec<9>>(generated::cpu_bfs_of::<DynamicSpec<9>>(false, 4, 1 << 16, &none), t, 4));
+                let want = outcome(generated::traced::<P>(generated::cpu_bfs_of::<P>(false, 4, 1 << 16, &none), t, 4));
                 assert_eq!(got, want, "{name} padded to 9 words");
             }
         }
@@ -1273,13 +1295,13 @@ mod tests {
             let vt = Bridge::<P>::vtable(true).cast_mut();
             let (vt, meta) = unsafe { (&mut *vt, &mut *vt.as_ref().unwrap().meta.cast_mut()) };
             edit(vt, meta);
-            let err = unsafe { install(vt, None) }.err().map(|e| format!("{e:#}")).unwrap_or_default();
+            let err = unsafe { install(vt, None, ModelCode::Library(0)) }.err().map(|e| format!("{e:#}")).unwrap_or_default();
             assert!(err.contains(want), "want {want:?}, got {err:?}");
         };
         refuse(&|v, _| v.abi_version = ABI_VERSION + 1, "ABI version 2");
         // a table of another version may be shorter than this one; only its version is read
         let short: &'static u64 = Box::leak(Box::new(7));
-        let err = unsafe { install((short as *const u64).cast(), None) }.unwrap_err();
+        let err = unsafe { install((short as *const u64).cast(), None, ModelCode::Library(0)) }.unwrap_err();
         assert!(format!("{err:#}").contains("ABI version 7"), "{err:#}");
         refuse(&|_, m| m.words = 0, "a state of 0 words");
         refuse(&|_, m| m.words = MAX_WORDS + 1, "a state of 65 words");
@@ -1288,12 +1310,12 @@ mod tests {
         refuse(&|v, _| v.init = Some(misaligned_init), "init emitted a misaligned state");
         refuse(&|_, m| m.var_names = std::ptr::null(), "var_names: null pointer");
         refuse(&|_, m| m.name = StrRef { ptr: b"\xff".as_ptr(), len: 1 }, "name is not UTF-8");
-        assert!(unsafe { install(std::ptr::null(), None) }.is_err());
+        assert!(unsafe { install(std::ptr::null(), None, ModelCode::Library(0)) }.is_err());
 
         // a liveness check of a symmetry-reduced graph could pass on a cycle no behavior has
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
-        let err = unsafe { install(vt, None) }.unwrap_err();
+        let err = unsafe { install(vt, None, ModelCode::Library(0)) }.unwrap_err();
         assert!(format!("{err:#}").contains("under SYMMETRY are not supported"), "{err:#}");
     }
 
@@ -1350,7 +1372,7 @@ mod tests {
         let with = |edit: &dyn Fn(&mut ModelVTable)| {
             let vt = Bridge::<P>::vtable(true).cast_mut();
             edit(unsafe { &mut *vt });
-            unsafe { install(vt, None) }.unwrap();
+            unsafe { install(vt, None, ModelCode::Library(0)) }.unwrap();
         };
         let spill = SpillArgs { spill: None, spill_ram: None };
 
@@ -1360,7 +1382,7 @@ mod tests {
         });
         assert!(msg.contains("fingerprint returned 0"), "{msg}");
         // a whole run stops too, rather than merging every state into one key
-        assert!(catch_unwind(AssertUnwindSafe(|| generated::cpu_run(&args(None, true), 2, 1 << 16, None, &spill))).is_err());
+        assert!(catch_unwind(AssertUnwindSafe(|| generated::cpu_run(&args(None, true), 2, 1 << 16, None, &spill, &CheckpointArgs::default()))).is_err());
 
         with(&|v| {
             v.fingerprint = None;
@@ -1385,7 +1407,7 @@ mod tests {
 
         // a model installed after a driver chose a narrower width is never handed its states
         type Wide = generated::trace_values::Params;
-        unsafe { install(Bridge::<Wide>::vtable(true), None) }.unwrap();
+        unsafe { install(Bridge::<Wide>::vtable(true), None, Wide::meta().code) }.unwrap();
         let msg = panic_of(|| {
             D::fingerprint(&[0]);
         });
