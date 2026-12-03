@@ -976,8 +976,11 @@ fn trace(
             "no counterexample trace: the GPU trace kernels failed ({e:#}); rerun with --cpu for the CPU runner's trace"
         )
     }
+    let target = failure.target().ok_or_else(|| {
+        "no counterexample trace: the GPU trace search has no target for a successor that overflowed; rerun with --cpu for the CPU runner's trace".to_string()
+    })?;
     let mut tracer = Tracer::new(model).map_err(kernels)?;
-    let path = warpspec_trace::reconstruct(&mut tracer, failure.target(), limit).map_err(|e| {
+    let path = warpspec_trace::reconstruct(&mut tracer, target, limit).map_err(|e| {
         match e {
             warpspec_trace::search::Error::Limit(_) => format!(
                 "no counterexample trace: {e}; rerun with a higher --trace-limit, which bounds the states the trace search keeps"
@@ -1314,10 +1317,17 @@ fn simulate(
         report.timings.search_s = run.seconds;
         s.run = Some(run);
     }
+    let mut verdict = parsed.verdict;
     if let Some(cause) = ran.cause.filter(|_| !opts.no_trace) {
         // the trace is extra: the verdict stands without it, as the CPU runner's does
         match sim_trace(&sim, model, layout, &o, ended, cause) {
             Ok(r) => {
+                // as the runner's trace names the action that overflowed (outcome.rs)
+                if let Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action })) =
+                    &mut verdict
+                {
+                    *action = r.json["violation"]["name"].as_str().map(str::to_string);
+                }
                 report.trace = r.json.get("trace").cloned();
                 report.trace_text = Some(r.text.trim_end().to_string());
             }
@@ -1325,7 +1335,7 @@ fn simulate(
         }
     }
     report.timings.run_s = start.elapsed().as_secs_f64();
-    Ok(Stage::Done(parsed.verdict))
+    Ok(Stage::Done(verdict))
 }
 
 /// The counterexample of a simulation that `ended` on `cause`: the failing behavior walked
@@ -1350,7 +1360,7 @@ fn sim_trace(
     let kernels = |e: &dyn std::fmt::Display| {
         format!("no counterexample trace: the GPU trace kernels failed ({e:#}); {CPU_TRACE}")
     };
-    let failure = match cause {
+    let mut failure = match cause {
         Cause::Deadlock => Failure::Deadlock,
         Cause::Invariant(code) => {
             let (kind, name) = match model.meta.inv_failure(code) {
@@ -1365,17 +1375,13 @@ fn sim_trace(
             };
             Failure::Invariant { code, kind, name }
         }
-        Cause::Overflow => {
-            return Err(format!(
-                "no counterexample trace: the GPU trace does not cover a successor that overflowed the encoding yet; {CPU_TRACE}, which names the action"
-            ));
-        }
+        // the slot that overflowed is found once the walk is replayed
+        Cause::Overflow => Failure::Overflow { slot: None },
     };
     let w = model.meta.words;
     let path = match ended {
         Ended::Passed => return Err("no counterexample trace: no behavior failed".to_string()),
         Ended::Init { index, .. } => warpspec_trace::Path {
-            target: failure.target(),
             states: vec![model.meta.init[index * w..(index + 1) * w].to_vec()],
             slots: Vec::new(),
         },
@@ -1392,12 +1398,23 @@ fn sim_trace(
                 ));
             }
             let mut tracer = Tracer::new(model).map_err(|e| kernels(&e))?;
-            warpspec_trace::label(&mut tracer, states, failure.target()).map_err(|e| match e {
-                warpspec_trace::search::Error::Expand(e) => kernels(&e),
-                e => format!(
-                    "no counterexample trace: {e}, a bug in the Metal simulation; {CPU_TRACE}"
-                ),
-            })?
+            let path =
+                warpspec_trace::label(&mut tracer, states, failure.end()).map_err(|e| match e {
+                    warpspec_trace::search::Error::Expand(e) => kernels(&e),
+                    e => format!(
+                        "no counterexample trace: {e}, a bug in the Metal simulation; {CPU_TRACE}"
+                    ),
+                })?;
+            if let Failure::Overflow { slot } = &mut failure {
+                let last = path.states.last().expect("label keeps the walk's states");
+                *slot = tracer.overflow_slot(last).map_err(|e| kernels(&e))?;
+                if slot.is_none() {
+                    return Err(format!(
+                        "no counterexample trace: no action overflows from the last state of behavior {id}, a bug in the Metal simulation; {CPU_TRACE}"
+                    ));
+                }
+            }
+            path
         }
     };
     Ok(warpspec_trace::render(layout, &path, &failure))

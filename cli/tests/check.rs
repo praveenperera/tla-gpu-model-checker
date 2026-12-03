@@ -1801,6 +1801,8 @@ State 6: <Send(p2,0)>
         for (spec, code) in [
             ("cli/tests/specs/Jugs.tla", 12),
             ("cli/tests/specs/Countdown.tla", 11),
+            // an overflow computing a successor, whose trace names the action
+            ("specs/regress/TraceOverflow.tla", 75),
         ] {
             let cpu = sim(spec, &["--cpu"], code);
             for backend in [&["--gpu"][..], &[]] {
@@ -1809,6 +1811,7 @@ State 6: <Send(p2,0)>
                 assert_eq!(gpu["result"], cpu["result"], "{gpu}");
                 assert_eq!(gpu["violation"], cpu["violation"], "{gpu}");
                 assert_eq!(gpu["trace"], cpu["trace"], "{gpu}");
+                assert_eq!(gpu["error"], cpu["error"], "{gpu}");
                 assert_eq!(simulation_counts(&gpu), simulation_counts(&cpu), "{gpu}");
             }
         }
