@@ -17,7 +17,7 @@ The cache (`~/.cache/warpspec`, `%LOCALAPPDATA%\warpspec` on Windows, or `--cach
 | Path | Contents |
 |---|---|
 | `runtime/<hash>/` | The embedded driver sources, one tree per CLI build, without the kernel sources that only GPU builds read |
-| `models/<key>/` | `model.rs`, its `models.rs` list and the compiled `runner` (`runner.exe` on Windows); GPU entries also hold `gpu-src/` with the model's PTX. A zero-rustc CPU check keeps the C lowering in `zero/<hash>/`, named by the hash of `model.c` and its description `model.json`, with `jit-verified` once Cranelift has compiled the model and `libmodel-<hash>.so` (`.dylib` on macOS, `model-<hash>.dll` on Windows) once a C compiler has |
+| `models/<key>/` | `model.rs`, its `models.rs` list and the compiled `runner` (`runner.exe` on Windows); GPU entries also hold `gpu-src/` with the model's PTX. A zero-rustc CPU check keeps the C lowering in `zero/<hash>/`, named by the hash of `model.c` and its description `model.json`, with `jit-verified` once Cranelift has compiled the model and `libmodel-<arch>-<hash>.so` (`.dylib` on macOS, `model-<arch>-<hash>.dll` on Windows) once a C compiler has |
 | `inputs/<key>.json` | What the generator wrote for one set of inputs, so an unchanged check skips it |
 | `targets/<hash>/` | The cargo target directory every runner built from runtime `<hash>` shares, where the host library compiles once and a new model recompiles only the runner binary. Each warpspec revision's runtime has its own, so two revisions sharing a cache never build over each other's artifacts |
 | `cuda/` | NVRTC's output for each model, `<key>.cubin` and `<key>.ptx`, keyed by a hash of the CUDA C++ program, the arch, NVRTC's options and its version |
@@ -163,14 +163,14 @@ A model lowered to C becomes a library with `-std=c99 -O2 -shared` (`cli/src/cc_
 
 1. `WARPSPEC_CC`, a program and its leading arguments (for example `zig cc`). A value that names an existing file is that program alone, spaces and all. Otherwise it splits on whitespace, and quotes keep a word whole. When it is set, it is the only candidate, so a broken override is an error rather than skipped.
 2. `clang`, `gcc` and `cc` on `PATH`, skipping a file of that name without execute permission so it does not hide a working one later on `PATH`.
-3. `zig` on `PATH`, then a Zig installed earlier under `<cache>/toolchains/zig-<version>/`, run as `zig cc`. A cached Zig that fails the probe is replaced by a fresh download when the download is allowed.
+3. `zig` on `PATH`, then a Zig installed earlier under `<cache>/toolchains/zig-<version>-<platform>/`, run as `zig cc`. A cached Zig that fails the probe is replaced by a fresh download when the download is allowed.
 4. A Zig download, only with consent: `--install-zig` or `WARPSPEC_INSTALL_ZIG` set to `1`, `true` or `yes` (in any case), or a yes to a `[y/N]` prompt on an interactive terminal outside CI. A non-interactive run (stdin, stdout or stderr not a terminal, as when piped into `tee`, or CI) never prompts, so it downloads only when `--install-zig` or `WARPSPEC_INSTALL_ZIG` opts in explicitly. Without consent discovery returns `Unavailable` with every candidate it tried, so a caller can fall back to a backend that needs no C compiler.
 
-The download is the official Zig 0.17.1 release for `x86_64-linux`, `aarch64-linux`, `aarch64-macos` or `x86_64-windows`, fetched with the system's `curl` over HTTPS only. Its SHA-256 must equal the hash pinned in the source before `tar` unpacks it. It unpacks into a staging directory beside the destination and moves into place with one rename, so an interrupted or concurrent install never leaves a partial toolchain. Installs into one cache take a lock and hold it until the new Zig passes its probe. The pinned hash checks the download, not the cache afterwards. Discovery runs the Zig it finds in the cache, as `check` runs the runners it finds there, so the cache directory must be writable only by the user. The cache layout gains:
+The download is the official Zig 0.17.1 release for `x86_64-linux`, `aarch64-linux`, `aarch64-macos`, `x86_64-macos` or `x86_64-windows`, fetched with the system's `curl` over HTTPS only. Its SHA-256 must equal the hash pinned in the source before `tar` unpacks it. It unpacks into a staging directory beside the destination and moves into place with one rename, so an interrupted or concurrent install never leaves a partial toolchain. Installs into one cache take a lock and hold it until the new Zig passes its probe. The pinned hash checks the download, not the cache afterwards. Discovery runs the Zig it finds in the cache, as `check` runs the runners it finds there, so the cache directory must be writable only by the user. The cache layout gains:
 
 | Path | Contents |
 |---|---|
-| `toolchains/zig-<version>/` | The Zig the installer downloaded, used as `zig cc` |
+| `toolchains/zig-<version>-<platform>/` | The Zig the installer downloaded, used as `zig cc` |
 
 ### Cranelift CPU JIT
 
