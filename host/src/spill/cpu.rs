@@ -251,3 +251,51 @@ pub(crate) fn run<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, cf
     let out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "level_slots": slots, "alloc_s": alloc_s, "inline": inline, "compact": {"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()}, "spill": spill}));
     Ok(crate::checkpoint::reported(ck, out, paused))
 }
+
+#[cfg(all(test, not(feature = "sweep")))]
+mod tests {
+    use std::path::PathBuf;
+
+    use super::*;
+    use crate::generated::{Cause, Stopped, lm_c6, trace_diehard};
+
+    /// The spill tier's search of `P` on a level table of `slots` slots that doubles when one
+    /// state's successors overflow it if `grow`, with every run in host memory under `dir`
+    fn tiny<P: Spec>(slots: u64, grow: bool, dir: &str) -> Result<(u64, u64, u64)> {
+        let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../target/spill-tests").join(dir);
+        std::fs::create_dir_all(&dir)?;
+        let cfg = Config { dir, ram: 1 << 30 };
+        let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(1 << 16)?, threads: 4, inline: false, chunk: 1024, grow, _p: PhantomData };
+        let (t, _, _) = search::<P, _>(&mut eng, &cfg, 4, false, None, P::meta().check_deadlock)?;
+        Ok((t.distinct, t.gen_all, t.depth))
+    }
+
+    fn stopped(r: Result<(u64, u64, u64)>) -> Stopped {
+        r.expect_err("a stopped run").downcast::<Stopped>().expect("a spec error")
+    }
+
+    #[test]
+    fn a_level_table_one_states_successors_overflow_grows_and_keeps_the_counts() {
+        let want = tiny::<lm_c6::Params>(1 << 16, false, "grow-lm-fixed").expect("lm_c6 holds");
+        assert_eq!(want, (724_274, 2_729_079, 61));
+        assert_eq!(tiny::<lm_c6::Params>(2, true, "grow-lm-tiny").expect("lm_c6 holds"), want);
+
+        let err = tiny::<lm_c6::Params>(2, false, "grow-lm-off").expect_err("a full level table");
+        assert!(err.to_string().contains("table full"), "{err:#}");
+    }
+
+    #[test]
+    fn a_violation_among_one_states_overflowing_successors_is_found() {
+        let want = stopped(tiny::<trace_diehard::Params>(1 << 16, false, "grow-dh-fixed"));
+        assert!(matches!(want.cause, Cause::Invariant { .. }), "{:?}", want.cause);
+        let got = stopped(tiny::<trace_diehard::Params>(2, true, "grow-dh-tiny"));
+        assert_eq!(got.cause, want.cause);
+        assert_eq!(got.other, 0);
+
+        // without growing, the overflowing states' successors are dropped and the jugs never
+        // reach 4 gallons
+        let err = tiny::<trace_diehard::Params>(2, false, "grow-dh-off").expect_err("a full level table");
+        assert!(err.downcast_ref::<Stopped>().is_none_or(|s| !matches!(s.cause, Cause::Invariant { .. })), "{err:#}");
+        assert!(err.to_string().contains("table full"), "{err:#}");
+    }
+}

@@ -100,6 +100,93 @@ fn spill_to_files_keeps_tlc_counts() {
     );
 }
 
+/// The JSON summary a `gen-cpu-bfs` of `spec`'s runner prints with `args`, built by
+/// `warpspec check --build-only`, and whether it succeeded
+fn runner_bfs(spec: &str, args: &[&str]) -> (bool, Value) {
+    let built = run(&["check", spec, "--cpu", "--build-only", "--json"]);
+    let v = json(&built);
+    assert_eq!(built.status.code(), Some(0), "{v}");
+    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let out = Command::new(runner)
+        .args([
+            "gen-cpu-bfs",
+            "--model",
+            "user_spec",
+            "--skip-liveness",
+            "--no-trace",
+        ])
+        .args(args)
+        .output()
+        .expect("run the runner");
+    let summary = stdout(&out)
+        .lines()
+        .last()
+        .and_then(|l| serde_json::from_str(l).ok())
+        .unwrap_or(Value::Null);
+    (out.status.success(), summary)
+}
+
+fn runner_counts(v: &Value) -> (u64, u64, u64) {
+    (
+        v["distinct"].as_u64().expect("distinct"),
+        v["generated_all"].as_u64().expect("generated"),
+        v["depth"].as_u64().expect("depth"),
+    )
+}
+
+#[test]
+fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
+    // the wrapped state breaks Inv, but its orbit's representative is Init's state, which a
+    // run already holds once the search has spilled, so TLC never checks it
+    let spec = "cli/tests/specs/SymWrap.tla";
+    let (ok, fixed) = runner_bfs(spec, &["--threads", "4", "--slots", "1024"]);
+    assert!(ok, "{fixed}");
+    assert_eq!(runner_counts(&fixed), (41, 42, 41));
+    let mut spilled = 0;
+    for ram in ["256", "1K", "4K"] {
+        let dir = target().join("symwrap-spill").join(ram);
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("spill dir");
+        let (ok, v) = runner_bfs(
+            spec,
+            &[
+                "--threads",
+                "4",
+                "--auto-start",
+                "16",
+                "--auto-ram",
+                ram,
+                "--auto-spill-dir",
+                dir.to_str().expect("utf-8"),
+            ],
+        );
+        assert!(ok, "--auto-ram {ram}: {v}");
+        assert_eq!(runner_counts(&v), (41, 42, 41), "--auto-ram {ram}");
+        spilled += usize::from(v["extra"]["auto"]["spilled"] == true);
+        assert_eq!(
+            std::fs::read_dir(&dir).expect("spill dir").count(),
+            0,
+            "--auto-ram {ram}"
+        );
+    }
+    assert!(spilled > 0, "no budget spilled");
+}
+
+#[test]
+fn symmetry_keeps_inits_first_state_of_an_orbit_on_any_thread_count() {
+    // Init lists x = a first in each orbit, and only x = b has a second successor
+    let spec = "cli/tests/specs/SymInitWide.tla";
+    for threads in ["1", "8"] {
+        for table in [&[][..], &["--slots", "4096"][..]] {
+            let mut args = vec!["--threads", threads];
+            args.extend_from_slice(table);
+            let (ok, v) = runner_bfs(spec, &args);
+            assert!(ok, "{args:?}: {v}");
+            assert_eq!(runner_counts(&v), (600, 1800, 1), "{args:?}");
+        }
+    }
+}
+
 #[test]
 fn lamport_mutex_finds_its_cfg_and_matches_tlc() {
     let out = run(&[
