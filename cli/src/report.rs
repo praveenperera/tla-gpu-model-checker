@@ -290,7 +290,7 @@ impl Report {
         }
         if let Some(a) = &self.draft.alias {
             if let Some(e) = &a.error {
-                println!("Error: {e}. The trace below prints the state's variables.");
+                println!("Error: {e}.");
             }
             for w in &a.warnings {
                 println!("Warning: {w}.");

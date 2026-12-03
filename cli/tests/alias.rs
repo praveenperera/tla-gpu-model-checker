@@ -1,6 +1,6 @@
-//! The cfg's ALIAS against TLC: each counterexample of `cli/tests/specs/AliasTrace.tla` and
-//! `AliasLasso.tla` printed through an ALIAS, on every backend, compared with TLC's single-worker
-//! logs in `results/tlc/regress/alias_*-w1.log`
+//! The cfg's ALIAS against TLC: each counterexample of `cli/tests/specs/AliasTrace.tla`,
+//! `AliasShapes.tla` and `AliasLasso.tla` printed through an ALIAS, on every backend, compared
+//! with TLC's single-worker logs in `results/tlc/regress/alias_*-w1.log`
 
 #[path = "support/harness.rs"]
 mod harness;
@@ -13,6 +13,12 @@ const SPEC: &str = "cli/tests/specs/AliasTrace.tla";
 
 fn cfg(alias: &str) -> String {
     format!("cli/tests/specs/AliasTrace{alias}.cfg")
+}
+
+const SHAPES: &str = "cli/tests/specs/AliasShapes.tla";
+
+fn shapes(alias: &str) -> String {
+    format!("cli/tests/specs/AliasShapes{alias}.cfg")
 }
 
 /// The counterexample a TLC log prints, without TLC's location suffix on action names
@@ -225,18 +231,122 @@ fn continued_and_simulated_traces_are_aliased() {
     assert_eq!(last["vars"]["next"], 3, "the last state steps to itself");
 }
 
-/// An ALIAS the generator cannot fold stops the check before the search, naming it
+/// Records built through IF, CASE, LET, nested constructors and operator calls keep their
+/// constructors' field order; a function constructor over an empty domain prints no fields, a
+/// `_format` without `%n` runs into the next state's header, the cfg's substitution picks the
+/// operator the ALIAS names, and a model value named `Nat` reads back as one
+#[test]
+fn shaped_aliases_match_tlc() {
+    for (alias, log) in [
+        ("Cond", "alias_shapes_cond-w1.log"),
+        ("Cased", "alias_shapes_cased-w1.log"),
+        ("Let", "alias_shapes_let-w1.log"),
+        ("Nested", "alias_shapes_nested-w1.log"),
+        ("Called", "alias_shapes_called-w1.log"),
+        ("EmptyFun", "alias_shapes_empty_fun-w1.log"),
+        ("OneLine", "alias_shapes_one_line-w1.log"),
+        ("Subst", "alias_shapes_subst-w1.log"),
+    ] {
+        let out = check(&["check", SHAPES, &shapes(alias), "--cpu"]);
+        assert_eq!(ours(&out), tlc(log), "ALIAS {alias}");
+    }
+    let v = json(&check(&[
+        "check",
+        SHAPES,
+        &shapes("Nested"),
+        "--cpu",
+        "--json",
+    ]));
+    assert_eq!(v["trace"][1]["tla"]["outer"], "[z |-> 1, a |-> 1]");
+    assert_eq!(v["trace"][1]["vars"]["value"], "Nat");
+    assert_eq!(v["alias"]["warnings"], serde_json::json!([]));
+}
+
+/// An error evaluating the ALIAS on one state, a missing field or one inside `ENABLED`,
+/// prints that state's variables and `_ALIASEvalError`, and every other state its fields; a
+/// `<<>>` is no record and prints the variables
+#[test]
+fn an_error_on_one_state_leaves_the_rest_aliased() {
+    for (alias, log, msg) in [
+        ("Missing", "alias_shapes_missing-w1.log", "no field missing"),
+        (
+            "EnabledErr",
+            "alias_shapes_enabled_err-w1.log",
+            "6 \\\\div 0",
+        ),
+        ("EmptyTup", "alias_shapes_empty_tup-w1.log", ""),
+    ] {
+        let mut want = states(&tlc(log));
+        let out = check(&["check", SHAPES, &shapes(alias), "--cpu"]);
+        let mut got = states(&ours(&out));
+        assert_eq!(want.len(), 3, "{want:?}");
+        for (i, (w, g)) in want.iter_mut().zip(&mut got).enumerate() {
+            // TLC words its errors its own way
+            let (tlc_msg, ours_msg) = (w.remove("_ALIASEvalError"), g.remove("_ALIASEvalError"));
+            assert_eq!(
+                tlc_msg.is_some(),
+                ours_msg.is_some(),
+                "ALIAS {alias} state {i}"
+            );
+            if let Some(m) = ours_msg {
+                assert!(m.contains(msg), "{m}");
+            }
+        }
+        assert_eq!(got, want, "ALIAS {alias}");
+    }
+}
+
+/// A state the generator cannot fold the ALIAS on prints its variables and the check says
+/// why, while the states it can fold keep their fields
+#[test]
+fn a_state_the_generator_cannot_fold_prints_its_variables_alone() {
+    let out = check(&["check", SHAPES, &shapes("LaterRefused"), "--cpu", "--json"]);
+    let v = json(&out);
+    assert_eq!(v["trace"][0]["vars"], serde_json::json!({"a": 0}));
+    assert_eq!(
+        v["trace"][1]["vars"],
+        serde_json::json!({"mv": "Nat", "x": 1})
+    );
+    let e = v["alias"]["error"].as_str().expect("an error");
+    assert!(
+        e.starts_with("ALIAS LaterRefused cannot be evaluated: ")
+            && e.contains("TLCGet")
+            && e.ends_with("on states 2, 3, those states print their variables"),
+        "{e}"
+    );
+    let text = stdout(&check(&["check", SHAPES, &shapes("LaterRefused"), "--cpu"]));
+    assert!(
+        text.contains("Error: ALIAS LaterRefused cannot be evaluated: "),
+        "{text}"
+    );
+    assert!(
+        text.contains("State 1: <Initial predicate>\na = 0\n"),
+        "{text}"
+    );
+}
+
+/// An ALIAS the generator cannot fold, or whose `_format` Java rejects, stops the check
+/// before the search, naming it
 #[test]
 fn an_alias_the_generator_cannot_fold_is_refused() {
-    let out = run(&["check", SPEC, &cfg("Level"), "--cpu", "--json"]);
-    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
-    let v = json(&out);
-    assert_eq!(v["error"]["kind"], "generation");
-    let msg = v["error"]["message"].as_str().expect("a message");
-    assert!(
-        msg.starts_with("ALIAS Level cannot be evaluated: ") && msg.contains("TLCGet"),
-        "{msg}"
-    );
+    for (spec, cfg, want) in [
+        (SPEC, cfg("Level"), "ALIAS Level cannot be evaluated: "),
+        (
+            SHAPES,
+            shapes("ZeroWidth"),
+            "ALIAS ZeroWidth: the ALIAS's _format \"%0s\"",
+        ),
+    ] {
+        let out = run(&["check", spec, &cfg, "--cpu", "--json"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let v = json(&out);
+        assert_eq!(v["error"]["kind"], "generation");
+        let msg = v["error"]["message"].as_str().expect("a message");
+        assert!(msg.starts_with(want), "{msg}");
+        if cfg.ends_with("Level.cfg") {
+            assert!(msg.contains("TLCGet"), "{msg}");
+        }
+    }
 }
 
 /// The ALIAS only rewrites traces: the generated model is the one without it

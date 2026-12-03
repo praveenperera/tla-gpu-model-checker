@@ -1955,8 +1955,9 @@ fn compile_staged(
         })
         .collect::<BTreeSet<_>>()
         .len();
-    // the ALIAS changes no code, but one the stager cannot fold is refused now rather than
-    // when a trace is printed, tried on an initial state stepping to itself
+    // the ALIAS changes no code, but one the stager cannot fold, or whose `_format` Java
+    // would reject, is refused now rather than when a trace is printed, tried on an initial
+    // state stepping to itself
     if let Some(n) = &cfg.alias {
         let a = alias::Alias::new(&g, n, &levels).map_err(e)?;
         let consts = |b: &Cx| -> Option<BTreeMap<String, CV>> {
@@ -1969,7 +1970,9 @@ fn compile_staged(
                 .collect()
         };
         if let Some(s) = init_brs.iter().find_map(consts) {
-            a.eval(&g, &s, &s).map_err(e)?;
+            let state: Vec<(String, CV)> = s.clone().into_iter().collect();
+            let aliased = a.eval(&g, &s, &s).map_err(e)?;
+            alias::print(&aliased, &state).map_err(|m| eyre!("ALIAS {n}: {m}"))?;
         }
     }
     let model = Model {
@@ -2076,6 +2079,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         .as_deref()
         .ok_or_else(|| eyre!("{} names no ALIAS", args.cfg.display()))?;
     let a = alias::Alias::new(&g, name, &levels).map_err(|m| eyre!(m))?;
+    let models = alias::model_values(&g);
     let req: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     let mut states = Vec::new();
     for s in req["states"]
@@ -2097,7 +2101,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
                 .ok_or(eyre!("{v} is not given as TLA+ text"))?;
             vals.push((
                 v.clone(),
-                alias::parse_value(text).map_err(|m| eyre!("{v}: {m}"))?,
+                alias::parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?,
             ));
         }
         states.push(vals);
@@ -2122,20 +2126,8 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
                 .ok_or(eyre!("a step is not [state, next state]"))
         };
         let (cur, next) = (ix(0)?, ix(1)?);
-        let aliased = a.eval(&g, &map(cur)?, &map(next)?).map_err(|m| eyre!(m))?;
-        let p = alias::print(&aliased, &states[cur]).map_err(|m| eyre!("ALIAS {name}: {m}"))?;
-        let mut out = serde_json::json!({"text": p.text, "tla": p.tla, "vars": p.vars});
-        match &aliased {
-            alias::Aliased::Fields { .. } => out["kind"] = "fields".into(),
-            alias::Aliased::EvalError(m) => {
-                out["kind"] = "eval_error".into();
-                out["message"] = m.clone().into();
-            }
-            alias::Aliased::NotRecord(v) => {
-                out["kind"] = "not_record".into();
-                out["value"] = layout::value(v).to_tla().into();
-            }
-        }
+        // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs
+        let out = a.step(&g, &map(cur)?, &map(next)?, &states[cur]);
         steps.push(out);
     }
     std::fs::write(

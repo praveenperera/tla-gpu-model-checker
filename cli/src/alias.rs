@@ -25,7 +25,8 @@ use crate::report::Draft;
 pub struct AliasReport {
     /// The operator the cfg names
     pub name: String,
-    /// Why the traces could not be printed through it, which leaves them unaliased
+    /// Why the traces, or some of their states, could not be printed through it, which
+    /// leaves those unaliased
     pub error: Option<String>,
     /// States TLC prints unaliased too: an error evaluating the ALIAS, or a value that is no
     /// record
@@ -103,13 +104,15 @@ fn lasso_steps(l: &Value) -> (Vec<&Value>, Option<usize>) {
     (steps, next)
 }
 
-/// Why TLC prints a state's variables instead of the ALIAS's fields
+/// Why a state prints its variables instead of the ALIAS's fields
 #[derive(PartialEq)]
 enum Why {
-    /// Evaluating the ALIAS failed with this message
+    /// Evaluating the ALIAS failed with this message, as TLC reports
     Failed(String),
-    /// The ALIAS is no record
+    /// The ALIAS is no record, which TLC prints unaliased too
     NotRecord,
+    /// The generator cannot fold the ALIAS on the state, for this reason, where TLC would
+    Refused(String),
 }
 
 /// States TLC prints unaliased for one reason, by number
@@ -118,33 +121,35 @@ struct Unaliased {
     states: Vec<u64>,
 }
 
-/// The warnings for `found`, one per reason
-fn warnings(name: &str, found: Vec<Unaliased>) -> Vec<String> {
-    found
-        .into_iter()
-        .map(|u| {
-            let one = u.states.len() == 1;
-            let states = u
-                .states
-                .iter()
-                .map(u64::to_string)
-                .collect::<Vec<_>>()
-                .join(", ");
-            let (on, print) = if one {
-                ("state", "that state prints its")
-            } else {
-                ("states", "those states print their")
-            };
-            match u.why {
-                Why::Failed(m) => format!(
-                    "ALIAS {name} failed to evaluate on {on} {states} ({m}); as TLC does, {print} variables and _ALIASEvalError"
-                ),
-                Why::NotRecord => format!(
-                    "ALIAS {name} is no record on {on} {states}; as TLC does, {print} variables"
-                ),
-            }
-        })
-        .collect()
+/// The warnings for the states TLC prints unaliased too, one per reason, and the error for
+/// those the generator could not alias, if any
+fn findings(name: &str, found: Vec<Unaliased>) -> (Vec<String>, Option<String>) {
+    let mut warnings = Vec::new();
+    let mut errors = Vec::new();
+    for u in found {
+        let one = u.states.len() == 1;
+        let states = u
+            .states
+            .iter()
+            .map(u64::to_string)
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (on, print) = if one {
+            ("state", "that state prints its")
+        } else {
+            ("states", "those states print their")
+        };
+        match u.why {
+            Why::Failed(m) => warnings.push(format!(
+                "ALIAS {name} failed to evaluate on {on} {states} ({m}); as TLC does, {print} variables and _ALIASEvalError"
+            )),
+            Why::NotRecord => warnings.push(format!(
+                "ALIAS {name} is no record on {on} {states}; as TLC does, {print} variables"
+            )),
+            Why::Refused(m) => errors.push(format!("{m}; on {on} {states}, {print} variables")),
+        }
+    }
+    (warnings, (!errors.is_empty()).then(|| errors.join(". ")))
 }
 
 /// Rewrites every trace in `draft` and `verdict` through the ALIAS
@@ -180,17 +185,19 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
                 );
                 let mut found = Vec::new();
                 match rewrite_all(draft, verdict, &results, &mut found) {
-                    Ok(()) => report.warnings = warnings(&run.name, found),
+                    Ok(()) => (report.warnings, report.error) = findings(&run.name, found),
                     Err(e) => {
                         (draft.trace, draft.lasso_trace, draft.trace_text, *verdict) = saved;
                         report.error = Some(format!(
-                            "ALIAS {} could not be applied to the trace: {e}",
+                            "ALIAS {} could not be applied to the trace: {e}; the trace prints the states' variables",
                             run.name
                         ));
                     }
                 }
             }
-            Err(e) => report.error = Some(e),
+            Err(e) => {
+                report.error = Some(format!("{e}; the trace prints the states' variables"));
+            }
         }
     }
     draft.alias = Some(report);
@@ -301,6 +308,9 @@ fn rewrite_steps<'v>(
                 r["message"].as_str().unwrap_or_default().to_string(),
             )),
             Some("not_record") => Some(Why::NotRecord),
+            Some("refused") => Some(Why::Refused(
+                r["message"].as_str().unwrap_or_default().to_string(),
+            )),
             _ => None,
         };
         if let Some(why) = why {
@@ -318,16 +328,19 @@ fn rewrite_steps<'v>(
 }
 
 /// Replaces the variable lines of each state in TLC's text with `blocks`, in order: the lines
-/// after `State n: <...>`, or after the line ending `by the initial state:`, up to a blank line
+/// after `State n: <...>`, or after the line ending `by the initial state:`, up to and with
+/// the blank line that ends them. TLC prints a state as its text and a newline, so the lines
+/// of the default form end in a blank line and a `_format` without `%n` in none
 fn rewrite_text(text: &mut Option<String>, blocks: &[String]) -> Result<(), String> {
     let Some(t) = text.as_ref() else {
         return Ok(());
     };
-    let mut out: Vec<&str> = Vec::new();
+    let mut out = String::new();
     let mut lines = t.lines().peekable();
     let mut next = blocks.iter();
     while let Some(line) = lines.next() {
-        out.push(line);
+        out.push_str(line);
+        out.push('\n');
         let header = (line.starts_with("State ") && line.contains(": <"))
             || line.ends_with(" by the initial state:");
         if !header {
@@ -336,15 +349,21 @@ fn rewrite_text(text: &mut Option<String>, blocks: &[String]) -> Result<(), Stri
         let block = next
             .next()
             .ok_or("the text prints more states than the trace holds")?;
-        while lines.peek().is_some_and(|l| !l.is_empty()) {
-            lines.next();
-        }
-        out.extend(block.strip_suffix('\n').unwrap_or(block).split('\n'));
+        while lines.next_if(|l| !l.is_empty()).is_some() {}
+        lines.next_if(|l| l.is_empty());
+        out.push_str(block);
+        out.push('\n');
     }
     if next.next().is_some() {
         return Err("the text prints fewer states than the trace holds".to_string());
     }
-    *text = Some(out.join("\n"));
+    // the text ends where its last state does, as it did before
+    let end = out.trim_end_matches('\n').len();
+    out.truncate(end);
+    if t.ends_with('\n') {
+        out.push('\n');
+    }
+    *text = Some(out);
     Ok(())
 }
 
@@ -410,6 +429,17 @@ mod tests {
             lasso
                 .unwrap()
                 .ends_with("/\\ x = 0\n/\\ nx = 0\n\nState 2: Stuttering")
+        );
+
+        // a _format without %n runs into the next state's header, as in TLC
+        let mut line = Some(
+            "State 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 0\n\nState 2: <Inc>\n/\\ x = 1\n/\\ y = 0"
+                .to_string(),
+        );
+        rewrite_text(&mut line, &["x=0y=0".into(), "x=1y=0".into()]).unwrap();
+        assert_eq!(
+            line.as_deref(),
+            Some("State 1: <Initial predicate>\nx=0y=0\nState 2: <Inc>\nx=1y=0")
         );
 
         let mut short = Some("State 1: <Initial predicate>\nx = 0".to_string());
