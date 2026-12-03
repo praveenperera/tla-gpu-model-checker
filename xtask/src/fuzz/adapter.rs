@@ -11,13 +11,14 @@
 //! and the cfg warpspec checked, under the module's digest and then the cfg's, with the
 //! verdict FuzzTLA records for the check, for `fuzz extract`
 
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::process::Command;
 use std::time::Duration;
 
-use color_eyre::eyre::{Context, Result};
+use color_eyre::eyre::{Context, Result, eyre};
 use serde::Deserialize;
 use sha2::{Digest, Sha256};
 
@@ -354,11 +355,47 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// A warpspec binary by absolute path, so the generator beside it can be named
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct WarpspecBin(PathBuf);
+
+impl WarpspecBin {
+    /// `program` found as a shell would find it: a bare name through `PATH`, any other path
+    /// against the working directory
+    pub fn resolve(program: &Path) -> Result<Self> {
+        Self::resolve_in(program, std::env::var_os("PATH").as_deref())
+    }
+
+    fn resolve_in(program: &Path, path_var: Option<&OsStr>) -> Result<Self> {
+        let bare = program.components().count() == 1
+            && matches!(program.components().next(), Some(Component::Normal(_)));
+        if !bare {
+            return Ok(Self(util::absolute(program)?));
+        }
+        let found = path_var
+            .into_iter()
+            .flat_map(std::env::split_paths)
+            .map(|dir| dir.join(program))
+            .find(|p| p.is_file())
+            .ok_or_else(|| eyre!("{} is not on PATH", program.display()))?;
+        Ok(Self(util::absolute(&found)?))
+    }
+
+    pub fn path(&self) -> &Path {
+        &self.0
+    }
+
+    /// The `tla-gpu-gen` built with this binary
+    pub fn generator(&self) -> PathBuf {
+        self.0.with_file_name("tla-gpu-gen")
+    }
+}
+
 /// What the adapter runs
 #[derive(Clone, Debug)]
 pub struct AdapterOpts {
     /// The warpspec binary; `tla-gpu-gen` sits next to it
-    pub warpspec: PathBuf,
+    pub warpspec: WarpspecBin,
     /// warpspec's cache, whose shared build directory every invocation reuses
     pub cache_dir: PathBuf,
     /// The limit on one check, below FuzzTLA's own timeout so warpspec's builds are stopped
@@ -367,13 +404,27 @@ pub struct AdapterOpts {
     pub archive: Option<PathBuf>,
 }
 
-/// The archive directory name for a module: the digest of its text without EXTENDS lines or
-/// whitespace outside string literals, which `fuzztla print` and the file FuzzTLA writes may
-/// lay out differently
+/// The archive directory name for a module: the digest of its [`layout_free`] text without
+/// EXTENDS lines, which `fuzztla print` and the file FuzzTLA writes lay out differently
 pub fn archive_key(module: &str) -> String {
-    let mut hasher = Sha256::new();
-    for line in module.lines().filter(|l| !l.starts_with("EXTENDS")) {
-        // whitespace inside a string literal is part of the value, so it stays
+    digest(&layout_free(module, |l| l.starts_with("EXTENDS")))
+}
+
+/// The archive directory name for a cfg under its module's: FuzzTLA checks one module text
+/// under cfgs that differ in whether they name the property, so the module alone cannot
+/// tell which cfg an entry was checked with
+pub fn cfg_key(cfg: &str) -> String {
+    digest(&layout_free(cfg, |_| false))
+}
+
+/// `text` without the lines `skip` picks, with each run of whitespace outside a string
+/// literal, line breaks included, made one space. A space can separate two tokens and string
+/// contents are values, so neither is dropped
+fn layout_free(text: &str, skip: impl Fn(&str) -> bool) -> String {
+    let mut out = String::new();
+    let mut gap = false;
+    for line in text.lines().filter(|l| !skip(l)) {
+        // a TLA+ string ends on its line, so a stray quote in a comment cannot carry over
         let mut in_string = false;
         let mut escaped = false;
         for c in line.chars() {
@@ -382,27 +433,26 @@ pub fn archive_key(module: &str) -> String {
                     in_string = false;
                 }
                 escaped = !escaped && c == '\\';
+            } else if c.is_whitespace() {
+                gap = true;
+                continue;
             } else if c == '"' {
                 in_string = true;
                 escaped = false;
-            } else if c.is_whitespace() {
-                continue;
             }
-            hasher.update(c.encode_utf8(&mut [0; 4]).as_bytes());
+            if gap && !out.is_empty() {
+                out.push(' ');
+            }
+            gap = false;
+            out.push(c);
         }
+        gap = true;
     }
-    format!("{:x}", hasher.finalize())[..16].to_string()
+    out
 }
 
-/// The archive directory name for a cfg under its module's: FuzzTLA checks one module text
-/// under cfgs that differ in whether they name the property, so the module alone cannot
-/// tell which cfg an entry was checked with
-pub fn cfg_key(cfg: &str) -> String {
-    let mut hasher = Sha256::new();
-    for word in cfg.split_whitespace() {
-        hasher.update(word.as_bytes());
-    }
-    format!("{:x}", hasher.finalize())[..16].to_string()
+fn digest(text: &str) -> String {
+    format!("{:x}", Sha256::digest(text.as_bytes()))[..16].to_string()
 }
 
 /// The file in an archived check's directory naming the verdict FuzzTLA records for it
@@ -424,7 +474,7 @@ pub fn without_deadlock(cfg: &str) -> String {
 /// `opts.warpspec`: warpspec takes `$WARPSPEC_GEN` before its own directory, and one
 /// inherited from the caller could name a checkout's build that changes under a campaign
 pub fn warpspec_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Command {
-    let mut cmd = Command::new(&opts.warpspec);
+    let mut cmd = Command::new(opts.warpspec.path());
     cmd.arg("check")
         .arg(module)
         .arg(cfg)
@@ -441,7 +491,7 @@ pub fn warpspec_command(opts: &AdapterOpts, module: &Path, cfg: &Path) -> Comman
         .args(["--slots", "2^24"])
         .arg("--cache-dir")
         .arg(&opts.cache_dir)
-        .env("WARPSPEC_GEN", opts.warpspec.with_file_name("tla-gpu-gen"))
+        .env("WARPSPEC_GEN", opts.warpspec.generator())
         .env_remove("WARPSPEC_CACHE_DIR");
     cmd
 }
@@ -514,7 +564,7 @@ mod tests {
     #[test]
     fn the_check_runs_the_pinned_generator() {
         let opts = AdapterOpts {
-            warpspec: PathBuf::from("/pinned/warpspec"),
+            warpspec: WarpspecBin::resolve(Path::new("/pinned/warpspec")).unwrap(),
             cache_dir: PathBuf::from("/cache"),
             timeout: Duration::from_secs(1),
             archive: None,
@@ -529,20 +579,48 @@ mod tests {
     }
 
     #[test]
-    fn archive_keys_ignore_layout_but_not_string_contents() {
+    fn a_bare_warpspec_is_found_on_path() {
+        let dir = tempfile::tempdir().unwrap();
+        let bin = dir.path().join("warpspec");
+        fs::write(&bin, "").unwrap();
+        let path_var = std::env::join_paths([Path::new("/nonexistent"), dir.path()]).unwrap();
+        let found = WarpspecBin::resolve_in(Path::new("warpspec"), Some(&path_var)).unwrap();
+        assert_eq!(found.path(), bin);
+        assert_eq!(found.generator(), dir.path().join("tla-gpu-gen"));
+        assert!(WarpspecBin::resolve_in(Path::new("warpspec"), None).is_err());
+        // a relative path is taken against the working directory, not PATH
+        let relative = WarpspecBin::resolve_in(Path::new("bin/warpspec"), None).unwrap();
+        assert_eq!(
+            relative.path(),
+            std::env::current_dir().unwrap().join("bin/warpspec")
+        );
+    }
+
+    #[test]
+    fn archive_keys_ignore_layout_but_not_tokens_or_strings() {
         let key = archive_key("Init == x = \"a b\"\nNext == x' = <<1, 2>>\n");
         assert_eq!(
             key,
-            archive_key("Init ==\n  x = \"a b\"\nNext ==   x' = <<1,2>>\n")
+            archive_key("EXTENDS Naturals\nInit ==\n  x = \"a b\"\nNext ==   x' = <<1, 2>>  \n\n")
         );
         assert_ne!(
             key,
             archive_key("Init == x = \"ab\"\nNext == x' = <<1, 2>>\n")
         );
+        // a space can separate two tokens
+        assert_ne!(archive_key("x = DOMAIN f"), archive_key("x = DOMAINf"));
         // an escaped quote does not end the string
         assert_ne!(
             archive_key("x = \"a\\\" b\""),
             archive_key("x = \"a\\\"b\"")
+        );
+        assert_ne!(
+            cfg_key("CONSTANT C = \"a b\""),
+            cfg_key("CONSTANT C = \"ab\"")
+        );
+        assert_eq!(
+            cfg_key("INIT Init\nNEXT Next\n"),
+            cfg_key("INIT  Init\r\n\nNEXT Next")
         );
     }
 

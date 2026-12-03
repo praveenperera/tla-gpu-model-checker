@@ -6,7 +6,7 @@ use std::process::Command;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-use xtask::fuzz::adapter::{self, AdapterOpts, Outcome, Refusal, TlcViolation};
+use xtask::fuzz::adapter::{self, AdapterOpts, Outcome, Refusal, TlcViolation, WarpspecBin};
 use xtask::fuzz::corpus::{Basis, Class, Corpus, Mismatch, Verdict, archived_check, classify};
 
 fn fixtures() -> PathBuf {
@@ -64,7 +64,7 @@ fn check_cfg(dir: &str, name: &str, cfg: &str, archive: Option<&Path>) -> Outcom
     .unwrap();
     std::fs::write(scratch.path().join(format!("{name}.cfg")), cfg).unwrap();
     let opts = AdapterOpts {
-        warpspec: warpspec().to_path_buf(),
+        warpspec: WarpspecBin::resolve(warpspec()).unwrap(),
         cache_dir: xtask::util::cache_dir().unwrap().join("fuzz-test-cache"),
         timeout: Duration::from_secs(300),
         archive: archive.map(Path::to_path_buf),

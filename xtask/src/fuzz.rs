@@ -131,7 +131,7 @@ pub struct ExtractArgs {
 /// `cargo xtask fuzz adapter`
 #[derive(Debug, Args)]
 pub struct AdapterArgs {
-    /// The warpspec binary, with tla-gpu-gen next to it
+    /// The warpspec binary, with tla-gpu-gen next to it; a bare name is looked up on PATH
     #[arg(long)]
     pub warpspec: PathBuf,
     /// warpspec's cache directory
@@ -264,7 +264,7 @@ pub fn run(root: Option<&Path>, command: FuzzCommand) -> Result<std::process::Ex
     match command {
         FuzzCommand::Adapter(a) => {
             let opts = adapter::AdapterOpts {
-                warpspec: a.warpspec,
+                warpspec: adapter::WarpspecBin::resolve(&a.warpspec)?,
                 cache_dir: a.cache_dir,
                 timeout: Duration::from_secs(a.timeout),
                 archive: a.archive,

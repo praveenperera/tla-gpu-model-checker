@@ -18,7 +18,7 @@ use color_eyre::eyre::{Context, Result, bail, eyre};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use super::adapter::{self, AdapterOpts, Outcome, Refusal, Tagged};
+use super::adapter::{self, AdapterOpts, Outcome, Refusal, Tagged, WarpspecBin};
 use super::setup::FUZZTLA_REV;
 use super::{Tools, archive_dir};
 use crate::util::{self, Waited};
@@ -888,7 +888,7 @@ pub fn recheck(tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
     }
     let scratch = util::cache_dir()?.join("fuzz-recheck");
     let opts = AdapterOpts {
-        warpspec,
+        warpspec: WarpspecBin::resolve(&warpspec)?,
         cache_dir: util::cache_dir()?.join("fuzz-warpspec-cache"),
         timeout: Duration::from_secs(240),
         archive: None,
