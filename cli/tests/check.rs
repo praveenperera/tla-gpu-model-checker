@@ -386,7 +386,7 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         .expect("run tla-gpu-gen");
     assert!(!out.status.success());
     assert!(
-        String::from_utf8_lossy(&out.stderr).contains("would overwrite --emit-msl's output"),
+        String::from_utf8_lossy(&out.stderr).contains("is the same file as --emit-msl's metadata"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
     );

@@ -54,6 +54,21 @@ pub fn parse_count(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("expected a positive number or 2^k, not {s:?}"))
 }
 
+/// The most slots a fingerprint table can index: `slot_of` scales a fingerprint's high 32
+/// bits by the slot count, so slots past 2^32 would never be used (and the product overflows)
+pub const MAX_SLOTS: u64 = 1 << 32;
+
+/// `--slots`: a count as [`parse_count`] reads it, from 1 to 2^32
+pub fn parse_slots(s: &str) -> Result<u64, String> {
+    let n = parse_count(s)?;
+    if n > MAX_SLOTS {
+        return Err(format!(
+            "a fingerprint table holds at most 2^32 slots (32 GiB), not {s}"
+        ));
+    }
+    Ok(n)
+}
+
 /// `--dfid`'s bound: the most states a behavior may have, at least 1. TLC's `-dfid 0` checks
 /// the initial states as `-dfid 1` does, so 0 is refused rather than given a meaning of its own
 pub fn parse_depth(s: &str) -> Result<NonZeroU32, String> {

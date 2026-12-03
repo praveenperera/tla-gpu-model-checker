@@ -32,7 +32,9 @@ impl Source {
                     }
                 }
                 Unit::Def(d) => {
-                    definitions.entry(d.name.name.to_string()).or_insert(d.name.range);
+                    definitions
+                        .entry(d.name.name.to_string())
+                        .or_insert(d.name.range);
                 }
                 _ => {}
             }

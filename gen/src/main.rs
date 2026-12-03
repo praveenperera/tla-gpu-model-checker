@@ -30,7 +30,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use cv::CV;
 use stage::{Cx, Env, Gen, V};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use ty::{Edge, Layout, Reach, Step, Ty};
 use warpspec_syntax::lower::{Ast, Def, Module};
@@ -1967,17 +1967,57 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
     Ok(out)
 }
 
+/// Where `p` leads, to tell whether two paths name one file before either is written: the
+/// file's canonical path when it exists, else its directory's joined with its name, so
+/// `sub/../m.json` and `m.json` compare equal
+fn file_identity(p: &Path) -> PathBuf {
+    if let Ok(c) = p.canonicalize() {
+        return c;
+    }
+    let dir = match p.parent() {
+        Some(d) if !d.as_os_str().is_empty() => d,
+        _ => Path::new("."),
+    };
+    match (dir.canonicalize(), p.file_name()) {
+        (Ok(d), Some(name)) => d.join(name),
+        _ => std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()),
+    }
+}
+
+/// Refuses outputs that would overwrite an input or each other, each `(flag, path)`
+fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Result<()> {
+    for (i, (flag, path)) in outputs.iter().enumerate() {
+        let id = file_identity(path);
+        if let Some((other, _)) = inputs
+            .iter()
+            .chain(&outputs[..i])
+            .find(|(_, p)| file_identity(p) == id)
+        {
+            bail!(
+                "{flag} {} is the same file as {other}; give each output its own path",
+                path.display()
+            );
+        }
+    }
+    Ok(())
+}
+
 fn main() -> Result<()> {
     color_eyre::install()?;
     let args = Args::parse();
-    if let (Some(msl), Some(gpu)) = (&args.emit_msl, &args.gpu_eligibility)
-        && [msl.clone(), msl.with_extension("json")].contains(gpu)
-    {
-        bail!(
-            "--gpu-eligibility {} would overwrite --emit-msl's output",
-            gpu.display()
-        );
-    }
+    let msl_json = args.emit_msl.as_ref().map(|p| p.with_extension("json"));
+    let outputs: Vec<(&str, &Path)> = [
+        Some(("OUT", args.out.as_path())),
+        args.emit_msl.as_deref().map(|p| ("--emit-msl", p)),
+        msl_json.as_deref().map(|p| ("--emit-msl's metadata", p)),
+        args.gpu_eligibility
+            .as_deref()
+            .map(|p| ("--gpu-eligibility", p)),
+    ]
+    .into_iter()
+    .flatten()
+    .collect();
+    distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], &outputs)?;
     let (model, report) = generate(&args)?;
     let src = emit::file(&model, &report);
     // past this size rustc takes many minutes or more; the usual cause is a set operation
@@ -2307,7 +2347,7 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Report, compile, generate};
+    use super::{Args, Report, compile, distinct_outputs, generate};
     use crate::ty::{Edge, Past, Reach, Ty};
     use clap::Parser;
     use std::collections::BTreeMap;
@@ -3685,5 +3725,44 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             "{:?}",
             nested.notes
         );
+    }
+    /// Outputs that reach an input or each other through `..` are refused before anything is
+    /// written, and distinct ones pass
+    #[test]
+    fn refuses_outputs_that_name_one_file() {
+        let dir = std::env::temp_dir().join(format!("ws-outputs-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        let spec = dir.join("Spec.tla");
+        std::fs::write(&spec, "").unwrap();
+        let cfg = dir.join("Spec.cfg");
+        let inputs = [("SPEC", spec.as_path()), ("CFG", cfg.as_path())];
+        let via_sub = |name: &str| dir.join("sub").join("..").join(name);
+
+        let over_spec = via_sub("Spec.tla");
+        let err = distinct_outputs(&inputs, &[("--gpu-eligibility", &over_spec)]).unwrap_err();
+        assert!(
+            err.to_string().contains("is the same file as SPEC"),
+            "{err}"
+        );
+
+        // neither file exists yet, so only their directories resolve
+        let (json, elig) = (dir.join("m.json"), via_sub("m.json"));
+        let err = distinct_outputs(
+            &inputs,
+            &[
+                ("--emit-msl's metadata", &json),
+                ("--gpu-eligibility", &elig),
+            ],
+        )
+        .unwrap_err();
+        assert!(
+            err.to_string().contains("--gpu-eligibility")
+                && err.to_string().contains("--emit-msl's metadata"),
+            "{err}"
+        );
+
+        let (out, gpu) = (dir.join("m.rs"), via_sub("gpu.json"));
+        distinct_outputs(&inputs, &[("OUT", &out), ("--gpu-eligibility", &gpu)]).unwrap();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
