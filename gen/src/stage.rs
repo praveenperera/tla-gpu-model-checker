@@ -961,7 +961,9 @@ fn clash_error(a: &V, b: &V) -> String {
 
 /// TLA+'s `x = y` on two constants as TLC evaluates it: kinds first, then an aggregate's
 /// members in order, stopping at the first that differs, so a member past it that TLC
-/// cannot compare raises no error
+/// cannot compare raises no error. Members keyed other than by integers, such as a record's
+/// fields, are in an order TLC does not share (see `Gen::members_eq`), so one that cannot be
+/// compared is an error only when no other member differs
 fn cv_tlc_eq(x: &CV, y: &CV) -> R<bool> {
     if let Some(c) = clash(top_cv(x), top_cv(y)) {
         return match c {
@@ -981,6 +983,17 @@ fn cv_tlc_eq(x: &CV, y: &CV) -> R<bool> {
             (Some(g), Some(h)) => {
                 if g.len() != h.len() || g.iter().zip(&h).any(|((k, _), (l, _))| k != l) {
                     return Ok(false);
+                }
+                if !g.iter().all(|(k, _)| matches!(k, CV::Int(_))) {
+                    let each: Vec<R<bool>> = g
+                        .iter()
+                        .zip(&h)
+                        .map(|((_, p), (_, q))| cv_tlc_eq(p, q))
+                        .collect();
+                    if each.iter().any(|r| matches!(r, Ok(false))) {
+                        return Ok(false);
+                    }
+                    return each.into_iter().try_fold(true, |acc, r| Ok(acc && r?));
                 }
                 g.into_iter()
                     .zip(h)
@@ -1570,7 +1583,8 @@ impl<'a> Gen<'a> {
                 B(self.t(cx, "bool", format!("{} == {}", iv(a)?, iv(b)?)))
             }
             (I(_), C(_)) | (C(_), I(_)) => C(CV::Bool(false)),
-            (B(_), _) | (_, B(_)) => match (a, b) {
+            // an enum may hold Booleans, so it compares member by member below
+            (B(_), _) | (_, B(_)) if !matches!((a, b), (E(..), _) | (_, E(..))) => match (a, b) {
                 (B(_), B(_)) | (B(_), C(CV::Bool(_))) | (C(CV::Bool(_)), B(_)) => {
                     B(self.t(cx, "bool", format!("{} == {}", bv(a)?, bv(b)?)))
                 }
@@ -1731,13 +1745,91 @@ impl<'a> Gen<'a> {
                 if ka != kb {
                     return Ok(C(CV::Bool(false)));
                 }
-                let mut acc = C(CV::Bool(true));
-                for ((_, x), (_, y)) in g.iter().zip(&h) {
-                    acc = self.and_eq(cx, acc, |cx| self.eq_in(cx, x, y, strict))?;
-                }
-                acc
+                // integer keys are in the order TLC compares them; other keys, such as a
+                // record's field names, are in an order TLC does not share
+                let ordered = ka.iter().all(|k| matches!(k, CV::Int(_)));
+                let items: Vec<(V, V, V)> = g
+                    .into_iter()
+                    .zip(h)
+                    .map(|((_, x), (_, y))| (C(CV::Bool(true)), x, y))
+                    .collect();
+                self.members_eq(cx, &items, strict, ordered)?
             }
         })
+    }
+
+    /// Whether two aggregates are equal member by member, each item being whether both have
+    /// the member and its two values. TLC compares members in its order of their keys and
+    /// stops at the first that differs, raising an evaluation error only on a member it
+    /// reaches, so with `ordered` an item is staged only where every item before it is
+    /// equal. TLC orders strings, and so a record's fields, by when it first read each one
+    /// anywhere in the modules, which is not known here: unordered, a member's error is raised
+    /// only where every other member is equal, which TLC raises in any order, and a model
+    /// whose error depends on that order is checked as if TLC stopped at a difference first
+    fn members_eq(&self, cx: &mut Cx, items: &[(V, V, V)], strict: bool, ordered: bool) -> R<V> {
+        if ordered || !strict {
+            let mut acc = V::C(CV::Bool(true));
+            for (has, x, y) in items {
+                acc = self.and_eq(cx, acc, |cx| {
+                    self.where_has(cx, has, |cx| self.eq_in(cx, x, y, strict))
+                })?;
+            }
+            return Ok(acc);
+        }
+        // each member's equality with values of two kinds simply unequal, which is TLC's
+        // answer wherever it does not stop
+        let mut loose = Vec::new();
+        for (has, x, y) in items {
+            let e = self.where_has(cx, has, |cx| match self.eq_in(cx, x, y, false) {
+                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(V::C(CV::Bool(false))),
+                r => r,
+            })?;
+            loose.push(e);
+        }
+        for (i, (has, x, y)) in items.iter().enumerate() {
+            let mut guard = has.clone();
+            for (j, l) in loose.iter().enumerate() {
+                if j != i {
+                    guard = self.and(cx, guard, l.clone())?;
+                }
+            }
+            // staged only for the checks it raises; its value is the loose one
+            match &guard {
+                V::C(CV::Bool(false)) => {}
+                V::C(_) => {
+                    self.eq_in(cx, x, y, true)?;
+                }
+                _ => {
+                    let g = bv(&guard)?;
+                    match Self::under(cx, &g, true, |cx| self.eq_in(cx, x, y, true)) {
+                        Ok(_) => {}
+                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                            self.check(cx, format!("!({g})"), Kind::Error);
+                        }
+                        Err(m) => return Err(m),
+                    }
+                }
+            }
+        }
+        let mut acc = V::C(CV::Bool(true));
+        for l in loose {
+            acc = self.and(cx, acc, l)?;
+        }
+        Ok(acc)
+    }
+
+    /// `has => f`, with `f` staged only where `has` holds
+    fn where_has(&self, cx: &mut Cx, has: &V, f: impl FnOnce(&mut Cx) -> R<V>) -> R<V> {
+        match has {
+            V::C(CV::Bool(false)) => Ok(V::C(CV::Bool(true))),
+            V::C(_) => f(cx),
+            _ => {
+                let g = bv(has)?;
+                let e = Self::under(cx, &g, true, f)?;
+                let lacks = self.not(cx, has.clone())?;
+                self.or(cx, lacks, e)
+            }
+        }
     }
 
     /// `acc /\ next`, with `next` staged only where `acc` holds, as TLC compares an aggregate
@@ -1829,7 +1921,7 @@ impl<'a> Gen<'a> {
             return Err(clash_error(a, b));
         };
         let same = self.eq_in(cx, &sa, &sb, strict)?;
-        let mut acc = same.clone();
+        let mut items = Vec::new();
         for (n, x) in &fa {
             let Some((_, y)) = fb.iter().find(|(m, _)| m == n) else {
                 continue;
@@ -1837,17 +1929,12 @@ impl<'a> Gen<'a> {
             // with the same field set, the field is in both or in neither
             let has = self.has_field(cx, &sa, n)?;
             let has = self.and(cx, same.clone(), has)?;
-            let e = match &has {
-                V::C(CV::Bool(false)) => continue,
-                V::C(_) => self.eq_in(cx, x, y, strict)?,
-                V::B(g) => Self::under(cx, g, true, |cx| self.eq_in(cx, x, y, strict))?,
-                _ => unreachable!(),
-            };
-            let lacks = self.not(cx, has)?;
-            let ok = self.or(cx, lacks, e)?;
-            acc = self.and(cx, acc, ok)?;
+            if !matches!(has, V::C(CV::Bool(false))) {
+                items.push((has, x.clone(), y.clone()));
+            }
         }
-        Ok(acc)
+        let fields = self.members_eq(cx, &items, strict, false)?;
+        self.and(cx, same, fields)
     }
 
     /// A variant record `x` in the record set `[n : s, ...]`, tested per field set `x` may
@@ -2537,6 +2624,11 @@ impl<'a> Gen<'a> {
             if matches!(a, V::E(..)) || matches!(b, V::E(..)) {
                 let a = self.enum_as_set(cx, a)?;
                 let b = self.enum_as_set(cx, b)?;
+                // that bitset's universe is only the enum's elements, which no type states,
+                // so it also takes every value a runtime element of the other side may take
+                if let Some(u) = self.elems_univ(&[&a, &b]) {
+                    return self.set_op_in(cx, op, a, b, u);
+                }
                 if matches!(a, V::Set(..)) || matches!(b, V::Set(..)) {
                     return self.set_op(cx, op, a, b);
                 }
@@ -2558,6 +2650,12 @@ impl<'a> Gen<'a> {
             }
             return Err(format!("{op} on set literals with runtime elements"));
         };
+        self.set_op_in(cx, op, a, b, u)
+    }
+
+    /// `a op b` as bitsets over `u`, which holds every element `a` may hold and, for a union,
+    /// every element `b` may hold
+    fn set_op_in(&self, cx: &mut Cx, op: &str, a: V, b: V, u: Rc<Univ>) -> R<V> {
         let x = self.to_mask(cx, &a, &u)?;
         // a \ b and a \cap b ignore elements of b outside the universe
         let y = if op == "\\cup" {

@@ -38,7 +38,7 @@ use warpspec_lir::{Dialect, LiveOff};
 use warpspec_syntax::lower::{Ast, Def, Module};
 use warpspec_syntax::{Library, check_file};
 
-#[derive(clap::Parser)]
+#[derive(Clone, clap::Parser)]
 struct Args {
     spec: PathBuf,
     cfg: PathBuf,
@@ -76,6 +76,11 @@ struct Args {
     /// --emit-cuda or --emit-c, what that lowering refused; an empty list when nothing does
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
+    /// Keeps a leaf Init gives integers an integer when Next also stores a value of another
+    /// kind there, so storing it stops the run as an overflow, rather than typing the leaf as
+    /// an enum of every value; set when that enum keeps widening (see `generate`)
+    #[arg(skip)]
+    int_leaves_stay_ints: bool,
 }
 
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
@@ -1472,7 +1477,7 @@ fn compile_staged(
                     .get(v)
                     .cloned()
                     .unwrap_or_default();
-                let t = Ty::infer(v, &vals, extra, args.int_bits).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
+                let t = Ty::infer(v, &vals, extra, args.int_bits, !args.int_leaves_stay_ints).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
                 notes.push(format!(
                     "{v}: type inferred from Init and widened from Next ({})",
                     describe(&t)
@@ -1921,8 +1926,42 @@ fn compile_staged(
     Ok((model, report))
 }
 
-/// Generates the model, regenerating while inferred universes or invariant bounds widen
+/// The generation rounds never stopped widening an inferred universe
+#[derive(Debug)]
+struct StillWidening;
+
+impl std::fmt::Display for StillWidening {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("inferred types still widening after 64 rounds")
+    }
+}
+
+impl std::error::Error for StillWidening {}
+
+/// Generates the model. A leaf Init gives integers that Next also gives a model value or a
+/// string is typed as an enum of every value it stores, which only settles when Next's
+/// arithmetic on it does: a counter guarded by `x < 3` adds `x + 1` for every member, since
+/// staging does not see the guard. When the rounds never settle, the leaves stay integers, and
+/// storing a value of another kind there stops the run as an overflow
 fn generate(args: &Args) -> Result<(Model, Report)> {
+    match generate_rounds(args) {
+        Err(e) if e.downcast_ref::<StillWidening>().is_some() && !args.int_leaves_stay_ints => {
+            let args = Args {
+                int_leaves_stay_ints: true,
+                ..args.clone()
+            };
+            let (model, mut report) = generate_rounds(&args)?;
+            report.notes.push(
+                "integer leaves that Next also stores other kinds of values into stay integers, so storing one stops the run as an overflow: typing them as enums kept widening".into(),
+            );
+            Ok((model, report))
+        }
+        out => out,
+    }
+}
+
+/// Generates the model, regenerating while inferred universes or invariant bounds widen
+fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
     // inferred universes grow until no successor stores a value outside them
     let mut extra: BTreeMap<String, BTreeSet<CV>> = BTreeMap::new();
     let mut round = 0;
@@ -1981,7 +2020,7 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
         }
         round += 1;
         if round > 64 {
-            bail!("inferred types still widening after 64 rounds");
+            return Err(StillWidening.into());
         }
     };
     Ok(out)

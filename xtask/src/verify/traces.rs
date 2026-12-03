@@ -87,6 +87,14 @@ const FIXTURE_LOGS: &[(&str, &str)] = &[
         "specs/regress/IntBelowInitInv.cfg",
         "regress/int_below_init_inv-w1.log",
     ),
+    (
+        "specs/regress/MixedEnumBoolEq.cfg",
+        "regress/mixed_enum_bool_eq-w1.log",
+    ),
+    (
+        "specs/regress/GuardedEnumCounter.cfg",
+        "regress/guarded_enum_counter-w1.log",
+    ),
 ];
 
 /// Options for `cargo xtask verify traces`

@@ -1620,6 +1620,60 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/MixedEnumBoolEq.tla",
+      "models": [
+        {
+          "path": "specs/regress/MixedEnumBoolEq.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/GuardedEnumCounter.tla",
+      "models": [
+        {
+          "path": "specs/regress/GuardedEnumCounter.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VariantRecordEqStop.tla",
+      "models": [
+        {
+          "path": "specs/regress/VariantRecordEqStop.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecordFieldOrderEq.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordFieldOrderEq.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/CupRuntimeIntoEnum.tla",
+      "models": [
+        {
+          "path": "specs/regress/CupRuntimeIntoEnum.cfg",
+          "result": "success",
+          "distinctStates": 9,
+          "totalStates": 19,
+          "stateDepth": 4
+        }
+      ]
     }
   ]
 }

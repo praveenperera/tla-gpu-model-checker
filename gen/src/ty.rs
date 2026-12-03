@@ -528,13 +528,14 @@ impl Ty {
     /// generation rounds found Next storing; an integer starts at its least initial value
     /// with no upper bound, so `close` adds slack and the overflow check guards the rest.
     /// With `slack`, the `--int-bits` given explicitly, an integer Next steps below that start
-    /// gets `slack` bits of room below it as well; one Next also gives values of other kinds
-    /// becomes an enum of all of them
+    /// gets `slack` bits of room below it as well; with `promote`, one Next also gives values
+    /// of other kinds becomes an enum of all of them
     pub fn infer(
         path: &str,
         vals: &[CV],
         extra: &BTreeMap<String, BTreeSet<CV>>,
         slack: Option<u32>,
+        promote: bool,
     ) -> R<Ty> {
         let more = |t: &str| {
             extra
@@ -556,7 +557,7 @@ impl Ty {
         Ok(match first {
             CV::Int(_) if vals.iter().all(|v| matches!(v, CV::Int(_))) => {
                 let stored = more(path);
-                if stored.iter().any(|v| !matches!(v, CV::Int(_))) {
+                if promote && stored.iter().any(|v| !matches!(v, CV::Int(_))) {
                     // Next stores values of other kinds too, such as a string standing for
                     // no value: an enum of every value, which widens like any other
                     return Ok(atoms(path, vals.to_vec()));
@@ -590,7 +591,7 @@ impl Ty {
                 let mut out = Vec::new();
                 for (i, (n, _)) in fs.iter().enumerate() {
                     let col: Vec<CV> = vals.iter().map(|v| if let CV::Rec(g) = v { g[i].1.clone() } else { unreachable!() }).collect();
-                    out.push((n.clone(), Ty::infer(&format!("{path}.{n}"), &col, extra, slack)?));
+                    out.push((n.clone(), Ty::infer(&format!("{path}.{n}"), &col, extra, slack, promote)?));
                 }
                 Ty::Rec(out)
             }
@@ -610,9 +611,9 @@ impl Ty {
                 let stored = more(&t);
                 let sets = !stored.is_empty() && stored.iter().all(|v| matches!(v, CV::Set(_)));
                 let elem = if !elems.is_empty() {
-                    Ty::infer(&t, &elems, extra, slack)?
+                    Ty::infer(&t, &elems, extra, slack, promote)?
                 } else if sets || stored.iter().any(|v| matches!(v, CV::Rec(_))) {
-                    Ty::infer(&t, &stored, extra, slack)?
+                    Ty::infer(&t, &stored, extra, slack, promote)?
                 } else {
                     atoms(&t, vec![])
                 };
@@ -630,7 +631,7 @@ impl Ty {
                     return Err(format!("{path}: Init gives an empty function or sequence; give it a TypeOK conjunct"));
                 }
                 let col: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
-                let t = Ty::infer(&format!("{path}[_]"), &col, extra, slack)?;
+                let t = Ty::infer(&format!("{path}[_]"), &col, extra, slack, promote)?;
                 Ty::Fun(dom.into_iter().map(|k| (k, t.clone())).collect())
             }
             CV::Sym(_) => return Err(format!("{path}: Init gives it a set with no finite listing")),
