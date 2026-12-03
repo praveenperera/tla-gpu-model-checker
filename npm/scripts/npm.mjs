@@ -69,7 +69,10 @@ function spawn(cmd, args, opts) {
     if (/["%]/.test(a)) die(`cannot pass ${a} through cmd.exe`);
     return `"${a}"`;
   };
-  return spawnSync([cmd, ...args].map(quote).join(" "), [], { ...opts, shell: true });
+  // a quoted "npm" makes npm.cmd's %~dp0 the current directory, so a bare name stays bare; a
+  // quoted path with its .cmd extension resolves as it should
+  const command = /^[\w-]+$/.test(cmd) ? cmd : quote(cmd);
+  return spawnSync([command, ...args.map(quote)].join(" "), [], { ...opts, shell: true });
 }
 
 /**
