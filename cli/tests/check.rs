@@ -1379,3 +1379,244 @@ fn a_signal_to_warpspec_pauses_the_check() {
         );
     }
 }
+
+/// A `--simulate` run's counts, without the timings that differ from run to run
+fn simulation_counts(v: &Value) -> Value {
+    let mut s = v["simulation"].clone();
+    let o = s.as_object_mut().expect("a simulation object");
+    o.remove("seconds");
+    o.remove("states_per_s");
+    s
+}
+
+#[test]
+fn simulate_finds_the_same_violation_on_any_thread_count() {
+    let sim = |threads: &str| {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/Jugs.tla",
+            "--simulate",
+            "--seed",
+            "3",
+            "--threads",
+            threads,
+            "--json",
+        ]);
+        assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+        json(&out)
+    };
+    let one = sim("1");
+    let four = sim("4");
+    assert_eq!(one["result"], "violation");
+    assert_eq!(one["mode"], "simulate");
+    assert_eq!(one["violation"]["property"], "NotSolved");
+    assert_eq!(one["backend"], "cpu");
+    assert!(one["stats"].is_null(), "{one}");
+    let s = &one["simulation"];
+    assert_eq!(
+        (&s["seed"], &s["traces"], &s["depth"]),
+        (
+            &serde_json::json!(3),
+            &serde_json::json!(10_000),
+            &serde_json::json!(100)
+        )
+    );
+    let failing = s["failing_trace"].as_u64().expect("the failing behavior");
+    assert_eq!(s["traces_completed"].as_u64(), Some(failing), "{s}");
+    assert!(s["states_generated"].as_u64().expect("states") > 0, "{s}");
+    let steps = one["trace"].as_array().expect("the behavior's states");
+    assert!(steps.len() as u64 <= 101, "{one}");
+    assert_eq!(steps[0]["action"], "Initial predicate");
+    assert_eq!(
+        steps.last().expect("a last state")["vars"]["big"],
+        4,
+        "{one}"
+    );
+    // the seed alone fixes the behaviors, the failure and the counts
+    assert_eq!(one["trace"], four["trace"]);
+    assert_eq!(simulation_counts(&one), simulation_counts(&four));
+    // the default backend says why it simulates on the CPU
+    let notes = one["notes"].to_string();
+    assert!(
+        notes.contains("--simulate has no GPU kernels yet"),
+        "{notes}"
+    );
+
+    let human = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--seed",
+        "3",
+        "--cpu",
+    ]);
+    let text = stdout(&human);
+    assert_eq!(human.status.code(), Some(12), "{text}");
+    assert!(
+        text.contains("simulating Jugs.tla with Jugs.cfg on the CPU"),
+        "{text}"
+    );
+    assert!(
+        text.contains("Error: Invariant NotSolved is violated."),
+        "{text}"
+    );
+    assert!(
+        text.contains(&format!("State {}: <", steps.len())),
+        "{text}"
+    );
+    assert!(
+        text.contains("rerun with --seed 3 to reproduce it"),
+        "{text}"
+    );
+
+    let quiet = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--seed",
+        "3",
+        "--cpu",
+        "--no-trace",
+        "--json",
+    ]);
+    assert_eq!(quiet.status.code(), Some(12));
+    let v = json(&quiet);
+    assert!(v["trace"].is_null(), "{v}");
+    assert_eq!(simulation_counts(&v), simulation_counts(&one));
+}
+
+#[test]
+fn simulate_deadlock_exits_11_with_its_path() {
+    let out = run(&[
+        "check",
+        "cli/tests/specs/Countdown.tla",
+        "--simulate",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(11), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "deadlock");
+    let xs: Vec<Option<u64>> = v["trace"]
+        .as_array()
+        .expect("the behavior's states")
+        .iter()
+        .map(|s| s["vars"]["x"].as_u64())
+        .collect();
+    assert_eq!(xs, [Some(3), Some(2), Some(1), Some(0)]);
+    // a random seed is reported, to repeat the run
+    assert!(
+        v["simulation"]["seed"]
+            .as_u64()
+            .is_some_and(|s| s < 1 << 53),
+        "{v}"
+    );
+    assert_eq!(v["simulation"]["failing_trace"], 0);
+}
+
+#[test]
+fn simulate_safe_spec_walks_every_trace() {
+    let args = [
+        "check",
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        "--simulate",
+        "--skip-liveness",
+        "--num-traces",
+        "500",
+        "--depth",
+        "20",
+        "--seed",
+        "11",
+        "--cpu",
+    ];
+    let out = run(&[&args[..], &["--json"]].concat());
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "ok");
+    let s = &v["simulation"];
+    assert_eq!(s["traces_completed"], 500, "{v}");
+    assert!(s["failing_trace"].is_null());
+    assert!(
+        s["states_generated"].as_u64().expect("states") >= 500,
+        "{v}"
+    );
+    assert!(s["max_depth_reached"].as_u64().expect("depth") <= 20, "{v}");
+    assert!(v["trace"].is_null() && v["violation"].is_null());
+
+    let human = run(&args);
+    let text = stdout(&human);
+    assert_eq!(human.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "Simulation completed. No error has been found in 500 behaviors of up to 20 steps."
+        ),
+        "{text}"
+    );
+    assert!(text.contains("rerun with --seed 11"), "{text}");
+}
+
+#[test]
+fn simulate_refuses_gpu_and_unchecked_properties_with_hints() {
+    let gpu = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--gpu",
+        "--json",
+    ]);
+    assert_eq!(gpu.status.code(), Some(1));
+    let v = json(&gpu);
+    assert_eq!(v["error"]["kind"], "usage");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .expect("message")
+            .contains("--simulate"),
+        "{v}"
+    );
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .expect("hint")
+            .contains("pass --cpu"),
+        "{v}"
+    );
+    let human = run(&["check", "cli/tests/specs/Jugs.tla", "--simulate", "--gpu"]);
+    assert_eq!(human.status.code(), Some(1));
+    assert!(
+        stdout(&human).contains("hint: drop --gpu or pass --cpu"),
+        "{}",
+        stdout(&human)
+    );
+
+    let live = run(&[
+        "check",
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        "--simulate",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(live.status.code(), Some(1), "{}", stdout(&live));
+    let v = json(&live);
+    assert_eq!(v["error"]["kind"], "usage");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .expect("hint")
+            .contains("--skip-liveness"),
+        "{v}"
+    );
+
+    let bfs_flag = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--simulate",
+        "--compact",
+        "64",
+        "--json",
+    ]);
+    assert_eq!(bfs_flag.status.code(), Some(1));
+    assert_eq!(json(&bfs_flag)["error"]["kind"], "usage");
+}
