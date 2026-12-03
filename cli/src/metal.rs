@@ -51,19 +51,30 @@ pub fn detect() -> Result<String, Blocker> {
     })
 }
 
+/// How a model's states decode for its counterexample trace on the GPU
+pub enum TraceLayout {
+    /// As wide as the model's states
+    Ready(Layout),
+    /// Why the GPU cannot decode the states, which costs the trace but not the search
+    Unavailable(String),
+}
+
 /// The metadata the generator writes beside the MSL
 #[derive(serde::Deserialize)]
 struct Meta {
     #[serde(flatten)]
     model: ModelMeta,
-    /// How the model's states decode for a counterexample
-    layout: Layout,
+    /// How the model's states decode for a counterexample, parsed apart from the rest so a
+    /// layout the decoder refuses leaves the search on Metal
+    layout: Option<serde_json::Value>,
+    /// Why the generator could not describe the layout, in its place
+    layout_error: Option<String>,
 }
 
-/// The lowered model the generator wrote to `msl`, with the layout its states decode by,
-/// from its metadata beside it as .json; the generator writes them only for a model its GPU
+/// The lowered model the generator wrote to `msl`, with how its states decode, from its
+/// metadata beside it as .json; the generator writes them only for a model its GPU
 /// eligibility leaves on Metal
-pub fn load(msl: &Path) -> Result<(Model, Layout), Stop> {
+pub fn load(msl: &Path) -> Result<(Model, TraceLayout), Stop> {
     let read = |p: &Path| {
         std::fs::read_to_string(p).map_err(|e| {
             Stop::new(
@@ -72,13 +83,14 @@ pub fn load(msl: &Path) -> Result<(Model, Layout), Stop> {
             )
         })
     };
-    let bad = |e: serde_json::Error| {
+    let bad_meta = |why: String| {
         Stop::new(
             StopKind::Generation,
-            format!("the MSL model's metadata: {e}"),
+            format!("the MSL model's metadata: {why}"),
         )
     };
-    let meta: Meta = serde_json::from_str(&read(&msl.with_extension("json"))?).map_err(bad)?;
+    let meta: Meta = serde_json::from_str(&read(&msl.with_extension("json"))?)
+        .map_err(|e| bad_meta(e.to_string()))?;
     let w = meta.model.words;
     // the kernels and the trace index states by these, so nothing past here re-checks them
     let wrong = if w == 0 {
@@ -88,26 +100,32 @@ pub fn load(msl: &Path) -> Result<(Model, Layout), Stop> {
             "{} words of initial states, not whole {w}-word states",
             meta.model.init.len()
         ))
-    } else if meta.layout.words() != w {
-        Some(format!(
-            "a {}-word layout for {w}-word states",
-            meta.layout.words()
-        ))
     } else {
         None
     };
     if let Some(wrong) = wrong {
-        return Err(Stop::new(
-            StopKind::Generation,
-            format!("the MSL model's metadata: {wrong}"),
-        ));
+        return Err(bad_meta(wrong));
     }
+    let layout = match (meta.layout, meta.layout_error) {
+        (Some(l), None) => match serde_json::from_value::<Layout>(l) {
+            Ok(l) if l.words() == w => TraceLayout::Ready(l),
+            Ok(l) => {
+                TraceLayout::Unavailable(format!("a {}-word layout for {w}-word states", l.words()))
+            }
+            Err(e) => TraceLayout::Unavailable(e.to_string()),
+        },
+        (None, Some(e)) => TraceLayout::Unavailable(e),
+        (l, _) => {
+            let has = if l.is_some() { "both" } else { "neither" };
+            return Err(bad_meta(format!("{has} a layout and a layout_error")));
+        }
+    };
     let model = Model {
         meta: meta.model,
         msl: read(msl)?,
         defines: Vec::new(),
     };
-    Ok((model, meta.layout))
+    Ok((model, layout))
 }
 
 /// A finished Metal search, in the runner's output formats
@@ -364,10 +382,18 @@ fn failure(meta: &ModelMeta, verdict: &Verdict, stop: &warpspec_metal::Stop) -> 
 /// the note saying why there is none and what to do about it
 fn trace(
     model: &Model,
-    layout: &Layout,
+    layout: &TraceLayout,
     failure: &Failure,
     limit: u64,
 ) -> Result<Rendered, String> {
+    let layout = match layout {
+        TraceLayout::Ready(l) => l,
+        TraceLayout::Unavailable(why) => {
+            return Err(format!(
+                "no counterexample trace: the GPU cannot decode this model's states ({why}); rerun with --cpu for the CPU runner's trace"
+            ));
+        }
+    };
     fn kernels(e: impl std::fmt::Display) -> String {
         format!(
             "no counterexample trace: the GPU trace kernels failed ({e:#}); rerun with --cpu for the CPU runner's trace"

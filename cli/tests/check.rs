@@ -309,6 +309,23 @@ fn missing_gpu_gives_a_setup_hint() {
     );
 }
 
+/// A one-word model whose sequence of a one-value type may grow past the 65,536 elements the
+/// trace decoder takes, so Metal searches it but cannot decode its states; it reaches
+/// `<<0, 0>>`, which violates Inv
+fn long_seq_spec(dir: &Path) -> PathBuf {
+    std::fs::write(
+        dir.join("LongSeq.tla"),
+        "---- MODULE LongSeq ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nTypeOK == x \\in Seq({0}) /\\ Len(x) <= 65537\nInit == x = <<>>\nNext == Len(x) < 65537 /\\ x' = Append(x, 0)\nInv == x /= <<0, 0>>\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        dir.join("LongSeq.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write cfg");
+    dir.join("LongSeq.tla")
+}
+
 /// The generator's `--gpu-eligibility`: what keeps a model off the GPU, named and placed in
 /// the spec, with how to make it GPU-eligible
 #[test]
@@ -389,6 +406,21 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         String::from_utf8_lossy(&out.stderr).contains("is the same file as --emit-msl's metadata"),
         "{}",
         String::from_utf8_lossy(&out.stderr)
+    );
+
+    // a layout the trace decoder refuses costs only the GPU trace, so Metal still searches
+    let specs = tempfile::tempdir().expect("temp dir");
+    let long = long_seq_spec(specs.path());
+    let long = long.to_str().expect("utf-8 temp dir");
+    let v = generate(long, &long.replace(".tla", ".cfg"), &["--emit-msl", msl]);
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+    let m: Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta).expect("metadata")).expect("JSON");
+    assert!(Path::new(msl).exists() && m["layout"].is_null(), "{m}");
+    assert_eq!(
+        m["layout_error"],
+        "variable x: a sequence of up to 65537 elements, past the 65536 a state can hold",
+        "{m}"
     );
 
     // the CUDA lowering holds 128 bits, so without --emit-msl nothing keeps it off the GPU
@@ -729,6 +761,39 @@ State 6: <Send(p2,0)>
         let steps = v["trace"].as_array().expect("trace");
         assert_eq!(steps.len(), 2, "{v}");
         assert_eq!(steps[1]["vars"]["x"], 1, "{v}");
+    }
+
+    #[test]
+    fn a_layout_the_gpu_cannot_decode_still_checks_on_metal() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let spec = long_seq_spec(dir.path());
+        let spec = spec.to_str().expect("utf-8 temp dir");
+        let note = "no counterexample trace: the GPU cannot decode this model's states (variable x: a sequence of up to 65537 elements, past the 65536 a state can hold); rerun with --cpu for the CPU runner's trace";
+
+        let traced = run(&["check", spec, "--gpu", "--json"]);
+        assert_eq!(traced.status.code(), Some(12), "{}", stdout(&traced));
+        let v = json(&traced);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert!(v["trace"].is_null(), "{v}");
+        assert!(
+            v["notes"]
+                .as_array()
+                .expect("notes")
+                .contains(&Value::from(note)),
+            "{v}"
+        );
+
+        let untraced = run(&["check", spec, "--gpu", "--json", "--no-trace"]);
+        assert_eq!(untraced.status.code(), Some(12), "{}", stdout(&untraced));
+        let v = json(&untraced);
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert!(
+            !v["notes"].as_array().into_iter().flatten().any(|n| n
+                .as_str()
+                .is_some_and(|n| n.starts_with("no counterexample trace"))),
+            "{v}"
+        );
     }
 
     #[test]

@@ -2045,26 +2045,20 @@ fn main() -> Result<()> {
             .out
             .file_stem()
             .map_or_else(|| "model".into(), |s| s.to_string_lossy());
-        // a model the lowering refuses still checks on the CPU, and the blockers say why; the
-        // state layout rides along, so the Metal backend decodes a counterexample without
-        // compiling the Rust model's decoders
-        let lowered = emit_msl::lower(&src, &name).and_then(|low| {
-            let layout = layout::describe(&model)
-                .and_then(|l| serde_json::to_value(l).map_err(|e| e.to_string()))
-                .map_err(|e| {
-                    warpspec_lir::Blocker::new(
-                        warpspec_lir::gpu::Kind::UnsupportedConstruct,
-                        format!("the state layout cannot be described: {e}"),
-                        "none in the spec: report it with the spec",
-                    )
-                })?;
-            Ok((low, layout))
-        });
-        match lowered {
-            Ok((low, layout)) => {
+        // a model the lowering refuses still checks on the CPU, and the blockers say why
+        match emit_msl::lower(&src, &name) {
+            Ok(low) => {
                 std::fs::write(path, &low.msl)?;
                 let mut meta = low.meta;
-                meta["layout"] = layout;
+                // the state layout rides along, so the Metal backend decodes a counterexample
+                // without compiling the Rust model's decoders; one the decoder cannot describe
+                // costs only the GPU trace, never the Metal search
+                match layout::describe(&model)
+                    .and_then(|l| serde_json::to_value(l).map_err(|e| e.to_string()))
+                {
+                    Ok(layout) => meta["layout"] = layout,
+                    Err(e) => meta["layout_error"] = e.into(),
+                }
                 std::fs::write(path.with_extension("json"), serde_json::to_string(&meta)?)?;
             }
             Err(b) => {
