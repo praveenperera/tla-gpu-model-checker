@@ -137,6 +137,8 @@ pub(crate) struct ModuleCx<'m> {
     data: HashMap<String, DataId>,
     /// Per function, per local: whether it lives in a stack slot
     mem: HashMap<&'m str, Vec<bool>>,
+    /// Words per state, the width of every emitted state
+    words: usize,
 }
 
 impl<'m> ModuleCx<'m> {
@@ -163,6 +165,8 @@ impl<'m> ModuleCx<'m> {
             consts,
             data,
             mem,
+            words: usize::try_from(m.meta.words)
+                .map_err(|_| ("module".to_string(), "too many words per state".to_string()))?,
         })
     }
 }
@@ -457,6 +461,8 @@ struct Frame<'m> {
     f: &'m Func,
     mem: &'m [bool],
     locals: Vec<Option<Loc>>,
+    /// Per local, whether it names a place behind a shared reference, which nothing may write
+    shared: Vec<bool>,
     labels: HashMap<u32, (ir::Block, Option<Vars>)>,
     /// (continue, break) of each enclosing loop
     loops: Vec<(ir::Block, ir::Block)>,
@@ -577,6 +583,7 @@ impl<'a> Tr<'a, '_> {
             f,
             mem,
             locals: vec![None; f.locals.len()],
+            shared: shared_params(f),
             labels: HashMap::new(),
             loops: Vec::new(),
             ret,
@@ -605,6 +612,22 @@ impl<'a> Tr<'a, '_> {
 
     fn frame_mut(&mut self) -> &mut Frame<'a> {
         self.frames.last_mut().expect("a frame")
+    }
+
+    /// Whether `p` lies behind a shared reference
+    fn is_shared(&self, p: &Place) -> bool {
+        self.frame().shared[place_root(p).0 as usize]
+    }
+
+    /// Refuses a write to `p`, or a mutable borrow of it, when it lies behind a shared
+    /// reference: the caller's state is `&` and must come back unchanged
+    fn writable(&self, p: &Place) -> R<()> {
+        if self.is_shared(p) {
+            let l = place_root(p);
+            let name = &self.frame().f.locals[l.0 as usize].name;
+            return Err(format!("a write through the shared reference {name}"));
+        }
+        Ok(())
     }
 
     fn declare_ret(&mut self, t: &Ty) -> R<Option<Vars>> {
@@ -942,16 +965,26 @@ impl<'a> Tr<'a, '_> {
                 let loc = self.new_local(*local, t)?;
                 self.write(&loc, t, v)?;
             }
-            Stmt::LetRef { local, place, .. } => {
+            Stmt::LetRef {
+                local,
+                place,
+                mutable,
+            } => {
+                if *mutable {
+                    self.writable(place)?;
+                }
+                let shared = !*mutable || self.is_shared(place);
                 let (loc, _) = self.place(place)?;
-                let slot = self
-                    .frame_mut()
+                let fr = self.frame_mut();
+                let slot = fr
                     .locals
                     .get_mut(local.0 as usize)
                     .ok_or("an undeclared reference local")?;
                 *slot = Some(loc);
+                fr.shared[local.0 as usize] = shared;
             }
             Stmt::Assign { place, value } => {
+                self.writable(place)?;
                 let v = self.eval(value)?;
                 let (loc, t) = self.place(place)?;
                 self.write(&loc, &t, v)?;
@@ -1159,7 +1192,12 @@ impl<'a> Tr<'a, '_> {
         let it = i.ty.int().ok_or("an index that is not an integer")?;
         let v = match it.bits() {
             64 => v,
-            128 => self.b.ins().ireduce(types::I64, v),
+            128 => {
+                // an index past u64 is out of bounds too, which truncating would hide
+                let (lo, hi) = self.b.ins().isplit(v);
+                self.b.ins().trapnz(hi, TrapCode::HEAP_OUT_OF_BOUNDS);
+                lo
+            }
             _ if it.signed() => self.b.ins().sextend(types::I64, v),
             _ => self.b.ins().uextend(types::I64, v),
         };
@@ -1776,7 +1814,12 @@ impl<'a> Tr<'a, '_> {
                     let (loc, t) = self.place(pl)?;
                     Bound::Val(self.read(&loc, &t)?)
                 }
-                (Arg::Place(pl), _) => Bound::Loc(self.place(pl)?.0),
+                (Arg::Place(pl), pass) => {
+                    if pass == Pass::RefMut {
+                        self.writable(pl)?;
+                    }
+                    Bound::Loc(self.place(pl)?.0)
+                }
             });
         }
         let ret = self.b.create_block();
@@ -1831,6 +1874,14 @@ impl<'a> Tr<'a, '_> {
                 {
                     return Err("an emitted state that is not u64 words".into());
                 }
+                // the sink's buffer holds states of exactly the model's width
+                if words.len() != self.cx.words {
+                    return Err(format!(
+                        "an emitted state of {} words in a model of {}",
+                        words.len(),
+                        self.cx.words
+                    ));
+                }
                 let len = self.b.ins().load(types::I64, fl, sink, sink_layout::LEN);
                 let cap = self.b.ins().load(types::I64, fl, sink, sink_layout::CAP);
                 let full = self.b.ins().icmp(IntCC::Equal, len, cap);
@@ -1864,6 +1915,25 @@ impl<'a> Tr<'a, '_> {
         }
         Ok(())
     }
+}
+
+/// The local a place projects from
+fn place_root(p: &Place) -> Local {
+    match p {
+        Place::Local(l) => *l,
+        Place::Index(p, _) | Place::Field(p, _) => place_root(p),
+    }
+}
+
+/// Per local of `f`, whether it is a parameter passed by shared reference
+fn shared_params(f: &Func) -> Vec<bool> {
+    let mut v = vec![false; f.locals.len()];
+    for p in &f.params {
+        if p.pass == Pass::Ref {
+            v[p.local.0 as usize] = true;
+        }
+    }
+    v
 }
 
 fn cc(op: BinOp, signed: bool) -> IntCC {

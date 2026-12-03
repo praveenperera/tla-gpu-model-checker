@@ -245,3 +245,110 @@ fn errors_name_the_item_and_the_reason() {
         .expect("no fingerprint");
     assert_eq!(e.to_string(), "fingerprint: the model has no such function");
 }
+
+/// The ewd998_n3 model with `extra` appended, lowered
+fn lower_with(extra: &str) -> warpspec_lir::ir::Module {
+    let base = std::fs::read_to_string(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../model/gen/ewd998_n3.rs"
+    ))
+    .expect("read the model");
+    warpspec_lir::lower(&format!("{base}\n{extra}")).expect("lowers")
+}
+
+#[test]
+fn malformed_ir_is_refused() {
+    // the lowering does no borrow checking, so a write through `&` reaches the backend, which
+    // must not mutate the caller's place
+    let m = lower_with(
+        "fn poke(x: &[u64; 2]) -> u64 { x[0] = 1; x[1] }\n\
+         fn p_poke(a: u64, b: u64) -> u64 { let s = [a, b]; poke(&s) }",
+    );
+    let e = compile_functions(&m, &["p_poke"])
+        .err()
+        .expect("a write through &");
+    assert_eq!(
+        e.to_string(),
+        "p_poke: poke: a write through the shared reference x"
+    );
+
+    let m = lower_with(
+        "fn bump2(x: &mut [u64; 2]) { x[0] = 1; }\n\
+         fn peek(x: &[u64; 2]) -> u64 { bump2(x); x[0] }\n\
+         fn p_peek(a: u64, b: u64) -> u64 { let s = [a, b]; peek(&s) }",
+    );
+    let e = compile_functions(&m, &["p_peek"])
+        .err()
+        .expect("&mut of a & place");
+    assert_eq!(
+        e.to_string(),
+        "p_peek: peek: a write through the shared reference x"
+    );
+
+    // an emitted state must be exactly as wide as the sink's states, or the stores run past
+    // the slot the sink made room for
+    let m = lower_with("fn p_emit<S: Sink>(sink: &mut S) { let w = [1u64, 2u64]; sink.emit(&w); }");
+    let e = compile_functions(&m, &["p_emit"])
+        .err()
+        .expect("a wide emit");
+    assert_eq!(
+        e.to_string(),
+        "p_emit: an emitted state of 2 words in a model of 1"
+    );
+}
+
+/// The probe `p_idx` with its `as usize` taken out, so it indexes with a u128
+fn wide_index() -> warpspec_cranelift::CompiledFunctions {
+    use warpspec_lir::ir::{ExprKind, Stmt};
+    let mut m = lower_with(
+        "fn p_idx(a: u64, b: u64) -> u64 { let t = [a, b, 7]; \
+         let i: u128 = (a as u128) << 64 | (b as u128); t[i as usize] }",
+    );
+    let f = m
+        .funcs
+        .iter_mut()
+        .find(|f| f.name == "p_idx")
+        .expect("p_idx");
+    let Some(Stmt::Return(Some(e))) = f.body.stmts.last_mut() else {
+        panic!("p_idx ends in a return");
+    };
+    let ExprKind::Index(_, i) = &mut e.kind else {
+        panic!("p_idx returns an index");
+    };
+    let ExprKind::Cast(inner) = &i.kind else {
+        panic!("the index is a cast");
+    };
+    **i = (**inner).clone();
+    compile_functions(&m, &["p_idx"]).unwrap_or_else(|e| panic!("{e}"))
+}
+
+#[test]
+fn wide_index_past_u64_traps() {
+    let jit = wide_index();
+    // SAFETY: p_idx takes two u64s and returns one, and `jit` outlives the calls
+    let f = unsafe {
+        std::mem::transmute::<*const u8, extern "C" fn(u64, u64) -> u64>(
+            jit.ptr("p_idx").expect("compiled"),
+        )
+    };
+    assert_eq!(f(0, 2), 7);
+    assert_eq!(f(0, 1), 1);
+    if std::env::var_os("PROBE_WIDE_INDEX_CHILD").is_some() {
+        // the index 1 << 64 truncates to 0, in bounds, unless the high word is checked
+        let v = f(1, 0);
+        println!("returned {v}");
+        std::process::exit(0);
+    }
+    // the trap ends the process, so it runs in a child
+    let out = std::process::Command::new(std::env::current_exe().expect("the test binary"))
+        .args(["--exact", "wide_index_past_u64_traps", "--nocapture"])
+        .env("PROBE_WIDE_INDEX_CHILD", "1")
+        .output()
+        .expect("run the child");
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        !out.status.success() && !stdout.contains("returned"),
+        "an index of 1 << 64 did not trap: {:?}, {stdout}",
+        out.status
+    );
+}
