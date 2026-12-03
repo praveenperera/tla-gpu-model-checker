@@ -40,6 +40,9 @@ Below3 == x < 3
 Tiny == x < 2
 AlwaysLow == [](x < 3)
 Early == [](x < 2)
+EarlyAlias == (Early)
+LOCAL Small == x < 2
+SmallEarly == [](Small)
 Fair == Init /\ [][Next]_x /\ WF_x(Next)
 Unfair == Init /\ [][Next]_x
 ReachesFive == <>(x = 5)
@@ -652,4 +655,117 @@ fn keeps_apart_cases_whose_names_slug_alike() {
     let rows = validate_traces(&opts).expect("validates");
     assert_pass(&rows[0]);
     assert_fail(&rows[1], "state 1 is not an initial state");
+}
+
+#[test]
+fn refutes_a_deadlock_the_config_does_not_check() {
+    let spec = r"---- MODULE Halt ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Inc == x < 1 /\ x' = x + 1
+Next == Inc
+====
+";
+    let trace = json!({"result": "deadlock", "trace": steps(&counts(&[0, 1]))});
+    let checked = Counter::with_spec("Halt", spec, "INIT Init\nNEXT Next\n");
+    let row = checked.check(&trace);
+    assert_pass(&row);
+    assert_eq!(row.counterexample, "deadlock");
+    let unchecked =
+        Counter::with_spec("Halt", spec, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n");
+    assert_fail(
+        &unchecked.check(&trace),
+        "the config sets CHECK_DEADLOCK FALSE",
+    );
+}
+
+#[test]
+fn refutes_action_names_that_are_no_step_of_the_spec() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\n");
+    let mut trace = counts(&[0, 1, 2, 3]);
+    trace[2].0 = "Stepp";
+    assert_fail(
+        &c.check(&invariant("Low", &trace)),
+        "step 2 -> 3: `Stepp` names no operator of the spec",
+    );
+    trace[2].0 = "Inc(1)";
+    assert_fail(
+        &c.check(&invariant("Low", &trace)),
+        "step 2 -> 3: `Inc(1)` gives Inc 1 argument, but it takes 0",
+    );
+
+    let c = Counter::new("SPECIFICATION Fair\nPROPERTY StaysLow\n");
+    let mut stem = counts(&[0, 1, 2, 3, 4, 5]);
+    stem[3].0 = "Stepp";
+    assert_fail(
+        &c.check(&lasso("StaysLow", &[], &stem, "Reset")),
+        "step 3 -> 4: `Stepp` names no operator of the spec",
+    );
+    assert_fail(
+        &c.check(&lasso(
+            "StaysLow",
+            &[],
+            &counts(&[0, 1, 2, 3, 4, 5]),
+            "Stepp",
+        )),
+        "the closing step 6 -> 1: `Stepp` names no operator of the spec",
+    );
+}
+
+#[test]
+fn checks_box_properties_through_aliases_and_local_definitions() {
+    for prop in ["EarlyAlias", "SmallEarly"] {
+        let c = Counter::new(&format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n"));
+        assert_pass(&c.check(&invariant(prop, &counts(&[0, 1, 2]))));
+        let c = Counter::new(&format!(
+            "INIT Init\nNEXT Next\nINVARIANT Low\nPROPERTY {prop}\n"
+        ));
+        assert_fail(
+            &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+            &format!("state 3 violates {prop} before the end of the trace"),
+        );
+    }
+}
+
+#[test]
+fn refutes_a_box_property_it_cannot_write_outside_its_module() {
+    let c = Counter::with_spec(
+        "Top",
+        "---- MODULE Top ----\nEXTENDS Base\nInit == x = 0\nNext == x' = x + 1\nLow == x < 3\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Low\nPROPERTY Hidden\n",
+    );
+    std::fs::write(
+        c.dir.path().join("Base.tla"),
+        "---- MODULE Base ----\nEXTENDS Naturals\nVARIABLE x\nLOCAL Small == x < 2\nHidden == [](Small)\n====\n",
+    )
+    .expect("write Base");
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "PROPERTY Hidden is []P, but P cannot be checked outside its module",
+    );
+}
+
+#[test]
+fn reads_reserved_cfg_words_and_standard_set_names_as_model_values() {
+    let spec = r"---- MODULE Alias ----
+EXTENDS Naturals
+CONSTANTS A, B
+VARIABLE x
+Init == x = <<A, B>>
+Next == x' = x
+Never == FALSE
+====
+";
+    let c = Counter::with_spec(
+        "Alias",
+        spec,
+        "CONSTANT A = NEXT\nCONSTANT B = Nat\nINIT Init\nNEXT Next\nINVARIANT Never\n",
+    );
+    let at = |v: &str| invariant("Never", &[("Initial predicate", json!({"x": v}))]);
+    assert_pass(&c.check(&at("<<NEXT, Nat>>")));
+    assert_fail(
+        &c.check(&at("<<NEXT, NEXT>>")),
+        "state 1 is not an initial state",
+    );
 }

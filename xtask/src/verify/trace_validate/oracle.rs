@@ -103,13 +103,6 @@ pub struct Model<'a> {
 }
 
 impl Model<'_> {
-    fn module(&self) -> Result<&str, String> {
-        self.spec
-            .file_stem()
-            .and_then(|s| s.to_str())
-            .ok_or_else(|| format!("{} has no module name", self.spec.display()))
-    }
-
     fn dir(&self) -> &Path {
         self.spec.parent().unwrap_or(Path::new("."))
     }
@@ -352,9 +345,11 @@ impl Checks {
 /// A pass, or the reason the counterexample is not genuine
 pub type Verdict = Result<String, String>;
 
-/// Identifiers in printed values that are TLA+ keywords or standard sets, not model values
+/// Identifiers in printed values that are reserved words, so never model values; a name
+/// such as `Nat` is a model value when a printed value holds it, since a standard set is
+/// never a state's value
 const KEYWORDS: &[&str] = &[
-    "TRUE", "FALSE", "SUBSET", "UNION", "DOMAIN", "Nat", "Int", "Real", "STRING", "BOOLEAN", "Seq",
+    "TRUE", "FALSE", "SUBSET", "UNION", "DOMAIN", "STRING", "BOOLEAN",
 ];
 
 /// Rewrites each bare identifier in TLA+ value text with `f`: a model value, leaving out
@@ -453,28 +448,54 @@ fn split_args(text: &str) -> Vec<&str> {
     out
 }
 
-/// The TLA+ expression for an action name, when it is a call of an operator of the model
-/// with the right number of arguments; its arguments' model values go through `values`
+/// Whether `name` is an operator name as a step's action gives it, `I!Op` through a named
+/// instance
+fn is_op_name(name: &str) -> bool {
+    name.split('!').all(|part| {
+        !part.is_empty()
+            && part.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
+            && part.bytes().any(|c| c.is_ascii_alphabetic())
+    })
+}
+
+/// The TLA+ expression a step's action name stands for, with its arguments' model values
+/// through `values`; `None` for an operator with parameters named alone, as warpspec names
+/// a step whose arguments depend on the state, which says only which operator took it. An
+/// `Err` says why the name cannot be a step of the spec
 fn label_expr(
     label: &str,
     arities: &BTreeMap<String, usize>,
     values: &mut Values,
-) -> Option<String> {
+) -> Result<Option<String>, String> {
     let (op, args) = match label.split_once('(') {
-        Some((op, rest)) => (op, Some(rest.strip_suffix(')')?)),
+        Some((op, rest)) => {
+            let args = rest
+                .strip_suffix(')')
+                .ok_or_else(|| format!("`{label}` is not an operator call"))?;
+            (op, Some(args))
+        }
         None => (label, None),
     };
-    let is_ident = !op.is_empty()
-        && op.bytes().all(|c| c.is_ascii_alphanumeric() || c == b'_')
-        && op.bytes().any(|c| c.is_ascii_alphabetic());
-    let arity = args.map_or(0, |a| split_args(a).len());
-    if !is_ident || arities.get(op) != Some(&arity) {
-        return None;
+    if !is_op_name(op) {
+        return Err(format!("`{label}` is not an operator call"));
     }
-    Some(match args {
-        Some(args) => format!("{op}({})", values.rewrite(args)),
-        None => op.to_string(),
-    })
+    let arity = *arities
+        .get(op)
+        .ok_or_else(|| format!("`{label}` names no operator of the spec"))?;
+    match args {
+        None if arity > 0 => Ok(None),
+        None => Ok(Some(op.to_string())),
+        Some(args) => {
+            let given = split_args(args).len();
+            if given != arity {
+                return Err(format!(
+                    "`{label}` gives {op} {}, but it takes {arity}",
+                    plural(given, "argument", "arguments")
+                ));
+            }
+            Ok(Some(format!("{op}({})", values.rewrite(args))))
+        }
+    }
 }
 
 /// A state's variables with their values as wrapper text
@@ -591,27 +612,39 @@ fn spec_info(oracle: &Oracle, model: &Model, work: &Path) -> Result<SpecInfo, St
     )
 }
 
-/// Each `[]P` PROPERTY whose `P` is a state predicate, with `P`'s text, in config order
-fn boxed_properties<'a>(model: &'a Model, info: &'a SpecInfo) -> Vec<(&'a str, &'a str)> {
-    model
+/// Each `[]P` PROPERTY whose `P` is a state predicate, with `P`'s text, in config order; an
+/// `Err` when TLC would check a `[]P` at each state that the wrapper cannot write
+fn boxed_properties<'a>(
+    model: &'a Model,
+    info: &'a SpecInfo,
+) -> Result<Vec<(&'a str, &'a str)>, String> {
+    if let Some((name, why)) = model
+        .cfg
+        .properties
+        .iter()
+        .find_map(|p| info.opaque.get_key_value(p))
+    {
+        return Err(format!(
+            "PROPERTY {name} is []P, but P cannot be checked outside its module: {why}"
+        ));
+    }
+    Ok(model
         .cfg
         .properties
         .iter()
         .filter_map(|p| info.boxes.get(p).map(|t| (p.as_str(), t.as_str())))
-        .collect()
+        .collect())
 }
 
-/// The wrapper module's header: the module, its EXTENDS and the model values it declares
-fn header(model: &Model, values: &Values) -> Result<String, String> {
-    let mut out = format!(
-        "---- MODULE {MODULE} ----\nEXTENDS {}, TLC\n",
-        model.module()?
-    );
+/// The wrapper module's header: the root module copied under the wrapper's name, then the
+/// model values it declares
+fn header(info: &SpecInfo, values: &Values) -> String {
+    let mut out = info.module_head(MODULE);
     if !values.0.is_empty() {
         let names: Vec<String> = values.0.iter().map(|v| format!("{VALUE}{v}")).collect();
         let _ = writeln!(out, "CONSTANTS {}", names.join(", "));
     }
-    Ok(out)
+    out
 }
 
 /// The config's constants, then the model values, then the behavior unless `own_spec`
@@ -712,8 +745,13 @@ pub fn validate_safety(
         }
     }
 
-    let boxes = boxed_properties(model, &info);
+    let boxes = boxed_properties(model, &info)?;
     let target = match &trace.witness {
+        Witness::Deadlock if !model.cfg.check_deadlock => {
+            return Err(
+                "the trace ends in a deadlock, but the config sets CHECK_DEADLOCK FALSE".into(),
+            );
+        }
         Witness::Deadlock => None,
         Witness::Invariant(name) | Witness::InvariantError(name) => {
             Some(target(model, &boxes, name)?)
@@ -725,21 +763,19 @@ pub fn validate_safety(
         .iter()
         .map(|s| render(&s.state, &mut values))
         .collect();
-    let labels: Vec<(usize, String)> = trace.steps[1..]
-        .iter()
-        .enumerate()
-        .filter_map(|(k, step)| match &step.action {
-            Action::Named(label) => {
-                label_expr(label, &info.arities, &mut values).map(|e| (k + 1, e))
-            }
-            Action::Initial => None,
-        })
-        .collect();
+    let mut labels: Vec<(usize, String)> = Vec::new();
+    for (k, step) in trace.steps.iter().enumerate().skip(1) {
+        if let Action::Named(label) = &step.action {
+            let expr = label_expr(label, &info.arities, &mut values)
+                .map_err(|why| format!("step {k} -> {}: {why}", k + 1))?;
+            labels.extend(expr.map(|e| (k, e)));
+        }
+    }
     let vars = var_tuple(&trace.steps[0].state, false);
     // TLC expands every state but a violating last one, which it only checks
     let explored = if target.is_none() { n } else { n - 1 };
 
-    let mut base = header(model, &values)?;
+    let mut base = header(&info, &values);
     for (k, state) in states.iter().enumerate() {
         let _ = writeln!(base, "{MODULE}_S{} == {}", k + 1, state_pred(state, false));
         if k > 0 {
@@ -1048,18 +1084,21 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
         })
         .chain(closing_label.map(|l| (len, back, l)))
         .collect();
-    let labels: Vec<String> = named
-        .iter()
-        .filter_map(|&(from, to, label)| {
-            label_expr(label, &info.arities, &mut values)
-                .map(|e| format!("(({COUNTER} = {from}) /\\ ({COUNTER}' = {to})) => ({e})"))
-        })
-        .collect();
+    let mut labels: Vec<String> = Vec::new();
+    for &(from, to, label) in &named {
+        let expr = label_expr(label, &info.arities, &mut values).map_err(|why| {
+            let closing = if from == len { "the closing " } else { "" };
+            format!("{closing}step {from} -> {to}: {why}")
+        })?;
+        labels.extend(
+            expr.map(|e| format!("(({COUNTER} = {from}) /\\ ({COUNTER}' = {to})) => ({e})")),
+        );
+    }
     let first = &steps[0].state;
     let model_vars = var_tuple(first, false);
     let all_vars = var_tuple(first, true);
 
-    let mut module = header(model, &values)?;
+    let mut module = header(&info, &values);
     let _ = writeln!(module, "VARIABLE {COUNTER}");
     let _ = writeln!(
         module,
@@ -1104,7 +1143,7 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
         let _ = writeln!(module, "{name} == {inv}");
         invariants.push(name);
     }
-    for (j, (prop, text)) in boxed_properties(model, &info).iter().enumerate() {
+    for (j, (prop, text)) in boxed_properties(model, &info)?.iter().enumerate() {
         let name = checks.add(
             format!("{MODULE}_Box{j}"),
             Check::Invariant(prop.to_string()),
@@ -1301,21 +1340,30 @@ mod tests {
     fn checks_labels_against_arities_and_binds_their_model_values() {
         let arities = BTreeMap::from([("Send".to_string(), 2), ("Inc".to_string(), 0)]);
         let mut values = Values::default();
+        let mut label = |l: &str| label_expr(l, &arities, &mut values);
+        assert_eq!(label("Send(p1,0)"), Ok(Some("Send(_TV_MV_p1,0)".into())));
         assert_eq!(
-            label_expr("Send(p1,0)", &arities, &mut values).as_deref(),
-            Some("Send(_TV_MV_p1,0)")
+            label("Send(<<1, 2>>,{3, 4})"),
+            Ok(Some("Send(<<1, 2>>,{3, 4})".into()))
+        );
+        assert_eq!(label("Send"), Ok(None));
+        assert_eq!(label("Inc"), Ok(Some("Inc".into())));
+        assert_eq!(
+            label("Send(p1)"),
+            Err("`Send(p1)` gives Send 1 argument, but it takes 2".into())
         );
         assert_eq!(
-            label_expr("Send(<<1, 2>>,{3, 4})", &arities, &mut values).as_deref(),
-            Some("Send(<<1, 2>>,{3, 4})")
+            label("Inc(1)"),
+            Err("`Inc(1)` gives Inc 1 argument, but it takes 0".into())
         );
-        assert_eq!(label_expr("Send(p1)", &arities, &mut values), None);
         assert_eq!(
-            label_expr("Inc", &arities, &mut values).as_deref(),
-            Some("Inc")
+            label("Other"),
+            Err("`Other` names no operator of the spec".into())
         );
-        assert_eq!(label_expr("Other", &arities, &mut values), None);
-        assert_eq!(label_expr("Inc line 3", &arities, &mut values), None);
+        assert_eq!(
+            label("Inc line 3"),
+            Err("`Inc line 3` is not an operator call".into())
+        );
         assert_eq!(values.0.into_iter().collect::<Vec<_>>(), ["p1"]);
     }
 
@@ -1324,11 +1372,14 @@ mod tests {
         let text = r#"[who |-> p1, n |-> 0, s |-> "q2 é", ok |-> TRUE] @@ (p3 :> {12, a_1, Nat})"#;
         let mut found = BTreeSet::new();
         bare_identifiers(text, &mut found);
-        assert_eq!(found.into_iter().collect::<Vec<_>>(), ["a_1", "p1", "p3"]);
+        assert_eq!(
+            found.into_iter().collect::<Vec<_>>(),
+            ["Nat", "a_1", "p1", "p3"]
+        );
         let mut values = Values::default();
         assert_eq!(
             values.rewrite(text),
-            r#"[who |-> _TV_MV_p1, n |-> 0, s |-> "q2 é", ok |-> TRUE] @@ (_TV_MV_p3 :> {12, _TV_MV_a_1, Nat})"#
+            r#"[who |-> _TV_MV_p1, n |-> 0, s |-> "q2 é", ok |-> TRUE] @@ (_TV_MV_p3 :> {12, _TV_MV_a_1, _TV_MV_Nat})"#
         );
     }
 }

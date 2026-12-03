@@ -1,6 +1,7 @@
-//! Splits a TLC config into the sections the trace validator keeps, rewrites or drops
+//! The parts of a TLC config the trace validator keeps, rewrites or drops, read with
+//! `warpspec-syntax`'s config parser, which reads a config as TLC does
 
-use std::collections::BTreeSet;
+use warpspec_syntax::cfg::{self, Constant, Value};
 
 /// How the config gives the behavior: `INIT` and `NEXT`, or a `SPECIFICATION` formula
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -12,10 +13,8 @@ pub enum Behavior {
 /// The parts of a TLC config the validator needs
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TlcCfg {
-    /// Each `CONSTANT`/`CONSTANTS` section's body, verbatim
+    /// Each `CONSTANT` entry, written back as config text
     pub constants: Vec<String>,
-    /// Every constant the config assigns or substitutes (`c = v`, `c <- d`)
-    pub assigned: BTreeSet<String>,
     pub behavior: Behavior,
     /// `INVARIANT` names in config order
     pub invariants: Vec<String>,
@@ -25,159 +24,84 @@ pub struct TlcCfg {
     pub constraints: Vec<String>,
     /// `ACTION_CONSTRAINT` names in config order
     pub action_constraints: Vec<String>,
+    /// Whether TLC reports deadlocks: `CHECK_DEADLOCK`, TRUE when the config does not say
+    pub check_deadlock: bool,
 }
 
-const KEYWORDS: &[&str] = &[
-    "CONSTANT",
-    "CONSTANTS",
-    "INIT",
-    "NEXT",
-    "SPECIFICATION",
-    "INVARIANT",
-    "INVARIANTS",
-    "PROPERTY",
-    "PROPERTIES",
-    "CONSTRAINT",
-    "CONSTRAINTS",
-    "ACTION_CONSTRAINT",
-    "ACTION_CONSTRAINTS",
-    "SYMMETRY",
-    "VIEW",
-    "ALIAS",
-    "CHECK_DEADLOCK",
-    "POSTCONDITION",
-];
-
-#[derive(Debug, PartialEq, Eq)]
-enum Token<'a> {
-    Word(&'a str),
-    Other(&'a str),
-}
-
-/// Splits `text` into words (identifiers and numbers) and other tokens, with the byte offset
-/// of each, skipping whitespace, `\*` line comments, nested `(* *)` comments and strings;
-/// comments are scanned as bytes, since they may hold any text
-fn tokens(text: &str) -> Vec<(usize, Token<'_>)> {
-    let b = text.as_bytes();
-    let mut out = Vec::new();
-    let mut i = 0;
-    while i < b.len() {
-        let c = b[i];
-        if c.is_ascii_whitespace() {
-            i += 1;
-        } else if b[i..].starts_with(b"\\*") {
-            while i < b.len() && b[i] != b'\n' {
-                i += 1;
-            }
-        } else if b[i..].starts_with(b"(*") {
-            let mut depth = 0usize;
-            while i < b.len() {
-                if b[i..].starts_with(b"(*") {
-                    depth += 1;
-                    i += 2;
-                } else if b[i..].starts_with(b"*)") {
-                    depth -= 1;
-                    i += 2;
-                    if depth == 0 {
-                        break;
-                    }
-                } else {
-                    i += 1;
-                }
-            }
-        } else if c == b'"' {
-            let start = i;
-            i += 1;
-            while i < b.len() && b[i] != b'"' {
-                i += if b[i] == b'\\' { 2 } else { 1 };
-            }
-            i = (i + 1).min(b.len());
-            out.push((start, Token::Other(&text[start..i])));
-        } else if c.is_ascii_alphanumeric() || c == b'_' {
-            let start = i;
-            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
-                i += 1;
-            }
-            out.push((start, Token::Word(&text[start..i])));
-        } else {
-            let start = i;
-            // `<-` is one token, as is a multi-byte character
-            i += if b[i..].starts_with(b"<-") {
-                2
-            } else {
-                text[i..].chars().next().map_or(1, char::len_utf8)
-            };
-            out.push((start, Token::Other(&text[start..i])));
+/// A config value as config text
+fn value(v: &Value) -> String {
+    match v {
+        Value::Int(n) => n.to_string(),
+        // a config string has no escapes, as in TLC, so it never holds a quote
+        Value::Str(s) => format!("\"{s}\""),
+        Value::Bool(b) => if *b { "TRUE" } else { "FALSE" }.to_string(),
+        Value::Model(m) => m.clone(),
+        Value::Set(items) => {
+            let items: Vec<String> = items.iter().map(value).collect();
+            format!("{{{}}}", items.join(", "))
         }
     }
-    out
 }
 
-/// Parses a TLC config; an `Err` says what it lacks
+fn scope(module: Option<&cfg::Name>) -> String {
+    module.map_or_else(String::new, |m| format!("[{}] ", m.name))
+}
+
+/// A `CONSTANT` entry as config text
+fn constant(c: &Constant) -> String {
+    match c {
+        Constant::Value {
+            name,
+            module,
+            value: v,
+        } => format!("{} = {}{}", name.name, scope(module.as_ref()), value(v)),
+        Constant::Replace { name, module, by } => {
+            format!("{} <- {}{}", name.name, scope(module.as_ref()), by.name)
+        }
+        Constant::Point {
+            name,
+            args,
+            module,
+            value: v,
+        } => {
+            let args: Vec<String> = args.iter().map(value).collect();
+            format!(
+                "{}({}) = {}{}",
+                name.name,
+                args.join(", "),
+                scope(module.as_ref()),
+                value(v)
+            )
+        }
+    }
+}
+
+fn names(list: &[cfg::Name]) -> Vec<String> {
+    list.iter().map(|n| n.name.clone()).collect()
+}
+
+/// Parses a TLC config; an `Err` says what is wrong with it
 pub fn parse_cfg(text: &str) -> Result<TlcCfg, String> {
-    let toks = tokens(text);
-    // each section: its keyword and the index range of the tokens after it
-    let mut sections: Vec<(&str, usize, usize)> = Vec::new();
-    for (k, (_, tok)) in toks.iter().enumerate() {
-        if let Token::Word(w) = tok
-            && KEYWORDS.contains(w)
-        {
-            if let Some(last) = sections.last_mut() {
-                last.2 = k;
-            }
-            sections.push((w, k + 1, toks.len()));
-        }
-    }
-
-    let words = |from: usize, to: usize| -> Vec<String> {
-        toks[from..to]
-            .iter()
-            .filter_map(|(_, t)| match t {
-                Token::Word(w) => Some((*w).to_string()),
-                Token::Other(_) => None,
-            })
-            .collect()
-    };
-    let mut cfg = TlcCfg {
-        constants: Vec::new(),
-        assigned: BTreeSet::new(),
-        behavior: Behavior::Specification(String::new()),
-        invariants: Vec::new(),
-        properties: Vec::new(),
-        constraints: Vec::new(),
-        action_constraints: Vec::new(),
-    };
-    let (mut init, mut next, mut spec) = (None, None, None);
-    for &(kw, from, to) in &sections {
-        match kw {
-            "CONSTANT" | "CONSTANTS" => {
-                let start = toks.get(from).map_or(text.len(), |t| t.0);
-                let end = toks.get(to).map_or(text.len(), |t| t.0);
-                cfg.constants.push(text[start.min(end)..end].to_string());
-                for pair in toks[from..to].windows(2) {
-                    if let [(_, Token::Word(name)), (_, Token::Other("=" | "<-"))] = pair {
-                        cfg.assigned.insert((*name).to_string());
-                    }
-                }
-            }
-            "INIT" => init = words(from, to).into_iter().next(),
-            "NEXT" => next = words(from, to).into_iter().next(),
-            "SPECIFICATION" => spec = words(from, to).into_iter().next(),
-            "INVARIANT" | "INVARIANTS" => cfg.invariants.extend(words(from, to)),
-            "PROPERTY" | "PROPERTIES" => cfg.properties.extend(words(from, to)),
-            "CONSTRAINT" | "CONSTRAINTS" => cfg.constraints.extend(words(from, to)),
-            "ACTION_CONSTRAINT" | "ACTION_CONSTRAINTS" => {
-                cfg.action_constraints.extend(words(from, to));
-            }
-            _ => {}
-        }
-    }
-    cfg.behavior = match (init, next, spec) {
+    let config = cfg::parse("cfg", text).map_err(|e| e.to_string())?;
+    let name = |n: &Option<cfg::Name>| n.as_ref().map(|n| n.name.clone());
+    let behavior = match (
+        name(&config.init),
+        name(&config.next),
+        name(&config.specification),
+    ) {
         (_, _, Some(spec)) => Behavior::Specification(spec),
         (Some(init), Some(next), None) => Behavior::InitNext { init, next },
         _ => return Err("the config has neither SPECIFICATION nor INIT and NEXT".into()),
     };
-    Ok(cfg)
+    Ok(TlcCfg {
+        constants: config.constants.iter().map(constant).collect(),
+        behavior,
+        invariants: names(&config.invariants),
+        properties: names(&config.properties),
+        constraints: names(&config.constraints),
+        action_constraints: names(&config.action_constraints),
+        check_deadlock: config.deadlock.unwrap_or(true),
+    })
 }
 
 #[cfg(test)]
@@ -185,11 +109,11 @@ mod tests {
     use super::*;
 
     #[test]
-    fn splits_sections_across_lines_and_comments() {
+    fn reads_sections_constants_and_deadlock_checking() {
         let cfg = parse_cfg(
-            "\\* a comment naming INIT\nCONSTANTS Procs = {p1, p2} (* INVARIANT Bad *)\n  N = 3\n  F <- Def\n\
-             INIT Init NEXT Next\nINVARIANTS TypeOK\n Safe\nPROPERTY Live\nCONSTRAINT Bound\n\
-             SYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
+            "\\* a comment naming INIT\nCONSTANTS Procs = {p1, p2} (* INVARIANT Bad, café *)\n  N = 3\n  F <- Def\n  \
+             S = \"a b\"\n  G = [M] g\nINIT Init NEXT Next\nINVARIANTS TypeOK\n Safe\nPROPERTY Live\n\
+             CONSTRAINT Bound\nSYMMETRY Perms\nCHECK_DEADLOCK FALSE\n",
         )
         .expect("parses");
         assert_eq!(
@@ -202,19 +126,35 @@ mod tests {
         assert_eq!(cfg.invariants, ["TypeOK", "Safe"]);
         assert_eq!(cfg.properties, ["Live"]);
         assert_eq!(cfg.constraints, ["Bound"]);
-        assert_eq!(cfg.assigned.iter().collect::<Vec<_>>(), ["F", "N", "Procs"]);
-        assert_eq!(cfg.constants.len(), 1);
-        assert!(cfg.constants[0].starts_with("Procs = {p1, p2}"));
-        assert!(cfg.constants[0].contains("F <- Def"));
-        assert!(!cfg.constants[0].contains("INIT"));
+        assert_eq!(
+            cfg.constants,
+            [
+                "Procs = {p1, p2}",
+                "N = 3",
+                "F <- Def",
+                "S = \"a b\"",
+                "G = [M] g"
+            ]
+        );
+        assert!(!cfg.check_deadlock);
+        assert!(
+            parse_cfg("INIT Init NEXT Next")
+                .expect("parses")
+                .check_deadlock
+        );
     }
 
     #[test]
-    fn skips_comments_holding_multibyte_text() {
-        let cfg =
-            parse_cfg("(* café ☕ *)\n\\* naïve\nINIT Init\nNEXT Next\nINVARIANT Inv (* é *)\n")
-                .expect("parses");
-        assert_eq!(cfg.invariants, ["Inv"]);
+    fn reads_a_keyword_after_an_equals_sign_as_a_model_value() {
+        let cfg = parse_cfg("CONSTANT A = NEXT\nINIT Init\nNEXT Next\n").expect("parses");
+        assert_eq!(cfg.constants, ["A = NEXT"]);
+        assert_eq!(
+            cfg.behavior,
+            Behavior::InitNext {
+                init: "Init".into(),
+                next: "Next".into()
+            }
+        );
     }
 
     #[test]
