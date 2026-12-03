@@ -29,7 +29,7 @@ The campaign's adapter (`2d08452`) wrote the archive. `fuzz report` and `fuzz re
 - It read the adapter's older `refused unsupported: initial value … does not fit …` tags as encoding stops.
 - It used the archive layout keyed by module and cfg.
 
-The campaign's archive kept one cfg per module text, so a later check of the same module under another cfg could have replaced an earlier one. Before the report, it was moved to the new layout, one cfg per module with no recorded verdict. The module key was later changed to keep whitespace inside string literals, and 12 archived modules were moved to their new keys.
+The campaign's archive kept one cfg per module text, so a later check of the same module under another cfg could have replaced an earlier one. Before the report, it was moved to the new layout, one cfg per module with no recorded verdict. The module and cfg keys were later changed to keep string contents and token boundaries, counting each run of whitespace outside a string as one space, and every archived check was moved to its new keys.
 
 To confirm the extracted cfgs, every one of the 326 candidates was rerun through the adapter with the pinned build. Each reproduced the verdict the campaign recorded for it.
 
@@ -65,7 +65,7 @@ The candidates resolve as follows:
 | confirmed warpspec bugs (families below) | 113 |
 | evaluation order (F4, both answers real) | 2 |
 | agree once TLC's rejected FALSE invariant or property is removed | 197 |
-| no answer on recheck: TLC errors and warpspec stops on its encoding (9), warpspec timed out (1), TLC crashed (1) | 11 |
+| no answer on recheck: TLC errors and warpspec stops on its encoding (10), TLC crashed (1) | 11 |
 | unverified (TLC's integers overflow, so there is no oracle) | 3 |
 
 **What `agree` rests on.** The 1,777 agreements have three bases, as `agree_by_basis` in `summary.json` records:
