@@ -20,6 +20,11 @@ use crate::trace;
 pub trait Spec: 'static {
     /// Words per state
     const W: usize;
+    /// The model's own words per state, the first of the `W` its states hold; the rest are
+    /// zero padding a model the drivers run at a wider width has
+    fn words() -> usize {
+        Self::W
+    }
     type St: Copy + Send + Sync + AsRef<[u64]> + 'static;
     /// The model's names, counts and liveness tables
     fn meta() -> &'static SpecMeta;

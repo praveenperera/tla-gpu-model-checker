@@ -346,8 +346,9 @@ pub enum ZeroModel {
         model: PathBuf,
         description: PathBuf,
     },
-    /// A model library a C compiler built
-    Library(PathBuf),
+    /// A model library a C compiler built from the generated model, which a checkpoint names
+    /// as the JIT and a runner rustc built do
+    Library { model: PathBuf, library: PathBuf },
 }
 
 impl Exe {
@@ -357,21 +358,19 @@ impl Exe {
         match self {
             Exe::Built(p) => (p, Vec::new(), vec!["--model".into(), MODEL_NAME.into()]),
             Exe::Zero { warpspec, model } => {
-                let mut lead: Vec<std::ffi::OsString> = vec!["__runner".into()];
-                let model_args = match model {
-                    ZeroModel::Jit { model, description } => {
-                        lead.extend([
-                            "--jit".into(),
-                            model.clone().into_os_string(),
-                            "--description".into(),
-                            description.clone().into_os_string(),
-                        ]);
-                        vec!["--installed".into()]
-                    }
-                    ZeroModel::Library(lib) => vec!["--lib".into(), lib.clone().into_os_string()],
+                let (rs, flag, lowering) = match model {
+                    ZeroModel::Jit { model, description } => (model, "--description", description),
+                    ZeroModel::Library { model, library } => (model, "--library", library),
                 };
-                lead.push("--".into());
-                (warpspec, lead, model_args)
+                let lead = vec![
+                    "__runner".into(),
+                    "--model".into(),
+                    rs.clone().into_os_string(),
+                    flag.into(),
+                    lowering.clone().into_os_string(),
+                    "--".into(),
+                ];
+                (warpspec, lead, vec!["--installed".into()])
             }
         }
     }

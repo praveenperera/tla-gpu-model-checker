@@ -3338,8 +3338,143 @@ fn killing_warpspec_kills_its_runner() {
     }
 }
 
+/// SIGTERM while the C compiler builds the model library ends the compiler with warpspec, as
+/// it ends cargo and the runner
+#[cfg(target_os = "linux")]
+#[test]
+fn killing_warpspec_kills_its_c_compiler() {
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::process::ExitStatusExt;
+    use std::process::Stdio;
+
+    let dir = fresh_dir("killing-c-compiler");
+    std::fs::create_dir_all(&dir).expect("dir");
+    // a compiler that never finishes: the probe that discovery runs is its first build
+    let cc = dir.join("hang-cc");
+    std::fs::write(&cc, "#!/bin/sh\nexec sleep 3600\n").expect("write the compiler");
+    std::fs::set_permissions(&cc, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    // a model of its own, so no earlier test cached its library
+    std::fs::write(
+        dir.join("HangCc.tla"),
+        "---- MODULE HangCc ----\nEXTENDS Naturals\nVARIABLE hang_cc\n\
+         Init == hang_cc = 0\nNext == hang_cc < 7 /\\ hang_cc' = hang_cc + 1\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(dir.join("HangCc.cfg"), "INIT Init\nNEXT Next\n").expect("write cfg");
+    let spec = dir.join("HangCc.tla");
+    let mut child = warpspec(&[
+        "check",
+        spec.to_str().expect("utf-8 path"),
+        "--cpu",
+        "--cpu-backend",
+        "c",
+        "--json",
+    ])
+    .env("WARPSPEC_CC", &cc)
+    .stdout(Stdio::null())
+    .stderr(Stdio::null())
+    .spawn()
+    .expect("spawn warpspec");
+    let mut guard = KillOnPanic(Some(child.id() as i32));
+    let compiler = child_with_arg(&mut child, "3600", std::time::Duration::from_secs(120))
+        .expect("the compiler starts");
+    // SAFETY: kill has no memory-safety preconditions
+    assert_eq!(unsafe { libc::kill(child.id() as i32, libc::SIGTERM) }, 0);
+    let status = child.wait().expect("wait for warpspec");
+    guard.0 = None;
+    assert_eq!(status.signal(), Some(libc::SIGTERM), "{status:?}");
+    let start = Instant::now();
+    while !gone(compiler) {
+        assert!(
+            start.elapsed() < std::time::Duration::from_secs(5),
+            "the compiler {compiler} outlived warpspec"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+}
+
+/// `--json` at a terminal never prompts for the Zig download: a C check with no compiler on
+/// PATH stops with the reason in JSON, and `warpspec toolchain --json` reports the refusal,
+/// where a run with progress on that terminal would ask. `script` gives the run a terminal
+#[cfg(target_os = "linux")]
+#[test]
+fn json_at_a_terminal_never_asks_to_download_zig() {
+    let script = Path::new("/usr/bin/script");
+    assert!(
+        script.is_file(),
+        "the test runs warpspec on a terminal through script(1)"
+    );
+    let dir = fresh_dir("json-at-a-terminal");
+    let empty = dir.join("empty-path");
+    std::fs::create_dir_all(&empty).expect("dir");
+    let cache = dir.join("cache");
+    let quote = |s: &str| format!("'{}'", s.replace('\'', "'\\''"));
+    let at_terminal = |args: &[&str]| -> String {
+        // no compiler on PATH and no CI, so only consent stands between the run and a prompt
+        let mut line = vec![
+            "/usr/bin/env".to_string(),
+            "-u".into(),
+            "CI".into(),
+            "-u".into(),
+            "WARPSPEC_CC".into(),
+            "-u".into(),
+            "WARPSPEC_INSTALL_ZIG".into(),
+            format!("PATH={}", empty.display()),
+            format!("WARPSPEC_GEN={}", generator().display()),
+            env!("CARGO_BIN_EXE_warpspec").into(),
+        ];
+        line.extend(args.iter().map(|a| a.to_string()));
+        line.extend(["--cache-dir".into(), cache.display().to_string()]);
+        let line: Vec<String> = line.iter().map(|a| quote(a)).collect();
+        let out = Command::new(script)
+            .args(["-qec", &line.join(" "), "/dev/null"])
+            .current_dir(repo())
+            .stdin(std::process::Stdio::null())
+            .output()
+            .expect("run script");
+        String::from_utf8_lossy(&out.stdout).into_owned()
+    };
+
+    let check = at_terminal(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--cpu",
+        "--cpu-backend",
+        "c",
+        "--json",
+    ]);
+    assert!(!check.contains("[y/N]"), "{check}");
+    let line = check
+        .lines()
+        .rev()
+        .find(|l| l.trim_start().starts_with('{'))
+        .unwrap_or_else(|| panic!("a JSON report: {check}"));
+    let v: Value = serde_json::from_str(line.trim()).expect("the report parses");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("download: not allowed")),
+        "{v}"
+    );
+
+    let toolchain = at_terminal(&["toolchain", "--json"]);
+    assert!(!toolchain.contains("[y/N]"), "{toolchain}");
+    assert!(toolchain.contains("not allowed"), "{toolchain}");
+
+    // the same check with progress on the terminal is the one that asks
+    let human = at_terminal(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--cpu",
+        "--cpu-backend",
+        "c",
+    ]);
+    assert!(human.contains("[y/N]"), "{human}");
+}
+
 /// The fields of a JSON report every CPU backend must agree on: the verdict, its exit code,
-/// the counts, and the violation, error and trace
+/// the counts, and the violation (or `--continue`'s violations), error and trace
 fn verdict(v: &Value) -> Value {
     let s = &v["stats"];
     serde_json::json!({
@@ -3347,6 +3482,7 @@ fn verdict(v: &Value) -> Value {
         "exit_code": v["exit_code"],
         "stats": [s["distinct"], s["generated"], s["depth"]],
         "violation": v["violation"],
+        "violations": v["violations"],
         "error": v["error"],
         "trace": v["trace"],
     })
@@ -3428,6 +3564,89 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         v["trace"].as_array().is_some_and(|t| t.len() > 1),
         "a trace with its states: {v}"
     );
+}
+
+/// Several successors of one state failing at once (two actions, one of them once per value
+/// of a set, beside kept successors) reach the same report under jit, c and rustc: the
+/// model ABI's backends send one overflow event and count the rest, so the generated totals
+/// under `--continue` and the precedence of a same-level violation over the errors match
+#[test]
+fn several_overflows_from_one_state_agree_across_cpu_backends() {
+    struct Case {
+        cfg: &'static str,
+        flags: &'static [&'static str],
+        result: &'static str,
+        code: i32,
+        // the action the error names, where the case checks one
+        action: Option<&'static str>,
+    }
+    let case = |cfg, flags, result, code, action| Case {
+        cfg,
+        flags,
+        result,
+        code,
+        action,
+    };
+    let cases = [
+        case("MultiOverflow", &[], "error", 75, Some("DivA")),
+        case(
+            "MultiOverflow",
+            &["--no-deadlock"],
+            "error",
+            75,
+            Some("DivA"),
+        ),
+        case("MultiOverflow", &["--continue"], "error", 75, None),
+        case("MultiOverflowInv", &[], "violation", 12, None),
+        case(
+            "MultiOverflowInv",
+            &["--no-deadlock"],
+            "violation",
+            12,
+            None,
+        ),
+        case("MultiOverflowInv", &["--continue"], "violation", 12, None),
+    ];
+    for Case {
+        cfg,
+        flags,
+        result,
+        code,
+        action,
+    } in cases
+    {
+        let cfg = format!("cli/tests/specs/{cfg}.cfg");
+        let mut seen: Vec<(&str, Value)> = Vec::new();
+        for backend in ["jit", "c", "rustc"] {
+            let mut args = vec![
+                "check",
+                "cli/tests/specs/MultiOverflow.tla",
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            args.extend_from_slice(flags);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("{cfg} {flags:?} {backend}");
+            assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+            assert_eq!(v["result"], result, "{at}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{at}: {v}");
+            if let Some(a) = action {
+                assert_eq!(v["error"]["action"], a, "{at}: {v}");
+            }
+            if flags == ["--continue"] {
+                assert_eq!(counts(&v), (12, 60, 4), "{at}: {v}");
+            }
+            seen.push((backend, verdict(&v)));
+        }
+        let (_, rustc) = seen.last().expect("three backends");
+        for (backend, v) in &seen {
+            assert_eq!(v, rustc, "{cfg} {flags:?}: {backend} and rustc disagree");
+        }
+    }
 }
 
 /// PATH without the directories that hold cargo or rustc, as on a machine that installed
@@ -3776,4 +3995,94 @@ fn a_generator_without_emit_c_is_named() {
             .is_some_and(|h| h.contains("--cpu-backend rustc")),
         "{v}"
     );
+}
+
+/// Copies the checkpoint directory `from` to a fresh `to`, so each recovery resumes the same
+/// save
+fn copy_checkpoint(from: &Path, to: &Path) {
+    let _ = std::fs::remove_dir_all(to);
+    std::fs::create_dir_all(to).expect("checkpoint copy");
+    for e in std::fs::read_dir(from).expect("checkpoint dir").flatten() {
+        let dst = to.join(e.file_name());
+        if e.file_type().expect("file type").is_dir() {
+            copy_checkpoint(&e.path(), &dst);
+        } else {
+            std::fs::copy(e.path(), dst).expect("copy checkpoint file");
+        }
+    }
+}
+
+/// A checkpoint names the generated model, not how it was compiled: one saved under jit, c or
+/// rustc resumes under each of them and under auto to the uninterrupted run's counts. The
+/// model is 17 words, which the model ABI's drivers pad to 20 and rustc's runner does not,
+/// and the rustc runner's manifest orders its keys as the zero-rustc runner's does not
+#[test]
+fn checkpoints_resume_under_every_cpu_backend() {
+    let dir = fresh_dir("checkpoint-backends");
+    std::fs::create_dir_all(&dir).expect("dir");
+    std::fs::write(
+        dir.join("Wide17.tla"),
+        "---- MODULE Wide17 ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Init == x = [i \\in 1..34 |-> 0]\n\
+         Next == \\E i \\in 1..3 : x[i] < 2 /\\ x' = [x EXCEPT ![i] = @ + 1]\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        dir.join("Wide17.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write cfg");
+    let spec = dir.join("Wide17.tla");
+    let spec = spec.to_str().expect("utf-8 path");
+    let check = |backend: &str, flag: &str, ckpt: &Path| -> Command {
+        warpspec(&[
+            "check",
+            spec,
+            "--cpu",
+            "--int-bits",
+            "32",
+            "--cpu-backend",
+            backend,
+            flag,
+            ckpt.to_str().expect("utf-8 path"),
+            "--json",
+        ])
+    };
+    for saved in ["jit", "c", "rustc"] {
+        let ckpt = dir.join(format!("saved-{saved}"));
+        let out = check(saved, "--checkpoint", &ckpt)
+            .env("TLAGPU_PAUSE_AT_DEPTH", "3")
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "paused", "{saved}: {v}");
+        assert_eq!(v["cpu_backend"], saved, "{v}");
+        let manifest: Value =
+            serde_json::from_slice(&std::fs::read(ckpt.join("manifest.json")).expect("manifest"))
+                .expect("manifest json");
+        assert_eq!(
+            manifest["identity"]["state_words"], 17,
+            "{saved}: {manifest}"
+        );
+        for (resume, runs) in [
+            ("auto", "jit"),
+            ("jit", "jit"),
+            ("c", "c"),
+            ("rustc", "rustc"),
+        ] {
+            let copy = dir.join(format!("{saved}-to-{resume}"));
+            copy_checkpoint(&ckpt, &copy);
+            let out = check(resume, "--recover", &copy)
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{saved} -> {resume}: {v}");
+            assert_eq!(v["cpu_backend"], runs, "{saved} -> {resume}: {v}");
+            assert_eq!(counts(&v), (27, 55, 7), "{saved} -> {resume}: {v}");
+            assert_eq!(
+                v["checkpoint"]["recovered_depth"], 3,
+                "{saved} -> {resume}: {v}"
+            );
+        }
+    }
 }

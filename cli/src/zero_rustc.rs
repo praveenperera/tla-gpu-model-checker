@@ -20,6 +20,8 @@ use serde::Deserialize;
 use warpspec_lir::ModelMeta;
 use warpspec_trace::Layout;
 
+use crate::runner::ZeroModel;
+
 /// What the generator writes beside its C lowering (`--emit-c`): the model's metadata and
 /// the layout its states decode by, which the JIT and the model library's glue both read
 pub struct Description {
@@ -141,15 +143,22 @@ impl tla_gpu_host::Registry for NoModels {
     }
 }
 
-/// `warpspec __runner [--jit MODEL --description JSON] -- ARGS`: the host drivers in this
-/// process, run as a runner rustc built would be with ARGS, over the model the JIT compiles
-/// from the generated MODEL described by JSON, or the model library ARGS name with `--lib`. Errors print as a runner's do, so
-/// `warpspec check` reads them the same way
-pub fn runner_main(jit: Option<(&Path, &Path)>, args: Vec<OsString>) -> ExitCode {
+/// `warpspec __runner [--model MODEL (--description JSON | --library LIB)] -- ARGS`: the host
+/// drivers in this process, run as a runner rustc built would be with ARGS, over the model
+/// the JIT compiles from the generated MODEL described by JSON, or the C model library LIB
+/// lowered from MODEL. Either is named by MODEL's source, so a checkpoint resumes under any
+/// CPU backend. Errors print as a runner's do, so `warpspec check` reads them the same way
+pub fn runner_main(installed: Option<ZeroModel>, args: Vec<OsString>) -> ExitCode {
     let run = || -> Result<()> {
         color_eyre::install()?;
-        if let Some((model, description)) = jit {
-            jit::install(model, description)?;
+        match &installed {
+            Some(ZeroModel::Jit { model, description }) => jit::install(model, description)?,
+            Some(ZeroModel::Library { model, library }) => {
+                let src = std::fs::read(model)
+                    .wrap_err_with(|| format!("read the generated model {}", model.display()))?;
+                tla_gpu_host::model_abi::load_generated(library, Vec::leak(src))?;
+            }
+            None => {}
         }
         let argv = std::iter::once(OsString::from("warpspec-runner")).chain(args);
         tla_gpu_host::main_from::<NoModels, _, _>(argv)

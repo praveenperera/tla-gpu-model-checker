@@ -339,6 +339,18 @@ pub fn load(path: &Path) -> Result<()> {
     let path = &std::path::absolute(path).wrap_err_with(|| format!("resolve {}", path.display()))?;
     // a checkpoint of this library resumes only under the same bytes
     let code = ModelCode::Library(crate::checkpoint::fnv(&std::fs::read(path).wrap_err_with(|| format!("read model library {}", path.display()))?));
+    load_as(path, code)
+}
+
+/// `load`, for a library lowered from the generated model `src`, which it must run exactly: a
+/// checkpoint names the model by that source, as a runner with the model compiled in does, so
+/// it resumes under either
+pub fn load_generated(path: &Path, src: &'static [u8]) -> Result<()> {
+    let path = &std::path::absolute(path).wrap_err_with(|| format!("resolve {}", path.display()))?;
+    load_as(path, ModelCode::Generated(src))
+}
+
+fn load_as(path: &Path, code: ModelCode) -> Result<()> {
     // SAFETY: loading a library runs its initializers; the user asked for this library
     let lib = unsafe { libloading::Library::new(path) }.wrap_err_with(|| format!("load model library {}", path.display()))?;
     let vt = {
@@ -746,6 +758,10 @@ static VISITOR: ValueVisitor = ValueVisitor { int: v_int, boolean: v_bool, strin
 impl<const W: usize> Spec for DynamicSpec<W> {
     const W: usize = W;
     type St = [u64; W];
+
+    fn words() -> usize {
+        model::<W>().words
+    }
 
     fn meta() -> &'static SpecMeta {
         current().meta

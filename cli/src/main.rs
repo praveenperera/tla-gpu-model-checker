@@ -85,15 +85,38 @@ struct InstallNvrtcArgs {
 
 #[derive(Args)]
 struct RunnerArgs {
-    /// Compile this generated model with Cranelift and run it
-    #[arg(long, value_name = "MODEL_RS", requires = "description")]
-    jit: Option<PathBuf>,
-    /// The generator's description of the model's C lowering (its metadata and state layout)
-    #[arg(long, value_name = "JSON", requires = "jit")]
+    /// The generated model to run, compiled with Cranelift (with --description) or lowered to
+    /// the C model library --library names
+    #[arg(long, value_name = "MODEL_RS", requires = "lowering")]
+    model: Option<PathBuf>,
+    /// The generator's description of the model's C lowering (its metadata and state layout),
+    /// for the Cranelift JIT
+    #[arg(long, value_name = "JSON", group = "lowering", requires = "model")]
     description: Option<PathBuf>,
+    /// The C model library lowered from the model
+    #[arg(long, value_name = "LIB", group = "lowering", requires = "model")]
+    library: Option<PathBuf>,
     /// The runner's command line
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
+}
+
+impl RunnerArgs {
+    /// The model to install before the drivers run, which clap's groups make whole
+    fn installed(&self) -> Option<runner::ZeroModel> {
+        let model = self.model.clone()?;
+        match (&self.description, &self.library) {
+            (Some(description), None) => Some(runner::ZeroModel::Jit {
+                model,
+                description: description.clone(),
+            }),
+            (None, Some(library)) => Some(runner::ZeroModel::Library {
+                model,
+                library: library.clone(),
+            }),
+            _ => unreachable!("clap requires exactly one of --description and --library"),
+        }
+    }
 }
 
 #[derive(Args)]
@@ -319,10 +342,7 @@ fn main() -> ExitCode {
             };
             finish(&report, json)
         }
-        Cmd::Runner(args) => zero_rustc::runner_main(
-            args.jit.as_deref().zip(args.description.as_deref()),
-            args.args,
-        ),
+        Cmd::Runner(args) => zero_rustc::runner_main(args.installed(), args.args),
         Cmd::Gen(args) => {
             let flags = generator::GenFlags {
                 libs: args.generator.libs,
@@ -358,8 +378,12 @@ fn toolchain(args: &ToolchainArgs) -> ExitCode {
         }
     };
     let env = cc_toolchain::Env::from_process();
-    let consent =
-        cc_toolchain::Consent::resolve(args.install_zig, &env, cc_toolchain::interactive());
+    // a script that asked for JSON reads one object, never a prompt
+    let consent = cc_toolchain::Consent::resolve(
+        args.install_zig,
+        &env,
+        !args.json && cc_toolchain::interactive(),
+    );
     match cc_toolchain::discover(&cache.root, consent) {
         Ok(cc) => {
             let origin = match cc.origin {
