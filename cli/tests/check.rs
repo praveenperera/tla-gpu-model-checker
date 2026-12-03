@@ -1090,6 +1090,9 @@ mod continue_search {
         );
         assert_eq!(found[0]["states"], 7);
         assert_eq!(found[0]["depth"], 3);
+        // TLC names both clauses `line ... of module ContinueGrid`, so its first trace is the
+        // first state failing either one, as the report's is
+        assert_eq!(steps(&found[0]["trace"]), want.first["line"]);
     }
 
     #[test]
@@ -1113,6 +1116,32 @@ mod continue_search {
                 .is_some_and(|n| n.contains("cover the states reached"))),
             "{v}"
         );
+
+        // each message once: the human report prints them from the summary, not the runner's log
+        let human = run(&["check", "specs/regress/GuardErr.tla", "--cpu", "--continue"]);
+        let text = stdout(&human);
+        assert_eq!(human.status.code(), Some(75), "{text}");
+        assert_eq!(
+            text.matches("Error: Encoding overflow").count(),
+            1,
+            "{text}"
+        );
+        let limited = run(&[
+            "check",
+            "cli/tests/specs/ContinueGrid.tla",
+            "--cpu",
+            "--continue",
+            "--trace-limit",
+            "2",
+        ]);
+        let text = stdout(&limited);
+        assert_eq!(limited.status.code(), Some(12), "{text}");
+        assert_eq!(
+            text.matches("No counterexample trace: ").count(),
+            2,
+            "{text}"
+        );
+        assert!(!text.contains("no counterexample trace for"), "{text}");
 
         let (full, v) = continued(&["check", "cli/tests/specs/ContinueGrid.tla", "--slots", "2"]);
         assert_eq!(full.status.code(), Some(1), "{v}");

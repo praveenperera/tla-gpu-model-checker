@@ -199,6 +199,8 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs) -> R
     }
 
     let secs = start.elapsed().as_secs_f64();
+    // the trace search keeps states of its own, so the table's memory goes back first
+    drop(table);
     let kinds = kinds::<P>(found)?;
     let violations = report::<P>(&kinds, threads, t);
     let mut out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline, "continue": true}));
@@ -261,11 +263,11 @@ fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
             (None, Failure::Deadlock) => ("deadlock", None),
             (None, _) => ("encoding_overflow", None),
         };
-        // the shortest of the kind's paths, the first in rank order among equals, else why the
-        // first has none
+        // the path to the first of the kind's states in the search's order, else why the first
+        // failure has none
         let mine: Vec<Option<Result<trace::Path<P::St>>>> = paths.by_ref().take(k.failures.len()).collect();
         let path = mine.into_iter().flatten().reduce(|best, p| match (&best, &p) {
-            (Ok(b), Ok(q)) if q.states.len() < b.states.len() => p,
+            (Ok(b), Ok(q)) if (q.states.len(), q.end) < (b.states.len(), b.end) => p,
             (Err(_), Ok(_)) => p,
             _ => best,
         });

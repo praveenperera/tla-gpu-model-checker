@@ -450,11 +450,19 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         && let Some(status) = v.get("status").and_then(Value::as_str)
         && status != "ok"
     {
-        let lines = strip_ansi(stderr).lines().map(str::to_string).collect();
-        let (log, trace_text) = split_trace_text(lines);
+        let lines: Vec<String> = strip_ansi(stderr).lines().map(str::to_string).collect();
         if status == "violations" {
-            return continued(v, raw.clone(), log, stats_of(v));
+            // the runner prints each failure's trace, or why it has none, after the search;
+            // the summary holds them all, so the log keeps only what came before
+            let end = lines
+                .iter()
+                .position(|l| {
+                    l.starts_with("Error: ") || l.starts_with("no counterexample trace for ")
+                })
+                .unwrap_or(lines.len());
+            return continued(v, raw.clone(), lines[..end].to_vec(), stats_of(v));
         }
+        let (log, trace_text) = split_trace_text(lines);
         let prop = v
             .get("property")
             .and_then(Value::as_str)

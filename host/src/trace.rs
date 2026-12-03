@@ -183,6 +183,8 @@ pub struct Path<St> {
     pub states: Vec<St>,
     /// The slot that takes `states[i]` to `states[i + 1]`
     pub slots: Vec<u32>,
+    /// Where the last state sits in its level, in the search's order
+    pub end: usize,
 }
 
 /// Collects the successors Next emits from one state, and whether one overflowed
@@ -408,6 +410,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], threads: usize, limit: u64) 
 
 /// The path through `levels` that ends at `(level, index)`, with the slot of each step
 fn path_to<P: Spec>(levels: &[Vec<(P::St, usize)>], target: Target, (mut d, mut i): (usize, usize)) -> Result<Path<P::St>> {
+    let end = i;
     let mut states = vec![levels[d][i].0];
     while d > 0 {
         i = levels[d][i].1;
@@ -421,7 +424,7 @@ fn path_to<P: Spec>(levels: &[Vec<(P::St, usize)>], target: Target, (mut d, mut 
         slots.push(slot_between::<P>(&w[0], &w[1]).ok_or_else(|| eyre!("no slot builds trace state {} from state {}", j + 2, j + 1))?);
     }
 
-    Ok(Path { target, states, slots })
+    Ok(Path { target, states, slots, end })
 }
 
 /// The first slot that builds `to` from `from`, or None when no action of Next does
