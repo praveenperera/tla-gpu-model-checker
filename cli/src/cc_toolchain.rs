@@ -736,6 +736,7 @@ mod tests {
 
     use super::*;
 
+    #[cfg(unix)]
     /// Copies a local file in place of a download, counting the calls
     #[cfg(unix)]
     struct LocalFetch {
@@ -753,6 +754,7 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
     /// Answers a prompt with a fixed reply, counting the questions
     #[cfg(unix)]
     struct Answer(bool, u32);
@@ -1219,8 +1221,12 @@ mod tests {
         let cc = discover(r.path(), Consent::Refused).unwrap_or_else(|e| panic!("{e}"));
         let fixtures = repo.join("host/tests/fixtures");
         let lib = r.path().join(shared_library_name("diehard"));
-        cc.compile_shared(&fixtures.join("diehard.c"), &[&fixtures], &lib)
-            .unwrap();
+        cc.compile_shared(
+            &fixtures.join("diehard.c"),
+            &[&repo.join("host/include")],
+            &lib,
+        )
+        .unwrap();
 
         let tree = crate::runtime::write_into(&r.path().join("tree")).unwrap();
         let list = r.path().join("models.rs");

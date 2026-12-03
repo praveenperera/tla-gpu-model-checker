@@ -1470,7 +1470,7 @@ State 6: <Send(p2,0)>
 }
 
 #[test]
-fn second_run_reuses_the_cached_runner() {
+fn second_run_reuses_the_cached_rustc_runner() {
     // a constant no other run used, so the first check must compile; the search itself
     // stays four states long whatever the constant
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1492,6 +1492,8 @@ fn second_run_reuses_the_cached_runner() {
         "check",
         spec.to_str().expect("utf-8 path"),
         "--cpu",
+        "--cpu-backend",
+        "rustc",
         "--json",
     ];
 
@@ -1683,6 +1685,8 @@ fn cargo_build_target_config_still_runs_this_spec() {
             "check",
             "cli/tests/specs/Jugs.tla",
             "--cpu",
+            "--cpu-backend",
+            "rustc",
             "--json",
             "--no-cache",
         ])
@@ -3332,4 +3336,462 @@ fn killing_warpspec_kills_its_runner() {
             std::thread::sleep(std::time::Duration::from_millis(20));
         }
     }
+}
+
+/// The fields of a JSON report every CPU backend must agree on: the verdict, its exit code,
+/// the counts, and the violation, error and trace
+fn verdict(v: &Value) -> Value {
+    let s = &v["stats"];
+    serde_json::json!({
+        "result": v["result"],
+        "exit_code": v["exit_code"],
+        "stats": [s["distinct"], s["generated"], s["depth"]],
+        "violation": v["violation"],
+        "error": v["error"],
+        "trace": v["trace"],
+    })
+}
+
+/// Each CPU backend checks a model to the same verdict, counts and trace, which are TLC's: a
+/// pass, invariant violations and a deadlock with their traces, an encoding overflow, and an
+/// invariant's evaluation error
+#[test]
+fn cpu_backends_agree_with_each_other_and_tlc() {
+    let cases: [(&str, &str, &str, i64); 6] = [
+        (
+            "specs/regress/ChooseOrderVar.tla",
+            "specs/regress/ChooseOrderVar.cfg",
+            "ok",
+            0,
+        ),
+        (
+            "specs/regress/TraceRich.tla",
+            "specs/regress/TraceRich.cfg",
+            "violation",
+            12,
+        ),
+        (
+            "specs/regress/TraceValues.tla",
+            "specs/regress/TraceValues.cfg",
+            "violation",
+            12,
+        ),
+        (
+            "specs/regress/TraceDeadlock.tla",
+            "specs/regress/TraceDeadlock.cfg",
+            "deadlock",
+            11,
+        ),
+        (
+            "specs/regress/IntOverflow.tla",
+            "specs/regress/IntOverflow.cfg",
+            "error",
+            75,
+        ),
+        (
+            "specs/regress/MemoChecks.tla",
+            "specs/regress/MemoChecks.cfg",
+            "error",
+            76,
+        ),
+    ];
+    for (spec, cfg, result, code) in cases {
+        let mut seen: Vec<(&str, Value)> = Vec::new();
+        for backend in ["jit", "c", "rustc"] {
+            let out = run(&[
+                "check",
+                spec,
+                cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                "4",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(v["cpu_backend"], backend, "{spec} {backend}: {v}");
+            assert_eq!(v["result"], result, "{spec} {backend}: {v}");
+            assert_eq!(
+                out.status.code(),
+                Some(code as i32),
+                "{spec} {backend}: {v}"
+            );
+            seen.push((backend, verdict(&v)));
+        }
+        let (_, rustc) = seen.last().expect("three backends");
+        for (backend, v) in &seen {
+            assert_eq!(v, rustc, "{spec}: {backend} and rustc disagree");
+        }
+    }
+    // TLC's counts for the pass, from specs/regress/manifest.json
+    let v = json(&run(&[
+        "check",
+        "specs/regress/ChooseOrderVar.tla",
+        "--cpu",
+        "--cpu-backend",
+        "c",
+        "--json",
+    ]));
+    assert_eq!(counts(&v), (216, 494, 6), "{v}");
+    let v = json(&run(&[
+        "check",
+        "specs/regress/TraceRich.tla",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+    ]));
+    assert!(
+        v["trace"].as_array().is_some_and(|t| t.len() > 1),
+        "a trace with its states: {v}"
+    );
+}
+
+/// PATH without the directories that hold cargo or rustc, as on a machine that installed
+/// only warpspec's binaries and a C toolchain
+fn path_without_cargo() -> std::ffi::OsString {
+    let exe = |dir: &Path, tool: &str| {
+        dir.join(format!("{tool}{}", std::env::consts::EXE_SUFFIX))
+            .is_file()
+    };
+    let kept: Vec<PathBuf> = std::env::split_paths(&std::env::var_os("PATH").unwrap_or_default())
+        .filter(|d| !exe(d, "cargo") && !exe(d, "rustc"))
+        .collect();
+    assert!(
+        kept.iter()
+            .any(|d| exe(d, "cc") || exe(d, "gcc") || exe(d, "clang")),
+        "the C backend's part of this test needs a C compiler outside cargo's directories"
+    );
+    std::env::join_paths(kept).expect("a PATH")
+}
+
+/// With no cargo on PATH a check runs on the JIT or a C compiler's library, and a model
+/// only rustc can run stops with what to install, rather than a cargo error
+#[test]
+fn checks_run_without_cargo_on_path() {
+    let path = path_without_cargo();
+    // a cache of its own, so no runner an earlier check built with cargo stands in
+    let cache = tempfile::tempdir().expect("temp dir");
+    let check = |args: &[&str]| {
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(args)
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_GEN", generator())
+            .env("PATH", &path)
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec")
+    };
+    for backend in ["auto", "jit", "c"] {
+        let out = check(&[
+            "check",
+            "specs/regress/ChooseOrderVar.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (216, 494, 6), "{backend}: {v}");
+        let want = if backend == "c" { "c" } else { "jit" };
+        assert_eq!(v["cpu_backend"], want, "{backend}: {v}");
+    }
+
+    // liveness needs the rustc runner, which needs cargo
+    let out = check(&[
+        "check",
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["kind"], "build", "{v}");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(msg.contains("cargo is not on PATH"), "{v}");
+    assert!(
+        msg.contains("PROPERTY ReachesN needs the liveness pass, which only the rustc runner has"),
+        "says why rustc was needed: {v}"
+    );
+    assert_eq!(msg.matches("--skip-liveness").count(), 1, "one hint: {v}");
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("rustup")),
+        "{v}"
+    );
+    // --skip-liveness leaves a model the JIT runs
+    let out = check(&[
+        "check",
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        "--cpu",
+        "--skip-liveness",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+}
+
+/// `auto` checks a model the zero-rustc backends cannot lower with rustc and says why; an
+/// explicit `jit` or `c` refuses it with what to change; a bad variable is a usage error
+#[test]
+fn cpu_backend_choice_falls_back_or_refuses() {
+    let live = [
+        "check",
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        "--cpu",
+        "--json",
+    ];
+    let v = json(&run(&live));
+    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    let notes = v["notes"].to_string();
+    assert!(
+        notes.contains("zero-rustc") && notes.contains("rustc runner"),
+        "{v}"
+    );
+    let v = json(&run(&[&live[..], &["--cpu-backend", "rustc"]].concat()));
+    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
+
+    for backend in ["jit", "c"] {
+        let out = run(&[&live[..], &["--cpu-backend", backend]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert_eq!(v["error"]["kind"], "usage", "{v}");
+        let msg = v["error"]["message"].as_str().expect("a message");
+        assert!(msg.contains(&format!("--cpu-backend {backend}")), "{v}");
+        let hint = v["error"]["hint"].as_str().expect("a hint");
+        assert!(hint.contains("--skip-liveness"), "{v}");
+    }
+
+    let out = warpspec(&live)
+        .env("WARPSPEC_CPU_BACKEND", "llvm")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("WARPSPEC_CPU_BACKEND=llvm")),
+        "{v}"
+    );
+    // the variable picks the backend when the flag does not
+    let out = warpspec(&[
+        "check",
+        "specs/regress/ChooseOrderVar.tla",
+        "--cpu",
+        "--json",
+    ])
+    .env("WARPSPEC_CPU_BACKEND", "c")
+    .output()
+    .expect("run warpspec");
+    assert_eq!(json(&out)["cpu_backend"], "c");
+}
+
+/// The JIT's verification and the C library are cached with the model, so a second check
+/// compiles nothing; the human report names the backend
+#[test]
+fn zero_rustc_backends_cache_their_model() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .expect("clock")
+        .as_nanos()
+        % 1_000_000_000
+        + 10;
+    std::fs::write(
+        dir.path().join("Up.tla"),
+        "---- MODULE Up ----\nEXTENDS Naturals\nCONSTANT N\nVARIABLE x\n\
+         Init == x = N\nNext == x < N + 5 /\\ x' = x + 1\nInv == x <= N + 5\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        dir.path().join("Up.cfg"),
+        format!(
+            "CONSTANT N = {nonce}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n"
+        ),
+    )
+    .expect("write cfg");
+    let spec = dir.path().join("Up.tla");
+    let spec = spec.to_str().expect("utf-8 path");
+    for backend in ["jit", "c"] {
+        let args = ["check", spec, "--cpu", "--cpu-backend", backend, "--json"];
+        let cold = json(&run(&args));
+        let warm = json(&run(&args));
+        for v in [&cold, &warm] {
+            assert_eq!(v["result"], "ok", "{v}");
+            assert_eq!(counts(v), (6, 6, 6), "{v}");
+            assert_eq!(v["cpu_backend"], backend, "{v}");
+        }
+        assert_eq!(cold["cache"]["hit"], false, "{backend}: {cold}");
+        assert_eq!(warm["cache"]["hit"], true, "{backend}: {warm}");
+        assert_eq!(warm["timings"]["build_s"], 0.0, "{backend}: {warm}");
+    }
+    let human = run(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "c",
+        "--threads",
+        "2",
+    ]);
+    assert!(
+        stdout(&human).contains("on the CPU (2 threads) with the C model library"),
+        "{}",
+        stdout(&human)
+    );
+}
+
+/// A model wider than the 64 words the model ABI's drivers take goes to the rustc runner
+/// under `auto`, and an explicit zero-rustc backend refuses it before compiling anything
+#[test]
+fn a_model_past_the_abi_width_goes_to_rustc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("Width.tla"),
+        "---- MODULE Width ----\nEXTENDS Naturals\nVARIABLE x\n\
+         Init == x = [i \\in 1..130 |-> 0]\n\
+         Next == x[1] < 2 /\\ x' = [x EXCEPT ![1] = @ + 1]\n====\n",
+    )
+    .expect("write spec");
+    std::fs::write(
+        dir.path().join("Width.cfg"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    )
+    .expect("write cfg");
+    let spec = dir.path().join("Width.tla");
+    let spec = spec.to_str().expect("utf-8 path");
+    let args = ["check", spec, "--cpu", "--int-bits", "32", "--json"];
+    let v = json(&run(&args));
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
+    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    assert!(v["notes"].to_string().contains("model ABI"), "{v}");
+    for backend in ["jit", "c"] {
+        let out = run(&[&args[..], &["--cpu-backend", backend]].concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "{v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("past the 64")),
+            "{backend}: {v}"
+        );
+    }
+}
+
+/// A generator that lowers the same Rust model to other C gets a lowering of its own in the
+/// cache, so a later check by the first generator runs the first generator's library
+#[cfg(unix)]
+#[test]
+fn each_generators_c_lowering_is_cached_apart() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("temp dir");
+    // the real generator, with an #error appended to the C it writes
+    let other = dir.path().join("gen-b");
+    std::fs::write(
+        &other,
+        format!(
+            "#!/bin/sh\n\"{}\" \"$@\" || exit $?\nwhile [ $# -gt 0 ]; do\n  \
+             if [ \"$1\" = --emit-c ]; then echo '#error generator b' >> \"$2\"; fi\n  \
+             shift\ndone\n",
+            generator().display()
+        ),
+    )
+    .expect("write generator b");
+    std::fs::set_permissions(&other, std::fs::Permissions::from_mode(0o755))
+        .expect("make generator b executable");
+    let cache = dir.path().join("cache");
+    let check = |generator: &Path| {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "specs/regress/ChooseOrderVar.tla",
+                "--cpu",
+                "--cpu-backend",
+                "c",
+                "--json",
+            ])
+            .arg("--cache-dir")
+            .arg(&cache)
+            .env("WARPSPEC_GEN", generator)
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    let (code, v) = check(generator());
+    assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
+    let (code, v) = check(&other);
+    assert_eq!(code, Some(1), "generator b's C does not compile: {v}");
+    assert_eq!(v["error"]["kind"], "build", "{v}");
+    // the first generator's record and lowering are untouched by the second's
+    let (code, v) = check(generator());
+    assert_eq!((code, counts(&v)), (Some(0), (216, 494, 6)), "{v}");
+    assert_eq!(v["cache"]["inputs_hit"], true, "{v}");
+    let model_dir = Path::new(v["cache"]["dir"].as_str().expect("a model dir"));
+    let lowerings = std::fs::read_dir(model_dir.join("zero"))
+        .expect("the lowerings")
+        .count();
+    assert_eq!(lowerings, 2, "one lowering per generator");
+}
+
+/// A generator from before `--emit-c` stops a zero-rustc check with what to do, not with
+/// the generator's own usage error
+#[cfg(unix)]
+#[test]
+fn a_generator_without_emit_c_is_named() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let old = dir.path().join("gen-old");
+    std::fs::write(
+        &old,
+        "#!/bin/sh\necho \"error: unexpected argument '--emit-c' found\" >&2\nexit 2\n",
+    )
+    .expect("write the old generator");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))
+        .expect("make it executable");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "specs/regress/ChooseOrderVar.tla",
+            "--cpu",
+            "--json",
+        ])
+        .arg("--cache-dir")
+        .arg(dir.path().join("cache"))
+        .env("WARPSPEC_GEN", &old)
+        .env_remove("WARPSPEC_CACHE_DIR")
+        .env_remove("WARPSPEC_CPU_BACKEND")
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("predates --emit-c")),
+        "{v}"
+    );
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("--cpu-backend rustc")),
+        "{v}"
+    );
 }

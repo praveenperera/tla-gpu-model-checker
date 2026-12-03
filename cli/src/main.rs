@@ -16,6 +16,7 @@ mod backend;
 mod cache;
 mod cc_toolchain;
 mod check;
+mod cpu_backend;
 mod cuda;
 mod eligibility;
 mod generator;
@@ -29,7 +30,9 @@ mod proc;
 mod report;
 mod runner;
 mod runtime;
+mod zero_rustc;
 
+use std::ffi::OsString;
 use std::path::PathBuf;
 use std::process::ExitCode;
 
@@ -37,6 +40,7 @@ use clap::{ArgGroup, Args, Parser, Subcommand};
 
 use crate::backend::BackendChoice;
 use crate::check::CheckOptions;
+use crate::cpu_backend::CpuBackendChoice;
 use crate::outcome::{Stop, StopKind};
 
 #[derive(Parser)]
@@ -63,6 +67,10 @@ enum Cmd {
     /// checks run without the CUDA toolkit: the pinned release this machine's driver and GPU
     /// can use, checked against its SHA-256, under NVIDIA's CUDA Toolkit EULA
     InstallNvrtc(InstallNvrtcArgs),
+    /// Runs the CPU drivers in this process over a model compiled without rustc; `check`
+    /// starts it, with the command line a rustc-built runner takes
+    #[command(name = "__runner", hide = true)]
+    Runner(RunnerArgs),
 }
 
 #[derive(Args)]
@@ -73,6 +81,19 @@ struct InstallNvrtcArgs {
     /// Where NVRTC goes, under nvrtc/ [default: as for check]
     #[arg(long, value_name = "DIR")]
     cache_dir: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct RunnerArgs {
+    /// Compile this generated model with Cranelift and run it
+    #[arg(long, value_name = "MODEL_RS", requires = "description")]
+    jit: Option<PathBuf>,
+    /// The generator's description of the model's C lowering (its metadata and state layout)
+    #[arg(long, value_name = "JSON", requires = "jit")]
+    description: Option<PathBuf>,
+    /// The runner's command line
+    #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
+    args: Vec<OsString>,
 }
 
 #[derive(Args)]
@@ -116,6 +137,16 @@ struct CheckArgs {
     /// Run on the CPU even when a GPU is available
     #[arg(long, conflicts_with = "gpu")]
     cpu: bool,
+    /// What compiles the model a CPU check runs: `jit` compiles it in-process with
+    /// Cranelift, `c` with a C compiler into a cached model library, `rustc` into a cached
+    /// runner; `auto` takes the JIT and falls back to rustc for a model the JIT cannot run,
+    /// such as one with liveness PROPERTIES [default: $WARPSPEC_CPU_BACKEND, else auto]
+    #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
+    cpu_backend: Option<CpuBackendChoice>,
+    /// With the C backend: download a pinned Zig into the cache when no C compiler is found,
+    /// without asking (also WARPSPEC_INSTALL_ZIG=1)
+    #[arg(long)]
+    install_zig: bool,
     /// Run on the GPU: Metal on macOS, else NVIDIA GPU 0; fails with a setup hint when no GPU
     /// (or, for NVIDIA, no NVRTC) is found
     #[arg(long)]
@@ -243,7 +274,6 @@ struct GenArgs {
 }
 
 fn main() -> ExitCode {
-    proc::install_signal_handlers();
     let cli = match Cli::try_parse() {
         Ok(cli) => cli,
         Err(e) => {
@@ -270,12 +300,29 @@ fn main() -> ExitCode {
             return ExitCode::from(1);
         }
     };
+    // `__runner` is the runner a check starts, so a signal reaches it as it reaches a
+    // runner rustc built: a checkpointing search pauses on SIGINT and SIGTERM
+    if !matches!(cli.cmd, Cmd::Runner(_)) {
+        proc::install_signal_handlers();
+    }
 
     match cli.cmd {
         Cmd::Check(args) => {
             let json = args.json;
-            finish(&check::run(check_options(*args)), json)
+            let env = std::env::var(cpu_backend::ENV).ok();
+            let report = match CpuBackendChoice::resolve(args.cpu_backend, env.as_deref()) {
+                Ok(choice) => check::run(check_options(*args, choice)),
+                Err(e) => report::Report {
+                    draft: report::Draft::new(Some(&args.spec)),
+                    verdict: Stop::new(StopKind::Usage, e).into(),
+                },
+            };
+            finish(&report, json)
         }
+        Cmd::Runner(args) => zero_rustc::runner_main(
+            args.jit.as_deref().zip(args.description.as_deref()),
+            args.args,
+        ),
         Cmd::Gen(args) => {
             let flags = generator::GenFlags {
                 libs: args.generator.libs,
@@ -425,12 +472,14 @@ fn install_nvrtc(args: &InstallNvrtcArgs) -> ExitCode {
 }
 
 /// The options `warpspec check` runs with, from its arguments
-fn check_options(args: CheckArgs) -> CheckOptions {
+fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions {
     CheckOptions {
         spec: args.spec,
         cfg: args.cfg,
         // the depth-first search runs on the CPU only
         backend: BackendChoice::from_flags(args.cpu || args.dfid.is_some(), args.gpu),
+        cpu_backend,
+        install_zig: args.install_zig,
         simulate: args.simulate.then(|| runner::Simulate {
             traces: args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
             depth: args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
@@ -506,7 +555,6 @@ fn usage_message(e: &clap::Error) -> String {
 
 #[cfg(test)]
 mod tests {
-    use std::path::Path;
 
     use crate::cc_toolchain::Consent;
 
@@ -542,7 +590,7 @@ mod tests {
         let Cmd::Check(args) = cli.cmd else {
             panic!("a check")
         };
-        let opts = check_options(*args);
+        let opts = check_options(*args, CpuBackendChoice::Auto);
         assert!(opts.install_nvrtc);
         assert_eq!(check::nvrtc_consent(&opts, None, false), Consent::Granted);
 
@@ -552,7 +600,7 @@ mod tests {
             else {
                 panic!("a check")
             };
-            check_options(*args)
+            check_options(*args, CpuBackendChoice::Auto)
         };
         let human = opts(&["warpspec", "check", "S.tla"]);
         let json = opts(&["warpspec", "check", "S.tla", "--json"]);
@@ -599,8 +647,8 @@ mod tests {
         let Cmd::Check(args) = cli.cmd else {
             panic!("a check")
         };
-        let plan = check::run_plan(&check_options(*args), true);
-        let args: Vec<String> = runner::command(Path::new("/r"), &plan)
+        let plan = check::run_plan(&check_options(*args, CpuBackendChoice::Auto), true);
+        let args: Vec<String> = runner::command_for(&runner::Exe::Built("/r".into()), &plan)
             .get_args()
             .map(|a| a.to_string_lossy().into_owned())
             .collect();
@@ -617,7 +665,7 @@ mod tests {
             let Cmd::Check(args) = cli.cmd else {
                 panic!("a check")
             };
-            Ok::<_, clap::Error>(check_options(*args))
+            Ok::<_, clap::Error>(check_options(*args, CpuBackendChoice::Auto))
         };
         let sim = opts(&["--simulate", "--seed", "5"])
             .expect("the arguments parse")
@@ -667,7 +715,7 @@ mod tests {
             let Cmd::Check(args) = cli.cmd else {
                 panic!("a check")
             };
-            check_options(*args)
+            check_options(*args, CpuBackendChoice::Auto)
         };
 
         let mut report = Draft::new(None);

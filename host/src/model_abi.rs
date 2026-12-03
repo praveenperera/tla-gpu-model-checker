@@ -8,7 +8,7 @@
 //! library, checks the ABI version and every table the metadata points at, copies the names
 //! and tables into the runner, evaluates Init, and installs the model, after which
 //! `DynamicSpec<W>` is the `Spec` the drivers run over it. The table's layout is stable within
-//! one `ABI_VERSION`; `host/tests/fixtures/model_abi.h` declares it for C
+//! one `ABI_VERSION`; `host/include/model_abi.h` declares it for C
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -1196,6 +1196,7 @@ mod tests {
         GenArgs {
             model: model.map(str::to_string),
             lib: lib.then(|| "bridge".into()),
+            installed: false,
             inline: false,
             skip_liveness: false,
             no_deadlock: false,
