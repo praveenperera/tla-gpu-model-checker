@@ -326,9 +326,10 @@ impl Mismatch {
 }
 
 /// Whether TLC failed on its 32-bit integers, a limit of TLC rather than an answer about the
-/// spec
+/// spec: a literal too big, or arithmetic past the limit
 fn tlc_integer_limit(tlc_says: &str) -> bool {
     tlc_says.contains("TLC can't handle a number this big")
+        || tlc_says.contains("Overflow when computing")
 }
 
 /// What TLC's code 150 or 151 says is constantly FALSE: the invariant or property it names,
@@ -1125,21 +1126,27 @@ mod tests {
             classify(&entry(fail(75), fail(76), None)),
             Class::Agree(Basis::FailureClass)
         );
-        // TLC's overflow next to a warpspec evaluation error is no agreement
-        let overflow = StageRecord {
-            detail: Some("TLC can't handle a number this big.".into()),
-            ..fail(75)
-        };
-        let m = Mismatch::Failure {
-            tlc: Failure::Evaluation,
-            warpspec: Failure::Evaluation,
-            tlc_says: "75 TLC can't handle a number this big.".into(),
-        };
-        assert_eq!(
-            classify(&entry(overflow, fail(76), None)),
-            Class::Disagree(m.clone())
-        );
-        assert_eq!(Class::Disagree(m).triage(), "tlc_integer_limit");
+        // TLC's overflow, of a literal or of arithmetic, next to a warpspec evaluation error
+        // is no agreement
+        for says in [
+            "TLC can't handle a number this big.",
+            "Overflow when computing 2147483647*2",
+        ] {
+            let overflow = StageRecord {
+                detail: Some(says.into()),
+                ..fail(75)
+            };
+            let m = Mismatch::Failure {
+                tlc: Failure::Evaluation,
+                warpspec: Failure::Evaluation,
+                tlc_says: format!("75 {says}"),
+            };
+            assert_eq!(
+                classify(&entry(overflow, fail(76), None)),
+                Class::Disagree(m.clone())
+            );
+            assert_eq!(Class::Disagree(m).triage(), "tlc_integer_limit");
+        }
         assert_eq!(
             classify(&entry(fail(150), fail(75), None)),
             Class::Disagree(Mismatch::Failure {
