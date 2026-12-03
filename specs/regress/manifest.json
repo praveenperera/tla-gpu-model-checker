@@ -1674,6 +1674,36 @@
           "stateDepth": 4
         }
       ]
+    },
+    {
+      "path": "specs/regress/RecordFieldsBothError.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordFieldsBothError.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecordFieldsBothErrorNext.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordFieldsBothErrorNext.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SeqOfConstSet.tla",
+      "models": [
+        {
+          "path": "specs/regress/SeqOfConstSet.cfg",
+          "result": "success",
+          "distinctStates": 6,
+          "totalStates": 7,
+          "stateDepth": 6
+        }
+      ]
     }
   ]
 }

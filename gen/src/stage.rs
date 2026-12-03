@@ -934,6 +934,17 @@ fn top(v: &V) -> Option<Top> {
     })
 }
 
+/// How an equality treats two values TLC cannot compare
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Cmp {
+    /// As unequal, as a lookup among a universe's members asks
+    Loose,
+    /// As TLC's evaluation error
+    Strict,
+    /// As equal, so the result is false only where the two are unequal without an error
+    OrError,
+}
+
 /// What TLC's `=` makes of two values that it does not compare by value
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Clash {
@@ -1538,23 +1549,24 @@ impl<'a> Gen<'a> {
     /// Whether `a` and `b` are the same value, where values of different kinds are simply
     /// different, as a lookup of a runtime value among a universe's members asks
     pub fn eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
-        self.eq_in(cx, a, b, false)
+        self.eq_in(cx, a, b, Cmp::Loose)
     }
 
     /// TLA+'s `a = b` as TLC evaluates it: values of different kinds are unequal where one is
     /// an untyped model value, and an evaluation error otherwise, also inside aggregates
     pub fn tlc_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
-        self.eq_in(cx, a, b, true)
+        self.eq_in(cx, a, b, Cmp::Strict)
     }
 
-    fn eq_in(&self, cx: &mut Cx, a: &V, b: &V, strict: bool) -> R<V> {
+    fn eq_in(&self, cx: &mut Cx, a: &V, b: &V, cmp: Cmp) -> R<V> {
         use V::*;
         // values of two kinds compare by kind alone, before any arm compares them by value
         if let (Some(x), Some(y)) = (top(a), top(b))
             && let Some(c) = clash(x, y)
         {
-            return match c {
-                Clash::Error if strict => Err(clash_error(a, b)),
+            return match (c, cmp) {
+                (Clash::Error, Cmp::Strict) => Err(clash_error(a, b)),
+                (Clash::Error, Cmp::OrError) => Ok(C(CV::Bool(true))),
                 _ => Ok(C(CV::Bool(false))),
             };
         }
@@ -1563,11 +1575,16 @@ impl<'a> Gen<'a> {
         if (matches!(a, Var(..)) || matches!(b, Var(..)))
             && !matches!((a, b), (E(..), _) | (_, E(..)))
         {
-            return self.var_eq(cx, a, b, strict);
+            return self.var_eq(cx, a, b, cmp);
         }
         Ok(match (a, b) {
-            (C(x), C(y)) => C(CV::Bool(if strict {
+            (C(x), C(y)) => C(CV::Bool(if cmp == Cmp::Strict {
                 cv_tlc_eq(x, y)?
+            } else if cmp == Cmp::OrError {
+                match cv_tlc_eq(x, y) {
+                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => true,
+                    r => r?,
+                }
             } else if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
                 set_eq(x, y)?
             } else {
@@ -1594,20 +1611,30 @@ impl<'a> Gen<'a> {
                 // in a universe of mixed kinds, TLC stops on the members it cannot compare
                 // with x, so holding one of them is an error
                 let tx = top_cv(x);
+                let mut hits: Vec<usize> = u.idx.get(x).copied().into_iter().collect();
                 for (i, y) in u.list.iter().enumerate() {
-                    if strict && clash(top_cv(y), tx) == Some(Clash::Error) {
-                        self.check(cx, format!("{c} != {i}"), Kind::Error);
+                    if clash(top_cv(y), tx) == Some(Clash::Error) {
+                        match cmp {
+                            Cmp::Strict => self.check(cx, format!("{c} != {i}"), Kind::Error),
+                            Cmp::OrError => hits.push(i),
+                            Cmp::Loose => {}
+                        }
                     }
                 }
-                match u.idx.get(x) {
-                    Some(i) => B(self.t(cx, "bool", format!("{c} == {i}"))),
-                    None => C(CV::Bool(false)),
+                match &hits[..] {
+                    [] => C(CV::Bool(false)),
+                    [i] => B(self.t(cx, "bool", format!("{c} == {i}"))),
+                    _ => {
+                        let ix: Vec<String> = hits.iter().map(|i| i.to_string()).collect();
+                        B(self.t(cx, "bool", format!("matches!({c}, {})", ix.join(" | "))))
+                    }
                 }
             }
             (E(u, c), E(w, d)) if u == w => {
                 // in a universe of mixed kinds, holding two members TLC cannot compare is
                 // its error
-                if strict && top(a).is_none() {
+                let mut clashes = Vec::new();
+                if cmp != Cmp::Loose && top(a).is_none() {
                     let kinds: Vec<Top> = u.list.iter().map(top_cv).collect();
                     let mut seen: Vec<Top> = Vec::new();
                     for k in &kinds {
@@ -1625,13 +1652,18 @@ impl<'a> Gen<'a> {
                     for &p in &seen {
                         for &q in &seen {
                             if clash(p, q) == Some(Clash::Error) {
-                                let both = format!("!({} && {})", is(p, c), is(q, d));
-                                self.check(cx, both, Kind::Error);
+                                let both = format!("({} && {})", is(p, c), is(q, d));
+                                if cmp == Cmp::Strict {
+                                    self.check(cx, format!("!{both}"), Kind::Error);
+                                } else {
+                                    clashes.push(both);
+                                }
                             }
                         }
                     }
                 }
-                B(self.t(cx, "bool", format!("{c} == {d}")))
+                let same = std::iter::once(format!("{c} == {d}")).chain(clashes);
+                B(self.t(cx, "bool", same.collect::<Vec<_>>().join(" || ")))
             }
             (E(u, c), other) | (other, E(u, c)) => {
                 // compare element by element of the universe; a member TLC cannot compare
@@ -1640,13 +1672,17 @@ impl<'a> Gen<'a> {
                 for (i, x) in u.list.iter().enumerate() {
                     let hit = format!("{c} == {i}");
                     let same = Self::under(cx, &hit, true, |cx| {
-                        self.eq_in(cx, &C(x.clone()), other, strict)
+                        self.eq_in(cx, &C(x.clone()), other, cmp)
                     });
                     let same = match same {
                         Ok(v) => v,
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                            self.check(cx, format!("{c} != {i}"), Kind::Error);
-                            continue;
+                            if cmp == Cmp::OrError {
+                                C(CV::Bool(true))
+                            } else {
+                                self.check(cx, format!("{c} != {i}"), Kind::Error);
+                                continue;
+                            }
                         }
                         Err(m) => return Err(m),
                     };
@@ -1656,7 +1692,7 @@ impl<'a> Gen<'a> {
                 }
                 acc
             }
-            (Var(..), _) | (_, Var(..)) => self.var_eq(cx, a, b, strict)?,
+            (Var(..), _) | (_, Var(..)) => self.var_eq(cx, a, b, cmp)?,
             (Seq(t, c), Seq(t2, d)) if t == t2 => B(self.t(cx, "bool", format!("{c} == {d}"))),
             (Seq(t, c), Seq(t2, d)) if Self::seq_kin(t, t2) => {
                 let w = Self::seq_wider(t, t2);
@@ -1667,7 +1703,7 @@ impl<'a> Gen<'a> {
             (Seq(t, c), Seq(t2, d)) => {
                 // different element types: equal lengths, then equal elements up to the length
                 let (la, lb) = (self.seq_len(cx, t, c), self.seq_len(cx, t2, d));
-                let mut acc = self.eq_in(cx, &la, &lb, strict)?;
+                let mut acc = self.eq_in(cx, &la, &lb, cmp)?;
                 for k in 1..=Self::seq_parts(t).2.min(Self::seq_parts(t2).2) {
                     let k = C(CV::Int(k as i64));
                     acc = self.and_eq(cx, acc, |cx| {
@@ -1675,7 +1711,7 @@ impl<'a> Gen<'a> {
                         let same = self.and_eq(cx, inside.clone(), |cx| {
                             let x = self.seq_at(cx, t, c, &k)?;
                             let y = self.seq_at(cx, t2, d, &k)?;
-                            self.eq_in(cx, &x, &y, strict)
+                            self.eq_in(cx, &x, &y, cmp)
                         })?;
                         let outside = self.not(cx, inside)?;
                         self.or(cx, outside, same)
@@ -1696,11 +1732,11 @@ impl<'a> Gen<'a> {
                     return Ok(C(CV::Bool(false)));
                 }
                 let len = self.seq_len(cx, t, c);
-                let mut acc = self.eq_in(cx, &len, &C(CV::Int(n as i64)), strict)?;
+                let mut acc = self.eq_in(cx, &len, &C(CV::Int(n as i64)), cmp)?;
                 for (i, (_, x)) in g.iter().enumerate() {
                     acc = self.and_eq(cx, acc, |cx| {
                         let e = self.seq_at(cx, t, c, &C(CV::Int(i as i64 + 1)))?;
-                        self.eq_in(cx, &e, x, strict)
+                        self.eq_in(cx, &e, x, cmp)
                     })?;
                 }
                 acc
@@ -1734,7 +1770,7 @@ impl<'a> Gen<'a> {
             (X(_), _) | (_, X(_)) => {
                 let x = self.materialize(cx, a)?;
                 let y = self.materialize(cx, b)?;
-                return self.eq_in(cx, &x, &y, strict);
+                return self.eq_in(cx, &x, &y, cmp);
             }
             _ => {
                 let (Some(g), Some(h)) = (graph(a), graph(b)) else {
@@ -1753,7 +1789,7 @@ impl<'a> Gen<'a> {
                     .zip(h)
                     .map(|((_, x), (_, y))| (C(CV::Bool(true)), x, y))
                     .collect();
-                self.members_eq(cx, &items, strict, ordered)?
+                self.members_eq(cx, &items, cmp, ordered)?
             }
         })
     }
@@ -1764,14 +1800,31 @@ impl<'a> Gen<'a> {
     /// reaches, so with `ordered` an item is staged only where every item before it is
     /// equal. TLC orders strings, and so a record's fields, by when it first read each one
     /// anywhere in the modules, which is not known here: unordered, a member's error is raised
-    /// only where every other member is equal, which TLC raises in any order, and a model
-    /// whose error depends on that order is checked as if TLC stopped at a difference first
-    fn members_eq(&self, cx: &mut Cx, items: &[(V, V, V)], strict: bool, ordered: bool) -> R<V> {
-        if ordered || !strict {
+    /// where no other member is unequal without an error, as TLC then stops on an error in
+    /// any order, and a model whose error depends on that order is checked as if TLC stopped
+    /// at a difference first
+    fn members_eq(&self, cx: &mut Cx, items: &[(V, V, V)], cmp: Cmp, ordered: bool) -> R<V> {
+        // whether each member is equal or TLC stops on comparing it, member by member, as
+        // a member's own error is no difference TLC could stop at first
+        let or_error = |cx: &mut Cx, has: &V, x: &V, y: &V| {
+            self.where_has(cx, has, |cx| match self.eq_in(cx, x, y, Cmp::OrError) {
+                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(V::C(CV::Bool(true))),
+                r => r,
+            })
+        };
+        if cmp == Cmp::OrError {
+            let mut acc = V::C(CV::Bool(true));
+            for (has, x, y) in items {
+                let e = or_error(cx, has, x, y)?;
+                acc = self.and(cx, acc, e)?;
+            }
+            return Ok(acc);
+        }
+        if ordered || cmp == Cmp::Loose {
             let mut acc = V::C(CV::Bool(true));
             for (has, x, y) in items {
                 acc = self.and_eq(cx, acc, |cx| {
-                    self.where_has(cx, has, |cx| self.eq_in(cx, x, y, strict))
+                    self.where_has(cx, has, |cx| self.eq_in(cx, x, y, cmp))
                 })?;
             }
             return Ok(acc);
@@ -1779,29 +1832,37 @@ impl<'a> Gen<'a> {
         // each member's equality with values of two kinds simply unequal, which is TLC's
         // answer wherever it does not stop
         let mut loose = Vec::new();
+        let mut reach = Vec::new();
         for (has, x, y) in items {
-            let e = self.where_has(cx, has, |cx| match self.eq_in(cx, x, y, false) {
+            let e = self.where_has(cx, has, |cx| match self.eq_in(cx, x, y, Cmp::Loose) {
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Ok(V::C(CV::Bool(false))),
                 r => r,
             })?;
             loose.push(e);
+            reach.push(or_error(cx, has, x, y)?);
         }
         for (i, (has, x, y)) in items.iter().enumerate() {
             let mut guard = has.clone();
-            for (j, l) in loose.iter().enumerate() {
+            for (j, r) in reach.iter().enumerate() {
                 if j != i {
-                    guard = self.and(cx, guard, l.clone())?;
+                    guard = self.and(cx, guard, r.clone())?;
                 }
             }
             // staged only for the checks it raises; its value is the loose one
             match &guard {
                 V::C(CV::Bool(false)) => {}
-                V::C(_) => {
-                    self.eq_in(cx, x, y, true)?;
-                }
+                // TLC stops wherever it compares the two, which is a run's error rather
+                // than the generator's
+                V::C(_) => match self.eq_in(cx, x, y, Cmp::Strict) {
+                    Ok(_) => {}
+                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        self.check(cx, "false".into(), Kind::Error);
+                    }
+                    Err(m) => return Err(m),
+                },
                 _ => {
                     let g = bv(&guard)?;
-                    match Self::under(cx, &g, true, |cx| self.eq_in(cx, x, y, true)) {
+                    match Self::under(cx, &g, true, |cx| self.eq_in(cx, x, y, Cmp::Strict)) {
                         Ok(_) => {}
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
                             self.check(cx, format!("!({g})"), Kind::Error);
@@ -1903,7 +1964,7 @@ impl<'a> Gen<'a> {
 
     /// Equality where a side is a variant record: the same field set, and the same value in
     /// each field that set has, so a field the records lack is never compared
-    fn var_eq(&self, cx: &mut Cx, a: &V, b: &V, strict: bool) -> R<V> {
+    fn var_eq(&self, cx: &mut Cx, a: &V, b: &V, cmp: Cmp) -> R<V> {
         let parts = |v: &V| match v {
             V::Var(..) | V::Rec(_) | V::Fun(_) | V::C(_) | V::Tup(_) | V::Seq(..) => {
                 Ok(rec_parts(v))
@@ -1914,13 +1975,21 @@ impl<'a> Gen<'a> {
         // anything else that is not a record, such as an integer, a typed model value or a
         // function on other keys, which is refused rather than raised
         let untyped = |v: &V| matches!(v, V::C(CV::Model(m)) if model_type(m).is_none());
-        let (Some((sa, fa)), Some((sb, fb))) = (parts(a)?, parts(b)?) else {
+        let parts = match (parts(a), parts(b)) {
+            (Ok(x), Ok(y)) => (x, y),
+            _ if cmp == Cmp::OrError => return Ok(V::C(CV::Bool(true))),
+            (x, y) => (x?, y?),
+        };
+        let (Some((sa, fa)), Some((sb, fb))) = parts else {
             if untyped(a) || untyped(b) {
                 return Ok(V::C(CV::Bool(false)));
             }
+            if cmp == Cmp::OrError {
+                return Ok(V::C(CV::Bool(true)));
+            }
             return Err(clash_error(a, b));
         };
-        let same = self.eq_in(cx, &sa, &sb, strict)?;
+        let same = self.eq_in(cx, &sa, &sb, cmp)?;
         let mut items = Vec::new();
         for (n, x) in &fa {
             let Some((_, y)) = fb.iter().find(|(m, _)| m == n) else {
@@ -1933,7 +2002,7 @@ impl<'a> Gen<'a> {
                 items.push((has, x.clone(), y.clone()));
             }
         }
-        let fields = self.members_eq(cx, &items, strict, false)?;
+        let fields = self.members_eq(cx, &items, cmp, false)?;
         self.and(cx, same, fields)
     }
 

@@ -604,15 +604,14 @@ impl Ty {
             {
                 let t = format!("{path}[_]");
                 let elems: Vec<CV> = vals.iter().flat_map(|v| if let CV::Tup(x) = v { x.clone() } else { unreachable!() }).collect();
-                // with no element in Init, the records or sets Next stores type the
-                // elements, as one in Init would, so a set with a runtime member, as
-                // `[q EXCEPT ![1] = @ \cup {x}]` stores, widens its members' universe; other
-                // values widen an enum of exactly those values
+                // with no element in Init, the records Next stores type the elements, as a
+                // record in Init would; other values, sets included, widen an enum of exactly
+                // those values, so a constant set takes one member's bits rather than a bit
+                // per element, and a union with a runtime element works on it as a bitset
                 let stored = more(&t);
-                let sets = !stored.is_empty() && stored.iter().all(|v| matches!(v, CV::Set(_)));
                 let elem = if !elems.is_empty() {
                     Ty::infer(&t, &elems, extra, slack, promote)?
-                } else if sets || stored.iter().any(|v| matches!(v, CV::Rec(_))) {
+                } else if stored.iter().any(|v| matches!(v, CV::Rec(_))) {
                     Ty::infer(&t, &stored, extra, slack, promote)?
                 } else {
                     atoms(&t, vec![])
