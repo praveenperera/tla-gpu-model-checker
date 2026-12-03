@@ -193,8 +193,8 @@ impl Locals {
 /// lower holds the error
 struct Sources {
     modules: HashMap<String, std::result::Result<Module, String>>,
-    /// The identifiers and strings of every loaded module's text, the root module's first,
-    /// in the order SANY reads them (see `stage::FieldOrder`)
+    /// The names TLC interns for the spec, in the order it interns them (see
+    /// `warpspec_syntax::tlc_interned_names` and `stage::TlcOrder`)
     names: Vec<String>,
 }
 
@@ -221,17 +221,8 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     }
     let mut sources = Sources {
         modules: HashMap::new(),
-        names: Vec::new(),
+        names: warpspec_syntax::tlc_interned_names(&args.spec, &library),
     };
-    // SANY reads the root module before the modules it loads
-    let root = args.spec.file_stem().unwrap_or_default().to_string_lossy();
-    let mut files: Vec<_> = checked.sources().iter().collect();
-    files.sort_by_key(|f| *f.name != *root);
-    for f in files {
-        sources
-            .names
-            .extend(warpspec_syntax::interned_names(&f.text));
-    }
     for file in checked.sources() {
         if STANDARD.contains(&&*file.name) {
             continue;
@@ -1350,7 +1341,7 @@ fn compile_staged(
         cont: Default::default(),
         cdot,
         bits: Default::default(),
-        fields: field_order(args, &sources),
+        order: tlc_order(args, &sources),
         stops: Default::default(),
     };
     let e = |s: String| eyre!(s);
@@ -1886,10 +1877,17 @@ fn compile_staged(
         // earlier invariant cached keeps that one's checks, which run first anyway
         let first = cx.checks.len();
         cx.check_floor = first;
-        let holds = match g
-            .ev(&mut cx, &env, body)
-            .map_err(|m| eyre!("invariant {n}: {m}"))?
-        {
+        let value = match g.ev(&mut cx, &env, body) {
+            // an error TLC raises evaluating it wherever it is checked, which stops the run
+            // as TLC's does, after the invariants before it pass
+            Err(m) if m.starts_with(cv::EVAL_ERROR) => {
+                cx.checks.truncate(first);
+                cx.checks.push(("false".into(), stage::Kind::Error));
+                V::C(CV::Bool(true))
+            }
+            v => v.map_err(|m| eyre!("invariant {n}: {m}"))?,
+        };
+        let holds = match value {
             V::C(CV::Bool(true)) => "true".to_string(),
             V::C(CV::Bool(false)) => "false".to_string(),
             V::B(c) => c,
@@ -1977,7 +1975,7 @@ impl std::error::Error for StillWidening {}
 
 /// The order TLC interns names in: the cfg's string and model values, which TLC reads before
 /// the spec, then the modules' identifiers and strings
-fn field_order(args: &Args, sources: &Sources) -> stage::FieldOrder {
+fn tlc_order(args: &Args, sources: &Sources) -> stage::TlcOrder {
     fn values(v: &cfg::Value, out: &mut Vec<String>) {
         match v {
             cfg::Value::Str(s) | cfg::Value::Model(s) => out.push(s.clone()),
@@ -1998,7 +1996,7 @@ fn field_order(args: &Args, sources: &Sources) -> stage::FieldOrder {
             }
         }
     }
-    stage::FieldOrder::new(names.into_iter().chain(sources.names.iter().cloned()))
+    stage::TlcOrder::new(names.into_iter().chain(sources.names.iter().cloned()))
 }
 
 /// Generation failed with `leaves`, integer leaves, typed as enums of the other values Next
@@ -2798,6 +2796,15 @@ mod tests {
 
     /// `compile_main`, keeping the report of what the generator inferred
     fn compile_report(case: &str, files: &[(&str, &str)], cfg: &str) -> color_eyre::Result<Report> {
+        compile_model(case, files, cfg).map(|(_, report)| report)
+    }
+
+    /// `compile_main`, keeping the model and the report
+    fn compile_model(
+        case: &str,
+        files: &[(&str, &str)],
+        cfg: &str,
+    ) -> color_eyre::Result<(crate::Model, Report)> {
         // tests run in parallel and may reuse a case name, so each call gets its own directory
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -2820,8 +2827,7 @@ mod tests {
             &BTreeMap::new(),
             &BTreeMap::new(),
             &mut BTreeSet::new(),
-        )
-        .map(|(_, report)| report);
+        );
         std::fs::remove_dir_all(&dir).unwrap();
         r
     }
@@ -3409,8 +3415,9 @@ mod tests {
         );
     }
 
-    /// A variant record compared with or tested against what TLC stops on, or permuted by a
-    /// SYMMETRY in a field, is refused rather than given a value TLC never computes
+    /// A variant record tested against what TLC stops on, or permuted by a SYMMETRY in a field,
+    /// is refused rather than given a value TLC never computes, while an invariant that raises
+    /// TLC's error in every state raises it on the first, after the invariants before it
     #[test]
     fn variant_records_refuse_what_tlc_stops_on() {
         let main = |extra: &str, inv: &str| {
@@ -3420,32 +3427,32 @@ mod tests {
         };
         let cfg = "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
         let cases = [
-            // TLC: comparing a record with an integer is an error
+            // TLC: comparing a record with an integer is an error, in every state
             (
                 "varint",
                 main("", "m /= 0"),
                 cfg.to_string(),
-                "which TLC stops on",
+                None,
             ),
             // TLC: testing a record for membership in Nat is an error
             (
                 "varnat",
                 main("", "m \\notin Nat"),
                 cfg.to_string(),
-                "membership of a record whose fields vary",
+                Some("membership of a record whose fields vary"),
             ),
             // TLC: [q |-> 0] is in [d -> Nat] while d = {"q"}
             (
                 "varfuncset",
                 main("", "m \\in [d -> Nat] \\/ m.who \\in P"),
                 cfg.to_string(),
-                "membership of a record whose fields vary",
+                Some("membership of a record whose fields vary"),
             ),
             (
                 "varsymmetry",
                 main("Perms == Permutations(P)", "TRUE"),
                 format!("{cfg}SYMMETRY Perms\n"),
-                "SYMMETRY permutes field who",
+                Some("SYMMETRY permutes field who"),
             ),
             // TLC: comparing a record with a Boolean is an error, which the arm for Booleans
             // must not take as unequal
@@ -3453,35 +3460,47 @@ mod tests {
                 "varbool",
                 main("", "m # (d = {})"),
                 cfg.to_string(),
-                "which TLC stops on",
+                None,
             ),
             // TLC: comparing a record with a typed model value is an error
             (
                 "vartyped",
                 main("", "m # (CHOOSE p \\in P : TRUE)"),
                 cfg.replace("{p1, p2}", "{a_1, a_2}"),
-                "which TLC stops on",
+                None,
             ),
             // TLC types a model value by its first character whatever that is
             (
                 "vardigit",
                 main("", "m # (CHOOSE p \\in P : TRUE)"),
                 cfg.replace("{p1, p2}", "{1_x, 2_x}"),
-                "which TLC stops on",
+                None,
             ),
             // TLC: tests "val" \in Nat, its error, before it reaches the names x and z
             (
                 "varsetorder",
                 "EXTENDS Naturals\nVARIABLES m, s\nTypeOK == m \\in [a : {\"val\"}, x : Nat] \\cup [a : {\"val\"}, y : BOOLEAN]\nInit == m \\in {[a |-> \"val\", x |-> 0], [a |-> \"val\", y |-> TRUE]} /\\ s = {0}\nNext == UNCHANGED <<m, s>>\nInv == m \\notin [a : Nat, z : s]".to_string(),
                 cfg.to_string(),
-                "compared with the members of Nat",
+                None,
             ),
         ];
-        for (case, body, cfg, want) in cases {
-            let err = compile_main(case, &[("Main", &body)], &cfg)
-                .err()
-                .unwrap_or_else(|| panic!("{case} must be refused"));
-            assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
+        for (case, body, cfg, refusal) in cases {
+            let out = compile_model(case, &[("Main", &body)], &cfg);
+            match refusal {
+                Some(want) => {
+                    let err = out
+                        .err()
+                        .unwrap_or_else(|| panic!("{case} must be refused"));
+                    assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
+                }
+                // Inv, checked after TypeOK, raises the error whatever the state
+                None => {
+                    let (model, _) = out.unwrap_or_else(|e| panic!("{case}: {e:?}"));
+                    let inv = &model.invariants.each[1];
+                    assert_eq!(inv.name, "Inv", "{case}");
+                    assert_eq!(inv.errors, ["(false)"], "{case}");
+                }
+            }
         }
     }
 
@@ -4018,6 +4037,31 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             nested.notes
         );
     }
+
+    /// A recursive operator that never bottoms out is refused at the call depth limit, also in
+    /// the conjuncts an invariant splits into, rather than overflowing the stack
+    #[test]
+    fn unbounded_recursion_is_refused() {
+        let err = std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(|| {
+                compile_main(
+                    "reclimit",
+                    &[(
+                        "Main",
+                        "EXTENDS Integers\nVARIABLE x\nRECURSIVE R(_)\nR(n) == R(n + 1)\nInit == x = 0\nNext == UNCHANGED x\nInv == R(0)",
+                    )],
+                    "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+                )
+                .expect_err("R never bottoms out")
+                .to_string()
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(err.contains("R: calls nest past 4096"), "{err}");
+    }
+
     /// Outputs that reach an input or each other through `..` are refused before anything is
     /// written, and distinct ones pass
     #[test]

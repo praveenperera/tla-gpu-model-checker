@@ -32,8 +32,9 @@ pub const MASK_WORDS: usize = 1;
 pub const CHECK_DEADLOCK: bool = true;
 /// The state variables, in the order `trace::var` numbers them
 pub const VAR_NAMES: &[&str] = &["owner", "pc"];
-/// The TLC action each slot belongs to, the name a counterexample trace gives its step
-pub const SLOT_NAMES: &[&str] = &["Acquire", "Acquire", "Release", "Acquire", "Acquire", "Release"];
+/// The TLC action each slot belongs to: the call with its constant arguments where TLC
+/// splits Next into one (`Send(p1,0)`), which a counterexample prints as its operator
+pub const SLOT_NAMES: &[&str] = &["Acquire(P)", "Acquire(P)", "Release(P)", "Acquire(Q)", "Acquire(Q)", "Release(Q)"];
 
 pub type State = [u64; W];
 

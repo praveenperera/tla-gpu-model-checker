@@ -540,12 +540,17 @@ impl<'a> Gen<'a> {
                             _ => argl.push("_".into()),
                         }
                     }
-                    // TLC splits Next into a call only when its arguments are constants; a
-                    // call with any other argument is one action. Either way the step is
-                    // named for the bare operator, as TLC 1.7 prints it (`<Op line ...>`)
-                    b.act.enter(n);
+                    // TLC splits Next into a call only when its arguments are constants, and
+                    // the slot is named `Op(a,b)` with their values, which a trace prints as
+                    // the bare operator, as TLC 1.7 does, and reports as the step's call; a
+                    // call with any other argument is one action named for the operator
                     if argl.iter().any(|a| a == "_") {
+                        b.act.enter(n);
                         b.act.fixed = true;
+                    } else if argl.is_empty() {
+                        b.act.enter(n);
+                    } else {
+                        b.act.enter(&format!("{n}({})", argl.join(",")));
                     }
                     b.label.push(format!("{n}({})", argl.join(", ")));
                     self.enumerate_in(body, &e2, b)
@@ -1107,7 +1112,8 @@ impl<'a> Gen<'a> {
                 }
             }
             Ast::Apply(n, args) => match self.user_call(env, n, args)? {
-                Some((body, e2)) => self.conjuncts(body, &e2, out),
+                // a recursive operator's conjuncts unroll only as deep as staging would
+                Some((body, e2)) => self.nested(n, || self.conjuncts(body, &e2, out)),
                 None => {
                     out.push((e, env.clone()));
                     Ok(())

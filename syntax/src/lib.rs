@@ -39,25 +39,85 @@ pub fn parse(module: &str, src: &str) -> Result<ast::Module, Diagnostic> {
         .map_err(|err| Diagnostic::new(err.phase, module.to_owned(), err.range, err.message))
 }
 
-/// The identifiers and string values of a module's text, in the order SANY's parser first
-/// reads them, which is the order TLC interns them in and so compares record fields in;
-/// comments and text outside the module are skipped, and a name is listed at each use
-pub fn interned_names(src: &str) -> Vec<String> {
+/// The names TLC interns for the spec in `path`, in the order it interns them, which is the
+/// order it sorts strings and model values in, and so a record's fields. SANY's built-in
+/// operators' names come first. Then come the identifiers and keywords of each file, as
+/// SANY's lexer reads them, in the order SANY parses the files; TLC loads `_TLCTrace` and the
+/// modules it extends with every spec, as though the root module extended it last. Then
+/// comes the name SANY gives a LAMBDA as its semantic pass starts, and then the string values
+/// of each file as that pass creates them, dependencies first and the root module last.
+/// Comments and text outside a file's modules are skipped, and a name is listed at each use;
+/// empty when the spec does not load
+pub fn tlc_interned_names(path: &Path, library: &Library) -> Vec<String> {
+    let Ok(files) = sema::load::load_for_tlc(path, library) else {
+        return Vec::new();
+    };
+    let lexed: Vec<(usize, Vec<String>, Vec<String>)> = files
+        .iter()
+        .map(|f| {
+            let (idents, strings) = file_names(&f.text);
+            (f.parsed, idents, strings)
+        })
+        .collect();
+    let mut by_parse: Vec<&(usize, Vec<String>, Vec<String>)> = lexed.iter().collect();
+    by_parse.sort_by_key(|(parsed, _, _)| *parsed);
+    SANY_BUILT_INS
+        .iter()
+        .map(|n| n.to_string())
+        .chain(
+            by_parse
+                .iter()
+                .flat_map(|(_, idents, _)| idents.iter().cloned()),
+        )
+        // the semantic pass interns its own name for a LAMBDA before any string value
+        .chain(std::iter::once("LAMBDA".to_string()))
+        .chain(
+            lexed
+                .iter()
+                .flat_map(|(_, _, strings)| strings.iter().cloned()),
+        )
+        .collect()
+}
+
+/// The names of SANY's built-in operators that are words, which it interns before reading any
+/// spec (`BuiltInOperators`)
+const SANY_BUILT_INS: &[&str] = &[
+    "STRING",
+    "FALSE",
+    "TRUE",
+    "BOOLEAN",
+    "SUBSET",
+    "UNION",
+    "DOMAIN",
+    "ENABLED",
+    "UNCHANGED",
+];
+
+/// A file's identifiers and string values in text order, between its first module's start
+/// and its last module's end
+fn file_names(src: &str) -> (Vec<String>, Vec<String>) {
     let lexed = lexer::lex(src);
     let toks = &lexed.tokens;
     let first = toks.iter().position(|t| t.kind == lexer::Tk::BeginModule);
     let last = toks.iter().rposition(|t| t.kind == lexer::Tk::EndModule);
     let (Some(first), Some(last)) = (first, last) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
-    toks[first..last]
-        .iter()
-        .filter_map(|t| match t.kind {
-            lexer::Tk::Ident => Some(t.text(src).to_string()),
-            lexer::Tk::Str => Some(parser::unescape_str(t.text(src))),
-            _ => None,
-        })
-        .collect()
+    let (mut idents, mut strings) = (Vec::new(), Vec::new());
+    for t in &toks[first..last] {
+        let text = t.text(src);
+        match t.kind {
+            lexer::Tk::Str => strings.push(parser::unescape_str(text)),
+            // an identifier or a keyword, which SANY's lexer interns alike
+            _ if text.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_')
+                && text.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') =>
+            {
+                idents.push(text.to_string());
+            }
+            _ => {}
+        }
+    }
+    (idents, strings)
 }
 
 /// Where modules named by EXTENDS and INSTANCE are looked up: the root module's own

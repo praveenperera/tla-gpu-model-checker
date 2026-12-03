@@ -1845,6 +1845,129 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/FieldImport.tla",
+      "models": [
+        {
+          "path": "specs/regress/FieldImport.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/FieldImportReverse.tla",
+      "models": [
+        {
+          "path": "specs/regress/FieldImportReverse.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetRuntimeLiteral.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetRuntimeLiteral.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetOrderStop.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetOrderStop.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetOrderPass.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetOrderPass.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetInternOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetInternOrder.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetInternOrderReverse.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetInternOrderReverse.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InvKindClash.tla",
+      "models": [
+        {
+          "path": "specs/regress/InvKindClash.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InvKindClashTyped.tla",
+      "models": [
+        {
+          "path": "specs/regress/InvKindClashTyped.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InvKindClashLater.tla",
+      "models": [
+        {
+          "path": "specs/regress/InvKindClashLater.cfg",
+          "result": "safety failure: First"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecordKeyLater.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordKeyLater.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/FunKeyLater.tla",
+      "models": [
+        {
+          "path": "specs/regress/FunKeyLater.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
     }
   ]
 }

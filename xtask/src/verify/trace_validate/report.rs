@@ -167,6 +167,21 @@ fn text<'a>(v: &'a Value, key: &str) -> Option<&'a str> {
     field(v, key).and_then(Value::as_str)
 }
 
+/// The action a step names: its `call`, the operator with its constant arguments
+/// (`Send(p1,0)`), where it gives one, else its `action`, the bare operator TLC 1.7 prints.
+/// A call must be a call of the operator its action names
+fn step_action(step: &Value, at: usize) -> Result<Option<&str>, String> {
+    let action = text(step, "action");
+    match text(step, "call") {
+        None => Ok(action),
+        Some(call) if action == call.split_once('(').map(|(op, _)| op) => Ok(Some(call)),
+        Some(call) => Err(format!(
+            "state {at} names the call {call} but the action {}",
+            action.unwrap_or("none")
+        )),
+    }
+}
+
 fn parse_state(step: &Value, at: usize) -> Result<State, String> {
     let tla = field(step, "tla")
         .and_then(Value::as_object)
@@ -192,7 +207,7 @@ fn parse_steps(steps: &[Value], first: usize) -> Result<Vec<Step>, String> {
         {
             return Err(format!("state {at} is numbered {n}"));
         }
-        let action = match text(step, "action") {
+        let action = match step_action(step, at)? {
             Some("Initial predicate") if at == 1 => Action::Initial,
             Some("Initial predicate") => {
                 return Err(format!("state {at} claims to be an initial state"));
@@ -316,7 +331,7 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
     let cycle_steps = steps.split_off(stem.len());
     let back = field(lasso, "back_to").ok_or_else(|| "the lasso has no `back_to`".to_string())?;
     let target = field(back, "state").and_then(Value::as_u64);
-    let closing = match text(back, "action") {
+    let closing = match step_action(back, target.map_or(0, |t| t as usize))? {
         Some("Stuttering") => {
             if cycle_steps.len() != 1 {
                 return Err(format!(
@@ -469,5 +484,64 @@ fn parse_primary(report: &Value) -> Result<Parsed, String> {
             None => Ok(Parsed::NoTrace("result ok".into())),
         },
         other => Ok(Parsed::NoTrace(format!("result {other}"))),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::json;
+
+    use super::*;
+
+    /// A deadlock report whose second state the step `second` leads to
+    fn deadlock(second: Value) -> Value {
+        let mut second = second;
+        second["state"] = json!(2);
+        second["tla"] = json!({"x": "1"});
+        json!({
+            "result": "deadlock",
+            "trace": [
+                {"state": 1, "action": "Initial predicate", "tla": {"x": "0"}},
+                second,
+            ],
+        })
+    }
+
+    fn actions(parsed: Parsed) -> Vec<Action> {
+        let Parsed::Counterexamples(list) = parsed else {
+            panic!("no counterexample: {parsed:?}");
+        };
+        let [Counterexample::Safety(trace)] = list.as_slice() else {
+            panic!("not one safety trace: {list:?}");
+        };
+        trace.steps.iter().map(|s| s.action.clone()).collect()
+    }
+
+    #[test]
+    fn a_step_names_its_call_over_its_bare_action() {
+        let call = parse_report(&deadlock(json!({"action": "Send", "call": "Send(p1,0)"})));
+        assert_eq!(
+            actions(call.unwrap()),
+            [Action::Initial, Action::Named("Send(p1,0)".into())]
+        );
+        let bare = parse_report(&deadlock(json!({"action": "Send"})));
+        assert_eq!(
+            actions(bare.unwrap()),
+            [Action::Initial, Action::Named("Send".into())]
+        );
+    }
+
+    #[test]
+    fn a_call_of_another_operator_is_malformed() {
+        let relabeled = parse_report(&deadlock(json!({"action": "Bump", "call": "Send(p1,0)"})));
+        assert_eq!(
+            relabeled.unwrap_err(),
+            "state 2 names the call Send(p1,0) but the action Bump"
+        );
+        let unnamed = parse_report(&deadlock(json!({"call": "Send(p1,0)"})));
+        assert_eq!(
+            unnamed.unwrap_err(),
+            "state 2 names the call Send(p1,0) but the action none"
+        );
     }
 }

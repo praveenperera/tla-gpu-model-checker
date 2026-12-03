@@ -13,6 +13,7 @@
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type, set_eq};
 use crate::ty::{Edge, Lay, Layout, Past, Reach, Ty, clog2};
 use std::cell::{Cell, RefCell};
+use std::cmp::Ordering;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
@@ -191,7 +192,8 @@ pub struct Act {
 }
 
 impl Act {
-    /// Entering the body of operator call `n`, which names the action by the bare operator
+    /// Entering the body of operator call `n`, named with its arguments; an argument
+    /// only known at run time, in a family slot, is `_`
     pub fn enter(&mut self, n: &str) {
         if !self.fixed {
             self.name = Some(n.to_string());
@@ -425,8 +427,9 @@ pub struct Gen<'a> {
     /// Boolean temps that test one bit of a runtime bitset word: temp -> (word code, bit),
     /// so tests of many bits of one word combine into one masked test
     pub bits: RefCell<HashMap<String, (String, u32)>>,
-    /// The order TLC compares a record's fields in
-    pub fields: FieldOrder,
+    /// The order TLC sorts values in, which is the order it compares a set's elements and
+    /// a record's or function's members in
+    pub order: TlcOrder,
     /// Per universe, by address, the pairs of its members TLC stops on comparing (see
     /// `stop_rows`), the universe kept so the address stays its own
     pub stops: RefCell<HashMap<usize, (Rc<Univ>, StopRows)>>,
@@ -998,13 +1001,14 @@ fn clash_error(a: &V, b: &V) -> String {
     ))
 }
 
-/// The order TLC compares a record's fields in. TLC orders strings, and so field names, by
-/// when it first interned each: a cfg's string and model values, then the identifiers and
-/// strings of the root module's text, then of the modules it loads
+/// The order TLC sorts values in (`compareTo`), which is the order it compares a set's
+/// elements and a record's or function's members in. TLC orders strings and model values,
+/// and so field names, by when it first interned each: a cfg's string and model values,
+/// then the names `warpspec_syntax::tlc_interned_names` lists for the spec
 #[derive(Debug, Default)]
-pub struct FieldOrder(HashMap<String, usize>);
+pub struct TlcOrder(HashMap<String, usize>);
 
-impl FieldOrder {
+impl TlcOrder {
     /// The order of `names`, each ranked by its first occurrence
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
         let mut rank = HashMap::new();
@@ -1012,31 +1016,93 @@ impl FieldOrder {
             let next = rank.len();
             rank.entry(n).or_insert(next);
         }
-        FieldOrder(rank)
+        TlcOrder(rank)
     }
 
-    /// The positions of `keys` in the order TLC compares them, when each is a string whose
-    /// interning is known
-    fn sorted(&self, keys: &[&CV]) -> Option<Vec<usize>> {
-        let mut ranked = keys
-            .iter()
-            .enumerate()
-            .map(|(i, k)| match k {
-                CV::Str(s) => self.0.get(s).map(|&r| (r, i)),
-                _ => None,
-            })
-            .collect::<Option<Vec<_>>>()?;
-        ranked.sort_unstable();
-        Some(ranked.into_iter().map(|(_, i)| i).collect())
+    /// TLC's order on values of one kind (`compareTo`), extended to a total order by
+    /// ordering values TLC cannot compare by their kinds; None where it reaches a string or
+    /// model value whose interning is not known
+    fn cmp(&self, x: &CV, y: &CV) -> Option<Ordering> {
+        let rank = |s: &String| self.0.get(s).copied();
+        Some(match (x, y) {
+            (CV::Int(a), CV::Int(b)) => a.cmp(b),
+            (CV::Bool(a), CV::Bool(b)) => a.cmp(b),
+            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) if a == b => Ordering::Equal,
+            (CV::Str(a), CV::Str(b)) | (CV::Model(a), CV::Model(b)) => rank(a)?.cmp(&rank(b)?),
+            // by size, then the elements in order
+            (CV::Set(a), CV::Set(b)) => match a.len().cmp(&b.len()) {
+                Ordering::Equal => self.cmp_list(&self.sort(a)?, &self.sort(b)?)?,
+                o => o,
+            },
+            (CV::Tup(a), CV::Tup(b)) => match a.len().cmp(&b.len()) {
+                Ordering::Equal => self.cmp_list(a, b)?,
+                o => o,
+            },
+            // by domain size, then the domains in order, then the values
+            (CV::Tup(_) | CV::Rec(_) | CV::Fun(_), CV::Tup(_) | CV::Rec(_) | CV::Fun(_)) => {
+                let (g, h) = (x.graph().unwrap(), y.graph().unwrap());
+                match g.len().cmp(&h.len()) {
+                    Ordering::Equal => {
+                        let (g, h) = (self.sort_graph(g)?, self.sort_graph(h)?);
+                        let (gk, hk): (Vec<CV>, Vec<CV>) = (
+                            g.iter().map(|p| p.0.clone()).collect(),
+                            h.iter().map(|p| p.0.clone()).collect(),
+                        );
+                        match self.cmp_list(&gk, &hk)? {
+                            Ordering::Equal => {
+                                let gv: Vec<CV> = g.into_iter().map(|p| p.1).collect();
+                                let hv: Vec<CV> = h.into_iter().map(|p| p.1).collect();
+                                self.cmp_list(&gv, &hv)?
+                            }
+                            o => o,
+                        }
+                    }
+                    o => o,
+                }
+            }
+            _ if x.kind() != y.kind() => x.kind().cmp(&y.kind()),
+            _ => x.cmp(y),
+        })
     }
 
-    /// The positions of `keys` in the order TLC compares a function's or record's members,
-    /// or None where it is not known
-    fn members(&self, keys: &[&CV]) -> Option<Vec<usize>> {
-        if keys.iter().all(|k| matches!(k, CV::Int(_))) {
-            return Some((0..keys.len()).collect());
+    /// Two lists compared element by element
+    fn cmp_list(&self, a: &[CV], b: &[CV]) -> Option<Ordering> {
+        for (x, y) in a.iter().zip(b) {
+            match self.cmp(x, y)? {
+                Ordering::Equal => {}
+                o => return Some(o),
+            }
         }
-        self.sorted(keys)
+        Some(a.len().cmp(&b.len()))
+    }
+
+    /// `xs` in TLC's order, when it is known
+    fn sort(&self, xs: &[CV]) -> Option<Vec<CV>> {
+        let order = self.members(&xs.iter().collect::<Vec<_>>())?;
+        Some(order.into_iter().map(|i| xs[i].clone()).collect())
+    }
+
+    /// A function's graph in TLC's order of its domain, when it is known
+    fn sort_graph(&self, g: Vec<(CV, CV)>) -> Option<Vec<(CV, CV)>> {
+        let order = self.members(&g.iter().map(|p| &p.0).collect::<Vec<_>>())?;
+        let mut g: Vec<Option<(CV, CV)>> = g.into_iter().map(Some).collect();
+        Some(order.into_iter().map(|i| g[i].take().unwrap()).collect())
+    }
+
+    /// The positions of `keys` in TLC's order, which is the order it compares a set's
+    /// elements and a function's or record's members in, or None where it is not known
+    fn members(&self, keys: &[&CV]) -> Option<Vec<usize>> {
+        let known = Cell::new(true);
+        let mut ix: Vec<usize> = (0..keys.len()).collect();
+        ix.sort_by(|&i, &j| {
+            self.cmp(keys[i], keys[j])
+                .unwrap_or_else(|| {
+                    known.set(false);
+                    Ordering::Equal
+                })
+                .then_with(|| keys[i].cmp(keys[j]))
+        });
+        known.get().then_some(ix)
     }
 }
 
@@ -1056,16 +1122,23 @@ enum Sig {
     Other,
 }
 
-fn sig(c: &CV) -> Sig {
+fn sig(c: &CV, ord: &TlcOrder) -> Sig {
     match c {
         CV::Int(_) => Sig::Int,
         CV::Bool(_) => Sig::Bool,
         CV::Str(_) => Sig::Str,
         CV::Model(m) => Sig::Model(model_type(m)),
-        CV::Set(xs) => Sig::Set(xs.iter().map(sig).collect()),
+        // in an order not known here, the elements as listed: their kinds still decide
+        CV::Set(xs) => Sig::Set(
+            ord.sort(xs)
+                .unwrap_or_else(|| xs.clone())
+                .iter()
+                .map(|x| sig(x, ord))
+                .collect(),
+        ),
         CV::Sym(_) => Sig::Other,
         _ => match c.graph() {
-            Some(g) => Sig::Fcn(g.into_iter().map(|(k, v)| (k, sig(&v))).collect()),
+            Some(g) => Sig::Fcn(g.into_iter().map(|(k, v)| (k, sig(&v, ord))).collect()),
             None => Sig::Other,
         },
     }
@@ -1094,7 +1167,7 @@ enum Stops {
 
 /// Whether TLC stops on comparing values of signatures `a` and `b`, and whether two such
 /// values may be equal
-fn sig_stops(a: &Sig, b: &Sig, ord: &FieldOrder) -> (Stops, bool) {
+fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
     match (sig_top(a), sig_top(b)) {
         (Some(x), Some(y)) => match clash(x, y) {
             Some(Clash::Error) => return (Stops::Always, false),
@@ -1138,10 +1211,7 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &FieldOrder) -> (Stops, bool) {
 }
 
 /// `sig_stops` for members TLC compares in order, stopping at the first that differs
-fn in_order<'s>(
-    pairs: impl Iterator<Item = (&'s Sig, &'s Sig)>,
-    ord: &FieldOrder,
-) -> (Stops, bool) {
+fn in_order<'s>(pairs: impl Iterator<Item = (&'s Sig, &'s Sig)>, ord: &TlcOrder) -> (Stops, bool) {
     // whether every member before was compared, as none could differ
     let mut sure = true;
     for (x, y) in pairs {
@@ -1158,10 +1228,13 @@ fn in_order<'s>(
 }
 
 /// Indices of `xs` grouped by signature
-fn classes<'c>(xs: impl Iterator<Item = (usize, &'c CV)>) -> Vec<(Sig, Vec<usize>)> {
+fn classes<'c>(
+    xs: impl Iterator<Item = (usize, &'c CV)>,
+    ord: &TlcOrder,
+) -> Vec<(Sig, Vec<usize>)> {
     let mut by: BTreeMap<Sig, Vec<usize>> = BTreeMap::new();
     for (i, x) in xs {
-        by.entry(sig(x)).or_default().push(i);
+        by.entry(sig(x, ord)).or_default().push(i);
     }
     by.into_iter().collect()
 }
@@ -1171,34 +1244,29 @@ fn classes<'c>(xs: impl Iterator<Item = (usize, &'c CV)>) -> Vec<(Sig, Vec<usize
 const PAIRWISE: usize = 1 << 16;
 
 /// The pairs of members of `xs` and `ys` on which TLC stops, as groups of members of `xs`
-/// each paired with every member of a group of `ys`; with `fits` the pairs on which it does
-/// not, instead. A pair of classes whose signatures leave it to the values, with more pairs
-/// than `PAIRWISE`, is taken as one TLC does not stop on
+/// each paired with every member of a group of `ys`. A pair of classes whose signatures
+/// leave it to the values, with more pairs than `PAIRWISE`, is taken as one TLC stops on
+/// throughout, so no error goes unraised
 fn stop_rows<'c>(
     xs: impl Iterator<Item = (usize, &'c CV)>,
     ys: impl Iterator<Item = (usize, &'c CV)>,
     all_x: &[CV],
     all_y: &[CV],
-    ord: &FieldOrder,
-    fits: bool,
+    ord: &TlcOrder,
 ) -> Vec<(Vec<usize>, Vec<usize>)> {
-    let (cx, cy) = (classes(xs), classes(ys));
+    let (cx, cy) = (classes(xs, ord), classes(ys, ord));
     let mut rows = Vec::new();
     for (s, is) in &cx {
         for (t, js) in &cy {
             match sig_stops(s, t, ord).0 {
-                Stops::Always if !fits => rows.push((is.clone(), js.clone())),
-                Stops::Never if fits => rows.push((is.clone(), js.clone())),
+                Stops::Never => {}
                 Stops::Depends if is.len() * js.len() <= PAIRWISE => {
                     let mut by: BTreeMap<Vec<usize>, Vec<usize>> = BTreeMap::new();
                     for &i in is {
                         let part: Vec<usize> = js
                             .iter()
                             .copied()
-                            .filter(|&j| {
-                                let stop = matches!(cv_tlc_eq(&all_x[i], &all_y[j], ord), Err(m) if m.starts_with(crate::cv::EVAL_ERROR));
-                                stop != fits
-                            })
+                            .filter(|&j| matches!(cv_tlc_eq(&all_x[i], &all_y[j], ord), Err(m) if m.starts_with(crate::cv::EVAL_ERROR)))
                             .collect();
                         if !part.is_empty() {
                             by.entry(part).or_default().push(i);
@@ -1206,9 +1274,7 @@ fn stop_rows<'c>(
                     }
                     rows.extend(by.into_iter().map(|(js, is)| (is, js)));
                 }
-                // too many to check one by one, so the pairs are taken as ones TLC passes
-                Stops::Depends if fits => rows.push((is.clone(), js.clone())),
-                _ => {}
+                Stops::Always | Stops::Depends => rows.push((is.clone(), js.clone())),
             }
         }
     }
@@ -1219,7 +1285,7 @@ fn stop_rows<'c>(
 /// members in TLC's order, stopping at the first that differs, so a member past it that TLC
 /// cannot compare raises no error. Where that order is not known, as for a function on
 /// model values, a member TLC cannot compare is an error wherever it is
-fn cv_tlc_eq(x: &CV, y: &CV, ord: &FieldOrder) -> R<bool> {
+fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
     if let Some(c) = clash(top_cv(x), top_cv(y)) {
         return match c {
             Clash::Error => Err(clash_error(&V::C(x.clone()), &V::C(y.clone()))),
@@ -1230,9 +1296,20 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &FieldOrder) -> R<bool> {
         return set_eq(x, y);
     }
     let pairs = match (x, y) {
-        (CV::Set(a), CV::Set(b)) if a.len() == b.len() => {
-            a.iter().cloned().zip(b.iter().cloned()).collect::<Vec<_>>()
-        }
+        (CV::Set(a), CV::Set(b)) if a.len() == b.len() => match (ord.sort(a), ord.sort(b)) {
+            (Some(a), Some(b)) => a.into_iter().zip(b).collect::<Vec<_>>(),
+            // in an order not known here, TLC may pair any two first
+            _ => {
+                let each: Vec<R<bool>> =
+                    a.iter().zip(b).map(|(p, q)| cv_tlc_eq(p, q, ord)).collect();
+                if a.iter()
+                    .any(|p| b.iter().any(|q| cv_tlc_eq(p, q, ord).is_err()))
+                {
+                    return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
+                }
+                return Ok(each.into_iter().all(|r| r == Ok(true)));
+            }
+        },
         (CV::Set(_), CV::Set(_)) => return Ok(false),
         _ => match (x.graph(), y.graph()) {
             (Some(g), Some(h)) => {
@@ -1806,7 +1883,7 @@ impl<'a> Gen<'a> {
             return Err(clash_error(a, b));
         }
         if let (V::C(x), V::C(y)) = (a, b) {
-            return Ok(V::C(CV::Bool(cv_tlc_eq(x, y, &self.fields)?)));
+            return Ok(V::C(CV::Bool(cv_tlc_eq(x, y, &self.order)?)));
         }
         let t = self.tri(cx, a, b)?;
         // TLC stops wherever it compares the two, which is a run's error rather than the
@@ -2015,7 +2092,7 @@ impl<'a> Gen<'a> {
             return self.var_tri(cx, a, b);
         }
         Ok(match (a, b) {
-            (C(x), C(y)) => match cv_tlc_eq(x, y, &self.fields) {
+            (C(x), C(y)) => match cv_tlc_eq(x, y, &self.order) {
                 Ok(e) => Tri::val(C(CV::Bool(e))),
                 Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => Tri::stop(),
                 Err(m) => return Err(m),
@@ -2029,7 +2106,7 @@ impl<'a> Gen<'a> {
                 // or a value it stops on, even one of the same kind such as `<<"s">>` and `<<1>>`
                 let (mut same, mut stop) = (Vec::new(), Vec::new());
                 for (i, y) in u.list.iter().enumerate() {
-                    match cv_tlc_eq(y, x, &self.fields) {
+                    match cv_tlc_eq(y, x, &self.order) {
                         Ok(true) => same.push(i),
                         Ok(false) => {}
                         Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => stop.push(i),
@@ -2135,7 +2212,7 @@ impl<'a> Gen<'a> {
                 if ka != kb {
                     return Ok(Tri::val(no()));
                 }
-                let order = self.fields.members(&ka);
+                let order = self.order.members(&ka);
                 let items: Vec<(V, V, V)> = g
                     .into_iter()
                     .zip(h)
@@ -2185,14 +2262,7 @@ impl<'a> Gen<'a> {
             return r.clone();
         }
         let all = || u.list.iter().enumerate();
-        let r = Rc::new(stop_rows(
-            all(),
-            all(),
-            &u.list,
-            &u.list,
-            &self.fields,
-            false,
-        ));
+        let r = Rc::new(stop_rows(all(), all(), &u.list, &u.list, &self.order));
         self.stops.borrow_mut().insert(key, (u.clone(), r.clone()));
         r
     }
@@ -2286,13 +2356,17 @@ impl<'a> Gen<'a> {
         )
     }
 
-    /// Where TLC stops comparing two sets: of equal size, TLC compares their elements in
-    /// order, so two nonempty sets where every element one holds is a value TLC cannot
-    /// compare with any the other holds, such as `{0}` and `{"s"}` or `{<<1>>}` and
-    /// `{<<"s">>}`, stop it at the first. Where some pair of elements the two hold does not
-    /// stop it, whether TLC stops depends on their order, and it is not raised
+    /// Where TLC stops comparing two sets. Of equal size, TLC sorts both and compares
+    /// their elements pairwise in order, stopping at the first pair that differs, so it
+    /// stops where that pair is one it cannot compare, such as `0` and `"s"` in `{0} =
+    /// {"s"}` or `<<0, 0>>` and `<<0, "s">>` in `{<<0, 0>>, <<1, 0>>} = {<<0, "s">>, <<1,
+    /// "s">>}`. Over both sides' elements in TLC's order, the pair is the first element
+    /// either holds from the first value only one holds on, as every value before is held
+    /// by both or neither. Where that order is not known, any pair the two hold that TLC
+    /// stops on raises the error
     fn set_stops(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         type Words = Option<Vec<(String, u64)>>;
+        let (a, b) = (self.materialize(cx, a)?, self.materialize(cx, b)?);
         // a side's elements, and for a runtime set its words, an element's bit set where the
         // set may hold it
         let side = |v: &V| -> Option<(Vec<CV>, Words)> {
@@ -2302,43 +2376,105 @@ impl<'a> Gen<'a> {
                 _ => None,
             }
         };
-        let (Some((xs, wa)), Some((ys, wb))) = (side(a), side(b)) else {
+        let (Some((xs, wa)), Some((ys, wb))) = (side(&a), side(&b)) else {
             return Ok(V::C(CV::Bool(false)));
         };
         let may = |w: &Words, i: usize| {
             w.as_ref()
                 .is_none_or(|ws| ws[i / 64].1 >> (i % 64) & 1 == 1)
         };
-        let held = |w: &Words, all: &[CV]| -> Vec<usize> {
-            (0..all.len()).filter(|&i| may(w, i)).collect()
-        };
-        let (ha, hb) = (held(&wa, &xs), held(&wb, &ys));
-        let pa: Vec<(usize, &CV)> = ha.iter().map(|&i| (i, &xs[i])).collect();
-        let pb: Vec<(usize, &CV)> = hb.iter().map(|&i| (i, &ys[i])).collect();
+        let pa: Vec<(usize, &CV)> = xs
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| may(&wa, i))
+            .collect();
+        let pb: Vec<(usize, &CV)> = ys
+            .iter()
+            .enumerate()
+            .filter(|&(i, _)| may(&wb, i))
+            .collect();
         let stops = stop_rows(
             pa.iter().copied(),
             pb.iter().copied(),
             &xs,
             &ys,
-            &self.fields,
-            false,
+            &self.order,
         );
         if stops.is_empty() {
             return Ok(V::C(CV::Bool(false)));
         }
-        let fits = stop_rows(pa.into_iter(), pb.into_iter(), &xs, &ys, &self.fields, true);
-        let (na, nb) = (self.card(cx, a)?, self.card(cx, b)?);
+        let (na, nb) = (self.card(cx, &a)?, self.card(cx, &b)?);
         let size = self.eq_in(cx, &na, &nb)?;
-        let some = self.arith(cx, "<=", V::C(CV::Int(1)), na)?;
-        let mut err = self.and(cx, size, some)?;
-        for (is, js) in &fits {
-            let p = self.any_in(cx, &wa, is);
-            let q = self.any_in(cx, &wb, js);
-            let both = self.and(cx, p, q)?;
-            let neither = self.not(cx, both)?;
-            err = self.and(cx, err, neither)?;
+        // the values either side may hold, in TLC's order, each with its index on each side
+        let mut joint: BTreeMap<&CV, (Option<usize>, Option<usize>)> = BTreeMap::new();
+        for &(i, x) in &pa {
+            joint.entry(x).or_default().0 = Some(i);
         }
-        Ok(err)
+        for &(j, y) in &pb {
+            joint.entry(y).or_default().1 = Some(j);
+        }
+        let values: Vec<&CV> = joint.keys().copied().collect();
+        let Some(order) = self.order.members(&values) else {
+            let mut err = V::C(CV::Bool(false));
+            for (is, js) in &stops {
+                let p = self.any_in(cx, &wa, is);
+                let q = self.any_in(cx, &wb, js);
+                let both = self.and(cx, p, q)?;
+                err = self.or(cx, err, both)?;
+            }
+            return self.and(cx, size, err);
+        };
+        // per index on each side, whether it is that side's element of the first pair that
+        // differs
+        let (mut first_a, mut first_b) = (HashMap::new(), HashMap::new());
+        let (mut alike, mut ok_a, mut ok_b) = (
+            V::C(CV::Bool(true)),
+            V::C(CV::Bool(true)),
+            V::C(CV::Bool(true)),
+        );
+        for k in order {
+            let (ia, ib) = joint[values[k]];
+            let has_a = match ia {
+                Some(i) => self.any_in(cx, &wa, &[i]),
+                None => V::C(CV::Bool(false)),
+            };
+            let has_b = match ib {
+                Some(j) => self.any_in(cx, &wb, &[j]),
+                None => V::C(CV::Bool(false)),
+            };
+            let same = self.eq_in(cx, &has_a, &has_b)?;
+            let next = self.and(cx, alike, same)?;
+            let past = self.not(cx, next.clone())?;
+            for (i, has, ok, first) in [
+                (ia, has_a, &mut ok_a, &mut first_a),
+                (ib, has_b, &mut ok_b, &mut first_b),
+            ] {
+                if let Some(i) = i {
+                    let here = self.and(cx, has.clone(), past.clone())?;
+                    let here = self.and(cx, here, ok.clone())?;
+                    first.insert(i, here);
+                }
+                // every element this side holds so far is before the first difference
+                let lacks = self.not(cx, has)?;
+                let fine = self.or(cx, lacks, next.clone())?;
+                *ok = self.and(cx, ok.clone(), fine)?;
+            }
+            alike = next;
+        }
+        let mut err = V::C(CV::Bool(false));
+        for (is, js) in &stops {
+            let mut p = V::C(CV::Bool(false));
+            for i in is {
+                p = self.or(cx, p, first_a[i].clone())?;
+            }
+            let mut q = V::C(CV::Bool(false));
+            for j in js {
+                q = self.or(cx, q, first_b[j].clone())?;
+            }
+            let both = self.and(cx, p, q)?;
+            err = self.or(cx, err, both)?;
+        }
+        self.and(cx, size, err)
     }
 
     /// Whether a set holds any of the members `ix` of its universe: a constant set (`ws`
@@ -2514,7 +2650,7 @@ impl<'a> Gen<'a> {
         let same = self.eq_in(cx, &x.0, &sb)?;
         let (names, items) = self.shared_fields(cx, &same, &x, &fb)?;
         let names: Vec<&CV> = names.iter().collect();
-        let fields = match self.fields.sorted(&names) {
+        let fields = match self.order.members(&names) {
             Some(order) => self.members_in(cx, &items, &order)?,
             None => self.members_tri(cx, &items)?,
         };
@@ -5789,12 +5925,6 @@ impl<'a> Gen<'a> {
     /// so a small runtime argument is split into cases: the call is staged once per
     /// constant value the argument can take, and the results are selected between
     fn call_rec(&self, cx: &mut Cx, op: &Bind<'a>, n: &str, args: Vec<V>) -> R<V> {
-        let d = self.depth.get();
-        if d >= MAX_CALL_DEPTH {
-            return Err(format!(
-                "{n}: calls nest past {MAX_CALL_DEPTH}; RECURSIVE over a runtime value with too many cases does not unroll at generation time"
-            ));
-        }
         // a LET-bound operator's scope is the one before its own definition, so bind
         // it in for the calls its body makes to itself
         let op = match op {
@@ -5803,8 +5933,19 @@ impl<'a> Gen<'a> {
             }
             _ => op.clone(),
         };
+        self.nested(n, || self.call_split(cx, &op, args))
+    }
+
+    /// `f` one user operator call deeper, refused past `MAX_CALL_DEPTH` nested calls
+    pub(crate) fn nested<T>(&self, n: &str, f: impl FnOnce() -> R<T>) -> R<T> {
+        let d = self.depth.get();
+        if d >= MAX_CALL_DEPTH {
+            return Err(format!(
+                "{n}: calls nest past {MAX_CALL_DEPTH}; RECURSIVE over a runtime value with too many cases does not unroll at generation time"
+            ));
+        }
         self.depth.set(d + 1);
-        let r = self.call_split(cx, &op, args);
+        let r = f();
         self.depth.set(d);
         r
     }

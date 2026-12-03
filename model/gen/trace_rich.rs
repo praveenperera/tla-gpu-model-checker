@@ -52,8 +52,9 @@ pub const MASK_WORDS: usize = 1;
 pub const CHECK_DEADLOCK: bool = true;
 /// The state variables, in the order `trace::var` numbers them
 pub const VAR_NAMES: &[&str] = &["pc", "queue", "msgs", "info", "seen", "pair", "trail", "hist"];
-/// The TLC action each slot belongs to, the name a counterexample trace gives its step
-pub const SLOT_NAMES: &[&str] = &["Enqueue", "Enqueue", "Enqueue", "Send", "Send", "Send", "Send", "Send", "Send"];
+/// The TLC action each slot belongs to: the call with its constant arguments where TLC
+/// splits Next into one (`Send(p1,0)`), which a counterexample prints as its operator
+pub const SLOT_NAMES: &[&str] = &["Enqueue(p1)", "Enqueue(p2)", "Enqueue(p3)", "Send(p1,0)", "Send(p1,1)", "Send(p2,0)", "Send(p2,1)", "Send(p3,0)", "Send(p3,1)"];
 
 pub type State = [u64; W];
 
