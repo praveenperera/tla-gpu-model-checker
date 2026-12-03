@@ -7,6 +7,7 @@
 //! the `.stacktrace` sidecar next to the crashed copy
 
 use std::collections::BTreeMap;
+use std::ffi::OsStr;
 use std::fmt;
 use std::fs::{self, File};
 use std::path::{Path, PathBuf};
@@ -314,8 +315,8 @@ impl Mismatch {
     }
 }
 
-/// What TLC's code 150 says is constantly FALSE: the invariant or property it names, or, for
-/// "The spec is trivially false because FALSE is false.", an unnamed property
+/// What TLC's code 150 or 151 says is constantly FALSE: the invariant or property it names,
+/// or, for "The spec is trivially false because FALSE is false.", an unnamed property
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Rejected {
     Invariant(String),
@@ -323,6 +324,15 @@ pub enum Rejected {
 }
 
 impl Rejected {
+    /// The cfg line, or lines, this names
+    pub fn label(&self) -> String {
+        match self {
+            Self::Invariant(n) => format!("INVARIANT {n}"),
+            Self::Property(Some(n)) => format!("PROPERTY {n}"),
+            Self::Property(None) => "every PROPERTY".into(),
+        }
+    }
+
     /// The cfg without what TLC rejected; every PROPERTY line for an unnamed property
     pub fn remove_from(&self, cfg: &str) -> String {
         cfg.lines()
@@ -339,11 +349,14 @@ impl Rejected {
     }
 }
 
-/// Reads TLC's code 150 for a constantly FALSE invariant ("The invariant of Inv is equal to
-/// FALSE") or property ("The property of Prop is equal to FALSE", or "The spec is trivially
-/// false because FALSE is false." for one TLC reduces to FALSE)
+/// Reads TLC's code 150 or 151 for a constantly FALSE invariant ("The invariant of Inv is
+/// equal to FALSE") or property ("The property of Prop is equal to FALSE", or "The spec is
+/// trivially false because FALSE is false." for one TLC reduces to FALSE)
 fn rejects_false(tlc_says: &str) -> Option<Rejected> {
-    let what = tlc_says.strip_prefix("150 ")?;
+    // FuzzTLA's in-process TLC gives 150, and TLC's command line 151 for the same rejection
+    let what = tlc_says
+        .strip_prefix("150 ")
+        .or_else(|| tlc_says.strip_prefix("151 "))?;
     let named = |kind: &str| {
         what.strip_prefix(kind)?
             .strip_suffix(" is equal to FALSE")
@@ -842,11 +855,12 @@ pub fn report(tools: &Tools, corpus: &Path, out: &Path) -> Result<Summary> {
 /// FALSE invariant or property, without it, and classifies the pair as `fuzz report` would;
 /// writes `recheck.tsv` beside the report, whose `bugs/` holds the modules
 pub fn recheck(tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
-    // the TLC FuzzTLA ran in the campaign, not the checkout's, whose build may differ
-    let jar = tools.tlc_jar();
+    // the TLC FuzzTLA copied into the corpus and ran in the campaign, not the checkout's
+    let jar = corpus.join("tools/tla2tools.jar");
     if !jar.is_file() {
-        bail!("{} is missing; run `cargo xtask fuzz setup`", jar.display());
+        bail!("{} is missing", jar.display());
     }
+    let classpath = tools.tlc_classpath(&jar)?;
     // the campaign's own build, since target-fuzz may have been rebuilt from another commit
     let warpspec = super::bin_dir(corpus).join("warpspec");
     if !warpspec.is_file() {
@@ -884,9 +898,24 @@ pub fn recheck(tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
         let cfg = super::read(&bug.join("FuzzInput.cfg"))?;
         fs::copy(bug.join("FuzzInput.tla"), dir.join("FuzzInput.tla"))
             .wrap_err_with(|| format!("copy {}", bug.display()))?;
-        fs::write(dir.join("FuzzInput.cfg"), rejected.remove_from(&cfg))?;
-
-        let (tlc, version) = run_tlc(tools, &jar, &dir)?;
+        // TLC names one constantly FALSE invariant or property at a time, so another can
+        // surface once the first is gone; every one goes, as long as each is new
+        let mut removed = vec![rejected];
+        let mut checked = removed[0].remove_from(&cfg);
+        let (tlc, version) = loop {
+            fs::write(dir.join("FuzzInput.cfg"), &checked)?;
+            let (tlc, version) = run_tlc(tools, &classpath, &dir)?;
+            let next = (tlc.verdict == Verdict::Fail)
+                .then(|| rejects_false(&tlc.says()))
+                .flatten();
+            match next {
+                Some(next) if !removed.contains(&next) => {
+                    checked = next.remove_from(&checked);
+                    removed.push(next);
+                }
+                _ => break (tlc, version),
+            }
+        };
         let outcome = adapter::check(
             &opts,
             &dir.join("FuzzInput.cfg"),
@@ -916,11 +945,11 @@ pub fn recheck(tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
         rows.push(format!(
             "{short}\t{}\t{}\t{}\t{}\t{}\t{}\t{}\t{}",
             m.triage().label(),
-            match &rejected {
-                Rejected::Invariant(n) => format!("INVARIANT {n}"),
-                Rejected::Property(Some(n)) => format!("PROPERTY {n}"),
-                Rejected::Property(None) => "every PROPERTY".into(),
-            },
+            removed
+                .iter()
+                .map(Rejected::label)
+                .collect::<Vec<_>>()
+                .join(", "),
             tlc.verdict.label(),
             tlc.code.map_or("-".into(), |c| c.to_string()),
             outcome.to_string().replace(['\t', '\n'], " "),
@@ -936,10 +965,10 @@ pub fn recheck(tools: &Tools, corpus: &Path, out: &Path) -> Result<String> {
 
 /// TLC's command-line verdict on `dir`'s FuzzInput, read as FuzzTLA reads TLC's exit status,
 /// and the version line TLC printed
-fn run_tlc(tools: &Tools, jar: &Path, dir: &Path) -> Result<(StageRecord, Option<String>)> {
+fn run_tlc(tools: &Tools, classpath: &OsStr, dir: &Path) -> Result<(StageRecord, Option<String>)> {
     let mut cmd = Command::new(tools.jdk().join("bin/java"));
     cmd.arg("-cp")
-        .arg(jar)
+        .arg(classpath)
         .args(["tlc2.TLC", "-workers", "1", "-deadlock", "-metadir"])
         .arg(dir.join("meta"))
         .args(["-config", "FuzzInput.cfg", "FuzzInput.tla"])
@@ -1263,6 +1292,11 @@ mod tests {
         assert_eq!(
             says("150 The property of Prop is equal to FALSE").triage(),
             Triage::TlcRejectsFalseProperty
+        );
+        // TLC's command line, which recheck runs, rejects with 151
+        assert_eq!(
+            rejects_false("151 The property of Prop is equal to FALSE"),
+            Some(Rejected::Property(Some("Prop".into())))
         );
         // a warpspec pass against a FALSE invariant is wrong outright, so nothing to recheck
         let pass = Mismatch::Verdict {

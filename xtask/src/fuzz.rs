@@ -10,6 +10,7 @@ pub mod adapter;
 pub mod corpus;
 pub mod setup;
 
+use std::ffi::OsString;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -208,9 +209,26 @@ impl Tools {
         self.dir.join("src")
     }
 
-    /// The TLC FuzzTLA's build staged and its campaigns run
-    pub fn tlc_jar(&self) -> PathBuf {
-        self.source().join("target/tla2tools.jar")
+    /// Where `fuzz setup` keeps [`setup::TLC_DEPS`]
+    pub fn tlc_deps(&self) -> PathBuf {
+        self.dir.join("tlc-deps")
+    }
+
+    /// The classpath that runs `jar`, a tla2tools snapshot FuzzTLA staged, as TLC's command
+    /// line
+    pub fn tlc_classpath(&self, jar: &Path) -> Result<OsString> {
+        let mut paths = vec![jar.to_path_buf()];
+        for dep in &setup::TLC_DEPS {
+            let path = self.tlc_deps().join(dep.file);
+            if !path.is_file() {
+                bail!(
+                    "{} is missing; run `cargo xtask fuzz setup`",
+                    path.display()
+                );
+            }
+            paths.push(path);
+        }
+        Ok(std::env::join_paths(paths)?)
     }
 
     /// The tools directory, once `fuzz setup` has built FuzzTLA in it

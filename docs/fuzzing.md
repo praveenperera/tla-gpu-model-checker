@@ -98,11 +98,11 @@ Each `disagree` entry also gets a triage label:
 
 The report writes `summary.json` (counts, refusals by TLC's verdict, the commonest refusal messages, and the candidate bugs), `entries.tsv` (one row per entry with its class, triage, each checker's verdict, exit code and distinct count), and, for each candidate bug (every `disagree` entry and `fault`), the checked module and cfg under `bugs/<hash prefix>/`, a directory each run rebuilds. Apalache's verdict appears as a column for context only, because TLC and Apalache already differ on many generated modules (FuzzTLA's [conformance reports](https://github.com/tlaplus/model-checker-hardening/tree/main/conformance) list the known differences).
 
-`fuzz recheck` runs on the report's `bugs/`. It takes each `tlc_rejects_false_invariant` or `tlc_rejects_false_property` candidate and removes the rejected `INVARIANT` or `PROPERTY` line (every `PROPERTY` for "trivially false").
+`fuzz recheck` runs on the report's `bugs/`. It takes each `tlc_rejects_false_invariant` or `tlc_rejects_false_property` candidate and removes the rejected `INVARIANT` or `PROPERTY` line (every `PROPERTY` for "trivially false"). TLC names one constantly FALSE invariant or property at a time, with code 150 in FuzzTLA and 151 on its command line. So while TLC rejects another one, recheck removes that line too and runs TLC again. The `removed` column of `recheck.tsv` lists every line it took out.
 
 It then runs both checkers again:
 
-- TLC is the build FuzzTLA ran in the campaign (`<tools>/src/target/tla2tools.jar`, with `-deadlock`).
+- TLC is the build FuzzTLA copied into the corpus and ran in the campaign (`<corpus>/tools/tla2tools.jar`, with `-deadlock`). That snapshot bundles neither mailapi, which TLC's command line loads at startup, nor Gson, so `fuzz setup` fetches both from Maven Central with pinned digests into `<tools>/tlc-deps/`.
 - The adapter runs the warpspec build `fuzz init` pinned in `<corpus>-bin/`.
 
 It classifies the pair as `fuzz report` would and writes `recheck.tsv`, with TLC's version line in each row. TLC's command line exits 255 on some evaluation errors that FuzzTLA's in-process TLC reports as 75, so those rechecks come out `tlc_inconclusive`.

@@ -1,5 +1,6 @@
 //! `cargo xtask fuzz setup`: the pinned JDK, Maven and FuzzTLA, each downloaded into its own
-//! directory, checked against its published digest, and FuzzTLA built with Maven
+//! directory, checked against its published digest, and FuzzTLA built with Maven; also the
+//! two JARs TLC's command line needs beside the TLC FuzzTLA builds against
 
 use std::fs;
 use std::path::Path;
@@ -43,6 +44,29 @@ const MAVEN: Archive = Archive {
     marker: "bin/mvn",
 };
 
+/// A JAR from Maven Central, with the SHA-256 of the file whose SHA-1 Central lists
+pub struct Jar {
+    pub file: &'static str,
+    url: &'static str,
+    sha256: &'static str,
+}
+
+/// What TLC's command line needs on the classpath beside the tla2tools snapshot FuzzTLA
+/// builds against, which bundles neither: its POM lists mailapi, which `tlc2.TLC` loads at
+/// startup, and it uses Gson without listing it (FuzzTLA pins 2.14.0 for that reason)
+pub const TLC_DEPS: [Jar; 2] = [
+    Jar {
+        file: "mailapi-1.6.8.jar",
+        url: "https://repo1.maven.org/maven2/com/sun/mail/mailapi/1.6.8/mailapi-1.6.8.jar",
+        sha256: "7e48062979926440efc304514035bff83199d9fbb34470fbc6355f0827755914",
+    },
+    Jar {
+        file: "gson-2.14.0.jar",
+        url: "https://repo1.maven.org/maven2/com/google/code/gson/gson/2.14.0/gson-2.14.0.jar",
+        sha256: "2cbd119bf1961c28788310963dc80ba65f58cdeec1dd139c8bdb1240faa2c36f",
+    },
+];
+
 /// Installs whatever `dir` lacks and builds FuzzTLA at [`FUZZTLA_REV`]
 pub fn setup(dir: &Path) -> Result<()> {
     let tools = Tools {
@@ -51,6 +75,9 @@ pub fn setup(dir: &Path) -> Result<()> {
     fs::create_dir_all(dir)?;
     for archive in [&JDK, &MAVEN] {
         install(dir, archive)?;
+    }
+    for jar in &TLC_DEPS {
+        fetch(&tools.tlc_deps(), jar)?;
     }
 
     let src = tools.source();
@@ -90,6 +117,35 @@ pub fn setup(dir: &Path) -> Result<()> {
     util::run_checked(&mut mvn)?;
     Tools::installed(dir.to_path_buf())?;
     util::say(&format!("FuzzTLA {FUZZTLA_REV} built in {}", src.display()));
+    Ok(())
+}
+
+/// Downloads `jar` into `dir` unless it is there, checking its digest before it takes the
+/// file's name
+fn fetch(dir: &Path, jar: &Jar) -> Result<()> {
+    let target = dir.join(jar.file);
+    if target.is_file() {
+        return Ok(());
+    }
+    fs::create_dir_all(dir)?;
+    let partial = dir.join(format!("{}.part", jar.file));
+    util::run_checked(
+        Command::new("curl")
+            .args(["-fsSL", "-o"])
+            .arg(&partial)
+            .arg(jar.url),
+    )?;
+    let sum = util::capture_now(Command::new("sha256sum").arg(&partial))?;
+    let got = sum.stdout.split_whitespace().next().unwrap_or_default();
+    if got != jar.sha256 {
+        fs::remove_file(&partial)?;
+        bail!(
+            "{} digest {got} differs from the pinned {}",
+            jar.url,
+            jar.sha256
+        );
+    }
+    fs::rename(&partial, &target)?;
     Ok(())
 }
 
