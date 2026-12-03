@@ -97,9 +97,8 @@ pub fn lower_model(src: &str, name: &str, dialect: Dialect) -> Result<Lowered, B
         ir::Liveness::Off => (None, None),
         _ if !has_pass => unsupported(LiveOff::Backend),
         ir::Liveness::Unsupported(why) => unsupported(LiveOff::Atoms(why.clone())),
-        // the CPU pass checks a SYMMETRY model's initial and `[][A]_v` PROPERTIES (the
-        // generator refuses temporal ones) over the reduced graph; the Metal recording keeps
-        // every state
+        // the CPU pass checks a SYMMETRY model's PROPERTIES over the reduced graph, as TLC
+        // does; the Metal recording keeps every state
         ir::Liveness::Lowered(_) if module.meta.symmetry => unsupported(LiveOff::Symmetry),
         // the tables serialize as the host reads them
         ir::Liveness::Lowered(l) => {
