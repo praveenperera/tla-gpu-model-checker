@@ -4323,20 +4323,42 @@ impl<'a> Gen<'a> {
         if let Some(r) = self.subst.get(n)
             && r != n
         {
-            // TLC evaluates the substituted definition's body at each use, so where it draws,
-            // each use in an ASSUME draws afresh; outside one it is refused. Its own value
-            // comes first, which says whether it draws
+            // TLC evaluates the substituted definition's body at each use, against the other
+            // definitions' values. Its own value comes first, which says whether it draws
             let v = self.ident(cx, &None, r)?;
-            if self.builtins.drew(r)
-                && self.builtins.in_assume()
-                && let Some(d) = self.defs.get(r.as_str()).filter(|d| d.params.is_empty())
-            {
-                let name = self.builtins.fresh_name(n, r);
-                self.builtins
-                    .enter(crate::const_eval::FrameKind::Def, &name);
-                let v = self.ev(cx, &None, &d.body);
-                self.builtins.leave(true, &name)?;
-                return v;
+            if let Some(d) = self.defs.get(r.as_str()).filter(|d| d.params.is_empty()) {
+                // a body that draws draws afresh at each use in an ASSUME, and is refused
+                // outside one
+                if self.builtins.drew(r) && self.builtins.in_assume() {
+                    let name = self.builtins.fresh_name(n, r);
+                    let was = self.builtins.redraw(false);
+                    self.builtins
+                        .enter(crate::const_eval::FrameKind::Def, &name);
+                    let v = self.ev(cx, &None, &d.body);
+                    self.builtins.redraw(was);
+                    self.builtins.leave(true, &name)?;
+                    return v;
+                }
+                // one that only reads drawn values has their value at every use, while the
+                // definition's own value drew apart from them
+                if !self.builtins.drew(r) && self.builtins.draws_via(r) {
+                    let key = format!("{n} <- {r}");
+                    if let Some(c) = self.memo.borrow().get(&key) {
+                        return Ok(V::C(c.clone()));
+                    }
+                    let was = self.builtins.redraw(false);
+                    self.builtins.enter(crate::const_eval::FrameKind::Def, &key);
+                    let v = self.ev(cx, &None, &d.body);
+                    self.builtins.redraw(was);
+                    let constant = matches!(v, Ok(V::C(_)));
+                    let left = self.builtins.leave(constant, &key)?;
+                    if let Ok(V::C(c)) = &v
+                        && left.memoize
+                    {
+                        self.memo.borrow_mut().insert(key, c.clone());
+                    }
+                    return v;
+                }
             }
             self.builtins.substituted(n, r)?;
             return Ok(v);
@@ -4350,16 +4372,16 @@ impl<'a> Gen<'a> {
             }
             // TLC computes a definition the cfg substitutes for a constant apart from the
             // others, so what the ones it reads drew is drawn again for it rather than lent
-            if self.builtins.redrawing() && self.builtins.drew(n) {
+            if self.builtins.redrawing() && (self.builtins.drew(n) || self.builtins.draws_via(n)) {
                 let name = self.builtins.redraw_name(n);
                 self.builtins
                     .enter(crate::const_eval::FrameKind::Def, &name);
                 let v = self.ev(cx, &None, &d.body);
                 self.builtins.leave(matches!(v, Ok(V::C(_))), &name)?;
-                self.builtins.adopt_draw(&name);
                 return v;
             }
             if let Some(c) = self.memo.borrow().get(n) {
+                self.builtins.read_def(n);
                 return Ok(V::C(c.clone()));
             }
             let before = self.state_reads.get();

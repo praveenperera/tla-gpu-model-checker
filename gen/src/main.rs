@@ -3499,6 +3499,30 @@ mod tests {
         .expect_err("R draws apart from Q");
         assert_eq!(format!("{err}"), "ASSUME 2 is false");
 
+        // the same two hops away, where TLC printed <<380, 877, 380, 380>> for <<C, R, P, Q>>,
+        // and C read for each state is Q's value, which TLC checks as one state
+        let hops = "EXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nQ == RandomElement(1 .. 128)\nP == Q\nR == P\nASSUME C = C /\\ C = P /\\ C = Q";
+        let cfg = format!("CONSTANT C <- R\n{behavior}");
+        let err = compile_main(
+            "drawhops",
+            &[(
+                "Main",
+                &format!("{hops}\nASSUME C = R\nInit == x = 0\nNext == x' = x\nInv == TRUE"),
+            )],
+            &cfg,
+        )
+        .expect_err("R draws apart from P and Q");
+        assert_eq!(format!("{err}"), "ASSUME 2 is false");
+        compile_main(
+            "drawstate",
+            &[(
+                "Main",
+                &format!("{hops}\nInit == x = C\nNext == x' = C\nInv == x = Q"),
+            )],
+            &cfg,
+        )
+        .expect("C is Q's value in every state");
+
         // a constant read before a constant write to the same file reads what was there
         let file = at("old.json");
         std::fs::write(&file, "[1]").unwrap();

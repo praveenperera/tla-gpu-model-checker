@@ -196,18 +196,7 @@ fn run(
     if let Some(r) = &flags.io_replay {
         cmd.arg("--io-replay").arg(r);
     }
-    // IOEnv reports the environment warpspec was given, not the quieter one set above
-    for k in ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"] {
-        cmd.arg("--ioenv").arg(match std::env::var_os(k) {
-            Some(v) => format!("{k}={}", v.to_string_lossy()),
-            None => k.to_string(),
-        });
-    }
-    // TLC resolves the file names its IOUtils, Json and CSV operators take against its working
-    // directory, which for a check is the one warpspec runs in, not the spec's
-    if let Ok(cwd) = std::env::current_dir() {
-        cmd.arg("--io-dir").arg(cwd);
-    }
+    java_io_args(&mut cmd);
     if let Some(g) = gpu {
         cmd.arg("--gpu-eligibility").arg(g);
     }
@@ -301,6 +290,24 @@ fn run(
     })
 }
 
+/// Gives the generator what TLC's Java operators read: the caller's environment and working
+/// directory
+fn java_io_args(cmd: &mut Command) {
+    // IOEnv reports the environment warpspec was given, not the quieter one the generator
+    // runs with
+    for k in ["RUST_BACKTRACE", "RUST_LIB_BACKTRACE"] {
+        cmd.arg("--ioenv").arg(match std::env::var_os(k) {
+            Some(v) => format!("{k}={}", v.to_string_lossy()),
+            None => k.to_string(),
+        });
+    }
+    // TLC resolves the file names its IOUtils, Json and CSV operators take against its working
+    // directory, which for a check is the one warpspec runs in, not the spec's
+    if let Ok(cwd) = std::env::current_dir() {
+        cmd.arg("--io-dir").arg(cwd);
+    }
+}
+
 /// Prints the trace states in `input` through the cfg's ALIAS into `out`
 /// (`tla-gpu-gen --eval-alias`), or says why it could not
 pub fn eval_alias(
@@ -321,6 +328,8 @@ pub fn eval_alias(
         .current_dir(spec_dir(spec))
         .env("RUST_BACKTRACE", "0")
         .env("RUST_LIB_BACKTRACE", "0");
+    // an ALIAS reads files and the environment as the generation that checked the model did
+    java_io_args(&mut cmd);
     for lib in lib_dirs(flags, bundled) {
         cmd.arg("--lib").arg(lib);
     }

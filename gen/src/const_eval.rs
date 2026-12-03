@@ -74,6 +74,9 @@ struct Frame {
     /// Whether the frame read or wrote something TLC computes per evaluation (a search count
     /// or a register), so its value must not be memoized for the whole model
     volatile: bool,
+    /// The operator behind a value read inside the frame that a definition drew once, which
+    /// a definition the cfg substitutes for a constant draws again for itself
+    via: Option<&'static str>,
 }
 
 /// What a frame left behind, which the caller turns into a memo decision
@@ -192,6 +195,9 @@ pub struct Builtins {
     /// Whether definitions are being evaluated again rather than read from their values, as
     /// TLC computes a definition the cfg substitutes for a constant
     redrawing: Cell<bool>,
+    /// Memoized definitions that read a value another definition drew, with the operator
+    /// that drew it
+    via: RefCell<BTreeMap<String, &'static str>>,
 }
 
 /// The TLC module's operators, evaluated natively unless a definition of the same name
@@ -233,6 +239,7 @@ impl Builtins {
             prints: Vec::new(),
             writes: Vec::new(),
             volatile: false,
+            via: None,
         });
     }
 
@@ -264,16 +271,29 @@ impl Builtins {
         {
             self.drawn.borrow_mut().insert(name.to_string(), op);
         }
+        if let Some(op) = f.via
+            && settled
+            && f.kind == FrameKind::Def
+        {
+            self.via.borrow_mut().insert(name.to_string(), op);
+        }
         match frames.last_mut() {
             // an enclosing frame settles or drops these with its own value
             Some(up) if !settled => {
                 up.volatile |= f.volatile;
                 up.drawn = up.drawn.or(f.drawn);
+                up.via = up.via.or(f.via);
                 up.prints.extend(f.prints);
                 up.writes.extend(f.writes);
             }
             Some(up) => {
                 up.volatile |= f.volatile;
+                // a settled definition's draw is a value drawn once that the enclosing frame
+                // reads
+                up.via = up
+                    .via
+                    .or(f.via)
+                    .or(f.drawn.filter(|_| f.kind == FrameKind::Def));
                 up.prints.extend(f.prints);
                 up.writes.extend(f.writes);
             }
@@ -383,12 +403,20 @@ impl Builtins {
         format!("{def} #{k}")
     }
 
-    /// Carries a draw made by the settled frame `name` to the frame enclosing it, whose value
-    /// then depends on it too
-    pub fn adopt_draw(&self, name: &str) {
-        let op = self.drawn.borrow().get(name).copied();
-        if let Some(op) = op {
-            self.mark_drawn(op);
+    /// Whether `def`'s value read a value another definition drew, so it changes when that
+    /// definition draws again
+    pub fn draws_via(&self, def: &str) -> bool {
+        self.via.borrow().contains_key(def)
+    }
+
+    /// Notes that the innermost frame read the memoized value of `def`, which may have come
+    /// from a draw
+    pub fn read_def(&self, def: &str) {
+        let op = (self.drawn.borrow().get(def).copied()).or(self.via.borrow().get(def).copied());
+        if let Some(op) = op
+            && let Some(f) = self.frames.borrow_mut().last_mut()
+        {
+            f.via = f.via.or(Some(op));
         }
     }
 
