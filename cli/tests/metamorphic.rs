@@ -395,10 +395,14 @@ fn grid_counts_agree_with_threads_inserting_at_once() {
     let all = Mode::all(197_136);
     let deep = stress().deep;
     // the 16-bucket spill modes are slow on 197,136 states at many threads, so the fast
-    // matrix spills at one width and budget
+    // matrix spills at one width and budget; deep runs every mode at every width
     let (fast, spill): (Vec<Mode>, Vec<Mode>) =
         all.iter().partition(|m| !matches!(m, Mode::Spill(_)));
-    let widths: &[Option<u32>] = if deep { WIDTHS } else { &[Some(8), Some(32)] };
+    let (widths, spill_widths): (&[Option<u32>], &[Option<u32>]) = if deep {
+        (WIDTHS, WIDTHS)
+    } else {
+        (&[Some(8), Some(32)], &[Some(8)])
+    };
     agree(
         GRID,
         "cli/tests/specs/Grid.cfg",
@@ -411,7 +415,7 @@ fn grid_counts_agree_with_threads_inserting_at_once() {
     agree(
         GRID,
         "cli/tests/specs/Grid.cfg",
-        &[Some(8)],
+        spill_widths,
         &spill,
         want,
         no_trace,
