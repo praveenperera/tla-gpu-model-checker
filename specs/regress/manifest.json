@@ -1968,6 +1968,57 @@
           "stateDepth": 1
         }
       ]
+    },
+    {
+      "path": "specs/regress/SetSymbolOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetSymbolOrder.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetSymbolOrderStop.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetSymbolOrderStop.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetSortStop.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetSortStop.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetSortSizes.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetSortSizes.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetSortModel.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetSortModel.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
     }
   ]
 }

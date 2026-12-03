@@ -553,7 +553,8 @@ impl<'a> Gen<'a> {
                         b.act.enter(&format!("{n}({})", argl.join(",")));
                     }
                     b.label.push(format!("{n}({})", argl.join(", ")));
-                    self.enumerate_in(body, &e2, b)
+                    // a recursive operator's actions unroll only as deep as staging would
+                    self.nested(n, || self.enumerate_in(body, &e2, b))
                 }
                 None => self.guard_expr(br, env, e).map(|b| b.into_iter().collect()),
             },
@@ -570,7 +571,7 @@ impl<'a> Gen<'a> {
                         let mut b = br;
                         b.label.push(n.clone());
                         b.act.enter(n);
-                        return self.enumerate(&d.body, &None, b);
+                        return self.nested(n, || self.enumerate(&d.body, &None, b));
                     }
                 }
                 self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
@@ -1104,7 +1105,9 @@ impl<'a> Gen<'a> {
                 if lookup(env, n).is_none() && !self.is_var(n) && !self.consts.contains_key(n) =>
             {
                 match self.defs.get(n.as_str()) {
-                    Some(d) if d.params.is_empty() => self.conjuncts(&d.body, &None, out),
+                    Some(d) if d.params.is_empty() => {
+                        self.nested(n, || self.conjuncts(&d.body, &None, out))
+                    }
                     _ => {
                         out.push((e, env.clone()));
                         Ok(())

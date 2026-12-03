@@ -569,12 +569,11 @@ impl Ty {
                 if let Some(slack) = slack
                     && stored.iter().any(|v| v.as_int().is_ok_and(|x| x < m))
                 {
-                    // Next steps below it too: `slack` bits each side of it, past the
-                    // greatest initial value as `fit_init` would place an open bound
+                    // Next steps below it too: `2^slack - 1` values of room past Init's
+                    // values on each side
                     let span = (1i64 << slack) - 1;
                     let top = ints().max().unwrap().max(m);
-                    let hi = if top > m + span { top + span } else { m + span };
-                    Ty::Int { lo: Some(m - span), hi: Some(hi), lo_e: Edge::Slack, hi_e: Edge::Slack }
+                    Ty::Int { lo: Some(m - span), hi: Some(top + span), lo_e: Edge::Slack, hi_e: Edge::Slack }
                 } else {
                     let e = Edge::Inferred { leaf: path.into(), reopen: slack.is_some() };
                     Ty::Int { lo: Some(m), hi: None, lo_e: e.clone(), hi_e: e }

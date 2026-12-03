@@ -1,5 +1,6 @@
 //! The order TLC interns a spec's names in (`tlc_interned_names`), which is the order it sorts
-//! strings in, as `PrintT` of a set of strings shows
+//! strings in, as `PrintT` of a set of strings shows: a probe of every name a spec interns,
+//! operator symbols and the standard modules' tokens included, gave this order exactly
 
 use std::path::PathBuf;
 
@@ -28,7 +29,7 @@ fn rank(names: &[String], name: &str) -> usize {
 }
 
 #[test]
-fn identifiers_in_parse_order_then_strings_in_analysis_order() {
+fn tokens_in_parse_order_then_strings_in_analysis_order() {
     let root = spec(
         "order",
         &[
@@ -57,6 +58,25 @@ fn identifiers_in_parse_order_then_strings_in_analysis_order() {
     assert!(at("parentString") < at("rootString"));
     // a comment's words are never read
     assert!(!names.iter().any(|n| n == "commentName"));
+    // SANY's built-in operators come before its parser's operator symbols, which come in its
+    // table's order, "-" before "+", and before any spec
+    assert!(at("TRUE") < at("="));
+    assert!(at("\\in") < at("["));
+    assert!(at("-") < at("+"));
+    assert!(at("\\propto") < at("\\cup"));
+    assert!(at("\\cup") < at("Root"));
+    // every token of a file is read alike: numbers, punctuation and a module's closing line,
+    // but the begin line's `MODULE` only as part of its token
+    let nums = spec("tokens", &[("Tokens", "a == <<1, 2>>\nb == 0")]);
+    let names = tlc_interned_names(&nums, &Library::new(Vec::new()));
+    let at = |n: &str| rank(&names, n);
+    assert!(at("Tokens") < at("a"));
+    assert!(at("a") < at("<<"));
+    assert!(at("<<") < at("1"));
+    assert!(at("1") < at(">>"));
+    assert!(at("b") < at("0"));
+    assert!(at("0") < at("===="));
+    assert!(!names.iter().any(|n| n == "MODULE"));
     // a string value that is also an identifier keeps the identifier's place
     let both = spec("both", &[("Both", "x == \"late\"\nlate == 0")]);
     let names = tlc_interned_names(&both, &Library::new(Vec::new()));

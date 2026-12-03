@@ -2805,6 +2805,35 @@ mod tests {
         files: &[(&str, &str)],
         cfg: &str,
     ) -> color_eyre::Result<(crate::Model, Report)> {
+        in_spec_dir(case, files, cfg, &[], |args| {
+            compile(
+                args,
+                &BTreeMap::new(),
+                &BTreeMap::new(),
+                &mut BTreeSet::new(),
+            )
+        })
+    }
+
+    /// The spec generated with these generator flags, every round as the binary runs them
+    fn generate_with(
+        case: &str,
+        files: &[(&str, &str)],
+        cfg: &str,
+        flags: &[&str],
+    ) -> color_eyre::Result<(crate::Model, Report)> {
+        in_spec_dir(case, files, cfg, flags, generate)
+    }
+
+    /// `f` on the arguments for the spec of `files` and `cfg` with these flags, written into a
+    /// fresh directory that is removed afterwards
+    fn in_spec_dir<T>(
+        case: &str,
+        files: &[(&str, &str)],
+        cfg: &str,
+        flags: &[&str],
+        f: impl FnOnce(&Args) -> T,
+    ) -> T {
         // tests run in parallel and may reuse a case name, so each call gets its own directory
         static NEXT: AtomicUsize = AtomicUsize::new(0);
         let n = NEXT.fetch_add(1, Ordering::Relaxed);
@@ -2816,18 +2845,17 @@ mod tests {
             std::fs::write(dir.join(format!("{name}.tla")), src).unwrap();
         }
         std::fs::write(dir.join("Main.cfg"), cfg).unwrap();
-        let args = Args::parse_from([
-            "tla-gpu-gen",
-            dir.join("Main.tla").to_str().unwrap(),
-            dir.join("Main.cfg").to_str().unwrap(),
-            dir.join("out.rs").to_str().unwrap(),
-        ]);
-        let r = compile(
-            &args,
-            &BTreeMap::new(),
-            &BTreeMap::new(),
-            &mut BTreeSet::new(),
+        let args = Args::parse_from(
+            [
+                "tla-gpu-gen",
+                dir.join("Main.tla").to_str().unwrap(),
+                dir.join("Main.cfg").to_str().unwrap(),
+                dir.join("out.rs").to_str().unwrap(),
+            ]
+            .into_iter()
+            .chain(flags.iter().copied()),
         );
+        let r = f(&args);
         std::fs::remove_dir_all(&dir).unwrap();
         r
     }
@@ -4038,28 +4066,55 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         );
     }
 
+    /// An integer Next steps below its Init values gets the `2^N - 1` values of room an
+    /// explicit `--int-bits N` promises past those values on each side, above the greatest too
+    #[test]
+    fn int_bits_room_is_past_each_side_of_init() {
+        let body = "EXTENDS Integers\nVARIABLE x\nInit == x \\in {0, 1}\nNext == \\/ x = 0 /\\ x' = -1\n        \\/ x = 1 /\\ x' = 4\n        \\/ x \\in {-1, 4} /\\ UNCHANGED x";
+        let (_, report) = generate_with(
+            "introom",
+            &[("Main", body)],
+            "INIT Init\nNEXT Next\n",
+            &["--int-bits", "2"],
+        )
+        .unwrap();
+        assert!(
+            report.types.iter().any(|t| t == "x: -3..4"),
+            "{:?}",
+            report.types
+        );
+    }
+
     /// A recursive operator that never bottoms out is refused at the call depth limit, also in
     /// the conjuncts an invariant splits into, rather than overflowing the stack
     #[test]
     fn unbounded_recursion_is_refused() {
-        let err = std::thread::Builder::new()
-            .stack_size(crate::GEN_STACK)
-            .spawn(|| {
-                compile_main(
-                    "reclimit",
-                    &[(
-                        "Main",
-                        "EXTENDS Integers\nVARIABLE x\nRECURSIVE R(_)\nR(n) == R(n + 1)\nInit == x = 0\nNext == UNCHANGED x\nInv == R(0)",
-                    )],
-                    "INIT Init\nNEXT Next\nINVARIANT Inv\n",
-                )
-                .expect_err("R never bottoms out")
-                .to_string()
-            })
-            .unwrap()
-            .join()
-            .unwrap();
-        assert!(err.contains("R: calls nest past 4096"), "{err}");
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let cases = [
+            // an invariant's conjuncts through a call
+            "RECURSIVE R(_)\nR(n) == R(n + 1)\nInit == x = 0\nNext == UNCHANGED x\nInv == R(0)",
+            // an invariant's conjuncts through a definition without parameters
+            "RECURSIVE R\nR == R\nInit == x = 0\nNext == UNCHANGED x\nInv == R",
+            // the actions Next splits into
+            "RECURSIVE R(_)\nR(n) == x' = x /\\ R(n)\nInit == x = 0\nNext == R(0)\nInv == TRUE",
+        ];
+        for body in cases {
+            let err = std::thread::Builder::new()
+                .stack_size(crate::GEN_STACK)
+                .spawn(move || {
+                    compile_main(
+                        "reclimit",
+                        &[("Main", &format!("EXTENDS Integers\nVARIABLE x\n{body}"))],
+                        cfg,
+                    )
+                    .expect_err("R never bottoms out")
+                    .to_string()
+                })
+                .unwrap()
+                .join()
+                .unwrap();
+            assert!(err.contains("R: calls nest past 4096"), "{body}: {err}");
+        }
     }
 
     /// Outputs that reach an input or each other through `..` are refused before anything is

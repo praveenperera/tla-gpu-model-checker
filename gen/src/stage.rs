@@ -1177,8 +1177,23 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
         _ => return (Stops::Depends, true),
     }
     match (a, b) {
-        (Sig::Set(xs), Sig::Set(ys)) if xs.len() != ys.len() => (Stops::Never, false),
-        (Sig::Set(xs), Sig::Set(ys)) => in_order(xs.iter().zip(ys), ord),
+        // TLC sorts both sets before it compares their sizes or elements
+        (Sig::Set(xs), Sig::Set(ys)) => {
+            let sorting = match (unsortable(xs, ord), unsortable(ys, ord)) {
+                (Stops::Always, _) | (_, Stops::Always) => return (Stops::Always, false),
+                (Stops::Depends, _) | (_, Stops::Depends) => Stops::Depends,
+                _ => Stops::Never,
+            };
+            let (s, eq) = if xs.len() != ys.len() {
+                (Stops::Never, false)
+            } else {
+                in_order(xs.iter().zip(ys), ord)
+            };
+            match (s, sorting) {
+                (Stops::Never, Stops::Depends) => (Stops::Depends, eq),
+                _ => (s, eq),
+            }
+        }
         (Sig::Fcn(g), Sig::Fcn(h)) => {
             let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
             if !keys.iter().copied().eq(h.iter().map(|(k, _)| k)) {
@@ -1208,6 +1223,33 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
         // values of one kind TLC compares by value
         _ => (Stops::Never, true),
     }
+}
+
+/// Whether TLC stops sorting a set whose elements have signatures `xs`: its sort compares
+/// each element with its neighbors in the result, so two elements of kinds it cannot compare
+/// always stop it, while two that stop it only on some values are taken as stopping it
+/// wherever they meet
+fn unsortable(xs: &[Sig], ord: &TlcOrder) -> Stops {
+    let mut out = Stops::Never;
+    for (i, x) in xs.iter().enumerate() {
+        for y in &xs[i + 1..] {
+            match sig_stops(x, y, ord).0 {
+                Stops::Always => return Stops::Always,
+                Stops::Depends => out = Stops::Depends,
+                Stops::Never => {}
+            }
+        }
+    }
+    out
+}
+
+/// Whether TLC stops sorting the set `xs`, which it does before comparing it with anything:
+/// whether two of its elements are ones it cannot compare (see `unsortable`)
+fn sort_stops(xs: &[CV], ord: &TlcOrder) -> bool {
+    let all = || xs.iter().enumerate();
+    stop_rows(all(), all(), xs, xs, ord)
+        .iter()
+        .any(|(is, js)| is.iter().any(|i| js.iter().any(|j| i != j)))
 }
 
 /// `sig_stops` for members TLC compares in order, stopping at the first that differs
@@ -1294,6 +1336,11 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
     }
     if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
         return set_eq(x, y);
+    }
+    if let (CV::Set(a), CV::Set(b)) = (x, y)
+        && (sort_stops(a, ord) || sort_stops(b, ord))
+    {
+        return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
     }
     let pairs = match (x, y) {
         (CV::Set(a), CV::Set(b)) if a.len() == b.len() => match (ord.sort(a), ord.sort(b)) {
@@ -2393,6 +2440,15 @@ impl<'a> Gen<'a> {
             .enumerate()
             .filter(|&(i, _)| may(&wb, i))
             .collect();
+        // TLC sorts both sets first, which stops on two elements one holds that it cannot
+        // compare, whatever the other holds
+        let mut sorting = V::C(CV::Bool(false));
+        for (p, w, all) in [(&pa, &wa, &xs), (&pb, &wb, &ys)] {
+            for (is, js) in stop_rows(p.iter().copied(), p.iter().copied(), all, all, &self.order) {
+                let two = self.two_held(cx, w, &is, &js)?;
+                sorting = self.or(cx, sorting, two)?;
+            }
+        }
         let stops = stop_rows(
             pa.iter().copied(),
             pb.iter().copied(),
@@ -2401,7 +2457,7 @@ impl<'a> Gen<'a> {
             &self.order,
         );
         if stops.is_empty() {
-            return Ok(V::C(CV::Bool(false)));
+            return Ok(sorting);
         }
         let (na, nb) = (self.card(cx, &a)?, self.card(cx, &b)?);
         let size = self.eq_in(cx, &na, &nb)?;
@@ -2422,7 +2478,8 @@ impl<'a> Gen<'a> {
                 let both = self.and(cx, p, q)?;
                 err = self.or(cx, err, both)?;
             }
-            return self.and(cx, size, err);
+            let err = self.and(cx, size, err)?;
+            return self.or(cx, sorting, err);
         };
         // per index on each side, whether it is that side's element of the first pair that
         // differs
@@ -2474,7 +2531,39 @@ impl<'a> Gen<'a> {
             let both = self.and(cx, p, q)?;
             err = self.or(cx, err, both)?;
         }
-        self.and(cx, size, err)
+        let err = self.and(cx, size, err)?;
+        self.or(cx, sorting, err)
+    }
+
+    /// Whether a set holds two distinct members, one of `is` and one of `js`, of its universe,
+    /// `ws` as for `any_in`
+    fn two_held(
+        &self,
+        cx: &mut Cx,
+        ws: &Option<Vec<(String, u64)>>,
+        is: &[usize],
+        js: &[usize],
+    ) -> R<V> {
+        let (i_only, j_only, both): (Vec<usize>, Vec<usize>, Vec<usize>) = (
+            is.iter().copied().filter(|i| !js.contains(i)).collect(),
+            js.iter().copied().filter(|j| !is.contains(j)).collect(),
+            is.iter().copied().filter(|i| js.contains(i)).collect(),
+        );
+        // a member only of `is` with any of `js`, or one of both with one only of `js`
+        let (p, q) = (self.any_in(cx, ws, &i_only), self.any_in(cx, ws, js));
+        let mut out = self.and(cx, p, q)?;
+        let (p, q) = (self.any_in(cx, ws, &both), self.any_in(cx, ws, &j_only));
+        let pq = self.and(cx, p, q)?;
+        out = self.or(cx, out, pq)?;
+        // or two members of both
+        let mut seen = V::C(CV::Bool(false));
+        for k in both {
+            let has = self.any_in(cx, ws, &[k]);
+            let pair = self.and(cx, seen.clone(), has.clone())?;
+            out = self.or(cx, out, pair)?;
+            seen = self.or(cx, seen, has)?;
+        }
+        Ok(out)
     }
 
     /// Whether a set holds any of the members `ix` of its universe: a constant set (`ws`
