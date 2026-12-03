@@ -247,10 +247,44 @@ impl Env {
 }
 
 /// `text` as a program and its arguments, or None when it is blank
+///
+/// A value naming an existing file is that program alone, so a path with spaces needs no
+/// quoting; otherwise words split on whitespace, and single or double quotes keep a word whole
 pub fn split_command(text: &std::ffi::OsStr) -> Option<Vec<OsString>> {
     let s = text.to_string_lossy();
-    let parts: Vec<OsString> = s.split_whitespace().map(OsString::from).collect();
-    (!parts.is_empty()).then_some(parts)
+    let s = s.trim();
+    if s.is_empty() {
+        return None;
+    }
+    if Path::new(s).is_file() {
+        return Some(vec![s.into()]);
+    }
+    let mut parts = Vec::new();
+    let mut word = String::new();
+    // a quoted empty word is still a word
+    let mut started = false;
+    let mut quote = None;
+    for c in s.chars() {
+        match quote {
+            Some(q) if c == q => quote = None,
+            Some(_) => word.push(c),
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                started = true;
+            }
+            None if c.is_whitespace() => {
+                if started || !word.is_empty() {
+                    parts.push(OsString::from(std::mem::take(&mut word)));
+                    started = false;
+                }
+            }
+            None => word.push(c),
+        }
+    }
+    if started || !word.is_empty() {
+        parts.push(word.into());
+    }
+    Some(parts)
 }
 
 /// No C compiler is usable: each candidate tried and why it was passed over, and how to get
@@ -460,13 +494,34 @@ impl Discovery<'_> {
 }
 
 /// Builds a one-function shared library with `cc`
+/// Builds a one-function shared library with `cc`, then loads it and calls the function, so
+/// a compiler that targets another architecture or writes something else is passed over
 fn probe(cc: &CCompiler, dir: &Path) -> Result<(), String> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    // the loader keeps a library open by path, so each probe gets a path of its own
+    static SEQ: AtomicU64 = AtomicU64::new(0);
     let src = dir.join("probe.c");
-    std::fs::write(&src, "int warpspec_probe(int x) { return x + 1; }\n")
-        .map_err(|e| format!("write {}: {e}", src.display()))?;
-    let out = dir.join(shared_library_name("probe"));
-    let _ = std::fs::remove_file(&out);
-    cc.compile_shared(&src, &[], &out)
+    std::fs::write(
+        &src,
+        "#if defined(_WIN32)\n__declspec(dllexport)\n#endif\nint warpspec_probe(int x) { return x + 1; }\n",
+    )
+    .map_err(|e| format!("write {}: {e}", src.display()))?;
+    let out = dir.join(shared_library_name(&format!(
+        "probe{}",
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    )));
+    cc.compile_shared(&src, &[], &out)?;
+    // SAFETY: the library is the probe just built, which has no initializers
+    let lib = unsafe { libloading::Library::new(&out) }
+        .map_err(|e| format!("built a library this machine cannot load: {e}"))?;
+    // SAFETY: the probe defines warpspec_probe with this signature
+    let f = unsafe { lib.get::<unsafe extern "C" fn(i32) -> i32>(b"warpspec_probe") }
+        .map_err(|e| format!("the library it built exports no warpspec_probe: {e}"))?;
+    // SAFETY: as above
+    match unsafe { f(41) } {
+        42 => Ok(()),
+        n => Err(format!("the library it built returned {n}, not 42")),
+    }
 }
 
 /// A directory under `<root>/tmp` removed when dropped
@@ -518,16 +573,14 @@ pub fn sha256_file(path: &Path) -> Result<String, String> {
 }
 
 /// Downloads `release`, checks its SHA-256 and unpacks it into `zig_dir(cache_root)`; the
-/// directory it installed into. A Zig already there is kept
+/// directory it installed into. A Zig already there is replaced, since discovery installs
+/// only when none is there or the one there failed its probe
 pub fn install_zig(
     release: &ZigRelease,
     cache_root: &Path,
     fetch: &dyn Fetch,
 ) -> Result<PathBuf, String> {
     let dest = zig_dir(cache_root);
-    if zig_exe(&dest).is_file() {
-        return Ok(dest);
-    }
     let toolchains = dest.parent().expect("zig_dir has a parent");
     std::fs::create_dir_all(toolchains)
         .map_err(|e| format!("create {}: {e}", toolchains.display()))?;
@@ -579,6 +632,10 @@ pub fn install_zig(
         ));
     }
 
+    if dest.exists() {
+        // the old copy leaves with the staging directory
+        let _ = std::fs::rename(&dest, staging.path().join("replaced"));
+    }
     match std::fs::rename(&top, &dest) {
         Ok(()) => Ok(dest),
         // another install finished first; its copy is the same release
@@ -636,22 +693,43 @@ mod tests {
         tempfile::tempdir().expect("a temporary directory")
     }
 
-    /// A stand-in compiler: a script that writes the file after `-o` and logs its name and
-    /// arguments to `log`, or fails when `works` is false
+    /// What a stand-in compiler does
     #[cfg(unix)]
-    fn fake_cc(dir: &Path, name: &str, works: bool, log: &Path) -> PathBuf {
+    #[derive(Clone, Copy)]
+    enum Fake {
+        /// Builds with this machine's `cc`
+        Works,
+        /// Exits with an error
+        Broken,
+        /// Succeeds but writes a file that is no library, as a cross compiler's output is
+        /// to this machine
+        Junk,
+    }
+
+    /// The machine's own `cc`, which a working stand-in hands its arguments to
+    #[cfg(unix)]
+    fn real_cc() -> PathBuf {
+        Env::from_process()
+            .which("cc")
+            .expect("the tests need a cc on PATH")
+    }
+
+    /// A stand-in compiler: a script that logs its name and arguments to `log` and then
+    /// does what `kind` says. Run as `zig cc`, it drops the `cc`
+    #[cfg(unix)]
+    fn fake_cc(dir: &Path, name: &str, kind: Fake, log: &Path) -> PathBuf {
         use std::os::unix::fs::PermissionsExt;
         let path = dir.join(name);
-        let body = if works {
-            format!(
-                "#!/bin/sh\necho \"{name} $*\" >> '{}'\nout=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=$2; fi\n  shift\ndone\nprintf lib > \"$out\"\n",
-                log.display()
-            )
-        } else {
-            format!(
-                "#!/bin/sh\necho \"{name} $*\" >> '{}'\necho broken >&2\nexit 1\n",
-                log.display()
-            )
+        let head = format!(
+            "#!/bin/sh\necho \"{name} $*\" >> '{}'\n[ \"$1\" = cc ] && shift\n",
+            log.display()
+        );
+        let body = match kind {
+            Fake::Works => format!("{head}exec '{}' \"$@\"\n", real_cc().display()),
+            Fake::Broken => format!("{head}echo broken >&2\nexit 1\n"),
+            Fake::Junk => format!(
+                "{head}out=\nwhile [ $# -gt 0 ]; do\n  if [ \"$1\" = -o ]; then out=$2; fi\n  shift\ndone\nprintf lib > \"$out\"\n"
+            ),
         };
         std::fs::write(&path, body).unwrap();
         std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
@@ -684,7 +762,7 @@ mod tests {
             .join("pack")
             .join(format!("zig-mock-test-{ZIG_VERSION}"));
         std::fs::create_dir_all(&top).unwrap();
-        fake_cc(&top, "zig", true, log);
+        fake_cc(&top, "zig", Fake::Works, log);
         let archive = dir.join("zig-mock.tar.gz");
         let st = Command::new("tar")
             .arg("-czf")
@@ -744,6 +822,25 @@ mod tests {
             Some(vec!["zig".into(), "cc".into()])
         );
         assert_eq!(split_command(" ".as_ref()), None);
+        assert_eq!(
+            split_command(r#""/opt/C Tools/clang" -w '' x"#.as_ref()),
+            Some(vec![
+                "/opt/C Tools/clang".into(),
+                "-w".into(),
+                "".into(),
+                "x".into()
+            ])
+        );
+
+        // an existing file is the program, spaces and all
+        let r = root();
+        let spaced = r.path().join("C Toolchain").join("clang");
+        std::fs::create_dir_all(spaced.parent().unwrap()).unwrap();
+        std::fs::write(&spaced, "").unwrap();
+        assert_eq!(
+            split_command(spaced.as_os_str()),
+            Some(vec![spaced.into_os_string()])
+        );
     }
 
     #[cfg(unix)]
@@ -764,9 +861,9 @@ mod tests {
         };
 
         // gcc on PATH, and a broken clang ahead of it, which is passed over
-        fake_cc(&a, "clang", false, &log);
-        let gcc = fake_cc(&b, "gcc", true, &log);
-        fake_cc(&b, "zig", true, &log);
+        fake_cc(&a, "clang", Fake::Broken, &log);
+        let gcc = fake_cc(&b, "gcc", Fake::Works, &log);
+        fake_cc(&b, "zig", Fake::Works, &log);
         let env = Env {
             path: vec![a.clone(), b.clone()],
             ..Env::default()
@@ -784,15 +881,15 @@ mod tests {
         );
 
         // the override wins over PATH, and a broken override fails without falling back
-        let over = fake_cc(&a, "mycc", true, &log);
+        let over = fake_cc(&a, "mycc", Fake::Works, &log);
         let env_over = Env {
-            cc_override: Some(vec![over.clone().into(), "--flag".into()]),
+            cc_override: Some(vec![over.clone().into(), "-w".into()]),
             ..env.clone()
         };
         let cc = find(&env_over, &mut ask).unwrap();
         assert_eq!(
             (cc.program, cc.lead, cc.origin),
-            (over, vec!["--flag".into()], Origin::Override)
+            (over, vec!["-w".into()], Origin::Override)
         );
         let broken = Env {
             cc_override: Some(vec![a.join("clang").into()]),
@@ -800,6 +897,15 @@ mod tests {
         };
         let err = find(&broken, &mut ask).unwrap_err();
         assert!(err.hint.contains("WARPSPEC_CC"), "{err}");
+
+        // a compiler whose output this machine cannot load, such as a cross compiler's, fails
+        // the probe even though it exits cleanly
+        let junk = Env {
+            cc_override: Some(vec![fake_cc(&a, "crosscc", Fake::Junk, &log).into()]),
+            ..env.clone()
+        };
+        let err = find(&junk, &mut ask).unwrap_err();
+        assert!(err.tried[0].1.contains("cannot load"), "{err}");
 
         // with no C compiler, zig on PATH runs as `zig cc`
         std::fs::remove_file(&gcc).unwrap();
@@ -813,7 +919,7 @@ mod tests {
         std::fs::remove_file(b.join("zig")).unwrap();
         let cached = zig_dir(r.path());
         std::fs::create_dir_all(&cached).unwrap();
-        fake_cc(&cached, "zig", true, &log);
+        fake_cc(&cached, "zig", Fake::Works, &log);
         let cc = find(&env, &mut ask).unwrap();
         assert_eq!(
             (cc.program, cc.origin),
@@ -913,6 +1019,26 @@ mod tests {
         .run()
         .unwrap();
         assert_eq!((cc.origin, fetch.calls.get()), (Origin::ZigCached, 1));
+
+        // a cached Zig that fails its probe is replaced by a verified download, not reused
+        let cached = zig_dir(r.path());
+        fake_cc(&cached, "zig", Fake::Broken, &log);
+        let cc = discovery_with(
+            &env,
+            r.path(),
+            Consent::Granted,
+            Some(&release),
+            &fetch,
+            &mut no,
+        )
+        .run()
+        .unwrap();
+        assert_eq!((cc.origin, fetch.calls.get()), (Origin::ZigInstalled, 2));
+        assert!(
+            !std::fs::read_to_string(cached.join("zig"))
+                .unwrap()
+                .contains("broken")
+        );
     }
 
     #[cfg(unix)]
@@ -949,9 +1075,12 @@ mod tests {
         assert_eq!(dir, zig_dir(r.path()));
         assert!(dir.join("zig").is_file());
         assert_eq!(std::fs::read_dir(&toolchains).unwrap().count(), 1);
-        // an installed release is reused, not downloaded again
+        // installing over a copy replaces it whole, leaving no staging or old copy behind
+        std::fs::write(dir.join("stale"), "").unwrap();
         install_zig(&release, r.path(), &fetch).unwrap();
-        assert_eq!(fetch.calls.get(), 3);
+        assert_eq!(fetch.calls.get(), 4);
+        assert!(dir.join("zig").is_file() && !dir.join("stale").exists());
+        assert_eq!(std::fs::read_dir(&toolchains).unwrap().count(), 1);
     }
 
     /// The C DieHard fixture, built with the compiler discovery picks on this machine, runs on

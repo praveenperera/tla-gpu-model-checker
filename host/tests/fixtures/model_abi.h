@@ -2,7 +2,8 @@
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
- * threads at once with the same `ctx`, and must not keep a pointer it is passed past the call
+ * threads at once with the same `ctx`, and must not keep a pointer it is passed past the call.
+ * The runner never calls back into the model from inside an emit callback
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -87,7 +88,6 @@ typedef struct {
 } ws_liveness_tables;
 
 typedef struct {
-    uint32_t abi_version;
     size_t words;
     ws_str name;
     bool check_deadlock;
@@ -118,6 +118,7 @@ typedef struct {
 } ws_value_visitor;
 
 typedef struct {
+    uint32_t abi_version; /* first in every version, so a runner reads it before the rest */
     const ws_model_meta *meta;
     void *ctx;
     uint32_t (*init)(void *ctx, ws_emit_state emit, void *user);
@@ -125,7 +126,7 @@ typedef struct {
     uint32_t (*traced_successors)(void *ctx, const uint64_t *state, ws_emit_traced emit, void *user);
     uint32_t (*invariants_hold)(void *ctx, const uint64_t *state);
     uint32_t (*decode_var)(void *ctx, const uint64_t *state, size_t var, const ws_value_visitor *v, void *user);
-    uint64_t (*fingerprint)(void *ctx, const uint64_t *state);                     /* optional */
+    uint64_t (*fingerprint)(void *ctx, const uint64_t *state);                     /* optional; never 0 */
     uint32_t (*canonicalize)(void *ctx, const uint64_t *state, uint64_t *out);     /* optional */
     uint32_t (*live_state)(void *ctx, const uint64_t *state, bool init, uint64_t *out);
     uint32_t (*live_step)(void *ctx, const uint64_t *s, const uint64_t *t, bool real, uint64_t *out);

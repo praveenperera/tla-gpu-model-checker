@@ -15,10 +15,18 @@
 //! the words past `words` zero; the model's callbacks see and write only its own `words`
 //!
 //! Every callback may be called from many threads at once with the same `ctx`, and must not
-//! keep a pointer the runner passes it past the call
+//! keep a pointer the runner passes it past the call. The runner never calls into the model
+//! from inside an `emit` callback: it buffers what `successors` and `traced_successors` emit
+//! and acts on it once they return, so a model may hold a lock across those calls
+//!
+//! A model that breaks the contract (an event kind the ABI lacks, a zero fingerprint, a
+//! nonzero status from `canonicalize` or `traced_successors`) stops the runner with a panic
+//! that names the library; it never unwinds through the model's frames
 
+use std::cell::Cell;
 use std::collections::{HashMap, HashSet};
 use std::ffi::c_void;
+use std::fmt::Display;
 use std::path::Path;
 use std::sync::atomic::{AtomicPtr, Ordering};
 use std::sync::{Mutex, OnceLock};
@@ -138,8 +146,6 @@ pub struct LivenessTables {
 #[repr(C)]
 #[derive(Clone, Copy)]
 pub struct ModelAbiMeta {
-    /// `ABI_VERSION` of the layout the model was built against
-    pub abi_version: u32,
     /// 64-bit words per state, 1 to `MAX_WORDS`
     pub words: usize,
     pub name: StrRef,
@@ -192,6 +198,9 @@ pub struct ValueVisitor {
 /// a nonzero status stops the run as an error of the model library
 #[repr(C)]
 pub struct ModelVTable {
+    /// `ABI_VERSION` of the layout the model was built against. It comes first in every
+    /// version, so the runner reads it before trusting the rest of the table
+    pub abi_version: u32,
     pub meta: *const ModelAbiMeta,
     /// Passed back to every callback
     pub ctx: *mut c_void,
@@ -208,8 +217,9 @@ pub struct ModelVTable {
     pub invariants_hold: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u32>,
     /// Decodes variable `var` of `state` into `visitor`
     pub decode_var: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, var: usize, visitor: *const ValueVisitor, user: *mut c_void) -> u32>,
-    /// Optional: the fingerprint of `state`, for a VIEW or a SYMMETRY. Without it the runner
-    /// hashes the words `canonicalize` writes, or the state's own words
+    /// Optional: the fingerprint of `state`, for a VIEW or a SYMMETRY; never 0, which the
+    /// fingerprint tables reserve for an empty slot. Without it the runner hashes the words
+    /// `canonicalize` writes, or the state's own words
     pub fingerprint: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
     /// Optional: writes the representative of `state`'s symmetry orbit (`words` words) to
     /// `out`, which the runner fingerprints in place of the state
@@ -282,6 +292,20 @@ fn current() -> &'static Loaded {
     unsafe { &*p }
 }
 
+/// The installed model, for a driver that runs it at width `W`. The callbacks read `words`
+/// words from the runner's `W`-word states, so a model wider than `W` (one installed after
+/// the driver chose its width) stops here, before any call into it
+fn model<const W: usize>() -> &'static Loaded {
+    let l = current();
+    assert!(l.words <= W, "model library {} has {}-word states, past the {W} words this driver runs", l.meta.name, l.words);
+    l
+}
+
+/// Stops the runner on a model that broke the ABI's contract
+fn fault(l: &Loaded, what: impl Display) -> ! {
+    panic!("model library {}: {what}", l.meta.name)
+}
+
 /// The width the drivers run a model of `words` words at
 pub fn width_for(words: usize) -> Option<usize> {
     WIDTHS.iter().copied().find(|&w| w >= words)
@@ -294,6 +318,8 @@ pub fn installed_width() -> usize {
 
 /// Opens the model library at `path`, checks it and installs it
 pub fn load(path: &Path) -> Result<()> {
+    // dlopen searches the library path for a name without a slash, not the working directory
+    let path = &std::path::absolute(path).wrap_err_with(|| format!("resolve {}", path.display()))?;
     // SAFETY: loading a library runs its initializers; the user asked for this library
     let lib = unsafe { libloading::Library::new(path) }.wrap_err_with(|| format!("load model library {}", path.display()))?;
     let vt = {
@@ -306,7 +332,9 @@ pub fn load(path: &Path) -> Result<()> {
     unsafe { install(vt, Some(lib)) }.wrap_err_with(|| format!("model library {}", path.display()))
 }
 
-/// Checks the table at `vt` and installs its model in place of any installed before
+/// Checks the table at `vt` and installs its model in place of any installed before. Every
+/// call into the model checks it fits the width its driver runs at, so a replacement never
+/// hands a callback a state shorter than the model reads
 ///
 /// # Safety
 /// `vt` must be null or point at a `ModelVTable` whose pointers, and the callbacks' behavior,
@@ -368,13 +396,18 @@ fn intern(s: &str) -> &'static str {
 /// # Safety
 /// As `install`
 unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>) -> Result<Loaded> {
-    ensure!(!vt.is_null() && vt.is_aligned(), "{ENTRY_SYMBOL} returned an invalid table pointer");
-    // SAFETY: the caller's contract
+    let version = vt.cast::<u32>();
+    ensure!(!version.is_null() && version.is_aligned(), "{ENTRY_SYMBOL} returned an invalid table pointer");
+    // SAFETY: every version's table starts with its version, so these 4 bytes are the table's
+    // whatever layout follows them
+    let version = unsafe { version.read() };
+    ensure!(version == ABI_VERSION, "built for model ABI version {version}, this runner reads version {ABI_VERSION}");
+    ensure!(vt.is_aligned(), "{ENTRY_SYMBOL} returned a misaligned table pointer");
+    // SAFETY: the caller's contract, now that the version names this layout
     let vt = unsafe { &*vt };
     ensure!(!vt.meta.is_null() && vt.meta.is_aligned(), "the table's metadata pointer is invalid");
     // SAFETY: the caller's contract
     let m = unsafe { *vt.meta };
-    ensure!(m.abi_version == ABI_VERSION, "built for model ABI version {}, this runner reads version {ABI_VERSION}", m.abi_version);
     ensure!((1..=MAX_WORDS).contains(&m.words), "a state of {} words; the runner takes 1 to {MAX_WORDS}", m.words);
     let required = |name: &str| eyre!("the table has no {name} callback");
     let init_fn: InitFn = vt.init.ok_or_else(|| required("init"))?;
@@ -522,50 +555,68 @@ fn hash_words(words: &[u64]) -> u64 {
     if h == 0 { 1 } else { h }
 }
 
-/// A `successors` call's sink, and the first event kind the ABI does not define
-struct SuccTramp<'a, K> {
-    sink: &'a mut K,
+/// What one `successors` or `traced_successors` call emitted: per event its kind (or slot),
+/// and `words` words for each event that carries a state
+#[derive(Default)]
+struct Events {
     words: usize,
-    bad: Option<u32>,
+    tags: Vec<u32>,
+    states: Vec<u64>,
+    /// The first emit that broke the contract
+    bad: Option<String>,
 }
 
-unsafe extern "C" fn succ_tramp<K: GenSink<[u64; W]>, const W: usize>(user: *mut c_void, kind: u32, state: *const u64) {
-    // SAFETY: `user` is the `SuccTramp` `successors` passed
-    let t = unsafe { &mut *user.cast::<SuccTramp<'_, K>>() };
+thread_local! {
+    /// Each search thread's event buffer, kept between calls so its allocation is reused
+    static SPARE: Cell<Option<Events>> = const { Cell::new(None) };
+}
+
+impl Events {
+    fn take(words: usize) -> Self {
+        let mut e = SPARE.take().unwrap_or_default();
+        e.words = words;
+        e
+    }
+
+    fn give_back(mut self) {
+        self.tags.clear();
+        self.states.clear();
+        self.bad = None;
+        SPARE.set(Some(self));
+    }
+
+    /// Records an event with the `words` words at `state`
+    ///
+    /// # Safety
+    /// A non-null `state` must point at `words` readable words
+    unsafe fn push(&mut self, tag: u32, state: *const u64, what: &str) {
+        if state.is_null() {
+            self.bad.get_or_insert_with(|| format!("{what} with a null state"));
+            return;
+        }
+        self.tags.push(tag);
+        // SAFETY: the caller's contract
+        self.states.extend_from_slice(unsafe { std::slice::from_raw_parts(state, self.words) });
+    }
+}
+
+// the emit callbacks only record, so no runner code (and no panic) runs inside the model's frames
+unsafe extern "C" fn successor_emit(user: *mut c_void, kind: u32, state: *const u64) {
+    // SAFETY: `user` is the `Events` `successors` passed
+    let e = unsafe { &mut *user.cast::<Events>() };
     match kind {
-        SUCC_KEPT if !state.is_null() => {
-            let mut s = [0u64; W];
-            // SAFETY: the ABI's emit contract
-            s[..t.words].copy_from_slice(unsafe { std::slice::from_raw_parts(state, t.words) });
-            t.sink.generated();
-            t.sink.emit(&s);
-        }
-        SUCC_CONSTRAINED => t.sink.generated(),
-        SUCC_OVERFLOW => {
-            t.sink.generated();
-            t.sink.overflow();
-        }
+        // SAFETY: the ABI's emit contract
+        SUCC_KEPT => unsafe { e.push(kind, state, "a kept successor") },
+        SUCC_CONSTRAINED | SUCC_OVERFLOW => e.tags.push(kind),
         k => {
-            t.bad.get_or_insert(k);
+            e.bad.get_or_insert_with(|| format!("successor event {k}, which the model ABI does not define"));
         }
     }
 }
 
-struct TracedTramp<'a, const W: usize> {
-    f: &'a mut dyn FnMut(u32, &[u64; W]),
-    words: usize,
-}
-
-unsafe extern "C" fn traced_tramp<const W: usize>(user: *mut c_void, slot: u32, state: *const u64) {
-    // SAFETY: `user` is the `TracedTramp` `traced_successors` passed
-    let t = unsafe { &mut *user.cast::<TracedTramp<'_, W>>() };
-    if state.is_null() {
-        return;
-    }
-    let mut s = [0u64; W];
-    // SAFETY: the ABI's emit contract
-    s[..t.words].copy_from_slice(unsafe { std::slice::from_raw_parts(state, t.words) });
-    (t.f)(slot, &s);
+unsafe extern "C" fn traced_emit(user: *mut c_void, slot: u32, state: *const u64) {
+    // SAFETY: `user` is the `Events` `traced_successors` passed, and the ABI's emit contract
+    unsafe { (*user.cast::<Events>()).push(slot, state, "a traced successor") };
 }
 
 /// Builds a `trace::Val` from a model's `ValueVisitor` calls, refusing a kind the ABI lacks
@@ -644,10 +695,9 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     }
 
     fn init() -> &'static [[u64; W]] {
-        let l = current();
+        let l = model::<W>();
         let mut padded = l.padded.lock().unwrap_or_else(|e| e.into_inner());
         let flat = *padded.entry(W).or_insert_with(|| {
-            assert!(l.words <= W, "a model of {} words runs at width {W}", l.words);
             let mut v = vec![0u64; l.init.len() / l.words * W];
             for (dst, src) in v.as_chunks_mut::<W>().0.iter_mut().zip(l.init.chunks_exact(l.words)) {
                 dst[..l.words].copy_from_slice(src);
@@ -663,35 +713,52 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     }
 
     fn successors<K: GenSink<[u64; W]>>(s: &[u64; W], _inline: bool, sink: &mut K) -> u32 {
-        let l = current();
-        let mut t = SuccTramp { sink, words: l.words, bad: None };
-        // SAFETY: the ABI's successors contract; `t` outlives the call
-        let n = unsafe { (l.successors)(l.ctx, s.as_ptr(), succ_tramp::<K, W>, (&raw mut t).cast()) };
-        if let Some(k) = t.bad {
-            panic!("model library {} emitted successor event {k}, which the model ABI does not define", l.meta.name);
+        let l = model::<W>();
+        let mut e = Events::take(l.words);
+        // SAFETY: the ABI's successors contract; `e` outlives the call
+        let n = unsafe { (l.successors)(l.ctx, s.as_ptr(), successor_emit, (&raw mut e).cast()) };
+        if let Some(why) = e.bad.take() {
+            fault(l, why);
         }
+        let mut t = [0u64; W];
+        let mut words = e.states.chunks_exact(l.words);
+        for &kind in &e.tags {
+            sink.generated();
+            match kind {
+                SUCC_KEPT => {
+                    t[..l.words].copy_from_slice(words.next().expect("a kept successor's words"));
+                    sink.emit(&t);
+                }
+                SUCC_OVERFLOW => sink.overflow(),
+                _ => {}
+            }
+        }
+        e.give_back();
         n
     }
 
     fn invariants_hold(s: &[u64; W]) -> u32 {
-        let l = current();
+        let l = model::<W>();
         // SAFETY: the ABI's invariants_hold contract
         unsafe { (l.invariants)(l.ctx, s.as_ptr()) }
     }
 
     fn fingerprint(s: &[u64; W]) -> u64 {
-        let l = current();
+        let l = model::<W>();
         match l.fingerprint {
-            // 0 marks an empty slot in the fingerprint tables
+            // SAFETY: the ABI's fingerprint contract
             Fingerprint::Model(f) => match unsafe { f(l.ctx, s.as_ptr()) } {
-                0 => 1,
+                // 0 marks an empty slot, and mapping it to another key would merge two states
+                0 => fault(l, "fingerprint returned 0, which the model ABI reserves"),
                 fp => fp,
             },
             Fingerprint::Canonical(c) => {
                 let mut out = [0u64; W];
                 // SAFETY: the ABI's canonicalize contract; `out` holds `words` words
                 let status = unsafe { c(l.ctx, s.as_ptr(), out.as_mut_ptr()) };
-                assert_eq!(status, 0, "model library {} failed to canonicalize a state", l.meta.name);
+                if status != 0 {
+                    fault(l, format_args!("canonicalize failed with status {status}"));
+                }
                 hash_words(&out[..l.words])
             }
             Fingerprint::Words => hash_words(&s[..l.words]),
@@ -703,7 +770,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     }
 
     fn live_state(s: &[u64; W], init: bool, out: &mut [u64]) -> u32 {
-        let l = current();
+        let l = model::<W>();
         let f = l.live.expect("the liveness pass runs only on a model with liveness tables");
         assert!(out.len() * 64 >= l.meta.live.state_atoms, "state atom buffer too short");
         // SAFETY: the ABI's live_state contract; `out` holds every state atom's bit
@@ -711,7 +778,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     }
 
     fn live_step(s: &[u64; W], t: &[u64; W], real: bool, out: &mut [u64]) -> u32 {
-        let l = current();
+        let l = model::<W>();
         let f = l.live.expect("the liveness pass runs only on a model with liveness tables");
         assert!(out.len() * 64 >= l.meta.live.step_atoms, "step atom buffer too short");
         // SAFETY: the ABI's live_step contract; `out` holds every step atom's bit
@@ -719,7 +786,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     }
 
     fn decode_var(s: &[u64; W], i: usize) -> Result<trace::Val> {
-        let l = current();
+        let l = model::<W>();
         let mut t = DecodeTramp { b: trace::Builder::default(), bad: None };
         // SAFETY: the ABI's decode_var contract; `t` outlives the call
         let status = unsafe { (l.decode)(l.ctx, s.as_ptr(), i, &VISITOR, (&raw mut t).cast()) };
@@ -754,11 +821,25 @@ impl<const W: usize> Spec for DynamicSpec<W> {
     }
 
     fn traced_successors(s: &[u64; W], f: &mut dyn FnMut(u32, &[u64; W])) {
-        let l = current();
-        let mut t = TracedTramp::<W> { f, words: l.words };
-        // SAFETY: the ABI's traced_successors contract; `t` outlives the call
-        let status = unsafe { (l.traced)(l.ctx, s.as_ptr(), traced_tramp::<W>, (&raw mut t).cast()) };
-        assert_eq!(status, 0, "model library {} failed to list a state's traced successors", l.meta.name);
+        let l = model::<W>();
+        let mut e = Events::take(l.words);
+        // SAFETY: the ABI's traced_successors contract; `e` outlives the call
+        let status = unsafe { (l.traced)(l.ctx, s.as_ptr(), traced_emit, (&raw mut e).cast()) };
+        if status != 0 {
+            fault(l, format_args!("traced_successors failed with status {status}"));
+        }
+        if let Some(why) = e.bad.take() {
+            fault(l, why);
+        }
+        let mut t = [0u64; W];
+        for (&slot, words) in e.tags.iter().zip(e.states.chunks_exact(l.words)) {
+            if slot as usize >= l.meta.slot_names.len() {
+                fault(l, format_args!("traced_successors named slot {slot} of {}", l.meta.slot_names.len()));
+            }
+            t[..l.words].copy_from_slice(words);
+            f(slot, &t);
+        }
+        e.give_back();
     }
 }
 
@@ -797,6 +878,9 @@ pub(crate) use with_dynamic;
 // the tests export compiled-in generated models through the ABI, which a sweep build leaves out
 #[cfg(all(test, not(feature = "sweep")))]
 mod tests {
+    use std::panic::{AssertUnwindSafe, catch_unwind};
+    use std::sync::atomic::AtomicBool;
+
     use serde_json::Value;
 
     use super::*;
@@ -817,6 +901,31 @@ mod tests {
 
     fn u32s(xs: &'static [u32]) -> U32Slice {
         U32Slice { ptr: xs.as_ptr(), len: xs.len() }
+    }
+
+    thread_local! {
+        /// Set while a bridge `successors` or `traced_successors` call runs on this thread
+        static EMITTING: Cell<bool> = const { Cell::new(false) };
+    }
+
+    /// Whether the runner ever called into a bridge model from inside its emit callback,
+    /// which a model holding a lock across `successors` would deadlock on
+    static REENTERED: AtomicBool = AtomicBool::new(false);
+
+    /// Notes a call into the model; one made while it is emitting is a reentry
+    fn enter() {
+        if EMITTING.get() {
+            REENTERED.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// Runs `f` as the body of an emitting callback
+    fn emitting<T>(f: impl FnOnce() -> T) -> T {
+        enter();
+        EMITTING.set(true);
+        let out = f();
+        EMITTING.set(false);
+        out
     }
 
     /// Forwards a generated model's sink calls as ABI successor events
@@ -864,19 +973,22 @@ mod tests {
         }
 
         unsafe extern "C" fn successors(_: *mut c_void, s: *const u64, emit: EmitSuccessor, user: *mut c_void) -> u32 {
-            let mut f = Fwd { emit, user, pending: false };
-            let n = P::successors(&Self::state(s), false, &mut f);
-            f.flush();
-            n
+            emitting(|| {
+                let mut f = Fwd { emit, user, pending: false };
+                let n = P::successors(&Self::state(s), false, &mut f);
+                f.flush();
+                n
+            })
         }
 
         unsafe extern "C" fn traced(_: *mut c_void, s: *const u64, emit: EmitTraced, user: *mut c_void) -> u32 {
-            P::traced_successors(&Self::state(s), &mut |k, t| unsafe { emit(user, k, t.as_ref().as_ptr()) });
+            emitting(|| P::traced_successors(&Self::state(s), &mut |k, t| unsafe { emit(user, k, t.as_ref().as_ptr()) }));
             0
         }
 
         /// The model's invariant code with its flags moved to the ABI's
         unsafe extern "C" fn invariants(_: *mut c_void, s: *const u64) -> u32 {
+            enter();
             let m = P::meta();
             let c = P::invariants_hold(&Self::state(s));
             let mut out = c & !(m.inv_eval_error | m.inv_overflow);
@@ -890,6 +1002,7 @@ mod tests {
         }
 
         unsafe extern "C" fn decode(_: *mut c_void, s: *const u64, i: usize, v: *const ValueVisitor, user: *mut c_void) -> u32 {
+            enter();
             fn put(v: &trace::Val, vis: &ValueVisitor, user: *mut c_void) {
                 unsafe {
                     match v {
@@ -931,16 +1044,19 @@ mod tests {
         }
 
         unsafe extern "C" fn live_state(_: *mut c_void, s: *const u64, init: bool, out: *mut u64) -> u32 {
+            enter();
             let n = P::meta().live.state_atoms.div_ceil(64).max(1);
             P::live_state(&Self::state(s), init, unsafe { std::slice::from_raw_parts_mut(out, n) })
         }
 
         unsafe extern "C" fn live_step(_: *mut c_void, s: *const u64, t: *const u64, real: bool, out: *mut u64) -> u32 {
+            enter();
             let n = P::meta().live.step_atoms.div_ceil(64).max(1);
             P::live_step(&Self::state(s), &Self::state(t), real, unsafe { std::slice::from_raw_parts_mut(out, n) })
         }
 
         unsafe extern "C" fn fingerprint(_: *mut c_void, s: *const u64) -> u64 {
+            enter();
             P::fingerprint(&Self::state(s))
         }
 
@@ -975,7 +1091,6 @@ mod tests {
                 std::ptr::null()
             };
             let meta = Box::leak(Box::new(ModelAbiMeta {
-                abi_version: ABI_VERSION,
                 words: P::W,
                 name: str_ref(m.name),
                 check_deadlock: m.check_deadlock,
@@ -991,6 +1106,7 @@ mod tests {
                 liveness,
             }));
             Box::leak(Box::new(ModelVTable {
+                abi_version: ABI_VERSION,
                 meta,
                 ctx: std::ptr::null_mut(),
                 init: Some(Self::init),
@@ -1064,6 +1180,7 @@ mod tests {
             }
         }
         assert!(!want.starts_with("error"), "{name}: {want}");
+        assert!(!REENTERED.load(Ordering::Relaxed), "{name}: the runner called the model from inside its emit callback");
     }
 
     #[test]
@@ -1104,12 +1221,90 @@ mod tests {
             let err = unsafe { install(vt, None) }.err().map(|e| format!("{e:#}")).unwrap_or_default();
             assert!(err.contains(want), "want {want:?}, got {err:?}");
         };
-        refuse(&|_, m| m.abi_version = ABI_VERSION + 1, "ABI version 2");
+        refuse(&|v, _| v.abi_version = ABI_VERSION + 1, "ABI version 2");
+        // a table of another version may be shorter than this one; only its version is read
+        let short: &'static u64 = Box::leak(Box::new(7));
+        let err = unsafe { install((short as *const u64).cast(), None) }.unwrap_err();
+        assert!(format!("{err:#}").contains("ABI version 7"), "{err:#}");
         refuse(&|_, m| m.words = 0, "a state of 0 words");
         refuse(&|_, m| m.words = MAX_WORDS + 1, "a state of 65 words");
         refuse(&|v, _| v.successors = None, "no successors callback");
         refuse(&|_, m| m.var_names = std::ptr::null(), "var_names: null pointer");
         refuse(&|_, m| m.name = StrRef { ptr: b"\xff".as_ptr(), len: 1 }, "name is not UTF-8");
         assert!(unsafe { install(std::ptr::null(), None) }.is_err());
+    }
+
+    unsafe extern "C" fn zero_fingerprint(_: *mut c_void, _: *const u64) -> u64 {
+        0
+    }
+
+    unsafe extern "C" fn failing_canonicalize(_: *mut c_void, _: *const u64, _: *mut u64) -> u32 {
+        42
+    }
+
+    unsafe extern "C" fn undefined_event(_: *mut c_void, _: *const u64, emit: EmitSuccessor, user: *mut c_void) -> u32 {
+        unsafe { emit(user, 7, std::ptr::null()) };
+        1
+    }
+
+    /// A sink for a call whose events do not matter
+    struct Ignore;
+
+    impl<St> GenSink<St> for Ignore {
+        fn generated(&mut self) {}
+        fn emit(&mut self, _: &St) {}
+        fn overflow(&mut self) {}
+    }
+
+    /// The panic `f` stops with
+    fn panic_of(f: impl FnOnce()) -> String {
+        let p = catch_unwind(AssertUnwindSafe(f)).expect_err("the call must stop the runner");
+        p.downcast::<String>().map(|s| *s).unwrap_or_default()
+    }
+
+    /// A model that breaks the contract stops the runner with a message naming the fault,
+    /// rather than checking a different state space or aborting inside the model's frames
+    #[test]
+    fn contract_breaks_stop_the_runner() {
+        let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
+        type P = generated::trace_diehard::Params;
+        type D = DynamicSpec<1>;
+        let with = |edit: &dyn Fn(&mut ModelVTable)| {
+            let vt = Bridge::<P>::vtable(true).cast_mut();
+            edit(unsafe { &mut *vt });
+            unsafe { install(vt, None) }.unwrap();
+        };
+        let spill = SpillArgs { spill: None, spill_ram: None };
+
+        with(&|v| v.fingerprint = Some(zero_fingerprint));
+        let msg = panic_of(|| {
+            D::fingerprint(&D::init()[0]);
+        });
+        assert!(msg.contains("fingerprint returned 0"), "{msg}");
+        // a whole run stops too, rather than merging every state into one key
+        assert!(catch_unwind(AssertUnwindSafe(|| generated::cpu_run(&args(None, true), 2, 1 << 16, None, &spill))).is_err());
+
+        with(&|v| {
+            v.fingerprint = None;
+            v.canonicalize = Some(failing_canonicalize);
+        });
+        let msg = panic_of(|| {
+            D::fingerprint(&D::init()[0]);
+        });
+        assert!(msg.contains("canonicalize failed with status 42"), "{msg}");
+
+        with(&|v| v.successors = Some(undefined_event));
+        let msg = panic_of(|| {
+            D::successors(&D::init()[0], false, &mut Ignore);
+        });
+        assert!(msg.contains("successor event 7"), "{msg}");
+
+        // a model installed after a driver chose a narrower width is never handed its states
+        type Wide = generated::trace_values::Params;
+        unsafe { install(Bridge::<Wide>::vtable(true), None) }.unwrap();
+        let msg = panic_of(|| {
+            D::fingerprint(&[0]);
+        });
+        assert!(msg.contains("past the 1 words this driver runs"), "{msg}");
     }
 }

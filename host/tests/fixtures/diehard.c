@@ -87,7 +87,6 @@ static const ws_str slot_names[] = {WS_STR("FillSmallJug"), WS_STR("FillBigJug")
 static const ws_str invariant_names[] = {WS_STR("TypeOK"), WS_STR("NotSolved")};
 
 static const ws_model_meta meta = {
-    .abi_version = WS_ABI_VERSION,
     .words = 1,
     .name = WS_STR("DieHard"),
     .check_deadlock = true,
@@ -106,6 +105,7 @@ static const ws_model_meta meta = {
 };
 
 static const ws_model_vtable vtable = {
+    .abi_version = WS_ABI_VERSION,
     .meta = &meta,
     .ctx = NULL,
     .init = init,

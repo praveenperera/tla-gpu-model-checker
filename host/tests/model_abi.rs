@@ -25,7 +25,12 @@ fn build(name: &str, defines: &[&str]) -> PathBuf {
 }
 
 fn host(args: &[&str]) -> (bool, Value, String) {
-    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host")).args(args).output().expect("run tla-gpu-host");
+    host_in(Path::new("."), args)
+}
+
+/// `tla-gpu-host` with `args`, run in `dir`
+fn host_in(dir: &Path, args: &[&str]) -> (bool, Value, String) {
+    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-host")).args(args).current_dir(dir).output().expect("run tla-gpu-host");
     let stdout = String::from_utf8_lossy(&out.stdout);
     let json = stdout.lines().last().and_then(|l| serde_json::from_str(l).ok()).unwrap_or(Value::Null);
     (out.status.success(), json, String::from_utf8_lossy(&out.stderr).into_owned())
@@ -47,6 +52,17 @@ fn c_model_matches_tlc_counts() {
     assert_eq!(v["state_bytes"], 8);
 
     let (ok, v, stderr) = host(&["gen-cpu-bfs", "--lib", lib, "--threads", "2", "--compact", "1024", "--slots", "4096"]);
+    assert!(ok, "{stderr}");
+    assert_eq!(counts(&v), (16, 97, 8));
+}
+
+/// A bare file name is the library in the working directory, not one the loader's search
+/// path finds
+#[test]
+fn bare_library_name_is_the_working_directorys() {
+    let lib = build("diehard_bare", &[]);
+    let name = lib.file_name().unwrap().to_str().unwrap();
+    let (ok, v, stderr) = host_in(lib.parent().unwrap(), &["gen-cpu-bfs", "--lib", name, "--threads", "2"]);
     assert!(ok, "{stderr}");
     assert_eq!(counts(&v), (16, 97, 8));
 }
