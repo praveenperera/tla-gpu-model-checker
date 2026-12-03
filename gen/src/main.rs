@@ -17,6 +17,7 @@ mod cv;
 mod emit;
 mod emit_msl;
 mod gpu;
+mod layout;
 mod liveness;
 mod locate;
 mod pinst;
@@ -2044,14 +2045,27 @@ fn main() -> Result<()> {
             .out
             .file_stem()
             .map_or_else(|| "model".into(), |s| s.to_string_lossy());
-        // a model the lowering refuses still checks on the CPU, and the blockers say why
-        match emit_msl::lower(&src, &name) {
-            Ok(low) => {
+        // a model the lowering refuses still checks on the CPU, and the blockers say why; the
+        // state layout rides along, so the Metal backend decodes a counterexample without
+        // compiling the Rust model's decoders
+        let lowered = emit_msl::lower(&src, &name).and_then(|low| {
+            let layout = layout::describe(&model)
+                .and_then(|l| serde_json::to_value(l).map_err(|e| e.to_string()))
+                .map_err(|e| {
+                    warpspec_lir::Blocker::new(
+                        warpspec_lir::gpu::Kind::UnsupportedConstruct,
+                        format!("the state layout cannot be described: {e}"),
+                        "none in the spec: report it with the spec",
+                    )
+                })?;
+            Ok((low, layout))
+        });
+        match lowered {
+            Ok((low, layout)) => {
                 std::fs::write(path, &low.msl)?;
-                std::fs::write(
-                    path.with_extension("json"),
-                    serde_json::to_string(&low.meta)?,
-                )?;
+                let mut meta = low.meta;
+                meta["layout"] = layout;
+                std::fs::write(path.with_extension("json"), serde_json::to_string(&meta)?)?;
             }
             Err(b) => {
                 // a caller that loads the paths must not find an earlier model's MSL there

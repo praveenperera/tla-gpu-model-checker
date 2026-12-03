@@ -492,7 +492,7 @@ mod metal {
     }
 
     #[test]
-    fn violation_on_metal_names_the_invariant_with_the_cpu_trace() {
+    fn violation_on_metal_names_the_invariant_with_its_gpu_trace() {
         let out = run(&["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"]);
         assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
         let v = json(&out);
@@ -501,12 +501,8 @@ mod metal {
         let steps = v["trace"].as_array().expect("trace array");
         assert_eq!(steps.len(), 7, "{v}");
         assert_eq!(steps[6]["vars"]["big"], 4, "{v}");
-        assert!(
-            v["notes"].as_array().expect("notes").iter().any(|n| n
-                .as_str()
-                .is_some_and(|n| n.contains("reconstructed its trace"))),
-            "{v}"
-        );
+        // no runner was built to trace it
+        assert!(v["cache"].is_null(), "{v}");
 
         let bare = run(&[
             "check",
@@ -519,6 +515,182 @@ mod metal {
         let v = json(&bare);
         assert_eq!(v["violation"]["property"], "NotSolved");
         assert!(v["trace"].is_null(), "{v}");
+    }
+
+    /// A directory whose `cargo`, `rustc` and `rustup` log their arguments to `calls` and fail
+    fn failing_toolchain(dir: &Path) -> PathBuf {
+        use std::os::unix::fs::PermissionsExt;
+
+        let calls = dir.join("calls");
+        for tool in ["cargo", "rustc", "rustup"] {
+            let shim = dir.join(tool);
+            std::fs::write(
+                &shim,
+                format!(
+                    "#!/bin/sh\necho \"{tool} $*\" >> '{}'\nexit 1\n",
+                    calls.display()
+                ),
+            )
+            .expect("write shim");
+            std::fs::set_permissions(&shim, std::fs::Permissions::from_mode(0o755))
+                .expect("make shim executable");
+        }
+        calls
+    }
+
+    /// `warpspec check --gpu` where the only `cargo` and `rustc` on PATH fail
+    fn run_without_rust(dir: &Path, args: &[&str]) -> Output {
+        // build the generator first, since that cargo belongs to the test, not to warpspec
+        let generator = generator();
+        let mut cmd = warpspec(args);
+        cmd.env("PATH", format!("{}:/usr/bin:/bin", dir.display()))
+            .env("WARPSPEC_GEN", generator)
+            .env("CARGO", dir.join("cargo"))
+            .env("RUSTC", dir.join("rustc"))
+            .env_remove("RUSTC_WRAPPER")
+            .env_remove("RUSTUP_TOOLCHAIN");
+        cmd.output().expect("run warpspec")
+    }
+
+    /// The trace in a human report: from its `Error:` line up to the times
+    fn trace_text(o: &Output) -> String {
+        let out = stdout(o);
+        let start = out
+            .find("Error: ")
+            .unwrap_or_else(|| panic!("no trace in {out}"));
+        let end = out.find("Times: ").unwrap_or(out.len());
+        out[start..end].to_string()
+    }
+
+    #[test]
+    fn metal_traces_need_no_rust_toolchain() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let calls = failing_toolchain(dir.path());
+
+        // a violation with sets, sequences, records, functions and model values, as TLC prints it
+        let rich = run_without_rust(
+            dir.path(),
+            &["check", "specs/regress/TraceRich.tla", "--gpu"],
+        );
+        assert_eq!(rich.status.code(), Some(12), "{}", stdout(&rich));
+        assert!(stdout(&rich).contains("(Metal)"), "{}", stdout(&rich));
+        assert_eq!(
+            trace_text(&rich),
+            r#"Error: Invariant Safe is violated.
+Error: The behavior up to this point is:
+State 1: <Initial predicate>
+/\ pc = (p1 :> "idle" @@ p2 :> "idle" @@ p3 :> "idle")
+/\ queue = <<>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<FALSE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 2: <Enqueue(p1)>
+/\ pc = (p1 :> "wait" @@ p2 :> "idle" @@ p3 :> "idle")
+/\ queue = <<p1>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 3: <Enqueue(p2)>
+/\ pc = (p1 :> "wait" @@ p2 :> "wait" @@ p3 :> "idle")
+/\ queue = <<p1, p2>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 4: <Enqueue(p3)>
+/\ pc = (p1 :> "wait" @@ p2 :> "wait" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {}
+/\ info = [count |-> 0, last |-> p1, ok |-> FALSE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<>>
+/\ hist = (p1 :> {} @@ p2 :> {} @@ p3 :> {})
+
+State 5: <Send(p1,0)>
+/\ pc = (p1 :> "done" @@ p2 :> "wait" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {[from |-> p1, val |-> 0]}
+/\ info = [count |-> 1, last |-> p1, ok |-> TRUE]
+/\ seen = <<TRUE, TRUE>>
+/\ pair = <<0, "x">>
+/\ trail = <<[n |-> 0, who |-> p1]>>
+/\ hist = (p1 :> {0, 7} @@ p2 :> {} @@ p3 :> {})
+
+State 6: <Send(p2,0)>
+/\ pc = (p1 :> "done" @@ p2 :> "done" @@ p3 :> "wait")
+/\ queue = <<p1, p2, p3>>
+/\ msgs = {[from |-> p1, val |-> 0], [from |-> p2, val |-> 1]}
+/\ info = [count |-> 2, last |-> p2, ok |-> TRUE]
+/\ seen = <<TRUE, FALSE>>
+/\ pair = <<0, "x">>
+/\ trail = <<[n |-> 0, who |-> p1], [n |-> 0, who |-> p2]>>
+/\ hist = (p1 :> {0, 7} @@ p2 :> {1, 7} @@ p3 :> {})
+"#
+        );
+
+        let dead = run_without_rust(
+            dir.path(),
+            &[
+                "check",
+                "specs/regress/TraceDeadlock.tla",
+                "--gpu",
+                "--json",
+            ],
+        );
+        assert_eq!(dead.status.code(), Some(11), "{}", stdout(&dead));
+        let v = json(&dead);
+        assert_eq!(v["backend"], "metal");
+        assert_eq!(v["result"], "deadlock");
+        assert!(v["cache"].is_null(), "{v}");
+        assert_eq!(
+            v["trace"],
+            serde_json::json!([
+                {"action": "Initial predicate", "state": 1,
+                 "tla": {"owner": "[a |-> None, b |-> None]", "pc": "(P :> 0 @@ Q :> 0)"},
+                 "vars": {"owner": {"a": "None", "b": "None"}, "pc": {"P": 0, "Q": 0}}},
+                {"action": "Acquire(P)", "slot": 1, "state": 2,
+                 "tla": {"owner": "[a |-> P, b |-> None]", "pc": "(P :> 1 @@ Q :> 0)"},
+                 "vars": {"owner": {"a": "P", "b": "None"}, "pc": {"P": 1, "Q": 0}}},
+                {"action": "Acquire(Q)", "slot": 4, "state": 3,
+                 "tla": {"owner": "[a |-> P, b |-> Q]", "pc": "(P :> 1 @@ Q :> 1)"},
+                 "vars": {"owner": {"a": "P", "b": "Q"}, "pc": {"P": 1, "Q": 1}}}
+            ]),
+            "{v}"
+        );
+
+        // an error evaluating an invariant, on a lone variable
+        let eval = run_without_rust(
+            dir.path(),
+            &[
+                "check",
+                "specs/regress/ChooseNone.tla",
+                "specs/regress/ChooseNoneInv.cfg",
+                "--gpu",
+            ],
+        );
+        assert_eq!(eval.status.code(), Some(76), "{}", stdout(&eval));
+        assert_eq!(
+            trace_text(&eval),
+            "Error: Evaluating invariant InvNone failed.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\nhint: TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain\n"
+        );
+
+        let logged = std::fs::read_to_string(&calls).unwrap_or_default();
+        assert!(
+            logged.is_empty(),
+            "warpspec ran the Rust toolchain:\n{logged}"
+        );
     }
 
     #[test]
