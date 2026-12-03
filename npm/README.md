@@ -34,11 +34,11 @@ node npm/scripts/npm.mjs smoke                       # pack, install, run Lock.t
 npm trusts the workflow through OIDC, so no token is stored. Before the first release:
 
 1. Create an `npm` environment in the GitHub repository's settings.
-2. Publish each of the six packages once by hand (`prepare`, then `npm publish --access public` in each package directory, platform packages first), because a trusted publisher can only be added to a package that exists.
+2. Publish each of the six packages once by hand (`prepare`, then `npm publish --access public` in each package directory, platform packages first; add `--tag <dist-tag>`, such as `--tag rc`, for a prerelease), because a trusted publisher can only be added to a package that exists.
 3. On npmjs.com, add a trusted publisher to each package: this repository, workflow `release.yml`, environment `npm`, and under Allowed actions, direct publishing with `npm publish` (new trusted publishers allow only `npm stage publish`, which the workflow doesn't use).
 
 `warpspec-darwin-x64` and `warpspec-win32-x64-msvc` joined after the first release, and `prepare` needs a published release holding their archives, so they get steps 2 and 3 after the first release that ships them. That release's npm job publishes the other platform packages and then fails on the new ones, before `warpspec`. Then:
 
-1. Run `node npm/scripts/npm.mjs prepare vX.Y.Z` from the repository root, then `npm publish --access public` in `npm/packages/darwin-x64` and `npm/packages/win32-x64-msvc`.
+1. Run `node npm/scripts/npm.mjs prepare vX.Y.Z` from the repository root, then `npm publish --access public` in `npm/packages/darwin-x64` and `npm/packages/win32-x64-msvc` (add `--tag <dist-tag>`, such as `--tag rc` for `0.2.0-rc.1`, when publishing a prerelease).
 2. Add their trusted publishers as in step 3.
 3. Run the release workflow by hand with tag `vX.Y.Z`. It skips the packages npm already has and publishes `warpspec`.
