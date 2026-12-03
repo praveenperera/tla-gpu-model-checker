@@ -18,6 +18,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 #[cfg(unix)]
 use std::os::unix::fs::FileExt;
+#[cfg(windows)]
+use windows_file_ext::FileExt;
 
 pub type State = Box<[Value]>;
 
@@ -1149,6 +1151,52 @@ mod tests {
             assert_eq!(decode(&out, &mut p).unwrap(), v);
             skip(&out, &mut q).unwrap();
             assert_eq!((p, q), (out.len(), out.len()));
+        }
+    }
+}
+
+/// warpspec's patch (vendor/tla-mc/PATCHES.md): the positioned reads and writes Unix's
+/// `FileExt` gives, from Windows' `seek_read` and `seek_write`, which may stop short
+#[cfg(windows)]
+mod windows_file_ext {
+    use std::fs::File;
+    use std::io::{Error, ErrorKind, Result};
+    use std::os::windows::fs::FileExt as _;
+
+    pub trait FileExt {
+        fn read_exact_at(&self, buf: &mut [u8], offset: u64) -> Result<()>;
+        fn write_all_at(&self, buf: &[u8], offset: u64) -> Result<()>;
+    }
+
+    impl FileExt for File {
+        fn read_exact_at(&self, mut buf: &mut [u8], mut offset: u64) -> Result<()> {
+            while !buf.is_empty() {
+                match self.seek_read(buf, offset) {
+                    Ok(0) => return Err(Error::new(ErrorKind::UnexpectedEof, "failed to fill whole buffer")),
+                    Ok(n) => {
+                        buf = &mut buf[n..];
+                        offset += n as u64;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
+        }
+
+        fn write_all_at(&self, mut buf: &[u8], mut offset: u64) -> Result<()> {
+            while !buf.is_empty() {
+                match self.seek_write(buf, offset) {
+                    Ok(0) => return Err(Error::new(ErrorKind::WriteZero, "failed to write whole buffer")),
+                    Ok(n) => {
+                        buf = &buf[n..];
+                        offset += n as u64;
+                    }
+                    Err(e) if e.kind() == ErrorKind::Interrupted => {}
+                    Err(e) => return Err(e),
+                }
+            }
+            Ok(())
         }
     }
 }
