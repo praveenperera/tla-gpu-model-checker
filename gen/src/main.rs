@@ -851,10 +851,11 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module], strict: bool) -> Result
     Ok(notes)
 }
 
-/// The definitions TLC computes before the ASSUMEs that print, draw or write a file through
-/// its Java, in module order. TLC evaluates every definition without parameters at constant
-/// level once at startup and keeps its value; only those reaching such an operator are
-/// evaluated here, as the others have the same value whenever they are computed. One that
+/// The definitions TLC computes before the ASSUMEs that print, draw, or read or write a file
+/// through its Java, in module order. TLC evaluates every definition without parameters at
+/// constant level once at startup and keeps its value; only those reaching such an operator
+/// are evaluated here, as the others have the same value whenever they are computed, and a
+/// read among them must come before a later definition's write to the same file. One that
 /// reaches a variable, `TLCGet` or `TLCSet` is not at constant level, and TLC computes it at
 /// each use
 fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
@@ -867,6 +868,8 @@ fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
         "CSVWrite",
         "IOSerialize",
         "Serialize",
+        "JsonDeserialize",
+        "ndJsonDeserialize",
     ];
     /// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
     /// one that is not at constant level
@@ -914,7 +917,7 @@ fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
 }
 
 /// What each file an `--io-record` lists held before that run wrote it
-fn read_io_record(p: &Path) -> Result<BTreeMap<PathBuf, Option<String>>> {
+fn read_io_record(p: &Path) -> Result<const_eval::Snapshot> {
     let text = std::fs::read_to_string(p).map_err(|e| eyre!("{}: {e}", p.display()))?;
     serde_json::from_str(&text).map_err(|e| eyre!("{}: {e}", p.display()))
 }
@@ -2160,17 +2163,22 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
     Ok(())
 }
 
-fn main() -> Result<()> {
-    color_eyre::install()?;
-    let args = Args::parse();
-    let lowerings: Vec<(Dialect, &PathBuf)> = [
+/// The lowerings `args` asks for, each with the path of its code
+fn lowerings(args: &Args) -> Vec<(Dialect, &PathBuf)> {
+    [
         (Dialect::Msl, &args.emit_msl),
         (Dialect::Cuda, &args.emit_cuda),
         (Dialect::C, &args.emit_c),
     ]
     .into_iter()
     .filter_map(|(d, p)| p.as_ref().map(|p| (d, p)))
-    .collect();
+    .collect()
+}
+
+/// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG or each
+/// other
+fn refuse_shared_outputs(args: &Args) -> Result<()> {
+    let lowerings = lowerings(args);
     // a lowering writes its metadata beside its code
     let metas: Vec<PathBuf> = lowerings
         .iter()
@@ -2190,7 +2198,15 @@ fn main() -> Result<()> {
             .as_deref()
             .map(|p| ("--gpu-eligibility", p)),
     );
-    distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], &outputs)?;
+    outputs.extend(args.io_record.as_deref().map(|p| ("--io-record", p)));
+    distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], &outputs)
+}
+
+fn main() -> Result<()> {
+    color_eyre::install()?;
+    let args = Args::parse();
+    refuse_shared_outputs(&args)?;
+    let lowerings = lowerings(&args);
     // the file lists one backend's blockers, so it cannot say which of two lowerings refused
     if args.gpu_eligibility.is_some() && lowerings.len() > 1 {
         bail!(
@@ -2607,7 +2623,7 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
 
 #[cfg(test)]
 mod tests {
-    use super::{Args, Report, compile, distinct_outputs, generate};
+    use super::{Args, Report, compile, distinct_outputs, generate, refuse_shared_outputs};
     use crate::ty::{Edge, Past, Reach, Ty};
     use clap::Parser;
     use std::collections::BTreeMap;
@@ -3076,6 +3092,8 @@ mod tests {
     fn assume_file_operators_write_once_and_read_their_writes() {
         let dir = std::env::temp_dir().join(format!("tla-gpu-gen-io-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        // the writes name files by their canonical path, and the temp dir may be a link
+        let dir = dir.canonicalize().unwrap();
         let data = dir.join("in.json");
         std::fs::write(&data, "{\"n\": 2, \"xs\": [1, 2]}").unwrap();
         let out = dir.join("out.json");
@@ -3096,7 +3114,7 @@ mod tests {
         // nothing is written until the generator applies the final round's writes
         assert!(!out.exists() && !csv.exists());
         let before = report.io.apply().unwrap();
-        assert_eq!(before.get(&out), Some(&None));
+        assert_eq!(before.get(&out), Some(&Ok(None)));
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
         assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
         assert!(report.io.effects.iter().any(|e| e.starts_with("reads ")));
@@ -3112,6 +3130,7 @@ mod tests {
     fn startup_registers_and_failed_assumptions_follow_tlc() {
         let dir = std::env::temp_dir().join(format!("tla-gpu-gen-startup-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
+        let dir = dir.canonicalize().unwrap();
         let out = dir.join("export.json").display().to_string();
         let behavior = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
         let report = compile_report(
@@ -3174,6 +3193,22 @@ mod tests {
                 "csvconv",
                 "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%d\", <<1>>, \"c.csv\")",
             ),
+            (
+                "csvwidth",
+                "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%99999999999999999999s\", <<1>>, \"c.csv\")",
+            ),
+            (
+                "csvpad",
+                "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%2000000000s\", <<1>>, \"c.csv\")",
+            ),
+            (
+                "csvdot",
+                "EXTENDS Naturals, CSV\nVARIABLE x\nASSUME CSVWrite(\"%.s\", <<1>>, \"c.csv\")",
+            ),
+            (
+                "sortint",
+                "EXTENDS Naturals, TLC\nVARIABLE x\nASSUME SortSeq(<<2, 1>>, LAMBDA a, b: 1) = <<>>",
+            ),
         ] {
             let spec = format!("{body}\nInit == x = 0\nNext == x' = x\nInv == TRUE");
             let err = compile_main(case, &[("Main", &spec)], behavior)
@@ -3197,6 +3232,96 @@ mod tests {
         let io = crate::const_eval::failed_io().expect("the writes before it");
         assert_eq!(io.writes.len(), 1);
         assert_eq!(io.writes[0].path.display().to_string(), kept);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// Each Main is one TLC v1.8.0 decides as the comment above it says
+    #[test]
+    fn draws_registers_and_paths_follow_tlc() {
+        let behavior = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let dir = std::env::temp_dir().join(format!("tla-gpu-gen-draws-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(dir.join("real/sub")).unwrap();
+        let dir = dir.canonicalize().unwrap();
+        let at = |name: &str| dir.join(name).display().to_string();
+
+        // TLC draws R again at each use of C, so the two sides differ but for one draw in 128
+        let err = compile_main(
+            "drawtwice",
+            &[(
+                "Main",
+                "EXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nR == RandomElement(1 .. 128)\nASSUME C = C\nInit == x = 0\nNext == x' = x\nInv == TRUE",
+            )],
+            &format!("CONSTANT C <- R\n{behavior}"),
+        )
+        .expect_err("the draws differ");
+        assert_eq!(format!("{err}"), "ASSUME 1 is false");
+
+        // a constant read before a constant write to the same file reads what was there
+        let file = at("old.json");
+        std::fs::write(&file, "[1]").unwrap();
+        compile_main(
+            "readfirst",
+            &[(
+                "Main",
+                &format!(
+                    "EXTENDS Naturals, Json\nVARIABLE x\nOld == JsonDeserialize({file:?})\nNew == JsonSerialize({file:?}, <<2>>)\nASSUME Old = <<1>>\nInit == x = 0\nNext == x' = x\nInv == TRUE"
+                ),
+            )],
+            behavior,
+        )
+        .expect("Old reads [1]");
+
+        // a comparator reading a register sorts by the register's value at each call
+        compile_main(
+            "sortreg",
+            &[(
+                "Main",
+                "EXTENDS Naturals, TLC\nVARIABLE x\nCmp(a, b) == IF TLCGet(1) = 0 THEN a < b ELSE a > b\nASSUME TLCSet(1, 0) /\\ SortSeq(<<2, 1>>, Cmp) = <<1, 2>> /\\ TLCSet(1, 1) /\\ SortSeq(<<2, 1>>, Cmp) = <<2, 1>>\nInit == x = 0\nNext == x' = x\nInv == TRUE",
+            )],
+            behavior,
+        )
+        .expect("each sort reads its register");
+
+        // `..` after a link leaves the link's target, and after a directory a write makes it
+        // leaves that directory
+        std::fs::write(dir.join("real/data.json"), "[3]").unwrap();
+        std::os::unix::fs::symlink(dir.join("real/sub"), dir.join("link")).unwrap();
+        let report = compile_report(
+            "links",
+            &[(
+                "Main",
+                &format!(
+                    "EXTENDS Naturals, Json, CSV\nVARIABLE x\nASSUME JsonDeserialize({linked:?}) = <<3>>\nASSUME JsonSerialize({made:?}, <<1>>) /\\ CSVWrite(\"%s\", <<1>>, {back:?})\nInit == x = 0\nNext == x' = x\nInv == TRUE",
+                    linked = at("link/../data.json"),
+                    made = at("new/a.json"),
+                    back = at("new/../c.csv"),
+                ),
+            )],
+            behavior,
+        )
+        .expect("both resolve");
+        let written: Vec<_> = report.io.writes.iter().map(|w| w.path.clone()).collect();
+        assert_eq!(written, [dir.join("new/a.json"), dir.join("c.csv")]);
+
+        // a file the run could not read still takes its write, and a replay reads the error
+        let bin = dir.join("bin.json");
+        std::fs::write(&bin, [0xff, 0xfe]).unwrap();
+        let report = compile_report(
+            "binary",
+            &[(
+                "Main",
+                &format!(
+                    "EXTENDS Naturals, Json\nVARIABLE x\nASSUME JsonSerialize({:?}, <<1>>)\nInit == x = 0\nNext == x' = x\nInv == TRUE",
+                    bin.display().to_string()
+                ),
+            )],
+            behavior,
+        )
+        .expect("generates");
+        let before = report.io.apply().expect("the write goes ahead");
+        assert!(matches!(before.get(&bin), Some(Err(_))), "{before:?}");
+        assert_eq!(std::fs::read_to_string(&bin).unwrap(), "[1]");
         let _ = std::fs::remove_dir_all(&dir);
     }
 
@@ -4255,6 +4380,34 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             nested.notes
         );
     }
+    /// The I/O record is an output, so it may not name the spec it records the run of
+    #[test]
+    fn refuses_an_io_record_over_the_spec() {
+        let dir = std::env::temp_dir().join(format!("ws-record-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let spec = dir.join("Spec.tla");
+        std::fs::write(&spec, "").unwrap();
+        let path = |name: &str| dir.join(name).display().to_string();
+        let args = |record: &str| {
+            Args::parse_from([
+                "tla-gpu-gen".to_string(),
+                path("Spec.tla"),
+                path("Spec.cfg"),
+                path("m.rs"),
+                "--io-record".into(),
+                record.to_string(),
+            ])
+        };
+        let err = refuse_shared_outputs(&args(&path("Spec.tla"))).unwrap_err();
+        assert!(
+            err.to_string().starts_with("--io-record ")
+                && err.to_string().contains("is the same file as SPEC"),
+            "{err}"
+        );
+        refuse_shared_outputs(&args(&path("io.json"))).expect("a path of its own passes");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
     /// Outputs that reach an input or each other through `..` are refused before anything is
     /// written, and distinct ones pass
     #[test]

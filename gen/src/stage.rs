@@ -4262,11 +4262,12 @@ impl<'a> Gen<'a> {
             }
             return Ok(m.v);
         }
-        let (reads, raised, unlogged, prime) = (
+        let (reads, raised, unlogged, prime, uncached) = (
             self.state_reads.get(),
             cx.raised,
             cx.unlogged,
             cx.used_prime,
+            self.builtins.uncached(),
         );
         cx.used_prime = false;
         cx.logs.push(Log {
@@ -4278,8 +4279,12 @@ impl<'a> Gen<'a> {
         let used_prime = cx.used_prime;
         cx.used_prime |= prime;
         let v = r?;
-        // a check pushed past `check`, or dropped after it, is not in the log to replay
-        if cx.raised == raised + log.count && cx.unlogged == unlogged {
+        // a check pushed past `check`, or dropped after it, is not in the log to replay, and
+        // a register read or a draw TLC makes again at each evaluation
+        if cx.raised == raised + log.count
+            && cx.unlogged == unlogged
+            && self.builtins.uncached() == uncached
+        {
             let read_state = self.state_reads.get() != reads;
             cx.memo.insert(
                 key,
@@ -4318,6 +4323,19 @@ impl<'a> Gen<'a> {
         if let Some(r) = self.subst.get(n)
             && r != n
         {
+            // TLC evaluates the substituted definition at each use, so where it draws, each
+            // use in an ASSUME draws afresh; outside one it is refused
+            if self.builtins.drew(r)
+                && self.builtins.in_assume()
+                && let Some(d) = self.defs.get(r.as_str()).filter(|d| d.params.is_empty())
+            {
+                let name = self.builtins.fresh_name(n, r);
+                self.builtins
+                    .enter(crate::const_eval::FrameKind::Def, &name);
+                let v = self.ev(cx, &None, &d.body);
+                self.builtins.leave(true, &name)?;
+                return v;
+            }
             let v = self.ident(cx, &None, r)?;
             self.builtins.substituted(n, r)?;
             return Ok(v);
@@ -4345,11 +4363,6 @@ impl<'a> Gen<'a> {
                 && self.state_reads.get() == before
                 && (cx.raised, cx.unlogged) == raised;
             let left = self.builtins.leave(constant, n)?;
-            // a register it read or wrote may change before its next use, as in TLC
-            if left.volatile {
-                let key = format!("D{n}/");
-                cx.memo.retain(|k, _| !k.starts_with(&key));
-            }
             let v = v?;
             if let V::C(c) = &v
                 && left.memoize
@@ -5123,6 +5136,10 @@ impl<'a> Gen<'a> {
                 let sorted = crate::const_eval::sort_seq(xs, |a, b| {
                     match self.call_vals(cx, &op, vec![V::C(a.clone()), V::C(b.clone())])? {
                         V::C(CV::Bool(r)) => Ok(r),
+                        // TLC's Java fails on a value it cannot compare by
+                        V::C(v) => Err(self.builtins.fail(eval_error(format!(
+                            "SortSeq's operator gave {v}, which is not a Boolean"
+                        )))),
                         v => Err(format!(
                             "SortSeq's operator gave {v:?}, not a constant Boolean"
                         )),

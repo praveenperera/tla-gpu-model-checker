@@ -353,6 +353,7 @@ fn main() -> ExitCode {
                 skip_liveness: args.generator.skip_liveness,
                 no_effects: false,
                 io_replay: None,
+                io_record: None,
             };
             match check::gen_only(
                 &args.spec,
@@ -535,6 +536,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             skip_liveness: args.generator.skip_liveness,
             no_effects: false,
             io_replay: None,
+            io_record: None,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,

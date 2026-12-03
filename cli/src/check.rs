@@ -317,6 +317,12 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     let inputs_hit = recorded.is_some();
     // the model the cache stores for each runner it builds: the generator's output, or the
     // copy a recorded generation found
+    // what the constants' files held before this run wrote them stays in the scratch
+    // directory, for a second run that lowers the model for the CPU
+    let flags = GenFlags {
+        io_record: Some(scratch.path().join("io.json")),
+        ..opts.generator.clone()
+    };
     let (generated, model_src) = match recorded {
         Some((g, model)) => (g, model),
         None => match generator::generate(
@@ -326,11 +332,15 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
             &out,
             (backend.gpu().is_some() || zero).then_some(eligible.as_path()),
             lowering,
-            &opts.generator,
+            &flags,
             &tree.modules_dir(),
         ) {
             Ok(g) => (g, out.clone()),
-            Err(verdict) => return Ok(verdict),
+            // TLC prints what came before the ASSUME it stops on
+            Err(f) => {
+                report.prints = f.prints;
+                return Ok(*f.verdict);
+            }
         },
     };
     // the record only saves the next check the generator run, so failing to write it fails
@@ -645,10 +655,10 @@ fn lower_for_cpu(
         &flags,
         &tree.modules_dir(),
     )
-    .map_err(|v| {
+    .map_err(|f| {
         format!(
             "the generator could not lower the model to C: {}",
-            crate::report::describe(&v)
+            crate::report::describe(&f.verdict)
         )
     })?;
     // the lowering must be of the model the cache holds
@@ -1021,7 +1031,16 @@ pub fn gen_only(
         None,
         flags,
         &tree.modules_dir(),
-    )?;
+    );
+    // TLC prints these before it checks the ASSUMEs' outcome
+    let prints = match &g {
+        Ok(g) => &g.prints,
+        Err(f) => &f.prints,
+    };
+    for line in prints {
+        eprintln!("{line}");
+    }
+    let g = g.map_err(|f| *f.verdict)?;
     eprintln!(
         "{}: {}",
         out.display(),

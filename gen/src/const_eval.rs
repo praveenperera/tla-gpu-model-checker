@@ -32,7 +32,7 @@ pub struct Config {
     /// The contents files had before an earlier generator run over the same inputs wrote
     /// them (`None` for a file that did not exist), read in place of the files, so this run
     /// sees what that one saw
-    pub replay: Option<BTreeMap<PathBuf, Option<String>>>,
+    pub replay: Option<Snapshot>,
     /// Variables `IOEnv` reports differently from this process's environment, which the
     /// caller set for the generator alone (`None` removes one)
     pub env: Vec<(String, Option<String>)>,
@@ -80,9 +80,6 @@ struct Frame {
 pub struct Leave {
     /// Whether the frame's value may be memoized for the whole model
     pub memoize: bool,
-    /// Whether the frame read or wrote a register or count, so even a cache of its value
-    /// within one evaluation is stale once a register changes
-    pub volatile: bool,
 }
 
 /// A file write an ASSUME or a constant definition made, performed once the model is
@@ -96,6 +93,10 @@ pub struct Write {
     /// CSVWrite does not
     pub mkdir: bool,
 }
+
+/// What each file a run wrote held before it: `Ok(None)` when it did not exist, `Err` with
+/// the error reading it gave
+pub type Snapshot = BTreeMap<PathBuf, Result<Option<String>, String>>;
 
 /// What evaluating the constants did outside the model: lines printed, files written, and
 /// what was read from outside the spec, so a cached generation must not stand in for it
@@ -113,15 +114,17 @@ pub struct Io {
 impl Io {
     /// Performs the file writes, returning what each written file held before (`None` when
     /// it did not exist), which a later run over the same inputs reads instead
-    pub fn apply(&self) -> R<BTreeMap<PathBuf, Option<String>>> {
+    pub fn apply(&self) -> R<Snapshot> {
         use std::io::Write as _;
-        let mut before = BTreeMap::new();
+        let mut before = Snapshot::new();
         for w in &self.writes {
             if !before.contains_key(&w.path) {
+                // a file this run could not have read either, such as one not in UTF-8, is
+                // kept as the error a read gives
                 let text = match std::fs::read_to_string(&w.path) {
-                    Ok(t) => Some(t),
-                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
-                    Err(e) => return Err(format!("{}: {e}", w.path.display())),
+                    Ok(t) => Ok(Some(t)),
+                    Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                    Err(e) => Err(e.to_string()),
                 };
                 before.insert(w.path.clone(), text);
             }
@@ -180,6 +183,12 @@ pub struct Builtins {
     failed: Cell<bool>,
     /// Memoized definitions whose value came from a draw, with the operator that drew
     drawn: RefCell<BTreeMap<String, &'static str>>,
+    /// How many register reads and writes and draws there have been, which TLC performs at
+    /// each evaluation, so a value computed while this changed must not be reused
+    uncached: Cell<u64>,
+    /// How many times a substituted definition has been evaluated afresh, which names each
+    /// evaluation's random stream
+    fresh: Cell<u64>,
 }
 
 /// The TLC module's operators, evaluated natively unless a definition of the same name
@@ -282,7 +291,6 @@ impl Builtins {
         }
         Ok(Leave {
             memoize: constant && !f.volatile,
-            volatile: f.volatile,
         })
     }
 
@@ -347,9 +355,30 @@ impl Builtins {
 
     /// Marks the innermost frame as holding a value TLC computes anew at each evaluation
     fn mark_drawn(&self, op: &'static str) {
+        self.uncached.set(self.uncached.get() + 1);
         if let Some(f) = self.frames.borrow_mut().last_mut() {
             f.drawn = f.drawn.or(Some(op));
         }
+    }
+
+    /// A count that changes whenever an evaluation reads or sets a register or draws, so a
+    /// cache of a value computed while it changed would hand out a stale register or a draw
+    /// TLC makes again
+    pub fn uncached(&self) -> u64 {
+        self.uncached.get()
+    }
+
+    /// Whether `def` drew its value, so TLC draws again wherever it evaluates it anew
+    pub fn drew(&self, def: &str) -> bool {
+        self.drawn.borrow().contains_key(def)
+    }
+
+    /// The name of a fresh evaluation of `def`, substituted for `c`, whose draws come from a
+    /// stream no other evaluation uses
+    pub fn fresh_name(&self, c: &str, def: &str) -> String {
+        let k = self.fresh.get();
+        self.fresh.set(k + 1);
+        format!("{c} <- {def} #{k}")
     }
 
     fn note(&self, n: String) {
@@ -635,6 +664,7 @@ impl Builtins {
     /// Marks the frames enclosing this evaluation as reading something TLC computes per
     /// evaluation, so none of them is memoized
     fn volatile(&self) {
+        self.uncached.set(self.uncached.get() + 1);
         for f in self.frames.borrow_mut().iter_mut() {
             f.volatile = true;
         }
@@ -729,27 +759,44 @@ impl Builtins {
             .clone()
     }
 
-    /// `p` resolved against the I/O directory, with `.` and `..` taken out by name, so two
-    /// spellings of one file are one file to the writes recorded. The system resolves a
-    /// `..` through the directory before it, so one that does not exist fails, as in TLC
+    /// `p` resolved against the I/O directory as the system resolves it: a `..` steps out
+    /// of what the name before it links to, and fails after a directory that is neither on
+    /// disk nor made by a write recorded before. Whatever part exists is spelled canonically,
+    /// so two spellings of one file, through `..` or a link, are one file to the writes
     fn path(&self, p: &str, op: &str) -> R<PathBuf> {
+        use std::path::Component;
         let raw = Path::new(p);
         let full = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
             self.config.io_dir.join(raw)
         };
-        let mut prefix = PathBuf::new();
+        let missing = || eval_error(format!("{op}: {p}: No such file or directory"));
+        let mut cur = PathBuf::new();
         for c in full.components() {
-            if c == std::path::Component::ParentDir
-                && !prefix.as_os_str().is_empty()
-                && !prefix.is_dir()
-            {
-                return Err(eval_error(format!("{op}: {p}: No such file or directory")));
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if cur.is_dir() {
+                        cur = cur.canonicalize().map_err(|_| missing())?;
+                    } else if !self.made_dir(&on_disk(&cur)) {
+                        return Err(missing());
+                    }
+                    cur.pop();
+                }
+                c => cur.push(c),
             }
-            prefix.push(c);
         }
-        Ok(normalize(&full))
+        Ok(on_disk(&cur))
+    }
+
+    /// Whether a recorded write that makes its directories makes `dir`
+    fn made_dir(&self, dir: &Path) -> bool {
+        self.io
+            .borrow()
+            .writes
+            .iter()
+            .any(|w| w.mkdir && w.path != dir && w.path.starts_with(dir))
     }
 
     /// Whether a file write happens here: in an ASSUME or a definition TLC computes before
@@ -775,17 +822,15 @@ impl Builtins {
             && let Some(dir) = p.parent()
             && !dir.as_os_str().is_empty()
             && !dir.is_dir()
-            && !self
-                .io
-                .borrow()
-                .writes
-                .iter()
-                .any(|w| w.mkdir && w.path.starts_with(dir))
+            && !self.made_dir(dir)
         {
             return Err(eval_error(format!(
                 "{op}: {}: no such directory",
                 p.display()
             )));
+        }
+        if p.is_dir() {
+            return Err(eval_error(format!("{op}: {}: is a directory", p.display())));
         }
         self.effect(format!("writes {}", p.display()));
         self.io.borrow_mut().writes.push(Write {
@@ -801,8 +846,9 @@ impl Builtins {
     /// inputs saw, when this run replays it, or else the file
     fn base_text(&self, p: &Path) -> std::io::Result<String> {
         match self.config.replay.as_ref().and_then(|r| r.get(p)) {
-            Some(Some(t)) => Ok(t.clone()),
-            Some(None) => Err(std::io::ErrorKind::NotFound.into()),
+            Some(Ok(Some(t))) => Ok(t.clone()),
+            Some(Ok(None)) => Err(std::io::ErrorKind::NotFound.into()),
+            Some(Err(e)) => Err(std::io::Error::other(e.clone())),
             None => std::fs::read_to_string(p),
         }
     }
@@ -898,23 +944,26 @@ impl Builtins {
     }
 }
 
-/// `p` with `.` dropped and each `..` taking out the name before it, without reading the
-/// file system
-fn normalize(p: &Path) -> PathBuf {
-    use std::path::Component;
-    let mut out = PathBuf::new();
-    for c in p.components() {
-        match c {
-            Component::CurDir => {}
-            Component::ParentDir
-                if matches!(out.components().next_back(), Some(Component::Normal(_))) =>
-            {
-                out.pop();
+/// `p` with its longest part on disk spelled canonically, links resolved, and the rest as
+/// given
+fn on_disk(p: &Path) -> PathBuf {
+    let mut base = p.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut c) = base.canonicalize() {
+            for r in rest.iter().rev() {
+                c.push(r);
             }
-            c => out.push(c),
+            return c;
+        }
+        match (base.file_name().map(|f| f.to_os_string()), base.parent()) {
+            (Some(f), Some(up)) => {
+                rest.push(f);
+                base = up.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
         }
     }
-    out
 }
 
 /// What every refusal of an operator TLC evaluates for each state says, so the generator
@@ -1334,8 +1383,29 @@ fn java_format(template: &str, params: &[String]) -> R<String> {
         };
         i += 1;
         let spec: String = cs[start..i].iter().collect();
-        let width: Option<usize> = (!width.is_empty()).then(|| width.parse().unwrap_or(usize::MAX));
-        let precision: Option<usize> = precision.map(|p| p.parse().unwrap_or(usize::MAX));
+        // Java reads both as an int, and a width it would pad to gigabytes is refused here
+        // rather than allocated
+        const MAX_PAD: usize = 1 << 20;
+        let bounded = |n: &str| -> R<usize> {
+            match n.parse::<i32>() {
+                Ok(v) if (v as usize) <= MAX_PAD => Ok(v as usize),
+                Ok(_) => Err(fail(format!(
+                    "width or precision {n} is past the {MAX_PAD} the generator writes"
+                ))),
+                Err(_) => Err(fail(n.to_string())),
+            }
+        };
+        let width = if width.is_empty() {
+            None
+        } else {
+            Some(bounded(&width)?)
+        };
+        let precision = match precision {
+            // `%.s` names no precision, so Java reads the `.` as the conversion
+            Some(p) if p.is_empty() => return Err(fail("Conversion = '.'".into())),
+            Some(p) => Some(bounded(&p)?),
+            None => None,
+        };
         let left = flags.contains('-');
         if left && width.is_none() {
             return Err(fail(spec));

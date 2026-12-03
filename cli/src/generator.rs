@@ -25,6 +25,9 @@ pub struct GenFlags {
     /// The first run's record of what the files it wrote held before (`--io-replay`), so a
     /// second run reads what the first read
     pub io_replay: Option<PathBuf>,
+    /// Where this run records what the files it writes held before (`--io-record`), a path
+    /// in warpspec's own scratch space; none for `warpspec gen`, which has no second run
+    pub io_record: Option<PathBuf>,
 }
 
 /// A model the generator wrote, recorded in the cache under its inputs' key so that a check
@@ -127,6 +130,46 @@ pub fn generate(
     lowering: Option<(Dialect, &Path)>,
     flags: &GenFlags,
     bundled: &Path,
+) -> Result<Generated, Failed> {
+    let mut prints = Vec::new();
+    run(
+        bin,
+        spec,
+        cfg,
+        out,
+        gpu,
+        lowering,
+        flags,
+        bundled,
+        &mut prints,
+    )
+    .map_err(|verdict| Failed {
+        verdict: Box::new(verdict),
+        prints,
+    })
+}
+
+/// A generator run that failed: why, and what the ASSUMEs and constants printed before the
+/// one that failed, as TLC prints it before stopping
+#[derive(Debug)]
+pub struct Failed {
+    // boxed, as a verdict is large and the failure is the rare path
+    pub verdict: Box<Verdict>,
+    pub prints: Vec<String>,
+}
+
+/// [`generate`], with what the run printed collected into `prints` whether it fails or not
+#[allow(clippy::too_many_arguments)]
+fn run(
+    bin: &Path,
+    spec: &Path,
+    cfg: &Path,
+    out: &Path,
+    gpu: Option<&Path>,
+    lowering: Option<(Dialect, &Path)>,
+    flags: &GenFlags,
+    bundled: &Path,
+    prints: &mut Vec<String>,
 ) -> Result<Generated, Verdict> {
     let dir = spec_dir(spec);
     let mut cmd = Command::new(bin);
@@ -142,12 +185,13 @@ pub fn generate(
     if flags.skip_liveness {
         cmd.arg("--skip-liveness");
     }
-    let record = out.with_extension("io.json");
+    let record = flags.io_record.as_deref().filter(|_| !flags.no_effects);
     if flags.no_effects {
         cmd.arg("--no-effects");
-    } else {
-        let _ = std::fs::remove_file(&record);
-        cmd.arg("--io-record").arg(&record);
+    }
+    if let Some(r) = record {
+        let _ = std::fs::remove_file(r);
+        cmd.arg("--io-record").arg(r);
     }
     if let Some(r) = &flags.io_replay {
         cmd.arg("--io-replay").arg(r);
@@ -188,6 +232,11 @@ pub fn generate(
         .map_err(|e| Stop::new(StopKind::Usage, format!("run {}: {e}", bin.display())))?;
     let seconds = start.elapsed().as_secs_f64();
     let stderr = String::from_utf8_lossy(&output.stderr);
+    *prints = strip_ansi(&stderr)
+        .lines()
+        .filter_map(|l| l.strip_prefix("print: "))
+        .map(str::to_string)
+        .collect();
     if !output.status.success() {
         // a generator older than the zero-rustc CPU backends refuses the flag they need
         if matches!(lowering, Some((Dialect::C, _))) && stderr.contains("'--emit-c'") {
@@ -233,11 +282,6 @@ pub fn generate(
             format!("read the generated model {}: {e}", out.display()),
         )
     })?;
-    let prints = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("print: "))
-        .map(str::to_string)
-        .collect();
     let effects = text
         .lines()
         .filter_map(|l| l.strip_prefix("effects: "))
@@ -250,10 +294,10 @@ pub fn generate(
         summary,
         gpu_blockers,
         lowered,
-        prints,
+        prints: prints.clone(),
         effects,
         seconds,
-        io_record: record.is_file().then_some(record),
+        io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
 }
 
