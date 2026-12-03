@@ -5,6 +5,7 @@
 //! host fills in and the helpers), the model's types, constants and functions, all `static`,
 //! then the entry points the host calls over a state's packed words: `ws_successors`,
 //! `ws_invariants_hold`, `ws_fingerprint` and, for a generated model, `ws_traced_successors`
+//! and `ws_overflow_slot`
 //!
 //! C has none of C++'s references, templates or lambdas, so:
 //! - an array is a struct around a C array (`ws_aK`), which copies, assigns, passes and
@@ -378,7 +379,9 @@ fn state_ty(m: &Module) -> Ty {
 
 /// `ws_traced_successors`: the model's successors with the slot that built each, in the order
 /// `successors` emits them, as the generated Rust `trace::successors` walks them over the slot
-/// functions every generated model has, `enabled`, `build` and, for a family slot, `cursor_done`
+/// functions every generated model has, `enabled`, `build` and, for a family slot, `cursor_done`;
+/// and `ws_overflow_slot`: 1 + the first slot whose action overflows, as `trace::overflows`
+/// finds it, or 0
 fn traced_successors(types: &mut Types, m: &Module) -> R<String> {
     let state_t = state_ty(m);
     let state = types.name(&state_t)?;
@@ -418,12 +421,14 @@ fn traced_successors(types: &mut Types, m: &Module) -> R<String> {
             return Err("build: not fn(&State, &mut State, u32[, &mut [u64; FAM]]) -> u32".into());
         }
     };
-    if !m
-        .consts
-        .iter()
-        .any(|c| c.name == "BUILT" && c.ty == Ty::Int(Int::U32))
-    {
-        return Err("the model has no BUILT".into());
+    for status in ["BUILT", "OVERFLOW"] {
+        if !m
+            .consts
+            .iter()
+            .any(|c| c.name == status && c.ty == Ty::Int(Int::U32))
+        {
+            return Err(format!("the model has no {status}"));
+        }
     }
     let (open, cursor, close) = match &family {
         Some(it) => (
@@ -435,27 +440,40 @@ fn traced_successors(types: &mut Types, m: &Module) -> R<String> {
         ),
         None => ("            {\n".to_string(), "", "            }\n".to_string()),
     };
-    Ok(format!(
-        "static WS_UNUSED void ws_traced_successors(const uint64_t *s,\n    void (*f)(void *user, uint32_t slot, const uint64_t *t), void *user) {{\n\
-         \x20   const {state} *st = (const {state} *)s;\n\
-         \x20   {mask} m = m_enabled(st);\n\
-         \x20   uint32_t w;\n\
-         \x20   for (w = 0; w < {mask_words}u; w++) {{\n\
-         \x20       uint64_t b = m.v[w];\n\
-         \x20       while (b != 0) {{\n\
-         \x20           uint32_t k = w * 64u + ws_trailing_zeros_u64(b);\n\
-         \x20           b &= b - 1;\n\
-         {open}\
-         \x20               {state} t = *st;\n\
-         \x20               uint32_t r = m_build(st, &t, k{cursor});\n\
-         \x20               if ((r & 3u) == m_BUILT && (r >> 2) > 0u) {{\n\
-         \x20                   f(user, k, t.v);\n\
-         \x20               }}\n\
-         {close}\
-         \x20       }}\n\
-         \x20   }}\n\
-         }}\n"
-    ))
+    // the walk over each enabled slot's builds, running `on` with `r`, the status, and `t`
+    let walk = |head: &str, on: &str, tail: &str| {
+        format!(
+            "{head} {{\n\
+             \x20   const {state} *st = (const {state} *)s;\n\
+             \x20   {mask} m = m_enabled(st);\n\
+             \x20   uint32_t w;\n\
+             \x20   for (w = 0; w < {mask_words}u; w++) {{\n\
+             \x20       uint64_t b = m.v[w];\n\
+             \x20       while (b != 0) {{\n\
+             \x20           uint32_t k = w * 64u + ws_trailing_zeros_u64(b);\n\
+             \x20           b &= b - 1;\n\
+             {open}\
+             \x20               {state} t = *st;\n\
+             \x20               uint32_t r = m_build(st, &t, k{cursor});\n\
+             {on}\
+             {close}\
+             \x20       }}\n\
+             \x20   }}\n\
+             {tail}\
+             }}\n"
+        )
+    };
+    let traced = walk(
+        "static WS_UNUSED void ws_traced_successors(const uint64_t *s,\n    void (*f)(void *user, uint32_t slot, const uint64_t *t), void *user)",
+        "                if ((r & 3u) == m_BUILT && (r >> 2) > 0u) {\n                    f(user, k, t.v);\n                }\n",
+        "",
+    );
+    let overflow = walk(
+        "static WS_UNUSED uint32_t ws_overflow_slot(const uint64_t *s)",
+        "                if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {\n                    return k + 1u;\n                }\n",
+        "    return 0u;\n",
+    );
+    Ok(traced + &overflow)
 }
 
 /// What a function's body needs known before it is written

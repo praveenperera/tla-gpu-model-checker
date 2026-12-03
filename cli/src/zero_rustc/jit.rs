@@ -123,6 +123,7 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
         canonicalize: None,
         live_state: None,
         live_step: None,
+        overflow_slot: Some(overflow_slot),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(String::leak(src).as_bytes());
@@ -208,6 +209,21 @@ unsafe extern "C" fn traced_successors(
         unsafe { emit(user, slot, t.as_ptr()) }
     });
     0
+}
+
+unsafe extern "C" fn overflow_slot(ctx: *mut c_void, s: *const u64) -> u32 {
+    let m = model(ctx);
+    // without the slot functions the overflow goes unnamed, as the ABI allows
+    let Some(traced) = m
+        .traced
+        .get_or_init(|| TracedModel::compile(&m.module).ok())
+        .as_ref()
+    else {
+        return 0;
+    };
+    // SAFETY: the ABI passes one state
+    let st = unsafe { state(m, s) };
+    traced.overflow_slot(st).map_or(0, |k| k + 1)
 }
 
 unsafe extern "C" fn invariants_hold(ctx: *mut c_void, s: *const u64) -> u32 {

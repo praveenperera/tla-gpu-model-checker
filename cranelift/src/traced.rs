@@ -6,6 +6,8 @@
 //! `build` (and `cursor_done` for a model whose slots build one successor per value a cursor
 //! walks), as the generated Rust model's `trace::successors` does
 
+use std::ops::ControlFlow;
+
 use warpspec_lir::ir::{
     Arg, Block, ConstVal, Expr, ExprKind, Func, Int, Local, LocalDecl, Module, Param, Pass, Place,
     Stmt, Ty,
@@ -41,6 +43,7 @@ pub struct TracedModel {
     words: usize,
     mask_words: u64,
     built: u32,
+    overflow: u32,
     enabled_word: EnabledWordFn,
     build: Build,
 }
@@ -73,8 +76,11 @@ impl TracedModel {
         if m.func("build").is_none() {
             return Err(Error::new("build", "the model has no such function"));
         }
-        let built = u32::try_from(int_const(m, "BUILT")?)
-            .map_err(|_| Error::new("BUILT", "not a slot status"))?;
+        let status = |name: &str| {
+            u32::try_from(int_const(m, name)?).map_err(|_| Error::new(name, "not a slot status"))
+        };
+        let built = status("BUILT")?;
+        let overflow = status("OVERFLOW")?;
         let family = m.func("cursor_done").is_some();
         let fam = if family {
             usize::try_from(int_const(m, "FAM")?)
@@ -112,6 +118,7 @@ impl TracedModel {
             words: m.meta.words as usize,
             mask_words,
             built,
+            overflow,
             enabled_word,
             build,
         })
@@ -120,6 +127,27 @@ impl TracedModel {
     /// Calls `f` with each successor of `s` that its slot builds and the CONSTRAINT keeps,
     /// and the slot, in the order `successors` emits them
     pub fn traced_successors(&self, s: &[u64], f: &mut dyn FnMut(u32, &[u64])) {
+        self.walk(s, self.built, &mut |k, t| {
+            f(k, t);
+            ControlFlow::Continue(())
+        });
+    }
+
+    /// The first slot, in the order `successors` tries them, whose action from `s` gives a
+    /// value outside the state encoding or raises an evaluation error, as the generated Rust
+    /// `trace::overflows` finds it
+    pub fn overflow_slot(&self, s: &[u64]) -> Option<u32> {
+        let mut first = None;
+        self.walk(s, self.overflow, &mut |k, _| {
+            first = Some(k);
+            ControlFlow::Break(())
+        });
+        first
+    }
+
+    /// Builds each enabled slot's successors of `s`, calling `f` with the slot and the state
+    /// of each build whose status is `status`, until `f` breaks
+    fn walk(&self, s: &[u64], status: u32, f: &mut dyn FnMut(u32, &[u64]) -> ControlFlow<()>) {
         assert_eq!(s.len(), self.words, "a state of the model's width");
         let mut t = vec![0u64; self.words];
         let mut it = match self.build {
@@ -137,8 +165,8 @@ impl TracedModel {
                         t.copy_from_slice(s);
                         // SAFETY: `s` and `t` each hold one state and do not overlap
                         let r = unsafe { build(s.as_ptr(), t.as_mut_ptr(), k) };
-                        if r & 3 == self.built && r >> 2 > 0 {
-                            f(k, &t);
+                        if r & 3 == status && r >> 2 > 0 && f(k, &t).is_break() {
+                            return;
                         }
                     }
                     Build::Family { build, done, .. } => {
@@ -148,8 +176,8 @@ impl TracedModel {
                             // SAFETY: as above, and `it` holds the cursor's words
                             let r =
                                 unsafe { build(s.as_ptr(), t.as_mut_ptr(), k, it.as_mut_ptr()) };
-                            if r & 3 == self.built && r >> 2 > 0 {
-                                f(k, &t);
+                            if r & 3 == status && r >> 2 > 0 && f(k, &t).is_break() {
+                                return;
                             }
                             // SAFETY: `it` holds the cursor's words
                             if unsafe { done(it.as_ptr()) } != 0 {

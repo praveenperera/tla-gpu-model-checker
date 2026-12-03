@@ -3353,75 +3353,57 @@ fn verdict(v: &Value) -> Value {
 }
 
 /// Each CPU backend checks a model to the same verdict, counts and trace, which are TLC's: a
-/// pass, invariant violations and a deadlock with their traces, an encoding overflow, and an
-/// invariant's evaluation error
+/// pass, invariant violations and a deadlock with their traces, an encoding overflow with the
+/// action that raised it, an invariant's evaluation error, and under `--no-deadlock` the pass
+/// or the violation past the deadlock
 #[test]
 fn cpu_backends_agree_with_each_other_and_tlc() {
-    let cases: [(&str, &str, &str, i64); 6] = [
-        (
-            "specs/regress/ChooseOrderVar.tla",
-            "specs/regress/ChooseOrderVar.cfg",
-            "ok",
-            0,
-        ),
-        (
-            "specs/regress/TraceRich.tla",
-            "specs/regress/TraceRich.cfg",
-            "violation",
-            12,
-        ),
-        (
-            "specs/regress/TraceValues.tla",
-            "specs/regress/TraceValues.cfg",
-            "violation",
-            12,
-        ),
-        (
-            "specs/regress/TraceDeadlock.tla",
-            "specs/regress/TraceDeadlock.cfg",
-            "deadlock",
-            11,
-        ),
-        (
-            "specs/regress/IntOverflow.tla",
-            "specs/regress/IntOverflow.cfg",
-            "error",
-            75,
-        ),
-        (
-            "specs/regress/MemoChecks.tla",
-            "specs/regress/MemoChecks.cfg",
-            "error",
-            76,
-        ),
+    let cases: [(&str, &[&str], &str, i32); 10] = [
+        ("ChooseOrderVar", &[], "ok", 0),
+        ("TraceRich", &[], "violation", 12),
+        ("TraceValues", &[], "violation", 12),
+        ("TraceDeadlock", &[], "deadlock", 11),
+        ("TraceDeadlock", &["--no-deadlock"], "ok", 0),
+        ("DeadBeforeInv", &[], "deadlock", 11),
+        ("DeadBeforeInv", &["--no-deadlock"], "violation", 12),
+        ("IntOverflow", &[], "error", 75),
+        ("TraceOverflow", &[], "error", 75),
+        ("MemoChecks", &[], "error", 76),
     ];
-    for (spec, cfg, result, code) in cases {
+    for (name, flags, result, code) in cases {
+        let spec = format!("specs/regress/{name}.tla");
+        let cfg = format!("specs/regress/{name}.cfg");
         let mut seen: Vec<(&str, Value)> = Vec::new();
         for backend in ["jit", "c", "rustc"] {
-            let out = run(&[
+            let mut args = vec![
                 "check",
-                spec,
-                cfg,
+                &spec,
+                &cfg,
                 "--cpu",
                 "--cpu-backend",
                 backend,
                 "--threads",
                 "4",
                 "--json",
-            ]);
+            ];
+            args.extend_from_slice(flags);
+            let out = run(&args);
             let v = json(&out);
-            assert_eq!(v["cpu_backend"], backend, "{spec} {backend}: {v}");
-            assert_eq!(v["result"], result, "{spec} {backend}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{name} {flags:?} {backend}: {v}");
+            assert_eq!(v["result"], result, "{name} {flags:?} {backend}: {v}");
             assert_eq!(
                 out.status.code(),
-                Some(code as i32),
-                "{spec} {backend}: {v}"
+                Some(code),
+                "{name} {flags:?} {backend}: {v}"
             );
+            if name == "TraceOverflow" {
+                assert_eq!(v["error"]["action"], "Div", "{backend}: {v}");
+            }
             seen.push((backend, verdict(&v)));
         }
         let (_, rustc) = seen.last().expect("three backends");
         for (backend, v) in &seen {
-            assert_eq!(v, rustc, "{spec}: {backend} and rustc disagree");
+            assert_eq!(v, rustc, "{name} {flags:?}: {backend} and rustc disagree");
         }
     }
     // TLC's counts for the pass, from specs/regress/manifest.json

@@ -77,6 +77,11 @@ static uint32_t ws_abi_traced(void *ctx, const uint64_t *s, ws_emit_traced emit,
     return 0;
 }
 
+static uint32_t ws_abi_overflow_slot(void *ctx, const uint64_t *s) {
+    (void)ctx;
+    return ws_overflow_slot(s);
+}
+
 static uint32_t ws_abi_invariants(void *ctx, const uint64_t *s) {
     (void)ctx;
     return ws_invariants_hold(s);
@@ -105,6 +110,7 @@ static const ws_model_vtable ws_abi_vtable = {
     NULL,
     NULL,
     NULL,
+    ws_abi_overflow_slot,
 };
 
 WS_EXPORT const ws_model_vtable *warpspec_model_vtable(void) {
