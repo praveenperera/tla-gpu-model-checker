@@ -529,6 +529,21 @@ fn row<T: std::fmt::Debug>(xs: impl IntoIterator<Item = T>) -> String {
         .join(", ")
 }
 
+/// A `const` array of `items`, or of the single `zero` when there are none: the `_AT` bounds
+/// never reach that entry, and the C lowering has no type for an empty array
+fn table_const(name: &str, ty: &str, items: Vec<String>, zero: &str) -> String {
+    let items = if items.is_empty() {
+        vec![zero.to_string()]
+    } else {
+        items
+    };
+    format!(
+        "const {name}: [{ty}; {}] = [{}];\n",
+        items.len(),
+        items.join(", ")
+    )
+}
+
 /// Rust source for `canon`, the least of a state and its images under `group`. Each image
 /// is a few masked shifts and table lookups per word, read from tables rather than unrolled,
 /// so code size does not grow with the group. Images are built a word at a time and
@@ -574,17 +589,15 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
     )
     .unwrap();
     writeln!(o, "/// (source word, left shift, right shift, source mask)").unwrap();
-    writeln!(
-        o,
-        "const SYM_SHIFT: [(u32, u32, u32, u64); {}] = [{}];",
-        t.shifts.len(),
+    o.push_str(&table_const(
+        "SYM_SHIFT",
+        "(u32, u32, u32, u64)",
         t.shifts
             .iter()
             .map(|(w, l, r, m)| format!("({w}, {l}, {r}, {})", hex(*m)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-    .unwrap();
+            .collect(),
+        "(0, 0, 0, 0)",
+    ));
     writeln!(
         o,
         "/// Where the table lookups building word w of element k's image start"
@@ -602,37 +615,33 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
         "/// (source word, source bit, width, destination bit, table offset, first condition, end)"
     )
     .unwrap();
-    writeln!(
-        o,
-        "const SYM_LOOK: [(u32, u32, u32, u32, u32, u32, u32); {}] = [{}];",
-        t.looks.len(),
-        row(&t.looks)
-    )
-    .unwrap();
+    o.push_str(&table_const(
+        "SYM_LOOK",
+        "(u32, u32, u32, u32, u32, u32, u32)",
+        t.looks.iter().map(|x| format!("{x:?}")).collect(),
+        "(0, 0, 0, 0, 0, 0, 0)",
+    ));
     writeln!(
         o,
         "/// (word, bit, width, codes): a lookup applies only when each of its fields holds one of the codes"
     )
     .unwrap();
-    writeln!(
-        o,
-        "const SYM_COND: [(u32, u32, u32, u64); {}] = [{}];",
-        t.conds.len(),
+    o.push_str(&table_const(
+        "SYM_COND",
+        "(u32, u32, u32, u64)",
         t.conds
             .iter()
             .map(|c| format!("({}, {}, {}, {})", c.w, c.off, c.width, hex(c.mask)))
-            .collect::<Vec<_>>()
-            .join(", ")
-    )
-    .unwrap();
+            .collect(),
+        "(0, 0, 0, 0)",
+    ));
     writeln!(o, "/// Remap tables, flat").unwrap();
-    writeln!(
-        o,
-        "const SYM_TAB: [u64; {}] = [{}];",
-        flat.len(),
-        flat.iter().map(|x| hex(*x)).collect::<Vec<_>>().join(", ")
-    )
-    .unwrap();
+    o.push_str(&table_const(
+        "SYM_TAB",
+        "u64",
+        flat.iter().map(|x| hex(*x)).collect(),
+        "0",
+    ));
     o.push_str(
         r#"
 #[inline(always)]

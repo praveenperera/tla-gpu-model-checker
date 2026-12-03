@@ -1847,7 +1847,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             "--json",
         ])
     };
-    // TLC's counts
+    // TLC's counts, on each CPU backend, the zero-rustc ones lowering `canon`'s tables
     for (spec, want) in [
         ("SymSeqRec", (62, 131, 10)),
         ("SymNested", (1648, 4074, 18)),
@@ -1855,9 +1855,21 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ("SymAcross", (24, 93, 2)),
         ("SymZeroWidth", (2, 3, 2)),
     ] {
-        let o = check(spec, spec);
-        assert_eq!(o.status.code(), Some(0), "{spec}: {}", stdout(&o));
-        assert_eq!(counts(&json(&o)), want, "{spec}");
+        for backend in ["jit", "c", "rustc"] {
+            let o = run(&[
+                "check",
+                &format!("specs/regress/{spec}.tla"),
+                &format!("specs/regress/{spec}.cfg"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&o);
+            assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
+            assert_eq!(v["cpu_backend"], backend, "{spec}: {v}");
+            assert_eq!(counts(&v), want, "{spec} {backend}");
+        }
     }
 
     // swapping a and b takes the marker field outside {a}, where TLC counts 3 states
