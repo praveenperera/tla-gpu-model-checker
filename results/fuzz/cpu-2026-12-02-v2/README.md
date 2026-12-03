@@ -148,7 +148,16 @@ These results are for the campaign build (master `8d28b08`). Master's #15 ("Repo
   - one `[A]_v` property.
 
   The adapter would file these as refusals, never as agreement.
-- **The other families are unchanged.** F3, F4, F5, F7, F8, F9 and F2 still disagree with TLC on their regress candidates.
+- **The other families are unchanged at `f0aa021`.** F3, F4, F5, F7, F8, F9 and F2 still disagree with TLC on their regress candidates.
+
+## Status on master `4d44ffc`
+
+Master's #19 ("Raise TLC's evaluation errors in TLC's order") has since addressed F5, F7 and F8. The regress candidates were rerun against a release build of this branch rebased on master `4d44ffc`. Only the regress candidates were rerun, not the campaign's entries, so this is unconfirmed for the rest of each family.
+
+- **F5 and F7 now give TLC's code.** `FuzzChooseNone` exits 76, and `FuzzChooseNoneNext` and `FuzzEmptyDomainError` exit 75, as TLC does.
+- **F8 now fails in the same class.** On `FuzzEnabledError`, warpspec exits 76 where TLC exits 75. Both are evaluation errors, so the report would count this as agreement on failure class.
+- **F1 still matches TLC.**
+- **F3, F4, F9 and F2 still disagree with TLC.** This covers `FuzzTupleGrow`, `FuzzFnDomainGrow`, `FuzzEvalOrder`, `FuzzPropInitExit`, `FuzzPropBoxBoxExit` and `FuzzParamLabel`.
 
 ## Disagreements TLC gives no verdict on
 
