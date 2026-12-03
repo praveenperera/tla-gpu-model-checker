@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use warpspec_cuda::compile::options;
-use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError, Opened, Source, builtins_name};
+use warpspec_cuda::nvrtc::{Candidate, Nvrtc, NvrtcError, Source, builtins_name, load_first};
 
 /// Builds `src` into the shared library `out` with `cc`, or None when there is no `cc`
 fn build(src: &str, dir: &Path, out: &Path) -> Option<()> {
@@ -41,10 +41,7 @@ fn a_library_needs_its_builtins_beside_it() {
     let name = builtins_name(77, 3);
     assert_eq!(name, "libnvrtc-builtins.so.77.3");
 
-    let err = Nvrtc::open(&lib, Source::Managed).expect_err("no builtins yet");
-    let Opened::Failed(why) = err else {
-        panic!("{err:?}")
-    };
+    let why = Nvrtc::open(&lib, Source::Managed).expect_err("no builtins yet");
     assert!(
         why.contains("NVRTC 77.3 loaded, but not its builtins libnvrtc-builtins.so.77.3"),
         "{why}"
@@ -62,7 +59,7 @@ fn a_library_needs_its_builtins_beside_it() {
     assert_eq!(n.path, lib.display().to_string());
     assert_eq!(n.builtins, dir.path().join(&name).display().to_string());
 
-    // a library without nvrtcVersion is not an NVRTC, which stops discovery
+    // a library without nvrtcVersion is not an NVRTC
     let other = dir.path().join("libother.so");
     build(
         "int something_else(void) { return 0; }\n",
@@ -70,8 +67,79 @@ fn a_library_needs_its_builtins_beside_it() {
         &other,
     )
     .unwrap();
-    match Nvrtc::open(&other, Source::Python) {
-        Err(Opened::Broken(NvrtcError::Symbol(s))) => assert_eq!(s, "nvrtcVersion"),
+    let why = Nvrtc::open(&other, Source::Python).expect_err("not an NVRTC");
+    assert!(
+        why.contains("not an NVRTC") && why.contains("nvrtcVersion"),
+        "{why}"
+    );
+}
+
+/// A stand-in NVRTC `major.minor` in a directory of its own, with its builtins, compiling for
+/// the compute capabilities `archs`
+fn stand_in(root: &Path, major: i32, minor: i32, archs: &[u32]) -> Option<PathBuf> {
+    let dir = root.join(format!("nvrtc-{major}.{minor}"));
+    std::fs::create_dir_all(&dir).unwrap();
+    let list: Vec<String> = archs.iter().map(u32::to_string).collect();
+    let src = format!(
+        "static const int A[] = {{{}}};\n\
+         int nvrtcVersion(int *a, int *b) {{ *a = {major}; *b = {minor}; return 0; }}\n\
+         int nvrtcGetNumSupportedArchs(int *n) {{ *n = {}; return 0; }}\n\
+         int nvrtcGetSupportedArchs(int *out) {{ for (int i = 0; i < {}; i++) out[i] = A[i]; return 0; }}\n",
+        list.join(", "),
+        archs.len(),
+        archs.len()
+    );
+    let lib = dir.join("libnvrtc.so.13");
+    build(&src, &dir, &lib)?;
+    build(
+        "int builtins_stand_in(void) { return 1; }\n",
+        &dir,
+        &dir.join(builtins_name(major, minor)),
+    )?;
+    Some(lib)
+}
+
+/// Discovery takes the first library that compiles for the GPU, passing over one that loads
+/// but has dropped its architecture, and over one that is no NVRTC at all; with none that
+/// compiles for it, the first that loads, marked as not fitting
+#[test]
+fn discovery_passes_over_an_nvrtc_that_cannot_compile_for_the_gpu() {
+    let root = tempfile::tempdir().unwrap();
+    let Some(new) = stand_in(root.path(), 77, 5, &[75, 120]) else {
+        eprintln!("skipped: no cc on this machine");
+        return;
+    };
+    let old = stand_in(root.path(), 66, 9, &[50, 70, 120]).unwrap();
+    let junk = root.path().join("libnvrtc.so.12");
+    build("int x(void) { return 0; }\n", root.path(), &junk).unwrap();
+    let missing = root.path().join("absent/libnvrtc.so.13");
+    let cands = |paths: &[&Path]| -> Vec<Candidate> {
+        paths
+            .iter()
+            .map(|p| Candidate {
+                path: p.to_path_buf(),
+                source: Source::Managed,
+            })
+            .collect()
+    };
+
+    let l = load_first(cands(&[&missing, &junk, &new, &old]), Some(70)).unwrap();
+    assert!(l.fits);
+    assert_eq!(l.nvrtc.version, (66, 9));
+    let l = load_first(cands(&[&new, &old]), Some(120)).unwrap();
+    assert_eq!((l.nvrtc.version, l.fits), ((77, 5), true));
+    let l = load_first(cands(&[&new, &old]), None).unwrap();
+    assert_eq!((l.nvrtc.version, l.fits), ((77, 5), true));
+    // none compiles for sm_10: the first that loads, which the compile then refuses by name
+    let l = load_first(cands(&[&junk, &new, &old]), Some(10)).unwrap();
+    assert_eq!((l.nvrtc.version, l.fits), ((77, 5), false));
+
+    match load_first(cands(&[&missing, &junk]), Some(70)) {
+        Err(NvrtcError::Missing { tried, searched }) => {
+            assert_eq!(searched, [root.path().join("absent")]);
+            assert_eq!(tried.len(), 1, "{tried:?}");
+            assert!(tried[0].contains("not an NVRTC"), "{tried:?}");
+        }
         r => panic!("{r:?}"),
     }
 }

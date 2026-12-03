@@ -494,6 +494,8 @@ fn usage_message(e: &clap::Error) -> String {
 mod tests {
     use std::path::Path;
 
+    use crate::cc_toolchain::Consent;
+
     use super::*;
 
     #[test]
@@ -526,7 +528,27 @@ mod tests {
         let Cmd::Check(args) = cli.cmd else {
             panic!("a check")
         };
-        assert!(check_options(*args).install_nvrtc);
+        let opts = check_options(*args);
+        assert!(opts.install_nvrtc);
+        assert_eq!(check::nvrtc_consent(&opts, None, false), Consent::Granted);
+
+        // without the flag a terminal asks, but a JSON check at the same terminal never does
+        let opts = |argv: &[&str]| {
+            let Cmd::Check(args) = Cli::try_parse_from(argv).expect("the arguments parse").cmd
+            else {
+                panic!("a check")
+            };
+            check_options(*args)
+        };
+        let human = opts(&["warpspec", "check", "S.tla"]);
+        let json = opts(&["warpspec", "check", "S.tla", "--json"]);
+        assert_eq!(check::nvrtc_consent(&human, None, true), Consent::Ask);
+        assert_eq!(check::nvrtc_consent(&human, None, false), Consent::Refused);
+        assert_eq!(check::nvrtc_consent(&json, None, true), Consent::Refused);
+        assert_eq!(
+            check::nvrtc_consent(&json, Some("1"), true),
+            Consent::Granted
+        );
         let cli = Cli::try_parse_from(["warpspec", "install-nvrtc", "--json", "--cache-dir", "d"])
             .expect("the arguments parse");
         let Cmd::InstallNvrtc(args) = cli.cmd else {

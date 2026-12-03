@@ -118,13 +118,63 @@ pub struct Candidate {
     pub source: Source,
 }
 
-/// Why one library could not be used as NVRTC
+/// The NVRTC discovery picked, and whether it compiles for the GPU asked for
 #[derive(Debug)]
-pub enum Opened {
-    /// It or its builtins did not load; discovery goes on to the next candidate
-    Failed(String),
-    /// It loaded but is not a working NVRTC, which stops discovery
-    Broken(NvrtcError),
+pub struct Loaded {
+    pub nvrtc: Nvrtc,
+    /// Whether it compiles for the compute capability asked for; always true when none was.
+    /// False only when no candidate does, for the first that loaded
+    pub fits: bool,
+}
+
+/// The first of `candidates` that loads with its builtins and compiles for compute
+/// capability `capability` (such as 120 for sm_120), else the first that loads at all, with
+/// `fits` false. A candidate at a path that does not exist is noted once per directory, and
+/// skipped without loading, except an override, whose failure is the error
+pub fn load_first(
+    candidates: impl IntoIterator<Item = Candidate>,
+    capability: Option<u32>,
+) -> Result<Loaded, NvrtcError> {
+    let mut tried = Vec::new();
+    let mut searched: Vec<PathBuf> = Vec::new();
+    let mut unfit = None;
+    for Candidate { path, source } in candidates {
+        if source != Source::Override
+            && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
+            && !path.exists()
+        {
+            if !searched.iter().any(|d| d == dir) {
+                searched.push(dir.to_path_buf());
+            }
+            continue;
+        }
+        let nvrtc = match Nvrtc::open(&path, source) {
+            Ok(n) => n,
+            Err(why) => {
+                tried.push(format!("{} ({}): {why}", path.display(), source.name()));
+                continue;
+            }
+        };
+        // an NVRTC that cannot list its targets leaves the check to the compile
+        let archs = nvrtc.supported_archs();
+        match capability {
+            Some(c) if archs.as_ref().is_ok_and(|a| !a.contains(&c)) => {
+                tried.push(format!(
+                    "{} ({}): NVRTC {}.{} does not compile for sm_{c}",
+                    path.display(),
+                    source.name(),
+                    nvrtc.version.0,
+                    nvrtc.version.1
+                ));
+                unfit.get_or_insert(nvrtc);
+            }
+            _ => return Ok(Loaded { nvrtc, fits: true }),
+        }
+    }
+    match unfit {
+        Some(nvrtc) => Ok(Loaded { nvrtc, fits: false }),
+        None => Err(NvrtcError::Missing { tried, searched }),
+    }
 }
 
 /// A loaded NVRTC
@@ -359,35 +409,20 @@ impl Nvrtc {
     /// The first of [`candidates`] that loads with its builtins, with `managed` the
     /// directories warpspec installed NVRTC into, in the order to prefer them
     pub fn load_from(managed: &[PathBuf]) -> Result<Self, NvrtcError> {
-        let mut tried = Vec::new();
-        let mut searched: Vec<PathBuf> = Vec::new();
-        for Candidate { path, source } in candidates(managed) {
-            // a path that is not there is noted once per directory, not per file name
-            if source != Source::Override
-                && let Some(dir) = path.parent().filter(|d| !d.as_os_str().is_empty())
-                && !path.exists()
-            {
-                if !searched.iter().any(|d| d == dir) {
-                    searched.push(dir.to_path_buf());
-                }
-                continue;
-            }
-            match Self::open(&path, source) {
-                Ok(n) => return Ok(n),
-                Err(Opened::Failed(why)) => {
-                    tried.push(format!("{} ({}): {why}", path.display(), source.name()))
-                }
-                Err(Opened::Broken(e)) => return Err(e),
-            }
-        }
-        Err(NvrtcError::Missing { tried, searched })
+        load_first(candidates(managed), None).map(|l| l.nvrtc)
+    }
+
+    /// As [`Nvrtc::load_from`], passing over each NVRTC that does not compile for compute
+    /// capability `capability` while a later one does
+    pub fn load_for(managed: &[PathBuf], capability: Option<u32>) -> Result<Loaded, NvrtcError> {
+        load_first(candidates(managed), capability)
     }
 
     /// The NVRTC at `path`, a file or a name for the loader to find, with the builtins of its
-    /// version: those beside it, else, for a name, the loader's
-    pub fn open(path: &Path, source: Source) -> Result<Self, Opened> {
+    /// version: those beside it, else, for a name, the loader's; or why it is not usable
+    pub fn open(path: &Path, source: Source) -> Result<Self, String> {
         // SAFETY: loading NVRTC runs only its own initializers
-        let lib = unsafe { Library::new(path) }.map_err(|e| Opened::Failed(e.to_string()))?;
+        let lib = unsafe { Library::new(path) }.map_err(|e| e.to_string())?;
         let version = (|| {
             let (mut major, mut minor) = (0, 0);
             let version = sym!(lib, "nvrtcVersion", VersionFn);
@@ -400,7 +435,7 @@ impl Nvrtc {
                 }),
             }
         })()
-        .map_err(Opened::Broken)?;
+        .map_err(|e| format!("not an NVRTC: {e}"))?;
         let name = builtins_name(version.0, version.1);
         // the copy beside the library is the one built with it
         let beside = path
@@ -411,10 +446,10 @@ impl Nvrtc {
         let builtins = beside.unwrap_or_else(|| PathBuf::from(&name));
         // SAFETY: the builtins library runs only its own initializers
         let b = unsafe { Library::new(&builtins) }.map_err(|e| {
-            Opened::Failed(format!(
+            format!(
                 "NVRTC {}.{} loaded, but not its builtins {name}, which are neither beside it nor on the loader's path: {e}",
                 version.0, version.1
-            ))
+            )
         })?;
         Ok(Self {
             lib,

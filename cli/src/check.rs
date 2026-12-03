@@ -221,10 +221,10 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
             };
             let setup = GpuSetup {
                 cache_root: &cache.root,
-                // --json and a run without a terminal never prompt
-                nvrtc: nvrtc_install::consent_from_env(
-                    opts.install_nvrtc,
-                    opts.progress && cc_toolchain::interactive(),
+                nvrtc: nvrtc_consent(
+                    opts,
+                    std::env::var("WARPSPEC_INSTALL_NVRTC").ok().as_deref(),
+                    cc_toolchain::interactive(),
                 ),
                 progress: opts.progress,
             };
@@ -662,6 +662,17 @@ pub fn gen_only(
         eprintln!("note: {n}");
     }
     Ok(())
+}
+
+/// Consent to download NVRTC: `--install-nvrtc` or `WARPSPEC_INSTALL_NVRTC` (`env`) grant
+/// it, and only a run with progress on a terminal asks; `--json` turns progress off, so a JSON
+/// check never prompts, even at a terminal
+pub fn nvrtc_consent(
+    opts: &CheckOptions,
+    env: Option<&str>,
+    interactive: bool,
+) -> cc_toolchain::Consent {
+    nvrtc_install::consent(opts.install_nvrtc, env, opts.progress && interactive)
 }
 
 #[cfg(test)]
