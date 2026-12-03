@@ -336,6 +336,8 @@ impl Builtins {
     pub fn tlc_name(&self, name: &str) -> Option<R<CV>> {
         match name {
             "JavaTime" => Some(if self.in_frame() {
+                // a cached generation would freeze the time TLC reads on every run
+                self.effect("reads the time (JavaTime)".into());
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs())

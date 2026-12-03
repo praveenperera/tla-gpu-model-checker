@@ -3367,6 +3367,37 @@ fn unchanged_inputs_skip_the_generator_and_a_module_edit_reruns_it() {
 }
 
 #[test]
+fn a_changed_environment_variable_reaches_ioenv_on_the_next_check() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        dir.path().join("Env.tla"),
+        "---- MODULE Env ----\nEXTENDS IOUtils, TLC\nVARIABLE x\n\
+         ASSUME PrintT(IOEnv.WS_ENV_PROBE)\nInit == x = 0\nNext == x' = x\n====\n",
+    )
+    .expect("write Env.tla");
+    std::fs::write(dir.path().join("Env.cfg"), "INIT Init\nNEXT Next\n").expect("write Env.cfg");
+    let spec = dir.path().join("Env.tla");
+    let check = |value: &str| {
+        let v = json(
+            &warpspec(&[
+                "check",
+                spec.to_str().expect("utf-8 path"),
+                "--cpu",
+                "--json",
+            ])
+            .env("WS_ENV_PROBE", value)
+            .output()
+            .expect("run warpspec"),
+        );
+        assert_eq!(v["result"], "ok", "{v}");
+        assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
+        v["prints"].clone()
+    };
+    assert_eq!(check("one"), serde_json::json!(["\"one\""]));
+    assert_eq!(check("two"), serde_json::json!(["\"two\""]));
+}
+
+#[test]
 fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
     let dir = tempfile::tempdir().expect("temp dir");
     let write = |name: &str, text: &str| {
