@@ -46,8 +46,9 @@ pub struct NvrtcRelease {
     pub sha256: &'static str,
     pub size: u64,
     pub kind: ArchiveKind,
-    /// The oldest compute capability this NVRTC compiles for, such as 75 for sm_75
-    pub min_capability: u32,
+    /// The compute capabilities this NVRTC compiles for, as its `nvrtcGetSupportedArchs`
+    /// lists them, such as 75 for sm_75
+    pub archs: &'static [u32],
     /// The CUDA major version a driver must run to load what this NVRTC compiles
     pub driver_major: i32,
 }
@@ -66,6 +67,11 @@ impl NvrtcRelease {
         self.size.div_ceil(1 << 20)
     }
 
+    /// Whether this NVRTC compiles for compute capability `capability`
+    pub fn compiles_for(&self, capability: u32) -> bool {
+        self.archs.contains(&capability)
+    }
+
     fn archive_name(&self) -> &'static str {
         match self.kind {
             ArchiveKind::TarXz => "nvrtc.tar.xz",
@@ -73,6 +79,14 @@ impl NvrtcRelease {
         }
     }
 }
+
+/// What NVRTC 13.5.37's `nvrtcGetSupportedArchs` lists
+const ARCHS_13_5: &[u32] = &[75, 80, 86, 87, 88, 89, 90, 100, 103, 107, 110, 120, 121];
+
+/// What NVRTC 12.9.86's `nvrtcGetSupportedArchs` lists
+const ARCHS_12_9: &[u32] = &[
+    50, 52, 53, 60, 61, 62, 70, 72, 75, 80, 86, 87, 89, 90, 100, 101, 103, 120, 121,
+];
 
 /// The pinned archives, newest NVRTC first, from NVIDIA's `redistrib_13.5.0.json` and
 /// `redistrib_12.9.1.json` (12.9.2's lists the same 12.9.86 archives)
@@ -85,7 +99,7 @@ pub const RELEASES: &[NvrtcRelease] = &[
         sha256: "aa4df05e6d97304a1443af87690f20a7a38b0fef4169d34cf30c860ba5ee28fa",
         size: 76_824_476,
         kind: ArchiveKind::TarXz,
-        min_capability: 75,
+        archs: ARCHS_13_5,
         driver_major: 13,
     },
     NvrtcRelease {
@@ -96,7 +110,7 @@ pub const RELEASES: &[NvrtcRelease] = &[
         sha256: "588d2d429bb96ad86826ba4237fafa81d2611568229f8f0d0cb5b738df02f9b8",
         size: 71_796_728,
         kind: ArchiveKind::TarXz,
-        min_capability: 75,
+        archs: ARCHS_13_5,
         driver_major: 13,
     },
     NvrtcRelease {
@@ -107,7 +121,7 @@ pub const RELEASES: &[NvrtcRelease] = &[
         sha256: "45d0e8df96de8c78e4d6bbc7dbed3f025b11e551a72595959daaabdb879278da",
         size: 345_771_129,
         kind: ArchiveKind::Zip,
-        min_capability: 75,
+        archs: ARCHS_13_5,
         driver_major: 13,
     },
     NvrtcRelease {
@@ -118,7 +132,7 @@ pub const RELEASES: &[NvrtcRelease] = &[
         sha256: "82913658363892dbc0f2638b070476234476e06e084fed60db861cb7e161a6af",
         size: 114_231_976,
         kind: ArchiveKind::TarXz,
-        min_capability: 50,
+        archs: ARCHS_12_9,
         driver_major: 12,
     },
     NvrtcRelease {
@@ -129,7 +143,7 @@ pub const RELEASES: &[NvrtcRelease] = &[
         sha256: "fb2d50c791465f333fc2236d2419170cf7a7886f48dd9b967a10f8233c686029",
         size: 53_265_740,
         kind: ArchiveKind::TarXz,
-        min_capability: 50,
+        archs: ARCHS_12_9,
         driver_major: 12,
     },
     NvrtcRelease {
@@ -140,7 +154,7 @@ pub const RELEASES: &[NvrtcRelease] = &[
         sha256: "1aa0644fa53c8ca34cdc73db17bcc73530557bdd3f582c7bfdbd7916c8b48f65",
         size: 314_608_748,
         kind: ArchiveKind::Zip,
-        min_capability: 50,
+        archs: ARCHS_12_9,
         driver_major: 12,
     },
 ];
@@ -173,7 +187,7 @@ pub fn pick(
     let mut on = RELEASES.iter().filter(|r| r.platform == platform);
     let fits = |r: &&NvrtcRelease| {
         driver.is_some_and(|(major, _)| major >= r.driver_major)
-            && capability.is_none_or(|c| c >= r.min_capability)
+            && capability.is_none_or(|c| r.compiles_for(c))
     };
     on.clone().find(fits).or_else(|| on.next_back())
 }
@@ -214,7 +228,7 @@ pub fn offers(capability: u32) -> bool {
     this_platform().is_some_and(|p| {
         RELEASES
             .iter()
-            .any(|r| r.platform == p && capability >= r.min_capability)
+            .any(|r| r.platform == p && r.compiles_for(capability))
     })
 }
 
@@ -391,7 +405,7 @@ impl Setup<'_> {
                 format!("warpspec pins no NVRTC download for this platform; {NO_DOWNLOAD}"),
             );
         };
-        if let Some(c) = self.capability.filter(|&c| c < release.min_capability) {
+        if let Some(c) = self.capability.filter(|&c| !release.compiles_for(c)) {
             return refuse(
                 unfit,
                 format!(
@@ -430,15 +444,23 @@ impl Setup<'_> {
                 );
             }
             let dir = install(release, self.cache_root, self.fetch)?;
-            (self.locate)(&managed, self.capability)
-                .map(|l| (l.nvrtc, Some(dir.clone())))
-                .map_err(|e| {
-                    format!(
-                        "installed NVRTC {} into {}, but it does not load: {e}",
-                        release.version,
-                        dir.display()
-                    )
-                })
+            match (self.locate)(&managed, self.capability) {
+                Ok(Loaded { nvrtc, fits: true }) => Ok((nvrtc, Some(dir))),
+                Ok(Loaded { nvrtc, .. }) => Err(format!(
+                    "installed NVRTC {} into {}, but discovery found NVRTC {}.{} ({}), which does not compile for sm_{}",
+                    release.version,
+                    dir.display(),
+                    nvrtc.version.0,
+                    nvrtc.version.1,
+                    nvrtc.path,
+                    self.capability.unwrap_or(0)
+                )),
+                Err(e) => Err(format!(
+                    "installed NVRTC {} into {}, but it does not load: {e}",
+                    release.version,
+                    dir.display()
+                )),
+            }
         })();
         match installed {
             Ok((nvrtc, installed)) => Ok(Found { nvrtc, installed }),
@@ -530,6 +552,16 @@ pub fn install(
     let dest = install_dir(cache_root, release);
     let parent = dest.parent().expect("install_dir has a parent");
     std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    // a copy set aside by an install that stopped before the new one took its place goes back
+    // first; the caller holds the install lock, so no other install is between its renames
+    let backup = parent.join(format!(
+        ".{}.replaced",
+        dest.file_name().unwrap_or_default().to_string_lossy()
+    ));
+    if !dest.exists() && backup.exists() {
+        std::fs::rename(&backup, &dest)
+            .map_err(|e| format!("restore {}: {e}", backup.display()))?;
+    }
     // staging sits beside the destination so the final rename stays on one file system
     let staging = TempDir(parent.join(format!(
         ".{}-{}-{}",
@@ -583,15 +615,28 @@ pub fn install(
     run_tar(extract, &format!("unpack {}", archive.display()))?;
 
     let from = unpacked.join(top);
-    // a copy already there failed to load; it leaves with the staging directory once the new
-    // one is in place, and goes back if the new one cannot be
-    let replaced = staging.path().join("replaced");
-    let moved_old = dest.exists() && std::fs::rename(&dest, &replaced).is_ok();
+    // a copy already there failed discovery; it waits outside staging, which the error paths
+    // delete, until the new one is in place, and goes back if the new one cannot be
+    let moved_old = dest.exists();
+    if moved_old {
+        if backup.exists() {
+            std::fs::remove_dir_all(&backup)
+                .map_err(|e| format!("remove {}: {e}", backup.display()))?;
+        }
+        std::fs::rename(&dest, &backup)
+            .map_err(|e| format!("move {} aside: {e}", dest.display()))?;
+    }
     match std::fs::rename(&from, &dest) {
-        Ok(()) => Ok(dest),
+        Ok(()) => {
+            if moved_old {
+                let _ = std::fs::remove_dir_all(&backup);
+            }
+            Ok(dest)
+        }
         Err(e) => {
             if moved_old {
-                let _ = std::fs::rename(&replaced, &dest);
+                // when this fails too, the next install restores it
+                let _ = std::fs::rename(&backup, &dest);
             }
             Err(format!(
                 "move {} to {}: {e}",
@@ -798,6 +843,12 @@ mod tests {
         // widely loadable
         assert_eq!(v(None, Some(120)), Some("12.9.86"));
         assert_eq!(v(Some((11, 8)), Some(86)), Some("12.9.86"));
+        // sm_101, which CUDA 13 renamed sm_110, compiles with 12.9's only
+        assert_eq!(v(Some((13, 0)), Some(101)), Some("12.9.86"));
+        assert_eq!(v(Some((13, 0)), Some(110)), Some("13.5.37"));
+        // a target neither compiles for falls back to 12.9's, which Setup then never offers
+        let none = pick("linux-x86_64", Some((13, 0)), Some(85)).unwrap();
+        assert!(!none.compiles_for(85));
         assert_eq!(
             pick("windows-x86_64", Some((13, 1)), None)
                 .unwrap()
@@ -962,7 +1013,7 @@ mod tests {
             sha256: String::leak(sha256_file(&archive).unwrap()),
             size: std::fs::metadata(&archive).unwrap().len(),
             kind: ArchiveKind::TarXz,
-            min_capability: 0,
+            archs: &[70, 120],
             driver_major: 0,
         };
         (release, archive)
@@ -1031,6 +1082,19 @@ mod tests {
                 .to_string()
         );
         assert_eq!(std::fs::read_dir(cache.join("nvrtc")).unwrap().count(), 1);
+
+        // a copy an install set aside and never replaced, as when it stopped between its
+        // renames, comes back on the next install, even one whose download is refused
+        let backup = cache.join("nvrtc").join(".77.3.1-mock.replaced");
+        std::fs::rename(&dir, &backup).unwrap();
+        install(&wrong, &cache, &fetch).unwrap_err();
+        assert!(!backup.exists());
+        assert_eq!(tree(&dir).len(), 6);
+        // reinstalling over a copy replaces it and leaves no backup
+        std::fs::write(dir.join("lib/stale"), "old").unwrap();
+        assert_eq!(install(&release, &cache, &fetch).unwrap(), dir);
+        assert!(!dir.join("lib/stale").exists() && !backup.exists());
+        assert_eq!(tree(&dir).len(), 6);
 
         // an archive without the builtins is refused before anything is unpacked
         let (bare, bare_archive) = mock_release(r.path(), false);
@@ -1242,7 +1306,7 @@ mod tests {
 
         // a release that does not compile for the GPU is never offered
         let old = NvrtcRelease {
-            min_capability: 130,
+            archs: &[130],
             ..release
         };
         let mut granted = Answer(true, Vec::new());
