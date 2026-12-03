@@ -133,14 +133,14 @@ pub fn run(
         None => None,
     };
     let mut cap = frontier.unwrap_or(DEFAULT_FRONTIER.max(init.next_power_of_two()));
-    // a growing table briefly holds the old table beside the new one, a quarter its size
+    // a growing table briefly holds the old table beside the new one, at most half its size
     let fits = |k: u32, cap: u64| {
         let table = 8u64 << k;
         let buf = cap.saturating_mul(state_bytes);
         let peak = if fixed.is_some() {
             table
         } else {
-            table + table / 4
+            table + table / 2
         };
         k <= MAX_SLOTS_LOG2
             && table <= gpu.max_buffer() as u64
@@ -332,6 +332,13 @@ pub fn stage(
     };
     report.timings.build_s = ran.compile_s;
     if opts.build_only {
+        note_to(
+            report,
+            opts,
+            "Metal compiles the model in-process on every check, so --build-only only confirmed \
+             that its MSL compiles; nothing was cached"
+                .to_string(),
+        );
         return Ok(Stage::Done(Verdict::Built));
     }
     report.timings.run_s = ran.run_s;

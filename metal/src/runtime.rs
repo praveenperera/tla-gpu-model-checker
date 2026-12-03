@@ -11,7 +11,7 @@ use std::time::Instant;
 use eyre::{Result, bail, eyre};
 use objc2::rc::Retained;
 use objc2::runtime::ProtocolObject;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSOperatingSystemVersion, NSProcessInfo, NSString};
 use objc2_metal::{
     MTLBuffer, MTLCommandBuffer, MTLCommandBufferStatus, MTLCommandEncoder, MTLCommandQueue,
     MTLCompileOptions, MTLComputeCommandEncoder, MTLComputePipelineState,
@@ -92,7 +92,21 @@ pub enum Arg<'a> {
 }
 
 impl Gpu {
+    /// The system default GPU. Fails before macOS 15, whose Metal first has MSL 3.2 and
+    /// `MTLMathMode`, so a caller can fall back to the CPU instead of aborting on a missing
+    /// selector
     pub fn new() -> Result<Self> {
+        let at_least = NSOperatingSystemVersion {
+            majorVersion: 15,
+            minorVersion: 0,
+            patchVersion: 0,
+        };
+        if !NSProcessInfo::processInfo().isOperatingSystemAtLeastVersion(at_least) {
+            bail!(
+                "the Metal backend needs macOS 15 or later, not {}",
+                NSProcessInfo::processInfo().operatingSystemVersionString()
+            );
+        }
         let device = MTLCreateSystemDefaultDevice().ok_or_else(|| eyre!("no Metal device"))?;
         let queue = device
             .newCommandQueue()

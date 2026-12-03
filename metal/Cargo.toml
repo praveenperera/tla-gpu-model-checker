@@ -16,7 +16,7 @@ serde = { version = "1", features = ["derive"] }
 eyre = "0.6"
 serde_json = { version = "1", features = ["preserve_order"] }
 objc2 = "0.6.5"
-objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError"] }
+objc2-foundation = { version = "0.3.2", default-features = false, features = ["std", "NSString", "NSError", "NSProcessInfo"] }
 objc2-metal = { version = "0.3.2", default-features = false, features = [
     "std",
     "objc2-core-foundation",
