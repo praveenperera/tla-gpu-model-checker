@@ -46,7 +46,7 @@ FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv
 xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 --archive <dir> FuzzInput.cfg FuzzInput.tla
 ```
 
-The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24`, with `WARPSPEC_GEN` set to the `tla-gpu-gen` next to `--warpspec` (a bare name is looked up on `PATH` first, as a shell would, skipping files that are not executable) so the generator is the one built with it, whatever the environment names, and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
+The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24`, with `WARPSPEC_GEN` set to the `tla-gpu-gen` next to `--warpspec` (a bare name is looked up on `PATH` first, as a shell would, skipping files this user may not execute) so the generator is the one built with it, whatever the environment names, and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
 
 | warpspec result | Adapter exit status | FuzzTLA verdict |
 |---|---:|---|

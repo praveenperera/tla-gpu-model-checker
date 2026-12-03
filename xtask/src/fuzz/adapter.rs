@@ -391,19 +391,23 @@ impl WarpspecBin {
     }
 }
 
-/// Whether a shell would run `path`: a file, with an execute bit where the platform has them
+/// Whether a shell would run `path`: a file this process may execute, where the platform
+/// has execute permission
 fn is_executable(path: &Path) -> bool {
-    let Ok(meta) = fs::metadata(path) else {
+    if !path.is_file() {
         return false;
-    };
+    }
     #[cfg(unix)]
     {
-        use std::os::unix::fs::PermissionsExt;
-        meta.is_file() && meta.permissions().mode() & 0o111 != 0
+        use std::ffi::CString;
+        use std::os::unix::ffi::OsStrExt;
+        // access checks the bits that apply to this process's user and groups, not any bit
+        CString::new(path.as_os_str().as_bytes())
+            .is_ok_and(|p| unsafe { libc::access(p.as_ptr(), libc::X_OK) } == 0)
     }
     #[cfg(not(unix))]
     {
-        meta.is_file()
+        true
     }
 }
 
@@ -420,15 +424,18 @@ pub struct AdapterOpts {
     pub archive: Option<PathBuf>,
 }
 
-/// The archive directory name for a module: the digest of its lines but the EXTENDS lines,
+/// The archive directory name for a module: the digest of its lines but the EXTENDS clause,
 /// where `fuzztla print` names more modules than the file FuzzTLA checks. Layout is kept, as
 /// indentation decides which conjunction list a TLA+ line belongs to
 pub fn archive_key(module: &str) -> String {
-    let body: Vec<&str> = module
-        .lines()
-        .filter(|l| !l.starts_with("EXTENDS"))
-        .collect();
+    let body: Vec<&str> = module.lines().filter(|l| !is_extends_clause(l)).collect();
     digest(&body.join("\n"))
+}
+
+/// Whether `line` is an EXTENDS clause, not a definition whose name starts with EXTENDS
+fn is_extends_clause(line: &str) -> bool {
+    line.strip_prefix("EXTENDS")
+        .is_some_and(|rest| rest.is_empty() || rest.starts_with(char::is_whitespace))
 }
 
 /// The archive directory name for a cfg under its module's: FuzzTLA checks one module text
@@ -570,12 +577,27 @@ mod tests {
     fn a_bare_warpspec_is_found_on_path() {
         use std::os::unix::fs::PermissionsExt;
         let (shadow, dir) = (tempfile::tempdir().unwrap(), tempfile::tempdir().unwrap());
-        // a file a shell would not run, earlier on PATH, is passed over
+        // files a shell would not run, earlier on PATH, are passed over: one with no execute
+        // bit, and one only others may execute
         fs::write(shadow.path().join("warpspec"), "").unwrap();
+        let others = tempfile::tempdir().unwrap();
+        fs::write(others.path().join("warpspec"), "").unwrap();
+        fs::set_permissions(
+            others.path().join("warpspec"),
+            fs::Permissions::from_mode(0o001),
+        )
+        .unwrap();
         let bin = dir.path().join("warpspec");
         fs::write(&bin, "").unwrap();
         fs::set_permissions(&bin, fs::Permissions::from_mode(0o755)).unwrap();
-        let path_var = std::env::join_paths([shadow.path(), dir.path()]).unwrap();
+        // root may execute a file with any execute bit, as its shell would
+        let root = unsafe { libc::geteuid() } == 0;
+        let mut dirs = vec![shadow.path()];
+        if !root {
+            dirs.push(others.path());
+        }
+        dirs.push(dir.path());
+        let path_var = std::env::join_paths(dirs).unwrap();
         let found = WarpspecBin::resolve_in(Path::new("warpspec"), Some(&path_var)).unwrap();
         assert_eq!(found.path(), bin);
         assert_eq!(found.generator(), dir.path().join("tla-gpu-gen"));
@@ -601,6 +623,11 @@ mod tests {
             archive_key("Init == x = 1\nNext ==\n  /\\ x' = 2\n     /\\ y = 2\n")
         );
         assert_ne!(archive_key("x = DOMAIN f"), archive_key("x = DOMAINf"));
+        // only the EXTENDS clause is left out, not a name that starts with it
+        assert_ne!(
+            archive_key("EXTENDS_FLAG == x = 0\n"),
+            archive_key("EXTENDS_FLAG == x = 1\n")
+        );
         assert_ne!(archive_key("x = \"a b\""), archive_key("x = \"ab\""));
         // a line break ends a comment, so it can bring a line into effect
         assert_ne!(
