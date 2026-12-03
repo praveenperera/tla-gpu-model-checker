@@ -494,10 +494,6 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         live,
     }));
 
-    // the generated runner checks these over every state (`liveness.rs`), a path no library
-    // has been tested on
-    ensure!(!(m.has_symmetry && !meta.live.checks.is_empty()), "temporal PROPERTIES under SYMMETRY are not supported (the quotient graph's cycles are not behaviors)");
-
     let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };
     // SAFETY: the ABI's init contract; `init` outlives the call
     let status = unsafe { init_fn(vt.ctx, init_tramp, (&raw mut init).cast()) };
@@ -1443,11 +1439,12 @@ mod tests {
         refuse(&|_, m| m.name = StrRef { ptr: b"\xff".as_ptr(), len: 1 }, "name is not UTF-8");
         assert!(unsafe { install(std::ptr::null(), None, ModelCode::Library(0)) }.is_err());
 
-        // a liveness check of a symmetry-reduced graph could pass on a cycle no behavior has
+        // temporal PROPERTIES under SYMMETRY load: `liveness.rs` checks them over every state
         let vt = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();
         unsafe { (*(*vt).meta.cast_mut()).has_symmetry = true };
-        let err = unsafe { install(vt, None, ModelCode::Library(0)) }.unwrap_err();
-        assert!(format!("{err:#}").contains("under SYMMETRY are not supported"), "{err:#}");
+        // parsed, not installed, so no other test's model is replaced
+        let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a symmetric liveness model");
+        assert!(loaded.meta.symmetry && !loaded.meta.live.checks.is_empty());
     }
 
     unsafe extern "C" fn zero_fingerprint(_: *mut c_void, _: *const u64) -> u64 {
