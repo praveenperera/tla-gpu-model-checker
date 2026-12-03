@@ -7,7 +7,7 @@ use std::time::Instant;
 use crate::backend::{Backend, BackendChoice};
 use crate::cache::{self, Cache};
 use crate::generator::{self, GenFlags};
-use crate::outcome::{Stop, StopKind, Verdict, parse_runner};
+use crate::outcome::{Failure, Stop, StopKind, Verdict, parse_runner};
 use crate::report::{CacheInfo, Draft, Report};
 use crate::runner::{self, BuildPlan, RunPlan};
 use crate::runtime;
@@ -293,7 +293,10 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
 
     let plan = run_plan(opts, gpu.is_some());
     let output = runner::run(&built.path, &plan)?;
-    let parsed = parse_runner(output.success, &output.stdout, &output.stderr);
+    let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
+    if opts.continue_search {
+        continued(report, opts, &mut parsed.verdict);
+    }
     report.trace = parsed.trace;
     report.lasso_trace = parsed.lasso_trace;
     report.trace_text = parsed.trace_text;
@@ -345,6 +348,31 @@ fn backend_choice(opts: &CheckOptions) -> Result<BackendChoice, Stop> {
         );
     }
     Ok(BackendChoice::Cpu)
+}
+
+/// What a `--continue` verdict adds: the search's own capacity hint, and a note when a
+/// successor it could not build left states unreached
+fn continued(report: &mut Draft, opts: &CheckOptions, verdict: &mut Verdict) {
+    match verdict {
+        Verdict::Stopped(s) if s.kind == StopKind::Capacity => {
+            s.hint = Some(
+                "raise --slots; --continue keeps every state in the fingerprint table".to_string(),
+            );
+        }
+        Verdict::Violations { found, .. }
+            if found
+                .all()
+                .iter()
+                .any(|f| f.failure == Failure::EncodingOverflow(None)) =>
+        {
+            note_to(
+                report,
+                opts,
+                "a successor overflowed the state encoding or failed to evaluate, so the search skipped it and the states only it leads to; the totals and counts cover the states reached".to_string(),
+            );
+        }
+        _ => {}
+    }
 }
 
 pub(crate) fn note_to(report: &mut Draft, opts: &CheckOptions, n: String) {

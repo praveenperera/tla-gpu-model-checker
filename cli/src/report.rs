@@ -239,6 +239,15 @@ impl Report {
                 for f in found.all() {
                     println!("  {}", found_line(f));
                 }
+                if found
+                    .all()
+                    .iter()
+                    .any(|f| f.failure == Failure::EncodingOverflow(None))
+                {
+                    println!(
+                        "The search skipped the successors it could not build, so these totals cover only the states it reached."
+                    );
+                }
                 print_totals(stats);
             }
             Verdict::Violated { .. } | Verdict::Deadlock | Verdict::LivenessViolated { .. } => {
@@ -305,7 +314,8 @@ fn found_line(f: &Found) -> String {
             format!("Encoding overflow while evaluating invariant {name} in")
         }
         Failure::EncodingOverflow(None) => {
-            "A successor holds a value outside the state encoding from".to_string()
+            "A successor overflows the state encoding, or an action fails to evaluate, in"
+                .to_string()
         }
         Failure::Deadlock => "Deadlock reached in".to_string(),
     };

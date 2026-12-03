@@ -1023,6 +1023,108 @@ mod continue_search {
     }
 
     #[test]
+    fn wide_levels_give_the_same_report_on_any_thread_count() {
+        // levels of up to a few thousand states, so every worker reaches successors others
+        // reach too
+        let want = tlc("continue_wide-continue-w1.log");
+        let report = |threads: &str| {
+            let out = run(&[
+                "check",
+                "cli/tests/specs/ContinueWide.tla",
+                "--cpu",
+                "--continue",
+                "--json",
+                "--threads",
+                threads,
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{v}");
+            v
+        };
+        let one = report("1");
+        assert_eq!(counts(&one), (want.distinct, want.generated, want.depth));
+        assert_eq!(counts(&one), (32_768, 143_361, 36));
+        assert!(
+            one["stats"]["widest_level"].as_u64().expect("widest") > 2048,
+            "{one}"
+        );
+        let found = one["violations"].as_array().expect("violations");
+        let names: Vec<&str> = found
+            .iter()
+            .map(|f| f["name"].as_str().expect("name"))
+            .collect();
+        assert_eq!(names, ["SumNotTwo", "NotCorner"]);
+        for f in found {
+            let name = f["name"].as_str().expect("name");
+            assert_eq!(f["states"].as_u64(), Some(want.failed[name]), "{name}");
+            assert_eq!(
+                f["depth"].as_u64(),
+                Some(want.first[name].len() as u64),
+                "{name}"
+            );
+        }
+
+        let many = report("8");
+        assert_eq!(counts(&many), counts(&one));
+        assert_eq!(many["violations"], one["violations"]);
+    }
+
+    #[test]
+    fn a_property_of_several_clauses_is_one_failure() {
+        // TLC names each []P clause of Both by its location and reports 4 and 3 states; the
+        // report gathers them under Both
+        let want = tlc("continue_grid_property-continue-w1.log");
+        let (out, v) = continued(&[
+            "check",
+            "cli/tests/specs/ContinueGrid.tla",
+            "cli/tests/specs/ContinueGridProperty.cfg",
+        ]);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(counts(&v), (want.distinct, want.generated, want.depth));
+        let found = v["violations"].as_array().expect("violations");
+        assert_eq!(found.len(), 1, "{v}");
+        assert_eq!(found[0]["name"], "Both");
+        assert_eq!(
+            found[0]["states"].as_u64(),
+            Some(want.failed.values().sum())
+        );
+        assert_eq!(found[0]["states"], 7);
+        assert_eq!(found[0]["depth"], 3);
+    }
+
+    #[test]
+    fn a_skipped_successor_is_reported_with_partial_totals() {
+        // 10 \div (2 - x) fails at x = 2, where the default run stops, and the search goes on
+        // to x = 3; the action that failed still counts as generated
+        let (out, v) = continued(&["check", "specs/regress/GuardErr.tla"]);
+        assert_eq!(out.status.code(), Some(75), "{v}");
+        let found = v["violations"].as_array().expect("violations");
+        assert_eq!(found.len(), 1, "{v}");
+        assert_eq!(found[0]["kind"], "encoding_overflow");
+        assert!(found[0]["name"].is_null(), "{v}");
+        assert_eq!(
+            (found[0]["states"].as_u64(), found[0]["depth"].as_u64()),
+            (Some(1), Some(3))
+        );
+        assert_eq!(counts(&v), (4, 5, 4));
+        assert!(
+            v["notes"].as_array().expect("notes").iter().any(|n| n
+                .as_str()
+                .is_some_and(|n| n.contains("cover the states reached"))),
+            "{v}"
+        );
+
+        let (full, v) = continued(&["check", "cli/tests/specs/ContinueGrid.tla", "--slots", "2"]);
+        assert_eq!(full.status.code(), Some(1), "{v}");
+        assert_eq!(v["error"]["kind"], "capacity");
+        let hint = v["error"]["hint"].as_str().expect("hint");
+        assert!(
+            hint.contains("--slots") && !hint.contains("--compact"),
+            "{hint}"
+        );
+    }
+
+    #[test]
     fn gpu_and_compact_are_usage_errors() {
         for extra in [&["--gpu"][..], &["--compact", "1024"][..]] {
             let out = run(&[

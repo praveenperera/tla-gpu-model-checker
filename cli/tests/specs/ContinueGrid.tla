@@ -18,4 +18,7 @@ NotXTwo == x # 2
 \* fails in (3, 3), (4, 2) and (4, 3); (2, 4) cannot occur, and a state failing both
 \* invariants reports only NotXTwo, the first in the cfg
 SumBelowSix == x + y < 6
+
+\* both as one PROPERTY of two clauses, which fails in all 7 of those states
+Both == [](x # 2) /\ [](x + y < 6)
 ====

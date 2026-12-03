@@ -306,18 +306,24 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], threads: usize, limit: u64) 
     let mut levels: Vec<Vec<(P::St, usize)>> = Vec::new();
     // (level, index) of the state each target's path ends in
     let mut ends: Vec<Option<(usize, usize)>> = vec![None; targets.len()];
-    // marks each target a new state with invariant code `code` at `at` fails as, unless found
-    let hit = |ends: &mut [Option<(usize, usize)>], code: u32, at: (usize, usize)| {
+    // ends each invariant target not yet ended at the first of level `d`'s states, given as
+    // (invariant code, index), that fails as it says; a level counts only once it fits the limit
+    let hit = |ends: &mut [Option<(usize, usize)>], d: usize, failing: &[(u32, usize)]| {
         for (t, end) in targets.iter().zip(ends.iter_mut()) {
-            if end.is_none() && matches!(t, Target::Invariant(want) if *want == code) {
-                *end = Some(at);
+            if let (None, Target::Invariant(want)) = (*end, t) {
+                *end = failing.iter().find(|(code, _)| code == want).map(|&(_, i)| (d, i));
             }
         }
     };
     let mut first = Vec::new();
+    let mut failing = Vec::new();
     for s in P::init() {
         if seen.insert(P::fingerprint(s)) {
-            hit(&mut ends, P::invariants_hold(s), (0, first.len()));
+            let code = P::invariants_hold(s);
+            if code != 0 {
+                failing.push((code, first.len()));
+            }
+
             first.push((*s, usize::MAX));
         }
     }
@@ -330,6 +336,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], threads: usize, limit: u64) 
             break 'search Some(over());
         }
 
+        hit(&mut ends, 0, &failing);
         loop {
             if ends.iter().all(Option::is_some) {
                 break 'search None;
@@ -364,11 +371,14 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], threads: usize, limit: u64) 
                 break 'search Some(over());
             }
 
-            let mut next = Vec::new();
+            let (mut next, mut failing) = (Vec::new(), Vec::new());
             for o in level.chunks {
                 for (t, fp, code, parent) in o.kids {
                     if seen.insert(fp) {
-                        hit(&mut ends, code, (d + 1, next.len()));
+                        if code != 0 {
+                            failing.push((code, next.len()));
+                        }
+
                         next.push((t, parent));
                     }
                 }
@@ -379,6 +389,8 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], threads: usize, limit: u64) 
             if total > limit {
                 break 'search Some(over());
             }
+
+            hit(&mut ends, d + 1, &failing);
         }
     };
 
@@ -456,7 +468,7 @@ fn action<P: Spec>(path: &Path<P::St>, i: usize) -> &'static str {
 pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Rendered> {
     let (kind, name, head) = match (path.target, inv) {
         (Target::Deadlock, _) => ("deadlock", None, "Error: Deadlock reached.".to_string()),
-        (Target::Overflow, _) => ("encoding overflow", None, "Error: Encoding overflow: a successor of the last state holds a value outside the state encoding.".to_string()),
+        (Target::Overflow, _) => ("encoding overflow", None, "Error: Encoding overflow: a successor of the last state holds a value outside the state encoding, or evaluating an action on it failed.".to_string()),
         (Target::Invariant(_), Some(InvFailure::Violated(n))) => ("invariant", Some(n), format!("Error: Invariant {n} is violated")),
         (Target::Invariant(_), Some(InvFailure::EvalError(n))) => ("invariant evaluation error", Some(n), format!("Error: Evaluating invariant {n} failed")),
         (Target::Invariant(_), Some(InvFailure::Overflow(n))) => ("invariant encoding overflow", Some(n), format!("Error: Encoding overflow evaluating invariant {n}")),
@@ -1024,5 +1036,14 @@ pub(crate) mod tests {
         assert_eq!(kept(through as u64).unwrap(), 3);
         let e = kept(1).unwrap_err().to_string();
         assert!(e.contains("--trace-limit (1 states)"), "{e}");
+
+        // an invariant fails in the level that passes the limit, which yields no trace
+        type D = trace_diehard::Params;
+        // NotSolved, the second invariant
+        let target = Target::Invariant(2);
+        let through = failing_states::<D>(target) as u64;
+        assert_eq!(reconstruct::<D>(target, 2, through).unwrap().states.len(), 7);
+        let e = reconstruct::<D>(target, 2, through - 1).unwrap_err().to_string();
+        assert!(e.contains("--trace-limit"), "{e}");
     }
 }

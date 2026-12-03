@@ -199,43 +199,78 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs) -> R
     }
 
     let secs = start.elapsed().as_secs_f64();
-    let mut failures: Vec<(Failure, Seen)> = found.0.into_iter().collect();
-    failures.sort_by_key(|(f, _)| rank::<P>(*f));
-    let violations = report::<P>(&failures, threads, t)?;
+    let kinds = kinds::<P>(found)?;
+    let violations = report::<P>(&kinds, threads, t);
     let mut out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline, "continue": true}));
-    out["status"] = json!(if failures.is_empty() { "ok" } else { "violations" });
+    out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
     Ok(out)
 }
 
-/// Each failure as the report lists it, with its trace when `t` asks for one; prints each
-/// trace on stderr as TLC prints a counterexample
-fn report<P: Spec>(failures: &[(Failure, Seen)], threads: usize, t: TraceArgs) -> Result<Vec<Value>> {
-    let paths = match (t.no_trace, failures.is_empty()) {
-        (false, false) => {
-            let targets: Vec<Target> = failures.iter().map(|(f, _)| f.target()).collect();
-            trace::reconstruct_all::<P>(&targets, threads, t.trace_limit).into_iter().map(Some).collect()
-        }
-        _ => failures.iter().map(|_| None).collect::<Vec<_>>(),
-    };
+/// A kind of failure as the report lists it. Invariant codes that name the same failure count
+/// as one kind: a PROPERTY of several `[]P` clauses checks each clause as an invariant of its
+/// own under the property's name
+struct Kind {
+    /// The invariant failure it names; `None` for a successor overflow or a deadlock
+    inv: Option<InvFailure>,
+    /// The failures it gathers, in rank order
+    failures: Vec<Failure>,
+    seen: Seen,
+}
 
-    let mut out = Vec::with_capacity(failures.len());
-    for (&(f, seen), path) in failures.iter().zip(paths) {
-        let (inv, kind, name) = match f {
-            Failure::Invariant(code) => {
-                let inv = InvFailure::parse::<P>(code)?;
-                let (kind, name) = match inv {
-                    InvFailure::Violated(n) => ("invariant", n),
-                    InvFailure::EvalError(n) => ("evaluation", n),
-                    InvFailure::Overflow(n) => ("encoding_overflow", n),
-                };
-                (Some(inv), kind, Some(name))
-            }
-            Failure::Overflow => (None, "encoding_overflow", None),
-            Failure::Deadlock => (None, "deadlock", None),
+/// The failures found, gathered into kinds and in rank order
+fn kinds<P: Spec>(found: Found) -> Result<Vec<Kind>> {
+    let mut failures: Vec<(Failure, Seen)> = found.0.into_iter().collect();
+    failures.sort_by_key(|(f, _)| rank::<P>(*f));
+    let mut kinds: Vec<Kind> = Vec::new();
+    for (f, seen) in failures {
+        let inv = match f {
+            Failure::Invariant(code) => Some(InvFailure::parse::<P>(code)?),
+            Failure::Overflow | Failure::Deadlock => None,
         };
-        let mut v = json!({"kind": kind, "name": name, "states": seen.states, "depth": seen.depth, "trace": null, "text": null});
-        match path.map(|p| p.and_then(|p| trace::render::<P>(&p, inv))) {
+        // a successor overflow and a deadlock are one failure each
+        match kinds.iter_mut().find(|k| inv.is_some() && k.inv == inv) {
+            Some(k) => {
+                k.failures.push(f);
+                k.seen.states += seen.states;
+                k.seen.depth = k.seen.depth.min(seen.depth);
+            }
+            None => kinds.push(Kind { inv, failures: vec![f], seen }),
+        }
+    }
+
+    Ok(kinds)
+}
+
+/// Each kind of failure as the report lists it, with its trace when `t` asks for one; prints
+/// each trace on stderr as TLC prints a counterexample
+fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
+    let targets: Vec<Target> = kinds.iter().flat_map(|k| k.failures.iter().map(|f| f.target())).collect();
+    let mut paths = match (t.no_trace, targets.is_empty()) {
+        (false, false) => trace::reconstruct_all::<P>(&targets, threads, t.trace_limit).into_iter().map(Some).collect(),
+        _ => targets.iter().map(|_| None).collect::<Vec<_>>(),
+    }
+    .into_iter();
+
+    let mut out = Vec::with_capacity(kinds.len());
+    for k in kinds {
+        let (kind, name) = match (k.inv, k.failures[0]) {
+            (Some(InvFailure::Violated(n)), _) => ("invariant", Some(n)),
+            (Some(InvFailure::EvalError(n)), _) => ("evaluation", Some(n)),
+            (Some(InvFailure::Overflow(n)), _) => ("encoding_overflow", Some(n)),
+            (None, Failure::Deadlock) => ("deadlock", None),
+            (None, _) => ("encoding_overflow", None),
+        };
+        // the shortest of the kind's paths, the first in rank order among equals, else why the
+        // first has none
+        let mine: Vec<Option<Result<trace::Path<P::St>>>> = paths.by_ref().take(k.failures.len()).collect();
+        let path = mine.into_iter().flatten().reduce(|best, p| match (&best, &p) {
+            (Ok(b), Ok(q)) if q.states.len() < b.states.len() => p,
+            (Err(_), Ok(_)) => p,
+            _ => best,
+        });
+        let mut v = json!({"kind": kind, "name": name, "states": k.seen.states, "depth": k.seen.depth, "trace": null, "text": null});
+        match path.map(|p| p.and_then(|p| trace::render::<P>(&p, k.inv))) {
             Some(Ok(r)) => {
                 eprint!("{}", r.text);
                 v["trace"] = r.json["trace"].clone();
@@ -252,7 +287,7 @@ fn report<P: Spec>(failures: &[(Failure, Seen)], threads: usize, t: TraceArgs) -
         out.push(v);
     }
 
-    Ok(out)
+    out
 }
 
 // the tests run the trace fixtures, which a sweep build leaves out
