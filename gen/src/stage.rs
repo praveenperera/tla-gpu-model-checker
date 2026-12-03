@@ -1198,11 +1198,12 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
             let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
             let other: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
             if keys != other {
-                let s = if domains_stop(&keys, &other) {
-                    Stops::Always
-                } else {
-                    Stops::Never
-                };
+                let s =
+                    if domains_stop(&keys, Shape::of_keys(&keys), &other, Shape::of_keys(&other)) {
+                        Stops::Always
+                    } else {
+                        Stops::Never
+                    };
                 return (s, false);
             }
             match ord.members(&keys) {
@@ -1231,14 +1232,67 @@ fn sig_stops(a: &Sig, b: &Sig, ord: &TlcOrder) -> (Stops, bool) {
     }
 }
 
-/// Whether TLC stops on `x = y` for functions, tuples or records whose domains `xs` and `ys`
-/// differ, before it compares any value. A record stops on anything that is no record, while
-/// of two other domains of one size, TLC compares the domains themselves, stopping on keys of
-/// two kinds, such as a tuple's indices and a record's names
-fn domains_stop(xs: &[&CV], ys: &[&CV]) -> bool {
-    let record = |ks: &[&CV]| ks.iter().all(|k| matches!(k, CV::Str(_)));
-    (!xs.is_empty() && record(xs) && !record(ys))
-        || (xs.len() == ys.len() && xs.iter().any(|k| ys.iter().any(|l| top_cv(k) != top_cv(l))))
+/// How TLC holds a function, which decides how it compares two domains: a record (`[a |-> 1]`)
+/// and a tuple (`<<1>>`) each have their own form, while `"a" :> 1` and `2 :> 1` are plain
+/// functions. Constants are one form here whatever made them, so a constant on strings is
+/// taken as a record and one on 1..n as a tuple
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Shape {
+    Record,
+    Tuple,
+    Function,
+}
+
+impl Shape {
+    fn of_cv(c: &CV) -> Self {
+        match c {
+            CV::Rec(fs) if !fs.is_empty() => Shape::Record,
+            CV::Tup(_) => Shape::Tuple,
+            _ => Shape::Function,
+        }
+    }
+
+    fn of(v: &V) -> Self {
+        match v {
+            V::Rec(_) | V::Var(..) => Shape::Record,
+            V::Tup(_) | V::Seq(..) => Shape::Tuple,
+            V::C(c) => Shape::of_cv(c),
+            _ => Shape::Function,
+        }
+    }
+
+    /// The form of a constant with the keys `ks`, which `CV::fun` gives it
+    fn of_keys(ks: &[&CV]) -> Self {
+        if !ks.is_empty() && ks.iter().all(|k| matches!(k, CV::Str(_))) {
+            Shape::Record
+        } else if ks
+            .iter()
+            .enumerate()
+            .all(|(i, k)| **k == CV::Int(i as i64 + 1))
+        {
+            Shape::Tuple
+        } else {
+            Shape::Function
+        }
+    }
+}
+
+/// Whether TLC stops on `x = y` for functions, tuples or records of shapes `x` and `y` whose
+/// domains `xs` and `ys` differ, before it compares any value. A record `x` stops on anything
+/// with a key that is no string. Of two domains of one size, a tuple stops on keys that are no
+/// integers, untyped model values included, and otherwise TLC compares the keys themselves,
+/// stopping on two it cannot compare, though an untyped model value is merely unequal to them
+fn domains_stop(xs: &[&CV], x: Shape, ys: &[&CV], y: Shape) -> bool {
+    let names = |ks: &[&CV]| ks.iter().all(|k| matches!(k, CV::Str(_)));
+    let ints = |ks: &[&CV]| ks.iter().all(|k| matches!(k, CV::Int(_)));
+    (x == Shape::Record && !xs.is_empty() && !names(ys))
+        || (xs.len() == ys.len()
+            && ((x == Shape::Tuple && !ints(ys))
+                || (y == Shape::Tuple && !ints(xs))
+                || xs.iter().any(|k| {
+                    ys.iter()
+                        .any(|l| clash(top_cv(k), top_cv(l)) == Some(Clash::Error))
+                })))
 }
 
 /// Whether TLC stops sorting a set whose elements have signatures `xs`: its sort compares
@@ -1382,7 +1436,7 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
                 let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let other: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
                 if keys != other {
-                    if domains_stop(&keys, &other) {
+                    if domains_stop(&keys, Shape::of_cv(x), &other, Shape::of_cv(y)) {
                         return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
                     }
                     return Ok(false);
@@ -2269,9 +2323,9 @@ impl<'a> Gen<'a> {
                             let idx: Vec<CV> = (1..=l as i64).map(CV::Int).collect();
                             let idx: Vec<&CV> = idx.iter().collect();
                             if matches!(a, Seq(..)) {
-                                domains_stop(&idx, &keys)
+                                domains_stop(&idx, Shape::Tuple, &keys, Shape::of(other))
                             } else {
-                                domains_stop(&keys, &idx)
+                                domains_stop(&keys, Shape::of(other), &idx, Shape::Tuple)
                             }
                         })
                         .collect();
@@ -2306,7 +2360,12 @@ impl<'a> Gen<'a> {
                     |_, _| Ok(C(CV::Bool(true))),
                     |cx, k| {
                         let e = self.seq_at(cx, t, c, &C(CV::Int(k as i64 + 1)))?;
-                        Ok((e, g[k].1.clone()))
+                        // TLC's `=` asks its left side
+                        Ok(if matches!(a, Seq(..)) {
+                            (e, g[k].1.clone())
+                        } else {
+                            (g[k].1.clone(), e)
+                        })
                     },
                 )?
             }
@@ -2326,7 +2385,7 @@ impl<'a> Gen<'a> {
                 let ka: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let kb: Vec<&CV> = h.iter().map(|(k, _)| k).collect();
                 if ka != kb {
-                    return Ok(if domains_stop(&ka, &kb) {
+                    return Ok(if domains_stop(&ka, Shape::of(a), &kb, Shape::of(b)) {
                         Tri::stop()
                     } else {
                         Tri::val(no())

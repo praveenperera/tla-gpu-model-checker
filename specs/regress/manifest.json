@@ -2067,6 +2067,36 @@
           "stateDepth": 1
         }
       ]
+    },
+    {
+      "path": "specs/regress/SeqRecordLeft.tla",
+      "models": [
+        {
+          "path": "specs/regress/SeqRecordLeft.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/FunctionDomainsPass.tla",
+      "models": [
+        {
+          "path": "specs/regress/FunctionDomainsPass.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ModelKeyTuple.tla",
+      "models": [
+        {
+          "path": "specs/regress/ModelKeyTuple.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }
