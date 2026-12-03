@@ -4,7 +4,8 @@
 //! generates twice gets two), each labeled with its action, and one `rank = same` group per
 //! breadth-first level of the states it generated successors from, kept or pruned by the
 //! CONSTRAINT: TLC ranks a state as it writes its first successor, so a state the search
-//! stopped before, or one with no successor, is in no group. Initial states are written once
+//! stopped before, or one with no successor, is in no group, except that the first group holds
+//! every initial state, which TLC ranks as it writes it. Initial states are written once
 //! every one of them passes the invariants and the PROPERTIES' initial predicates. Lines go to
 //! the file as the search meets them
 
@@ -26,6 +27,8 @@ pub struct DotWriter {
     text: String,
     /// The current level's states with edges written from them, for its rank group
     rank: Vec<u64>,
+    /// The open group is Init's, which holds every initial state already
+    init_level: bool,
 }
 
 /// `text` as the body of a DOT string: TLC's escaping, which keeps the text's own
@@ -52,6 +55,7 @@ impl DotWriter {
             edges: 0,
             text: String::new(),
             rank: Vec::new(),
+            init_level: false,
         };
         w.out.write_all(b"strict digraph DiskGraph {\nnode [shape=box,style=rounded]\nnodesep=0.35;\nsubgraph cluster_graph {\ncolor=\"white\";\n")?;
         Ok(w)
@@ -75,13 +79,15 @@ impl DotWriter {
             fp as i64, self.text
         )?;
         self.nodes += 1;
+        self.rank.push(fp);
+        self.init_level = true;
         Ok(())
     }
 
     /// Puts `from` in its level's rank group, once: a state that generated a successor
     pub fn rank(&mut self, from: u64) {
         // a state's successors are written together
-        if self.rank.last() != Some(&from) {
+        if !self.init_level && self.rank.last() != Some(&from) {
             self.rank.push(from);
         }
     }
@@ -119,6 +125,7 @@ impl DotWriter {
 
     /// Closes the rank group of the level just expanded
     pub fn level(&mut self) -> Result<()> {
+        self.init_level = false;
         if self.rank.is_empty() {
             return Ok(());
         }

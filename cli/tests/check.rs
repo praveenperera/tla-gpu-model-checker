@@ -3892,6 +3892,25 @@ fn dump_dot_and_coverage_match_tlc() {
             pruned: 1,
         },
         Case {
+            // the first rank group holds both initial states, though only x = 1 has a successor
+            args: &["cli/tests/specs/InitRank.tla"],
+            oracle: "initrank",
+            exit: 0,
+            coverage: Some(&[("Init", 2, 2), ("Next", 1, 1)]),
+            pruned: 0,
+        },
+        Case {
+            // and when x = 0 deadlocks before x = 1 is expanded
+            args: &[
+                "cli/tests/specs/InitRank.tla",
+                "cli/tests/specs/InitRankDead.cfg",
+            ],
+            oracle: "initrank-dead",
+            exit: 11,
+            coverage: None,
+            pruned: 0,
+        },
+        Case {
             // TLC lists Unused, which can never be taken, at 0:0; the generated model has no
             // slot for it, so it has no row
             args: &["cli/tests/specs/MissingAction.tla"],
@@ -3943,7 +3962,7 @@ fn dump_dot_and_coverage_match_tlc() {
         );
 
         let rows = coverage_rows(&v);
-        assert_eq!(rows[0], ("Init".to_string(), 1, 1), "{}", c.oracle);
+        assert_eq!(rows[0].0, "Init", "{}", c.oracle);
         if let Some(want) = c.coverage {
             let want: Vec<(String, u64, u64)> = want
                 .iter()
