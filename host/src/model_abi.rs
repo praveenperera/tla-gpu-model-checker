@@ -1200,17 +1200,31 @@ mod tests {
     }
 
     /// `P` run compiled in and through the ABI at its own width and at `wide` words, with and
-    /// without its own fingerprint, must end the same way
+    /// without its own fingerprint, must end the same way; and under `--continue` and `--dfid`
+    /// too unless `bfs_only`, for a model whose whole state space is slow to search
     fn same<P: Spec>(compact: Option<u64>, wide: bool) {
+        same_with::<P>(compact, wide, false);
+    }
+
+    fn same_with<P: Spec>(compact: Option<u64>, wide: bool, bfs_only: bool) {
         let _g = SERIAL.lock().unwrap_or_else(|e| e.into_inner());
         let spill = SpillArgs { spill: None, spill_ram: None };
         let name = P::meta().name;
         let want = outcome(generated::cpu_run(&args(Some(name), false), 4, 1 << 23, compact, &spill));
+        let t = args(None, true).trace;
+        // --continue and --dfid run the same model through their own drivers
+        let others = (!bfs_only).then(|| (outcome(crate::continue_check::run::<P>(false, 4, 1 << 23, t)), outcome(crate::dfid::run::<P>(false, 6, true))));
         for own_fp in [true, false] {
             unsafe { install(Bridge::<P>::vtable(own_fp), None) }.unwrap();
             assert_eq!(installed_width(), width_for(P::W).unwrap());
             let got = outcome(generated::cpu_run(&args(None, true), 4, 1 << 23, compact, &spill));
             assert_eq!(got, want, "{name} through the ABI (own fingerprint: {own_fp})");
+            if let Some((want_continue, want_dfid)) = &others {
+                let got = outcome(with_dynamic!(D, crate::continue_check::run::<D>(false, 4, 1 << 23, t)));
+                assert_eq!(&got, want_continue, "{name} --continue through the ABI (own fingerprint: {own_fp})");
+                let got = outcome(with_dynamic!(D, crate::dfid::run::<D>(false, 6, true)));
+                assert_eq!(&got, want_dfid, "{name} --dfid through the ABI (own fingerprint: {own_fp})");
+            }
             if wide {
                 // a width past the model's own pads its states with zero words
                 let t = args(None, true).trace;
@@ -1233,7 +1247,7 @@ mod tests {
     #[test]
     fn multiword_values_and_deadlock_match() {
         same::<generated::trace_rich::Params>(None, true);
-        same::<generated::trace_values::Params>(None, false);
+        same_with::<generated::trace_values::Params>(None, false, true);
         same::<generated::trace_deadlock::Params>(None, false);
         same::<generated::trace_twoinv::Params>(None, false);
         same::<generated::trace_hanoi::Params>(None, false);

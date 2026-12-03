@@ -86,6 +86,33 @@ State 7: <BigToSmall>\n/\\ big = 4\n/\\ small = 3\n\n";
     assert_eq!(v["trace"][6]["vars"], serde_json::json!({"big": 4, "small": 3}));
 }
 
+/// `--continue` and `--dfid` run a model library through their own drivers: the full space
+/// with TLC's trace to the violation, and the iterative deepening the compiled-in DieHard gives
+#[test]
+fn c_model_runs_under_continue_and_dfid() {
+    let lib = build("diehard_drivers", &["-DWS_NOT_SOLVED"]);
+    let lib = lib.to_str().unwrap();
+    let (_, v, stderr) = host(&["gen-cpu-bfs", "--lib", lib, "--continue", "--threads", "2"]);
+    assert_eq!(counts(&v), (16, 97, 8), "{stderr}");
+    assert_eq!(v["violations"][0]["name"], "NotSolved");
+    assert_eq!(v["violations"][0]["depth"], 7);
+
+    // the compiled-in DieHard checks NotSolved too, so both stop on the same violation
+    let (ok, v, _) = host(&["gen-cpu-dfid", "--lib", lib, "--max-depth", "9"]);
+    let (want_ok, want, _) = host(&["gen-cpu-dfid", "--model", "trace_diehard", "--max-depth", "9"]);
+    assert!(!ok && !want_ok);
+    assert_eq!(v["violation"], serde_json::json!({"kind": "invariant", "name": "NotSolved"}));
+    assert_eq!(v["violation"], want["violation"]);
+    assert_eq!(v["trace"], want["trace"]);
+
+    // without NotSolved, a depth past the diameter reaches all 16 states
+    let plain = build("diehard", &[]);
+    let (ok, v, stderr) = host(&["gen-cpu-dfid", "--lib", plain.to_str().unwrap(), "--max-depth", "9"]);
+    assert!(ok, "{stderr}");
+    assert_eq!((counts(&v).0, counts(&v).2), (16, 8));
+    assert_eq!(v["dfid"]["complete"], true);
+}
+
 #[test]
 fn model_libraries_are_cpu_only_and_checked() {
     let lib = build("diehard_gpu", &[]);
