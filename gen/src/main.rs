@@ -877,8 +877,6 @@ pub struct Model {
     pub canon: Option<String>,
     /// the liveness pass's atoms, fairness and tableaux (empty for a safety-only model)
     pub live: liveness::LiveCode,
-    /// the cfg PROPERTIES the liveness pass checks, in cfg order
-    pub live_properties: Vec<String>,
 }
 
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, staged over `s`: the shared statements,
@@ -1334,7 +1332,6 @@ fn compile_staged(
         fair_src,
         ..Default::default()
     };
-    let mut live_properties = Vec::new();
     for n in &cfg.properties {
         let d = g.defs.get(n.as_str()).ok_or(eyre!("no property {n}"))?;
         let mut ps = Vec::new();
@@ -1349,8 +1346,6 @@ fn compile_staged(
             if !d.params.is_empty() {
                 bail!("PROPERTY {n} takes parameters");
             }
-            let parts = |l: &liveness::Live| (l.inits.len(), l.actions.len(), l.temporal.len());
-            let before = parts(&live);
             live.property(&g, n, &d.body, &None).map_err(|m| {
                 let m = if m.starts_with("PROPERTY ") {
                     m
@@ -1359,10 +1354,6 @@ fn compile_staged(
                 };
                 eyre!("{m} (--skip-liveness checks safety only)")
             })?;
-            // a property whose conjuncts were all []P is checked as invariants
-            if parts(&live) != before {
-                live_properties.push(n.clone());
-            }
         }
     }
     // TLC checks these conjuncts on initial states and steps that CONSTRAINT and
@@ -1900,7 +1891,6 @@ fn compile_staged(
         check_deadlock: cfg.check_deadlock,
         canon,
         live,
-        live_properties,
     };
     let report = Report {
         spec: args.spec.display().to_string(),
@@ -1980,6 +1970,14 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
 fn main() -> Result<()> {
     color_eyre::install()?;
     let args = Args::parse();
+    if let (Some(msl), Some(gpu)) = (&args.emit_msl, &args.gpu_eligibility)
+        && [msl.clone(), msl.with_extension("json")].contains(gpu)
+    {
+        bail!(
+            "--gpu-eligibility {} would overwrite --emit-msl's output",
+            gpu.display()
+        );
+    }
     let (model, report) = generate(&args)?;
     let src = emit::file(&model, &report);
     // past this size rustc takes many minutes or more; the usual cause is a set operation
@@ -2015,7 +2013,18 @@ fn main() -> Result<()> {
                     serde_json::to_string(&low.meta)?,
                 )?;
             }
-            Err(b) => msl_blockers = gpu::lowering("Metal", b, &model, spec_src.as_ref()),
+            Err(b) => {
+                // a caller that loads the paths must not find an earlier model's MSL there
+                for p in [path.clone(), path.with_extension("json")] {
+                    match std::fs::remove_file(&p) {
+                        Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                            bail!("remove the stale {}: {e}", p.display())
+                        }
+                        _ => {}
+                    }
+                }
+                msl_blockers = gpu::lowering("Metal", b, &model, spec_src.as_ref())
+            }
         }
     }
     let mut blockers = msl_blockers;

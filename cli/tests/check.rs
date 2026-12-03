@@ -333,7 +333,16 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json")).expect("JSON")
     };
     let msl = dir.path().join("model.metal");
+    let meta = msl.with_extension("json");
     let msl = msl.to_str().expect("utf-8 path");
+
+    // a model Metal holds leaves its MSL, for the next model to replace or remove
+    generate(
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        &["--skip-liveness", "--emit-msl", msl],
+    );
+    assert!(Path::new(msl).exists() && meta.exists());
 
     // box's 15 records take 124 bits, which Metal's 64-bit integers cannot hold
     let v = generate(
@@ -362,8 +371,24 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         "{v}"
     );
     assert!(
-        !Path::new(msl).exists(),
-        "no MSL for a model Metal cannot hold"
+        !Path::new(msl).exists() && !meta.exists(),
+        "no MSL, not even the last model's, for a model Metal cannot hold"
+    );
+
+    // the eligibility file may not take the MSL metadata's place
+    let out = Command::new(generator())
+        .arg(repo().join("specs/regress/LiveCounter.tla"))
+        .arg(repo().join("specs/regress/LiveCounter.cfg"))
+        .arg(dir.path().join("model.rs"))
+        .args(["--emit-msl", msl, "--gpu-eligibility"])
+        .arg(&meta)
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(!out.status.success());
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("would overwrite --emit-msl's output"),
+        "{}",
+        String::from_utf8_lossy(&out.stderr)
     );
 
     // the CUDA lowering holds 128 bits, so without --emit-msl nothing keeps it off the GPU
@@ -406,6 +431,23 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         "specs/regress/LiveCounter.tla",
         "specs/regress/LiveCounter.cfg",
         &["--skip-liveness"],
+    );
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+
+    // a PROPERTY that folds to TRUE leaves the liveness pass nothing to check
+    let spec = dir.path().join("Toggle.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Toggle ----\nVARIABLE b\nInit == b = FALSE\nNext == b' = ~b\n\
+         Spec == Init /\\ [][Next]_b\nTrivial == <>TRUE\n====\n",
+    )
+    .expect("write Toggle.tla");
+    let cfg = dir.path().join("Toggle.cfg");
+    std::fs::write(&cfg, "SPECIFICATION Spec\nPROPERTY Trivial\n").expect("write Toggle.cfg");
+    let v = generate(
+        spec.to_str().expect("utf-8 path"),
+        cfg.to_str().expect("utf-8 path"),
+        &[],
     );
     assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
 }

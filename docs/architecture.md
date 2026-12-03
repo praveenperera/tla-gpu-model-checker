@@ -59,7 +59,7 @@ Whatever keeps a check off its GPU backend is reported the same way, as a list o
 
 `cpu_only_builtin` (an operator with no GPU implementation) and `interned_handle` (a variable holding handles into a CPU-side table) are reserved for limits the GPU drivers do not have yet. `tla-gpu-gen --gpu-eligibility FILE` writes the generator's blockers as `{"blockers": [...]}`, and `warpspec check` asks for them whenever it would run on a GPU. It reads them before it compiles anything for the GPU, so a CUDA check of a spec with liveness PROPERTIES no longer builds its kernels only to have the runner refuse them.
 
-Under the default backend the check then runs on the CPU, with a note on stderr that lists each blocker and its hint (`to check on the GPU: ...`). Under `--gpu` it stops with the same lines, and the stop's hint adds `or rerun with --cpu`. A capacity blocker for a size the flags chose stops either way, since the CPU would need the same table. In `--json` the report's `gpu_ineligible` holds the blockers, with the backend and the outcome; it is `null` for a check that ran on its GPU or was asked for the CPU:
+Under the default backend the check then runs on the CPU, with a note on stderr that lists each blocker and its hint (`to check on the GPU: ...`). Under `--gpu` it stops with the same lines, and the stop's hint adds `or rerun with --cpu`, and to drop `--frontier`, which only sizes the GPU's frontier, when it was given. A capacity blocker falls back like any other: the CPU keeps its table in host memory and ignores `--frontier`. In `--json` the report's `gpu_ineligible` holds the blockers, with the backend and the outcome; it is `null` for a check that ran on its GPU or was asked for the CPU:
 
 ```json
 "gpu_ineligible": {

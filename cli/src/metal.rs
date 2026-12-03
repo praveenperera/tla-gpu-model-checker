@@ -19,7 +19,7 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::backend::{Backend, no_gpu_env};
 use crate::check::{CheckOptions, describe, note_to};
-use crate::eligibility::{Gpu, off_gpu, refuse};
+use crate::eligibility::{Gpu, off_gpu};
 use crate::outcome::{EvalError, Stop, StopKind, Verdict, parse_runner};
 use crate::report::Draft;
 
@@ -297,7 +297,7 @@ pub enum Stage {
 
 /// Runs the Metal search of a check on `backend`, from the generator's lowering at `msl`,
 /// which the check's GPU eligibility already cleared. Under the auto choice, MSL that Metal
-/// fails to compile goes to the CPU; `--gpu` refuses it, and tables too large for the GPU
+/// fails to compile and tables too large for the GPU go to the CPU; `--gpu` refuses them
 pub fn stage(
     opts: &CheckOptions,
     msl: &Path,
@@ -320,24 +320,25 @@ pub fn stage(
             describe(report, opts, &Backend::Cpu);
             return Ok(Stage::Then(Backend::Cpu, None));
         }
-        // a table or frontier the flags size beyond the GPU is no smaller on the CPU, while
-        // the default sizes too large for this GPU are the GPU's limit alone
+        // the GPU's limit alone: the CPU keeps its table in host memory and ignores
+        // --frontier, so the auto choice goes on there
         Err(stop) if stop.kind == StopKind::Capacity => {
-            let flag = [
+            let set: Vec<&str> = [
                 ("--slots", opts.slots.is_some()),
                 ("--frontier", opts.frontier.is_some()),
             ]
             .into_iter()
-            .find_map(|(f, set)| set.then_some(f));
+            .filter_map(|(f, set)| set.then_some(f))
+            .collect();
             let mut b = Blocker::new(
                 Kind::Capacity,
                 stop.message,
                 stop.hint
                     .unwrap_or_else(|| "lower --slots or --frontier".into()),
             );
-            if let Some(f) = flag {
+            // a lone flag is what sized past the GPU; with both, the reason names each size
+            if let [f] = set[..] {
                 b = b.about(SubjectKind::Flag, f);
-                return Err(refuse(opts, report, Gpu::Metal, vec![b]));
             }
             off_gpu(opts, report, Gpu::Metal, vec![b])?;
             describe(report, opts, &Backend::Cpu);

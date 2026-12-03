@@ -8,31 +8,34 @@ use crate::Model;
 use crate::locate::Source;
 use crate::ty::{Lay, Ty, seq_fit};
 
-/// One blocker for each PROPERTY that needs the liveness pass, which no GPU driver runs
+/// One blocker for each PROPERTY whose liveness checks survived simplification, which no GPU
+/// driver runs: the names come from the lowered checks, so a PROPERTY that folds to TRUE or
+/// to invariants blocks nothing
 pub fn liveness(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
-    let mut out: Vec<Blocker> = model
-        .live_properties
-        .iter()
+    let l = &model.live;
+    let mut names: Vec<&str> = Vec::new();
+    let all = l.inits.iter().map(|(n, _)| n);
+    let all = all.chain(l.actions.iter().map(|(n, _)| n));
+    for n in all.chain(l.checks.iter().map(|(n, _)| n)) {
+        if !names.contains(&n.as_str()) {
+            names.push(n);
+        }
+    }
+    let at = |n: &str| src.and_then(|s| s.definition(n));
+    // in the spec's order where it is known, as the cfg usually lists them
+    names.sort_by_key(|n| at(n).map(|l| (l.line, l.column)));
+    names
+        .into_iter()
         .map(|n| {
             Blocker::new(
                 Kind::Liveness,
-                format!(
-                    "PROPERTY {n} needs the liveness pass, which runs on the CPU only"
-                ),
+                format!("PROPERTY {n} needs the liveness pass, which runs on the CPU only"),
                 "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
             )
             .about(SubjectKind::Property, n)
-            .at(src.and_then(|s| s.definition(n)))
+            .at(at(n))
         })
-        .collect();
-    if out.is_empty() && model.live.on() {
-        out.push(Blocker::new(
-            Kind::Liveness,
-            "the cfg's PROPERTIES need the liveness pass, which runs on the CPU only",
-            "rerun with --skip-liveness to check safety on the GPU, leaving the liveness PROPERTIES unchecked",
-        ));
-    }
-    out
+        .collect()
 }
 
 /// The blockers for `backend` behind the lowering's blocker `b`: a wide integer becomes one

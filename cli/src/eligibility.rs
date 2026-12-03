@@ -3,8 +3,8 @@
 //! refused) or the kernel compiler. Each reason is a warpspec-lir `gpu::Blocker`, naming the
 //! TLA+ variable, property or flag it concerns, where the spec declares it, and how to make
 //! the model GPU-eligible. Under the auto choice the check goes on on the CPU with a note;
-//! `--gpu`, or a limit the CPU would hit too, stops with the blockers' hints and `or rerun
-//! with --cpu`. Either way the report's `gpu_ineligible` holds the blockers
+//! `--gpu` stops with the blockers' hints and `or rerun with --cpu`. Either way the report's
+//! `gpu_ineligible` holds the blockers
 
 use std::path::Path;
 
@@ -90,23 +90,17 @@ pub fn off_gpu(
     Ok(())
 }
 
-/// The stop for what keeps `gpu` from the check, under any choice: for a limit the CPU run
-/// would hit too, such as tables the flags size beyond the machine
+/// The stop under `--gpu` for what keeps `gpu` from the check
 pub fn refuse(opts: &CheckOptions, report: &mut Draft, gpu: Gpu, blockers: Vec<Blocker>) -> Stop {
-    let required = opts.backend == BackendChoice::Gpu;
-    print(
-        opts,
-        if required { "error: --gpu" } else { "error" },
-        gpu,
-        &blockers,
-    );
-    let summary = summary(gpu, &blockers);
-    let message = if required {
-        format!("--gpu: {summary}")
+    print(opts, "error: --gpu", gpu, &blockers);
+    let message = format!("--gpu: {}", summary(gpu, &blockers));
+    // --frontier sizes the GPU's frontier alone, so clap refuses it beside --cpu
+    let cpu = if opts.frontier.is_some() {
+        "rerun with --cpu in place of --gpu and without --frontier"
     } else {
-        summary
+        "rerun with --cpu"
     };
-    let hint = format!("{}, or rerun with --cpu", hints(&blockers).join("; "));
+    let hint = format!("{}, or {cpu}", hints(&blockers).join("; "));
     let kind = stop_kind(&blockers[0]);
     report.gpu_ineligible = Some(Ineligible {
         backend: gpu,

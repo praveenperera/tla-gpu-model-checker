@@ -84,10 +84,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
     let model = plan.model_dir.join("model.rs");
     let (tree, features) = match plan.gpu {
         None => (plan.tree.clone(), "sweep"),
-        Some(tc) => (
-            gpu_build::tree(plan, tc, &model).map_err(BuildError::Kernels)?,
-            "gpu,sweep",
-        ),
+        Some(tc) => (gpu_build::tree(plan, tc, &model)?, "gpu,sweep"),
     };
 
     let list = plan.model_dir.join("models.rs");
