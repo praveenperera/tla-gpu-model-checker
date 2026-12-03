@@ -1489,7 +1489,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
 
             let mut trip = u64::MAX;
-            if let Some(a) = auto {
+            // a level whose errors already stop the run only runs on to rank them: what finds
+            // no room in the table waits for the level's end, as it would before a growth, and
+            // nothing goes to disk, where a failing write could take the failure's place
+            let stops = part.err != 0 && check::<P>(part.err, part.inv).is_err();
+            if let Some(a) = auto.filter(|_| !stops) {
                 let cap = table.0.len() as u64;
                 // the level being expanded stays in memory until it ends
                 let frontier = (width + part.added + part.pending.len() as u64) * st_bytes;

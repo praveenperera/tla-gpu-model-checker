@@ -1269,15 +1269,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                 Expanded::Done(c) => {
                     acc.add(c);
                     a = b;
-                    if self.settled(acc, *full) {
-                        // the level ends the run, so nothing more goes to the store, where a
-                        // failing write could take the place of the failure
-                        out.words.clear();
-                        out.fps.clear();
-                    } else if out.fps.len() >= self.batch {
-                        self.drain(out, acc, next, *full)?;
-                    }
-
+                    self.spanned(out, acc, next, *full)?;
                     self.streak += 1;
                     if self.streak >= GROW_AFTER && self.span < self.chunk {
                         self.span = (self.span * 2).min(self.chunk);
@@ -1297,6 +1289,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     acc.expand.add(f);
                     *full = true;
                     a = b;
+                    self.spanned(out, acc, next, *full)?;
                 }
                 Expanded::Overflow(_) => {
                     out.truncate(kept, w);
@@ -1307,6 +1300,21 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             }
         }
 
+        Ok(())
+    }
+
+    /// Drains the batch of misses `out` once a span has run and the batch is full, so a
+    /// chunk's misses never gather past one batch and one span, or drops them when the
+    /// level's errors are already the run's
+    fn spanned(&mut self, out: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: bool) -> Result<()> {
+        if self.settled(acc, full) {
+            // the level ends the run, so nothing more goes to the store, where a failing write
+            // could take the place of the failure
+            out.words.clear();
+            out.fps.clear();
+        } else if out.fps.len() >= self.batch {
+            self.drain(out, acc, next, full)?;
+        }
         Ok(())
     }
 
@@ -1602,6 +1610,72 @@ mod tests {
         let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8 };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
+    }
+
+    /// An engine over one-word states each of whose successors overflow the level table,
+    /// which keeps a quarter of a batch of them as misses; it notes the most misses it was
+    /// ever handed
+    struct AlwaysFull {
+        most: usize,
+    }
+
+    impl Engine for AlwaysFull {
+        fn chunk(&self) -> usize {
+            1
+        }
+
+        fn geo(&self) -> cset::Geo {
+            cset::Geo::new(cset::MIN_NB)
+        }
+
+        fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
+            self.most = self.most.max(out.fps.len());
+            if seed {
+                out.words.extend_from_slice(words);
+                out.fps.extend(words.iter().map(|x| x.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1));
+                return Ok(Expanded::Done(Counts { gen_all: words.len() as u64, gen_in: words.len() as u64, ..Default::default() }));
+            }
+
+            for &x in words {
+                for i in 0..MIN_BATCH as u64 / 4 {
+                    let next = (x << 32) + i + 1;
+                    out.words.push(next);
+                    out.fps.push(next.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                }
+            }
+            Ok(Expanded::Overflow(Faults::default()))
+        }
+
+        fn end_level(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _words: &[u64], _fps: &[u64]) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn flush_hot(&mut self, _piece: u64, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// The misses of states whose successors overflow the level table one after another
+    /// never gather past a batch and a span, as those of states that fit do not
+    #[test]
+    fn overflowing_states_keep_their_misses_within_a_batch() {
+        let cfg = Config { dir: dir("always-full"), ram: 1 << 30 };
+        let mut eng = AlwaysFull { most: 0 };
+        let check = |err: u64, _inv: u32| -> Result<()> {
+            if err != 0 {
+                bail!("checker error: table full");
+            }
+            Ok(())
+        };
+        let init: Vec<u64> = (1..=40).collect();
+        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8 };
+        let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the table is full");
+        assert_eq!(err.to_string(), "checker error: table full");
+        assert!(eng.most <= MIN_BATCH + MIN_BATCH / 4, "{} misses gathered", eng.most);
     }
 
     #[test]

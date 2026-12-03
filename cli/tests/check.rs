@@ -225,6 +225,63 @@ fn a_full_level_table_checks_only_new_successors() {
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
+#[cfg(unix)]
+#[test]
+fn a_level_that_already_failed_writes_no_spill_file() {
+    use std::os::unix::process::CommandExt;
+
+    // Init's fifth state breaks Inv in the first chunk, and the table can neither hold the
+    // rest of the level nor grow; a spill now would write its runs to a file larger than
+    // the process may write, and that error would stand in for the violation
+    let spec = "cli/tests/specs/WideInitInv.tla";
+    let built = run(&["check", spec, "--cpu", "--build-only", "--json"]);
+    let v = json(&built);
+    let runner = Path::new(v["cache"]["dir"].as_str().expect("a cache dir")).join("runner");
+    let dir = target().join("wideinitinv-spill");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    let mut cmd = Command::new(runner);
+    cmd.args([
+        "gen-cpu-bfs",
+        "--model",
+        "user_spec",
+        "--skip-liveness",
+        "--no-trace",
+    ])
+    .args([
+        "--threads",
+        "4",
+        "--auto-start",
+        "16",
+        "--auto-ram",
+        "64K",
+        "--auto-spill-dir",
+    ])
+    .arg(&dir);
+    // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
+    unsafe {
+        cmd.pre_exec(|| {
+            // past the limit a write fails with EFBIG rather than killing the process
+            libc::signal(libc::SIGXFSZ, libc::SIG_IGN);
+            let small = libc::rlimit {
+                rlim_cur: 4096,
+                rlim_max: 4096,
+            };
+            libc::setrlimit(libc::RLIMIT_FSIZE, &small);
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("run the runner");
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("checker error: invariant violated: Inv"),
+        "{stderr}"
+    );
+    assert!(!stderr.contains("spilling"), "{stderr}");
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
+
 #[test]
 fn a_level_waiting_on_a_full_table_ends_promptly() {
     // most of the level waits for room in the table, and the states that wait are checked

@@ -305,6 +305,11 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
         // stays to print that report; the handlers go in before the spawn so that no signal
         // can end this process and leave the runner searching on its own
         let pause = crate::pause::hold();
+        // SIGHUP and SIGQUIT, which the runner does not pause on, kill its group as they kill
+        // every other child's, and this process dies of them only once it has removed the
+        // spill directory the runner could not; the hold starts before the spawn, so one that
+        // comes while the runner starts kills it once it is registered
+        let deferred = crate::proc::Deferred::start();
         crate::pause::own_group(&mut cmd);
         let child = cmd
             .stdout(Stdio::piped())
@@ -312,10 +317,7 @@ pub fn run(runner: &Path, plan: &RunPlan) -> Result<RunOutput, Stop> {
             .spawn()
             .map_err(failed)?;
         pause.forward_to(child.id());
-        // SIGHUP and SIGQUIT, which the runner does not pause on, kill its group as they
-        // kill every other child's, and Ctrl-Z stops it with this process. This process
-        // dies of them only once it has removed the spill directory the runner could not
-        let deferred = crate::proc::Deferred::start();
+        // Ctrl-Z stops the runner with this process
         let registered = crate::proc::Registered::new(child.id());
         let pid = child.id();
         let out = child.wait_with_output().map_err(failed)?;
