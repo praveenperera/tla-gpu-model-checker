@@ -114,7 +114,7 @@ struct CheckArgs {
         long,
         value_name = "MAX_DEPTH",
         value_parser = check::parse_depth,
-        conflicts_with_all = ["gpu", "compact", "spill", "spill_ram", "frontier", "slots", "trace_limit"]
+        conflicts_with_all = ["gpu", "compact", "spill", "spill_ram", "frontier", "slots", "trace_limit", "continue_search"]
     )]
     dfid: Option<std::num::NonZeroU32>,
     /// Do not reconstruct or print a counterexample trace on violation or deadlock

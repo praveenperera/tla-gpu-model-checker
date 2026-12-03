@@ -288,6 +288,7 @@ fn dfid_refuses_what_it_cannot_run() {
     usage(&["--dfid", "3", "--slots", "2^10"], "--slots");
     usage(&["--dfid", "3", "--trace-limit", "100"], "--trace-limit");
     usage(&["--dfid", "3", "--spill-ram", "64M"], "--spill-ram");
+    usage(&["--dfid", "3", "--continue"], "--continue");
 
     // TLC's -dfid checks no liveness either
     let live = [

@@ -323,7 +323,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool) -> Report {
 
     let mut stop = Stopped { err, code, inv, trace: None };
     if trace {
-        match trace::path_through::<P>(target, states).and_then(|p| trace::render::<P>(&p, inv)) {
+        match trace::path_through::<P>(target, states, None).and_then(|p| trace::render::<P>(&p, inv)) {
             Ok(r) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),
         }
