@@ -2162,6 +2162,7 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         ("SymAcross", (24, 93, 2)),
         ("SymZeroWidth", (2, 3, 2)),
         ("SymShapes", (131, 17031, 3)),
+        ("SymShapeSet", (131, 17031, 3)),
     ] {
         for backend in ["jit", "c", "rustc"] {
             let o = run(&[
@@ -2259,18 +2260,23 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     }
 
     // InvA and InitA hold on x = a, the state of its orbit TLC keeps, and fail on x = b, which
-    // only the search over every state meets: that search reports Live alone, as TLC does
-    let mixed = check("SymMixed", "SymMixed");
-    let v = json(&mixed);
-    assert_eq!(mixed.status.code(), Some(13), "{v}");
-    assert_eq!(v["violation"]["property"], "Live", "{v}");
-    let lasso = &v["lasso_trace"];
-    assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
-    assert_eq!(lasso["cycle"][0]["vars"]["x"], "a", "{v}");
-    assert_eq!(
-        lasso["back_to"],
-        serde_json::json!({"state": 1, "action": "Stuttering"})
-    );
+    // only the search over every state meets: that search reports Live alone, as TLC does.
+    // In SymInitError and SymActError the initial and [][A]_v properties raise an error there,
+    // so that search must not evaluate them at all
+    for spec in ["SymMixed", "SymInitError", "SymActError"] {
+        let o = check(spec, spec);
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(13), "{spec}: {v}");
+        assert_eq!(v["violation"]["property"], "Live", "{spec}: {v}");
+        let lasso = &v["lasso_trace"];
+        assert_eq!(lasso["stem"], serde_json::json!([]), "{spec}: {v}");
+        assert_eq!(lasso["cycle"][0]["vars"]["x"], "a", "{spec}: {v}");
+        assert_eq!(
+            lasso["back_to"],
+            serde_json::json!({"state": 1, "action": "Stuttering"}),
+            "{spec}"
+        );
+    }
 
     // SymTwist's cycle goes through both states of an orbit before it closes
     let v = json(&check("SymTwist", "SymTwist"));

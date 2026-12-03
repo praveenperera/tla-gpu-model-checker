@@ -271,6 +271,34 @@ impl Emit<'_> {
         })
     }
 
+    /// Whether the image of a value of type `t` reads the conditions `leaf` is given: whether
+    /// a lookup in it could turn the zero bits of an absent value into nonzero ones. Shifts,
+    /// and a set's moved bits, keep zero bits zero, and so does a table that maps 0 to itself
+    fn reads_conds(&self, t: &Ty, path: &str) -> R<bool> {
+        if t.width()? == 0 || self.fixed(t, path)? {
+            return Ok(false);
+        }
+        Ok(match t {
+            Ty::Int { .. } | Ty::Bool | Ty::Set(_) => false,
+            Ty::Enum(u) => remap(u, self.p, path)?.first().is_some_and(|&j| j != 0),
+            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
+                let mut any = false;
+                for (n, t) in fs {
+                    any |= self.reads_conds(t, &format!("{path}.{n}"))?;
+                }
+                any
+            }
+            Ty::Fun(kv) => {
+                let mut any = false;
+                for (k, t) in kv {
+                    any |= self.reads_conds(t, &format!("{path}[{k}]"))?;
+                }
+                any
+            }
+            Ty::Seq { elem, .. } => self.reads_conds(elem, path)?,
+        })
+    }
+
     /// Moves the image of the value of type `t` packed at `a` into `b`, inside one leaf;
     /// `conds` say when the value is present at all
     fn leaf(&mut self, t: &Ty, a: &Pos, b: &Pos, conds: &[Cond], path: &str) -> R<()> {
@@ -372,11 +400,10 @@ impl Emit<'_> {
                         .collect();
                     let mut c = conds.to_vec();
                     let path_n = format!("{path}.{n}");
-                    // a field of no bits, or one no permutation moves, is copied as it is,
-                    // and an absent one's zero bits stay zero; only a remapped one needs the
-                    // test that it is present
-                    let moved = fw > 0 && !self.fixed(ft, &path_n)?;
-                    if moved && has.iter().any(|h| !h) {
+                    // an absent field's zero bits stay zero under a shift or a table that
+                    // keeps 0, so only a field remapped through another table needs the test
+                    // that it is present
+                    if has.iter().any(|h| !h) && self.reads_conds(ft, &path_n)? {
                         if shapes.len() > 64 {
                             return Err(format!(
                                 "{path}: SYMMETRY permutes field {n} of a record with over 64 shapes, which is not supported"

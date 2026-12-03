@@ -1577,6 +1577,36 @@
       ]
     },
     {
+      "path": "specs/regress/SymInitError.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymInitError.cfg",
+          "result": "liveness failure: Live"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymActError.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymActError.cfg",
+          "result": "liveness failure: Live"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymShapeSet.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymShapeSet.cfg",
+          "result": "success",
+          "distinctStates": 131,
+          "totalStates": 17031,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
       "path": "specs/regress/SanyFront.tla",
       "models": [
         {

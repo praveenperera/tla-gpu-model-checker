@@ -203,6 +203,8 @@ fn state_fp(words: &[u64]) -> u64 {
 /// The sink one expansion worker hands the model: it records each successor of `cur`
 struct EdgeSink<'a, P: Spec> {
     nodes: Nodes,
+    /// Whether the step atoms only `[][A]_v` conjuncts read are evaluated
+    safety: bool,
     cur: P::St,
     known: &'a FpMap,
     out: &'a mut Expansion<P::St>,
@@ -223,7 +225,7 @@ impl<P: Spec> EdgeSink<'_, P> {
         }
         let at = self.out.ebits.len();
         self.out.ebits.resize(at + self.ew, 0);
-        let e = P::live_step(&self.cur, t, real, &mut self.out.ebits[at..]);
+        let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
         if e != 0 && self.out.atom_err == 0 {
             self.out.atom_err = e;
         }
@@ -419,7 +421,7 @@ fn explore<P: Spec>(
 
     tot.gen_all += P::meta().init_generated;
     let safety = checks != Checks::Temporal;
-    let (err, inv, aerr) = admit::<P>(&mut g, 0, threads)?;
+    let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety)?;
     // an invariant's failure comes before an atom's, as TLC checks invariants first
     if safety {
         check::<P>(err, inv)?;
@@ -469,6 +471,7 @@ fn explore<P: Spec>(
                     let first = out.fps.len();
                     let mut sink = EdgeSink::<P> {
                         nodes,
+                        safety,
                         cur: s,
                         known,
                         out,
@@ -536,7 +539,7 @@ fn explore<P: Spec>(
             }
         }
 
-        let (ierr, inv, aerr) = admit::<P>(&mut g, hi, threads)?;
+        let (ierr, inv, aerr) = admit::<P>(&mut g, hi, threads, safety)?;
         if safety {
             check::<P>(err | ierr, inv)?;
         } else {
@@ -618,10 +621,11 @@ fn explore<P: Spec>(
     ))
 }
 
-/// Checks the invariants of states `from..` and records their state atoms; returns the error
-/// bits and the first failed invariant's code, as the safety driver's sink would, and the
-/// first state atom whose evaluation failed (1-based), which the caller reports in TLC's order
-fn admit<P: Spec>(g: &mut Graph<P::St>, from: usize, threads: usize) -> Result<(u64, u32, u32)> {
+/// Checks the invariants of states `from..`, unless `safety` is unset, and records their state
+/// atoms; returns the error bits and the first failed invariant's code, as the safety driver's
+/// sink would, and the first state atom whose evaluation failed (1-based), which the caller
+/// reports in TLC's order
+fn admit<P: Spec>(g: &mut Graph<P::St>, from: usize, threads: usize, safety: bool) -> Result<(u64, u32, u32)> {
     let sw = g.sw;
     let n = g.states.len();
     let parts = {
@@ -633,7 +637,10 @@ fn admit<P: Spec>(g: &mut Graph<P::St>, from: usize, threads: usize) -> Result<(
             || (Vec::<u64>::new(), 0u64, 0u32, 0u32),
             |(bits, err, inv, aerr), i| {
                 let s = &states[i];
-                let c = P::invariants_hold(s);
+                // a search for the temporal checks alone evaluates no invariant, and no atom only
+                // an initial-state conjunct reads, which could fail on a state the search by
+                // orbits never kept
+                let c = if safety { P::invariants_hold(s) } else { 0 };
                 if c != 0 {
                     *err |= ERR_INVARIANT;
                     *inv = first_failure(*inv, c);
@@ -642,7 +649,7 @@ fn admit<P: Spec>(g: &mut Graph<P::St>, from: usize, threads: usize) -> Result<(
                 let at = bits.len();
                 bits.resize(at + sw, 0);
                 // only the first call admits the initial states
-                let e = P::live_state(s, from == 0, &mut bits[at..]);
+                let e = P::live_state(s, from == 0 && safety, &mut bits[at..]);
                 if e != 0 && *aerr == 0 {
                     *aerr = e;
                 }
