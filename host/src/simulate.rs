@@ -10,6 +10,7 @@
 //! with counts over the behaviors before it: every behavior below a failing one runs to its
 //! end, so the reported failure and the counts do not depend on scheduling either
 
+use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
@@ -184,8 +185,9 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
             err |= ERR_INVARIANT;
         }
         // TLC's simulator reports a deadlock at a state whose successors the CONSTRAINT all
-        // prunes too, where its search reports none
-        if (n == 0 || ex.kept.is_empty()) && P::CHECK_DEADLOCK {
+        // prunes too, where its search reports none; a successor that failed to evaluate leaves
+        // the expansion unknown, so no successor kept is no deadlock then
+        if (n == 0 || ex.kept.is_empty()) && !ex.overflow && P::CHECK_DEADLOCK {
             err |= ERR_DEADLOCK;
         }
         if err != 0 {
@@ -215,8 +217,8 @@ struct BlockOut<St> {
 
 /// Walks `plan.traces` behaviors on `threads` workers; the totals of every behavior before the
 /// first that failed, and that failure
-fn run_walks<P: Spec>(plan: Plan, threads: usize) -> (Tally, Option<Failure<P::St>>) {
-    let threads = threads.max(1);
+fn run_walks<P: Spec>(plan: Plan, threads: NonZeroUsize) -> (Tally, Option<Failure<P::St>>) {
+    let threads = threads.get();
     // a few hundred blocks a worker keep every worker busy to the end, and the blocks few
     let size = (plan.traces / (threads as u64 * 256)).clamp(1, 1 << 12);
     let blocks = plan.traces.div_ceil(size);
@@ -282,6 +284,8 @@ fn run_walks<P: Spec>(plan: Plan, threads: usize) -> (Tally, Option<Failure<P::S
 /// Walks the random behaviors `sim` asks for of model `P` on `threads` workers; the run's
 /// summary, or a `Stopped` error carrying it when a behavior fails
 pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Value> {
+    // the runner's own --threads 0 runs on one worker, which the summary reports
+    let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
     if P::LIVE && !args.skip_liveness {
         bail!("--simulate checks invariants and deadlock only, and the cfg's PROPERTIES need the liveness pass: pass --skip-liveness to simulate the safety part");
     }
@@ -303,7 +307,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
                 "states_per_s": generated as f64 / secs.max(1e-9),
                 "failing_trace": failing,
             },
-            "extra": {"threads": threads, "inline": args.inline},
+            "extra": {"threads": threads.get(), "inline": args.inline},
         })
     };
 
@@ -437,7 +441,9 @@ mod tests {
         assert!(s["states_generated"].as_u64().expect("states") > 300, "{v}");
         assert!(s["max_depth_reached"].as_u64().expect("depth") <= 40, "{v}");
         assert_eq!(counts(&v), counts(&simulate("voting", 1, sim).expect("Voting's invariant holds")));
-        // the runner's own --threads 0 runs on one worker
-        assert_eq!(counts(&v), counts(&simulate("voting", 0, sim).expect("Voting's invariant holds")));
+        // the runner's own --threads 0 runs on one worker, and says so
+        let zero = simulate("voting", 0, sim).expect("Voting's invariant holds");
+        assert_eq!(counts(&v), counts(&zero));
+        assert_eq!(zero["extra"]["threads"], 1);
     }
 }

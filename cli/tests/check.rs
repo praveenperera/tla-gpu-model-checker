@@ -1621,6 +1621,11 @@ fn simulate_refuses_gpu_and_unchecked_properties_with_hints() {
     let v = json(&bfs_flag);
     assert_eq!(v["error"]["kind"], "usage");
     assert_eq!(v["mode"], "simulate");
+
+    // after `--`, `--simulate` is a spec's name, so a usage error is no simulation's
+    let positional = run(&["check", "--json", "--threads", "0", "--", "--simulate"]);
+    assert_eq!(positional.status.code(), Some(1));
+    assert_eq!(json(&positional)["mode"], "exhaustive");
 }
 
 #[test]
@@ -1671,6 +1676,29 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         (&serde_json::json!(6), &serde_json::json!(3)),
         "{v}"
     );
+
+    // a successor that fails to evaluate is no deadlock, even with no successor kept: the
+    // run stops as the error, with no deadlock trace, as the search does
+    let error = |json: bool| {
+        let base = [
+            "check",
+            "specs/regress/ConstraintErrorOrder.tla",
+            "--simulate",
+            "--seed",
+            "1",
+            "--cpu",
+        ];
+        run(&[&base[..], if json { &["--json"][..] } else { &[] }].concat())
+    };
+    let out = error(true);
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "error");
+    assert_eq!(v["error"]["kind"], "encoding_overflow");
+    assert!(v["trace"].is_null(), "{v}");
+    let text = stdout(&error(false));
+    assert!(!text.contains("Deadlock"), "{text}");
+    assert!(text.contains("Error: Encoding overflow"), "{text}");
 
     // an error evaluating an invariant prints the behavior that leads to it
     let eval = run(&[

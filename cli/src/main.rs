@@ -203,9 +203,9 @@ fn main() -> ExitCode {
                 return ExitCode::SUCCESS;
             }
             // a script that asked for JSON gets its one object even when the flags are wrong
-            if std::env::args_os().skip(1).any(|a| a == "--json") {
+            if flag_given("--json") {
                 let mut draft = report::Draft::new(None);
-                if std::env::args_os().skip(1).any(|a| a == "--simulate") {
+                if flag_given("--simulate") {
                     draft.mode = report::Mode::Simulate;
                 }
                 let report = report::Report {
@@ -298,6 +298,15 @@ fn finish(report: &report::Report, json: bool) -> ExitCode {
     }
 
     ExitCode::from(report.verdict.exit_code())
+}
+
+/// Whether the command line names `flag` before any `--`, after which every argument is a
+/// positional value such as a spec named `--simulate`
+fn flag_given(flag: &str) -> bool {
+    std::env::args_os()
+        .skip(1)
+        .take_while(|a| a != "--")
+        .any(|a| a == flag)
 }
 
 /// clap's error without its `error: ` prefix and closing `--help` advice
