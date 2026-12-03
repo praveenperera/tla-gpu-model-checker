@@ -111,21 +111,22 @@ It classifies the pair as `fuzz report` would and writes `recheck.tsv`, with TLC
 
 The results of each campaign are in `results/fuzz/<corpus>/`.
 
-| Campaign | Checked | Agree | Refused | Encoding unconfirmed | Settled | Candidates | Confirmed bugs | Fault | Timeout |
-|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
-| [cpu-2026-12-02-v2](../results/fuzz/cpu-2026-12-02-v2/README.md) | 4,000 | 1,777 | 1,849 | 37 | 181 | 145 | 98 | 0 | 0 |
-| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) (superseded) | 4,000 | 1,811 | 1,903 | (in agree) | 186 | 88 | 48 | 0 | 3 |
+| Campaign | Checked | Agree | Refused | Encoding unconfirmed | Candidates | Confirmed bugs | Fault | Timeout |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| [cpu-2026-12-02-v2](../results/fuzz/cpu-2026-12-02-v2/README.md) | 4,000 | 1,777 | 1,849 | 37 | 326 | 113 | 0 | 0 |
+| [cpu-2026-12-02](../results/fuzz/cpu-2026-12-02/README.md) (superseded) | 4,000 | 1,811 | 1,903 | (in agree) | 88 | 48 | 0 | 3 |
 
-The second campaign reran the first one's seed with the current adapter. Its 145 candidates break down as follows:
+The second campaign reran the first one's seed with the current adapter and report. Its 326 candidates break down as follows:
 
-- 98 confirmed bugs;
-- 42 that agree once TLC's rejected FALSE invariant or property is removed;
+- 113 confirmed bugs;
+- 197 that agree once TLC's rejected FALSE invariant or property is removed;
 - 2 where both answers are real (evaluation order);
+- 11 with no answer on recheck;
 - 3 with no TLC verdict (an integer overflow).
 
-Of the 1,911 entries where TLC gave a verdict and warpspec answered, 93.0% agree and 5.0% are confirmed bugs.
+The 1,777 agreements rest on the same distinct-state count (606), the same failure code (132), or, for 1,039 counterexamples, the verdict alone, since FuzzTLA keeps no counterexample code. Of the 1,788 entries where both checkers gave a verdict, 99.4% agree. That base leaves out the encoding stops; counting them as answers too gives 1,911 entries, of which 93.0% agree and 5.0% are confirmed bugs.
 
-The bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02-v2/regress-candidates/`. The largest is an integer range tightened from an invariant bound that excludes the violating state (71 entries). In 53 of them that state is the initial one, which the first campaign filed as a refusal. Master's #15 has since fixed that family: on master `f0aa021`, 64 of the 71 entries report the violation TLC reports, and the other 7 are refusals.
+The 113 bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02-v2/regress-candidates/`. The largest is an integer range tightened from an invariant bound that excludes the violating state (71 entries). In 53 of them that state is the initial one, which the first campaign filed as a refusal. Master's #15 has since fixed that family: on master `f0aa021`, 64 of the 71 entries report the violation TLC reports, and the other 7 are refusals.
 
 Three of the families are soundness bugs, where warpspec reports a pass or a violation that TLC does not:
 
