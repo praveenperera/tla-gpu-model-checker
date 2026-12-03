@@ -90,11 +90,14 @@ impl<St: Copy> GenSink<St> for Record<St> {
     }
 }
 
-/// One successor: the slot that built it, how many times TLC generates it, its fingerprint,
-/// and its `invariants_hold` code when it was not visited before its level was expanded
+/// One successor: the slot that built it, how many times TLC generates it and how many of
+/// those come before the first successor that failed to evaluate, its fingerprint, and its
+/// `invariants_hold` code when it was not visited before its level was expanded
 struct Succ<St> {
     slot: u32,
     mult: u32,
+    /// `mult` when none failed
+    before_failure: u32,
     t: St,
     fp: u64,
     inv: u32,
@@ -107,9 +110,6 @@ struct Expanded {
     gen_in: u64,
     /// Successors that failed to evaluate, which stop the run
     failed: u64,
-    /// How many of its successors TLC writes before the first that failed to evaluate stops
-    /// it: TLC tries the actions in the order `successors` does
-    before_failure: usize,
     dead: bool,
     /// Its successors, a range of its chunk's `succ`
     first: usize,
@@ -204,13 +204,12 @@ fn expand_chunk<P: Spec>(
         let n = P::successors(s, inline, &mut rec);
         P::traced_successors(s, &mut |k, t| traced.push((k, *t)));
         let first = chunk.succ.len();
+        // TLC tries the actions in the order `successors` does, so it writes the copies
+        // emitted before the first failure
         let failed_at = rec.failed_at.unwrap_or(usize::MAX);
-        // the successors whose first copy comes before the failure
-        let (mut at, mut before_failure) = (0, 0);
+        let mut at = 0;
         align(&rec.kept, &traced, |slot, mult, t| {
-            if at < failed_at {
-                before_failure += 1;
-            }
+            let before_failure = failed_at.saturating_sub(at).min(mult as usize) as u32;
             at += mult as usize;
             let fp = P::fingerprint(t);
             // a state visited before this level cannot be new, so its invariants wait
@@ -222,6 +221,7 @@ fn expand_chunk<P: Spec>(
             chunk.succ.push(Succ {
                 slot,
                 mult,
+                before_failure,
                 t: *t,
                 fp,
                 inv,
@@ -232,7 +232,6 @@ fn expand_chunk<P: Spec>(
             gen_all: rec.gen_all,
             gen_in: rec.kept.len() as u64,
             failed: rec.failed,
-            before_failure,
             dead: n == 0 && deadlock,
             first,
             len: chunk.succ.len() - first,
@@ -553,8 +552,8 @@ fn search<P: Spec>(
                         dump.stopped = true;
                     }
 
-                    for (i, s) in chunk.succ[e.first..e.first + e.len].iter().enumerate() {
-                        if e.failed > 0 && i == e.before_failure {
+                    for s in &chunk.succ[e.first..e.first + e.len] {
+                        if s.before_failure == 0 {
                             dump.stopped = true;
                         }
                         let new = seen.insert(s.fp);
@@ -568,7 +567,11 @@ fn search<P: Spec>(
                         let mut fails = false;
                         if let Some(w) = dump.live() {
                             fails = action_stop && fails_action::<P>(from, &s.t, &mut bits);
-                            let mult = if stops || fails { 1 } else { s.mult };
+                            let mult = if stops || fails {
+                                1
+                            } else {
+                                s.before_failure
+                            };
                             w.edge(e.fp, s.fp, P::meta().slot_names[s.slot as usize], mult)?;
                             if new {
                                 w.node::<P>(s.fp, &s.t)?;

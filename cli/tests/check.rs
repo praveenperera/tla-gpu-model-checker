@@ -4654,3 +4654,63 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         }
     }
 }
+
+/// A successor that fails to evaluate stops the dump where TLC stops, after the steps the
+/// actions tried before it built, on every CPU backend: the model ABI's backends report each
+/// failure in its place among the successors, and count every one, so none is taken for a
+/// successor the CONSTRAINT pruned
+#[test]
+fn evaluation_failures_stop_the_dump_in_order_on_every_cpu_backend() {
+    // FailOrder: A, then two actions that divide by zero, then B. OverflowRepeat: A builds
+    // x = 1 once before Bad fails and B builds it three more times, so one copy is written
+    let dir = tempfile::tempdir().expect("temp dir");
+    for name in ["FailOrder", "OverflowRepeat"] {
+        let spec = format!("cli/tests/specs/{name}.tla");
+        let plain = json(&run(&[
+            "check",
+            &spec,
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--json",
+        ]));
+        assert_eq!(plain["result"], "error", "{name}: {plain}");
+        // TLC writes its last step a second time as it stops, the same edge of its strict
+        // digraph
+        let mut tlc = parse_dot(
+            &std::fs::read_to_string(
+                repo().join(format!("results/tlc/dump/{}.dot", name.to_lowercase())),
+            )
+            .expect("TLC's dump"),
+        );
+        tlc.edges.dedup();
+        let mut seen = Vec::new();
+        for backend in ["jit", "c", "rustc"] {
+            let dot = dir.path().join(format!("{name}-{backend}.dot"));
+            let dot_arg = dot.to_str().expect("utf-8 path");
+            let out = run(&[
+                "check",
+                &spec,
+                "--cpu-backend",
+                backend,
+                "--coverage",
+                "--dump-dot",
+                dot_arg,
+                "--json",
+            ]);
+            let v = json(&out);
+            let at = format!("{name} {backend}");
+            assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
+            assert_eq!(out.status.code(), Some(75), "{at}: {v}");
+            assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            assert_eq!(v["coverage_constraint_pruned"], 0, "{at}: {v}");
+            let g = parse_dot(&std::fs::read_to_string(&dot).expect("the dump"));
+            assert_eq!(g, tlc, "{at}");
+            seen.push((backend, coverage_rows(&v)));
+        }
+        let (_, rows) = seen.last().expect("three backends");
+        for (backend, r) in &seen {
+            assert_eq!(r, rows, "{name}: {backend}'s coverage differs from rustc's");
+        }
+    }
+}

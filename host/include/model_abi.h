@@ -17,7 +17,7 @@
 
 #define WS_ABI_VERSION 2u
 
-/* successors events */
+/* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
 #define WS_SUCC_CONSTRAINED 1u /* generated, pruned by the CONSTRAINT */
 #define WS_SUCC_OVERFLOW 2u    /* a value left the encoding or raised an error; stops the run, and
