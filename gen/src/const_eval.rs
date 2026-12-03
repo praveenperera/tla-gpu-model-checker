@@ -189,6 +189,9 @@ pub struct Builtins {
     /// How many times a substituted definition has been evaluated afresh, which names each
     /// evaluation's random stream
     fresh: Cell<u64>,
+    /// Whether definitions are being evaluated again rather than read from their values, as
+    /// TLC computes a definition the cfg substitutes for a constant
+    redrawing: Cell<bool>,
 }
 
 /// The TLC module's operators, evaluated natively unless a definition of the same name
@@ -358,6 +361,34 @@ impl Builtins {
         self.uncached.set(self.uncached.get() + 1);
         if let Some(f) = self.frames.borrow_mut().last_mut() {
             f.drawn = f.drawn.or(Some(op));
+        }
+    }
+
+    /// Sets whether definitions are evaluated again instead of read from their values,
+    /// returning what it was
+    pub fn redraw(&self, on: bool) -> bool {
+        self.redrawing.replace(on)
+    }
+
+    /// Whether definitions are evaluated again instead of read from their values
+    pub fn redrawing(&self) -> bool {
+        self.redrawing.get()
+    }
+
+    /// The name of one more evaluation of `def`, whose draws come from a stream no other
+    /// evaluation uses
+    pub fn redraw_name(&self, def: &str) -> String {
+        let k = self.fresh.get();
+        self.fresh.set(k + 1);
+        format!("{def} #{k}")
+    }
+
+    /// Carries a draw made by the settled frame `name` to the frame enclosing it, whose value
+    /// then depends on it too
+    pub fn adopt_draw(&self, name: &str) {
+        let op = self.drawn.borrow().get(name).copied();
+        if let Some(op) = op {
+            self.mark_drawn(op);
         }
     }
 
@@ -766,10 +797,13 @@ impl Builtins {
     fn path(&self, p: &str, op: &str) -> R<PathBuf> {
         use std::path::Component;
         let raw = Path::new(p);
+        // absolute, so a `..` past the I/O directory's own name, such as `../data.json`
+        // from the default `.`, steps into its parent
         let full = if raw.is_absolute() {
             raw.to_path_buf()
         } else {
-            self.config.io_dir.join(raw)
+            let joined = self.config.io_dir.join(raw);
+            std::path::absolute(&joined).unwrap_or(joined)
         };
         let missing = || eval_error(format!("{op}: {p}: No such file or directory"));
         let mut cur = PathBuf::new();
@@ -1483,6 +1517,16 @@ fn java_format(template: &str, params: &[String]) -> R<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A relative path resolves against the I/O directory's absolute form, so `..` from the
+    /// default `.` names a file beside the working directory
+    #[test]
+    fn a_parent_path_from_the_default_directory_resolves() {
+        let b = Builtins::new(Config::default());
+        let cwd = std::env::current_dir().unwrap().canonicalize().unwrap();
+        let p = b.path("../data.json", "JsonDeserialize").unwrap();
+        assert_eq!(p, cwd.parent().unwrap().join("data.json"));
+    }
 
     fn s(x: &str) -> CV {
         CV::Str(x.into())

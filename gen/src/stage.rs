@@ -4323,8 +4323,10 @@ impl<'a> Gen<'a> {
         if let Some(r) = self.subst.get(n)
             && r != n
         {
-            // TLC evaluates the substituted definition at each use, so where it draws, each
-            // use in an ASSUME draws afresh; outside one it is refused
+            // TLC evaluates the substituted definition's body at each use, so where it draws,
+            // each use in an ASSUME draws afresh; outside one it is refused. Its own value
+            // comes first, which says whether it draws
+            let v = self.ident(cx, &None, r)?;
             if self.builtins.drew(r)
                 && self.builtins.in_assume()
                 && let Some(d) = self.defs.get(r.as_str()).filter(|d| d.params.is_empty())
@@ -4336,7 +4338,6 @@ impl<'a> Gen<'a> {
                 self.builtins.leave(true, &name)?;
                 return v;
             }
-            let v = self.ident(cx, &None, r)?;
             self.builtins.substituted(n, r)?;
             return Ok(v);
         }
@@ -4347,6 +4348,17 @@ impl<'a> Gen<'a> {
             if !d.params.is_empty() {
                 return Err(format!("operator {n} used without arguments"));
             }
+            // TLC computes a definition the cfg substitutes for a constant apart from the
+            // others, so what the ones it reads drew is drawn again for it rather than lent
+            if self.builtins.redrawing() && self.builtins.drew(n) {
+                let name = self.builtins.redraw_name(n);
+                self.builtins
+                    .enter(crate::const_eval::FrameKind::Def, &name);
+                let v = self.ev(cx, &None, &d.body);
+                self.builtins.leave(matches!(v, Ok(V::C(_))), &name)?;
+                self.builtins.adopt_draw(&name);
+                return v;
+            }
             if let Some(c) = self.memo.borrow().get(n) {
                 return Ok(V::C(c.clone()));
             }
@@ -4355,7 +4367,11 @@ impl<'a> Gen<'a> {
             // TLC computes a constant definition once, so what its Java operators draw,
             // print or set is kept only when the value is memoized for the whole model
             self.builtins.enter(crate::const_eval::FrameKind::Def, n);
+            // only a substituted definition's own body draws again, so the value memoized for
+            // any other definition is the one TLC computes for it
+            let was = self.builtins.redraw(self.subst.values().any(|r| r == n));
             let v = self.memo_ev(cx, format!("D{n}"), |cx| self.ev(cx, &None, &d.body));
+            self.builtins.redraw(was);
             // a constant that came from reading a constant-valued variable (in Init, or a
             // primed read of an assigned constant) holds only in this branch, and one whose
             // evaluation raised checks must raise them again at each use, under its guards
@@ -4756,7 +4772,7 @@ impl<'a> Gen<'a> {
         self.select(cx, &v, V::C(CV::Int(1)), V::C(CV::Int(0)))
     }
 
-    fn is_recursive_name(&self, env: &Env<'a>, n: &str) -> bool {
+    pub(crate) fn is_recursive_name(&self, env: &Env<'a>, n: &str) -> bool {
         match self.op_named(env, n) {
             Some(Bind::Op(_, _, body, _)) => self.is_recursive(n, body),
             _ => false,
@@ -5975,7 +5991,7 @@ impl<'a> Gen<'a> {
                 .iter()
                 .find(|(n, _)| n == f)
                 .map(|(_, v)| v.clone())
-                .ok_or(format!("no field {f}")),
+                .ok_or(crate::cv::eval_error(format!("no field {f} in the record"))),
             V::C(c) => Ok(V::C(c.field(f)?)),
             V::E(..) => self.apply(cx, r, &V::C(CV::Str(f.to_string()))),
             V::Var(u, c, fs) => {
@@ -7122,12 +7138,18 @@ impl<'a> Gen<'a> {
         if cx.init {
             return Err("ENABLED in Init".into());
         }
-        if cx.over.is_some() {
-            return Err("ENABLED in the second action of \\cdot".into());
-        }
+        // a state known only at run time in the second action of `A \\cdot B` is not
+        // searched; one held as constants, as an ALIAS's is, is searched from those values
+        let over = match &cx.over {
+            Some(o) if o.values().all(is_const) => Some(o.clone()),
+            Some(_) => return Err("ENABLED in the second action of \\cdot".into()),
+            None => None,
+        };
+        let known_state = over.is_some();
         let base = Cx {
             stmts: Vec::new(),
             src: cx.src,
+            over,
             cache: cx.cache.clone(),
             // a value that read a primed variable read the outer action's successor
             memo: cx
@@ -7163,6 +7185,14 @@ impl<'a> Gen<'a> {
             }
             let open = self.not(cx, acc.clone())?;
             let open = self.and(cx, reach.clone(), open)?;
+            // over a state held as constants, a branch that fails wherever the search reaches
+            // it is TLC's error here, which no check at run time is left to raise
+            if known_state
+                && let Some(m) = &b.failed
+                && matches!(self.and(cx, g.clone(), open.clone())?, V::C(CV::Bool(true)))
+            {
+                return Err(crate::cv::eval_error(m.clone()));
+            }
             for (c, k) in self.witness_checks(cx, &b, &g, &open)? {
                 self.push_check(cx, c, k);
             }

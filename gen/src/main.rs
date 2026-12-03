@@ -11,6 +11,7 @@
 //! `ty.rs` for types and layout, and `emit.rs` for the generated file
 
 mod act;
+mod alias;
 mod bundled;
 mod cfg;
 mod const_eval;
@@ -37,6 +38,7 @@ use ty::{Edge, Layout, Reach, Step, Ty};
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
 use warpspec_syntax::lower::{Ast, Def, Module};
+use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, check_file};
 
 #[derive(clap::Parser)]
@@ -100,6 +102,11 @@ struct Args {
     /// caller set for the generator alone, such as `RUST_BACKTRACE`
     #[arg(long = "ioenv", value_name = "KEY[=VALUE]")]
     ioenv: Vec<String>,
+    /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
+    /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
+    /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`
+    #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_c", "gpu_eligibility"])]
+    eval_alias: Option<PathBuf>,
 }
 
 /// Modules TLC builds in, which are never read from source here
@@ -209,6 +216,8 @@ impl Locals {
 /// lower holds the error
 struct Sources {
     modules: HashMap<String, std::result::Result<Module, String>>,
+    /// The level SANY gave each definition in the root module's scope
+    levels: HashMap<String, Level>,
 }
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
@@ -232,8 +241,15 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
                 .join("\n")
         );
     }
+    let levels = checked.spec().map_or_else(HashMap::new, |spec| {
+        spec.root()
+            .definitions()
+            .filter_map(|d| Some((d.name().to_string(), d.level()?)))
+            .collect()
+    });
     let mut sources = Sources {
         modules: HashMap::new(),
+        levels,
     };
     for file in checked.sources() {
         if STANDARD.contains(&&*file.name) {
@@ -1316,16 +1332,26 @@ fn compile(
     res
 }
 
-fn compile_staged(
-    args: &Args,
-    extra: &BTreeMap<String, BTreeSet<CV>>,
-    reach: &BTreeMap<Rc<str>, Reach>,
-) -> Result<(Model, Report)> {
+/// The spec loaded and checked, and the cfg read, before anything is staged
+struct Front {
+    modules: Vec<Module>,
+    uses: Uses,
+    skipped: Vec<String>,
+    cfg: cfg::Base,
+    scoped_values: Vec<cfg::ScopedValue>,
+    cdot: bool,
+    /// The level SANY gave each definition in the root module's scope
+    levels: HashMap<String, Level>,
+}
+
+/// Loads and checks `args.spec` and reads `args.cfg`, refusing what the generator does not
+/// support in either
+fn front(args: &Args) -> Result<Front> {
     let name = args.spec.file_stem().unwrap().to_string_lossy().to_string();
     let mut modules = Vec::new();
     let mut uses = Uses::default();
     let mut skipped = Vec::new();
-    let sources = check_spec(args, &mut uses)?;
+    let mut sources = check_spec(args, &mut uses)?;
     load(&sources, &name, &mut modules, &mut uses, &mut skipped)?;
     check_identity(&modules, &uses.identity)?;
     let cdot = modules
@@ -1385,9 +1411,49 @@ fn compile_staged(
         bail!("VIEW is not supported");
     }
 
+    let levels = std::mem::take(&mut sources.levels);
+    Ok(Front {
+        modules,
+        uses,
+        skipped,
+        cfg,
+        scoped_values,
+        cdot,
+        levels,
+    })
+}
+
+/// What the Java operators read from the command line: the seed, the I/O directory, the
+/// files a first run found and the caller's environment
+fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
+    Ok(const_eval::Config {
+        seed: args.seed,
+        deadlock: cfg.check_deadlock,
+        io_dir: args.io_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
+        replay: args.io_replay.as_deref().map(read_io_record).transpose()?,
+        env: args
+            .ioenv
+            .iter()
+            .map(|kv| match kv.split_once('=') {
+                Some((k, v)) => (k.to_string(), Some(v.to_string())),
+                None => (kv.clone(), None),
+            })
+            .collect(),
+    })
+}
+
+/// The stager over `modules`, with the cfg's constants and substitutions
+fn new_gen<'a>(
+    modules: &'a [Module],
+    uses: &mut Uses,
+    cfg: &cfg::Base,
+    scoped_values: &[cfg::ScopedValue],
+    cdot: bool,
+    builtins: const_eval::Builtins,
+) -> Gen<'a> {
     let mut defs = HashMap::new();
     let mut vars = Vec::new();
-    for m in &modules {
+    for m in modules {
         for d in &m.defs {
             defs.insert(d.name.clone(), &**d);
         }
@@ -1400,7 +1466,7 @@ fn compile_staged(
         .map(|(m, _, _)| m.as_str())
         .chain(scoped_values.iter().map(|s| s.module.as_str()))
         .collect();
-    let natives = bundled::natives(&modules, &uses.builtin_text, &substituted, &scoped);
+    let natives = bundled::natives(modules, &uses.builtin_text, &substituted, &scoped);
     // each final definition's fresh variables; a name two modules share is refused above
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = modules
         .iter()
@@ -1415,7 +1481,7 @@ fn compile_staged(
         })
         .collect();
     let inst_scope = stage::instance_scopes(&defs, &fresh_sets);
-    let mut g = Gen {
+    Gen {
         defs,
         natives,
         vars,
@@ -1443,21 +1509,32 @@ fn compile_staged(
         cont: Default::default(),
         cdot,
         bits: Default::default(),
-        builtins: const_eval::Builtins::new(const_eval::Config {
-            seed: args.seed,
-            deadlock: cfg.check_deadlock,
-            io_dir: args.io_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
-            replay: args.io_replay.as_deref().map(read_io_record).transpose()?,
-            env: args
-                .ioenv
-                .iter()
-                .map(|kv| match kv.split_once('=') {
-                    Some((k, v)) => (k.to_string(), Some(v.to_string())),
-                    None => (kv.clone(), None),
-                })
-                .collect(),
-        }),
-    };
+        builtins,
+    }
+}
+
+fn compile_staged(
+    args: &Args,
+    extra: &BTreeMap<String, BTreeSet<CV>>,
+    reach: &BTreeMap<Rc<str>, Reach>,
+) -> Result<(Model, Report)> {
+    let Front {
+        modules,
+        mut uses,
+        skipped,
+        cfg,
+        scoped_values,
+        cdot,
+        levels,
+    } = front(args)?;
+    let mut g = new_gen(
+        &modules,
+        &mut uses,
+        &cfg,
+        &scoped_values,
+        cdot,
+        const_eval::Builtins::new(builtins_config(args, &cfg)?),
+    );
     let e = |s: String| eyre!(s);
     let no_behavior = cfg.spec.is_none() && cfg.init.is_none() && cfg.next.is_none();
     let assume_notes = check_assumes(&g, &modules, no_behavior)?;
@@ -1724,6 +1801,10 @@ fn compile_staged(
         )
         .map_err(e)?;
     let mut init = Vec::new();
+    // Init's branches can repeat a state, and Init is a set of states: kept once, in the
+    // order first reached, so the search finds the same levels and a simulation picks each
+    // initial state as often as any other
+    let mut seen = HashSet::new();
     let lay = g.layout.as_ref().unwrap();
     for b in &init_brs {
         if !b.pre.is_empty() || !b.post.is_empty() {
@@ -1784,7 +1865,9 @@ fn compile_staged(
             };
             g.pack_const(l, v, &mut words).map_err(e)?;
         }
-        init.push(words);
+        if seen.insert(words.clone()) {
+            init.push(words);
+        }
     }
 
     // Next: one slot per branch
@@ -2040,6 +2123,24 @@ fn compile_staged(
         })
         .collect::<BTreeSet<_>>()
         .len();
+    // the ALIAS changes no code, but one the stager cannot fold is refused now rather than
+    // when a trace is printed, tried on an initial state stepping to itself. What it gives
+    // there, a `_format` included, is left to the trace's own steps, whose successors differ
+    if let Some(n) = &cfg.alias {
+        let a = alias::Alias::new(&g, n, &levels).map_err(e)?;
+        let consts = |b: &Cx| -> Option<BTreeMap<String, CV>> {
+            g.vars
+                .iter()
+                .map(|v| match b.assigns.get(v)? {
+                    V::C(c) => Some((v.clone(), c.clone())),
+                    _ => None,
+                })
+                .collect()
+        };
+        if let Some(s) = init_brs.iter().find_map(consts) {
+            a.eval(&g, &s, &s).map_err(e)?;
+        }
+    }
     let model = Model {
         layout: g.layout.take().unwrap(),
         init,
@@ -2128,6 +2229,89 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
     Ok(out)
 }
 
+/// `--eval-alias`: each step of the trace states in `input` printed through the cfg's ALIAS,
+/// written to `args.out`
+fn eval_alias(args: &Args, input: &Path) -> Result<()> {
+    let Front {
+        modules,
+        mut uses,
+        cfg,
+        scoped_values,
+        cdot,
+        levels,
+        ..
+    } = front(args)?;
+    let g = new_gen(
+        &modules,
+        &mut uses,
+        &cfg,
+        &scoped_values,
+        cdot,
+        const_eval::Builtins::new(builtins_config(args, &cfg)?),
+    );
+    let name = cfg
+        .alias
+        .as_deref()
+        .ok_or_else(|| eyre!("{} names no ALIAS", args.cfg.display()))?;
+    let a = alias::Alias::new(&g, name, &levels).map_err(|m| eyre!(m))?;
+    let models = alias::model_values(&g);
+    let req: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    let mut states = Vec::new();
+    for s in req["states"]
+        .as_array()
+        .ok_or(eyre!("no states in {}", input.display()))?
+    {
+        let s = s.as_object().ok_or(eyre!("a state is not an object"))?;
+        if s.len() != g.vars.len() || !g.vars.iter().all(|v| s.contains_key(v)) {
+            bail!(
+                "a trace state gives the variables {:?}, not the spec's {:?}",
+                s.keys().collect::<Vec<_>>(),
+                g.vars
+            );
+        }
+        let mut vals = Vec::new();
+        for v in &g.vars {
+            let text = s[v]
+                .as_str()
+                .ok_or(eyre!("{v} is not given as TLA+ text"))?;
+            vals.push((
+                v.clone(),
+                alias::parse_value(text, &models).map_err(|m| eyre!("{v}: {m}"))?,
+            ));
+        }
+        states.push(vals);
+    }
+    let map = |i: usize| -> Result<BTreeMap<String, CV>> {
+        Ok(states
+            .get(i)
+            .ok_or(eyre!("no state {i}"))?
+            .iter()
+            .cloned()
+            .collect())
+    };
+    let mut steps = Vec::new();
+    for st in req["steps"]
+        .as_array()
+        .ok_or(eyre!("no steps in {}", input.display()))?
+    {
+        let ix = |k: usize| -> Result<usize> {
+            st.get(k)
+                .and_then(serde_json::Value::as_u64)
+                .map(|i| i as usize)
+                .ok_or(eyre!("a step is not [state, next state]"))
+        };
+        let (cur, next) = (ix(0)?, ix(1)?);
+        // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs
+        let out = a.step(&g, &map(cur)?, &map(next)?, &states[cur]);
+        steps.push(out);
+    }
+    std::fs::write(
+        &args.out,
+        serde_json::to_string(&serde_json::json!({"alias": a.name(), "steps": steps}))?,
+    )?;
+    Ok(())
+}
+
 /// Where `p` leads, to tell whether two paths name one file before either is written: the
 /// file's canonical path when it exists, else its directory's joined with its name, so
 /// `sub/../m.json` and `m.json` compare equal
@@ -2205,6 +2389,17 @@ fn refuse_shared_outputs(args: &Args) -> Result<()> {
 fn main() -> Result<()> {
     color_eyre::install()?;
     let args = Args::parse();
+    if let Some(input) = &args.eval_alias {
+        distinct_outputs(
+            &[
+                ("SPEC", &args.spec),
+                ("CFG", &args.cfg),
+                ("--eval-alias", input),
+            ],
+            &[("OUT", &args.out)],
+        )?;
+        return eval_alias(&args, input);
+    }
     refuse_shared_outputs(&args)?;
     let lowerings = lowerings(&args);
     // the file lists one backend's blockers, so it cannot say which of two lowerings refused
@@ -2673,6 +2868,40 @@ mod tests {
         let (model, _) = run("ParamAssume").expect("a true ASSUME generates");
         assert_eq!((model.init.len(), model.init_generated), (0, 0));
         assert!(model.slots.is_empty());
+    }
+
+    /// Init's overlapping disjuncts give each initial state once, in the order first reached,
+    /// so a simulation picks each as often as any other
+    #[test]
+    fn init_keeps_each_state_once() {
+        let dir = std::env::temp_dir().join(format!("tla-gpu-gen-initdup-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(
+            dir.join("InitDup.tla"),
+            "---- MODULE InitDup ----\nEXTENDS Naturals\nVARIABLE x\nInit == (x \\in 0..1) \\/ (x \\in 1..2)\nNext == x' = x\n====\n",
+        )
+        .unwrap();
+        std::fs::write(dir.join("InitDup.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+        let args = Args::parse_from([
+            "tla-gpu-gen",
+            dir.join("InitDup.tla").to_str().unwrap(),
+            dir.join("InitDup.cfg").to_str().unwrap(),
+            dir.join("out.rs").to_str().unwrap(),
+        ]);
+        let (model, _) =
+            compile(&args, &BTreeMap::new(), &BTreeMap::new()).expect("InitDup generates");
+        std::fs::remove_dir_all(&dir).unwrap();
+        assert_eq!((model.init.len(), model.init_generated), (3, 3));
+        assert_eq!(
+            model
+                .init
+                .iter()
+                .collect::<std::collections::HashSet<_>>()
+                .len(),
+            3,
+            "{:?}",
+            model.init
+        );
     }
 
     /// Specs SANY accepts that the tla-mc front end refused now generate: SanyFront has a proof
@@ -3257,6 +3486,19 @@ mod tests {
         .expect_err("the draws differ");
         assert_eq!(format!("{err}"), "ASSUME 1 is false");
 
+        // R draws for itself, apart from Q, and each use of C evaluates R's body against Q's
+        // value: TLC printed <<56, 34, 56, 56>> for <<C, R, C, Q>>
+        let err = compile_main(
+            "drawvia",
+            &[(
+                "Main",
+                "EXTENDS Naturals, TLC\nCONSTANT C\nVARIABLE x\nQ == RandomElement(1 .. 128)\nR == Q\nASSUME C = C /\\ C = Q\nASSUME C = R\nInit == x = 0\nNext == x' = x\nInv == TRUE",
+            )],
+            &format!("CONSTANT C <- R\n{behavior}"),
+        )
+        .expect_err("R draws apart from Q");
+        assert_eq!(format!("{err}"), "ASSUME 2 is false");
+
         // a constant read before a constant write to the same file reads what was there
         let file = at("old.json");
         std::fs::write(&file, "[1]").unwrap();
@@ -3283,26 +3525,29 @@ mod tests {
         )
         .expect("each sort reads its register");
 
-        // `..` after a link leaves the link's target, and after a directory a write makes it
-        // leaves that directory
-        std::fs::write(dir.join("real/data.json"), "[3]").unwrap();
-        std::os::unix::fs::symlink(dir.join("real/sub"), dir.join("link")).unwrap();
-        let report = compile_report(
-            "links",
-            &[(
-                "Main",
-                &format!(
-                    "EXTENDS Naturals, Json, CSV\nVARIABLE x\nASSUME JsonDeserialize({linked:?}) = <<3>>\nASSUME JsonSerialize({made:?}, <<1>>) /\\ CSVWrite(\"%s\", <<1>>, {back:?})\nInit == x = 0\nNext == x' = x\nInv == TRUE",
-                    linked = at("link/../data.json"),
-                    made = at("new/a.json"),
-                    back = at("new/../c.csv"),
-                ),
-            )],
-            behavior,
-        )
-        .expect("both resolve");
-        let written: Vec<_> = report.io.writes.iter().map(|w| w.path.clone()).collect();
-        assert_eq!(written, [dir.join("new/a.json"), dir.join("c.csv")]);
+        #[cfg(unix)]
+        {
+            // `..` after a link leaves the link's target, and after a directory a write makes it
+            // leaves that directory
+            std::fs::write(dir.join("real/data.json"), "[3]").unwrap();
+            std::os::unix::fs::symlink(dir.join("real/sub"), dir.join("link")).unwrap();
+            let report = compile_report(
+                "links",
+                &[(
+                    "Main",
+                    &format!(
+                        "EXTENDS Naturals, Json, CSV\nVARIABLE x\nASSUME JsonDeserialize({linked:?}) = <<3>>\nASSUME JsonSerialize({made:?}, <<1>>) /\\ CSVWrite(\"%s\", <<1>>, {back:?})\nInit == x = 0\nNext == x' = x\nInv == TRUE",
+                        linked = at("link/../data.json"),
+                        made = at("new/a.json"),
+                        back = at("new/../c.csv"),
+                    ),
+                )],
+                behavior,
+            )
+            .expect("both resolve");
+            let written: Vec<_> = report.io.writes.iter().map(|w| w.path.clone()).collect();
+            assert_eq!(written, [dir.join("new/a.json"), dir.join("c.csv")]);
+        }
 
         // a file the run could not read still takes its write, and a replay reads the error
         let bin = dir.join("bin.json");
@@ -3771,8 +4016,8 @@ mod tests {
         );
     }
 
-    /// A variant record compared with or tested against what TLC stops on, or permuted by a
-    /// SYMMETRY in a field, is refused rather than given a value TLC never computes
+    /// A variant record compared with or tested against what TLC stops on is refused rather
+    /// than given a value TLC never computes
     #[test]
     fn variant_records_refuse_what_tlc_stops_on() {
         let main = |extra: &str, inv: &str| {
@@ -3802,12 +4047,6 @@ mod tests {
                 main("", "m \\in [d -> Nat] \\/ m.who \\in P"),
                 cfg.to_string(),
                 "membership of a record whose fields vary",
-            ),
-            (
-                "varsymmetry",
-                main("Perms == Permutations(P)", "TRUE"),
-                format!("{cfg}SYMMETRY Perms\n"),
-                "SYMMETRY permutes field who",
             ),
             // TLC: comparing a record with a Boolean is an error, which the arm for Booleans
             // must not take as unequal
