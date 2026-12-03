@@ -19,6 +19,20 @@ use objc2_metal::{
     MTLResourceOptions, MTLSize,
 };
 
+/// Metal refused to compile the MSL or to build a kernel's pipeline from it, a failure of
+/// the lowering or of Metal's compiler rather than of the search, which a caller can route to
+/// the CPU
+#[derive(Debug)]
+pub struct CompileError(pub String);
+
+impl std::fmt::Display for CompileError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for CompileError {}
+
 /// The system GPU and the queue every command buffer goes through
 pub struct Gpu {
     pub device: Retained<ProtocolObject<dyn MTLDevice>>,
@@ -146,14 +160,14 @@ impl Gpu {
                     .filter(|l| l.contains("error"))
                     .take(12)
                     .collect();
-                eyre!(
+                eyre::Report::new(CompileError(format!(
                     "MSL compile failed:\n{}",
                     if errors.is_empty() {
                         text.clone()
                     } else {
                         errors.join("\n")
                     }
-                )
+                )))
             })?;
         Ok(Library {
             lib,
@@ -170,7 +184,12 @@ impl Gpu {
         let pso = self
             .device
             .newComputePipelineStateWithFunction_error(&f)
-            .map_err(|e| eyre!("pipeline for {name}: {}", e.localizedDescription()))?;
+            .map_err(|e| {
+                eyre::Report::new(CompileError(format!(
+                    "pipeline for {name}: {}",
+                    e.localizedDescription()
+                )))
+            })?;
         Ok(Kernel {
             pso,
             name: name.to_string(),

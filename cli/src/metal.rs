@@ -12,7 +12,7 @@ use serde_json::json;
 use warpspec_metal::bfs::{
     self, ERR_FRONTIER_FULL, ERR_TABLE_FULL, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2, Options,
 };
-use warpspec_metal::runtime::Gpu;
+use warpspec_metal::runtime::{CompileError, Gpu};
 use warpspec_metal::{Model, ModelMeta};
 
 use crate::backend::{Backend, BackendChoice};
@@ -183,7 +183,7 @@ pub fn run(
             Ok(o) => o,
             Err(e) => {
                 let msg = format!("{e:#}");
-                return if msg.starts_with("MSL compile failed") {
+                return if e.downcast_ref::<CompileError>().is_some() {
                     Err(Stop::new(StopKind::Build, msg))
                 } else {
                     // `frontier overflow: ...` and Metal's own failures, which the runner
