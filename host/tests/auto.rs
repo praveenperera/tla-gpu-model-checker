@@ -62,8 +62,11 @@ fn small_models_keep_the_first_table() {
     assert_eq!(x["auto"]["spilled"].as_bool(), Some(false), "{x}");
     assert_eq!(grows(&r.stderr), 0, "{}", r.stderr);
     // an 8 MiB table, not the 1 GiB a fixed default would touch a page of per state
-    let rss = x["rss_peak"].as_u64().expect("rss_peak on Linux");
-    assert!(rss < 64 << 20, "peak RSS {rss}");
+    // peak RSS comes from /proc, so other systems report none
+    if cfg!(target_os = "linux") {
+        let rss = x["rss_peak"].as_u64().expect("rss_peak on Linux");
+        assert!(rss < 64 << 20, "peak RSS {rss}");
+    }
 }
 
 #[test]
