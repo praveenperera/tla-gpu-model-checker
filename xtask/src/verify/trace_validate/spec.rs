@@ -25,7 +25,7 @@ use warpspec_syntax::ast::{DefKind, Expr, ExprKind, LetItem, Module, OpOrExpr, P
 use warpspec_syntax::resolved::{DefRef, Level, ModuleRef};
 use warpspec_syntax::{Checked, Library, Range, check_file};
 
-use super::cfg::TlcCfg;
+use super::cfg::{Behavior, TlcCfg};
 
 /// The module a level probe writes beside the TLC runs
 const PROBE: &str = "_TV_Probe";
@@ -90,6 +90,8 @@ pub struct SpecInfo {
     /// The clauses of every PROPERTY in config order, temporal ones left out, or why a
     /// PROPERTY cannot be split as TLC splits it
     pub clauses: Result<Vec<Clause>, String>,
+    /// The model's next-state action as wrapper text, or why it cannot be had
+    pub next: Result<String, String>,
     /// How the wrapper calls TLC's `TLCGet`
     pub tlc_get: &'static str,
     root: RootCopy,
@@ -248,6 +250,27 @@ struct Splitter<'a> {
 }
 
 impl<'a> Splitter<'a> {
+    /// Walks the operator the config names `name`
+    fn walk_config_name(&mut self, name: &str) -> Result<(), String> {
+        let id = format!("\n{name}");
+        let range = name_range(name);
+        let expr = Expr {
+            kind: ExprKind::Name(warpspec_syntax::ast::GeneralId {
+                path: vec![warpspec_syntax::ast::PathElem {
+                    kind: PathKind::Name(warpspec_syntax::ast::Ident {
+                        name: name.into(),
+                        range,
+                    }),
+                    args: None,
+                    range,
+                }],
+                range,
+            }),
+            range,
+        };
+        self.walk(&expr, &Scope::top(&id), name, 0)
+    }
+
     fn push(&mut self, name: &str, pending: Pending) {
         self.found
             .push((self.property.clone(), name.to_string(), pending));
@@ -606,29 +629,37 @@ impl SpecInfo {
         let mut split = Ok(());
         for property in &cfg.properties {
             splitter.property = property.clone();
-            let id = format!("\n{property}");
-            // the config names an operator, which the splitter reads as a name in the root
-            let probe = Scope::top(&id);
-            let expr = Expr {
-                kind: ExprKind::Name(warpspec_syntax::ast::GeneralId {
-                    path: vec![warpspec_syntax::ast::PathElem {
-                        kind: PathKind::Name(warpspec_syntax::ast::Ident {
-                            name: property.as_str().into(),
-                            range: name_range(property),
-                        }),
-                        args: None,
-                        range: name_range(property),
-                    }],
-                    range: name_range(property),
-                }),
-                range: name_range(property),
-            };
-            if let Err(why) = splitter.walk(&expr, &probe, property, 0) {
+            if let Err(why) = splitter.walk_config_name(property) {
                 split = Err(format!("PROPERTY {property}: {why}"));
                 break;
             }
         }
-        let found = splitter.found;
+        let found = std::mem::take(&mut splitter.found);
+        // the next-state action TLC takes from the behavior: NEXT, or the `[][A]_v` clause
+        // of the SPECIFICATION, which TLC splits as it splits a PROPERTY
+        let next = match &cfg.behavior {
+            Behavior::InitNext { next, .. } => Ok(format!("\n{next}")),
+            Behavior::Specification(spec) => {
+                splitter.property = spec.clone();
+                splitter.walk_config_name(spec).and_then(|()| {
+                    let actions: Vec<&String> = splitter
+                        .found
+                        .iter()
+                        .filter_map(|(_, _, p)| match p {
+                            Pending::Action(a, _) => Some(a),
+                            _ => None,
+                        })
+                        .collect();
+                    match actions.as_slice() {
+                        [a] => Ok((*a).clone()),
+                        _ => Err(format!(
+                            "SPECIFICATION {spec} has {} [][A]_v clauses, not one",
+                            actions.len()
+                        )),
+                    }
+                })
+            }
+        };
 
         let mut info = Self {
             variables: root.variables().into_iter().map(|v| v.name).collect(),
@@ -637,6 +668,7 @@ impl SpecInfo {
                 .map(|d| (d.name().to_string(), d.arity()))
                 .collect(),
             clauses: Ok(Vec::new()),
+            next,
             tlc_get,
             root: copy,
         };

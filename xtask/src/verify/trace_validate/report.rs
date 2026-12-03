@@ -335,13 +335,46 @@ fn parse_lasso(report: &Value, property: &str) -> Result<Parsed, String> {
 /// Reads the counterexample from a `warpspec check --json` report; an `Err` names what is
 /// malformed about it
 pub fn parse_report(report: &Value) -> Result<Parsed, String> {
-    let result = text(report, "result").ok_or_else(|| "the report has no `result`".to_string())?;
-    if let Some(list) = field(report, "violations") {
-        let list = list
-            .as_array()
-            .ok_or_else(|| "`violations` is not a list".to_string())?;
-        return parse_continued(list);
+    let primary = parse_primary(report)?;
+    let Some(list) = field(report, "violations") else {
+        return Ok(primary);
+    };
+    let list = list
+        .as_array()
+        .ok_or_else(|| "`violations` is not a list".to_string())?;
+    // a --continue report's top-level trace is its first failure's, found by the same
+    // search: it is checked as such, beside the list, so neither can stand in for the other
+    let mut all = match primary {
+        Parsed::Counterexamples(cxs) => cxs
+            .into_iter()
+            .map(|cx| match cx {
+                Counterexample::Safety(t) => Counterexample::Safety(SafetyTrace {
+                    search: Search::Continue,
+                    ..t
+                }),
+                lasso => lasso,
+            })
+            .collect(),
+        Parsed::NoTrace(_) => Vec::new(),
+    };
+    match parse_continued(list)? {
+        Parsed::Counterexamples(cxs) => {
+            for cx in cxs {
+                if !all.contains(&cx) {
+                    all.push(cx);
+                }
+            }
+        }
+        Parsed::NoTrace(why) if all.is_empty() => return Ok(Parsed::NoTrace(why)),
+        Parsed::NoTrace(_) => {}
     }
+    Ok(Parsed::Counterexamples(all))
+}
+
+/// The counterexample a report's `result`, `violation`, `error`, `trace` and `lasso_trace`
+/// describe
+fn parse_primary(report: &Value) -> Result<Parsed, String> {
+    let result = text(report, "result").ok_or_else(|| "the report has no `result`".to_string())?;
     match result {
         "violation" => {
             let violation = field(report, "violation").ok_or("a violation with no `violation`")?;

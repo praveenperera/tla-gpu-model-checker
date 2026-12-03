@@ -127,6 +127,8 @@ enum TlcError {
     InvariantEval(String),
     /// An implied action: its name, or TLC's location text for a conjunct of a formula
     ActionProperty(String),
+    /// An error evaluating an implied action, by its name
+    ActionPropertyEval(String),
     /// A property's initial predicate (TLC names the conjunct)
     InitialProperty(String),
     Temporal(String),
@@ -147,7 +149,7 @@ struct TlcRun {
 
 static ERROR_LINE: LazyLock<Regex> = LazyLock::new(|| {
     Regex::new(
-        r"(?m)^Error: (?:Invariant (\S+) is violated|Evaluating invariant (\S+) failed|Action property (.+) is violated|Property (\S+) is violated by the initial state|Temporal property (\S+) was violated|(Deadlock reached))",
+        r"(?m)^Error: (?:Invariant (\S+) is violated|Evaluating invariant (\S+) failed|Action property (.+) is violated|Property (\S+) is violated by the initial state|Temporal property (\S+) was violated|Evaluating action property (\S+) failed|(Deadlock reached))",
     )
     .expect("static regex")
 });
@@ -216,6 +218,9 @@ fn classify(out: &str, module: &str) -> TlcError {
         }
         if let Some(n) = get(5) {
             return TlcError::Temporal(n);
+        }
+        if let Some(n) = get(6) {
+            return TlcError::ActionPropertyEval(n);
         }
         return TlcError::Deadlock;
     }
@@ -318,6 +323,12 @@ enum Check {
     Constraint(String),
     /// The model's `ACTION_CONSTRAINT`s, on every step
     ActionConstraint,
+    /// A model `CONSTRAINT` evaluates at the last state, whatever its value
+    ConstraintEval(String),
+    /// The model's `ACTION_CONSTRAINT`s evaluate on the last step, whatever their value
+    ActionConstraintEval,
+    /// Each lasso step is a step of the model's next-state action, or changes no variable
+    Edges,
     /// Each step is the action warpspec names for it
     Labels,
     /// Fails exactly when TLC generates the trace's last state from the one before
@@ -857,6 +868,20 @@ pub fn validate_safety(
         let _ = writeln!(module, "{name} == {guarded} => ({c})");
         invariants.push(name);
     }
+    // TLC decides whether to explore a new state, its CONSTRAINTs and ACTION_CONSTRAINTs,
+    // before it checks the state's invariants, so at a violating last state they must
+    // evaluate, whatever their value
+    let last_step = target.is_some() && n > 1;
+    if last_step {
+        for (j, c) in model.cfg.constraints.iter().enumerate() {
+            let name = checks.add(
+                format!("{MODULE}_ConEval{j}"),
+                Check::ConstraintEval(c.clone()),
+            );
+            let _ = writeln!(module, "{name} == {MODULE}_AtLast => (({c}) \\/ TRUE)");
+            invariants.push(name);
+        }
+    }
     if first_failure {
         for (j, c) in state_checks.iter().enumerate() {
             let name = checks.add(
@@ -909,6 +934,16 @@ pub fn validate_safety(
                 properties.push(name);
             }
         }
+    }
+    if last_step && !model.cfg.action_constraints.is_empty() {
+        let name = checks.add(format!("{MODULE}_ActConEval"), Check::ActionConstraintEval);
+        let _ = writeln!(
+            module,
+            "{name} == [][{} => (({}) \\/ TRUE)]_{vars}",
+            pair(n - 1),
+            conj(&model.cfg.action_constraints)
+        );
+        properties.push(name);
     }
     if !labels.is_empty() {
         let parts: Vec<String> = labels
@@ -997,8 +1032,8 @@ pub fn validate_safety(
     let mut module = base;
     let mut cfg = cfg_header(model, &values, false);
     let _ = writeln!(cfg, "CONSTRAINT {MODULE}_Pinned");
-    let mut checks = Checks::default();
     let Some(at) = target else {
+        let checks = Checks::default();
         module.push_str("====\n");
         cfg.push_str("CHECK_DEADLOCK TRUE\n");
         let run = oracle.run(model, &work.join("witness"), &module, &cfg)?;
@@ -1021,69 +1056,80 @@ pub fn validate_safety(
         "property"
     };
     // TLC checks every INVARIANT, then each []P clause, in config order, and reports the
-    // first that fails: the ones before the target must hold, and from the target on the
-    // first to fail must be one the trace names
-    let before: Vec<String> = state_checks[..at]
-        .iter()
-        .map(|c| c.text.to_string())
+    // first that fails, so the first that fails must be one the trace names. Each clause
+    // that answers to the name gets a run of its own, as TLA+ cannot catch an evaluation
+    // error to tell which clause of a chain raised it
+    let candidates: Vec<usize> = (at..state_checks.len())
+        .filter(|&j| state_checks[j].answers.contains(&name))
         .collect();
-    let last = state_checks
-        .iter()
-        .rposition(|c| c.answers.contains(&name))
-        .unwrap_or(at);
-    let chain = state_checks[at..=last]
-        .iter()
-        .rev()
-        .fold("TRUE".to_string(), |rest, c| {
-            let hit = if c.answers.contains(&name) {
-                "FALSE"
-            } else {
-                "TRUE"
-            };
-            format!("IF ~({}) THEN {hit} ELSE {rest}", c.text)
-        });
-    let order = checks.add(format!("{MODULE}_Order"), Check::Order);
-    let _ = writeln!(module, "{order} == {MODULE}_AtLast => {}", conj(&before));
-    let witness = checks.add(format!("{MODULE}_Witness"), Check::Witness);
-    let _ = writeln!(module, "{witness} == {MODULE}_AtLast => ({chain})");
-    module.push_str("====\n");
-    let _ = writeln!(cfg, "INVARIANT {order} {witness}\nCHECK_DEADLOCK FALSE");
-    let run = oracle.run(model, &work.join("witness"), &module, &cfg)?;
-    let at = location(&run);
     let violation = matches!(trace.witness, Witness::Invariant(_));
-    match &run.error {
-        TlcError::Invariant(c) if checks.get(c) == Some(&Check::Witness) => {
-            if violation {
-                Ok(pass)
-            } else {
-                Err(format!(
-                    "TLC evaluates {name} to FALSE in state {n}: a violation, not an evaluation error{at}"
-                ))
+    let mut last_run = None;
+    for (round, &j) in candidates.iter().enumerate() {
+        let mut module = module.clone();
+        let mut cfg = cfg.clone();
+        let mut checks = Checks::default();
+        let before: Vec<String> = state_checks[..j]
+            .iter()
+            .map(|c| c.text.to_string())
+            .collect();
+        let order = checks.add(format!("{MODULE}_Order"), Check::Order);
+        let _ = writeln!(module, "{order} == {MODULE}_AtLast => {}", conj(&before));
+        let witness = checks.add(format!("{MODULE}_Witness"), Check::Witness);
+        let _ = writeln!(
+            module,
+            "{witness} == {MODULE}_AtLast => ({})",
+            state_checks[j].text
+        );
+        module.push_str("====\n");
+        let _ = writeln!(cfg, "INVARIANT {order} {witness}\nCHECK_DEADLOCK FALSE");
+        let dir = if candidates.len() == 1 {
+            work.join("witness")
+        } else {
+            work.join(format!("witness{}", round + 1))
+        };
+        let run = oracle.run(model, &dir, &module, &cfg)?;
+        let at = location(&run);
+        let label = &state_checks[j].label;
+        match &run.error {
+            TlcError::Invariant(c) if checks.get(c) == Some(&Check::Witness) => {
+                return if violation {
+                    Ok(pass)
+                } else {
+                    Err(format!(
+                        "TLC evaluates {label} to FALSE in state {n}: a violation, not an evaluation error{at}"
+                    ))
+                };
             }
-        }
-        TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Witness) => {
-            if violation {
-                Err(format!(
-                    "evaluating {name} in state {n} is an error in TLC, not a violation{at}"
-                ))
-            } else {
-                Ok(pass)
+            TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Witness) => {
+                return if violation {
+                    Err(format!(
+                        "evaluating {label} in state {n} is an error in TLC, not a violation{at}"
+                    ))
+                } else {
+                    Ok(pass)
+                };
             }
+            TlcError::Invariant(c) if checks.get(c) == Some(&Check::Order) => {
+                return Err(format!(
+                    "a check TLC makes before {what} {label} already fails in state {n}, so TLC would report that one{at}"
+                ));
+            }
+            TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Order) => {
+                return Err(format!(
+                    "evaluating a check TLC makes before {what} {label} is an error in state {n}, so TLC would report that{at}"
+                ));
+            }
+            // this clause holds; TLC goes on to the next one of the name
+            TlcError::None => last_run = Some(run),
+            err => return Err(diagnose_safety(err, &run, &checks, &label_of)),
         }
-        TlcError::Invariant(c) if checks.get(c) == Some(&Check::Order) => Err(format!(
-            "an invariant TLC checks before {what} {name} already fails in state {n}, so TLC would report that one{at}"
-        )),
-        TlcError::InvariantEval(c) if checks.get(c) == Some(&Check::Order) => Err(format!(
-            "evaluating an invariant TLC checks before {what} {name} is an error in state {n}, so TLC would report that{at}"
-        )),
-        TlcError::None if violation => Err(format!(
-            "state {n} satisfies {name}: it does not violate the {what}{at}"
-        )),
-        TlcError::None => Err(format!(
-            "TLC evaluates {name} in state {n} without error{at}"
-        )),
-        err => Err(diagnose_safety(err, &run, &checks, &label_of)),
     }
+    let at = last_run.as_ref().map(location).unwrap_or_default();
+    Err(if violation {
+        format!("state {n} satisfies {name}: it does not violate the {what}{at}")
+    } else {
+        format!("TLC evaluates {name} in state {n} without error{at}")
+    })
 }
 
 fn diagnose_safety(
@@ -1106,6 +1152,9 @@ fn diagnose_safety(
                 }
                 Some(Check::Constraint(c)) => format!(
                     "state {level} violates CONSTRAINT {c}, so TLC would not explore past it{at}"
+                ),
+                Some(Check::ConstraintEval(c)) => format!(
+                    "evaluating CONSTRAINT {c} in state {level} is an error, which TLC hits before it checks the state's invariants{at}"
                 ),
                 Some(Check::InitialProperty(p)) if eval => {
                     format!("evaluating {p} in state 1 is an error in TLC{at}")
@@ -1131,6 +1180,28 @@ fn diagnose_safety(
                 level.saturating_sub(1)
             ),
             _ => format!("TLC reports action property {name} at state {level}{at}"),
+        },
+        TlcError::ActionPropertyEval(name) => match checks.get(name) {
+            Some(Check::ActionConstraintEval) => format!(
+                "evaluating the ACTION_CONSTRAINT on step {} -> {level} is an error, which TLC hits before it checks state {level}'s invariants{at}",
+                level.saturating_sub(1)
+            ),
+            Some(Check::ActionConstraint) => format!(
+                "evaluating the ACTION_CONSTRAINT on step {} -> {level} is an error{at}",
+                level.saturating_sub(1)
+            ),
+            Some(Check::ActionProperty(p)) => format!(
+                "evaluating the action property {p} on step {} -> {level} is an error{at}",
+                level.saturating_sub(1)
+            ),
+            Some(Check::Labels) => format!(
+                "evaluating the action {} the trace names on step {} -> {level} is an error{at}",
+                label_of(level),
+                level.saturating_sub(1)
+            ),
+            _ => {
+                format!("evaluating action property {name} at state {level} is an error in TLC{at}")
+            }
         },
         TlcError::Deadlock => {
             format!("state {level} is a deadlock before the end of the trace{at}")
@@ -1254,7 +1325,12 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
         let _ = writeln!(module, "{name} == ({COUNTER} = 1) => ({})", c.text);
         invariants.push(name);
     }
-    let mut properties = vec![holds];
+    // TLC builds behaviors from the next-state action's successors and stuttering steps
+    // only, so a step that changes only variables outside the spec's subscript is none
+    let next = info.next.clone()?;
+    let edges = checks.add(format!("{MODULE}_Edges"), Check::Edges);
+    let _ = writeln!(module, "{edges} == [][({next})]_{model_vars}");
+    let mut properties = vec![holds, edges];
     if !model.cfg.action_constraints.is_empty() {
         let name = checks.add(format!("{MODULE}_ActCon"), Check::ActionConstraint);
         let _ = writeln!(
@@ -1360,6 +1436,10 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
                 "{} violates the action property {p}, which TLC reports before any liveness violation{at}",
                 step()
             )),
+            Some(Check::Edges) => Err(format!(
+                "{} is not a step of the next-state action: it changes only variables outside the subscript of {spec_name}, and TLC builds behaviors from the action's steps and stuttering only{at}",
+                step()
+            )),
             _ => {
                 let (a, b) = match counters.as_slice() {
                     [.., a, b] => (*a, *b),
@@ -1409,6 +1489,16 @@ pub fn validate_lasso(oracle: &Oracle, model: &Model, lasso: &Lasso, work: &Path
             }
         }
         TlcError::Deadlock => Err(format!("TLC reports a deadlock in the lasso spec{at}")),
+        TlcError::ActionPropertyEval(name) => {
+            let what = match checks.get(name) {
+                Some(Check::ActionConstraint) => "the ACTION_CONSTRAINT".to_string(),
+                Some(Check::ActionProperty(p)) => format!("the action property {p}"),
+                Some(Check::Edges) => "the next-state action".to_string(),
+                Some(Check::Labels) => "the action the lasso names".to_string(),
+                _ => format!("action property {name}"),
+            };
+            Err(format!("evaluating {what} on {} is an error{at}", step()))
+        }
         TlcError::Other(text) => Err(format!("TLC: {}{at}", short(text, 300))),
     }
 }

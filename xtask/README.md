@@ -64,7 +64,9 @@ illegal step, a mislabelled or unknown action, a missing variable, a model value
 like a constant, a last state that does not violate, a violation of an aliased `[]P`
 property or one reached through a call or a `<-` replacement, an earlier action-property
 violation, a deadlock the config does not check, a lasso stuck on a deadlock, a bad trace in
-a `--continue` report, a broken or unfair lasso) and checks that each fails with the
+a `--continue` report, a lasso step outside the next-state action, a constraint that fails
+to evaluate at the last state, an evaluation error credited to the wrong clause, a broken or
+unfair lasso) and checks that each fails with the
 expected diagnosis; it needs `java` and the jar.
 
 ## The sharded GPU verification bundle

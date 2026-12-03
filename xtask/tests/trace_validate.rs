@@ -49,6 +49,11 @@ Loose == [](x < 9)
 Slow == [][x' <= 1]_x
 SmallStep == x' < 3
 Below2 == x' < 2
+Gate == IF x = 3 THEN 1 \div 0 = 0 ELSE TRUE
+StepGate == IF x' = 3 THEN 1 \div 0 = 0 ELSE TRUE
+Okay == [](x < 9)
+Broken == [](IF x = 1 THEN 1 \div 0 = 0 ELSE TRUE)
+Combo == Okay /\ Broken /\ Okay
 Fair == Init /\ [][Next]_x /\ WF_x(Next)
 Unfair == Init /\ [][Next]_x
 ReachesFive == <>(x = 5)
@@ -316,7 +321,7 @@ fn refutes_an_invariant_tlc_would_not_report_first() {
     let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Below3 Low\n");
     assert_fail(
         &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
-        "an invariant TLC checks before invariant Low already fails in state 4",
+        "a check TLC makes before invariant Low already fails in state 4",
     );
 }
 
@@ -902,4 +907,93 @@ Low == f[1] < 2
     let f = |a: i64| json!({"f": format!("(1 :> {a} @@ 2 :> 0)")});
     let trace = [("Initial predicate", f(0)), ("Inc", f(1)), ("Inc", f(2))];
     assert_pass(&c.check(&invariant("Low", &trace)));
+}
+
+#[test]
+fn checks_the_top_level_trace_of_a_continued_search() {
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\n");
+    let good = steps(&counts(&[0, 1, 2, 3]));
+    let bad = steps(&counts(&[0, 1, 2, 99]));
+    let report = |top: &Vec<Value>, list: Value| {
+        json!({
+            "result": "violation",
+            "violation": {"property": "Low"},
+            "trace": top,
+            "violations": list,
+        })
+    };
+    let entry =
+        json!([{"kind": "invariant", "name": "Low", "states": 1, "depth": 4, "trace": good}]);
+    let row = c.check(&report(&good, entry.clone()));
+    assert_pass(&row);
+    assert_eq!(row.counterexample, "invariant Low");
+    // a good entry in the list does not vouch for a corrupt top-level trace
+    assert_fail(
+        &c.check(&report(&bad, entry)),
+        "step 3 -> 4 (Inc) is not a step of the model",
+    );
+    assert_fail(
+        &c.check(&report(&bad, json!([]))),
+        "step 3 -> 4 (Inc) is not a step of the model",
+    );
+}
+
+#[test]
+fn refutes_a_lasso_step_that_is_no_step_of_next() {
+    // [][Next]_x lets y change, but TLC only takes Next's steps, which never happen
+    let spec = r"---- MODULE Partial ----
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x = 1 /\ UNCHANGED <<x, y>>
+Up == x' = x /\ y = 0 /\ y' = 1
+Down == x' = x /\ y = 1 /\ y' = 0
+Spec == Init /\ [][Next]_x
+Live == <>(y = 2)
+====
+";
+    let c = Counter::with_spec("Partial", spec, "SPECIFICATION Spec\nPROPERTY Live\n");
+    let st = |y: i64| json!({"x": "0", "y": y.to_string()});
+    let report = lasso(
+        "Live",
+        &[],
+        &[("Initial predicate", st(0)), ("Up", st(1))],
+        "Down",
+    );
+    assert_fail(
+        &c.check(&report),
+        "step 1 -> 2 is not a step of the next-state action",
+    );
+}
+
+#[test]
+fn refutes_a_last_state_whose_constraints_fail_to_evaluate() {
+    // TLC evaluates the constraints of a new state before its invariants
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nCONSTRAINT Gate\n");
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "evaluating CONSTRAINT Gate in state 4 is an error",
+    );
+    let c = Counter::new("INIT Init\nNEXT Next\nINVARIANT Low\nACTION_CONSTRAINT StepGate\n");
+    assert_fail(
+        &c.check(&invariant("Low", &counts(&[0, 1, 2, 3]))),
+        "evaluating the ACTION_CONSTRAINT on step 3 -> 4 is an error",
+    );
+}
+
+#[test]
+fn pins_an_evaluation_error_on_the_clause_that_raises_it() {
+    let c = Counter::new("INIT Init\nNEXT Next\nPROPERTY Combo\n");
+    let error = |name: &str| {
+        json!({
+            "result": "error",
+            "error": {"kind": "evaluation", "invariant": name},
+            "trace": steps(&counts(&[0, 1])),
+        })
+    };
+    assert_pass(&c.check(&error("Broken")));
+    // Okay holds at x = 1; the error is Broken's, which TLC checks before the second Okay
+    assert_fail(
+        &c.check(&error("Okay")),
+        "evaluating a check TLC makes before property Okay (of PROPERTY Combo) is an error in state 2",
+    );
 }
