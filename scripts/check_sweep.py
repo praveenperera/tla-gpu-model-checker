@@ -12,7 +12,8 @@ from collections import Counter
 
 
 # TLC's property failures: the exit code and the `violation.kind` warpspec reports for each
-# (a safety failure is an invariant's, which carries no kind)
+# (a safety failure is an invariant's, which carries no kind). Action and initial properties
+# take warpspec's current exit, 12, until it gives them TLC's 13
 VIOLATIONS = {
     "safety failure": (12, None),
     "action property failure": (12, "action"),
@@ -22,10 +23,9 @@ VIOLATIONS = {
 
 
 def error_exit(err):
-    """The exit code warpspec gives the evaluation error `err` (its JSON `error`), as TLC's"""
+    """The exit code warpspec gives the evaluation error `err` (its JSON `error`), as TLC's;
+    None for an assumption, which TLC reports as its own result, not an evaluation error"""
     kind = err.get("kind")
-    if kind == "assumption":
-        return 10
     if kind == "evaluation" or (kind == "encoding_overflow" and err.get("invariant")):
         return 76
     if kind == "encoding_overflow":

@@ -27,14 +27,14 @@
 
 // a relaxed atomic read of a word other threads change with atomicCAS while this runs: a
 // plain or volatile read of it would race under CUDA C++'s memory model. Before Volta, PTX has
-// no relaxed loads and a volatile one is how such a word is read
+// no relaxed loads, so the read is an atomicCAS that never changes the word
 WS_FN ws_u64 ws_load_relaxed(const ws_u64* p) {
 #if __CUDA_ARCH__ >= 700
     ws_u64 v;
     asm volatile("ld.relaxed.gpu.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
     return v;
 #else
-    return *(const volatile ws_u64*)p;
+    return atomicCAS(const_cast<ws_u64*>(p), 0ull, 0ull);
 #endif
 }
 
