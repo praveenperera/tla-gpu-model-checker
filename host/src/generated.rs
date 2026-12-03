@@ -771,14 +771,15 @@ impl CSet {
     }
 }
 
-/// Runs `f` on every item of `segs` across `threads` workers, each with its own state from
+/// Runs `f` on every item of `segs` across `threads` workers (at least one), each with its own state from
 /// `init`, handing out work in chunks of `CHUNK`; returns the workers' states
 pub(crate) fn par_over<T: Sync, S: Send, V: AsRef<[T]> + Sync>(segs: &[V], threads: usize, init: impl Fn() -> S + Sync, f: impl Fn(&mut S, &T) + Sync) -> Vec<S> {
     const CHUNK: usize = 1024;
     let chunks: Vec<(usize, usize)> = segs.iter().enumerate().flat_map(|(g, v)| (0..v.as_ref().len()).step_by(CHUNK).map(move |a| (g, a))).collect();
     let idx = AtomicUsize::new(0);
     std::thread::scope(|sc| {
-        let handles: Vec<_> = (0..threads)
+        // no worker would leave every item undone, which a table's rehash takes as no key
+        let handles: Vec<_> = (0..threads.max(1))
             .map(|_| {
                 sc.spawn(|| {
                     let mut st = init();

@@ -87,7 +87,7 @@ enum Cmd {
     CpuBfs {
         #[command(flatten)]
         model: ModelArgs,
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 24, value_parser = parse_threads)]
         threads: usize,
         /// Hash-set slots (8 bytes each)
         #[arg(long, default_value_t = 1 << 29)]
@@ -110,7 +110,7 @@ enum Cmd {
     LmCpuBfs {
         #[command(flatten)]
         model: lamport::LmArgs,
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 24, value_parser = parse_threads)]
         threads: usize,
         /// Fingerprint-set slots (8 bytes each)
         #[arg(long, default_value_t = 1 << 27)]
@@ -133,7 +133,7 @@ enum Cmd {
     GenCpuBfs {
         #[command(flatten)]
         model: generated::GenArgs,
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 24, value_parser = parse_threads)]
         threads: usize,
         /// Fingerprint-set slots (8 bytes each), a fixed table that stops the run with `table
         /// full` once full; with --compact, the per-level table's [default: 2^27]. Without
@@ -169,7 +169,7 @@ enum Cmd {
     GenCpuSimulate {
         #[command(flatten)]
         model: generated::GenArgs,
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 24, value_parser = parse_threads)]
         threads: usize,
         #[command(flatten)]
         sim: simulate::SimArgs,
@@ -438,6 +438,12 @@ fn summary(mode: &str, p: &Params, t: &Totals, secs: f64, extra: Value) -> Value
         "distinct_per_s": t.distinct as f64 / secs, "generated_per_s": t.gen_all as f64 / secs,
         "extra": extra,
     })
+}
+
+/// A worker thread count, where 0 means one: every driver runs at least one worker, and a
+/// pass over the table with none would drop every key it moves
+fn parse_threads(s: &str) -> std::result::Result<usize, String> {
+    s.parse::<usize>().map(|n| n.max(1)).map_err(|e| format!("expected a thread count, not {s:?}: {e}"))
 }
 
 fn cpu_bfs(p: Params, threads: usize, slots: u64) -> Result<Value> {

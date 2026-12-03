@@ -1054,7 +1054,7 @@ struct Search<'e, E: Engine + ?Sized> {
     levels: Option<Vec<Value>>,
     /// The new states of a level whose errors already stop the run, which go neither to the
     /// next frontier nor to the hot tier, so that no failing write can take the place of the
-    /// failure, but which later batches of the level must still drop
+    /// failure, but which later batches of the level drop: the first `batch` of them
     withheld: HashSet<u64>,
 }
 
@@ -1349,7 +1349,12 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     fn drain(&mut self, m: &mut Misses, acc: &mut Counts, next: &mut Frontier, full: bool) -> Result<()> {
         let fresh = self.sift(m, acc)?;
         if self.stops(acc, full) {
-            self.withheld.extend(fresh.fps);
+            // a batch of fingerprints at most, as the level's other misses take: a later copy
+            // of a state past it is checked again, which ranks the state's failure as before,
+            // and only a SYMMETRY or VIEW copy that fails where the state kept held could add
+            // one TLC would not report, to a level that fails anyway
+            let room = self.batch.saturating_sub(self.withheld.len());
+            self.withheld.extend(fresh.fps.into_iter().take(room));
             return Ok(());
         }
 
@@ -1613,10 +1618,11 @@ mod tests {
     }
 
     /// An engine over one-word states each of whose successors overflow the level table,
-    /// which keeps a quarter of a batch of them as misses; it notes the most misses it was
-    /// ever handed
+    /// which keeps a quarter of a batch of them as misses for `check_new`, as the CPU engine
+    /// does; it notes the most misses it was ever handed and the batches it checked
     struct AlwaysFull {
         most: usize,
+        checked: usize,
     }
 
     impl Engine for AlwaysFull {
@@ -1646,6 +1652,15 @@ mod tests {
             Ok(Expanded::Overflow(Faults::default()))
         }
 
+        fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+            self.checked += usize::from(!words.is_empty());
+            Ok(Faults::default())
+        }
+
+        fn checks_new(&self) -> bool {
+            true
+        }
+
         fn end_level(&mut self) -> Result<()> {
             Ok(())
         }
@@ -1660,11 +1675,12 @@ mod tests {
     }
 
     /// The misses of states whose successors overflow the level table one after another
-    /// never gather past a batch and a span, as those of states that fit do not
+    /// drain once they make a batch, so they never gather past a batch and a span, as those
+    /// of states that fit do not; a budget of nothing keeps the batch at its smallest
     #[test]
     fn overflowing_states_keep_their_misses_within_a_batch() {
-        let cfg = Config { dir: dir("always-full"), ram: 1 << 30 };
-        let mut eng = AlwaysFull { most: 0 };
+        let cfg = Config { dir: dir("always-full"), ram: 0 };
+        let mut eng = AlwaysFull { most: 0, checked: 0 };
         let check = |err: u64, _inv: u32| -> Result<()> {
             if err != 0 {
                 bail!("checker error: table full");
@@ -1676,6 +1692,81 @@ mod tests {
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the table is full");
         assert_eq!(err.to_string(), "checker error: table full");
         assert!(eng.most <= MIN_BATCH + MIN_BATCH / 4, "{} misses gathered", eng.most);
+        // 40 states of a quarter batch each drain as about ten batches, not one at the end
+        assert!(eng.checked >= 9, "{} batches checked", eng.checked);
+    }
+
+    /// An engine over one-word states each with a quarter of a batch of new successors, every
+    /// one of which fails an invariant
+    struct AllFail;
+
+    impl Engine for AllFail {
+        fn chunk(&self) -> usize {
+            1
+        }
+
+        fn geo(&self) -> cset::Geo {
+            cset::Geo::new(cset::MIN_NB)
+        }
+
+        fn expand(&mut self, words: &[u64], _seed: bool, out: &mut Misses) -> Result<Expanded> {
+            let mut c = Counts::default();
+            for &x in words {
+                for i in 0..MIN_BATCH as u64 / 4 {
+                    let next = (x << 32) + i + 1;
+                    out.words.push(next);
+                    out.fps.push(next.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1);
+                    c.gen_all += 1;
+                    c.gen_in += 1;
+                }
+            }
+            Ok(Expanded::Done(c))
+        }
+
+        fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+            Ok(if words.is_empty() { Faults::default() } else { Faults { err: 1, inv: 1 } })
+        }
+
+        fn checks_new(&self) -> bool {
+            true
+        }
+
+        fn end_level(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _words: &[u64], _fps: &[u64]) -> Result<u64> {
+            Ok(0)
+        }
+
+        fn flush_hot(&mut self, _piece: u64, _f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A level that fails from its first batch on holds back no more than a batch of its new
+    /// states, however many more it reaches
+    #[test]
+    fn a_failing_level_withholds_at_most_a_batch() {
+        let cfg = Config { dir: dir("withheld"), ram: 0 };
+        let mut eng = AllFail;
+        let check = |err: u64, inv: u32| -> Result<()> {
+            if err != 0 {
+                bail!("checker error: invariant {inv} violated");
+            }
+            Ok(())
+        };
+        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8 };
+        let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
+        let mut cur = Frontier::new(1, s.chunk);
+        cur.push(&mut s.store, &(1..=40).collect::<Vec<u64>>()).unwrap();
+        cur.seal(&mut s.store).unwrap();
+        let Err(err) = s.level(cur, Frontier::new(1, s.chunk), Misses::default(), Counts::default(), false, 1) else {
+            panic!("the invariant fails");
+        };
+        assert_eq!(err.to_string(), "checker error: invariant 1 violated");
+        assert!(s.withheld.len() <= s.batch, "{} withheld past a batch of {}", s.withheld.len(), s.batch);
+        assert!(!s.withheld.is_empty());
     }
 
     #[test]

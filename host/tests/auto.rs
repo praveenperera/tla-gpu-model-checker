@@ -167,3 +167,13 @@ fn a_checkpointed_run_keeps_a_fixed_table() {
     assert!(!bad.ok);
     assert!(bad.stderr.contains("keep a fixed table"), "{}", bad.stderr);
 }
+
+#[test]
+fn zero_threads_run_one_and_keep_every_key_through_the_doublings() {
+    // the doublings rehash on as many workers as the run has, and none would drop every key
+    let r = host(&["gen-cpu-bfs", "--model", "ewd998big_n2", "--threads", "0", "--skip-liveness", "--auto-start", "16"]);
+    assert!(r.ok, "{}", r.stderr);
+    assert_eq!(counts(&r.json), EWD);
+    assert!(grows(&r.stderr) >= 10, "{}", r.stderr);
+    assert_eq!(r.json["extra"]["threads"], 1, "{}", r.stdout);
+}
