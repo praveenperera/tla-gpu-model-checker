@@ -716,6 +716,10 @@ pub fn gpu_run(bundle: &Path) -> Result<bool> {
         bin,
         dry_only: false,
         lm: gpu_run::LmOpts::default(),
+        sanitizers: match std::env::var("GPU_SANITIZERS") {
+            Ok(list) => list.parse()?,
+            Err(_) => gpu_run::CudaSanitizers::default(),
+        },
     };
     let gates = match gpu_run::suite(&suite) {
         Ok(ok) => ok,

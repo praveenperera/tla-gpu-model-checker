@@ -146,6 +146,68 @@ fn command_lines_parse_into_typed_options() {
     assert!(phases.has(Phase::Check) && phases.has(Phase::Genpc) && !phases.has(Phase::Bench));
     // the suite's order, whatever the order given
     assert_eq!(phases.to_string(), "check,genpc");
+
+    // every sanitizer gate runs all three compute-sanitizer tools unless told otherwise
+    let tools = |extra: &[&str]| {
+        let cli =
+            Cli::try_parse_from([&["xtask", "verify", "gpu-suite", "t"], extra].concat()).unwrap();
+        let Cmd::Verify(VerifyCmd::GpuSuite(a)) = cli.cmd else {
+            panic!("not gpu-suite")
+        };
+        a.sanitizers.to_string()
+    };
+    assert_eq!(tools(&[]), "memcheck,racecheck,synccheck");
+    assert_eq!(
+        tools(&["--sanitizers", "synccheck,memcheck"]),
+        "memcheck,synccheck"
+    );
+    assert!(
+        Cli::try_parse_from([
+            "xtask",
+            "verify",
+            "gpu-suite",
+            "t",
+            "--sanitizers",
+            "initcheck"
+        ])
+        .is_err()
+    );
+    assert!(
+        Cli::try_parse_from(["xtask", "verify", "gpu-suite", "t", "--sanitizers", ""]).is_err()
+    );
+
+    let cli = Cli::try_parse_from([
+        "xtask",
+        "verify",
+        "stress",
+        "--reps",
+        "2",
+        "--threads",
+        "1,24",
+    ])
+    .unwrap();
+    let Cmd::Verify(VerifyCmd::Stress(a)) = cli.cmd else {
+        panic!("not stress")
+    };
+    assert_eq!(
+        (a.reps.get(), a.threads.map(|t| t.to_string())),
+        (2, Some("1,24".into()))
+    );
+    assert!(Cli::try_parse_from(["xtask", "verify", "stress", "--reps", "0"]).is_err());
+    assert!(Cli::try_parse_from(["xtask", "verify", "stress", "--threads", "0"]).is_err());
+
+    let cli =
+        Cli::try_parse_from(["xtask", "verify", "sanitizers", "--sanitizers", "thread"]).unwrap();
+    let Cmd::Verify(VerifyCmd::Sanitizers(a)) = cli.cmd else {
+        panic!("not sanitizers")
+    };
+    assert_eq!(
+        (a.sanitizers.to_string(), a.threads.to_string()),
+        ("thread".into(), "1,4,8".into())
+    );
+    assert!(
+        Cli::try_parse_from(["xtask", "verify", "sanitizers", "--sanitizers", "memory"]).is_err()
+    );
 }
 
 const FAKE_GEN: &str = r#"#!/bin/sh
@@ -315,9 +377,10 @@ fn gpu_suite_runs_the_dry_pass_then_the_gates() {
         Some(tmp.path()),
     );
     let (out, err) = (text(&o.stdout), text(&o.stderr));
-    // gencheck: 2 variants x (12 models + 2 memchecks); kvs: 2 x 2 + oversize + large twice
+    // gencheck: 2 variants x (12 models + 2 models under memcheck, racecheck and
+    // synccheck); kvs: 2 x 2 + oversize + large twice
     assert!(
-        err.contains("gpu-run dry pass: 35 host command lines and 1 GPU tool flag sets accepted"),
+        err.contains("gpu-run dry pass: 43 host command lines and 3 GPU tool flag sets accepted"),
         "{err}"
     );
     assert!(
@@ -328,7 +391,14 @@ fn gpu_suite_runs_the_dry_pass_then_the_gates() {
         out.contains("FAIL ewd998_n3 inline 10/20/3 want 1520618/11238019/59\n"),
         "{out}"
     );
-    assert!(out.contains("memcheck clean (lm_c6 inline)\n"), "{out}");
+    for tool in ["memcheck", "racecheck", "synccheck"] {
+        assert!(
+            out.contains(&format!("{tool} clean (lm_c6 inline)\n")),
+            "{out}"
+        );
+        let file = format!("results/gpu/t1/gen-{tool}-lm_c6-inline.txt");
+        assert!(root.join(&file).is_file(), "no {file}");
+    }
     assert!(
         out.contains("PASS kvs_small inline 3409605/56349379/23 want 3409605/56349379/23\n"),
         "{out}"
