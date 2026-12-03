@@ -4,11 +4,33 @@ could not use the GPU
 
 Run from the checkout root: `python3 scripts/check_sweep.py WARPSPEC [FLAG...]`, where the
 flags go to every check, such as `--compact 2^20`. A failure matches only when warpspec
-reports the same kind of failure, on the same property or invariant when TLC names one. Exits
-1 when any model disagrees with TLC
+reports the same kind of failure with TLC's exit code for it, on the same property or
+invariant when TLC names one. Exits 1 when any model disagrees with TLC
 """
 import json, subprocess, sys
 from collections import Counter
+
+
+# TLC's property failures: the exit code and the `violation.kind` warpspec reports for each
+# (a safety failure is an invariant's, which carries no kind)
+VIOLATIONS = {
+    "safety failure": (12, None),
+    "action property failure": (12, "action"),
+    "initial property failure": (12, "initial"),
+    "liveness failure": (13, "temporal"),
+}
+
+
+def error_exit(err):
+    """The exit code warpspec gives the evaluation error `err` (its JSON `error`), as TLC's"""
+    kind = err.get("kind")
+    if kind == "assumption":
+        return 10
+    if kind == "evaluation" or (kind == "encoding_overflow" and err.get("invariant")):
+        return 76
+    if kind == "encoding_overflow":
+        return 75
+    return None
 
 
 def agrees(tlc, code, v, st, m):
@@ -17,14 +39,18 @@ def agrees(tlc, code, v, st, m):
         return code == 0 and (st.get("distinct"), st.get("generated"), st.get("depth")) == (m["distinctStates"], m["totalStates"], m["stateDepth"])
     kind, _, name = tlc.partition(": ")
     if kind == "deadlock failure":
-        return v.get("result") == "deadlock"
+        return v.get("result") == "deadlock" and code == 11
     if kind == "evaluation error":
-        # TLC's evaluation errors exit 75 or 76 or so; 1 is a check that never ran
+        # the exit code must be the one TLC gives the kind of error reported; 1 is a check
+        # that never ran
         err = v.get("error") or {}
-        return v.get("result") == "error" and code >= 10 and (not name or err.get("invariant") == name)
-    if kind in ("safety failure", "action property failure", "initial property failure", "liveness failure"):
+        if name and (err.get("kind") != "evaluation" or err.get("invariant") != name):
+            return False
+        return v.get("result") == "error" and code == error_exit(err)
+    if kind in VIOLATIONS:
+        want_code, want_kind = VIOLATIONS[kind]
         viol = v.get("violation") or {}
-        return v.get("result") == "violation" and (not name or viol.get("property") == name)
+        return v.get("result") == "violation" and code == want_code and viol.get("kind") == want_kind and (not name or viol.get("property") == name)
     raise SystemExit(f"unknown TLC result {tlc!r}")
 
 

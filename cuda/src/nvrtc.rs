@@ -163,6 +163,8 @@ type BytesFn = unsafe extern "C" fn(Program, *mut c_char) -> Status;
 type DestroyFn = unsafe extern "C" fn(*mut Program) -> Status;
 type ErrorFn = unsafe extern "C" fn(Status) -> *const c_char;
 type VersionFn = unsafe extern "C" fn(*mut c_int, *mut c_int) -> Status;
+type CountFn = unsafe extern "C" fn(*mut c_int) -> Status;
+type ArchsFn = unsafe extern "C" fn(*mut c_int) -> Status;
 
 impl Nvrtc {
     /// The first NVRTC library that loads
@@ -188,6 +190,28 @@ impl Nvrtc {
             }
         }
         Err(NvrtcError::Missing(tried))
+    }
+
+    /// The architectures this NVRTC compiles for, as compute capabilities such as 120 for
+    /// sm_120, in increasing order. Each CUDA release drops the oldest, so a toolkit newer than
+    /// the GPU may not support it
+    pub fn supported_archs(&self) -> Result<Vec<u32>, NvrtcError> {
+        let count = sym!(self.lib, "nvrtcGetNumSupportedArchs", CountFn);
+        let archs = sym!(self.lib, "nvrtcGetSupportedArchs", ArchsFn);
+        let mut n: c_int = 0;
+        // SAFETY: a valid out pointer
+        self.check("nvrtcGetNumSupportedArchs", unsafe { count(&mut n) })?;
+        let mut out = vec![0 as c_int; usize::try_from(n).unwrap_or(0)];
+        if !out.is_empty() {
+            // SAFETY: out holds the n entries NVRTC reported
+            self.check("nvrtcGetSupportedArchs", unsafe { archs(out.as_mut_ptr()) })?;
+        }
+        let mut out: Vec<u32> = out
+            .into_iter()
+            .filter_map(|a| u32::try_from(a).ok())
+            .collect();
+        out.sort_unstable();
+        Ok(out)
     }
 
     fn status(&self, s: Status) -> String {

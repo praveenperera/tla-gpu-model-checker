@@ -18,7 +18,9 @@ use crate::backend::{Backend, CudaBuild, GpuToolchain};
 use crate::cache::Cache;
 use crate::check::{CheckOptions, describe, note_to};
 use crate::eligibility::{Gpu, off_gpu};
-use crate::outcome::{EvalError, Stop, StopKind, Verdict, level_failures, parse_runner};
+use crate::outcome::{
+    EvalError, RunnerOutcome, Stop, StopKind, Verdict, level_failures, parse_runner,
+};
 use crate::report::{CacheInfo, Draft};
 
 /// The table a search uses when `--slots` leaves it out, as the runner's default
@@ -42,6 +44,55 @@ pub struct Found {
     /// Every failure the search's last level raised (`outcome::level_failures`), its verdict
     /// among them: the CPU, in TLC's order, may meet another of them first
     pub level: Vec<Verdict>,
+}
+
+impl Found {
+    /// The check's verdict once the CPU runner, rerun for the trace, reported `cpu`, with the
+    /// notes that say where the verdict and its trace came from. Both searches are exact, so
+    /// the CPU stops on the GPU's failure or, when the GPU's last level failed more than one
+    /// way, on whichever of them TLC's order meets first; anything else is a disagreement
+    pub fn settle(self, cpu: &RunnerOutcome) -> Result<(Verdict, Vec<String>), Stop> {
+        let gpu = Gpu::Cuda.name();
+        let same = |v: &Verdict| format!("{:?}", cpu.verdict) == format!("{v:?}");
+        let (verdict, found) = if same(&self.verdict) {
+            (
+                self.verdict,
+                format!("the {gpu} search found the violation"),
+            )
+        } else if self.level.iter().any(same) {
+            (
+                cpu.verdict.clone(),
+                format!(
+                    "the {gpu} search's last level failed more than one way; the CPU runner, in TLC's order, met this failure first"
+                ),
+            )
+        } else {
+            return Err(Stop::new(
+                StopKind::Runner,
+                format!(
+                    "the {gpu} and CPU searches disagree: {gpu} found {:?}, the CPU {:?}",
+                    self.verdict, cpu.verdict
+                ),
+            ));
+        };
+        let mut notes = Vec::new();
+        if cpu.trace.is_some() || cpu.lasso_trace.is_some() {
+            notes.push(format!("{found}; the CPU runner reconstructed its trace"));
+        } else {
+            // the runner's own reason, such as a --trace-limit too low, which the check's
+            // runner log (the GPU search's) would otherwise lose
+            notes.push(format!(
+                "{found}; the CPU runner, rerun for its trace, made none"
+            ));
+            notes.extend(
+                cpu.log
+                    .iter()
+                    .filter(|l| l.starts_with("no counterexample trace:"))
+                    .cloned(),
+            );
+        }
+        Ok((verdict, notes))
+    }
 }
 
 /// The lowered model the generator wrote to `cu`, with its metadata beside it as .json; the
@@ -105,6 +156,18 @@ pub fn stage(
     }
     let kernels = match warpspec_cuda::compile(&model, &tc.arch, cache_dir.as_deref()) {
         Ok(k) => k,
+        Err(e @ CompileError::UnsupportedArch { .. }) => {
+            let b = Blocker::new(
+                Kind::Device,
+                format!("{e} ({library})"),
+                format!(
+                    "set WARPSPEC_ARCH to a target this NVRTC supports if the GPU is not {}, or install a CUDA toolkit whose NVRTC supports it and point CUDA_HOME or WARPSPEC_NVRTC at it",
+                    tc.arch
+                ),
+            )
+            .about(SubjectKind::Env, "WARPSPEC_ARCH");
+            return to_cpu(opts, report, b);
+        }
         Err(CompileError::Compile { log }) => {
             let b = Blocker::new(
                 Kind::KernelCompile,
@@ -119,13 +182,13 @@ pub fn stage(
         Err(e) => return Err(Stop::new(StopKind::Build, e.to_string())),
     };
     report.cache = Some(CacheInfo {
-        key: kernels.key.clone(),
+        key: kernels.key().to_string(),
         // a check with a lowering always runs the generator, which writes it
         inputs_hit: false,
-        hit: kernels.cached,
+        hit: kernels.cached(),
         dir: cache_dir.clone(),
     });
-    report.timings.build_s = kernels.compile_s;
+    report.timings.build_s = kernels.compile_s();
     if opts.build_only {
         note_to(
             report,
@@ -133,7 +196,7 @@ pub fn stage(
             format!(
                 "compiled the model's kernels for {} with NVRTC {} ({library}){}",
                 tc.arch,
-                kernels.nvrtc,
+                kernels.nvrtc(),
                 match &cache_dir {
                     Some(d) => format!(", cached in {}", d.display()),
                     None => String::new(),
@@ -144,7 +207,7 @@ pub fn stage(
     }
 
     let search_opts = options(opts)?;
-    let ran = match warpspec_cuda::search::run(&model, &kernels, &search_opts) {
+    let ran = match warpspec_cuda::search::run(&kernels, &search_opts) {
         Ok(s) => Ran::of(&model.meta, &tc, &search_opts, s),
         Err(SearchError::Device(e)) => {
             let b = Blocker::new(
@@ -288,5 +351,67 @@ impl Ran {
             stderr: String::new(),
             seconds,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const VIOLATED: &str =
+        "Error: \n   0: \u{1b}[91mchecker error: invariant violated: Inv\u{1b}[0m\n";
+
+    fn found() -> Found {
+        let verdict = Verdict::Violated {
+            property: "Inv".into(),
+        };
+        Found {
+            level: vec![verdict.clone()],
+            verdict,
+        }
+    }
+
+    #[test]
+    fn a_traced_violation_keeps_the_gpu_verdict() {
+        let cpu = parse_runner(false, r#"{"trace":[{"x":0},{"x":1}]}"#, VIOLATED);
+        assert!(cpu.trace.is_some());
+        let (v, notes) = found().settle(&cpu).expect("the searches agree");
+        assert!(matches!(v, Verdict::Violated { ref property } if property == "Inv"));
+        assert_eq!(
+            notes,
+            ["the CUDA search found the violation; the CPU runner reconstructed its trace"]
+        );
+    }
+
+    #[test]
+    fn a_trace_past_the_limit_keeps_the_runner_s_reason() {
+        let limit = "no counterexample trace: the trace search passed --trace-limit (2 states)";
+        let cpu = parse_runner(false, "", &format!("{limit}\n{VIOLATED}"));
+        assert!(cpu.trace.is_none());
+        let (v, notes) = found().settle(&cpu).expect("the searches agree");
+        assert!(matches!(v, Verdict::Violated { ref property } if property == "Inv"));
+        assert_eq!(
+            notes,
+            [
+                "the CUDA search found the violation; the CPU runner, rerun for its trace, made none",
+                limit
+            ]
+        );
+    }
+
+    #[test]
+    fn another_failure_of_the_level_is_the_cpu_s_and_a_stranger_is_a_disagreement() {
+        let mut f = found();
+        f.level.push(Verdict::Deadlock);
+        let cpu = parse_runner(false, "", "Error: \n   0: checker error: deadlock\n");
+        let (v, notes) = f.settle(&cpu).expect("the deadlock is in the level");
+        assert!(matches!(v, Verdict::Deadlock));
+        assert!(
+            notes[0].contains("met this failure first; the CPU runner, rerun"),
+            "{notes:?}"
+        );
+
+        let err = found().settle(&cpu).expect_err("the level had no deadlock");
+        assert!(err.message.contains("disagree"), "{}", err.message);
     }
 }

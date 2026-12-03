@@ -25,6 +25,19 @@
 #define WS_ERR_DEADLOCK 16ull
 #define WS_ERR_SET_FULL 32ull
 
+// a relaxed atomic read of a word other threads change with atomicCAS while this runs: a
+// plain or volatile read of it would race under CUDA C++'s memory model. Before Volta, PTX has
+// no relaxed loads and a volatile one is how such a word is read
+WS_FN ws_u64 ws_load_relaxed(const ws_u64* p) {
+#if __CUDA_ARCH__ >= 700
+    ws_u64 v;
+    asm volatile("ld.relaxed.gpu.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile ws_u64*)p;
+#endif
+}
+
 // the start slot of `fp` in a table of `cap` slots, cap <= 2^32, as the generated slot_of
 WS_FN ws_u64 ws_slot_of(ws_u64 fp, ws_u64 cap) { return ((fp >> 32) * cap) >> 32; }
 
@@ -32,7 +45,7 @@ WS_FN ws_u64 ws_slot_of(ws_u64 fp, ws_u64 cap) { return ((fp >> 32) * cap) >> 32
 WS_FN ws_u32 ws_insert(ws_u64* table, ws_u64 cap, ws_u64 fp) {
     ws_u64 i = ws_slot_of(fp, cap);
     for (ws_u32 probes = 0; probes < WS_MAX_PROBE; probes++) {
-        ws_u64 cur = *(volatile ws_u64*)(table + i);
+        ws_u64 cur = ws_load_relaxed(table + i);
         if (cur == fp) {
             return 0;
         }
@@ -315,7 +328,7 @@ WS_FN bool ws_cset_has(const ws_u64* v, const WsGeo& g, ws_u64 fp) {
 /// Takes bucket `j`'s next free entry, or returns -1 when it is full
 WS_FN int ws_cset_claim(ws_u64* v, const WsGeo& g, ws_u64 j) {
     ws_u64* a = v + j * WS_CSET_WORDS + 7;
-    ws_u64 cur = *(volatile ws_u64*)a;
+    ws_u64 cur = ws_load_relaxed(a);
     while (true) {
         ws_u32 n = ws_cset_count(cur);
         if (n >= g.per) {
@@ -335,8 +348,8 @@ WS_FN bool ws_cset_add(ws_u64* v, const WsGeo& g, ws_u64 fp) {
     ws_u64 rem = fp & ws_mask(g.rbits);
     ws_u64 h1 = ws_cset_home(g, fp);
     ws_u64 h2 = ws_cset_alt(g, h1, rem);
-    ws_u32 c1 = ws_cset_count(*(volatile ws_u64*)(v + h1 * WS_CSET_WORDS + 7));
-    ws_u32 c2 = ws_cset_count(*(volatile ws_u64*)(v + h2 * WS_CSET_WORDS + 7));
+    ws_u32 c1 = ws_cset_count(ws_load_relaxed(v + h1 * WS_CSET_WORDS + 7));
+    ws_u32 c2 = ws_cset_count(ws_load_relaxed(v + h2 * WS_CSET_WORDS + 7));
     // the lighter of the two buckets first, which keeps chains short at high load
     ws_u64 first = c2 < c1 ? 1 : 0;
     for (ws_u64 d = 0; d <= WS_CSET_MAX_D; d++) {

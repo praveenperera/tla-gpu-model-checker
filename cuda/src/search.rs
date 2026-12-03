@@ -153,12 +153,12 @@ fn grid(n: u64) -> u32 {
 }
 
 impl Gpu {
-    fn open(model: &Model, kernels: &Kernels) -> R<Self> {
+    fn open(kernels: &Kernels) -> R<Self> {
         let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
         let dev = drv
             .device(0)
             .map_err(|e| SearchError::Device(e.to_string()))?;
-        let image = match (&kernels.cubin, &kernels.ptx) {
+        let image = match (kernels.cubin(), kernels.ptx()) {
             (Some(c), _) => Image::cubin(c),
             (None, Some(p)) => Image::ptx(p),
             (None, None) => return Err(SearchError::Load("no kernels to load".into())),
@@ -184,7 +184,7 @@ impl Gpu {
         Ok(Self {
             dev,
             fns,
-            w: model.meta.words,
+            w: kernels.model().meta.words,
         })
     }
 
@@ -356,8 +356,9 @@ fn stopped(err: u64, inv: u64) -> Option<Stop> {
     })
 }
 
-/// Searches `model` with `kernels` on CUDA device 0
-pub fn run(model: &Model, kernels: &Kernels, opts: &Options) -> R<Searched> {
+/// Searches the model `kernels` were compiled from with them, on CUDA device 0
+pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
+    let model = kernels.model();
     if let Some(nb) = opts.compact
         && !(cset::MIN_NB..=1 << 32).contains(&nb)
     {
@@ -372,7 +373,7 @@ pub fn run(model: &Model, kernels: &Kernels, opts: &Options) -> R<Searched> {
         ));
     }
     let t_setup = Instant::now();
-    let gpu = Gpu::open(model, kernels)?;
+    let gpu = Gpu::open(kernels)?;
     let device = gpu.dev.name().to_string();
     match (opts.compact, &opts.spill) {
         (None, None) => plain(model, &gpu, opts, t_setup, device),

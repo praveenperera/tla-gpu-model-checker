@@ -353,10 +353,16 @@ fn cuda_backend_names_a_compiler() {
 #[test]
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_builds_kernels_ahead_without_a_gpu() {
-    if let Err(e) = warpspec_cuda::nvrtc::Nvrtc::load() {
-        eprintln!("skipped: no NVRTC on this machine ({e})");
-        return;
-    }
+    let nvrtc = match warpspec_cuda::nvrtc::Nvrtc::load() {
+        Ok(n) => n,
+        Err(e) => {
+            eprintln!("skipped: no NVRTC on this machine ({e})");
+            return;
+        }
+    };
+    // the newest target this NVRTC has, so the test runs with whichever toolkit is installed
+    let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
+    let arch = format!("sm_{}", archs.last().expect("a target"));
     let cache = tempfile::tempdir().expect("a temporary directory");
     let build = || {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -370,7 +376,7 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
             .arg("--cache-dir")
             .arg(cache.path())
             .env("WARPSPEC_GEN", generator())
-            .env("WARPSPEC_ARCH", "sm_120")
+            .env("WARPSPEC_ARCH", &arch)
             .env_remove("WARPSPEC_CUDA_BACKEND")
             .env_remove("WARPSPEC_NO_GPU")
             .current_dir(repo())
@@ -416,6 +422,46 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     let warm = build();
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
     assert_eq!(warm["cache"]["key"], key, "{warm}");
+}
+
+/// A target the installed NVRTC does not compile for stops `--gpu` with the toolkit and the
+/// targets it has named, not as a fault in the model's lowering
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_names_a_target_it_does_not_support() {
+    if let Err(e) = warpspec_cuda::nvrtc::Nvrtc::load() {
+        eprintln!("skipped: no NVRTC on this machine ({e})");
+        return;
+    }
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args([
+            "check",
+            "cli/tests/specs/Jugs.tla",
+            "--gpu",
+            "--build-only",
+            "--json",
+        ])
+        .arg("--cache-dir")
+        .arg(cache.path())
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_ARCH", "sm_10")
+        .env_remove("WARPSPEC_CUDA_BACKEND")
+        .env_remove("WARPSPEC_NO_GPU")
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let b = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(b["kind"], "device", "{v}");
+    assert_eq!(b["subject"]["name"], "WARPSPEC_ARCH", "{v}");
+    let reason = b["reason"].as_str().expect("a reason");
+    assert!(
+        reason.contains("does not compile for sm_10; it supports sm_"),
+        "{v}"
+    );
 }
 
 /// The generator's `--gpu-eligibility`: what keeps a model off the GPU, named and placed in

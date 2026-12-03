@@ -31,11 +31,11 @@ fn main() {
         // no cache, so every compile is cold
         let line = match compile(&model, arch, None) {
             Ok(k) => {
-                let ptx = k.ptx.unwrap_or_default();
-                std::fs::write(out.join(format!("{stem}.ptx")), &ptx).expect("write the PTX");
+                let ptx = k.ptx().unwrap_or_default();
+                std::fs::write(out.join(format!("{stem}.ptx")), ptx).expect("write the PTX");
                 serde_json::json!({
                     "model": stem, "ok": true, "compile_s": start.elapsed().as_secs_f64(),
-                    "ptx_bytes": ptx.len(), "cubin_bytes": k.cubin.map_or(0, |c| c.len()),
+                    "ptx_bytes": ptx.len(), "cubin_bytes": k.cubin().map_or(0, <[u8]>::len),
                     "calls": ptx.lines().filter(|l| l.trim_start().starts_with("call")).count(),
                 })
             }

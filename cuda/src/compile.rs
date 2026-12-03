@@ -12,28 +12,74 @@ use sha2::{Digest, Sha256};
 use crate::Model;
 use crate::nvrtc::{Nvrtc, NvrtcError};
 
-/// A model's kernels, compiled or read from the cache
+/// A model's kernels, compiled or read from the cache, with the model they were compiled
+/// from. Only [`compile`] makes one, so the state layout the search sizes its buffers by is
+/// always the one the kernels were built for
 #[derive(Clone, Debug)]
 pub struct Kernels {
+    model: Model,
+    arch: String,
+    cubin: Option<Vec<u8>>,
+    ptx: Option<String>,
+    key: String,
+    cached: bool,
+    compile_s: f64,
+    nvrtc: String,
+}
+
+impl Kernels {
+    /// The model they were compiled from
+    pub fn model(&self) -> &Model {
+        &self.model
+    }
+
     /// The target they were compiled for, such as `sm_120`
-    pub arch: String,
-    /// The machine code for `arch`, which the driver loads without compiling again
-    pub cubin: Option<Vec<u8>>,
+    pub fn arch(&self) -> &str {
+        &self.arch
+    }
+
+    /// The machine code for the arch, which the driver loads without compiling again
+    pub fn cubin(&self) -> Option<&[u8]> {
+        self.cubin.as_deref()
+    }
+
     /// The PTX, which the driver compiles for the GPU it runs on
-    pub ptx: Option<String>,
+    pub fn ptx(&self) -> Option<&str> {
+        self.ptx.as_deref()
+    }
+
     /// The cache key: a hash of everything that went into the compile
-    pub key: String,
+    pub fn key(&self) -> &str {
+        &self.key
+    }
+
     /// Whether they came from the cache
-    pub cached: bool,
+    pub fn cached(&self) -> bool {
+        self.cached
+    }
+
     /// Seconds spent compiling, or reading the cache
-    pub compile_s: f64,
+    pub fn compile_s(&self) -> f64 {
+        self.compile_s
+    }
+
     /// NVRTC's version, as `major.minor`
-    pub nvrtc: String,
+    pub fn nvrtc(&self) -> &str {
+        &self.nvrtc
+    }
 }
 
 /// Why a model's kernels could not be had
 #[derive(Debug)]
 pub enum CompileError {
+    /// This NVRTC does not compile for the target, as a toolkit newer than an old GPU does not
+    UnsupportedArch {
+        arch: String,
+        /// NVRTC's version, as `major.minor`
+        nvrtc: String,
+        /// The compute capabilities it does compile for, such as 120 for sm_120, in order
+        supported: Vec<u32>,
+    },
     /// The program did not compile; NVRTC's log says why
     Compile { log: String },
     /// No NVRTC, or an NVRTC call failed outside compilation
@@ -43,6 +89,17 @@ pub enum CompileError {
 impl fmt::Display for CompileError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
+            Self::UnsupportedArch {
+                arch,
+                nvrtc,
+                supported,
+            } => {
+                write!(f, "NVRTC {nvrtc} does not compile for {arch}")?;
+                match (supported.first(), supported.last()) {
+                    (Some(lo), Some(hi)) => write!(f, "; it supports sm_{lo} to sm_{hi}"),
+                    _ => Ok(()),
+                }
+            }
             Self::Compile { log } => write!(f, "NVRTC could not compile the model:\n{log}"),
             Self::Nvrtc(e) => write!(f, "{e}"),
         }
@@ -90,6 +147,7 @@ pub fn compile(model: &Model, arch: &str, cache: Option<&Path>) -> Result<Kernel
         && let Some((cubin, ptx)) = read_cached(dir, &key)
     {
         return Ok(Kernels {
+            model: model.clone(),
             arch: arch.to_string(),
             cubin,
             ptx,
@@ -100,6 +158,18 @@ pub fn compile(model: &Model, arch: &str, cache: Option<&Path>) -> Result<Kernel
         });
     }
 
+    // a target this NVRTC dropped fails here with what it does support, rather than as a
+    // compile error that reads like a fault in the model; an NVRTC that cannot list its
+    // targets leaves the check to the compile
+    if let (Some(cap), Ok(supported)) = (capability(arch), nvrtc.supported_archs())
+        && !supported.contains(&cap)
+    {
+        return Err(CompileError::UnsupportedArch {
+            arch: arch.to_string(),
+            nvrtc: version,
+            supported,
+        });
+    }
     let out = nvrtc
         .compile(&src, &format!("{}.cu", model.meta.name), &opts)
         .map_err(|e| match e {
@@ -111,6 +181,7 @@ pub fn compile(model: &Model, arch: &str, cache: Option<&Path>) -> Result<Kernel
         let _ = write_cached(dir, &key, out.cubin.as_deref(), out.ptx.as_deref());
     }
     Ok(Kernels {
+        model: model.clone(),
         arch: arch.to_string(),
         cubin: out.cubin,
         ptx: out.ptx,
@@ -119,6 +190,18 @@ pub fn compile(model: &Model, arch: &str, cache: Option<&Path>) -> Result<Kernel
         compile_s: start.elapsed().as_secs_f64(),
         nvrtc: version,
     })
+}
+
+/// The compute capability a target names, such as 120 for `sm_120`, `compute_120` or
+/// `sm_120a`
+fn capability(arch: &str) -> Option<u32> {
+    let rest = arch
+        .strip_prefix("sm_")
+        .or_else(|| arch.strip_prefix("compute_"))?;
+    let digits = rest
+        .find(|c: char| !c.is_ascii_digit())
+        .unwrap_or(rest.len());
+    rest[..digits].parse().ok()
 }
 
 type Cached = (Option<Vec<u8>>, Option<String>);
@@ -151,4 +234,19 @@ fn write_cached(
         put("ptx", p.as_bytes())?;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn targets_name_their_compute_capability() {
+        assert_eq!(capability("sm_120"), Some(120));
+        assert_eq!(capability("compute_75"), Some(75));
+        assert_eq!(capability("sm_90a"), Some(90));
+        assert_eq!(capability("sm_100f"), Some(100));
+        assert_eq!(capability("gfx90a"), None);
+        assert_eq!(capability("sm_"), None);
+    }
 }

@@ -2,6 +2,7 @@
 //! to a CUBIN; skipped with a note where no NVRTC is installed. Nothing here calls the CUDA
 //! driver
 
+use warpspec_cuda::compile::{CompileError, compile, options};
 use warpspec_cuda::driver::Image;
 use warpspec_cuda::nvrtc::{Nvrtc, NvrtcError};
 use warpspec_cuda::{Model, ModelMeta};
@@ -55,14 +56,12 @@ fn nvrtc() -> Option<Nvrtc> {
     }
 }
 
-fn options(arch: &str) -> Vec<String> {
-    [
-        "-std=c++17",
-        "--device-int128",
-        &format!("--gpu-architecture={arch}"),
-    ]
-    .map(String::from)
-    .to_vec()
+/// The newest real and virtual targets this NVRTC compiles for, such as `sm_120` and
+/// `compute_120`, so the tests run with whichever toolkit is installed
+fn targets(nvrtc: &Nvrtc) -> (String, String) {
+    let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
+    let cap = archs.last().expect("NVRTC supports at least one target");
+    (format!("sm_{cap}"), format!("compute_{cap}"))
 }
 
 fn toy() -> Model {
@@ -98,28 +97,28 @@ fn assert_no_calls(ptx: &str) {
 #[test]
 fn compiles_a_bare_kernel_to_ptx_and_cubin() {
     let Some(nvrtc) = nvrtc() else { return };
+    let (real, virt) = targets(&nvrtc);
     let src = r#"extern "C" __global__ void bump(unsigned long long* p) { p[threadIdx.x] += 1; }"#;
 
-    let virt = nvrtc
-        .compile(src, "bump.cu", &options("compute_120"))
-        .unwrap();
+    let virt = nvrtc.compile(src, "bump.cu", &options(&virt)).unwrap();
     assert!(virt.ptx.as_deref().unwrap().contains(".entry bump("));
     assert!(
         virt.cubin.is_none(),
         "a virtual architecture yields no CUBIN"
     );
 
-    let real = nvrtc.compile(src, "bump.cu", &options("sm_120")).unwrap();
+    let real = nvrtc.compile(src, "bump.cu", &options(&real)).unwrap();
     assert!(real.cubin.as_deref().unwrap().starts_with(b"\x7fELF"));
 }
 
 #[test]
 fn compiles_the_bfs_program_around_a_model() {
     let Some(nvrtc) = nvrtc() else { return };
+    let (real, virt) = targets(&nvrtc);
     let src = toy().source();
 
     let compiled = nvrtc
-        .compile(&src, "toy.cu", &options("compute_120"))
+        .compile(&src, "toy.cu", &options(&virt))
         .unwrap_or_else(|e| panic!("NVRTC {:?} at {}: {e}", nvrtc.version, nvrtc.path));
     let ptx = compiled.ptx.expect("a virtual architecture yields PTX");
     for k in KERNELS {
@@ -130,7 +129,7 @@ fn compiles_the_bfs_program_around_a_model() {
     }
     assert_no_calls(&ptx);
 
-    let compiled = nvrtc.compile(&src, "toy.cu", &options("sm_120")).unwrap();
+    let compiled = nvrtc.compile(&src, "toy.cu", &options(&real)).unwrap();
     let cubin = compiled.cubin.expect("a real architecture yields a CUBIN");
     assert!(cubin.starts_with(b"\x7fELF"));
     // the driver's image check accepts what NVRTC makes, without calling the driver
@@ -148,9 +147,10 @@ fn compiles_the_bfs_program_around_a_model() {
 #[test]
 fn reports_the_log_when_the_model_does_not_compile() {
     let Some(nvrtc) = nvrtc() else { return };
+    let (_, virt) = targets(&nvrtc);
     let mut model = toy();
     model.cu = model.cu.replace("return n;", "return m;");
-    match nvrtc.compile(&model.source(), "broken.cu", &options("compute_120")) {
+    match nvrtc.compile(&model.source(), "broken.cu", &options(&virt)) {
         Err(NvrtcError::Compile { log }) => assert!(log.contains("\"m\""), "{log}"),
         Err(e) => panic!("{e}"),
         Ok(_) => panic!("a model using an undefined name compiled"),
@@ -160,8 +160,9 @@ fn reports_the_log_when_the_model_does_not_compile() {
 #[test]
 fn compiles_a_64_bit_model_without_128_bit_integers() {
     let Some(nvrtc) = nvrtc() else { return };
+    let (real, _) = targets(&nvrtc);
     // the options on Windows, where NVRTC refuses --device-int128 for want of MSVC support
-    let opts: Vec<String> = options("sm_120")
+    let opts: Vec<String> = options(&real)
         .into_iter()
         .filter(|o| o != "--device-int128")
         .collect();
@@ -171,5 +172,57 @@ fn compiles_a_64_bit_model_without_128_bit_integers() {
     let ptx = compiled.ptx.expect("PTX");
     for k in KERNELS {
         assert!(ptx.contains(&format!(".entry {k}(")), "no kernel {k}");
+    }
+}
+
+/// The prelude's 128-bit bit counts and 16-bit products, which tests/prelude.rs checks on the
+/// host, compile under NVRTC too
+#[test]
+#[cfg(not(windows))]
+fn compiles_the_wide_and_narrow_integer_helpers() {
+    let Some(nvrtc) = nvrtc() else { return };
+    let (real, _) = targets(&nvrtc);
+    let mut model = toy();
+    model.cu = model.cu.replace(
+        "WS_FN ws_u32 invariants_hold(const State& s) { return s[0] + s[1] <= 6 ? 0u : 1u; }",
+        "WS_FN ws_u32 invariants_hold(const State& s) {
+    ws_u128 x = ((ws_u128)s[0] << 64) | s[1];
+    ws_u32 bits = ws_count_ones(x) + ws_trailing_zeros(x) + ws_leading_zeros((ws_i128)x);
+    ws_i16 p = ws_wmul((ws_i16)s[0], (ws_i16)s[1]);
+    return bits + (ws_u32)(ws_u16)p <= 1000 ? 0u : 1u;
+}",
+    );
+    assert!(model.cu.contains("ws_u128 x"), "the toy's invariant moved");
+    let compiled = nvrtc
+        .compile(&model.source(), "wide.cu", &options(&real))
+        .unwrap_or_else(|e| panic!("{e}"));
+    assert!(compiled.cubin.is_some());
+}
+
+/// A target the installed NVRTC dropped (or never had) is refused before compiling, with the
+/// targets it does have
+#[test]
+fn refuses_a_target_nvrtc_does_not_support() {
+    let Some(nvrtc) = nvrtc() else { return };
+    let archs = nvrtc.supported_archs().expect("NVRTC lists its targets");
+    match compile(&toy(), "sm_10", None) {
+        Err(e @ CompileError::UnsupportedArch { .. }) => {
+            let CompileError::UnsupportedArch {
+                arch, supported, ..
+            } = &e
+            else {
+                unreachable!()
+            };
+            assert_eq!(arch, "sm_10");
+            assert_eq!(supported, &archs);
+            let msg = e.to_string();
+            assert!(msg.contains("does not compile for sm_10"), "{msg}");
+            assert!(
+                msg.contains(&format!("sm_{}", archs.last().unwrap())),
+                "{msg}"
+            );
+        }
+        Err(e) => panic!("{e}"),
+        Ok(_) => panic!("NVRTC compiled for sm_10"),
     }
 }

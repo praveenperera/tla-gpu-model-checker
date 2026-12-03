@@ -441,46 +441,16 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     if opts.continue_search {
         continued(report, opts, &mut parsed.verdict);
     }
+    // a CUDA check reran the CPU runner for the trace, and keeps the GPU search's log
+    let settled = cuda_found.map(|f| f.settle(&parsed)).transpose()?;
     report.trace = parsed.trace;
     report.lasso_trace = parsed.lasso_trace;
     report.trace_text = parsed.trace_text;
-    if let Some(found) = cuda_found {
-        let gpu = Gpu::Cuda;
-        let same = |v: &Verdict| format!("{:?}", parsed.verdict) == format!("{v:?}");
-        // both searches are exact, so the CPU stops on the GPU's violation or, when the GPU's
-        // last level failed more than one way, on whichever of them TLC's order meets first
-        if same(&found.verdict) {
-            note_to(
-                report,
-                opts,
-                format!(
-                    "the {} search found the violation; the CPU runner reconstructed its trace",
-                    gpu.name()
-                ),
-            );
-            return Ok(found.verdict);
+    if let Some((verdict, notes)) = settled {
+        for n in notes {
+            note_to(report, opts, n);
         }
-        if found.level.iter().any(same) {
-            note_to(
-                report,
-                opts,
-                format!(
-                    "the {} search's last level failed more than one way; the CPU runner, in TLC's order, met this failure first and reconstructed its trace",
-                    gpu.name()
-                ),
-            );
-            return Ok(parsed.verdict);
-        }
-        return Err(Stop::new(
-            StopKind::Runner,
-            format!(
-                "the {} and CPU searches disagree: {} found {:?}, the CPU {:?}",
-                gpu.name(),
-                gpu.name(),
-                found.verdict,
-                parsed.verdict
-            ),
-        ));
+        return Ok(verdict);
     }
     report.timings.run_s = output.seconds;
     if let Some(stats) = parsed.verdict.stats() {

@@ -41,15 +41,17 @@ template <typename T, unsigned long long N> struct ws_array {
 typedef ws_array<ws_u64, WS_W> State;
 
 // two's-complement wrapping arithmetic: signed overflow is undefined in C++, so signed
-// operations go through the unsigned type of the same width
+// operations go through the unsigned type of the same width. An 8- or 16-bit unsigned value
+// still promotes to int, where 0xffff * 0xffff overflows, so products start from 1u to make
+// the arithmetic unsigned int or wider
 #define WS_WRAP(S, U)                                                                   \
     WS_FN S ws_wadd(S a, S b) { return (S)((U)a + (U)b); }                              \
     WS_FN S ws_wsub(S a, S b) { return (S)((U)a - (U)b); }                              \
-    WS_FN S ws_wmul(S a, S b) { return (S)((U)a * (U)b); }                              \
+    WS_FN S ws_wmul(S a, S b) { return (S)(1u * (U)a * (U)b); }                         \
     WS_FN S ws_wneg(S a) { return (S)((U)0 - (U)a); }                                   \
     WS_FN U ws_wadd(U a, U b) { return (U)(a + b); }                                    \
     WS_FN U ws_wsub(U a, U b) { return (U)(a - b); }                                    \
-    WS_FN U ws_wmul(U a, U b) { return (U)(a * b); }                                    \
+    WS_FN U ws_wmul(U a, U b) { return (U)(1u * a * b); }                               \
     WS_FN S ws_abs(S a) { return a < 0 ? ws_wneg(a) : a; }
 WS_WRAP(ws_i8, ws_u8)
 WS_WRAP(ws_i16, ws_u16)
@@ -129,6 +131,18 @@ WS_BITS(ws_i16, ws_u16, 16u)
 WS_BITS(ws_i32, ws_u32, 32u)
 WS_BITS(ws_i64, ws_u64, 64u)
 #undef WS_BITS
+#ifdef WS_INT128
+WS_FN ws_u32 ws_count_ones(ws_u128 x) { return ws_popc64((ws_u64)x) + ws_popc64((ws_u64)(x >> 64)); }
+WS_FN ws_u32 ws_trailing_zeros(ws_u128 x) {
+    return (ws_u64)x != 0 ? ws_ctz64((ws_u64)x) : 64u + ws_ctz64((ws_u64)(x >> 64));
+}
+WS_FN ws_u32 ws_leading_zeros(ws_u128 x) {
+    return (ws_u64)(x >> 64) != 0 ? ws_clz64((ws_u64)(x >> 64)) : 64u + ws_clz64((ws_u64)x);
+}
+WS_FN ws_u32 ws_count_ones(ws_i128 x) { return ws_count_ones((ws_u128)x); }
+WS_FN ws_u32 ws_trailing_zeros(ws_i128 x) { return ws_trailing_zeros((ws_u128)x); }
+WS_FN ws_u32 ws_leading_zeros(ws_i128 x) { return ws_leading_zeros((ws_u128)x); }
+#endif
 
 // `[v; N]`
 template <typename T, unsigned long long N> WS_FN ws_array<T, N> ws_fill(T v) {
