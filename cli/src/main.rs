@@ -207,6 +207,8 @@ fn main() -> ExitCode {
                 let mut draft = report::Draft::new(None);
                 if flag_given("--simulate") {
                     draft.mode = report::Mode::Simulate;
+                } else if flag_given("--dfid") {
+                    draft.mode = report::Mode::Dfid;
                 }
                 let report = report::Report {
                     draft,
@@ -300,13 +302,17 @@ fn finish(report: &report::Report, json: bool) -> ExitCode {
     ExitCode::from(report.verdict.exit_code())
 }
 
-/// Whether the command line names `flag` before any `--`, after which every argument is a
-/// positional value such as a spec named `--simulate`
+/// Whether the command line names `flag`, alone or as `flag=value`, before any `--`, after
+/// which every argument is a positional value such as a spec named `--simulate`
 fn flag_given(flag: &str) -> bool {
     std::env::args_os()
         .skip(1)
         .take_while(|a| a != "--")
-        .any(|a| a == flag)
+        .filter_map(|a| a.into_string().ok())
+        .any(|a| {
+            a.strip_prefix(flag)
+                .is_some_and(|v| v.is_empty() || v.starts_with('='))
+        })
 }
 
 /// clap's error without its `error: ` prefix and closing `--help` advice

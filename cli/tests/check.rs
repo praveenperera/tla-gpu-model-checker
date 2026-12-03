@@ -1629,6 +1629,28 @@ fn simulate_refuses_gpu_and_unchecked_properties_with_hints() {
 }
 
 #[test]
+fn encoding_error_keeps_its_report_over_a_deadlock_trace() {
+    // x = 0 deadlocks in the same level whose x = 1 overflows the encoding; the error wins,
+    // and the deadlock's trace is no counterexample of it
+    let spec = [
+        "check",
+        "cli/tests/specs/DeadlockOverflow.tla",
+        "--cpu",
+        "--threads",
+        "1",
+    ];
+    let out = run(&[&spec[..], &["--json"]].concat());
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+    assert!(v["trace"].is_null(), "{v}");
+    let text = stdout(&run(&spec));
+    assert!(text.contains("Error: Encoding overflow"), "{text}");
+    assert!(!text.contains("Deadlock reached"), "{text}");
+    assert!(!text.contains("State 1"), "{text}");
+}
+
+#[test]
 fn simulate_follows_tlcs_simulator_at_its_edges() {
     // an Init no state satisfies has no behavior to walk, which is no pass
     let empty = run(&[

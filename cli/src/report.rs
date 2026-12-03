@@ -17,10 +17,12 @@ pub struct CacheInfo {
     pub dir: Option<PathBuf>,
 }
 
-/// Whether a check searches every reachable state or walks random behaviors (`--simulate`)
+/// Whether a check searches every reachable state, only the behaviors up to a depth (`--dfid`),
+/// or walks random behaviors (`--simulate`)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Exhaustive,
+    Dfid,
     Simulate,
 }
 
@@ -28,6 +30,7 @@ impl Mode {
     fn name(self) -> &'static str {
         match self {
             Self::Exhaustive => "exhaustive",
+            Self::Dfid => "dfid",
             Self::Simulate => "simulate",
         }
     }
@@ -245,7 +248,7 @@ impl Report {
             };
             let verb = match self.draft.mode {
                 Mode::Simulate => "simulating",
-                Mode::Exhaustive => "checking",
+                Mode::Exhaustive | Mode::Dfid => "checking",
             };
             println!(
                 "warpspec {}: {verb} {spec} with {cfg} {on}",
@@ -290,7 +293,7 @@ impl Report {
                 }
             }
             Verdict::Error(e) => {
-                // a trace leading to the error starts with the error's own heading
+                // the runner keeps only a trace that leads to this error, under its own heading
                 match &self.draft.trace_text {
                     Some(t) => println!("{t}"),
                     None => println!("{}", describe(&self.verdict)),

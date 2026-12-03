@@ -594,8 +594,16 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             .into(),
         None => Stop::new(StopKind::Runner, msg).into(),
     };
-    let trace = raw.as_ref().and_then(|v| v.get("trace").cloned());
     let (log, trace_text) = split_trace_text(report.before);
+    // a level can fail more than one way while the runner traces only its invariant or
+    // deadlock, so the error it reports can come with a trace that leads to another failure
+    let (trace, trace_text) = match &verdict {
+        Verdict::Error(e) if !traces_error(raw.as_ref(), e) => (None, None),
+        _ => (
+            raw.as_ref().and_then(|v| v.get("trace").cloned()),
+            trace_text,
+        ),
+    };
     RunnerOutcome {
         verdict,
         raw,
@@ -604,6 +612,23 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         trace_text,
         log,
         simulation,
+    }
+}
+
+/// Whether the trace the runner printed with `raw` leads to the evaluation error `e`
+fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
+    let violation = raw.and_then(|v| v.get("violation"));
+    let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
+    match e {
+        EvalError::Invariant(n) => {
+            field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
+        }
+        EvalError::EncodingOverflow(Some(n)) => {
+            field("kind") == Some("invariant encoding overflow")
+                && field("name") == Some(n.as_str())
+        }
+        EvalError::EncodingOverflow(None) => field("kind") == Some("encoding overflow"),
+        EvalError::Assumption(_) => false,
     }
 }
 
@@ -674,6 +699,8 @@ fn found_of(v: &Value) -> Option<Found> {
 fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
     let start = before.iter().position(|l| {
         l.starts_with("Error: Invariant ")
+            || l.starts_with("Error: Evaluating invariant ")
+            || l.starts_with("Error: Encoding overflow")
             || l.starts_with("Error: Deadlock reached.")
             || l.starts_with("Error: The behavior up to this point is:")
             || l.starts_with("Error: Temporal property ")
