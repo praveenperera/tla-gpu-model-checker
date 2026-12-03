@@ -233,6 +233,36 @@ fn a_full_level_table_checks_only_new_successors() {
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
+#[test]
+fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
+    // depth 1 breaks Second first and then reaches more states than a batch, the last a
+    // SYMMETRY copy of one far back that breaks First; TLC drops the copy and reports Second
+    let dir = target().join("withheldcopy-spill");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    let out = run(&[
+        "check",
+        "cli/tests/specs/WithheldCopy.tla",
+        "--cpu",
+        "--threads",
+        "1",
+        "--skip-liveness",
+        "--compact",
+        "16",
+        "--slots",
+        "1024",
+        "--spill",
+        dir.to_str().expect("utf-8"),
+        "--spill-ram",
+        "0",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(v["violation"]["property"], "Second", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{v}");
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_level_that_already_failed_writes_no_spill_file() {
