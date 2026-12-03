@@ -29,7 +29,7 @@ The campaign's adapter (`2d08452`) wrote the archive. `fuzz report` and `fuzz re
 - It read the adapter's older `refused unsupported: initial value … does not fit …` tags as encoding stops.
 - It used the archive layout keyed by module and cfg.
 
-The campaign's archive kept one cfg per module text, so a later check of the same module under another cfg could have replaced an earlier one. Before the report, it was moved to the new layout, one cfg per module with no recorded verdict.
+The campaign's archive kept one cfg per module text, so a later check of the same module under another cfg could have replaced an earlier one. Before the report, it was moved to the new layout, one cfg per module with no recorded verdict. The module key was later changed to keep whitespace inside string literals, and 12 archived modules were moved to their new keys.
 
 To confirm the extracted cfgs, every one of the 326 candidates was rerun through the adapter with the pinned build. Each reproduced the verdict the campaign recorded for it.
 
@@ -73,7 +73,7 @@ The candidates resolve as follows:
 | Basis | Entries | Meaning |
 |---|---:|---|
 | `states` | 606 | Both passed with the same number of distinct states |
-| `code` | 132 | Both failed the same way, judged by their exit codes |
+| `failure_class` | 132 | Both failed in the same class, evaluation error or rejected spec, judged by their exit codes. The codes within a class may differ, such as TLC's 75 and warpspec's 76 |
 | `category` | 1,039 | Both found a counterexample |
 
 FuzzTLA keeps no exit code for a counterexample. So the 1,039 `category` agreements match the verdict, not the kind of violation: a safety violation (12) and a liveness violation (13) are not told apart there. The rechecks run TLC's command line and do compare codes, which is how F9 surfaced.
@@ -152,6 +152,8 @@ These results are for the campaign build (master `8d28b08`). Master's #15 ("Repo
 
 ## Disagreements TLC gives no verdict on
 
+A recheck counts as agreement on the same basis as the report: for two failures, the same failure class, not the same code. For example, 29152982931d agrees with TLC exiting 75 and warpspec 76.
+
 - **`tlc_rejects_false_invariant`, 186 entries, rechecked:**
   - TLC exits 150 on an invariant that is constantly FALSE, and warpspec reports a counterexample.
   - Apalache's counterexample does not settle these. Each was rechecked with the `INVARIANT` line removed, and in 7 also the `PROPERTY` line TLC then rejected as FALSE.
@@ -161,8 +163,7 @@ These results are for the campaign build (master `8d28b08`). Master's #15 ("Repo
     - six F3;
     - one F5, 863bb4535ff3, where TLC fails a `CHOOSE` with no witness in the initial state and warpspec passes.
   - 11 have no answer:
-    - 9 where TLC's evaluation fails and warpspec stops on its encoding;
-    - 1 warpspec timeout, a92a92e65908, which the first recheck had found to be an encoding stop;
+    - 10 where TLC's evaluation fails and warpspec stops on its encoding; one of them, a92a92e65908, timed out at 240 s in an earlier recheck run;
     - 1 where TLC crashed, its command line exiting 255.
 - **`tlc_rejects_false_property`, 40 entries, rechecked:**
   - TLC rejects a property that is constantly FALSE, so it gives no verdict on `Inv`. Each was rechecked with the `PROPERTY` line removed.
@@ -196,4 +197,4 @@ The two corpora share 4,473 of their 4,477 entry hashes.
 ## Other observations
 
 - **Refusals:** compile-time evaluation errors become refusals rather than verdicts. The commonest refusal messages are untyped variables whose Init fails to enumerate (358 `CHOOSE` with no witness and 348 evaluation errors). Next come 207 variables with no type source, 153 `CHOOSE` with no witness, and 130 `Init raises a check that may fail`. TLC reports most of these as errors (exit 75 to 77), so warpspec could give them a verdict instead of refusing.
-- **Error-path exit codes:** TLC's command line exits 255 on a division by zero, while FuzzTLA records TLC's in-process code 75 (the adapter follows FuzzTLA). An invariant that errors in an initial state gives TLC 75 but warpspec 76. Both are the same failure kind, so the comparison is unaffected.
+- **Error-path exit codes:** TLC's command line exits 255 on a division by zero, while FuzzTLA records TLC's in-process code 75 (the adapter follows FuzzTLA). An invariant that errors in an initial state gives TLC 75 but warpspec 76. Both are the same failure class, so these agree on class, not code.

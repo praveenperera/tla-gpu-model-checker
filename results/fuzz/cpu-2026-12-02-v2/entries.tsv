@@ -42,7 +42,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 02518e902d8a06bdc1cf9f607f30646c3ebde69cdc83d5ac0da5f7fa179aab10	refused/unsupported		fail	crashed	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: mixed initial values
 025a819a57e3f0780f813426316bab21fa042364c575dd73c31def6dfc8cda80	refused/unsupported		fail	fail	crashed	75	-	-	-	FuzzInput.tla: line 1137 col 51: expected `)` (at Op("'"))
 0290bf6c7553d563e00e0baecc6e04efa8948ee64a8d83da350acb314fb885fc	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-02a07ae41d2bb24b0344ffd62c0a5cb62716eea5788aa21c9e0640233e4b99dc	agree		fail	counterexample	fail	75	75	-	-	same code
+02a07ae41d2bb24b0344ffd62c0a5cb62716eea5788aa21c9e0640233e4b99dc	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 02ab56dbf3c88c4716358b3f8a3ab83c9afeff0e92607ab60df18c10ac98f26d	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	DOMAIN of a non-function
 02aeba52255e238b61d740b610a8d7b243e7fe3d402bf7653a2c0b6c17cc4a09	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: Init gives it values of different kinds
 02c02da7f3e07d5444f56ecdc1f16c9616ab623b65df7272b3a3fa2b952937ae	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: (((FALSE :> FALSE) :> FALSE) :> FALSE @@ ((TRUE :> TRUE) :> TRUE) :> FALSE) not in the domain of ((((FALSE :> FALSE
@@ -71,7 +71,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 047fa113df3a641156f15618c06242dd47edcb658939e37ef137ebeec6c05452	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 04912720db5e0e8f826bb96b61cb90b4b3ca08ca8d97e75effa8f27072d2ab23	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: {FALSE, TRUE} not in the domain of ({FALSE} :> <<<<<<<<TRUE, [field0 |-> ("1" :> "value1_OF_MODEL"), field1 |-> "va
 04924a9f9c4faae85cfaf82aa86b7ed6e869d31f6c3a73cab6c3ecf33ddeb3f7	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-04b179177ebddeb556573e452704bedf1570cdb10412e314ef7ad8fbbc56deed	agree		fail	counterexample	fail	75	75	-	-	same code
+04b179177ebddeb556573e452704bedf1570cdb10412e314ef7ad8fbbc56deed	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 04c1b28da300233a25dfc9aec017f33c4a0a347021ce7708f5931fb886c600d0	agree		pass	pass	pass	-	-	8	8	same states
 04d4d56e9cf399ff1da3e40b8da1a2f30a96006efee61a52639ec684071a0fd1	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 1
 04e3ab1489be953e173cc1b19ee198021d820f4b5e85c8098d5af1a869e8b1ef	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -88,7 +88,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 0564de492774770add204a18c285e2b9047fddf8df7900155d86b85e0e2f05be	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 0
 05771bd085d5c469bd2cabf6184ec842d8ea5af21a26754df17982e0fafaf737	tlc_inconclusive		crashed	fail	counterexample	-	-	-	-	
 0579b1afe5480154442b5789cc3db5a233ecff71d14d82bc8b76973ce8109065	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-058b18a99bcc3325656923890dea1eac6a3b38d647878d7f3b310026708edfbd	agree		fail	counterexample	fail	75	75	-	-	same code
+058b18a99bcc3325656923890dea1eac6a3b38d647878d7f3b310026708edfbd	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 0597b6beabfbc9792d4ecc20854de991f1a6ed27134599d6df463d8baa773e11	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 05a118748ddbbb683b689f0c10f96bae6c9eb91c505e52dd892731782e67f4d0	agree		counterexample	fail	counterexample	-	-	-	-	same category
 05afc72d76190337f984022d6c6bcc6e63388f8b9cd9cff6af561aafc598f047	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<"1", "2", "3">> not in the domain of (<<"1">> :> FALSE @@ <<"2">> :> FALSE @@ <<"3">> :> FALSE)
@@ -120,7 +120,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 071e3bf557fa90d6a6e8e131c9ad57e36c7eef0d36a6d6e8e036dc69a8b21404	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 072c4e37ed24c4dec6fa5f83fd7c687975e74c6e2838b6b4c313d3de21655495	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 073c8279548ac95851d99edfb0395c1873dd0d56133846ef0ae756b0b4cc852d	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: <<"default_OF_MODEL">> outside the domain
-073fe00be89196b053b89754541d6ff787403cdea6f325195d38d7d0f24adb6d	agree		fail	counterexample	fail	75	75	-	-	same code
+073fe00be89196b053b89754541d6ff787403cdea6f325195d38d7d0f24adb6d	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 07454f498e265768a76b08597021b4ac5d3c2c5df5298d4024500ad463bd8526	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 075405bd1cc2291622b9888818f22ad0db55978c631e2d6ba36b64e6cdb3103e	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 077b9f9b185ae31c22ea4f3b5b61e4a1fe7cda8555a3470dd01f15d20d7b6e57	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to {1, 2, 3}
@@ -134,7 +134,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 07cbacbca98ddb18777c1c1c5b01a1fd3dc80e8a6bc4ebd94afaf585bfdeda05	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 07d85af16059ee1b361677775840806e8a3ab592c5ca6dc8ea38047b0bbbc71e	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 07eeade5b10f0565b981840d3ed5ce23795be20c1d1b69a2444c410fae6c91aa	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: {FALSE, TRUE} not in the domain of ({FALSE} :> 1 @@ {TRUE} :> 1)
-07fd26d67bb78fa6b7d3f75b6b8357f66e673263e41c9f4e7c6ade3e8a6ddbac	agree		fail	counterexample	fail	75	75	-	-	same code
+07fd26d67bb78fa6b7d3f75b6b8357f66e673263e41c9f4e7c6ade3e8a6ddbac	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 07ff214b7d74e51a0a84502eb77b3fa8045ad1267d5ef7a7f108554ef43732bb	unchecked		-	-	-	-	-	-	-	
 0828a1f64befe1774c2ffab203671994447d4867a83a695c083a1efe76a42f4b	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Prop: initial predicate: CHOOSE with no element that can satisfy it (--skip-liveness checks safety only)
 0833e9de9655c16948919b86792690ab4efc0692c61fbd03353de5eb2e556094	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
@@ -167,7 +167,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 09fb910c2220e9e1dcd88c44a82edd661e635bcfb9cd56af9dda9496426f1fe9	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: FALSE not in the domain of (TRUE :> [field4 |-> <<1>>, field5 |-> <<<<[field0 |-> TRUE]>>>>])
 0a069ffead8b17744380c8d52c4f47f785ed9bddd7a87b3ca6a39d0314ee5744	refused/unsupported		fail	pass	crashed	75	-	-	-	Init raises a check that may fail: false
 0a08c71df2db6a50f3c304423340d96a9a96914e50c150a09b1c76eb58eef0d7	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-0a09a06e9eba102698b12d521fcd2e61703b4aff628e412cea1510e48af3a5c5	agree		fail	counterexample	fail	75	75	-	-	same code
+0a09a06e9eba102698b12d521fcd2e61703b4aff628e412cea1510e48af3a5c5	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 0a27a5287da0dd391e34ced1e5db248a5bd24cce08b8be50aa1d8375b6c7f067	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 0a2b77bb57cf86bc0814e50e4cf5d1c7f0f169e495428866af2f08ea0b1d8c0e	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 0a3447129e24b5897ae60b55b17eeb173d31adb2b4363e2462615eae140cd3ed	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
@@ -211,7 +211,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 0c5fc641762dc57b4773eb0f8c7ca585b05f6bbde143914f2d145daf2901e331	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 0c7e1eecc40167bddb7e37a71c6743dc69606ddb0f0ad68c96f70999d1ed8f3b	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 0c89b65e0cd820fadbf2384ecdc53643539eb1c23efdb5258194deeefff8be6e	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-0c8bf61835f122915aa18659a4c84fbcf42e1418a077150b46b2aa64a290a4c2	agree		fail	counterexample	fail	75	75	-	-	same code
+0c8bf61835f122915aa18659a4c84fbcf42e1418a077150b46b2aa64a290a4c2	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 0c9d004b9929ef6c535cfa80d3f69b725e151538cfa6209b19244d6c5b3de13b	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 0ca095a840852180e24b3a3d0a950b0e18d92dd198b4c359db4e8fb7d0981d5f	agree		pass	pass	pass	-	-	8	8	same states
 0ca2537fab0d2d6b6f30471b4168d9c84d3728fd666a536c43cb2d1c1b488a35	refused/unsupported		fail	counterexample	crashed	150	-	-	-	CHOOSE with no element that can satisfy it
@@ -258,7 +258,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 0f15e0169f9a7ff1ce3816f4a4b90af11729c8e0772252922439ab3a6d10f02c	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 0f3f79d21a5d4d9b7fd1e57500c03819eacdf653bf9d0452af03be43fc391483	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 0f4ec01adf508525661c960b147ce1fb6fc63871d30612a2e7e2b5b985a44694	agree		pass	pass	pass	-	-	6	6	same states
-0f673175cb4c9138c96a1c7535dbf567690073f4952ec41da0218ccd13033b31	agree		fail	counterexample	fail	75	75	-	-	same code
+0f673175cb4c9138c96a1c7535dbf567690073f4952ec41da0218ccd13033b31	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 0f78ff683f7d6ecf5814180e9446b680a5b93a866b8c1313c1aa7cd361ce6c1d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 0f7befd4553179c8621c7b144e4fef2f89dca7662bdc8d8769d0bffb0d74bd0e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 0f829ccdb5dc3a70c38724eaa1e5ffe00cfc9241e7eb2222aeadae3bcd4235d9	refused/unsupported		crashed	fail	crashed	-	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
@@ -273,7 +273,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 1004e972532522424c15f4841062ecbee0bce30704b2bd166b2b83fdb036bce6	unchecked		-	-	-	-	-	-	-	
 10052550cf1866a497922c8746b2c14e0066c6e003b22e594b7bcdc66eb8b6c0	agree		pass	pass	pass	-	-	6	6	same states
 101273738697b9cbee1347932cbd1175807d2318f0e00c7497c83a79c36f05bf	agree		pass	pass	pass	-	-	7	7	same states
-1019a502ea93858bb599ee1d7a1cb46bc21266ddb4dff0e4d989cd7dc3b8b310	agree		fail	pass	fail	75	75	-	-	same code
+1019a502ea93858bb599ee1d7a1cb46bc21266ddb4dff0e4d989cd7dc3b8b310	agree		fail	pass	fail	75	75	-	-	same failure_class
 1019b7f4c6b0d34e003276e9b8745b238fd4894d4ba63dfc1ab6d0ce9d8e418b	agree		pass	pass	pass	-	-	11	11	same states
 101d6b2b2ed3409246712f379a004f17a2aa46a4ca9721e06ec837aebcf941f7	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 102170287ea10e55dac94a1eed7024149582bba3b849fece64dfed39a5abd47a	refused/unsupported		crashed	counterexample	crashed	-	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: mixed initial values
@@ -332,7 +332,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 1380783f452536ca86f99ccfd2c1b7343b95c8a8413f2ab82a4b8915cc0e3643	refused/unsupported		fail	pass	crashed	75	-	-	-	Init raises a check that may fail: false
 13817fb52d55566a8aff565981c2a70cc24484dac4e3320737d234491ed659d3	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 13baa053799e9a46a27dbc9c625d169ef956ed63f2500bddac50428d6dfa2ad4	refused/unsupported		fail	counterexample	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
-13bfaf83576243a3b09191f42e7b50587eb7d66db35131fab7819788daa6baa4	agree		fail	counterexample	fail	75	75	-	-	same code
+13bfaf83576243a3b09191f42e7b50587eb7d66db35131fab7819788daa6baa4	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 13c756278ad2b13d350b827885b956560ab69da9bc413f03ee7af5a4e49ecd84	refused/unsupported		fail	fail	crashed	75	-	-	-	evaluation error: "" not in the domain of ("1" :> [field21 |-> <<<<1>>, <<2>>, <<3>>>>, field22 |-> <<<<"default_OF_MODEL", FALSE>>, (FALSE :> FALSE @@ TRUE :> FALSE)>>, field23 |-> FALSE, field24 |->
 13cf878aa028d5123dfff7cb92e982bfbda5a99b7b4854d4f4e3a36c7e5b42ce	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> FALSE @@ "2" :> FALSE @@ "3" :> FALSE)
 13dcd9e2a14a0d1260dd9b65b9f20785d37a3810b29bad6d69fd8f2daac7606f	refused/unsupported		pass	fail	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
@@ -375,7 +375,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 15b6bcbac379eafc94241ccb00fe7c48727149ed556ad8449e3d1b29e3d8ed22	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 15c651a86093722774ca91df165f0a5b2b09efc7c8d372617baad0b903949324	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 15c82aa42bfe8c4de63865ac842280e23fb265e4a1dc9bc5f53623925b61dbb2	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-15cfd172cc2ddd4176d60157e3255da56e8290bf116dfda93819d3badc2d8e5f	agree		fail	counterexample	fail	75	75	-	-	same code
+15cfd172cc2ddd4176d60157e3255da56e8290bf116dfda93819d3badc2d8e5f	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 15ec0c29086bd8fa3626eaefa00d3a1beedcfc16a0db7a6b020269df53343fb4	unchecked		-	-	-	-	-	-	-	
 15ecfc0df6a2e25d199acb93681b632bf484107ad57374803dd85f9b9ada4ce8	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	Prop: [A]_v: unknown name FALSE (--skip-liveness checks safety only)
 15f5d3962f03e9d413014e505d7c876b3b5e118e7054d48d97412a8fa733488d	refused/unsupported		crashed	fail	crashed	-	-	-	-	cannot enumerate the infinite set Int
@@ -386,7 +386,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 167e1b12b27fa7edd565f002acbe2c514a65114d53827bab240fbac6698b70d6	agree		pass	pass	pass	-	-	12	12	same states
 169ee77b8a775f1a0eca8015cd340bcfc0414c5570502fe3e07e2ba963f347c5	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 16b5b769cd64cc2a7db7007a13e140f4148b49fb03ee40b835bbdc3715d2d1fd	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-16b9816fe0aeaad02d4831c8dd76b7bf5d497027e8b7f67859a3ee74639d6859	agree		fail	crashed	fail	75	75	-	-	same code
+16b9816fe0aeaad02d4831c8dd76b7bf5d497027e8b7f67859a3ee74639d6859	agree		fail	crashed	fail	75	75	-	-	same failure_class
 16cdec02f1f3bab65cf66c1adfcf4e57d7637b9d8dbe4f06042b8440ac6730df	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Init raises a check that may fail: false
 16feab11fadff2f19fe07667822479427ea25d4d00856e384b3085050a7d5ed6	unchecked		-	-	-	-	-	-	-	
 170676893f40edf39f6b383ada99c62f58411ee154c17f85f2a0a8558b505a87	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -403,13 +403,13 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 176c2eb1ccaffc080d6085db756056d4c2bc86cf1c7eed5fd5dae29793a408fb	refused/unsupported		fail	pass	crashed	75	-	-	-	FuzzInput.tla: line 90 col 42: expected `)` (at Op("'"))
 1789bc07a3d13d4648ab69ac5ba3ef823ce899b4dfe90e15013a173cb3a5b65c	unchecked		-	-	-	-	-	-	-	
 179c6a7406524853a0c0f4bed0940f8a976024364ba0ef360dde1af849ae4673	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-17aa3fcef835db637bb25af8dbea08dca08be64a84b3febad15f1162f63aea09	agree		fail	pass	fail	75	75	-	-	same code
+17aa3fcef835db637bb25af8dbea08dca08be64a84b3febad15f1162f63aea09	agree		fail	pass	fail	75	75	-	-	same failure_class
 17d60df5840cbe7a20c53ce7dedfced6b3fcab50fe04bf20b2c99b46e19f3608	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 17d68a1674c35cc73481126a9bdcbc19f790544ea9a89ef030b07596ca4fe34f	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 17d95214d8f17c04a627f9016cb03e37ec196bee8525c335a51a38c425c1c4ae	unchecked		-	-	-	-	-	-	-	
 17ea7de44a8574a438bbc6060c077d3d2df680f10a2b897da514a489800890a2	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> [field0 |-> (FALSE :> [field1 |-> ""] @@ TRUE :> [field1 |-> ""]), field2 |-> [fiel
 1818e99304cf6ae52e4f8bbbe06275002de1e8865b64a64939fb79bfadc0e63d	refused/unsupported		fail	crashed	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-182342ee8f2709c04d5da89e5b7c84198ec6782cd60a2b810005947f249ad27a	agree		fail	counterexample	fail	75	75	-	-	same code
+182342ee8f2709c04d5da89e5b7c84198ec6782cd60a2b810005947f249ad27a	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 182c4e259fd023049f8c7e694e661a46a77c8cf04684938587b4d60764208fa9	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: (("1" :> <<"1", "value1_OF_MODEL", 1>>) :> <<{"1", "2", "3"}>> @@ ("2" :> <<"2", "value2_OF_MODEL", 2>>) :> <<{"1",
 18405246e989ecd9f0921aa47ff24a1d394609447e429d9cd49d688d6484a979	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 18505f4d412e5cd606aade767e3a2a1e62626ab0ad26f589b476fad4a6c84fc9	refused/unsupported		fail	fail	crashed	75	-	-	-	no `var1 \in S` or `var1 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var1: initial functions differ in domain
@@ -464,13 +464,13 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 1b5c9566d45b2904ec84f3a37b7b6526549537bbab55ad49b59f6a5d0e856a64	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 1b5e8da5c2f571505ccfff950a7a2cc6fb82084a3bb72158ca9502576342521a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 1b68c5f3b1c5b20e38632878da1109b929538788cf4f117553bc6dfe5943147f	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-1b71062e528187b231029ecadaeee680d715c96fee6508365e73bf8c1f1dea9e	agree		fail	fail	fail	75	75	-	-	same code
+1b71062e528187b231029ecadaeee680d715c96fee6508365e73bf8c1f1dea9e	agree		fail	fail	fail	75	75	-	-	same failure_class
 1b75b7e228b17a0056f09779a1fdfd68a2ea29c3ee52dfbd7d14215a0275b01e	refused/unsupported		pass	fail	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 1b9c9a2c66e23fb1cf9c0e58015e35f970c5e8a66e52782d6b4f5430773e5f53	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 1bb1b52838b5fcf629d694d70845c86660047221622cbab07ed8dc4400f7a1a9	unchecked		-	-	-	-	-	-	-	
 1bbd018c7df782426244c4bc4826509b7c45fa9a1404021dbec0b2043879585f	refused/unsupported		fail	fail	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
 1bc4773cf250beff3b4d93ffb02e2b9c7c7a0752eba27ea9803ae280fde6b48b	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-1be4989efcc9ccc411a456cae5176a61ad4af3f4a4e92fc9b72b6a6a59d4a49a	agree		fail	fail	fail	75	75	-	-	same code
+1be4989efcc9ccc411a456cae5176a61ad4af3f4a4e92fc9b72b6a6a59d4a49a	agree		fail	fail	fail	75	75	-	-	same failure_class
 1bf4cbc3c82392c4a7023d612d63ef9969e2cbdcf60dbd5da4110dbd37ccd31f	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 1bfd1224660bcbf5812eded5d4e0b1437e96a5e6b8cea11e36695d365a2dcdbb	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 1c004354f96b1e5f8202639036542bef01fa9c574f5de8f190cfffad7c59c53a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
@@ -509,7 +509,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 1ea52eac9d4f25ccbe793af35b838bab53488507bcf92bdb9bf6f818fb9aee3d	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 1eb24bb52de93d02fbefadbe897ad46c3882222b17ff866d149220a8562e58e8	agree		pass	pass	pass	-	-	7	7	same states
 1ec7cc97aca014de0109537f391de647e5f214d4fb5311edf404831f9661e3e2	unchecked		-	-	-	-	-	-	-	
-1ec8df8633ec5395064f267860495736056a4f9f658cb61140bb6ea32bd651aa	agree		fail	counterexample	fail	75	75	-	-	same code
+1ec8df8633ec5395064f267860495736056a4f9f658cb61140bb6ea32bd651aa	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 1ed7bb136de19c7ed4989a380ae0fcdf5a7c5060fcedc7768d39f1fe79b04334	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 1edf5a18407aadd9b54707c44ef7f5de38cbc701637d064a9f85c18cda5c06b8	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CASE with no arm that can hold, and its last arm does not stage: ENABLED in Init
 1ee03ec5b7f0efac4109d32d18471605a7b4a31979c38a3f2dfa5d3ce594a53f	agree		pass	pass	pass	-	-	6	6	same states
@@ -534,7 +534,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 20840bedc3e00a0c49f4d2a78170ce85f36174891987edce9d11011d922b2d94	refused/unsupported		fail	counterexample	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 209284a5c23fe428fab9aaf1711771ec85598abf6ba5a66e595a9222465a76d9	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Init raises a check that may fail: false
 209545c01ac514a7eb777f7996df5cf2d599e9609c7a2c29e0439b023f0db713	refused/unsupported		fail	fail	crashed	75	-	-	-	Init raises a check that may fail: false
-20a52c50d21a436af2bdf328323122df13bfbf0d8da7dedb77168e5ff61ae63b	agree		fail	counterexample	fail	75	75	-	-	same code
+20a52c50d21a436af2bdf328323122df13bfbf0d8da7dedb77168e5ff61ae63b	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 20babbddfa9729ee67e535a992a5117d3373a27ad3532a29064d953afaa4744f	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 20c17eb3713bc7dd7c21409747aa93c60692fa784aec654a0921d1ea11cc36f8	refused/unsupported		fail	fail	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 20c8d6e5d990e320b973fa3c01aa1173e882a88f1e20aaac2294a7c6731f6862	refused/unsupported		pass	pass	crashed	-	-	9	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0.field0: initial functions differ in domain
@@ -542,7 +542,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 212db83a150c022bed8af61688841e28f4387d55233d9822fa4b2562eb7da90f	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 214d5a2525994a9673dc84c309ad2f1502d006a0ba3ce2880fed73e9d72bc9a8	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 21509a003e94a048d7cf5dcd23377be655bfb0afea7fd830aacc56cdb03e3f4c	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-2162cc6d89ad67381401fdb771a1441f61da2955153aa1a33ad3f5b6c23348dc	agree		fail	counterexample	fail	75	75	-	-	same code
+2162cc6d89ad67381401fdb771a1441f61da2955153aa1a33ad3f5b6c23348dc	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 2166da3e9e609e93a118ec001327111b802c02d670edf1daf980b6b73e2d9234	agree		counterexample	fail	counterexample	-	-	-	-	same category
 217297d3ee00c3b4a79b9a792157475ab357651547db56047001365179b3eb77	unchecked		-	-	-	-	-	-	-	
 217bd2097aa37e2cce9aaeeabbbd22caf64067061f42da34fb2fe493764730be	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
@@ -672,7 +672,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 2779dc41d0d23c2f8eb564591dd5bf26d06a1ecb6ce77f167a384f6366247543	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: (FALSE :> "default_OF_MODEL" @@ TRUE :> "default_OF_MODEL") not in the domain of ((FALSE :> "value2_OF_MODEL") :> <
 277a90754ccc3d9bf4fc118aa419da739923cede5383529ccf107d3501fc55cd	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 278bc4a9b7824e762a9a6de751bf63e1827a98f0c90bac4575233254142e132d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-2791394ebb259243f1a864fb2165ee0c6870b883ad26243145c8c1f8e245861f	agree		fail	counterexample	fail	75	75	-	-	same code
+2791394ebb259243f1a864fb2165ee0c6870b883ad26243145c8c1f8e245861f	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 27925eef544bfdad8e34dc4fe7e862cc90d042467e5c57b731c347c5e07f01f6	refused/unsupported		crashed	counterexample	crashed	-	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
 2796493af4f479a390ea64cd3c264d18bc2c82bd469847c4c68e54686287b39e	refused/unsupported		fail	fail	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 27a2e65e7d16ff149675047f7555aa80e0842d31a610d9c85061d6c2fbcf36d7	unchecked		-	-	-	-	-	-	-	
@@ -730,7 +730,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 2a8b19237ad7bfc119879be92ac8448bef66389cf07971bca6bfe0d1d7643d67	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 2a8fc7aa94637cf04ebcb5e17d8fcc33a9d4e91ecc610e6ba7069249d030b416	agree		pass	pass	pass	-	-	6	6	same states
 2a96510442b7e4672de63987528fe3ef447d1234d093f097897eaca3255e9f4b	refused/unsupported		fail	fail	crashed	75	-	-	-	invariant Inv: application of an empty function
-2ace1639bfc3ed2da487ad6f8108258ffe5e940d53e4f32a4161c4402b3adbb7	agree		fail	counterexample	fail	75	75	-	-	same code
+2ace1639bfc3ed2da487ad6f8108258ffe5e940d53e4f32a4161c4402b3adbb7	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 2af63b1287fd479de518a7fba3f8db61166fbc0ad22b6f1a420e2d883f9ec925	unchecked		-	-	-	-	-	-	-	
 2affc1a933bd7c818c32c90e9c41420bb4a9695c95af1fccea8bd6a82aaebec0	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 2b079381e22cdfbb4739fa6776c1c38eadc9067b87bfbfeb734a4b0b79aaa0f8	refused/unsupported		fail	crashed	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
@@ -749,9 +749,9 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 2b5b5c4f60f7dbca27a839a794d1b53f5e7a7747f797ffda611351145659dc7e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 2b6cbea43848a96ddb4bb5ab952d4b74066b93e20344e825af113a9369e52594	agree		pass	pass	pass	-	-	6	6	same states
 2b7a338a31a20ec8fccd4f050553c02d1fe893446f50ab72e4c99ebaa6ce4130	agree		pass	pass	pass	-	-	6	6	same states
-2b84820186c51a960f087b67ed1ddcdb476668721042418d401d92dfa01e5138	agree		fail	counterexample	fail	75	75	-	-	same code
+2b84820186c51a960f087b67ed1ddcdb476668721042418d401d92dfa01e5138	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 2b864d0275805db534b47f161e18806fedd53b8cd02e0424e427c8dc2deb2472	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-2b9100c77fb8f0578053679c91ec5fcefb2de8b0c99366cd0641c8750e87934b	agree		fail	counterexample	fail	75	75	-	-	same code
+2b9100c77fb8f0578053679c91ec5fcefb2de8b0c99366cd0641c8750e87934b	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 2bbdad006116f0916c3c3337b52be279794c6bdf747e9b3e3a0e4b23ffeaca57	agree		pass	pass	pass	-	-	11	11	same states
 2bbf2354aeba7b61bcf1e348ae3cb371b0039ef74d47a059bae3e3f7f5cbc6e0	disagree	verdict	fail	fail	counterexample	75	-	-	-	TLC fail but warpspec counterexample (TLC: 75 Attempted to compute the value of an expression of form)
 2bc6476fe57d2ef91bb9807c44b6c591adb786f923b5a99ac09c65a213b6d830	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CASE with no arm that can hold, and its last arm does not stage: CHOOSE with no element that can satisfy it
@@ -764,7 +764,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 2c2339a5af465210e61fc7079a333539273501fc81d821cbe4833585b165f126	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<<<<<TRUE>>>>, <<<<FALSE>>>>>> not in the domain of (<<<<<<FALSE>>>>>> :> (<<<<"value1_OF_MODEL">>, "1">> :> 1 @@ 
 2c32542583a01096efff002c318c3035af6efa282881a7aab81c8b7258b2d8ab	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 2c3cc4dcbb4b0f92534dc3f64c2e03a8fbd11d2aa9ec823458d7724199e729e3	unchecked		-	-	-	-	-	-	-	
-2c413125f92aa35772556c2126438b3dd06b1c5aa5fdcbc5ed949cd79011b024	agree		fail	counterexample	fail	75	75	-	-	same code
+2c413125f92aa35772556c2126438b3dd06b1c5aa5fdcbc5ed949cd79011b024	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 2c4e2d0480f9ed1801d8d0c056c00928db5171800fef163d5da0bd56d1c60646	agree		pass	pass	pass	-	-	12	12	same states
 2c536068c957d010a88f0aa463f54f483f671321530c10b3d4a92c4860d8fffc	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> <<"1">> @@ "2" :> <<"2">> @@ "3" :> <<"3">>)
 2c6caf4657c6d9ad3de90b39bc737ebc598db748075528389b389f5794c833d8	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -835,7 +835,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 303264497ff2bf89460fe4dfd5950925e44b7cf547a0ffde7a293cd12a5348b2	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	evaluation error: ({1} :> [field0 |-> FALSE] @@ {2} :> [field0 |-> FALSE] @@ {3} :> [field0 |-> FALSE]) not in the domain of (({1} :> [field0 |-> TRUE]) :> <<"1", "2", "3">> @@ ({2} :> [field0 |-> FAL
 305014bb8d3c6c11420139eeb30a1c5770e19b9d6168bf37a6aa5300f8f4156e	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<"1", "2", "3">> not in the domain of (<<"1">> :> [field169 |-> {<<TRUE>>, (2 :> FALSE), (3 :> TRUE)}, field170 |-
 3050466fbb89b0079b00dd8a9b374dda9591df0bb1cc0cc25a8aa98116897d70	refused/unsupported		fail	counterexample	crashed	150	-	-	-	CHOOSE with no element that can satisfy it
-3060560bd018b5477339064e2c040e07ee1787c9313021958942544735cc2099	agree		fail	counterexample	fail	75	75	-	-	same code
+3060560bd018b5477339064e2c040e07ee1787c9313021958942544735cc2099	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 308c4422d77f6db084a5e8b88f028493bd66d3ddbcd26febbc251ecdf5bfcbb9	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 30bfd3a382119f450d8c0e992f44cf0835dadd654e4b1e14df7402b9febe047b	refused/unsupported		fail	fail	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0.field2[_]: initial functions differ in domain
 30d3a39adc7d6da8b342e9f0078dca1fb578fb212f1d943f8ed37f2518a3b796	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -853,7 +853,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 314a6cdeb07204ac966b2820f4eabf984bed7f61682c318a560d11f30836356d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 315d8954e3be7f4f5f750f406045653cc2b9a8ff7cb0276731d5fb3a4493fe61	unchecked		-	-	-	-	-	-	-	
 31840c80d7a90d887c2874d84ba9b3eb09eff1863aa00223d8b7032221088ba1	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-3189fa24a73887adbebcab5003a328300ffb541e6b4d810531dfd1141df3c698	agree		fail	counterexample	fail	75	75	-	-	same code
+3189fa24a73887adbebcab5003a328300ffb541e6b4d810531dfd1141df3c698	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 318e21777f20118451ea6743fd001288ac6bb11c028a04c6b4af0de79b1c75e4	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 319e8ad31fc827470b0c9ff1084abe0128f6e98a767bff1b98d0ceca6ef935dd	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 1
 31a2a7182f3aaa42b31607e15fdc9ac0d0b2fe9c8af01cc323d096fc70a40685	refused/unsupported		fail	crashed	crashed	75	-	-	-	Init raises a check that may fail: false
@@ -900,7 +900,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 3471a15cb97a766a2b4a276fdf68c73b9d39fa29da23f8db9fa72ce771ca8173	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 34929e109d80a1b6e9a5121ed6289e54c6c1e8a17d8599a982b2a89f82b0d585	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CASE with no arm that can hold, and its last arm does not stage: evaluation error: "" not in the domain of ("1" :> <<({1} :> 1 @@ {2}
 349edf4977d2ec4e426877287172f5691319628aa9bf380c35801238bd8ea6d7	refused/unsupported		fail	pass	crashed	75	-	-	-	evaluation error: cannot apply <<>> to 1
-34c60d04213c67ca256d37c9ce7395363daee41400e3ab8ef9cd964078d4f435	agree		fail	crashed	fail	75	75	-	-	same code
+34c60d04213c67ca256d37c9ce7395363daee41400e3ab8ef9cd964078d4f435	agree		fail	crashed	fail	75	75	-	-	same failure_class
 34db4be607aa3a532e21d06ea15d974d07a0efa4c19b6f8179504a22025b60e5	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 34dd0b384bf1ca72ff69581782a029d7021c3fb51f510c9219ada4d142f6f8be	refused/unsupported		fail	crashed	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: initial functions differ in domain
 34df26f1b869fe9e39cd26dbd852bf2a94888de6e1749441ca2591de486355c2	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -954,7 +954,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 376331b47ddf9a2ee5a1bc6215a025d0318160205f6d5da83816f110f463e346	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 376da6d298c250ece3e5eb6e1b43907cd6d04ce8c8903cf7720a6c8cac8dd071	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 3775609db4226698a851e3627911de4c6a8e0d7f6e133278e31db3c986792364	agree		counterexample	fail	counterexample	-	-	-	-	same category
-377dbcd9b4d66ba94e4f06be7b3c74645919b1b669739a874016a4374234fe93	agree		fail	counterexample	fail	75	75	-	-	same code
+377dbcd9b4d66ba94e4f06be7b3c74645919b1b669739a874016a4374234fe93	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 37907fbe1423a10da1c15f20a0c6378ce2bf6bac1c23e2b83a8dbedbfe18b1c1	refused/unsupported		crashed	crashed	crashed	-	-	-	-	evaluation error: "default_OF_MODEL" not in the domain of ("value1_OF_MODEL" :> <<"value1_OF_MODEL", "value2_OF_MODEL">> @@ "value2_OF_MODEL" :> <<"value1_OF_MODEL", "value2_OF_MODEL">>)
 37993587d8a36b76f0a22557258aab1fa7d619b45affc25b6d145bfc6136d338	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: Head of <<>>
 37a663efceca537fdddf2f94eb4fa65d05c062ac616426dc9e36714f026e8173	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<<<{[field100 |-> <<"value1_OF_MODEL", [field0 |-> <<"1">>]>>]}, {[field100 |-> <<"value2_OF_MODEL", 
@@ -975,7 +975,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 3867ba1b12274f77df617468225c77f3a5166b89aea94f3af8250eca5e689250	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 386d7b52f093c554d0235c4272c83d2d7f79f5058d21259dfe5558314c2f76f2	disagree	tlc_rejects_false_property	fail	fail	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)
 387d13ac71a85e673b8e76900181f83ea9797db4887bc4360943273082b229a2	agree		counterexample	fail	counterexample	-	-	-	-	same category
-3882ed36836b64539c35aedbbe85095943830199f2b708c521fb9195de31a96c	agree		fail	pass	fail	75	75	-	-	same code
+3882ed36836b64539c35aedbbe85095943830199f2b708c521fb9195de31a96c	agree		fail	pass	fail	75	75	-	-	same failure_class
 388aae283cd0a6835cd77478b58c89c6e9a26c521bf2a4994e30ee076892c17c	agree		counterexample	crashed	counterexample	-	-	-	-	same category
 388e15297766cc6074ca4d94a17a7e9516759e9e97e2119aa446e357fc0f900c	agree		pass	pass	pass	-	-	8	8	same states
 388f10be904e7124e1d7faa40438a82ace16b617091877aabcd1a6b7cf9e962e	agree		pass	pass	pass	-	-	6	6	same states
@@ -1123,7 +1123,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 40044074c97b4de61c08564a1f1943e77fe7ac1d1ec677b1536f82278f39cbe3	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<<<"1">>, <<"2">>, <<"3">>>> not in the domain of (<<<<"1">>>> :> <<"">> @@ <<<<"2">>>> :> <<"">> @@ <<<<"3">>>> :
 40193d6506f7c4040deb4cddde4b9dad7c451d57d4be1eea34755d2627e15ed9	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 402d3be3b9ce5046b6d6a50f08c08776a404f79f2a59f6ea7fdcbe78b8909f08	unchecked		-	-	-	-	-	-	-	
-402d6a1e43dacdf105646b75c359bee48dd55b55baf63caf8d1ca2372ce0cc23	agree		fail	counterexample	fail	75	75	-	-	same code
+402d6a1e43dacdf105646b75c359bee48dd55b55baf63caf8d1ca2372ce0cc23	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 403ce1b8a99c6592bfe388b211d503bb6de8846d76e48c80e3cbebcb7b9c59c0	unchecked		-	-	-	-	-	-	-	
 403d806783c915c6c07433127582c15cff492a3f6dc3e854f10554b6e9cf0bc3	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 4047b25258a337e547954a82d472933ad52495c866faae6b83eed455e9d633cc	refused/unsupported		fail	fail	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
@@ -1136,7 +1136,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 40ad327511e0d8f82e568e81eb477d1cc8076020fb270a8915e31ec57ee09fd5	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 40b4097e846880d418eb5bccb889aa10e300483b35fb8163cc51d3b54e870d22	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 40c5f9e84be42d3bae03c88d4394e8b0a3e9cded37826d2895c8f2908cb7f6fe	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-40d4d60b4bd315b20096ec13b93c1557d4898c06b5a387d2c04b93a32cb7c61d	agree		fail	counterexample	fail	75	75	-	-	same code
+40d4d60b4bd315b20096ec13b93c1557d4898c06b5a387d2c04b93a32cb7c61d	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 40f3bd2db37d55384267c3322c0ac88d0e092dbceaf60834573857eb2d4d3b27	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: FALSE not in the domain of (TRUE :> (<<"value1_OF_MODEL">> :> TRUE))
 411a0f344cc516f05c7a67761be215115652cfe256f9c74e2782a0d5bad052ec	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 411aca383b80d84a320321514b5c196465e1ff02027e4378f3e1c962957885c2	agree		pass	pass	pass	-	-	1	1	same states
@@ -1164,7 +1164,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 422ee1b3f279d091d8718f00ed2a356f7408db75fa0b2eaf1dd89ff96f3a7dd2	refused/unsupported		pass	fail	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 424a5f94975341a15d687ccb56022904dc4688b0006dacf1b708926c03433ac1	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: [field12 |-> 1, field5 |-> FALSE, field6 |-> "", field7 |-> [field10 |-> <<"1", "2", "3">>, field11 |-> <<1, 2, 3>>
 42506845d887a7aa6ab769b51c48a69d0aaf601611eb4d7a060b4bd860e0c913	refused/unsupported		fail	fail	crashed	75	-	-	-	evaluation error: cannot apply <<"value1_OF_MODEL", "value2_OF_MODEL">> to 0
-425432660ab72ac546e39c214d36396bbb774f97e8f401ccbf320319dfe30ca5	agree		fail	fail	fail	75	75	-	-	same code
+425432660ab72ac546e39c214d36396bbb774f97e8f401ccbf320319dfe30ca5	agree		fail	fail	fail	75	75	-	-	same failure_class
 425add2c8d70c1d6313ddc2d2bd7707adb18ada5a6ab7d7ac2ce56a33c3b4563	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 428b0fd515f49fc7b0941da462482916beb2c44109edb1f13862c4b345170054	unchecked		-	-	-	-	-	-	-	
 42ad613d822b23add808578a2645bfba2693e2f486cfd14397fdc9a62cb726ff	unchecked		-	-	-	-	-	-	-	
@@ -1173,7 +1173,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 42d8e30f11df0b75d35a657cb2a14393ff6b90c032be563cbb5b25f6d823edc0	agree		pass	pass	pass	-	-	7	7	same states
 42eea6b97779d40fbdfbeb65b45e271383da11ea0520540a40a8fdccf72b3599	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 1
 42f56a7771cf8c65d579a8d32dbbb29bace89c31876ca4f8f4a6879e9f313971	agree		pass	fail	pass	-	-	6	6	same states
-42f73eefe192aa14d21cc37a80d4041973190581e0c2b6fb10246ac256af10c6	agree		fail	counterexample	fail	75	75	-	-	same code
+42f73eefe192aa14d21cc37a80d4041973190581e0c2b6fb10246ac256af10c6	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 430fbdf2ebfdebef58d756b2bbbfda54b9abd58bca08dc229bd02a32b38bf3bd	refused/unsupported		fail	pass	crashed	150	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 4321af338b32cb33465322edce9b3d11b0b2d8b7d1f82e4da68d9e6cc03127c1	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 435bdcc295cc825404980adffbc13eeb17ead3d904949ca4c47cc987289afc3c	unchecked		-	-	-	-	-	-	-	
@@ -1225,7 +1225,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 4569a9c461672c27643371199d24b5707828c49a8e14441eae307c7a8fbae08d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 4575f47fb70726ef47f91e17454b124dcf77dec14900ee85a936dec0d59464cf	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 457be538ba8a4666d3ae313fc681f27703fc478d0973494916f99436744472b6	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-45820345fabc0335c5951661e6f6d2c5524a798d87003fd67179077e657a349d	agree		fail	counterexample	fail	75	75	-	-	same code
+45820345fabc0335c5951661e6f6d2c5524a798d87003fd67179077e657a349d	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 459b0dc2dd1b4483f410bd4c74a7d28cc2bd101903def82b70f0b8e3a12a7765	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 459d588f0dfb510c135bc31d86947ea1096d7344758473e509a9c70c8d45861b	refused/unsupported		crashed	crashed	crashed	-	-	-	-	Prop: state predicate 1: evaluation error: "" not in the domain of ("1" :> <<<<<<<<1, [field26 |-> [field27 |-> TRUE], field28 |-> "1"], (<<1>> :> <<1>>)>>>>>>, <<<<<<2, [field26 |-> [field27 |-> FALS
 459e135db43119ac6fcbd10c09ac9f9a36b7d79f0302288717ba9277acdb2f31	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -1298,7 +1298,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 49b32c1d8ad3e7b581373fd792da94fa01618b3f51ac632fe33a07e51af7bb4c	unchecked		-	-	-	-	-	-	-	
 49c66da06d4a25af44296a6c6a7160289b1912c7838f5f1a9ba848fa42294239	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 49d1d099106ba424113c83ee0bed8b3a5bf3345bacaa879a118bf39d87a016d5	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-4a0e1df9bdacfc13699852bc57bf7c5110c2372d9d3d1825302f76aec1fd35ea	agree		fail	pass	fail	75	75	-	-	same code
+4a0e1df9bdacfc13699852bc57bf7c5110c2372d9d3d1825302f76aec1fd35ea	agree		fail	pass	fail	75	75	-	-	same failure_class
 4a111f18be75ce40fa755ea25e7094c9396376ad344ef3e9edb2c1a418467cd7	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 4a141a9e1efaa5c6871a087069c574bae2b531d8b39a2c89644cf3d499525785	refused/unsupported		fail	fail	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
 4a19c01aa1fa3a04d9854b03e6356b7f3d89ccadddb23ec58c07b07e2e04e4b9	refused/unsupported		fail	crashed	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
@@ -1343,7 +1343,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 4c65a3f26335061b427393c1b4a9170b3841a8c11cba1b4f5d38355056598971	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 4c7208faf583d669c29056950389edba89405ea2ecb2303a7e915411432f138a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 4c7974a69836703597f8be64daad84fe1833c59b0fdaac1d6dc20387e93d6b93	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-4caa28440ce42fe6b3061b9899d70ab0c0f6f274f24d1ba588205a5d4200e5d9	agree		fail	counterexample	fail	75	75	-	-	same code
+4caa28440ce42fe6b3061b9899d70ab0c0f6f274f24d1ba588205a5d4200e5d9	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 4cb608146b6cecec65d3baabde66bf202608abe9362622ae89ec08c778ff1fe8	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 4cb65e9bfffd1af76900082b5c6b66e12fadc689c5d27da37fe3352ee92505dd	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 4cb8ecd1201dc8604f52a21ac91c44b4f58f61c7cff1fb7fa83a538572745b9d	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
@@ -1383,7 +1383,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 4e5efc48989e47d3fb185f7b6521e8364552d05b0df61e324df22240daa5f375	agree		pass	pass	pass	-	-	1	1	same states
 4e6a3ea5d82174bf4b2475a904aa9bb986c8d25a1fd564a320681bcbcd617213	encoding_unconfirmed		fail	pass	crashed	75	-	-	-	
 4e6e2511efd2d96bee63f93a960a5f3fd1db95d6d6d35a80c0609e2801fdd64c	tlc_inconclusive		crashed	pass	crashed	-	-	-	-	
-4e7ab2df9db14d17429c593fdadc188272be570ede51b136f81f176086383a64	agree		fail	counterexample	fail	75	75	-	-	same code
+4e7ab2df9db14d17429c593fdadc188272be570ede51b136f81f176086383a64	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 4e7c5293f7b82d697564e79d211f3bfc45666aaf0b7b9b376990fc4c643c82fd	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Prop: initial predicate: CHOOSE with no element that can satisfy it (--skip-liveness checks safety only)
 4e90e802ed50b039f1923fb103ca941c7bd1fdc8d6b5271c8537a26e5c3f15ae	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 4ea3bbea5609e7e016ecd6c5bbe431ae8bc30f0c10cef4a141403c6c6f149fa7	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -1461,7 +1461,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 52b7e4ba4c49b70da0010f53ec4cca6ca67eeab39886e51aa7cc2881f63151c2	agree		pass	pass	pass	-	-	8	8	same states
 52c77195652ec4f317018df2603cdbe97c07a139f3267a2e7fa6b441218c046c	unchecked		-	-	-	-	-	-	-	
 52c8cef617c70517a0135f8bb1b2e49d37cb0c0a989096f508973a39c8ff9df1	unchecked		-	-	-	-	-	-	-	
-52d4415c4bcf50e06acf1bb0688d2a7060d78e60126c5b41bae7add29d85bb4c	agree		fail	counterexample	fail	75	75	-	-	same code
+52d4415c4bcf50e06acf1bb0688d2a7060d78e60126c5b41bae7add29d85bb4c	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 52e0b31923e6fd03dd5e8fdc714bdcc65a43f9846fd2ed7a1f0568f0f0286227	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 52e940044f1a6ce5c52b64530817d54fd650c6efe5c2e321260d03794634436d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 52eae53a64b69c0dab5f54d142ab036367a603413cd28c8a1d98ce28f1b0a3fa	refused/unsupported		fail	crashed	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0.field0[_]: Init gives it values of different kinds
@@ -1479,7 +1479,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 53bdcf40b1328d9e38cf62af9cf8ef436a8202b3e62eac078256a065b00a207f	agree		pass	pass	pass	-	-	6	6	same states
 53d16b37ca61d4205966cd61ca952fb72009b32d1016efb2e777071ff4d2d581	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
 53d7663a0efb5c6768d67b61b80c75beffd84f18a4efaf71e41db4a672472df3	agree		counterexample	fail	counterexample	-	-	-	-	same category
-53d931c37e385ca0ba45b54d9fea51da44ed3bbafa16ceddcbe0b431cea0b7d5	agree		fail	counterexample	fail	75	75	-	-	same code
+53d931c37e385ca0ba45b54d9fea51da44ed3bbafa16ceddcbe0b431cea0b7d5	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 53e13092b8c557c32534867801e959209b888a9b1be89ff2b5b3bb5457289d56	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> <<<<<<1>>, "", [field27 |-> ""], FALSE, {"value1_OF_MODEL", "value2_OF_MODEL"}, 1>>
 53e6c8f2719641fe1a25f9a7599785abe602eaedae6c4d1e2a71bf5994f2698a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 53f1cf397d6fb1810060e823983019b10d67acc1788aeb930395e66f621b335a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -1487,7 +1487,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5419d0ac3277ed5dbc875f3822c2640a60d7a92e618d6b198a13439b924f5681	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 5438962f03cf3ac192a309642989dc9fa3ca87ddf3b7387d34ee55913bbbda42	agree		pass	pass	pass	-	-	7	7	same states
 5443e604a943228d483f40db0bbd0c10bdbf6b570525b92120df7fe90a5811a1	unchecked		-	-	-	-	-	-	-	
-5452c142c23466230596a150944af747b5afdd393e639b18f20eb5ce1a4b6b23	agree		fail	counterexample	fail	75	75	-	-	same code
+5452c142c23466230596a150944af747b5afdd393e639b18f20eb5ce1a4b6b23	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 545f9f3dc446460078af5d0ccfe82e6592bb7f312f40eb3fa50c137f3f5361be	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 54786e919be0317ff7f3757a415784c42bbd821bd2ff1dd8f9262c7017f1444f	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
 54ba0e70de1c9583282cf3e1ff509a66963fc841291754eba633d3044e75434a	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 1
@@ -1548,7 +1548,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 58024fa40899ceeaef2d5b9b0b6a56a5714e0493f46e47c5a53c152260460d5a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5811d437ff0166414058fd94512ff756ea6a49b1dc414e0793d16a3123d4f09f	refused/unsupported		fail	crashed	crashed	75	-	-	-	FuzzInput.tla: line 194 col 36: expected `)` (at Op("'"))
 58224e814130527130e43a3457d0ddbea9ed59ebe95da745554e6d8a00cce83f	agree		pass	pass	pass	-	-	6	6	same states
-5833adcab80765410c5e4f9cdfa6828722f4aa179ebfa8c1266932b46600d33a	agree		fail	pass	fail	75	75	-	-	same code
+5833adcab80765410c5e4f9cdfa6828722f4aa179ebfa8c1266932b46600d33a	agree		fail	pass	fail	75	75	-	-	same failure_class
 5859b390431a9fa135f6b9967566eef614e61aac2dbcb8dcd93d9c29d528aa57	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 587aad9e1b73f9b0041d9360b59acd122e445da3615dd8abfb96a4e6e0f606ab	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 588a2d93349923552aad51aebfb844fd495f3a6f1058c018e95cbeb15b5a2329	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0.field0: initial functions differ in domain
@@ -1556,7 +1556,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5898c48750dc610f2e3a9d6baa8322659bf4e99b28dfc37cb1f8a5c62502f03c	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: ENABLED in Init
 589edbbb587845381f3ff79b1d557c37383b3c1e3d6f457069d9c13efbad3129	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 58a035383f5b00dbb6ccebf4fee81cceb4eff31177714578ef6f343af6beda8f	unchecked		-	-	-	-	-	-	-	
-58b85f4339615efd5dffb31fba028abd2f16e24b907ff4b404a05b51cc205d7a	agree		fail	counterexample	fail	75	75	-	-	same code
+58b85f4339615efd5dffb31fba028abd2f16e24b907ff4b404a05b51cc205d7a	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 58bc5b7c6b329a410d5c1073d0b2522b98337a62909d3bb803caf989d68b0b39	disagree	tlc_rejects_false_property	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)
 58c732484473e6091e4a7f2fab2aea118ecc75360cb3399df38157688e72c6f1	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 58e69a602a0fb886e038fc705ba892fbb759814d82fb3a6e2d0bcaeb5afe621f	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<"">> not in the domain of (<<"1">> :> (<<<<1, {1}>>>> :> [field24 |-> FALSE, field25 |-> {<<1>>, <<2>>, <<3>>}, f
@@ -1584,7 +1584,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5a60524b4f2628409576394d6376279d43f6a33c85e6d18e72b9465938d0d02d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5a89d44083e78d6325dafb2b736b029f002ce7273c9b5387a7947631ff732b4c	unchecked		-	-	-	-	-	-	-	
 5a981a91078b6173b62f59adfe5d879fa5d7cd9ffa1929856ae54a1e75a34eed	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_][_]: Init gives it values of different kinds
-5aa1f51fa94c2a382143b0307d8ff13da430f4288fed1088850142f2d4f4bf57	agree		fail	counterexample	fail	75	75	-	-	same code
+5aa1f51fa94c2a382143b0307d8ff13da430f4288fed1088850142f2d4f4bf57	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 5ac4acd29942350db4f905a80372bb38bda04b318e2aac8b73f142ead5e1d0d5	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 5ac4d49238cd6e61f80dd55317737a3e137588e9e625b32ad72b709bc6a70efa	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5ac834fbb7853bf08a526daf56fb95b75f546d97d5f1e02b41825a33873c7cae	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
@@ -1592,7 +1592,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5ae4200a3c8acac9377295279cc05af5be699fd1cf521e990d94546aafaee21d	unchecked		-	-	-	-	-	-	-	
 5ae5d27e983f15212ab34667aebf15d15b665858803a392c90e3f37e7c2c22f2	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5aea6d987636def21d533b48664f83e59454033676939a218524523b0a5fdb86	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Head of <<>>
-5b0d92dc6c03aa9d60be8675b7d7062b44e6152581ed115c1f2ddd5cff7da71b	agree		fail	counterexample	fail	75	75	-	-	same code
+5b0d92dc6c03aa9d60be8675b7d7062b44e6152581ed115c1f2ddd5cff7da71b	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 5b1dc0a349aab2ccfd5eaf35425c155f6327d2584174b010d1a7400bca4bf396	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 5b2831e888aae35c601a13ed4c002307d1c02eb4fb81e151b4a1d32df1d773a6	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5b356efb3b6b12827689b62adf6f155ec5f0923825ade22fe968f50cadeebc89	refused/unsupported		crashed	crashed	crashed	-	-	-	-	temporal operator inside an action
@@ -1619,7 +1619,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5c5f64653844eff5a05ed75dedffc8501698c761a7ec751f25f879effd8468ff	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5c6e7471ae0a7c225da63954ce11a3adad86729e6fa98626b9efb570e001861b	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5c7b38aa2042d61cff001ef136312c1575f41d4182d846b903096789b853a581	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: (("value1_OF_MODEL" :> TRUE) :> (FALSE :> {"value1_OF_MODEL"} @@ TRUE :> {"value1_OF_MODEL"}) @@ ("value2_OF_MODEL"
-5c8bee73d60fc540b4b4b7a71fff22112ea2984efeab180f16524f58051a1f81	agree		fail	fail	fail	75	75	-	-	same code
+5c8bee73d60fc540b4b4b7a71fff22112ea2984efeab180f16524f58051a1f81	agree		fail	fail	fail	75	75	-	-	same failure_class
 5cbadf79587eca1761abb5c7f453a57ed08eff147e290f194f53115971b6aa51	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 5cc6d26221eb6eadf98ece8880a8dab1fd8dc0264ab4753a16b08c16b502d0c0	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Prop: state predicate 1: evaluation error: <<(<<TRUE>> :> TRUE), (<<FALSE>> :> FALSE)>> not in the domain of (<<(<<FALSE>> :> FALSE)>> :> FALSE @@ <<(<<TRUE>> :> TRUE)>> :> FALSE) (--skip-liveness che
 5ce3e51e49c53108d6399476ac8397b47f2647e76e0448a3e98f9d4e9bc7f101	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -1640,7 +1640,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5e33620c35e0b3ec9c542d4851552b1d5bd1b9c8622863d8b4436d6d45696a15	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 5e4da5ea7868a861c668591a7af37416d1eb40ca0f5b444f8c7af7ce179d682c	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: {1, 2, 3} outside the domain
 5e527d70195c22b372117accd03f5bdf57180ac5bbc8894c2299266d92b90a75	agree		pass	pass	pass	-	-	7	7	same states
-5e57038f395920cc375c2e9acf068af774ff6d3218a7a18ca177f1eede622d96	agree		fail	pass	fail	75	75	-	-	same code
+5e57038f395920cc375c2e9acf068af774ff6d3218a7a18ca177f1eede622d96	agree		fail	pass	fail	75	75	-	-	same failure_class
 5e72bd9d8d479c5474af4dacabe80094e4e4c1853124bb34ac37c264db63f9b3	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 5e76df63b7224a33f90de50ff9423240eb96fd096af562dd355ebb8ec35e7709	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<<<<<{TRUE}>>>>>> to 0
 5e7cc1efaf1b30f4397e7ce51ce9100d9d3c594e31199f14e8d331086675ca90	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> {{<<<<"value1_OF_MODEL">>>>}, {<<<<"value2_OF_MODEL">>>>}} @@ "2" :> {{<<<<"value1_
@@ -1649,7 +1649,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5e9f12871de66c6c696400932d8fce43881da44b4014bc074c33871322746f39	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: ({FALSE} :> FALSE @@ {TRUE} :> FALSE) not in the domain of (({FALSE} :> FALSE) :> <<"">> @@ ({TRUE} :> TRUE) :> <<"
 5ea8b699e65d1ec359fd1a57b4846fd662079a7450f669f6d687adbcd91ead66	refused/unsupported		fail	pass	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 5ead058a86ff67efe5135310ed0e42aa41cc97cd85c8156968f45314a44fd3da	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-5eb0cca9086d4c59e50d5d3cfdc6e2e2ba1cfd86412d56a3e0b18776d1888931	agree		fail	counterexample	fail	75	75	-	-	same code
+5eb0cca9086d4c59e50d5d3cfdc6e2e2ba1cfd86412d56a3e0b18776d1888931	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 5ebcb0cc68a3645c526a89b80833d5b29d67ef3fae3982eac7548671a2d11b57	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
 5ec86f7adc8679cbf6228d364d39ac0e22a344ba65b5d5a0129280e83daa1391	agree		pass	pass	pass	-	-	8	8	same states
 5ecf62eb1614e330d4b3eb8b26e3551d954dd2f0f1f6a02f4823a40d11bd9607	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -1676,7 +1676,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 5f7d4d8684da1a343f9b9acde664af874a6590f9d127ebd56ebf0f2514772423	refused/unsupported		crashed	crashed	crashed	-	-	-	-	Head of <<>>
 5f8a6fe71ed2f4f59600e681c3d37e020a368f082c4ee5ffa0d87c1a19084195	agree		pass	pass	pass	-	-	8	8	same states
 5f8e9b0fa39a1ec6f32ee57fd72542e497bac60e172b8d227dbb37b93133512d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-5fa06b8fbac61eb1702d32fff4c6f6c32e658a0ce916641b250d6367c3aaeec5	agree		fail	pass	fail	75	75	-	-	same code
+5fa06b8fbac61eb1702d32fff4c6f6c32e658a0ce916641b250d6367c3aaeec5	agree		fail	pass	fail	75	75	-	-	same failure_class
 5fa48760a149a55abb97596cb7dbfa55bb9ef064b5c3b7af23fbc7f1c9657776	refused/unsupported		fail	counterexample	crashed	75	-	-	-	evaluation error: cannot apply <<>> to -3
 5fdaf373a4124fe207964ca591b4f34dbda71f42cd2b1e9d1c89565acb7cc808	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 5fed01c98e97c8c9f24bfa43158e00f7a9c1ec488f4240b865c8e901c809c6bf	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
@@ -1708,17 +1708,17 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 6187fa4b9ed732df2ea6e09bf53083b47784967866bb0d11474d307f36ccbff5	agree		pass	pass	pass	-	-	8	8	same states
 61a71dcc09d88c31e0c35d6a4a740bc0fbcd95e3f71d14a99e2e5284dc258d93	unchecked		-	-	-	-	-	-	-	
 61dc86213921d34b7df1f9460d837647b0a362ca266576653704232cc67bdf48	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-61e56316c32b13876630f1bdce7629a31bc770a655ee736af2c537f4a6e7bd98	agree		fail	counterexample	fail	75	75	-	-	same code
+61e56316c32b13876630f1bdce7629a31bc770a655ee736af2c537f4a6e7bd98	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 61f46341f46b8b3123676289e633d09aaf77c4265bcdbf656c506407b4b19dde	agree		pass	pass	pass	-	-	6	6	same states
 61f50177eec2607147209873f4170ca8fce7c67a2cda2322b5900028240b4aac	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
 61f88246be9404deb7038601e03e3aa062124d27c0d19c715203437e77b0d13a	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 62046382b57eb8754410b75bbf6789024b38d96f6de23c39dd94927185e00338	unchecked		-	-	-	-	-	-	-	
 621cb2746605a58b5638139ae098ecde7b10797e63ca3ab56d54a6fa3b5e9f41	refused/unsupported		fail	fail	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: ENABLED in Init
-623a61998934bd119bf22cd2e5d2f8bbdcf0eb4f7134ac98d0ef42464662d4ea	agree		fail	counterexample	fail	75	75	-	-	same code
+623a61998934bd119bf22cd2e5d2f8bbdcf0eb4f7134ac98d0ef42464662d4ea	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 624cee1b5e4484ec586b00c1ea7d1f1bf5326bf1bb6c59b40f40f25e93a7496b	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 6251c7615bf16d2b6799d43c2f9a95a99ed46a37f5cc04352737f4276281e6b6	agree		pass	pass	pass	-	-	8	8	same states
 6260502bddac5c5d6f3ec2e7ab0aa22b444a7a37b1c30dfdf28106c98fe3e6cc	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-626210921ddcc9be23b3293bb7191399f49696a9b2be61eedd4be3b7a754ea0c	agree		fail	counterexample	fail	75	75	-	-	same code
+626210921ddcc9be23b3293bb7191399f49696a9b2be61eedd4be3b7a754ea0c	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 626397008e06a70b5293fc79861bbbc94ef3cdbef447550bb28962235c05b073	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 6278c9054d251888d62742ebdaa87a6d3c4aed8c784604696283bbfd34d09035	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: [field0 |-> <<[field1 |-> "value1_OF_MODEL", field2 |-> "1"], [field1 |-> "value2_OF_MODEL", field2 |-> "2"], [field1 |-> "value3_OF_MODEL", field2 |-> "3"]>>, field3 
 62843441dcd17cc85a53b955e1942b898842f1573714a109fa04c77177336876	disagree	tlc_rejects_false_property	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)
@@ -1799,13 +1799,13 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 65e5ff86fdd747e978553b9db757efcf461a532ed95be168b6046341de9334e2	unchecked		-	-	-	-	-	-	-	
 66087184d05b160583752f33c5db113a2d1c03973b51685b45cc3da4ae180d09	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 66116d7521899e5081feba13cbae6f47b687caa14703fdf69b9bbcfa1ea72c83	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Init raises a check that may fail: false
-661f221567f2ad1c3ba77d797c41854b31e2c5e6b7b8dbf9013405bd3d5ad787	agree		fail	counterexample	fail	75	75	-	-	same code
+661f221567f2ad1c3ba77d797c41854b31e2c5e6b7b8dbf9013405bd3d5ad787	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 661f4619582c3fd4e87cf333248d169e00e891721a463b1ddf147fbd51b78fbb	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 66233e79daeefc2300ed39eeda9644e42c93b8c7697f4592e8480b6fad2d692a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 66407f551b3853573b90f400e6fb1a6f4e02a1556db749e0d1db3b91afc820ad	agree		pass	pass	pass	-	-	6	6	same states
 6651f1e993ace2110fc0b5d77e02dddd0f373783ce0523f5d4a4750173df67be	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: unsupported operator SubSeq on [C(Tup([Set([Str("value1_OF_MODEL")]), Set([Str("value2_OF_MODEL")])])), I("v8"), I("v10")]
 666468f73c874b706a5c35261772150f7ae1ddb375c43b0c6879050ddb2c7808	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-6673aaedad03e0f66c4188f79765bf01185d0f6a34d544e5ab428ed537b76f83	agree		fail	counterexample	fail	75	75	-	-	same code
+6673aaedad03e0f66c4188f79765bf01185d0f6a34d544e5ab428ed537b76f83	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 667ec1facf1d13bfb2f28bf0b708b7b52c7f0e81dcc953fc19aa992a59c00a4c	refused/unsupported		fail	fail	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 668310c421ee3e3ba385664616d1a8b9b2bf8e5b29e6c65dd595dc47a7eaf4ec	encoding_unconfirmed		fail	pass	crashed	75	-	-	-	
 669bbb1a3be068449cee63946623b21048e4f825ee05fdb9b0918d84537ad2c6	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: FALSE not in the domain of (TRUE :> <<[field1 |-> 1, field2 |-> <<"value1_OF_MODEL">>]>>)
@@ -1829,7 +1829,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 674e413739753e7ee4fa5b2ca2d49b1f7c5c82414eb6611c97cec85f5c9aca43	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 675dbf6931d69dd588ca340b3a7f4094f6d657ebed3888bc88afddb0b025f0d2	refused/unsupported		pass	fail	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 6769cc1d305b7c49564bdc57f88ba3193b19e79d97a378df266ce9418eae645f	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-676a6698f4d1174a72a3b9c280acfe3155d62a6871e1a8d6346b6283ebfff08c	agree		fail	counterexample	fail	75	75	-	-	same code
+676a6698f4d1174a72a3b9c280acfe3155d62a6871e1a8d6346b6283ebfff08c	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 6773929a4c79124874d5f92b7d284f41b450b61b02e8ea4c6c108f23b4cd4401	unchecked		-	-	-	-	-	-	-	
 678a5ee5e0b39ea71070e1ad9ec9aa8ba6ba4c166fba637838bb1fb600fd4be4	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 678c6e203b4d90f786e32dd08fa6bf988dce95e72f932dce7ecc59d50122d7c5	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: FALSE not in the domain of (TRUE :> 1)
@@ -1888,10 +1888,10 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 6ab3a663d323a1547b4177b5e3dc1b412cb915a635f0d99b48fd686a9ac23bed	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: [field1 |-> <<[field2 |-> "", field3 |-> ""], [field4 |-> "default_OF_MODEL", field5 |-> "", field6 |-> 1, field7 |
 6abb889a8a5f7e31ca0b5685ca882c753de0533c7fe61b5e8d99b20df7dcb04c	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 6acb734b0efe6c11bae6786f006e6d8dca69ca66259b958e49d9336d939dde3d	refused/unsupported		fail	fail	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-6ad7cbdcfc7d81c2e49ea62970b458e991363d38303ab51a064c71a7ad5fa1da	agree		fail	counterexample	fail	75	75	-	-	same code
+6ad7cbdcfc7d81c2e49ea62970b458e991363d38303ab51a064c71a7ad5fa1da	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 6ad9dfb76c46567b1f6ce95445cff45d66ca56b1d8ca7cb11a4b344e36fc5235	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 6ae28478ff941dce6247ee2a25d711e615c9a8ff9cfd26359c963f2cc5e74590	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-6ae3a2960a4c37268fb8ade6468ae97ab14cafe08b97f10d8f8f5c5b3bd48278	agree		fail	pass	fail	75	75	-	-	same code
+6ae3a2960a4c37268fb8ade6468ae97ab14cafe08b97f10d8f8f5c5b3bd48278	agree		fail	pass	fail	75	75	-	-	same failure_class
 6ae448ff984a296f93f53857f3c4f7e1d58a123b20a5537bf63c2f2349af9285	agree		pass	pass	pass	-	-	6	6	same states
 6b034c6089b201daf9ca55326cd208319322708716bf4a41a0835ac910ca8897	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 6b12772d53f41a260688cd87312bed90cb0942fbafd4ccc8880adeac431e891b	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: (<<TRUE, FALSE>> :> <<<<TRUE>>, <<FALSE>>>> @@ <<TRUE, TRUE>> :> <<<<TRUE>>, <<FALSE>>>>) not in the domain of ((<<
@@ -1940,7 +1940,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 6e06dca01a327bcfee7e41176a89acee9b6849f2964570d0ac2c2e36b4b75b72	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: Head of <<>>
 6e14286f2f52ad8363a62ca5d7a69ab89b49fd045ecd3e7ef76ab1c2351adf7b	refused/unsupported		fail	pass	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 6e1b87ca3a5bb51e320f23827437c090610d42302fda51b4788a4462592b7ed0	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-6e1cfbd2a75c43cae81c2498f20b96020cf8ee05e855c87134bc0e9b3966bc5a	agree		fail	counterexample	fail	75	75	-	-	same code
+6e1cfbd2a75c43cae81c2498f20b96020cf8ee05e855c87134bc0e9b3966bc5a	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 6e1e9029c4581591aac28af585d03420318d6a2ad54f6e1e921e59dc6f59bd3b	unchecked		-	-	-	-	-	-	-	
 6e2266c285db33e2a9c6920493a06a7dc3b4879b1260fd1862a0b6420581d2b3	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: {<<<<"value1_OF_MODEL">>>>, <<<<"value2_OF_MODEL">>>>} not in the domain of ({<<<<"value1_OF_MODEL">>>>} :> <<{[fie
 6e291a63595d04000e4e61f5daba56e96038f41a8a5ff6f6cc3485e33a5fb058	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -2027,7 +2027,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 7364561e8e6c62dc9021a6acd28da24ef3a1d93560ec2f2df36ffb0a5a06a5d1	refused/unsupported		fail	crashed	crashed	75	-	-	-	invariant Inv: temporal operator inside an action
 736b40af9614c7499d3185c92c6fefd307884893ce1ef41bc0f82c2c1e296a37	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 7379b6b21d890a435e93b9a1deb4fd264912028740ea59aed29ffee6d24443a2	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
-7388ec007ba993b10f752449bbe9893aecf4c632ba0db8a5e95edf2fac85dc94	agree		fail	counterexample	fail	75	75	-	-	same code
+7388ec007ba993b10f752449bbe9893aecf4c632ba0db8a5e95edf2fac85dc94	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 73a222f4bf2c25fa0ca1eb694ac2191188976e3cd90683904e4b1869e9d4875b	agree		pass	pass	pass	-	-	6	6	same states
 73a814d393e746033c96f10b629c5983421e3f058bbfd196b6dfa9b57bb2880a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
 73b2b6079f64fad6fc3a804a641c9a80bef50e45d431d571ed923359aba14032	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
@@ -2075,7 +2075,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 763def4392bef3b614e378e06203a603d30432e64a5427ada2f31978ef252a20	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 764e5295cff1012d9917bbaf82ef7848be132405d3a376cb8bb68bd1c1494e29	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 766f6ec6197b2b367effbc143a131fd0036bc04be4fccfa1117a0f8f3be7a655	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-768893fdd467b91157fe9a4c530573775bb6d335785f136cd91eef798a2d158d	agree		fail	counterexample	fail	75	75	-	-	same code
+768893fdd467b91157fe9a4c530573775bb6d335785f136cd91eef798a2d158d	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 769102ea6fd923802b6f0580f82fdef10e0783a75e1673fceeac4e8bf800f280	agree		pass	pass	pass	-	-	6	6	same states
 769f29c36449ab51a97f1b3baf01004ea84d451ed5cfe27f8b81c30993b451bd	agree		pass	pass	pass	-	-	6	6	same states
 76adb7bdd03dd96d17ee97c782409cdf1902d6a4c0ce1dde10154d434d39ee92	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -2131,9 +2131,9 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 7998ca62efd371996604b6eff3ecba436632a065ac0d5b188464e528a645a1ba	refused/unsupported		crashed	crashed	crashed	-	-	-	-	Head of <<>>
 79a10d064960fccc0763c4b90e7a57f671064f402d7266775cbfcbf359c0133b	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 79b821e8d7e695eb6eb37fa9eef03f297fea2b819b6a72e63aed0c213bbd47fb	unchecked		-	-	-	-	-	-	-	
-79f889a1efd873f7900b5ec874fe0515bbb89c7f640d2b3896d59f51a2ad0365	agree		fail	fail	fail	75	75	-	-	same code
+79f889a1efd873f7900b5ec874fe0515bbb89c7f640d2b3896d59f51a2ad0365	agree		fail	fail	fail	75	75	-	-	same failure_class
 79fe4ab46e8b0ab472bd1df9cc7dbf72b1792cc0ab6f1c8e98164a51e2287b3a	agree		pass	pass	pass	-	-	6	6	same states
-7a0dd445543a3e28b262a6ade77dfe51e22f107112170331b3c616f3f9783177	agree		fail	counterexample	fail	75	75	-	-	same code
+7a0dd445543a3e28b262a6ade77dfe51e22f107112170331b3c616f3f9783177	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 7a0e021282481f7ef64ea1872646ba9f50d66e41c54587b49ce86e5ed0aeb87f	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 7a131096770d43d9245e4def4dc855cf649aa8416834d4afe17ff60c632ff243	refused/unsupported		fail	counterexample	crashed	75	-	-	-	unsupported operator SubSeq on [Fun([(Int(1), Set(Univ { list: [Rec([("field0", Str("value1_OF_MODEL"))]), Rec([("field0", Str("value2_OF_MODEL"))])], idx: {Rec([("field0", Str("value1_OF_MODEL"))]): 
 7a14c34e9966d69771306445e203825710d98380f5942b42397cc3db0129c75e	refused/unsupported		fail	crashed	crashed	75	-	-	-	FuzzInput.tla: line 1101 col 39: expected `)` (at Op("'"))
@@ -2194,7 +2194,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 7d12c6bba7e0dd66231c5f787aff10f5fd1674ddb40574577243e42e37f9e571	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 1
 7d17a4a227377e096f33c356ded38d7c4fece1715313a336882a6141b204c878	agree		pass	pass	pass	-	-	6	6	same states
 7d1e3d0932736ed5f94b97392a0028bd5da18623f87a725265484abdbd168b13	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-7d375696d63d428fd9e789b8a1971e785c9ca00045980f5fe1cac208cdac4824	agree		fail	fail	fail	75	75	-	-	same code
+7d375696d63d428fd9e789b8a1971e785c9ca00045980f5fe1cac208cdac4824	agree		fail	fail	fail	75	75	-	-	same failure_class
 7d3c7e5ae8a9f661837593281a293ae3e802eae2990398483ee0e61bc41f6092	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 7d77c9ccc9eef0877f23fcf62d0da40948118fbe86891206f749d5ffca846c52	refused/unsupported		fail	counterexample	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 7d86631d18c19c787118ecb4fb3f59a320317d673f256300b9fcf4e5fc6d424d	refused/unsupported		counterexample	fail	crashed	-	-	-	-	invariant Inv: temporal operator inside an action
@@ -2222,7 +2222,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 7e831a05297460ae396303eb01567138470baa2dd88dfd900cc3596429ae2d81	unchecked		-	-	-	-	-	-	-	
 7e93b70696b2e8669fc76744dc2e3ec59d7a9258485976e225f8f1dec9fe5821	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 7ea134483d229af32bf9d99389d74f0ffd2a326a86b312a8ed13bcf48e362228	refused/unsupported		fail	crashed	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: integer overflow or division by zero in 3 ^ -20258
-7eaabdd619755ce56b052cc80b7249fe20bc826eb5f7ace40b15a219d1fd65f8	agree		fail	counterexample	fail	75	75	-	-	same code
+7eaabdd619755ce56b052cc80b7249fe20bc826eb5f7ace40b15a219d1fd65f8	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 7eb61478cd4f089360c79d4d833ceff37fdea325ef147778f5ac38e1f03c32ce	unchecked		-	-	-	-	-	-	-	
 7ebd3a22e4ae0ff862140abaf31ef84217ad8f7b6896197a728f56672e7b792c	disagree	encoding_stop	pass	pass	crashed	-	-	6	-	TLC pass but warpspec stopped on encoding_overflow
 7ec6175181e757497b680f8bca6682556b2b0e48cccc9a456f92f43a1b209449	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -2402,7 +2402,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 8a39885638e7513cf2d0bd35c1522584f20ca1a142050e908e09a1fb4f585bbe	refused/unsupported		fail	fail	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 8a3b1a67022018560f051688440c260c0cad0ef7f0ec30207bc05fddf458e5f9	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 8a5873971e0f21acdced795b3170e5c0016d2977b118f5e8bba9dad4481a6298	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-8a62b80b13a94d51112d5199f9917cfbbafa26928bdebc284938f4b8a32b90f9	agree		fail	counterexample	fail	75	75	-	-	same code
+8a62b80b13a94d51112d5199f9917cfbbafa26928bdebc284938f4b8a32b90f9	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 8a64b7a261d1056ed996eeb514fdc40cf092af81301736cd7fb4a6c49a53478e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 8a74f101937ce18447aff492c6d5f74b57cbea6b427f71b82ec2af44a0a301d5	agree		counterexample	crashed	counterexample	-	-	-	-	same category
 8a782f3fe1d1d96b5283b6ef8d1d63559164c93c00c67559e9bd1aa57e133ccf	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
@@ -2454,11 +2454,11 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 8d2238f8549abdfd9c95d70baf4f59fe360bf1b95bc1310ef8a9375ae67ebfc1	refused/unsupported		fail	crashed	crashed	75	-	-	-	evaluation error: [field7 |-> ""] not in the domain of ([field7 |-> "1"] :> (("1" :> [field5 |-> "value1_OF_MODEL", field6 |-> ("1" :> "1")]) :> ("value1_OF_MODEL" :> (TRUE :> "")) @@ ("2" :> [field5 
 8d3a8872b7a1e5e33a3d213b182511c97a42b1220ee368c2b67c5ecf1be4b9a2	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "default_OF_MODEL" not in the domain of ("value2_OF_MODEL" :> {2})
 8d40f2f0a83a274f7560cc693991dbdb24531985e90caa11836611c23e48c398	refused/unsupported		fail	crashed	crashed	75	-	-	-	evaluation error: <<"">> not in the domain of (<<"1">> :> {1, 2, 3} @@ <<"2">> :> {1, 2, 3} @@ <<"3">> :> {1, 2, 3})
-8d57bc668aa6d6aaf4a96e0c70d0ba10e83d4a0b750a08fe4db7bec3688f0b21	agree		fail	counterexample	fail	75	75	-	-	same code
+8d57bc668aa6d6aaf4a96e0c70d0ba10e83d4a0b750a08fe4db7bec3688f0b21	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 8d5e9d102ec54e51a14375c7644db057f4fe91ce180b9ecc074fbf8366105c37	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 8d84ad2df9ee558d5999e41d96803fd01fc092d96e341e8f83e327940ce3afc7	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: ENABLED in Init
 8da2d8f9abdd1797c742f59199afe1fa46ceec025ca9db86c880f00a3fa44cec	agree		pass	fail	pass	-	-	6	6	same states
-8da3d1a5a239b87ff8672dd47b3c025350ca896190661f26d935bc9e82b95eb2	agree		fail	pass	fail	75	75	-	-	same code
+8da3d1a5a239b87ff8672dd47b3c025350ca896190661f26d935bc9e82b95eb2	agree		fail	pass	fail	75	75	-	-	same failure_class
 8dc61f8c47a3ca40784afab9f4e3d6c8a14f78492c7da3ae09685693ca7f1c60	tlc_inconclusive		crashed	fail	counterexample	-	-	-	-	
 8dd76ded519a2eaccdb959f834da1e39fbfae0de9e7b0a51dd6da2475d1d4c36	refused/unsupported		fail	counterexample	crashed	150	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: initial functions differ in domain
 8ddadcc3631d83632a567a49543ae45992a33eceec20f6eca49eab21db7d6a04	agree		pass	pass	pass	-	-	11	11	same states
@@ -2472,7 +2472,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 8e4884132a960f07e9928ecb7855464549f18fb0e6fc8c4c7959bbf3088caf74	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 8e5112f28035539dbd241ac686deb038af5d53059228547e3e2f4252990b1401	refused/unsupported		fail	pass	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 8e5ad32295cf5a50dc17c40b572dad74564050c63b4e43508fa8ccdac1d9a7a0	refused/unsupported		fail	crashed	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
-8e5ff4800c7a9e57bc471624111e7e05ed23120933d4f5cc3465e1849145f78a	agree		fail	counterexample	fail	75	75	-	-	same code
+8e5ff4800c7a9e57bc471624111e7e05ed23120933d4f5cc3465e1849145f78a	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 8e91dd5dc6b574d5d124a1fe691ce1c74c8ec0e60e8f344dcc89b1030224f8ea	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 8e9b83746b693e81411732be57d8b8e91ffb8cd24ff8cbbbf047da12fb3816e2	refused/unsupported		fail	fail	crashed	75	-	-	-	evaluation error: <<<<{"1"}, (TRUE :> "value1_OF_MODEL")>>, <<{"2"}, (FALSE :> "value2_OF_MODEL")>>, <<{"3"}, (TRUE :> "value3_OF_MODEL")>>>> not in the domain of (<<<<{"1"}, (TRUE :> "value1_OF_MODEL
 8e9dd99a27005a673d00f968082091a5357ce4a37b128042b22ae57d9179c623	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
@@ -2496,7 +2496,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 9027c93a175b30b3de9559b4a96276cb48c9bb187ca9e1efd89c7b350fabab13	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 903399a32cad5d948e05e93a346f6859bb1f14e27cf57fa48c1b6a4eb6d9be52	unchecked		-	-	-	-	-	-	-	
 904b5b863115614d2f661d3722afaa2f26ecbd88cd15a1c5ed322cf9ad639e44	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-9052e1e279ace5f2147d6594d9e4bbc631b931784135305797cfc2fcd99d913a	agree		fail	counterexample	fail	75	75	-	-	same code
+9052e1e279ace5f2147d6594d9e4bbc631b931784135305797cfc2fcd99d913a	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 905c52f8239c8037267bc9d5ba4a82730101fb7c060a79265cf5bde584e86c27	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 9063be1b4980e011fda5023091b5aee48865f714292462b39fe8c9c082961de0	refused/unsupported		fail	crashed	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 1
 9078a344dbd0dbc18edd4ae4b25152bd6d8dafb4ac3c1a63de01fa8a522d7c9b	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -2512,7 +2512,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 911345cb3cda85875485a60016dacffa0d6ddf628a5db81935e5eb6dbdd683d3	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 911f44a06b6f6c8c4cf491bfefb98abfae8a60a72d5c6a9050bc7f74362e199f	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 9121f3d2ffff44fd5198dacd2cd54cc9527630cc11eb111230ed81faef4ef3e6	refused/unsupported		fail	pass	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: initial functions differ in domain
-9125b78dfc665ca51dabc83b7de0fb1da4ebe1a52a916018c7effc26f26be602	agree		fail	counterexample	fail	75	75	-	-	same code
+9125b78dfc665ca51dabc83b7de0fb1da4ebe1a52a916018c7effc26f26be602	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 9140ba1efa4f9ee6d8346f43e39e3ec2a7127c62589181e7857db401f49ccbb8	agree		pass	pass	pass	-	-	8	8	same states
 91645d2fb112915e376048650798ae9424d02708b8c6a86086e417f4fa4d3714	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 916b67eb70877946ca34094c0cc0c1c758d4e00804a3982fec7eb17044e0949e	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
@@ -2544,7 +2544,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 932462471a12ae73268a5630d53082237d7ba63329921ca707ced13478e0dc0b	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 93381a908c17840a266e07353300a21ae0716f58e971a9dfaf270aea2a9cef04	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	function set over a runtime domain with many values
 9350bee610651c77a73f6f3be7f5829412b37318893df3558e51ab84bdc60e8f	unchecked		-	-	-	-	-	-	-	
-935726907cd5452093bd1e985d6a6955973d0b127d08f10ec48cdc0745d5d596	agree		fail	counterexample	fail	75	75	-	-	same code
+935726907cd5452093bd1e985d6a6955973d0b127d08f10ec48cdc0745d5d596	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 9363daf2f2fbb6cf11066334487de4be9cc824840c13cf7e1e6b108fdda0efce	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<{TRUE}, {FALSE}>> not in the domain of (<<{FALSE}>> :> {<<<<"value1_OF_MODEL">>>>, <<<<"value2_OF_MODEL">>>>} @@ 
 93749302da1f6fc8282f381715a956d5270fdf50c94ce3f89048350a69ccc48d	refused/unsupported		fail	fail	crashed	150	-	-	-	CHOOSE with no element that can satisfy it
 938105aac6ac2f0bea00626d14921ebac2739d8a7aa7310e4783bab8a303e30b	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<<<TRUE>>, (2 :> FALSE), (3 :> TRUE)>> not in the domain of (<<<<TRUE>>>> :> [field3 |-> 1] @@ <<(2 :> FALSE)>> :>
@@ -2627,7 +2627,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 978b243f152edad527877a5c3046fd98e13c27c6e21974d0a548d7ee40faf83c	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0.field0: initial functions differ in domain
 978eee591ae8543df5991417dda74fb1ea62e90d0aa547e0f75593a697359c64	refused/unsupported		fail	crashed	crashed	75	-	-	-	invariant Inv: evaluation error: {"1", "2", "3"} not in the domain of ({"1"} :> {1, 2, 3} @@ {"2"} :> {1, 2, 3} @@ {"3"} :> {1, 2, 3})
 9797c8724f3b762c33e682a5407c9cbdb06f6c7c91d21e287f2a4945479cb403	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-979d1ee0c54c9572af470be701c99bcb1f6b72bf406c9b4cf97193954d833223	agree		fail	counterexample	fail	75	75	-	-	same code
+979d1ee0c54c9572af470be701c99bcb1f6b72bf406c9b4cf97193954d833223	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 979f193c1e307b36a53404f06a3cc94516566d73d4cc12631c273cae2b5795f9	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: FALSE not in the domain of (TRUE :> {TRUE})
 97a5f4b07b00201ca2bfdc516d1f65c39fec6c8ca3428683c939d4954fa72cca	agree		pass	pass	pass	-	-	7	7	same states
 97babb51c7769b0319db2b8790b1b4833d30939e8f1c202a49eacbc514f1d3ce	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var2 \in S` or `var2 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var2[_]: Init gives it values of different kinds
@@ -2638,8 +2638,8 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 980d59f75a1895e707e14f651710b5f17f74d003fc7d2562f1e4f806a5ec4724	disagree	encoding_stop	pass	fail	crashed	-	-	6	-	TLC pass but warpspec stopped on encoding_overflow
 9826dc8c2c425d450a90b5e99ba97c6dcd6abf1ac8faaac818c7e94546adfd4a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 9836c62fdab278f180b4e67d8c3f60868b7ee3e61566dbe667e35870045b502d	agree		pass	pass	pass	-	-	8	8	same states
-98419ae581878ebcb1af55ec332993808d8b7ee5d994920968d4b7ffb44255ee	agree		fail	counterexample	fail	75	75	-	-	same code
-98488fa8737200e249c3aaba56a0e7d02b1c9c71e149ebf6edc8b21d9922c8ff	agree		fail	counterexample	fail	75	75	-	-	same code
+98419ae581878ebcb1af55ec332993808d8b7ee5d994920968d4b7ffb44255ee	agree		fail	counterexample	fail	75	75	-	-	same failure_class
+98488fa8737200e249c3aaba56a0e7d02b1c9c71e149ebf6edc8b21d9922c8ff	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 985261eed61a91523599eca8ec6fbb8bdaf911b9ae6c3f7f9a05fb20daa96a23	agree		pass	pass	pass	-	-	6	6	same states
 985edfa70d5c466c8094b41a28a567748d0c7989c5d859e4ab51dce1b42f809b	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 9877d69bba273a32550515566845878cfc9931ea579bcfbff7f6bcab6d49a2d4	refused/unsupported		pass	fail	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
@@ -2667,7 +2667,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 996f7ba418fee3ed2dddf5c18a5f795c22fbc554e52b53c333b06138796e043c	refused/unsupported		fail	crashed	crashed	150	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: initial functions differ in domain
 99842be40c6107b08787a081a13efce414d2d0989d360626b705945d30fbe697	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 999d852c55e40cdc8299898a91b222b57a28c85cde1eea0153aff33d805f03a7	refused/unsupported		fail	fail	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
-99a554a4f9c9980c8b994cfe9ce769772e448a1b64d350d1c0de9c0fd5f224f6	agree		fail	counterexample	fail	75	75	-	-	same code
+99a554a4f9c9980c8b994cfe9ce769772e448a1b64d350d1c0de9c0fd5f224f6	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 99b107ec1cbde5000737c36dc09f8aef052685a8973827aba93d822d57a55ce2	unchecked		-	-	-	-	-	-	-	
 99b54431cfda465d5ae1e5f68ae8621d92b148c50e79ce5916cd38b8a056e885	agree		pass	pass	pass	-	-	6	6	same states
 99bd7a4d0b888bb835153abdde67a1e082f66a062316b561decc0613ceac571f	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -2682,7 +2682,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 9a8866938acbf050937cf6f67655ce94d6edbbf0e3b2798c4a80f6be1f6f1d01	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 9aa00e92431afe59f249c10bd13c14b8dc34e80b7ec5bec93c70521e4ef2ebe1	agree		pass	pass	pass	-	-	8	8	same states
 9ab740c5d5fa479574f47ee6ab298694bdf473df97db6d154d5dbfd65aa6164f	agree		pass	pass	pass	-	-	6	6	same states
-9ac573c4a46b3c57741cd02ba8447840a4454b984f0bd54221b408b7f6e1b5d5	agree		fail	pass	fail	75	75	-	-	same code
+9ac573c4a46b3c57741cd02ba8447840a4454b984f0bd54221b408b7f6e1b5d5	agree		fail	pass	fail	75	75	-	-	same failure_class
 9af63ee69a841d3762cbf69dd522dc7626244473d91a852faf820da4e153ac3c	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 9b0756272eca960781a45657a893cc85306ad0888cd4b908ebdb636bb633a2fc	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 9b15c639b238825eba72440937bead625281a61a525e78682db239dcd9d8204c	unchecked		-	-	-	-	-	-	-	
@@ -2732,7 +2732,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 9d504f669974f3092dd7ba7ed374cb6876c16a98a17db1c3f149e8a06361a78e	agree		pass	pass	pass	-	-	8	8	same states
 9d543acef947516d7624e6156e8e6c0901e93ef6cca884de4a54e293f09a244e	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 9d5c58d33fc24edd7de4d70e352fde0c2cb23602dbe9cc956502cc988884389c	refused/unsupported		fail	pass	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
-9d6d6bf67b809f420e79d5451ff995769e1f3ed4c39cdefe6785b2d579dacf8d	agree		fail	counterexample	fail	75	75	-	-	same code
+9d6d6bf67b809f420e79d5451ff995769e1f3ed4c39cdefe6785b2d579dacf8d	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 9d72ca1a92d62da5d32770d0870a787d8a8cf8af55a604beb9da64a28ab16301	refused/unsupported		crashed	crashed	crashed	-	-	-	-	no `var1 \in S` or `var1 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var1.field5[_]: Init gives it values of different kinds
 9d87ada69518985bad637d8bd0adc9de14239b14c7efefd8910d6b2db5f85daf	refused/unsupported		fail	crashed	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 9d8f0a4bdfeb915e6468f02fb0d6257ec1c85c45a7161846d0693fa1dedfb079	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: (<<{FALSE}>> :> <<<<TRUE, "1">>, <<FALSE, "2">>, <<TRUE, "3">>>> @@ <<{TRUE}>> :> <<<<TRUE, "1">>, <<FALSE, "2">>, 
@@ -2771,7 +2771,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 9ed4c224d0aaa4870eee94f647c717aba384d58f0a184641e1e35ff8fa5c408f	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: [field0 |-> "default_OF_MODEL", field1 |-> [field2 |-> "", field3 |-> ""]] not in the domain of ([field0 |-> "value
 9ed8ebf4b24224e7b0455fd3fb2c528de9e657eb016b647c2589c3eeef0735c1	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 9edc3b771e3a8416a4c28699987d4c6b5cb12914fbc78059b23381e9a1fcb4f5	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 2
-9ee125838e7590de6ea83da045abd991b63bb4918e45655429cc5328565d96b2	agree		fail	counterexample	fail	75	75	-	-	same code
+9ee125838e7590de6ea83da045abd991b63bb4918e45655429cc5328565d96b2	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 9ee8e3e045057fec0ca9cc3e1c1a3c24b365575c1b0336b35cf99fe5878ab9b1	disagree	tlc_rejects_false_property	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)
 9f0a7886c299e45f87f20b198e766dad6f7436a92291fdf01b82be6159411a29	encoding_unconfirmed		fail	counterexample	crashed	75	-	-	-	
 9f0d4bcca239a0e0b2085c6dfe0aa1607758c987aaa028519cbd4ca17728e7b9	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
@@ -2786,7 +2786,7 @@ hash	class	triage	tlc	apalache	warpspec	tlc_code	warpspec_code	tlc_distinct	warp
 9f745d568f287d5675400eeb26b30a16ba73ff87f0d2f4326598461d25c436cd	agree		pass	pass	pass	-	-	6	6	same states
 9f768b43dc10035c9f5362b22d1c8c181ab5a337d479fb098cdf8bb5f4796a05	refused/unsupported		fail	counterexample	crashed	75	-	-	-	CASE with no arm that can hold, and its last arm does not stage: CHOOSE with no element that can satisfy it
 9f8d2385f81f6012cde3c6be5fc4babb3c274988baf8552f84e67dd21227cd25	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-9fbb6d43cb2af49475fa46d71adba730c9936311292076f0eb395b0fd9752843	agree		fail	counterexample	fail	75	75	-	-	same code
+9fbb6d43cb2af49475fa46d71adba730c9936311292076f0eb395b0fd9752843	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 9fc85a3c69a1135ab1d9ce6bf28b75e39bdf9518c34927c4c928e842760b9f88	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 9fdcbe3a362a82cedd50c6da6d0882385994e20ce4b927121064bb39a70821b0	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 a003e309c7bb560b599a13407e726ef27eb3e4e80bd2e915c9a8536e385a558b	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
@@ -2807,7 +2807,7 @@ a0de6888397193ed36cefc189c2d9706653481370b1747765de13bd54fad2dff	agree		countere
 a0eb2bd44055f4492514f33a318a823edd129a99797f35ead0cb09feb49a30b8	agree		pass	pass	pass	-	-	8	8	same states
 a0f0e0779d0e14a960e7102a98f7d3c3e1d2aa61b7ec5cdb83d6b0034fe0dd06	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0.field0: initial functions differ in domain
 a0f313ca5a83682781c6c934ee5e06193f930cd0c4f1d967821417620938fdbb	refused/unsupported		fail	crashed	crashed	75	-	-	-	Init raises a check that may fail: false
-a0f6235b4727a71f81fe4787f78e8890718b9f9e136a6c79061824fbcc195c65	agree		fail	counterexample	fail	75	75	-	-	same code
+a0f6235b4727a71f81fe4787f78e8890718b9f9e136a6c79061824fbcc195c65	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 a102b52febf2104ded9656b13992e96964e9314696dbeecea76e40d615923758	refused/unsupported		fail	counterexample	crashed	75	-	-	-	evaluation error: <<<<[field6 |-> "value1_OF_MODEL", field7 |-> TRUE], [field6 |-> "value2_OF_MODEL", field7 |-> FALSE]>>, [field10 |-> "", field8 |-> "", field9 |-> {"value1_OF_MODEL", "value2_OF_MOD
 a1030c4f1ab85abdfe306c5358ce71340f605758a499924dc6429847533ce6fe	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: Init gives it values of different kinds
 a1087c1d70a0caaa1aa2d5b345011576ab9079704b900a5ae63949a239d89c73	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
@@ -2885,7 +2885,7 @@ a5159d51b9ee814174b6e50285187ef4213fd5c1bb8676267b78ad5daf9ec389	refused/unsuppo
 a51a063b2d6abe945c83ce286c90aee0fd3f18a5229fec9cff283df152a476d9	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 a53787ff3081d54526f97c560eb7df09c8f774668dbc5935a5f13f7ca229dd28	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 a53f971977aa7f2ce52f12d59f6c3cda8832223d01e1ba1c36db3d28707e7dc0	refused/unsupported		fail	crashed	crashed	75	-	-	-	invariant Inv: evaluation error: <<TRUE, FALSE>> not in the domain of (<<FALSE>> :> [field50 |-> <<"default_OF_MODEL", 1>>] @@ <<TRUE>> :> [field50 |-> <<"default_OF_MODEL", 1>>])
-a544d496597f9c91807dde26b69a907af4a06273a7a3e6b5488c4e523b5ca7c0	agree		fail	counterexample	fail	75	75	-	-	same code
+a544d496597f9c91807dde26b69a907af4a06273a7a3e6b5488c4e523b5ca7c0	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 a585d1d66b1543b2191985acae27112074d03545d190004d232059d7dd092f50	unchecked		-	-	-	-	-	-	-	
 a591bb456ba316df32a0ecdf5701089bb4cf90046b68f3932a77b87c8db79807	unchecked		-	-	-	-	-	-	-	
 a5a179c6a951554303427ca16a16421b42d04ab3cc058a3899e3c7fdf9baecc6	agree		pass	pass	pass	-	-	17	17	same states
@@ -2973,7 +2973,7 @@ a9b5bf30c40c8bdf5ca39a439366d825190b90892d8ec5dffb8ee1ba82745390	agree		countere
 a9b6f930d4c337be0314972b56534526c0840ddb9e0a031005bed2eb4ea1bf5e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 a9c03c24da3b0ac0310ace3c8b119019d5ebb4715b6cddfbe259345258b1af0e	agree		counterexample	crashed	counterexample	-	-	-	-	same category
 a9df34e0db94eb3403c33d65146294d2cfc9966a389ec3149d2808910c66d53a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-a9e240c23a191875854111e528b31f196a334a1e0f671191e0545f2e262f9fbd	agree		fail	counterexample	fail	75	75	-	-	same code
+a9e240c23a191875854111e528b31f196a334a1e0f671191e0545f2e262f9fbd	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 a9fec1e016a5699fdf381115bd8625b5718ddce474d8c7524e4cd0f9b7aa5c1d	agree		pass	pass	pass	-	-	3	3	same states
 aa1ad6c85077b5bb156b3af097cd15880691e9e2c7a5e251b13a9f600064e775	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 aa2702085e609c2a1a12348e2f3c672a7fd5b01db6b7a55e7f02a9ef53cd86a2	agree		pass	pass	pass	-	-	6	6	same states
@@ -2982,7 +2982,7 @@ aa2fc8a7700977e762f1c63e2a2d69af7ee331cf2a5e876c617beb9102c01720	agree		countere
 aa307410d3e02903624d8a7a5a58083ffd0ff363a517ebdbae819fd3ea99910c	agree		counterexample	fail	counterexample	-	-	-	-	same category
 aa37a3d0bae37b6e3a9feac95d45f5b47e89826ecd993257458b318bc67ea79a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Prop: initial predicate: DOMAIN of a non-function (--skip-liveness checks safety only)
 aa51e5eee4fd400727c1bc2f172c2cc3a72d3b167beae8e1c3a3310567d8085c	refused/unsupported		fail	pass	crashed	75	-	-	-	evaluation error: {"value1_OF_MODEL", "value2_OF_MODEL"} outside the domain
-aa6673a402302011e910ce9f56e2ab77160107556e9c119d17c9feb36fd076f9	agree		fail	counterexample	fail	75	75	-	-	same code
+aa6673a402302011e910ce9f56e2ab77160107556e9c119d17c9feb36fd076f9	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 aa75d592b323e932afe98516bf7e009c2801fca62b526e351ec495a0adb310a2	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 aa8aaa43073f506cd05d84f3da03a2f3592a9d267f63175a63359b60d8d31159	unchecked		-	-	-	-	-	-	-	
 aa8ac07c5f76ac7cd37acffde0ccfeb688bf362c01b4f3b24bc4e22c177cfc2f	agree		pass	pass	pass	-	-	6	6	same states
@@ -3042,7 +3042,7 @@ ad8383d9929e0c9edb5b4e867b32a9a17e31e35bc2ae182232dd88b2b3c982ae	refused/unsuppo
 ad841bb78e7717a485e7097694fc0336410326f4b98217115a83e0d3ef3fb47e	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 ad8ade2c1633673755114d299ba04b61b769bee06827d5f8357f6fad6517a604	unchecked		-	-	-	-	-	-	-	
 ad97c13c98cdcdc0ccc2beca8fd06152d41ed683eea9552323b8fbbe91b9ce8e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-adab5b0d5e00cead5581bfeed3e0a7dae3762223f00292ac0ac00e762efd0371	agree		fail	fail	fail	75	75	-	-	same code
+adab5b0d5e00cead5581bfeed3e0a7dae3762223f00292ac0ac00e762efd0371	agree		fail	fail	fail	75	75	-	-	same failure_class
 adb07f4f9e59e2f26697b87ea5261ae7a3b7ceb5e7c0fdfa337a221a5dc6e1d7	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 adb432021c09b5eb7a6cc23079db1f3222c96cd16423f15f2fa090645452dfae	refused/unsupported		counterexample	fail	crashed	-	-	-	-	CHOOSE with no element that can satisfy it
 adb54f25b9984e911b7e9362fcee90f2c1d9539b464850d6a4d4f0a192d49d00	disagree	encoding_stop	pass	pass	crashed	-	-	6	-	TLC pass but warpspec stopped on encoding_overflow
@@ -3054,7 +3054,7 @@ ae0126e96ac7db99f2fbcbfc7189f4087dc2f6773f7da953bee44250a487ffec	refused/unsuppo
 ae05c9ab8678fdb90c2f58e74d18235295e4b05c26be183808bbf679abf6b724	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 ae136022ff45e30ea03167c8c86962eb6d3ea2a58d660941b9a3ca9c49a5127c	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 ae164f89bb05bf62ab0baa84fcf36fdf4bbc88dbc52ec6ad7baeb889f4fe77e3	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-ae187e96db7ee40a9734b1a2c88da923103033b08cf05cd6aa23a5eb77e10728	agree		fail	counterexample	fail	75	75	-	-	same code
+ae187e96db7ee40a9734b1a2c88da923103033b08cf05cd6aa23a5eb77e10728	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 ae243746c1fb6f0a904eb3dcf4998278ed9108f817dd3c78b9963ac3631d4873	refused/unsupported		fail	fail	crashed	150	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 ae2aeadd136a81b129482c97a7250951c4152efc558eb0cda66550ba5b081daa	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 ae390b6d7575721f21a6bbeb3ff3cce9d77521e811565f1e0be12c12e0c1132f	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
@@ -3123,7 +3123,7 @@ b269ffcee6c60e5b671e9313479369d1028e505015cb8c6b06b206c588459afb	refused/unsuppo
 b26fe1449098fc8b6d4b260037610cc23ca2205d176c8e338c7b2fba02152da4	refused/unsupported		counterexample	fail	crashed	-	-	-	-	Prop: state predicate 0: evaluation error: <<<<[field27 |-> TRUE]>>, <<[field27 |-> FALSE]>>>> not in the domain of (<<<<[field27 |-> FALSE]>>>> :> <<"", {[field25 |-> <<<<1>>>>, field26 |-> "1"], [fi
 b272a763a3c14b7ac5dd53b81b6fdaacd5afe4158a1aaed38bf02f6e169b2e03	refused/unsupported		fail	fail	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
 b2756937205a9b2b9e4cd22df19201fbf0d154e3cec018b785af2311ed36fe95	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	Prop: initial predicate: evaluation error: {<<{FALSE}>>, <<{TRUE}>>} not in the domain of ({<<{FALSE}>>} :> FALSE @@ {<<{TRUE}>>} :> FALSE) (--skip-liveness checks safety only)
-b2b6e943af1c9880bdd9c43ff023aa1cb043a981b30b8251e27393b5c8699dc8	agree		fail	counterexample	fail	75	75	-	-	same code
+b2b6e943af1c9880bdd9c43ff023aa1cb043a981b30b8251e27393b5c8699dc8	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 b2cdf91ef1a5a248a2649d05dabe5f7302f514e5d3950bf353157c85d57997ea	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 b2cfb26a47b0c5d74fdbe42cabb9d9508c850ff0882b31ade74e54249c2c2a89	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 b2d031e136ff19c14712e2ba31883dc8239565d81c61cff6537745e2ba1d8f2a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3169,7 +3169,7 @@ b54077b4fbbfc5980164dd92b113d2a280d3fa9fe3bd2f3d029c84d5e60bbdea	refused/unsuppo
 b55e5407ee2559c85b2149990950fd77d62b97887ecd5027aa42f13fa1d6dc67	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Init raises a check that may fail: false
 b56757e66ba81dea80a4c423fcbe532987390841b15d33e67b73f9807cd6cef0	agree		pass	pass	pass	-	-	7	7	same states
 b5823ec94edb83bfe3937aae31875d7932602a916acbe7561e158dabf18e17c7	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: FALSE not in the domain of (TRUE :> <<[field85 |-> 1, field86 |-> <<<<1>>, <<"1">>>>]>>)
-b58c7e63bfd4ee60e25ae8ada9ea6889ec2b68ec90207083ff07ab71f776772d	agree		fail	counterexample	fail	75	75	-	-	same code
+b58c7e63bfd4ee60e25ae8ada9ea6889ec2b68ec90207083ff07ab71f776772d	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 b58e0455366d1c8153db763fa93bc4a727ba9e6fb3d4055e17869da33ca7a545	agree		pass	pass	pass	-	-	7	7	same states
 b5bb5fc1ac21e7218e51c6a46c6db334a278a5910cb887251a44b6ac480c196f	agree		pass	pass	pass	-	-	8	8	same states
 b5dbc05fc308d0e41e26cf612a8118edbed39ddc5a72b4fb6d83df65b527bfdd	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3181,7 +3181,7 @@ b608b09bd91800c43df49d341af817d86dd50fe4962a623ba8bccf8bceb0a4c5	unchecked		-	-	
 b63c70b616fe56549e4b9c1cc9c6df239e6ebf0e949a00f42831939d4396acd7	agree		pass	pass	pass	-	-	8	8	same states
 b64427806d67f39a14dd9b2eb26f094ce56ee5ecb823e86c6ea56afc3e00a54c	refused/unsupported		fail	fail	crashed	75	-	-	-	cannot enumerate the infinite set Nat
 b64f34cfb7a0b238d9d146726b030fe6e1e59d17e959f37562c60013c932ab66	agree		pass	pass	pass	-	-	6	6	same states
-b683df3139289cc462bd7b58ddd608bd0c9d9bde0f5423869ed7cd3b966f3273	agree		fail	counterexample	fail	75	75	-	-	same code
+b683df3139289cc462bd7b58ddd608bd0c9d9bde0f5423869ed7cd3b966f3273	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 b687f174f20d2fafdf8b1118aa726de7650109e276931980b823b348ecc1ce59	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 b6973685b39d7a08631321e25ad7d680b78e33870dfce7e9e3a1bce269ec80c3	unchecked		-	-	-	-	-	-	-	
 b69ccefc4115784d34ad18edbb13ab8c168aa5a9be3d19d271d6096d28d2b170	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	Head of <<>>
@@ -3191,7 +3191,7 @@ b6e56eb525a5511c87df97499c7b56a64d3bb754c160a0cf44dda469e416301b	agree		countere
 b6ecd18fb48ee7afe92198bf6950f689ab052657cf632b99e2b859f94276ceb6	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 b6f1528bf41cba2e3d541b935dc826a1326018e2b3808a6781dced03aae21dd3	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 b7346006067d187c585660ab6833778d71996117a4b9536aa7b8497a19ada765	unchecked		-	-	-	-	-	-	-	
-b7360b14b9b3146f68f8b97ec40d3dcd52bd745aad01be4b0285586610e7e2cd	agree		fail	pass	fail	75	75	-	-	same code
+b7360b14b9b3146f68f8b97ec40d3dcd52bd745aad01be4b0285586610e7e2cd	agree		fail	pass	fail	75	75	-	-	same failure_class
 b73be89ba1a2ae167c18d53663bb6a259d564e7f7cbe0ebff83ed233358d6e13	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: ((<<1>> :> "value1_OF_MODEL") :> 1 @@ (<<2>> :> "value2_OF_MODEL") :> 1 @@ (<<3>> :> "value3_OF_MODEL") :> 1) outside the domain
 b740f42738085e549ff6c72989ffbc53908d0b74d095c8ed11214863134b3c32	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 b74eb40773172a3901ab5581490aabba7d7fa54a51775ca1f941ea9710949491	refused/unsupported		fail	counterexample	crashed	75	-	-	-	integer operator ^ on runtime values
@@ -3215,7 +3215,7 @@ b849121f2d91592fb30fe5dbf150c939c5a6e7c3e1a13fa252f4d6fbb8b5caf1	agree		pass	pas
 b84a0733117e3af846543b5f7dce8aa4fd1f5936d5a85b950ddd96bccb0009cc	refused/unsupported		fail	pass	crashed	75	-	-	-	invariant Inv: evaluation error: (FALSE :> 1 @@ TRUE :> 1) outside the domain
 b85dd6eb6ef07fe79f8766309a06c315c4b6f3abac37315b06e09b0fc4035608	encoding_unconfirmed		fail	pass	crashed	75	-	-	-	
 b85e8b6adcf380ec41d8d8ad56ed5ff3a6660ec59b82e70730e43bd403bb580a	agree		counterexample	fail	counterexample	-	-	-	-	same category
-b862671b683d63e506f626d9143eeb7413aea80b104c12f76a2c2592bff2b6d8	agree		fail	counterexample	fail	75	75	-	-	same code
+b862671b683d63e506f626d9143eeb7413aea80b104c12f76a2c2592bff2b6d8	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 b8629a92dbaedac6df4b97e85f2c96650dc2d4c4d670973eae9c576f5c971579	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 b864a153c2a71f5a6067a6b03e9d641b41390df8ef7edc709c38afc4b2f2c19c	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 b88ca60182f3e74d383a30125987dba33977d31687749078806724f99744808d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3281,7 +3281,7 @@ bc8e98597c51e1277251a388aa1433ae4b5e66a4ca54b4bba1409c06c88cdc42	unchecked		-	-	
 bcb0d370e194c94a980b53bd4bcdf57f4cd11deb4fccebcdfde73345e89cf743	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var2 \in S` or `var2 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var2[_]: initial functions differ in domain
 bcb0fb71616709f082114bbd62886bdc8be921393e188b457ea3db82c0ade398	refused/unsupported		pass	fail	crashed	-	-	6	-	var0: no TypeOK type, and Init does not enumerate before a layout: ENABLED in Init
 bcb6db87acc9458380d06f68914a051eb60e20f24586a3b4f71d042cbaf570fd	unchecked		-	-	-	-	-	-	-	
-bcc348c15940eb722b695211d72d0009312eee01a7c81853c8f3ef8743a32039	agree		fail	counterexample	fail	75	75	-	-	same code
+bcc348c15940eb722b695211d72d0009312eee01a7c81853c8f3ef8743a32039	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 bcd8aab2484dfa649a54594562bb593d9cf674e0e68a4ffd24c15f408be74789	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 bcdd897a4afd3676c2dfd0e3a02e82f23f5b38373fa7bc8c2c7f3a0b1309721e	agree		pass	pass	pass	-	-	6	6	same states
 bce317f160eaa5a27eff182553f839c547635ff3b9499c6fee3eb7bce7941f75	refused/unsupported		fail	fail	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: initial functions differ in domain
@@ -3325,7 +3325,7 @@ bec0797e4bf921ddc53bc501e90c0e231bccb3006b78b36d2e0f74b3de1be319	refused/unsuppo
 bec167013d8d61a7c0d9f9ca93b57d72d1ba87b99428e68666260b16e995b4d6	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 bec3f5719af265c5da7d3efd3f2671fea9a7e98eacc6b1c30241ec0a38820a1d	agree		pass	pass	pass	-	-	6	6	same states
 bec7e30e0b26ca167410263732d730ac78ba57ccb2af1e6bb160a3bd43696c38	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: ((<<1>> :> "value1_OF_MODEL") :> 1 @@ (<<2>> :> "value2_OF_MODEL") :> 1 @@ (<<3>> :> "value3_OF_MODEL") :> 1) outside the domain
-becab11eb1a7bccd37c6caaabf0a89fffdfb39cc4ecc11ef2f36c239a9538905	agree		fail	crashed	fail	75	75	-	-	same code
+becab11eb1a7bccd37c6caaabf0a89fffdfb39cc4ecc11ef2f36c239a9538905	agree		fail	crashed	fail	75	75	-	-	same failure_class
 becda20cb9a2500b504883c0bdeee5ce5da068805037f8442258eb9223203606	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 bedb14cd0f2e0ef991bc8e66d26c6da21cfdff4475006c1f8e1a17d59d75ce43	agree		pass	pass	pass	-	-	8	8	same states
 bedd7e173f0c6bb6043d87934dd572cdc0e79a0395e4a584546c87a914b1528a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3334,7 +3334,7 @@ bee6822b336a941db2f692721d3b0b8b8856cace995e4c12bc5d11b4d7fb02e4	refused/unsuppo
 befa6bed6f39666a1d4968a66b74a9a5730b89fbfdfe5e5d3f1ebde60a69b2b5	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: initial functions differ in domain
 bf10ba7af439d2cde2389f6815afe4d6621a70720587363328ff90af1866e429	agree		pass	pass	pass	-	-	6	6	same states
 bf1ccccfbdd5050f7b77dc756903d8665e50591e08cb0b31c40e46f5307134da	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
-bf2524b42f020980cc1220d566c32ce7fbb9316c7b39a2c8db5b07c8a36ed41b	agree		fail	counterexample	fail	75	75	-	-	same code
+bf2524b42f020980cc1220d566c32ce7fbb9316c7b39a2c8db5b07c8a36ed41b	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 bf2a79d5d1004bf26d99d788afcc2b1f90edc606468a88378d1f5569860ffe5c	refused/unsupported		fail	pass	crashed	75	-	-	-	evaluation error: <<{FALSE, TRUE}, <<[field125 |-> FALSE, field126 |-> ""]>>, FALSE>> not in the domain of (<<{FALSE}, <<[field125 |-> FALSE, field126 |-> "2"]>>, FALSE>> :> [field122 |-> {<<FALSE>>, 
 bf3cec1376f98ec8eb779790653867825fc81b465ca149a00822022661336609	refused/unsupported		fail	fail	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "default_OF_MODEL" not in the domain of ("value1_OF_MODEL" :> [field0 |-> <<[field1 |-> 1]>>])
 bf578cd12aee22fcac86fd9b104a08738ac730d9d12cd68dccd827cbbc04bca6	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Head of <<>>
@@ -3349,7 +3349,7 @@ bfe8d5ab3e8f396577e2ad4257d43cd1af15df24f11132e2e3093872c05bfaf8	agree		countere
 bfffe00903495377688434b112330b88e6acea16a0fb2223a69ff7cf167efeb2	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 c0088f8caa0700d129643c1b673cb42c15397c327a0d4f092a568e9ea04a5e85	agree		pass	pass	pass	-	-	11	11	same states
 c023b41959d2bf0c81c21962d1409bd0dcefbce046add53f6732b62a28c17365	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-c031a1cac58391d56458cf259b3e6c8dc6d0a44e3dd1c9f67b6040f7572dd533	agree		fail	counterexample	fail	75	75	-	-	same code
+c031a1cac58391d56458cf259b3e6c8dc6d0a44e3dd1c9f67b6040f7572dd533	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 c038691956a4675943a7d75342bf988bf9c148596095eed2fc705be408353008	unchecked		-	-	-	-	-	-	-	
 c04203dc68abb2efc758880d124e7aadaca25de77aeb300e529308f20f1f01a9	refused/unsupported		fail	counterexample	crashed	150	-	-	-	temporal operator inside an action
 c046765003e1dd7f62f9bfb03b1348ed80cab252c4a1373f12664c86116dd284	agree		pass	pass	pass	-	-	8	8	same states
@@ -3364,7 +3364,7 @@ c08985eaa3f9024069814b04fc76d9885b2924d5943af2843198ce17992b243a	agree		countere
 c092c30d427397cffcb065140970c1404728a0972142dd159b6566f4fd8b7696	agree		pass	pass	pass	-	-	6	6	same states
 c0a7af190f0d6c8c3fc468ccdc2fb229ce9ec79830485e470c7eb5d9221a2e0f	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 c0aaadd150deaa36138bbe9b520ee5d61044dee55fef3e06a9453fb0d38dcc93	agree		pass	pass	pass	-	-	2	2	same states
-c0c20d28a708e6dbfe372ff43bb5fe0bf7043733db014277ea9ca75b1e042a63	agree		fail	counterexample	fail	75	75	-	-	same code
+c0c20d28a708e6dbfe372ff43bb5fe0bf7043733db014277ea9ca75b1e042a63	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 c0cc68af8231dd28fff7318080d2e179ff8b5eeaf8e18e595a6fbbb9eed0f345	unchecked		-	-	-	-	-	-	-	
 c0dbd758fc5fbd0b0ec24dff947af28f5536be953c0b986db5a5a027ea1a87f7	agree		pass	pass	pass	-	-	8	8	same states
 c0ee5e1c5d609a0756cf06a3c925e614feb74daefaf980572c973fd0160fca17	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: "default_OF_MODEL" not in the domain of ("value1_OF_MODEL" :> <<TRUE, FALSE>> @@ "value2_OF_MODEL" :> <<TRUE, FALSE>>)
@@ -3384,7 +3384,7 @@ c1744d3bcc6795bda5687b4620d413ea84ae4d9f3695c543377ae81d71ab8b75	agree		countere
 c19fea96ff1f9df01db3159edca5483928553319cba036d26ee7701b6b478824	agree		pass	pass	pass	-	-	6	6	same states
 c1acf92b1919e504cabc0b6d43af3dfacfef1d96afb848a1d874539635b893a1	refused/unsupported		counterexample	fail	crashed	-	-	-	-	CHOOSE with no element that can satisfy it
 c1ad8c39509df9f4e585400c7609ac431495797d9ac4cb2b562c6c20996e5165	refused/unsupported		fail	crashed	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<TRUE, FALSE>> not in the domain of (<<FALSE>> :> <<<<<<"1", "2", "3">>>>, "">> @@ <<TRUE>> :> <<<<<<"1", "2", "3"
-c1b86145ba804b0862273f3d9ee5a56ea6621d0f1008d53a2f52a5644226237a	agree		fail	pass	fail	75	75	-	-	same code
+c1b86145ba804b0862273f3d9ee5a56ea6621d0f1008d53a2f52a5644226237a	agree		fail	pass	fail	75	75	-	-	same failure_class
 c1bcdf575a7cc5d17a21dc1b860b7a3d3e918852a8aef8c991f75b5825bc9822	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 c1c303d8140f86f047e7c8826c1065f93f0d0edb44507c523ed950e4f0f65273	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 c1c4b71ed2cdab72d4ffe762387ac3c0e1ebaf4fc7fefe26f75f97190769e05e	unchecked		-	-	-	-	-	-	-	
@@ -3406,7 +3406,7 @@ c24efd8bfda9163148f5f7720f26d668ef26985b50534d36ad72f3e8ab8c5128	refused/unsuppo
 c24f5594c2925ca0b7ee59d53650d46fec1ced2264d99d7a65e980b7be0f0798	agree		pass	pass	pass	-	-	8	8	same states
 c26c15859da3fc1f6edf7d10604f7638692ede0d47b07bcf21ed0e50e7c20915	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Init raises a check that may fail: false
 c273aa45be6ca666427099c38ef258db26b8d53ea94f728ea732b04b661ecac1	refused/unsupported		counterexample	fail	crashed	-	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: initial functions differ in domain
-c27d91dedb7c99e6687b6993c51d38718581fb914b78282e2eb7c189b6c27a3f	agree		fail	counterexample	fail	75	75	-	-	same code
+c27d91dedb7c99e6687b6993c51d38718581fb914b78282e2eb7c189b6c27a3f	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 c27fb9c9eb0229319662821f4debb949cbccc5eafbc1204ee3551b7911792794	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 c29512d96ad77307a58936fed519e816d4c3f2b5cc80fc2244ff28964d8b5971	agree		pass	pass	pass	-	-	6	6	same states
 c2c0647f8ddfcac919a6c2b3cd387d5526cc2cabb23bc9ab984b9ba584467d0e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3418,7 +3418,7 @@ c38242e1c6e3c8921d65ce9c5219d1a5d6d4f4ae35dade70f334d713bee8872b	refused/unsuppo
 c38b7e5cbb0bbbfa53184534022576fb5228d486a5f20037e14b1e4ec3eea9da	agree		pass	pass	pass	-	-	8	8	same states
 c3963a5fa23052be6851f980bddbcc4e6d7c9ad10ad6c119337e2b9bebdf103f	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 c3ad938eab2b421956102b1d47eae71f414ee6d268182b549ef3091e9cecf3d5	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-c3b01a0472ca39d34fe6ded78675c27023bb4b95ea204426d2b4e281da85b43f	agree		fail	counterexample	fail	75	75	-	-	same code
+c3b01a0472ca39d34fe6ded78675c27023bb4b95ea204426d2b4e281da85b43f	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 c3be63c8afd7874c79c968b9fff877f53c45a6c8676831c39033ef75bc1cabda	agree		pass	pass	pass	-	-	6	6	same states
 c3d2fcaab549c106b26fe8a47168c2bea996620047c74dc840119551ae6cd043	encoding_unconfirmed		fail	counterexample	crashed	75	-	-	-	
 c3d86400ed60ed86b5ef1cc71900f0e23549965b95f2ba83aa70baf40f9c2b75	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: ENABLED in Init
@@ -3468,7 +3468,7 @@ c678c937f190e9f48f76c44b86f535c010a73655709c1908ed55b1a27fdca5fa	unchecked		-	-	
 c67e995ba3ac79567bc9ab5e1b414fe1a32e024459b22a87754b046abec601fe	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 c686bbf94234bedc81b428a9985675fcd63a04954ad6cfc1f9e897d6e4c5a15d	unchecked		-	-	-	-	-	-	-	
 c6883fa54e1e920b345c70870d8520aa95f2a3d1f6937035fab13d815b8363bd	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
-c68ce50afc343208da36b6089b50b94471085c7366e2a9ee3a372cf0c1fe2b06	agree		fail	counterexample	fail	75	75	-	-	same code
+c68ce50afc343208da36b6089b50b94471085c7366e2a9ee3a372cf0c1fe2b06	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 c6b56f6052c61fea59cda41813de8f80daba50587c756f67c7e96c316503d873	refused/unsupported		fail	crashed	crashed	75	-	-	-	FuzzInput.tla: line 3725 col 28: expected `)` (at Op("'"))
 c6b804965df3366f04b5b5f099c72d7c3921f13e35779bceb23f3b74fc45abb3	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 c6bfc4e89d42cc6f0219cbe409c13daba4b12493d108a68ca4ffbe2def8d3b72	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3483,7 +3483,7 @@ c70b071c472b41e9c760b4db086ef9517fdf9a72f343ae1524b66696f5f84823	refused/unsuppo
 c70d0460c4bc1fe6d2de5f3448072d48b223f881811289374e7510cacee12519	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 c725d2d35eed333c35265811f23eaeeea6d54762542f30cc806894c001231463	unchecked		-	-	-	-	-	-	-	
 c73a1cd9b83eafb9eacd3b63e5f2f871f2d93daa6b1260bd6288613fe7d0930b	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-c74a47ac3d74f22c3be8850c7d1ab8189a6404e6fd9ae664214233f18c2b61de	agree		fail	counterexample	fail	75	75	-	-	same code
+c74a47ac3d74f22c3be8850c7d1ab8189a6404e6fd9ae664214233f18c2b61de	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 c757a50fcebe27cd4e91fb664859756cd5015e95acdc456fcc1bd3347fdeb29f	refused/unsupported		fail	fail	crashed	75	-	-	-	invariant Inv: evaluation error: {"1", "2", "3"} not in the domain of ({"1"} :> (("value1_OF_MODEL" :> (<<"value1_OF_MODEL">> :> <<"1", TRUE, 1, "1", "value1_OF_MODEL">>)) :> "default_OF_MODEL" @@ ("v
 c78581aa92e9adfe61c24a9d9634fc70480c8069a8726cdaf9de32ce0499a2cc	unchecked		-	-	-	-	-	-	-	
 c7a7c8a9bf26e691d937546b7cd0cf31f5195f912211ec89ae31d0c2c4e13c77	tlc_inconclusive		crashed	counterexample	pass	-	-	-	6	
@@ -3496,13 +3496,13 @@ c7ecbdd420cfd71dad505e4512021099811933a842704c4dbadb2c3c0a7e45d4	disagree	verdic
 c7eecced7c844c89667054292909a6e77bde0fa24e16cd45185e5a6e7c5afaeb	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: ENABLED in Init
 c7eede7667b5c354a2f1bc1c36acd79dca8513a2bbf5bb3747154841c3b8fe74	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 c808219e8a83219625d0fc228437132900f2f378aaf1dfb2acd907d7a3733677	unchecked		-	-	-	-	-	-	-	
-c8094ff61d93acde47dd25e833b66344bc85ba5c08cffac06a70d633c6f0193b	agree		fail	counterexample	fail	75	75	-	-	same code
+c8094ff61d93acde47dd25e833b66344bc85ba5c08cffac06a70d633c6f0193b	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 c80f92b81a34dab670fa1f8da596bd6a25a631a3b487e083a7cb1204303e60e6	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 c829121776314e3c0a2a841f917aeba50c935e746d64ae37de0657b991263f3a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 c83207cb4a90a82781b45bd567f7d1ddfe976f17080dfcdf9587037dfe5b0b55	unchecked		-	-	-	-	-	-	-	
 c83b1abc4a79568860b597542d8fca2fa70008f0f98c81e2761c6bad2b4c1590	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 c83c534242fd797aaa9552907f935349251601ad4432bb6c0189cf4c4da1a1e2	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-c83f2ae7f6ae82f02d42b6069dceeff042d6eb9ea40b2b31164e2cf8be08c28d	agree		fail	pass	fail	75	75	-	-	same code
+c83f2ae7f6ae82f02d42b6069dceeff042d6eb9ea40b2b31164e2cf8be08c28d	agree		fail	pass	fail	75	75	-	-	same failure_class
 c8506cce719e49ba7c6875fdbff8c2d3e065b40743d355656b943cc315c35e79	refused/unsupported		fail	crashed	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: mixed initial values
 c857fbf669915e7752867e25de5226d16e6dd3017f0765eae7025fceeb8fe987	agree		counterexample	fail	counterexample	-	-	-	-	same category
 c863a3e9d98a4bbf5ec200814aae3176a80b4986f8ef4d046d65bc527fe3858a	unchecked		-	-	-	-	-	-	-	
@@ -3618,7 +3618,7 @@ ced364525283aa5ddaca636c914999dffe61237044bf21d525421193cb2c9d09	refused/unsuppo
 ced7f1732b7fac904d462889565c3df1a06a0564905d1763274b185b1982bf3b	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 cee0047676d9b72badacfb963ba5d2555c6fefca1f7531e05db817e2ceb0d96f	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 cf06968333f6be8b74ea88e8fb26d136efb72cce97312bbe240c29ef7dd7cc68	agree		pass	pass	pass	-	-	6	6	same states
-cf0a6064c3e9acfabf313d7907a3bcb2ca1b1e5776abab2e4404c36b0325eca0	agree		fail	counterexample	fail	75	75	-	-	same code
+cf0a6064c3e9acfabf313d7907a3bcb2ca1b1e5776abab2e4404c36b0325eca0	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 cf1f9b8af6dab082b63ced7ad25b73da9017d69e180cb2dcdc081649fba7c766	refused/unsupported		fail	pass	crashed	75	-	-	-	Init raises a check that may fail: false
 cf2965b5805d51be875fc38b2377c78b0986dabae9739a6a66d5c94e86c2667f	unchecked		-	-	-	-	-	-	-	
 cf2ea6613849c67a569dfa4bfad815978b027c7063cfe53ecc72bc98ba93e922	agree		pass	pass	pass	-	-	11	11	same states
@@ -3685,7 +3685,7 @@ d22734021721b2ba0f6cf03fc4ca7a3dec41e3584ca0b9024620f22da0129220	agree		countere
 d232a2b3690313150e872d821af95a9cf3192b5870c4f9b9858282461e7692a1	unchecked		-	-	-	-	-	-	-	
 d2371c1a0749ce79dc65aca4b63144998900afb9a3600fe709d46dd6a48ade8b	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 d23cc6a9d26977397a6d3938ee0deeb94b2a1e0f173851841d9915877f62de2c	agree		pass	pass	pass	-	-	16	16	same states
-d246bd528eda33e20342f6766d33cfeef9e98072fdaa2024c458ae5228ae74b2	agree		fail	counterexample	fail	75	75	-	-	same code
+d246bd528eda33e20342f6766d33cfeef9e98072fdaa2024c458ae5228ae74b2	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 d26002cc3dedd442065d76d73a54eb711697f9bd3d907836ff9b79a47bc0518a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> <<[field3 |-> ([field2 |-> <<<<"1">>>>] :> "1"), field4 |-> "1"]>>)
 d26e8742e8cf15ade705b281f8b0aa653e627bb18ec86b4baddbe4dbf05152a0	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 d27a85865a623e7ec8b0ad1edefb75a1841b0cf0ab20aa4eded9659c2da77230	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3759,7 +3759,7 @@ d5e0de209c0e37146fcca2cd92794525ef20cb2ae6268b8ec66bb986cfba5ec4	agree		countere
 d6033c70aad17e67e0aa2f689c30b32a25350ab87edda76f99dcc440bdf65a5b	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 d61ddde438c4212da889444dbeef0708b1a7647f5db0cd7939a4c79d2166addc	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 d62839d5bb87d898a849029ced5aaa9317b7d202b5cce944690e07cd3f44257e	refused/unsupported		crashed	crashed	crashed	-	-	-	-	Head of <<>>
-d633d838bb8755db9f973c9e2fb2bdb1fee036374e18c2da27dc7ac54c885d4c	agree		fail	pass	fail	75	75	-	-	same code
+d633d838bb8755db9f973c9e2fb2bdb1fee036374e18c2da27dc7ac54c885d4c	agree		fail	pass	fail	75	75	-	-	same failure_class
 d648d2d43e30a784e934774e42f3a865f7afed4434a56fa4c8ed24f561abaacb	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 d64f782496b0305135ef8c351aecc0cdeeb60a2eb8dc9a02998d9f74db47c3ee	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
 d6519b9d4180290f8c059141c9244210702691a26f5d213883606d0e8a6b1535	agree		pass	pass	pass	-	-	8	8	same states
@@ -3789,7 +3789,7 @@ d7d7d3012d8f417d91ebb76d54fa91c4863451d2a8344fd4ee42b67bd36d70d0	refused/unsuppo
 d7d85b3149c7b68cfa106fa2f0f8b2bb6d13ea2d392956096fd91597b47d8112	refused/unsupported		fail	counterexample	crashed	150	-	-	-	invariant Prop: evaluation error: "" not in the domain of ("1" :> FALSE @@ "2" :> FALSE @@ "3" :> FALSE)
 d7e90777f38f2bb5ee2eb24a3325fb4e7340046785425c3916148e9175516b9c	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 d7fa4aba8ba1f41d0fd956d313140ea13f1185fd0694d8d31d773e2f98fecbba	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-d82539b77fd74dc1eaec68968a5d2684cce6fcba6471339e2f2e3cbc56e3f60e	agree		fail	counterexample	fail	75	75	-	-	same code
+d82539b77fd74dc1eaec68968a5d2684cce6fcba6471339e2f2e3cbc56e3f60e	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 d829011c0e40461f5d56afee059da15a25efbf0f45d90e58f3efac7fe7f65d76	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 d83b17be6e44e56db5a53da87d8e7918db75aa9a95a248876a39b8f4b717e2e5	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 d8439d7eb721130f4ff81ae39c4b568f1dde1b005ca26e65cfd1b70d9e844166	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
@@ -3814,7 +3814,7 @@ d9190de9a5125746af7954cc03eff4fe8cf0c521282b024c74d68c0f0d2b8e02	disagree	encodi
 d91ef2d852d7b20778d5c7be26bea30a77c67f1953a736a86678391f4006e680	unchecked		-	-	-	-	-	-	-	
 d9409fc57268aa45679d124f6fe63009f6cfc1b44f02180a60436883afc43168	refused/unsupported		fail	counterexample	crashed	75	-	-	-	PROPERTY Prop: temporal formula outside the supported fragment: Bin(">", Case([(Let([Def { name: "LocalOp31", params: ["parameter26", "parameter27", "parameter28", "parameter29", "parameter30"], op_ar
 d95911f5a1a0b583406165b2bc90fa1041264be0feb436c3fda6595a8f0df81a	agree		counterexample	crashed	counterexample	-	-	-	-	same category
-d961f66101d14c44a9aa6a5115b1824eba00f5a42bc53c33585ad3b6fb52e0e4	agree		fail	counterexample	fail	75	75	-	-	same code
+d961f66101d14c44a9aa6a5115b1824eba00f5a42bc53c33585ad3b6fb52e0e4	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 d96bb48c85bcf71e8fdc97ba402173902e3d4e92a815604ad6284242798c06f1	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 d978014316709e6026ddc7958310c257fe61096912cf5f0885f44682b13fe91b	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
 d980db8ad51874813491a9876b6c6ed657d325ccfd6072fa1975ff33897ed7bc	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3831,7 +3831,7 @@ da21deba672232da71e682a4fa6c2d9adc6fd5eecd0d62579d88679c6f50f51e	agree		countere
 da267978da6b77a5d001bae89f3c19bd2b5eed0a526dfb490351dbacd71774a7	refused/unsupported		pass	fail	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 da4774fabd3377db47175595e06d147f7a33a522bf54e22e3526fcd8bb5b0d59	unchecked		-	-	-	-	-	-	-	
 da644e29e956b7f7f25877eef1b7b2552da0d786eb6148ee33284ea3e6d83a10	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
-daa9713c3d372fdcaa0a276939e8b1f150d11c6a9f648b1b5e9ac3141c02dc23	agree		fail	counterexample	fail	75	75	-	-	same code
+daa9713c3d372fdcaa0a276939e8b1f150d11c6a9f648b1b5e9ac3141c02dc23	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 dab0a9135eef0530839e58c4e89710bd1a57beacc5e7616cb09ab92b10b8fe99	refused/unsupported		fail	crashed	crashed	75	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
 dab1d8dc1c8aeceaa2b7ec5368a72685de3ecfe0eb548cec171cffe9f0b50977	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 dab490deb49df0b05f70f9d88ea03bcdd7330880a837bfda307f24531ef086ab	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -3901,7 +3901,7 @@ dda47c5320277c3a813037d102d666eeb6a3fefe8c7e11ee4d37873801bbf08e	agree		countere
 dda61defbab7998a6d2595cb39b58d6e322be6bc76550da927bcd72769cbd7f3	agree		counterexample	crashed	counterexample	-	-	-	-	same category
 ddb29c61c82370b53259441f42c605bae039c011b70e545c9c9de0cc651da809	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 ddc94ad860fb5332cb7b3a602caef3a45eab4e3aa2d8a871934dd96f00815e8a	unchecked		-	-	-	-	-	-	-	
-ddcbe768710b938a29904175c5ef7e08e08fb0b1b232671ea26c39623e9a42f6	agree		fail	counterexample	fail	75	75	-	-	same code
+ddcbe768710b938a29904175c5ef7e08e08fb0b1b232671ea26c39623e9a42f6	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 ddd6c75dbb1b4a42cd8ca27b66b4ceabd3bbe62b1929903310b67aae8a189017	refused/unsupported		fail	pass	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: initial functions differ in domain
 dde14b52b80e7bb5c18515b2b112d1d6c76ef5901f7b1235038dcaf82b3d5ddb	refused/unsupported		fail	crashed	crashed	75	-	-	-	invariant Inv: var0' read before it is assigned
 de13dbe858dd7e9ad6796ba59d976861f64d51089910a5e6bd9331b84b471780	agree		pass	pass	pass	-	-	6	6	same states
@@ -3920,7 +3920,7 @@ dede9183bc90f20b7f58c781adccd4bbecac997c2f157b28b32760c35e6b0a12	agree		countere
 def4c6f995f936014ce0f70685ed2175b58ffd52d669799a130a861ac8320dc1	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 df12dd90a9b76fdad29925fc8300de66a4fb61c012ab62528803fef2cb67b42e	unchecked		-	-	-	-	-	-	-	
 df30ed2f8958949ab22e6e2957df841bc9f92a43a34cb34c84991f8c4ebc0875	agree		counterexample	crashed	counterexample	-	-	-	-	same category
-df62a80030a949b555f276c3ac2fbf92449d9b1ba952fb5b09f641492dc7300a	agree		fail	pass	fail	75	75	-	-	same code
+df62a80030a949b555f276c3ac2fbf92449d9b1ba952fb5b09f641492dc7300a	agree		fail	pass	fail	75	75	-	-	same failure_class
 df779fcda879e51c53ce92a38ae8b03bb4a12b279ba0454cd1e93e15cf901e1a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 df82a7a29cd673df907d8068d4c2b2c58254f7122e422ce0c35d2e6533f6ed25	refused/unsupported		fail	crashed	crashed	150	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: Init gives it values of different kinds
 df8b363c5dcd345d9bedb6087ff30631256f253babccb6bcc1592daa7631682d	unchecked		-	-	-	-	-	-	-	
@@ -3946,7 +3946,7 @@ e06334dde95685a4360eb1a6ed1dc2407b66b14431513d8a37a568156aa85b4d	unchecked		-	-	
 e06bb098e14369de42ccbf12699e02d4cd63c2ffdbce1babb5e913abebb2d248	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 e07228ae7920d6c2e0e71de11b746b6c6dfab30351bd1cac49adda7866a80cd3	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: <<{[field3 |-> 1, field4 |-> "value1_OF_MODEL"], [field3 |-> 2, field4 |-> "value2_OF_MODEL"], [field3 |-> 3, field4 |-> "value3_OF_MODEL"]}>> not in the domain of (<<
 e076756c365073a73f9b4630194bb10c520a13f87c2f404adaa6437de8d93202	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-e07703ef37abef06d5733d783f3b162fc28212abc211a4798247b7cbdefdf433	agree		fail	counterexample	fail	75	75	-	-	same code
+e07703ef37abef06d5733d783f3b162fc28212abc211a4798247b7cbdefdf433	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e0861d7f2ccda6e2b226f94210751e938123d41c868c7fb0f5616d4cae216a60	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> 1)
 e0954c396db9c1def298edf351f3193d5eab5c2dc5558b75c5a97ed22f24cd87	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 e099107e4dddc633d6cc2aac31afe6f278f03deb7982f4420489e877763caf57	agree		pass	pass	pass	-	-	16	16	same states
@@ -3973,7 +3973,7 @@ e1e8ecf62ec6a69d5d69400a4a0b8ec72c44bd6f5726c849518dac2385bd98b7	disagree	encodi
 e1ee04945d9b70f4327833a4a7257adf363cc4a5edf8dd3032faf19a06665101	refused/unsupported		fail	fail	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 e1ff37d3e79d56ab57cc0cf4e4a309b191371c55b1ef46902945278e9456d052	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e2052b149083267d8249f12923f428faaf3a7683806492e470e7007eeb3e830f	refused/unsupported		crashed	counterexample	crashed	-	-	-	-	Init raises a check that may fail: false
-e206db23c73d02278bdc7d941869d50e2b365708a53b9a9150d0f571667ebf74	agree		fail	counterexample	fail	75	75	-	-	same code
+e206db23c73d02278bdc7d941869d50e2b365708a53b9a9150d0f571667ebf74	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e226946060e6c34e4af30f822b6f949c6ef69cbd5d8cdb4cec7632e846e0291a	unchecked		-	-	-	-	-	-	-	
 e22f1164bf99d24d37a2d03685f2ac36ae8ee4bdd39618a9ccb042fe69641b75	agree		pass	pass	pass	-	-	8	8	same states
 e240633aa321ba70bfc9c1502cdf93490b2ce9b723314caeafd4a1f6032f6b62	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: Head of <<>>
@@ -3991,11 +3991,11 @@ e2de422ac91c0ffeb3319140f364af95071aa535499b8b7dfbbbceb258cab721	agree		countere
 e3033235e25384b25f973928e29bb5e56fe9a2633e7b75ee0e8f8c98fc29ed66	refused/unsupported		fail	crashed	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 e30689b6c03a32037709a0c9077a0615df5bdf3eebc5a13c930bf2728bb835c5	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e3077981af2aac26288622cf09cf3781edd039d52e7f8d772a1ba09cca25f243	refused/unsupported		fail	counterexample	crashed	75	-	-	-	evaluation error: {FALSE, TRUE} not in the domain of ({FALSE} :> 1 @@ {TRUE} :> 1)
-e3110023e240ef2b614571c19cf2afc52d5e2f177638191a29bb0095f8a6cbf7	agree		fail	counterexample	fail	75	75	-	-	same code
+e3110023e240ef2b614571c19cf2afc52d5e2f177638191a29bb0095f8a6cbf7	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e31f3773ee2bc2342a67c42826f40d19222b153b8200498ff7278a43a4133616	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: {FALSE, TRUE} not in the domain of ({FALSE} :> {{({FALSE} :> <<"2">>)}, {({TRUE} :> <<"1">>)}, {({TRUE} :> <<"3">>)
 e329d35e3ee9a40214f02c42969950e82fe36863fad4a6ead0996bf4c0fecfc6	unchecked		-	-	-	-	-	-	-	
 e32a9d7ce9610c85d5ce008dbf6d481bba6cd28fa00fab8fd578784a6c423d8b	refused/unsupported		counterexample	fail	crashed	-	-	-	-	Prop: WF: <<A>>_v: CHOOSE with no element that can satisfy it (--skip-liveness checks safety only)
-e330207f4d41b035f45461d7592add332db39a06675a33c2f879f9c8156ebf0e	agree		fail	counterexample	fail	75	75	-	-	same code
+e330207f4d41b035f45461d7592add332db39a06675a33c2f879f9c8156ebf0e	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e33a94c2bfa4a92359c16a8bf3896eedaac2cd381f152b9081d5ea9117b7630e	disagree	tlc_rejects_false_invariant	fail	crashed	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 e349b9568d4b2fe8aad8c835069e6f1ea47d44c5b6dfc0700dab28e1e69fd6c4	agree		pass	pass	pass	-	-	7	7	same states
 e357bc757c5df9dd0d91386bb42f9ee8776c85cc61b7636ba461b0646b68aa81	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -4034,10 +4034,10 @@ e4f1ab3c552f5d0998178ae5b15be59364f63c30206c1e96b82bf59938709af0	agree		countere
 e4f7a089f45c931fca052ed44ae296160d2beefab99d4f54ae8de27ab18a302e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e4fd430774e3a708256282f6936ca4b6f6a6796a78428c9c076b889d3e7007c2	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var1 \in S` or `var1 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var1[_]: Init gives it values of different kinds
 e5110fe53d422ac21992546a3601be1ed11a11b0ab6497eb564db46a1f366cde	refused/unsupported		fail	pass	crashed	75	-	-	-	evaluation error: <<<<[field6 |-> "1", field7 |-> "1", field8 |-> TRUE], [field6 |-> "2", field7 |-> "2", field8 |-> FALSE], [field6 |-> "3", field7 |-> "3", field8 |-> TRUE]>>>> not in the domain of 
-e51d7aba8ecd378b7e0e5a78451b69d7c2587c1bd395052dcb720e76c0c77be3	agree		fail	counterexample	fail	75	75	-	-	same code
+e51d7aba8ecd378b7e0e5a78451b69d7c2587c1bd395052dcb720e76c0c77be3	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e5256f7a9fd40ad0f8d7ce983c4f08a75d7b1078d3a67d3056584d464b10cb32	agree		pass	pass	pass	-	-	7	7	same states
 e55a59aac13c4e383e3fdb3b56e03ff2e0a5e0fd23d03a31a2f3336c09e6b67c	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-e5658f3f695563d3c8a5dda15d8dbf1866c90584dd78223838729fac5dc79912	agree		fail	counterexample	fail	75	75	-	-	same code
+e5658f3f695563d3c8a5dda15d8dbf1866c90584dd78223838729fac5dc79912	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e56982dd21a9cb141a082e11f8b7e7d80fc27e9f1dec1973945313523a30f1a3	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 e5728506047e6b510c4612a4074c117cd52a00240cda18a52064f24de6d2b958	refused/unsupported		fail	counterexample	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0[_]: mixed initial values
 e592d79e4611c8d7f8c2cd6f66d986ce7f826d57b096651f2d374289ace26e84	refused/unsupported		crashed	fail	crashed	-	-	-	-	Head of <<>>
@@ -4053,19 +4053,19 @@ e5ee23f5fa20f7ce21b7201745805390ee4d420e7b0f62fdf2f8ac07986be164	refused/unsuppo
 e5f532f41507392692b4ec6f7f02ff7cf31d0f1d58a37e13b0b95b46daab75f0	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 e609b2bb415e8bbd0b0e1dc3c878accd7884ad088492358ed695c61fd9200887	unchecked		-	-	-	-	-	-	-	
 e613a010d68329362df601a7ea1c134db211b89a9e24a7101b8031d04ffd6266	agree		pass	pass	pass	-	-	6	6	same states
-e621d22c2b23ae05b8651d12c865d49f35139c086bc31488b7be17774b35119f	agree		fail	counterexample	fail	75	75	-	-	same code
+e621d22c2b23ae05b8651d12c865d49f35139c086bc31488b7be17774b35119f	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e624048fc49e66a170dfbbfeb5e7b2b1e0095f739ea8983950b97b1e035a48a3	agree		pass	pass	pass	-	-	11	11	same states
 e63e80c32bad798a59540881043bc30119bdb18ea5cb52c2a91b70b299e40d53	agree		pass	pass	pass	-	-	7	7	same states
 e688041570ee0cbd76b7edf3bf935d527d92344e99d5b7df8e841ab43d6f3a97	agree		pass	pass	pass	-	-	8	8	same states
 e68b53f8ea80d134c5c5ed06114389074dda5c7ac0b3150d971e185d973982a2	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-e6ca400eabbecac80cf0def199519bcce3fc1a344440ff23848725a87cd19d61	agree		fail	counterexample	fail	75	75	-	-	same code
+e6ca400eabbecac80cf0def199519bcce3fc1a344440ff23848725a87cd19d61	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e6d87f586f15adb86d7dd9159d79b89d4c8a7c2022b155e0140b3cd354603f45	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e6f711ac55dda57d6937395c7aebb77343f644730e50509fad60fc320e6cce1c	refused/unsupported		pass	pass	crashed	-	-	0	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
 e6f9fd9408b373d177943c582890b04561418b8ceb983d890603b610a261f1db	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e6fa3a93efe0d7ec5504a5267633efe61910b3e056ee00c7006e04e4c223e737	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e706558e6e9f23595343cf7ef74dc1d2f64d47bde8e2a03b3fccd8663ca8e1b9	unchecked		-	-	-	-	-	-	-	
 e722f8d12acc20e038efa420c415f502145238083a78457f6927d198da2b072a	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
-e724713143c222227af4809608b7a8ebcab52e9b711b4db5e244d25c2e12a742	agree		fail	counterexample	fail	75	75	-	-	same code
+e724713143c222227af4809608b7a8ebcab52e9b711b4db5e244d25c2e12a742	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e7261fb05bdd7eef847df7233ea56f47ea6f925e43387fe9389a7013b766b123	refused/unsupported		fail	fail	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 e731e60fadbbe83db314b0dad29564ca3383151c77ce1a5cda85819a23ef777c	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: [field10 |-> [field11 |-> <<"value1_OF_MODEL", "value2_OF_MODEL">>, field12 |-> ""]] not in the domain of ([field10
 e73894f4fe5d5b675b6d7e0459b2d5ac13eb83311bc3b2d7f85c09c39cbca460	unchecked		-	-	-	-	-	-	-	
@@ -4088,13 +4088,13 @@ e810ba2a7673f68e2bd8ba874c9e0231205a972944bfd7b3ba11af78bd7ecd2d	refused/unsuppo
 e811a97d03075ed524cf3bef7ae22811c3cf5cbc8b1a986a736653824e2c8100	refused/unsupported		fail	crashed	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
 e822b200efaa6ae8448062ae7bef2737ade3dbdb5b26739f9ee287bd78e593a1	agree		pass	pass	pass	-	-	6	6	same states
 e82616477b84d920a0bb560a7bf518bd501df85fe64b8eebd4ab15a0e1a2ad64	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-e8373a1c194673f23537a488afe2615dfc6eaece2bba0e50eb23470f1f654826	agree		fail	counterexample	fail	75	75	-	-	same code
+e8373a1c194673f23537a488afe2615dfc6eaece2bba0e50eb23470f1f654826	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e84a5aee9f2e2b64aff8a6cc99410b6ec7374af7e495008af6a04afe7c69ce09	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e85e5da0ff2ec9fbcdad92082cd19f946ab240af074648c2d1eddb8bac4699a9	agree		pass	pass	pass	-	-	6	6	same states
 e8714be6cf805483ba883c14ad91ce911aa65f8804909ec457c2aea25f3a3b63	disagree	tlc_rejects_false_property	fail	counterexample	fail	150	75	-	-	TLC failed (Rejected) but warpspec failed (Evaluation) (TLC: 150 The property of Prop is equal to FALSE)
 e88c6a03fd6762896f4b406e419f993d00989a5459cb03b2689c7d1348aff170	unchecked		-	-	-	-	-	-	-	
 e8a1088f90f6893801a71563926e58e2f94366999836ca028123b9687be45c58	refused/unsupported		fail	counterexample	crashed	75	-	-	-	unsupported operator SubSeq on [Tup([Rec([("field11", C(Bool(false))), ("field12", Tup([Rec([("field10", C(Fun([(Bool(false), Rec([("field7", Bool(false))])), (Bool(true), Rec([("field7", Bool(false))
-e8acd38d89341d3af7d50b41911ddd1b8eb691d0d2eed8174cb1938a2b8042c5	agree		fail	counterexample	fail	75	75	-	-	same code
+e8acd38d89341d3af7d50b41911ddd1b8eb691d0d2eed8174cb1938a2b8042c5	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 e8b3475124a4cbe0a216aa249303f34467bf05a7810febc425d06c0783aa386e	disagree	tlc_rejects_false_property	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The property of Prop is equal to FALSE)
 e8b9734599a47a79f043ef1e82eafd0e69f7c0f6c247fbf8d86659c9433529dc	agree		pass	pass	pass	-	-	8	8	same states
 e8cb9ea976ffa4f269d13ce34c196010cf1fb8a9b64d3e5c45c8fdbaf2bf70db	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -4107,7 +4107,7 @@ e99d3eb4cf2798b039f73c34dd2e8802deb14439604d67a2f52a172c8d6e5a99	agree		pass	pas
 e9a60fad68000b5258a02d68f1c120530f0bf570e968fae2d2e4c2e3fcc44b85	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e9c8e431a7d4a8ce2429d933096587560b8f2947f654a5061e8921be3655c73a	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 e9f87aead050a49b695b62765c083572bf2343e6e7145ddef46d44576dd0d367	disagree	encoding_stop	pass	fail	crashed	-	-	7	-	TLC pass but warpspec stopped on encoding_overflow
-e9fd61c878a13313f8ff2607defa07f3e43e5b283d3fe78a90ac2f60d4518efd	agree		fail	counterexample	fail	75	75	-	-	same code
+e9fd61c878a13313f8ff2607defa07f3e43e5b283d3fe78a90ac2f60d4518efd	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 ea1137d52fab8a7a47252e82689a3bd10be3289b21a8ff728445edbf9242fb0d	encoding_unconfirmed		fail	pass	crashed	75	-	-	-	
 ea1f33b398e6c1a55e190da7a584c7c2bbdc660dd7e4071e556b803943633d7d	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: unsupported operator SubSeq on [C(Tup([Tup([Bool(false), Rec([("field0", Fun([(Str("value1_OF_MODEL"), Str("default_OF_MODEL")), (Str("value2_OF_MODEL"), Str("default_OF_MODEL"))]))])])
 ea2f6ddff26e2066ac1fed0e73e9a10a1454182ea4b3832504308f349358c560	agree		pass	pass	pass	-	-	6	6	same states
@@ -4131,7 +4131,7 @@ eac8f195f1339e56739ddd4fd45cbbdf0efc6c79e28213cde76411aae1abcee5	refused/unsuppo
 ead0edee498c3c58ae1c7cc7a0f1c8f43b1ceabe88f4105e8386cbe47e8599a9	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: "" not in the domain of ("1" :> FALSE @@ "2" :> FALSE @@ "3" :> FALSE)
 eaddebb00007b07e2fe7b6bf6802c304f0bc57e9d6d0f687a3b25f74ddac7c13	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 eaef72f0b0d5659ae5251d25cd55c8430b40454cb69897ce1de5800a1f8585d5	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-eaf2a1e47a001611dfaa55c13ad41dbe24a5a7308cf207141084b1cc4773a547	agree		fail	pass	fail	75	75	-	-	same code
+eaf2a1e47a001611dfaa55c13ad41dbe24a5a7308cf207141084b1cc4773a547	agree		fail	pass	fail	75	75	-	-	same failure_class
 eb0c6253c09ff86de410e13132fe631cbd658a56512bed912136bfeee43eb232	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: Head of <<>>
 eb0fd3fd5c1fd26bfb21c3571d2697509bfc44f464a448b902fb02cfb93f5e72	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<({TRUE} :> 1), ({FALSE} :> 2), ({TRUE} :> 3)>> not in the domain of (<<({FALSE} :> 2)>> :> <<[field13 |-> <<<<[fi
 eb1cebdc7ffae49858608f7c037ad9dadfa374804eb813f714210a0c3e55c063	agree		pass	pass	pass	-	-	11	11	same states
@@ -4196,14 +4196,14 @@ ee53d2f12fca3e3c97d65510694fe2ee9862b49d2068faab336b19159a720939	agree		countere
 ee6443f9917994f2350f01a14487117071c3dd7672c574b85f274c335c964b32	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 ee90c1379e8f01ba900c626dc5bf039e278b7005718518a4c40c2f38434628df	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 ee916d8f847fd5087bb4fd39e286f0e04c741d64c208649472426dd6e20e0a49	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-ee9a8b9177db3d9a20085aedd013c9ddfdfa27998ecc4a375b3a663983eb61e0	agree		fail	counterexample	fail	75	75	-	-	same code
+ee9a8b9177db3d9a20085aedd013c9ddfdfa27998ecc4a375b3a663983eb61e0	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 eeba8372071fb44b96fd530513ef33b8f65fe29aa2dde056c83e9d37e070f9e2	agree		pass	pass	pass	-	-	8	8	same states
 eec8c74addd871b504368c540de0ccbe1594c87910e3089415ae7726b1e15774	refused/unsupported		fail	fail	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
 eed01be3913e675c81b5376f0e0a6aed1a371915f2752b3b1887e2d259154d4c	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: Head of <<>>
 eeeae64a315675e477b6feadcfe2657d65e6294874fbbb5ff4ee85754d024d37	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 eef028c29ed86b4643af8d93d98b9996621de3b787c583398ebab22c95117af6	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 eef74853bb8e9961ae530f74e4ab225f9ecad2466676548183887dba8b6cc334	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
-ef0cb854fb08987a3c1a117ff6381da4a6b19f2f4345730da368a1a3c6731137	agree		fail	pass	fail	75	75	-	-	same code
+ef0cb854fb08987a3c1a117ff6381da4a6b19f2f4345730da368a1a3c6731137	agree		fail	pass	fail	75	75	-	-	same failure_class
 ef17ac3caf078a354492697af121de065e3ef6af6c2adfac97bf67643dd2f873	unchecked		-	-	-	-	-	-	-	
 ef23ac0385fed1b50b20198b1e70f5ffe52f88c5629d36b217d17641cb2ec2f3	disagree	encoding_stop	counterexample	counterexample	crashed	-	-	-	-	TLC counterexample but warpspec stopped on encoding_overflow
 ef24cc4d31743d84ecc80522e004fe5980322469b2e8c7a5a6842d62fbb43ddc	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
@@ -4212,14 +4212,14 @@ ef3ac8f8e915962530241024dd13c695d87e2f3aa8d12a18c8e27c99a9ad8528	refused/unsuppo
 ef3bd6f78ea4a7e5ec9d08d058a76adb27ba44476d2460c5076bf3caa022680a	disagree	tlc_rejects_false_invariant	fail	counterexample	counterexample	150	-	-	-	TLC fail but warpspec counterexample (TLC: 150 The invariant of Inv is equal to FALSE)
 ef5c682e7d8fef51f46c2fb46f25ea5919a81e6df9e85a3bb0f5660acf25cad8	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 ef5d49a369f9babe93a96c80eff42155711c9812fb46ec1544e391811581ae60	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: Head of <<>>
-ef6bbc0f42187ec7b8eb55d043fa6257b846176a4e04f4e68412d2564ba3e2e5	agree		fail	counterexample	fail	75	75	-	-	same code
+ef6bbc0f42187ec7b8eb55d043fa6257b846176a4e04f4e68412d2564ba3e2e5	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 ef7abe976fad49d4a081009d1a4fbbe2bfaab0889351b61502fbbffbe0da5cb1	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 ef88faad89deb6d2321b7a31b28b84d3370bfbed7fae910d754a2b62a2b3e849	refused/unsupported		fail	pass	crashed	75	-	-	-	invariant Inv: CASE with no arm that can hold, and its last arm does not stage: CASE with no arm that can hold, and its last arm does not stage: evaluation error: ({{"value1_OF_MODEL"}} :> {"value1_OF
 ef8aed11d689a7d5bb914b1ee74c13ba1121fdf3a8406e61c23b46bb0f3c735b	unchecked		-	-	-	-	-	-	-	
 ef9e98c83f906b16bf57926d1d1857b958c1069fa5f716df2250f105b71d1b0d	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 efa1c515dde95e1024c106a013fcb6b2a75a96201d440b0c8b9ee1ca61976f81	agree		pass	pass	pass	-	-	6	6	same states
 efae946a6faa789e84c3bc6eee76a2c9f13f5951b9e3cfadf85a62ccfa2576aa	unchecked		-	-	-	-	-	-	-	
-efe00eae7797b8b35e52111d261076e067640bb0fe14ecea15d78a09620a5040	agree		fail	counterexample	fail	75	75	-	-	same code
+efe00eae7797b8b35e52111d261076e067640bb0fe14ecea15d78a09620a5040	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 efeba2b7c6a87ba2de28e1c1370f295e8db4b3f3cc0c90637e1cd2b106d01706	agree		counterexample	crashed	counterexample	-	-	-	-	same category
 efec3b7bf29649e5c63f53fcd57f98c4be616015f636fdf6c7386c9c60d17d75	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 efee026fd0b37b5df94b20a942ed5519a88495fd9a0e6ace763fc94c48a071cb	agree		pass	pass	pass	-	-	6	6	same states
@@ -4228,7 +4228,7 @@ efff2883e24ce4bd2794b78c094c2e00383e79dc5e9ecc4a2dc19cc39b650b3c	agree		pass	pas
 f003d1cecbe5586df3d3059caa6f25c3bb8e9b43172e5d4fb89591dd6003bb62	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 f00560250a0776c367db9d291aa4a48ef8a091b779046314bed50c5c6bb57388	unchecked		-	-	-	-	-	-	-	
 f005c63ca421091dae3908c759f8194a407683c1f135de05083d3ac09fc0c7a6	refused/unsupported		fail	counterexample	crashed	75	-	-	-	integer operator ^ on runtime values
-f00bab1886ad6f5dcd86cbf26df3c66cf2b46594d568d391355279c06eb257ef	agree		fail	counterexample	fail	75	75	-	-	same code
+f00bab1886ad6f5dcd86cbf26df3c66cf2b46594d568d391355279c06eb257ef	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 f026aa70a30d588ab87c650aee610c6a782cecccec80e4a69e4f5e0bebf9c8db	unchecked		-	-	-	-	-	-	-	
 f05045adccdf50201fdf96963f4c1d26b338925d0cded7c2bee72da9c563b78a	agree		counterexample	crashed	counterexample	-	-	-	-	same category
 f07cb455344d1cbc4d86a7ee04d910eaf8381b78945a6bf65ae06c94b328c6de	refused/unsupported		fail	pass	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<{FALSE, TRUE}>> not in the domain of (<<{TRUE}>> :> (<<1>> :> FALSE @@ <<2>> :> FALSE @@ <<3>> :> FALSE))
@@ -4270,7 +4270,7 @@ f301af1317658f5f4bf1be1986d24592c52d61f6757b78f62a029ab03cabd00d	refused/unsuppo
 f305e494bb9ea6e4a45d582c6dac503e839ae1b6be405b6a7f11f808c96be559	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
 f33077b7ca9472a485fc66e379c8d67eea111da1c76c664c26e4ed4c84f51812	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 f3660485f094b63c98e130537e9b1ce2f9c3a52e930cc1fc750ddba2dd7f4542	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
-f36a669833193649eeb91d148185bef1d308ff9798df6679856b7dfa45994c45	agree		fail	counterexample	fail	75	75	-	-	same code
+f36a669833193649eeb91d148185bef1d308ff9798df6679856b7dfa45994c45	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 f37554c322c152936ce73c63493c4e95de0be6c8d743b9c0ecca5b1dfe249f15	refused/unsupported		fail	crashed	crashed	75	-	-	-	invariant Prop: evaluation error: cannot apply <<>> to 1
 f375882e3b0d8d38343a0d2ae30807873289276e5c45ce3f404c0a7e42d1d09c	refused/unsupported		fail	counterexample	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 f38b97ffcaf68838912db1ac03760c68f16438595ff63f2043fc6eb68efe8c45	unchecked		-	-	-	-	-	-	-	
@@ -4370,7 +4370,7 @@ f95603e71e469f7c7b68648da5e00141018d14162e30e393ea4a10b606406e8a	unchecked		-	-	
 f9606eed7b0eba76d8a089e98dc2b481dbec622526212dfa8b1a9f3e68c9f2d8	refused/unsupported		fail	counterexample	crashed	75	-	-	-	invariant Inv: evaluation error: "default_OF_MODEL" not in the domain of ("value1_OF_MODEL" :> <<"value1_OF_MODEL", "value2_OF_MODEL">> @@ "value2_OF_MODEL" :> <<"value1_OF_MODEL", "value2_OF_MODEL">>
 f97856473cba599bdb875c409df9175f97b21b2b0b3c42c8a9672db6a5d908ab	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 f97f22da6b6a0cd83f4b508b5e152534fabea79ba685c2d0f46a3e79ba9acc62	refused/unsupported		crashed	counterexample	crashed	-	-	-	-	invariant Inv: CHOOSE with no element that can satisfy it
-f98e508128f372c2a19c777e2177582c290465bb7925ae2b24ba1b5e0f3ca7bb	agree		fail	counterexample	fail	75	75	-	-	same code
+f98e508128f372c2a19c777e2177582c290465bb7925ae2b24ba1b5e0f3ca7bb	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 f9911e0c58ef05cb954d030f7dd0530479690485f9ce25b09808084612bffcb7	refused/unsupported		fail	crashed	crashed	150	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
 f99a928b2bc314e20530013d0fdf3be419399c4bc32cde39885d1a5b04db21bd	refused/unsupported		counterexample	counterexample	crashed	-	-	-	-	cannot enumerate the infinite set Int
 f9b5e9b58bef0cc0890ad0466d06022c0aea06e8a47f23a059fba0a28fca91b4	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: cannot enumerate the infinite set Nat
@@ -4390,7 +4390,7 @@ fa50cabfdb581b0f09262c870c865d00abe4f36a9f14ed1fd99a1d4b63d64cb5	agree		countere
 fa6196d0e029a6d7664c446764a2c47dc899c953d4fe386de8a1a28d7088d9d3	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 fa8817839efa1ffb5043d2c5fc441ffcd94db9225191296bcc088da0b02d6cc7	disagree	verdict	fail	pass	pass	75	-	-	1	TLC fail but warpspec pass (TLC: 75 Attempted to evaluate a CASE with no conditions true.)
 fa8c988faef22d8d750be92c2a534c62de4c0306262f801809c57162ce1f9265	refused/unsupported		fail	crashed	crashed	75	-	-	-	CHOOSE with no element that can satisfy it
-faa4caf45dd5ec80dce807b1e5eb8a28947fab3490e7d08766cda421b43a0529	agree		fail	counterexample	fail	75	75	-	-	same code
+faa4caf45dd5ec80dce807b1e5eb8a28947fab3490e7d08766cda421b43a0529	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 faa9e2074524f19b2b400eb9db69de40f409cfed1189c899ed50f52be2300ad5	unchecked		-	-	-	-	-	-	-	
 faafdf9b347489c5762bf7783cd18602824a6241f33c53d0848117711cefe8e6	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Init raises a check that may fail: false
 fadd7c30fe324a2bc4b1eec3710441c210b0768da9fca20dc8c7e23d4932d4e6	refused/unsupported		fail	fail	crashed	75	-	-	-	no `var0 \in S` or `var0 \subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: var0: Init gives it no value
@@ -4440,7 +4440,7 @@ fdc3427538c3a80f921ee14c9fb89972b7b829e5b7f963e9a87d1810c74ba66c	unchecked		-	-	
 fdef769529c4bae55990ffa57563c64c0b4aa7b64a3524cfbf18273e377e3bfc	refused/unsupported		fail	counterexample	crashed	75	-	-	-	evaluation error: [field5 |-> ""] not in the domain of ([field5 |-> "1"] :> <<"default_OF_MODEL", (<<1>> :> {1} @@ <<2>> :> {1} @@ <<3>> :> {1})>> @@ [field5 |-> "2"] :> <<"default_OF_MODEL", (<<1>> :
 fdf757a693a88d116e98f2d29d14fb67506ecfa989a3dceac3bb946135d80dad	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 fe17876f580a8cd3ac16a0459832212f5f2c62d44d472c79053ab651e4a43322	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: CHOOSE with no element that can satisfy it
-fe27e53d9a4ba475a90f262cbccbfc8975008a805aa10564f8771c0fc0666151	agree		fail	counterexample	fail	75	75	-	-	same code
+fe27e53d9a4ba475a90f262cbccbfc8975008a805aa10564f8771c0fc0666151	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 fe2d88dbc9190f50db38cbcdc5b986f1bfc020829de7a5a39876812c5bf42c2f	refused/unsupported		fail	fail	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: cannot apply <<>> to 0
 fe3fb76de4509b06057b47edc9cfbfdbad8d688101ee57f199536fe85223adf7	refused/unsupported		fail	counterexample	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<"default_OF_MODEL">> not in the domain of (<<"value1_OF_MODEL">> :> FALSE @@ <<"value2_OF_MODEL">> :> FALSE)
 fe61f0c981a95f236a416c5b91a4b47bb33ab414a7e7815f53b98caa8a0c3c65	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<TRUE, FALSE>> not in the domain of (<<TRUE>> :> 1)
@@ -4463,7 +4463,7 @@ ff0e194a05eeab74788165d427b6f11e696e5eeae9c8f6948bf50190578af935	refused/unsuppo
 ff381abeaf1f6cd7718c055e5c74a49da8a4e73f0989214dd09363efb91b421e	unchecked		-	-	-	-	-	-	-	
 ff676e6ef0da9477ef83ad249b5298c6b239fc2640227b589a86625f4b882378	refused/unsupported		fail	counterexample	crashed	75	-	-	-	Prop: initial predicate: evaluation error: {FALSE, TRUE} not in the domain of ({FALSE} :> FALSE @@ {TRUE} :> FALSE) (--skip-liveness checks safety only)
 ff69726749d48bf484464c8917441f99deb0a7dcb85d18d0358e41b4b6358e2b	refused/unsupported		fail	crashed	crashed	75	-	-	-	var0: no TypeOK type, and Init does not enumerate before a layout: evaluation error: <<[field37 |-> TRUE], [field37 |-> FALSE]>> not in the domain of (<<[field37 |-> FALSE]>> :> <<1, 2, 3>> @@ <<[fiel
-ff7b293dc8f80a485b1a361267765ef48a8fc00e4f32df3d4e1e3a1dcbac6957	agree		fail	counterexample	fail	75	75	-	-	same code
+ff7b293dc8f80a485b1a361267765ef48a8fc00e4f32df3d4e1e3a1dcbac6957	agree		fail	counterexample	fail	75	75	-	-	same failure_class
 ff89eee7acac64d6b15331f6671e16a4342ba55fab3448f67861701d2836863e	agree		counterexample	counterexample	counterexample	-	-	-	-	same category
 ffb11786607e8937f5c57a3a89ce1fc3945b6667ad90ba3b6ee6e65e568b50ea	agree		counterexample	fail	counterexample	-	-	-	-	same category
 ffb1e79d1005b776524011887829cda670bce6769485de59a74c52993a469232	refused/unsupported		fail	counterexample	crashed	150	-	-	-	Init raises a check that may fail: false

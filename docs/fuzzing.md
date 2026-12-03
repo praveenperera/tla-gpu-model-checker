@@ -46,7 +46,7 @@ FuzzTLA writes each module and its TLC cfg (`SPECIFICATION Spec`, `INVARIANT Inv
 xtask fuzz adapter --warpspec <bin> --cache-dir <dir> --timeout 240 --archive <dir> FuzzInput.cfg FuzzInput.tla
 ```
 
-The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24` and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
+The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, because FuzzTLA runs TLC with `-deadlock`. It then runs `warpspec check --cpu --threads 1 --json --no-trace --no-cache --slots 2^24`, with `WARPSPEC_GEN` set to the `tla-gpu-gen` next to `--warpspec` so the generator is the one built with it, whatever the environment names, and turns the JSON report into what FuzzTLA reads from a TLC-compatible tool. It trusts the report only when warpspec exits with the code the report names:
 
 | warpspec result | Adapter exit status | FuzzTLA verdict |
 |---|---:|---|
@@ -66,7 +66,7 @@ warpspec raises `encoding_overflow` both for a successor value outside its state
 
 FuzzTLA treats an exit status outside TLC's table as a crash and leaves that entry out of every comparison, so a refusal can never count as agreement. The adapter's first output line is a tag such as `warpspec-fuzz: refused unsupported: <message>` or `warpspec-fuzz: encoding: <message>`. FuzzTLA saves that line in the entry's `.stacktrace` file, and `fuzz report` reads it back.
 
-FuzzTLA keeps no copy of the cfg it wrote, and whether it names `PROPERTY Prop` follows its generator's state, which the module does not show (a module can name `Prop == TRUE` as its property). One module text can therefore be checked under two cfgs. With `--archive`, the adapter keeps each check under a digest of the module's text and then of the cfg's, together with the verdict FuzzTLA records for it (`verdict`). `fuzz extract` and `fuzz report` copy an entry's module and cfg from there. If several cfgs were checked with the module, they take the one whose recorded verdict matches the entry's warpspec verdict. When that still leaves several, the extract fails rather than guess, and `summary.json` lists the entry with an `extract_error`.
+FuzzTLA keeps no copy of the cfg it wrote, and whether it names `PROPERTY Prop` follows its generator's state, which the module does not show (a module can name `Prop == TRUE` as its property). One module text can therefore be checked under two cfgs. With `--archive`, the adapter keeps each check under a digest of the module's text (ignoring layout outside string literals and the `EXTENDS` line) and then of the cfg's, together with the verdict FuzzTLA records for it (`verdict`). `fuzz extract` and `fuzz report` copy an entry's module and cfg from there. If several cfgs were checked with the module, they take the one whose recorded verdict matches the entry's warpspec verdict. When that still leaves several, the extract fails rather than guess, and `summary.json` lists the entry with an `extract_error`.
 
 ## Classes
 
@@ -74,7 +74,7 @@ FuzzTLA keeps no copy of the cfg it wrote, and whether it names `PROPERTY Prop` 
 
 | Class | Meaning |
 |---|---|
-| `agree` | Same verdict as TLC, on the evidence both records hold (`agree_by_basis` in `summary.json`). There are three bases. `states`: both passed with the same number of distinct states. `code`: both exited with the same counterexample code, or failed the same way, either rejecting the spec (codes 150 and 151) or failing an evaluation (codes 75 to 77). `category`: the verdict alone; FuzzTLA keeps no exit code for a counterexample, so a safety violation (12) and a liveness violation (13) are not told apart there. A pass without TLC's distinct-state count is `tlc_inconclusive`, and one without warpspec's is a `fault` |
+| `agree` | Same verdict as TLC, on the evidence both records hold (`agree_by_basis` in `summary.json`). There are three bases. `states`: both passed with the same number of distinct states. `code`: both exited with the same counterexample code. `failure_class`: both failed in the same class, either rejecting the spec (codes 150 and 151) or failing an evaluation (codes 75 to 77); the codes within a class may differ, as TLC and warpspec number errors differently. `category`: the verdict alone; FuzzTLA keeps no exit code for a counterexample, so a safety violation (12) and a liveness violation (13) are not told apart there. A pass without TLC's distinct-state count is `tlc_inconclusive`, and one without warpspec's is a `fault` |
 | `refused/unsupported`, `refused/capacity` | warpspec declined the module. A documented limit, not agreement |
 | `encoding_unconfirmed` | warpspec stopped on `encoding_overflow` where TLC's evaluation failed. Plausibly the same error, but warpspec cannot say, so it is not agreement either |
 | `disagree` | A different verdict, failures of different kinds, different distinct-state counts, different counterexample codes, an encoding stop where TLC gave a verdict, or an answer TLC gave no verdict to compare with. Every one is a candidate bug |
@@ -89,7 +89,7 @@ Each `disagree` entry also gets a triage label:
 |---|---|
 | `tlc_rejects_false_invariant` | TLC fails with code 150 ("The invariant of Inv is equal to FALSE") before the search, and warpspec reports a counterexample, an evaluation error or an encoding stop. Apalache's counterexample does not settle it, because Apalache's may violate the invariant where warpspec's violates the property. `fuzz recheck` compares the two without that invariant, and an empty set of reachable states makes warpspec's counterexample wrong |
 | `tlc_rejects_false_property` | The same for a property ("The property of Prop is equal to FALSE", or "The spec is trivially false because FALSE is false." for one TLC reduces to FALSE). TLC then gives no verdict on the invariant either, and FuzzTLA records no detail of warpspec's answer, so a wrong `Inv` result could hide here. `fuzz recheck` compares the two without the property |
-| `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit) where warpspec's wider integers carry on. No oracle; check by hand |
+| `tlc_integer_limit` | TLC fails with "TLC can't handle a number this big" (its integers are 32-bit). warpspec's wider integers may carry on, or it may fail too; TLC's overflow is no evidence either way, so even a warpspec failure is not counted as agreement. No oracle; check by hand |
 | `encoding_stop` | warpspec stopped on `encoding_overflow` where TLC passed, found a counterexample or rejected the spec |
 | `verdict` | Any other verdict mismatch, including a warpspec pass against a FALSE invariant or property TLC rejected |
 | `state_count` | Both pass with different distinct-state counts |
@@ -124,7 +124,7 @@ The second campaign reran the first one's seed with the current adapter and repo
 - 11 with no answer on recheck;
 - 3 with no TLC verdict (an integer overflow).
 
-The 1,777 agreements rest on the same distinct-state count (606), the same failure code (132), or, for 1,039 counterexamples, the verdict alone, since FuzzTLA keeps no counterexample code. Of the 1,788 entries where both checkers gave a verdict, 99.4% agree. That base leaves out the encoding stops; counting them as answers too gives 1,911 entries, of which 93.0% agree and 5.0% are confirmed bugs.
+The 1,777 agreements rest on the same distinct-state count (606), the same failure class (132), or, for 1,039 counterexamples, the verdict alone, since FuzzTLA keeps no counterexample code. Of the 1,788 entries where both checkers gave a verdict, 99.4% agree. That base leaves out the encoding stops; counting them as answers too gives 1,911 entries, of which 93.0% agree and 5.0% are confirmed bugs.
 
 The 113 bugs fall into six families, each with a minimal regress candidate in `results/fuzz/cpu-2026-12-02-v2/regress-candidates/`. The largest is an integer range tightened from an invariant bound that excludes the violating state (71 entries). In 53 of them that state is the initial one, which the first campaign filed as a refusal. Master's #15 has since fixed that family: on master `f0aa021`, 64 of the 71 entries report the violation TLC reports, and the other 7 are refusals.
 

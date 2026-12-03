@@ -2,7 +2,7 @@
   "agree": 1777,
   "agree_by_basis": {
     "category": 1039,
-    "code": 132,
+    "failure_class": 132,
     "states": 606
   },
   "bugs": [

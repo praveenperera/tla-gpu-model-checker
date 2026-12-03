@@ -154,7 +154,7 @@ a47f5ecf738c	tlc_rejects_false_invariant	INVARIANT Inv	fail	75	encoding: Error: 
 a6ca38f19d25	tlc_rejects_false_invariant	INVARIANT Inv	pass	0	encoding: Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.	disagree	encoding_stop	TLC2 Version 2026.12.01.201816 (rev: faafd17)
 a707a84aeee8	tlc_rejects_false_invariant	INVARIANT Inv	pass	0	pass distinct=6	agree		TLC2 Version 2026.12.01.201816 (rev: faafd17)
 a719f246cbda	tlc_rejects_false_invariant	INVARIANT Inv	pass	0	pass distinct=6	agree		TLC2 Version 2026.12.01.201816 (rev: faafd17)
-a92a92e65908	tlc_rejects_false_invariant	INVARIANT Inv	fail	75	timeout after 240s	timeout		TLC2 Version 2026.12.01.201816 (rev: faafd17)
+a92a92e65908	tlc_rejects_false_invariant	INVARIANT Inv	fail	75	encoding: Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action failed.	encoding_unconfirmed		TLC2 Version 2026.12.01.201816 (rev: faafd17)
 a94e1adf6869	tlc_rejects_false_invariant	INVARIANT Inv	pass	0	pass distinct=6	agree		TLC2 Version 2026.12.01.201816 (rev: faafd17)
 ab922a9246d0	tlc_rejects_false_property	every PROPERTY	pass	0	pass distinct=6	agree		TLC2 Version 2026.12.01.201816 (rev: faafd17)
 ad1d7a393b30	tlc_rejects_false_invariant	INVARIANT Inv	pass	0	pass distinct=6	agree		TLC2 Version 2026.12.01.201816 (rev: faafd17)
