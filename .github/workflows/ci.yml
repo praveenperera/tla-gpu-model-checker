@@ -142,4 +142,4 @@ jobs:
           shared-key: host
 
       - name: Host unit tests and chaos sizing
-        run: cargo test --locked --release --manifest-path host/Cargo.toml --bins --test chaos
+        run: cargo test --locked --release --manifest-path host/Cargo.toml --lib --bins --test chaos
