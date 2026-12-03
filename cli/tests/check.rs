@@ -625,6 +625,100 @@ fn liveness_and_action_properties_check_with_tlc_exit_codes() {
     assert_eq!(v["violation"]["property"], "OnlyInc");
 }
 
+/// SYMMETRY over sequences, functions and variant records holding model values counts as TLC
+/// does, and temporal PROPERTIES under SYMMETRY are checked over the reduced graph with TLC's
+/// warning, reaching TLC's verdicts and printing a behavior whose cycle may close on a
+/// symmetric image of its first state
+#[test]
+fn symmetry_nested_values_and_liveness_match_tlc() {
+    const WARNING: &str = "declaring symmetry during liveness checking is dangerous";
+    let notes = |v: &Value| v["notes"].to_string();
+    // TLC: 62/131/10, 1648/4074/18 and 16/30/6
+    for (spec, want) in [
+        ("SymSeqRec", (62, 131, 10)),
+        ("SymNested", (1648, 4074, 18)),
+        ("SymVariant", (16, 30, 6)),
+    ] {
+        let o = run(&[
+            "check",
+            &format!("specs/regress/{spec}.tla"),
+            "--cpu",
+            "--json",
+        ]);
+        assert_eq!(o.status.code(), Some(0), "{spec}: {}", stdout(&o));
+        assert_eq!(counts(&json(&o)), want, "{spec}");
+    }
+
+    // initial-state, [][A]_v and []P properties: no warning, as TLC gives none
+    let safety = run(&[
+        "check",
+        "specs/regress/SymLive.tla",
+        "specs/regress/SymLiveSafety.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(safety.status.code(), Some(0), "{}", stdout(&safety));
+    let v = json(&safety);
+    assert_eq!(counts(&v), (9, 17, 6));
+    assert!(!notes(&v).contains(WARNING), "{v}");
+
+    let live = run(&[
+        "check",
+        "specs/regress/SymLive.tla",
+        "specs/regress/SymLiveLive.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(live.status.code(), Some(0), "{}", stdout(&live));
+    let v = json(&live);
+    assert_eq!(counts(&v), (9, 17, 6));
+    assert!(notes(&v).contains(WARNING), "{v}");
+
+    // with all done, Pass steps to the symmetric state, the self-loop that makes the cycle
+    // fair; TLC prints the lasso as stuttering there
+    let fail = run(&[
+        "check",
+        "specs/regress/SymLive.tla",
+        "specs/regress/SymLiveFail.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(fail.status.code(), Some(13), "{}", stdout(&fail));
+    let v = json(&fail);
+    assert_eq!(v["violation"]["property"], "NeverAllDone");
+    let lasso = &v["lasso_trace"];
+    assert_eq!(
+        lasso["back_to"],
+        serde_json::json!({"state": 6, "action": "Stuttering"})
+    );
+    assert_eq!(
+        lasso["cycle"][0]["vars"]["pc"],
+        serde_json::json!({"a": "done", "b": "done"})
+    );
+
+    // the cycle closes on a symmetric image of state 3, and TLC goes back to it the same way
+    let starve = run(&[
+        "check",
+        "specs/regress/SymMutex.tla",
+        "specs/regress/SymMutexWFStarve.cfg",
+        "--cpu",
+    ]);
+    assert_eq!(starve.status.code(), Some(13), "{}", stdout(&starve));
+    let text = stdout(&starve);
+    assert!(text.contains("Back to state 3: <Leave(a)>"), "{text}");
+
+    // Starve holds under strong fairness, yet TLC reports it violated under SYMMETRY
+    let sf = run(&[
+        "check",
+        "specs/regress/SymMutex.tla",
+        "specs/regress/SymMutexSFStarve.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(sf.status.code(), Some(13), "{}", stdout(&sf));
+    assert_eq!(json(&sf)["violation"]["kind"], "temporal");
+}
+
 #[test]
 fn liveness_action_guard_and_temporal_if_preserve_eval_errors() {
     let dir = target().join(format!("cli-test-live-eval-err-{}", std::process::id()));

@@ -948,9 +948,10 @@ impl<'a> Live<'a> {
         let mut fair = Vec::new();
         if !self.temporal.is_empty() {
             if symmetry {
-                // a cycle through symmetric states need not be a cycle of any behavior
-                return Err(
-                    "temporal PROPERTIES under SYMMETRY are not supported (the quotient graph's cycles are not behaviors)"
+                // the graph has a node per orbit, as TLC's does, and a cycle through it need
+                // not be a cycle of any behavior, so TLC warns and checks it all the same
+                notes.push(
+                    "SYMMETRY with temporal PROPERTIES: declaring symmetry during liveness checking is dangerous; it might miss violations of the stated liveness properties, as TLC warns. Check liveness without SYMMETRY to be sure"
                         .into(),
                 );
             }

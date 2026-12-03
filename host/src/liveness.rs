@@ -439,9 +439,13 @@ fn search<P: Spec>(
                     run.push((id, e));
                 }
 
-                // a step reached through several actions is one edge
-                run.sort_unstable_by_key(|&(id, _)| id);
-                run.dedup_by_key(|&mut (id, _)| id);
+                // a step reached through several actions is one edge. Under SYMMETRY a node
+                // stands for an orbit, and steps to different states of it can differ in
+                // their atoms; TLC keeps each such transition to a state it has not expanded
+                // yet, the state itself included, so each distinct one is kept
+                let bits = |e: usize| &p.ebits[e * ew..(e + 1) * ew];
+                run.sort_unstable_by(|a, b| (a.0, bits(a.1), a.1).cmp(&(b.0, bits(b.1), b.1)));
+                run.dedup_by(|b, a| a.0 == b.0 && bits(a.1) == bits(b.1));
                 for &(id, e) in run.iter() {
                     g.dst.push(id);
                     g.ebits.extend_from_slice(&p.ebits[e * ew..(e + 1) * ew]);
@@ -487,7 +491,7 @@ fn search<P: Spec>(
         product_nodes = product_nodes.max(r.nodes as u64);
         if let Some((stem, cycle)) = r.lasso {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| g.states[i as usize]).collect();
-            let lasso = Lasso::new(at(stem), at(cycle))?;
+            let lasso = Lasso::new(at(stem), at(cycle))?.behavior::<P>()?;
             let v = Violation {
                 status: "liveness_violated",
                 kind: "temporal",

@@ -118,6 +118,96 @@
       ]
     },
     {
+      "path": "specs/regress/SymSeqRec.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymSeqRec.cfg",
+          "result": "success",
+          "distinctStates": 62,
+          "totalStates": 131,
+          "stateDepth": 10
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymNested.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymNested.cfg",
+          "result": "success",
+          "distinctStates": 1648,
+          "totalStates": 4074,
+          "stateDepth": 18
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymVariant.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymVariant.cfg",
+          "result": "success",
+          "distinctStates": 16,
+          "totalStates": 30,
+          "stateDepth": 6
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymLive.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymLiveSafety.cfg",
+          "result": "success",
+          "distinctStates": 9,
+          "totalStates": 17,
+          "stateDepth": 6
+        },
+        {
+          "path": "specs/regress/SymLiveLive.cfg",
+          "result": "success",
+          "distinctStates": 9,
+          "totalStates": 17,
+          "stateDepth": 6
+        },
+        {
+          "path": "specs/regress/SymLiveFail.cfg",
+          "result": "liveness failure: NeverAllDone"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymMutex.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymMutexWFSome.cfg",
+          "result": "success",
+          "distinctStates": 21,
+          "totalStates": 55,
+          "stateDepth": 11
+        },
+        {
+          "path": "specs/regress/SymMutexWFFreed.cfg",
+          "result": "success",
+          "distinctStates": 21,
+          "totalStates": 55,
+          "stateDepth": 11
+        },
+        {
+          "path": "specs/regress/SymMutexWFStarve.cfg",
+          "result": "liveness failure: Starve"
+        },
+        {
+          "path": "specs/regress/SymMutexSFStarve.cfg",
+          "result": "liveness failure"
+        },
+        {
+          "path": "specs/regress/SymMutexSFServed.cfg",
+          "result": "liveness failure: ServedCycles"
+        }
+      ]
+    },
+    {
       "path": "specs/regress/StageMemo.tla",
       "models": [
         {
