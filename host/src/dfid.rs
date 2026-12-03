@@ -306,7 +306,7 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool) -> Result<Value> 
     tot.depth = search.widths.len() as u64;
     tot.widest = search.widths.iter().copied().max().unwrap_or(0);
     let mut out = summary::<P>("cpu-dfid", &tot, secs, json!({"threads": 1, "inline": inline, "iterations": iterations, "widths": search.widths}));
-    out["dfid"] = json!({"max_depth": max_depth, "complete": complete});
+    out["dfid"] = json!({"max_depth": max_depth, "complete": complete, "deadlock": P::CHECK_DEADLOCK});
     Ok(out)
 }
 

@@ -298,10 +298,14 @@ fn print_stats(s: &Stats) {
             print_search_time(s);
         }
         Some(b) => {
+            // a state at the bound is found but not expanded, so its deadlock goes unseen
+            let deadlock = match b.deadlock {
+                true => format!(" (a deadlock only in their first {})", b.max_depth - 1),
+                false => String::new(),
+            };
             println!(
-                "No error has been found in behaviors of up to {} states (a deadlock only in their first {}); deeper states were not explored.",
-                b.max_depth,
-                b.max_depth - 1
+                "No error has been found in behaviors of up to {} states{deadlock}; deeper states were not explored.",
+                b.max_depth
             );
             println!(
                 "{} states generated, {} distinct states found.",

@@ -164,7 +164,7 @@ fn tcommit_matches_tlc_below_and_past_its_diameter() {
 
     let bounded = stdout(&run(&[&["check"], TCOMMIT, &["--dfid", "3"]].concat()));
     assert!(
-        bounded.contains("No error has been found in behaviors of up to 3 states (a deadlock only in their first 2); deeper states were not explored.\n40 states generated, 19 distinct states found."),
+        bounded.contains("No error has been found in behaviors of up to 3 states; deeper states were not explored.\n40 states generated, 19 distinct states found."),
         "{bounded}"
     );
 }
@@ -231,6 +231,11 @@ fn deadlock_needs_the_deadlocked_state_expanded() {
     // countdown-dfid4.log: x = 0 is found three steps from Init, but only a search to 5
     // expands it and sees it has no successor (countdown-dfid5.log)
     assert_eq!(passed(COUNTDOWN, 4), (7, 4, 4, false));
+    let bounded = stdout(&run(&[&["check"], COUNTDOWN, &["--dfid", "4"]].concat()));
+    assert!(
+        bounded.contains("No error has been found in behaviors of up to 4 states (a deadlock only in their first 3); deeper states were not explored."),
+        "{bounded}"
+    );
     let (out, v) = dfid(COUNTDOWN, 5);
     assert_eq!(out.status.code(), Some(11), "{v}");
     assert_eq!(v["result"], "deadlock");

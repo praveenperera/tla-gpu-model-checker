@@ -28,6 +28,8 @@ pub struct DepthBound {
     /// No state was left within the bound, so every reachable state was checked; otherwise
     /// states deeper than `max_depth` went unexplored
     pub complete: bool,
+    /// The model checks deadlock, which the search does in the states before the bound
+    pub deadlock: bool,
 }
 
 /// A search's measurements beyond TLC's totals
@@ -648,6 +650,7 @@ fn stats_of(v: &Value) -> Option<Stats> {
             Some(d) => Some(DepthBound {
                 max_depth: u32::try_from(d.get("max_depth")?.as_u64()?).ok()?,
                 complete: d.get("complete")?.as_bool()?,
+                deadlock: d.get("deadlock")?.as_bool()?,
             }),
         },
     })
