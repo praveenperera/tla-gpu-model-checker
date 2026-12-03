@@ -116,15 +116,20 @@ enum Cmd {
         model: generated::GenArgs,
         #[arg(long, default_value_t = 24)]
         threads: usize,
-        /// Fingerprint-set slots (8 bytes each); with --compact, the per-level table's
-        #[arg(long, default_value_t = 1 << 27)]
-        slots: u64,
+        /// Fingerprint-set slots (8 bytes each), a fixed table that stops the run with `table
+        /// full` once full; with --compact, the per-level table's [default: 2^27]. Without
+        /// either, the table starts at 2^20 slots, doubles at half load, and past --auto-ram
+        /// moves to the compact set and spills to files
+        #[arg(long)]
+        slots: Option<u64>,
         /// Keep the visited set in a compact table of this many 64-byte buckets
         /// (model/cset.rs; 12 states a bucket at >= 2^28 buckets) instead of 8-byte slots
         #[arg(long)]
         compact: Option<u64>,
         #[command(flatten)]
         spill: spill::SpillArgs,
+        #[command(flatten)]
+        auto: generated::AutoArgs,
     },
     /// Breadth-first search of a generated model on GPU 0
     GenGpuBfs {
@@ -187,7 +192,10 @@ impl Cmd {
             Cmd::LmCpuBfs { model, .. } | Cmd::LmGpuBfs { model, .. } => {
                 model.params()?;
             }
-            Cmd::GenCpuBfs { model, compact, spill, .. } => check_gen(model, *compact, spill)?,
+            Cmd::GenCpuBfs { model, compact, spill, auto, .. } => {
+                check_gen(model, *compact, spill)?;
+                auto.config()?;
+            }
             Cmd::GenGpuBfs { model, compact, candidates, spill, .. } => {
                 check_gen(model, *compact, spill)?;
                 if candidates.is_some() && compact.is_none() {
@@ -764,7 +772,7 @@ fn run(cmd: Cmd) -> Result<Value> {
         Cmd::LmGpuBfs { model, slots, frontier, levels } => lamport::gpu::bfs(model.params()?, model.inline, slots, frontier, levels)?,
         #[cfg(feature = "gpu")]
         Cmd::GpuBfs { model, slots, frontier, levels } => gpu::bfs(model.params()?, slots, frontier, levels)?,
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill } => generated::cpu_bfs(&model, threads, slots, compact, &spill)?,
+        Cmd::GenCpuBfs { model, threads, slots, compact, spill, auto } => generated::cpu_bfs(&model, threads, slots, compact, &spill, &auto)?,
         #[cfg(feature = "gpu")]
         Cmd::GenGpuBfs { model, slots, frontier, candidates, levels, compact, spill } => generated::gpu::bfs(&model, slots, frontier, candidates.unwrap_or(frontier), levels, compact, &spill)?,
         #[cfg(feature = "gpu")]

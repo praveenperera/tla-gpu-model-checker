@@ -338,8 +338,6 @@ fn run_host(hosts: &[PathBuf], cfg: &str, timeout: Duration) -> Result<Result<Va
             &name,
             "--threads",
             "4",
-            "--slots",
-            &(1u64 << 24).to_string(),
         ]);
         let c = match capture(&mut cmd, Some(timeout))? {
             Waited::Done(c) => c,

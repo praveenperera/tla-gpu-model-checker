@@ -264,7 +264,9 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
         return Ok(Verdict::Built);
     }
 
-    let plan = run_plan(opts, gpu.is_some());
+    let mut plan = run_plan(opts, gpu.is_some());
+    // the cache is on a disk the user chose for builds, where /tmp may be memory
+    plan.auto_spill_dir = Some(cache.root.join("spill"));
     let output = runner::run(&built.path, &plan)?;
     report.timings.run_s = output.seconds;
     let parsed = parse_runner(output.success, &output.stdout, &output.stderr);
@@ -287,6 +289,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
         compact: opts.compact,
         frontier: opts.frontier,
         spill: opts.spill.clone(),
+        auto_spill_dir: None,
         gpu,
         skip_liveness: opts.generator.skip_liveness,
         no_trace: opts.no_trace,

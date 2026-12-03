@@ -326,6 +326,9 @@ pub struct RunPlan {
     /// GPU frontier buffer capacity in states; the CPU driver has no frontier buffers
     pub frontier: Option<u64>,
     pub spill: Option<Spill>,
+    /// Where a CPU run without `--slots` or `--compact` spills once its table outgrows half
+    /// the memory available; the runner's temp directory without one
+    pub auto_spill_dir: Option<PathBuf>,
     pub gpu: bool,
     pub skip_liveness: bool,
     pub no_trace: bool,
@@ -383,6 +386,10 @@ pub fn command(runner: &Path, plan: &RunPlan) -> Command {
             cmd.arg("--spill-ram").arg(r.to_string());
         }
     }
+    if let (false, None, None, Some(d)) = (plan.gpu, plan.slots, plan.compact, &plan.auto_spill_dir)
+    {
+        cmd.arg("--auto-spill-dir").arg(d);
+    }
     if plan.skip_liveness {
         cmd.arg("--skip-liveness");
     }
@@ -433,6 +440,7 @@ mod tests {
                     dir: "/s".into(),
                     ram: Some(4096),
                 }),
+                auto_spill_dir: Some("/c/spill".into()),
                 gpu,
                 skip_liveness: true,
                 no_trace: false,
@@ -452,6 +460,38 @@ mod tests {
             args(false),
             "gen-cpu-bfs --model user_spec --threads 4 --compact 64 --spill /s --spill-ram 4096 --skip-liveness"
         );
+    }
+
+    #[test]
+    fn auto_spill_dir_reaches_only_an_auto_sized_cpu_run() {
+        let args = |gpu, slots| {
+            let plan = RunPlan {
+                threads: 4,
+                slots,
+                compact: None,
+                frontier: None,
+                spill: None,
+                auto_spill_dir: Some("/c/spill".into()),
+                gpu,
+                skip_liveness: false,
+                no_trace: false,
+                trace_limit: None,
+            };
+            command(Path::new("/r"), &plan)
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect::<Vec<_>>()
+                .join(" ")
+        };
+        assert_eq!(
+            args(false, None),
+            "gen-cpu-bfs --model user_spec --threads 4 --auto-spill-dir /c/spill"
+        );
+        assert_eq!(
+            args(false, Some(1024)),
+            "gen-cpu-bfs --model user_spec --threads 4 --slots 1024"
+        );
+        assert_eq!(args(true, None), "gen-gpu-bfs --model user_spec");
     }
 
     #[test]

@@ -91,7 +91,7 @@ pub fn parse_bytes(s: &str) -> Result<u64, String> {
 }
 
 /// Bytes the system has available, from /proc/meminfo
-fn available_memory() -> Option<u64> {
+pub(crate) fn available_memory() -> Option<u64> {
     let info = std::fs::read_to_string("/proc/meminfo").ok()?;
     let line = info.lines().find(|l| l.starts_with("MemAvailable:"))?;
     let kb: u64 = line.split_whitespace().nth(1)?.parse().ok()?;
@@ -856,70 +856,159 @@ struct Search<'e, P: Spec, E: Engine<P>> {
     streak: u32,
     threads: usize,
     levels: Option<Vec<Value>>,
+    /// Whether a level reports its expansion's errors and the reached states' together, as the
+    /// plain CPU search does, rather than the expansion's first, as the compact searches do
+    merged: bool,
     _p: PhantomData<P>,
+}
+
+/// A search the plain CPU search began with an auto-sized table and hands over partway through
+/// a level, once its table can grow no further within the memory budget. Its visited states
+/// are the table's keys, which go to the spill tier's runs
+pub(crate) struct Resume<P: Spec> {
+    /// The levels before this one, with this one's depth and width counted
+    pub tot: Totals,
+    /// Whether this level is Init's, whose states go through the emit site unexpanded
+    pub seed: bool,
+    /// This level's states and the first of them not yet expanded: (segment, index)
+    pub cur: Vec<Vec<P::St>>,
+    pub at: (usize, usize),
+    /// The next level's states found so far, all in the table
+    pub next: Vec<Vec<P::St>>,
+    /// Successors found so far that the table had no room for, which may be new or not
+    pub pending: Vec<P::St>,
+    /// What expanding the states before `at` counted, its errors as expansion errors
+    pub acc: Counts,
 }
 
 /// Runs the search on `eng`, spilling through `cfg`; the totals and the tier's report
 pub(crate) fn search<P: Spec, E: Engine<P>>(eng: &mut E, cfg: &Config, threads: usize, levels: bool) -> Result<(Totals, Value)> {
-    let g = eng.geo();
-    let chunk = eng.chunk().max(1);
-    let per_miss = (P::W * 8 + 16) as u64;
-    let mut s = Search {
-        store: Store::new(cfg, threads)?,
-        held: 0,
-        limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
-        batch: chunk.max(MIN_BATCH).max((cfg.ram / 4 / per_miss) as usize),
-        piece: (cfg.ram / 4 / 8).max(MIN_PIECE),
-        chunk,
-        span: chunk,
-        streak: 0,
-        threads: threads.max(1),
-        levels: levels.then(Vec::new),
-        eng,
-        _p: PhantomData,
-    };
-
+    let mut s = Search::new(eng, Store::new(cfg, threads)?, cfg.ram, threads, levels, false);
     let mut tot = Totals::default();
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
-    let mut cur = Frontier::new(P::W, chunk);
+    let mut cur = Frontier::new(P::W, s.chunk);
     cur.push(&mut s.store, &init)?;
     cur.seal(&mut s.store)?;
-    let (c, mut cur) = s.level(cur, true, 0)?;
+    let next = Frontier::new(P::W, s.chunk);
+    let (c, cur) = s.level(cur, next, Misses::default(), Counts::default(), true, 0)?;
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC
     tot.gen_all += P::INIT_GENERATED;
     tot.gen_in += c.gen_in;
     tot.distinct += cur.states;
-    while cur.states > 0 {
-        tot.depth += 1;
-        tot.widest = tot.widest.max(cur.states);
-        let (c, next) = s.level(cur, false, tot.depth)?;
-        tot.gen_all += c.gen_all;
-        tot.gen_in += c.gen_in;
-        tot.distinct += next.states;
-        cur = next;
-    }
-
-    let mut report = s.store.report();
-    report["hot_limit"] = json!(s.limit);
-    report["batch"] = json!(s.batch);
-    report["chunk"] = json!(s.chunk);
-    if let Some(l) = s.levels {
-        report["levels"] = json!(l);
-    }
-
-    Ok((tot, report))
+    s.finish(tot, cur)
 }
 
-impl<P: Spec, E: Engine<P>> Search<'_, P, E> {
-    /// Expands every state of `cur`, a level at `depth`; what the expansion counted and the
-    /// next level. A level's errors are reported once all of it has run, as the plain search
-    /// reports them
-    fn level(&mut self, mut cur: Frontier, seed: bool, depth: u64) -> Result<(Counts, Frontier)> {
+/// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
+/// far in its runs while the hot tier is empty; the totals and the tier's report
+pub(crate) fn resume<P: Spec, E: Engine<P>>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Resume<P>) -> Result<(Totals, Value)> {
+    let mut s = Search::new(eng, store, ram, threads, false, true);
+    let mut tot = r.tot;
+    let mut cur = Frontier::new(P::W, s.chunk);
+    let (g0, a0) = r.at;
+    for (g, seg) in r.cur.into_iter().enumerate().skip(g0) {
+        let from = if g == g0 { a0 } else { 0 };
+        s.push_states(&mut cur, &seg[from..])?;
+    }
+    cur.seal(&mut s.store)?;
+
+    // the next level's states found so far are visited, so a run holds each and a later copy
+    // is dropped as a duplicate
+    let mut next = Frontier::new(P::W, s.chunk);
+    for seg in r.next {
+        s.push_states(&mut next, &seg)?;
+    }
+
+    // the waiting successors are misses of the empty hot tier, checked as the filter checks
+    // them; one that is no new state holds the invariants as its visited copy does
+    let mut acc = r.acc;
+    let mut misses = Misses::default();
+    for st in &r.pending {
+        let code = P::invariants_hold(st);
+        if code != 0 {
+            acc.reached.add(Faults { err: crate::ERR_INVARIANT, inv: code });
+        }
+
+        misses.words.extend_from_slice(st.as_ref());
+        misses.fps.push(P::fingerprint(st));
+    }
+
+    drop(r.pending);
+    let (c, cur) = s.level(cur, next, misses, acc, r.seed, tot.depth)?;
+    tot.gen_all += if r.seed { P::INIT_GENERATED } else { c.gen_all };
+    tot.gen_in += c.gen_in;
+    tot.distinct += cur.states;
+    s.finish(tot, cur)
+}
+
+impl<'e, P: Spec, E: Engine<P>> Search<'e, P, E> {
+    fn new(eng: &'e mut E, store: Store, ram: u64, threads: usize, levels: bool, merged: bool) -> Self {
+        let g = eng.geo();
+        let chunk = eng.chunk().max(1);
+        let per_miss = (P::W * 8 + 16) as u64;
+        Search {
+            store,
+            held: 0,
+            limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
+            batch: chunk.max(MIN_BATCH).max((ram / 4 / per_miss) as usize),
+            piece: (ram / 4 / 8).max(MIN_PIECE),
+            chunk,
+            span: chunk,
+            streak: 0,
+            threads: threads.max(1),
+            levels: levels.then(Vec::new),
+            merged,
+            eng,
+            _p: PhantomData,
+        }
+    }
+
+    /// Appends `states` to `f`, packed 2^16 at a time
+    fn push_states(&mut self, f: &mut Frontier, states: &[P::St]) -> Result<()> {
+        const PIECE: usize = 1 << 16;
+        let mut words = Vec::with_capacity(PIECE.min(states.len()) * P::W);
+        for part in states.chunks(PIECE) {
+            words.clear();
+            for st in part {
+                words.extend_from_slice(st.as_ref());
+            }
+
+            f.push(&mut self.store, &words)?;
+        }
+
+        Ok(())
+    }
+
+    /// Runs the levels from `cur` on; the totals and the tier's report
+    fn finish(mut self, mut tot: Totals, mut cur: Frontier) -> Result<(Totals, Value)> {
+        while cur.states > 0 {
+            tot.depth += 1;
+            tot.widest = tot.widest.max(cur.states);
+            let next = Frontier::new(P::W, self.chunk);
+            let (c, next) = self.level(cur, next, Misses::default(), Counts::default(), false, tot.depth)?;
+            tot.gen_all += c.gen_all;
+            tot.gen_in += c.gen_in;
+            tot.distinct += next.states;
+            cur = next;
+        }
+
+        let mut report = self.store.report();
+        report["hot_limit"] = json!(self.limit);
+        report["batch"] = json!(self.batch);
+        report["chunk"] = json!(self.chunk);
+        if let Some(l) = self.levels.take() {
+            report["levels"] = json!(l);
+        }
+
+        Ok((tot, report))
+    }
+
+    /// Expands every state of `cur`, a level at `depth`, onto `next` (which may already hold
+    /// some of the level's new states, with `misses` and `acc` what was found before); what the
+    /// expansion counted and the next level. A level's errors are reported once all of it has
+    /// run, as the plain search reports them
+    fn level(&mut self, mut cur: Frontier, mut next: Frontier, mut misses: Misses, mut acc: Counts, seed: bool, depth: u64) -> Result<(Counts, Frontier)> {
         let t = Instant::now();
         let width = cur.states;
-        let mut next = Frontier::new(P::W, self.chunk);
-        let mut acc = Counts::default();
-        let mut misses = Misses::default();
         while let Some(words) = cur.pop(&mut self.store)? {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
         }
@@ -927,8 +1016,14 @@ impl<P: Spec, E: Engine<P>> Search<'_, P, E> {
         self.drain(&mut misses, &mut next)?;
         next.seal(&mut self.store)?;
         self.eng.end_level()?;
-        check::<P>(acc.expand.err, acc.expand.inv)?;
-        check::<P>(acc.reached.err, acc.reached.inv)?;
+        if self.merged {
+            let mut f = acc.expand;
+            f.add(acc.reached);
+            check::<P>(f.err, f.inv)?;
+        } else {
+            check::<P>(acc.expand.err, acc.expand.inv)?;
+            check::<P>(acc.reached.err, acc.reached.inv)?;
+        }
         if let Some(l) = &mut self.levels {
             let ms = t.elapsed().as_secs_f64() * 1e3;
             eprintln!("level {depth} states {width} new {} ms {ms:.3}", next.states);

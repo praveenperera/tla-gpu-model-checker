@@ -8,9 +8,9 @@ use std::time::Instant;
 use color_eyre::eyre::Result;
 use serde_json::{Value, json};
 
-use super::{Config, Counts, Engine, Expanded, Faults, Misses, decode, search};
+use super::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, Resume, Store, decode, par_sort, search};
 use crate::cset;
-use crate::generated::{CSet, FpTable, GenSink, LevelSink, Spec, first_failure, par_over, summary};
+use crate::generated::{Auto, CSet, FpTable, GenSink, LevelSink, Spec, first_failure, par_over, peak_rss, summary};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, MAX_PROBE};
 
 /// Probes after which a level-table insert overflows the span; linear probing at half load
@@ -152,6 +152,55 @@ impl<P: Spec> Engine<P> for Cpu<P> {
         par(&[words], self.threads, || (), |_, a| a.store(0, Ordering::Relaxed));
         Ok(())
     }
+}
+
+/// The largest power of two at most `n`, and at least `lo`
+fn floor_pow2(n: u64, lo: u64) -> u64 {
+    let n = n.max(lo).max(1);
+    1 << (63 - n.leading_zeros())
+}
+
+/// Carries on with the compact set and the spill tier a plain CPU search (`gen-cpu-bfs`
+/// without `--slots`) whose table can grow no further within `a.ram`: the table's keys become
+/// sorted runs a piece at a time, then the table is freed for a level table of `a.ram / 16`
+/// bytes (2^20..=2^26 slots) and a hot tier of `a.ram / 4` bytes, and runs and frontier chunks may take
+/// `a.ram / 4` before they go to files under `a.dir`. The table and the frontier filled the
+/// budget, so while the keys move the runs in memory come on top of it `start` is when the search began, and
+/// `extra` its summary's extra fields so far
+pub(crate) fn resume<P: Spec>(inline: bool, threads: usize, table: FpTable, r: Resume<P>, a: &Auto, start: Instant, mut extra: Value) -> Result<Value> {
+    let cfg = Config { dir: a.dir.clone(), ram: a.ram / 4 };
+    let mut store = Store::new(&cfg, threads)?;
+    // each slot holds its key at most once, so the pieces need no dedup, and runs that share
+    // no key never drop one merging
+    let piece = (cfg.ram / 4 / 8).max(MIN_PIECE) as usize;
+    let t_runs = Instant::now();
+    for slots in table.0.chunks(piece) {
+        let mut keys: Vec<u64> = par(&[slots], threads, Vec::new, |v, s| {
+            let k = s.load(Ordering::Relaxed);
+            if k != 0 {
+                v.push(k);
+            }
+        })
+        .concat();
+        par_sort(&mut keys, |&k| k, threads);
+        store.add_run(keys)?;
+    }
+
+    drop(table);
+    let runs_s = t_runs.elapsed().as_secs_f64();
+    // 8 bytes a slot
+    let slots = floor_pow2(a.ram / 16 / 8, 1 << 20).min(1 << 26);
+    let nb = floor_pow2(a.ram / 4 / cset::WORDS as u64 / 8, cset::MIN_NB).min(1 << 32);
+    let mut eng = Cpu::<P> { level: FpTable::new(slots), hot: CSet::new(nb)?, threads, inline, chunk: (slots / 8) as usize, _p: PhantomData };
+    let (tot, spill) = super::resume::<P, _>(&mut eng, store, cfg.ram, threads, r)?;
+    let secs = start.elapsed().as_secs_f64();
+    let g = eng.hot.g;
+    extra["level_slots"] = json!(slots);
+    extra["auto"]["table_to_runs_s"] = json!(runs_s);
+    extra["compact"] = json!({"buckets": g.nb, "entry_bits": g.wbits, "per_bucket": g.per, "bytes": g.bytes()});
+    extra["spill"] = spill;
+    extra["rss_peak"] = json!(peak_rss());
+    Ok(summary::<P>("cpu", &tot, secs, extra))
 }
 
 /// `gen-cpu-bfs --compact <nb> --spill`: the hot tier holds `nb` buckets and the level table
