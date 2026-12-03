@@ -208,6 +208,18 @@
       ]
     },
     {
+      "path": "specs/regress/SymEdges.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymEdges.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
       "path": "specs/regress/SymAcross.tla",
       "models": [
         {
@@ -240,6 +252,15 @@
           "distinctStates": 3,
           "totalStates": 5,
           "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SymTableau.tla",
+      "models": [
+        {
+          "path": "specs/regress/SymTableau.cfg",
+          "result": "liveness failure"
         }
       ]
     },

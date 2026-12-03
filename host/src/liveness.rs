@@ -441,11 +441,17 @@ fn search<P: Spec>(
 
                 // a step reached through several actions is one edge. Under SYMMETRY a node
                 // stands for an orbit, and steps to different states of it can differ in
-                // their atoms; TLC keeps each such transition to a state it has not expanded
-                // yet, the state itself included, so each distinct one is kept
+                // their atoms. TLC keeps each such transition to a state it has not expanded
+                // yet, the state itself included, but only the first, in the order the stutter
+                // and then the successors were generated, to one it has: the states before
+                // `src`, as a one-worker search expands them in id order
                 let bits = |e: usize| &p.ebits[e * ew..(e + 1) * ew];
                 run.sort_unstable_by(|a, b| (a.0, bits(a.1), a.1).cmp(&(b.0, bits(b.1), b.1)));
                 run.dedup_by(|b, a| a.0 == b.0 && bits(a.1) == bits(b.1));
+                if run.iter().any(|&(id, _)| id < src) {
+                    run.sort_unstable_by_key(|&(id, e)| (id, e));
+                    run.dedup_by(|b, a| a.0 == b.0 && a.0 < src);
+                }
                 for &(id, e) in run.iter() {
                     g.dst.push(id);
                     g.ebits.extend_from_slice(&p.ebits[e * ew..(e + 1) * ew]);

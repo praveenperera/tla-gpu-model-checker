@@ -1,8 +1,9 @@
 ---- MODULE SymLive ----
 \* Initial-state, [][A]_v and []P properties, which TLC checks under SYMMETRY without a
-\* warning, and liveness properties, which it checks over the symmetry-reduced graph with
-\* one: with all done, Pass moves the turn to a symmetric state, a step TLC keeps as a
-\* self-loop of that state, which makes the cycle there fair and NeverAllDone fail
+\* warning, and liveness properties. NeverAllDone, made of <>[] alone, is checked over the
+\* symmetry-reduced graph with TLC's warning: with all done, Pass moves the turn to a symmetric
+\* state, a step TLC keeps as a self-loop of that state, which makes the cycle there fair and
+\* NeverAllDone fail. EventuallyDone and LeadsTo need a tableau and are refused under SYMMETRY
 EXTENDS Naturals, TLC
 CONSTANTS a, b
 Procs == {a, b}

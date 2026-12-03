@@ -1,8 +1,9 @@
 ---- MODULE SymMutex ----
-\* A lock shared by symmetric processes under weak or strong fairness. Starve holds under
-\* SFSpec without SYMMETRY, but TLC reports it violated with SYMMETRY: the reduced graph
-\* evaluates each process's fairness on one state per orbit, which is why TLC warns that
-\* liveness under symmetry is unreliable, and the check must report what TLC does
+\* A lock shared by symmetric processes under weak or strong fairness. LockFreed and
+\* ServedCycles, made of []<> alone, are checked over the symmetry-reduced graph as TLC checks
+\* them. Starve and SomeoneEnters need a tableau and are refused under SYMMETRY: Starve holds
+\* under SFSpec, yet TLC reports it violated with SYMMETRY, a verdict that depends on which
+\* state of each orbit its search meets first
 EXTENDS Naturals, TLC
 CONSTANTS a, b, c
 Procs == {a, b, c}

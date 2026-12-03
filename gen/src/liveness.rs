@@ -138,6 +138,28 @@ impl Tf {
         }
     }
 
+    /// Whether TLC checks this formula without a tableau: each term of its disjunctive normal
+    /// form is a conjunction of `[]<>A` and `<>[]A` for non-temporal A, which TLC turns into
+    /// conditions on the cycles of the state graph itself
+    fn tableau_free(&self) -> bool {
+        let flat = |x: &Tf| !matches!(x, Tf::Always(_) | Tf::Eventually(_)) && x.non_temporal();
+        match self {
+            Tf::Bool(_) => true,
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::tableau_free),
+            Tf::Always(x) => matches!(&**x, Tf::Eventually(y) if flat(y)),
+            Tf::Eventually(x) => matches!(&**x, Tf::Always(y) if flat(y)),
+            Tf::State(..) | Tf::Step(..) => false,
+        }
+    }
+
+    fn non_temporal(&self) -> bool {
+        match self {
+            Tf::Bool(_) | Tf::State(..) | Tf::Step(..) => true,
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::non_temporal),
+            Tf::Always(_) | Tf::Eventually(_) => false,
+        }
+    }
+
     fn disjuncts(self) -> Vec<Tf> {
         match self {
             Tf::Or(xs) => xs,
@@ -1084,6 +1106,17 @@ impl<'a> Live<'a> {
             .map(|k| sp_map.get(&k).copied().ok_or(false))
             .collect();
 
+        if symmetry {
+            // TLC builds the graph of a property with a tableau from the concrete states it
+            // meets, so its verdict depends on which state of an orbit it reaches first, in an
+            // order this checker does not reproduce; without a tableau the graph is the state
+            // graph's, which this one matches
+            if let Some((name, _)) = checks_tf.iter().find(|(_, f)| !f.tableau_free()) {
+                return Err(format!(
+                    "PROPERTY {name} under SYMMETRY is not supported: TLC checks it with a tableau over the concrete states of each orbit it reaches, so its verdict depends on its search order. Only properties whose negation, with the fairness, is made of []<>A and <>[]A for state or action predicates A are checked under SYMMETRY; check {name} without SYMMETRY"
+                ));
+            }
+        }
         let mut checks = Vec::new();
         for (name, f) in &checks_tf {
             let f = f.fold(&st_re, &sp_re);

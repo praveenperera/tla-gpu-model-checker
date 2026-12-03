@@ -626,63 +626,61 @@ fn liveness_and_action_properties_check_with_tlc_exit_codes() {
 }
 
 /// SYMMETRY over sequences, functions and variant records holding model values counts as TLC
-/// does, and temporal PROPERTIES under SYMMETRY are checked over the reduced graph with TLC's
-/// warning, reaching TLC's verdicts and printing a behavior whose cycle may close on a
-/// symmetric image of its first state
+/// does, and refuses a value whose image leaves its type. Temporal PROPERTIES made of `[]<>` and
+/// `<>[]` under SYMMETRY are checked over the reduced graph with TLC's warning, reaching TLC's
+/// verdicts, and one that needs a tableau is refused
 #[test]
 fn symmetry_nested_values_and_liveness_match_tlc() {
     const WARNING: &str = "declaring symmetry during liveness checking is dangerous";
     let notes = |v: &Value| v["notes"].to_string();
-    // TLC: 62/131/10, 1648/4074/18 and 16/30/6
+    let check = |spec: &str, cfg: &str| {
+        run(&[
+            "check",
+            &format!("specs/regress/{spec}.tla"),
+            &format!("specs/regress/{cfg}.cfg"),
+            "--cpu",
+            "--json",
+        ])
+    };
+    // TLC's counts
     for (spec, want) in [
         ("SymSeqRec", (62, 131, 10)),
         ("SymNested", (1648, 4074, 18)),
         ("SymVariant", (16, 30, 6)),
+        ("SymAcross", (24, 93, 2)),
+        ("SymZeroWidth", (2, 3, 2)),
     ] {
-        let o = run(&[
-            "check",
-            &format!("specs/regress/{spec}.tla"),
-            "--cpu",
-            "--json",
-        ]);
+        let o = check(spec, spec);
         assert_eq!(o.status.code(), Some(0), "{spec}: {}", stdout(&o));
         assert_eq!(counts(&json(&o)), want, "{spec}");
     }
 
+    // swapping a and b takes the marker field outside {a}, where TLC counts 3 states
+    let singleton = check("SymSingleton", "SymSingleton");
+    assert_eq!(singleton.status.code(), Some(1), "{}", stdout(&singleton));
+    let msg = |o: &Output| json(o)["error"]["message"].to_string();
+    assert!(
+        msg(&singleton).contains("q.marker: holds a but not its symmetric image b"),
+        "{}",
+        stdout(&singleton)
+    );
+
     // initial-state, [][A]_v and []P properties: no warning, as TLC gives none
-    let safety = run(&[
-        "check",
-        "specs/regress/SymLive.tla",
-        "specs/regress/SymLiveSafety.cfg",
-        "--cpu",
-        "--json",
-    ]);
+    let safety = check("SymLive", "SymLiveSafety");
     assert_eq!(safety.status.code(), Some(0), "{}", stdout(&safety));
     let v = json(&safety);
     assert_eq!(counts(&v), (9, 17, 6));
     assert!(!notes(&v).contains(WARNING), "{v}");
 
-    let live = run(&[
-        "check",
-        "specs/regress/SymLive.tla",
-        "specs/regress/SymLiveLive.cfg",
-        "--cpu",
-        "--json",
-    ]);
-    assert_eq!(live.status.code(), Some(0), "{}", stdout(&live));
-    let v = json(&live);
-    assert_eq!(counts(&v), (9, 17, 6));
-    assert!(notes(&v).contains(WARNING), "{v}");
+    for (spec, cfg) in [("SymMutex", "SymMutexWFFreed"), ("SymEdges", "SymEdges")] {
+        let o = check(spec, cfg);
+        assert_eq!(o.status.code(), Some(0), "{cfg}: {}", stdout(&o));
+        assert!(notes(&json(&o)).contains(WARNING), "{cfg}");
+    }
 
     // with all done, Pass steps to the symmetric state, the self-loop that makes the cycle
     // fair; TLC prints the lasso as stuttering there
-    let fail = run(&[
-        "check",
-        "specs/regress/SymLive.tla",
-        "specs/regress/SymLiveFail.cfg",
-        "--cpu",
-        "--json",
-    ]);
+    let fail = check("SymLive", "SymLiveFail");
     assert_eq!(fail.status.code(), Some(13), "{}", stdout(&fail));
     let v = json(&fail);
     assert_eq!(v["violation"]["property"], "NeverAllDone");
@@ -696,27 +694,24 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
         serde_json::json!({"a": "done", "b": "done"})
     );
 
-    // the cycle closes on a symmetric image of state 3, and TLC goes back to it the same way
-    let starve = run(&[
-        "check",
-        "specs/regress/SymMutex.tla",
-        "specs/regress/SymMutexWFStarve.cfg",
-        "--cpu",
-    ]);
-    assert_eq!(starve.status.code(), Some(13), "{}", stdout(&starve));
-    let text = stdout(&starve);
-    assert!(text.contains("Back to state 3: <Leave(a)>"), "{text}");
+    let served = check("SymMutex", "SymMutexSFServed");
+    assert_eq!(served.status.code(), Some(13), "{}", stdout(&served));
+    assert_eq!(json(&served)["violation"]["property"], "ServedCycles");
 
-    // Starve holds under strong fairness, yet TLC reports it violated under SYMMETRY
-    let sf = run(&[
-        "check",
-        "specs/regress/SymMutex.tla",
-        "specs/regress/SymMutexSFStarve.cfg",
-        "--cpu",
-        "--json",
-    ]);
-    assert_eq!(sf.status.code(), Some(13), "{}", stdout(&sf));
-    assert_eq!(json(&sf)["violation"]["kind"], "temporal");
+    // ~> and <> need a tableau, whose verdict under SYMMETRY depends on TLC's search order
+    for (spec, cfg, prop) in [
+        ("SymTableau", "SymTableau", "Prop"),
+        ("SymMutex", "SymMutexSFStarve", "Starve"),
+        ("SymLive", "SymLiveLive", "EventuallyDone"),
+    ] {
+        let o = check(spec, cfg);
+        assert_eq!(o.status.code(), Some(1), "{cfg}: {}", stdout(&o));
+        assert!(
+            msg(&o).contains(&format!("PROPERTY {prop} under SYMMETRY is not supported")),
+            "{cfg}: {}",
+            stdout(&o)
+        );
+    }
 }
 
 #[test]
