@@ -864,6 +864,11 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
             "--gpu",
             "they run on the CPU",
         ),
+        (
+            opts.slots.is_some(),
+            "--slots",
+            "their visited set grows as it needs, with no fixed table",
+        ),
     ];
     match other.into_iter().find(|o| o.0) {
         Some((_, flag, why)) => Err(Stop::new(

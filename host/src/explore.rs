@@ -66,11 +66,13 @@ impl Hasher for FpHasher {
 type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
 
 /// What `successors` reports for one state: the successors the CONSTRAINT keeps, in order,
-/// each as many times as TLC generates it, and how many failed to evaluate
+/// each as many times as TLC generates it, how many failed to evaluate, and how many of
+/// `kept` came before the first that failed
 struct Record<St> {
     kept: Vec<St>,
     gen_all: u64,
     failed: u64,
+    failed_at: Option<usize>,
 }
 
 impl<St: Copy> GenSink<St> for Record<St> {
@@ -84,6 +86,7 @@ impl<St: Copy> GenSink<St> for Record<St> {
 
     fn overflow(&mut self) {
         self.failed += 1;
+        self.failed_at.get_or_insert(self.kept.len());
     }
 }
 
@@ -104,6 +107,9 @@ struct Expanded {
     gen_in: u64,
     /// Successors that failed to evaluate, which stop the run
     failed: u64,
+    /// How many of its successors TLC writes before the first that failed to evaluate stops
+    /// it: TLC tries the actions in the order `successors` does
+    before_failure: usize,
     dead: bool,
     /// Its successors, a range of its chunk's `succ`
     first: usize,
@@ -186,17 +192,26 @@ fn expand_chunk<P: Spec>(
         kept: Vec::new(),
         gen_all: 0,
         failed: 0,
+        failed_at: None,
     };
     let mut traced = Vec::new();
     for s in states {
         rec.kept.clear();
         rec.gen_all = 0;
         rec.failed = 0;
+        rec.failed_at = None;
         traced.clear();
         let n = P::successors(s, inline, &mut rec);
         P::traced_successors(s, &mut |k, t| traced.push((k, *t)));
         let first = chunk.succ.len();
+        let failed_at = rec.failed_at.unwrap_or(usize::MAX);
+        // the successors whose first copy comes before the failure
+        let (mut at, mut before_failure) = (0, 0);
         align(&rec.kept, &traced, |slot, mult, t| {
+            if at < failed_at {
+                before_failure += 1;
+            }
+            at += mult as usize;
             let fp = P::fingerprint(t);
             // a state visited before this level cannot be new, so its invariants wait
             let inv = if seen.contains(&fp) {
@@ -217,6 +232,7 @@ fn expand_chunk<P: Spec>(
             gen_all: rec.gen_all,
             gen_in: rec.kept.len() as u64,
             failed: rec.failed,
+            before_failure,
             dead: n == 0 && deadlock,
             first,
             len: chunk.succ.len() - first,
@@ -408,17 +424,23 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<V
     let mut bound = Bound::default();
     let live = if P::meta().live.on && !args.skip_liveness {
         let mut tot = Totals::default();
-        let res =
-crate::liveness::run_counted::<P>(
+        let res = crate::liveness::run_counted::<P>(
             args.inline,
             threads,
             !args.trace.no_trace,
             args.deadlock::<P>(),
             &mut tot,
         );
+        // a step that fails a [][A]_v conjunct stops the pass as a violation, and one that
+        // fails to evaluate it as an error; either way the dump stops at the first such step
+        // in the last level, as TLC checks each step as it generates it
+        let action = match &res {
+            Ok(out) => out["status"] == "property_violated" && out["kind"] == "action",
+            Err(_) => true,
+        };
         bound = Bound {
             levels: Some(tot.depth),
-            action: matches!(&res, Ok(out) if out["status"] == "property_violated" && out["kind"] == "action"),
+            action,
         };
         Some(res)
     } else {
@@ -519,18 +541,22 @@ fn search<P: Spec>(
                         c.pruned(e.gen_all - e.gen_in - e.failed);
                     }
 
-                    // TLC stops on such a state before writing anything from it; the level
-                    // reports the one `check` ranks first, as the plain search does
+                    // the level reports the error `check` ranks first, as the plain search
+                    // does, while the dump stops where TLC meets the first: a deadlock
+                    // before writing anything from the state, and a successor that fails
+                    // to evaluate after the ones the actions before it built
                     if e.failed > 0 {
                         err |= ERR_ENCODING;
-                        dump.stopped = true;
                     }
                     if e.dead {
                         err |= ERR_DEADLOCK;
                         dump.stopped = true;
                     }
 
-                    for s in &chunk.succ[e.first..e.first + e.len] {
+                    for (i, s) in chunk.succ[e.first..e.first + e.len].iter().enumerate() {
+                        if e.failed > 0 && i == e.before_failure {
+                            dump.stopped = true;
+                        }
                         let new = seen.insert(s.fp);
                         if let Some(c) = cov.as_deref_mut() {
                             c.step(s.slot, s.mult, new);
@@ -558,6 +584,9 @@ fn search<P: Spec>(
                                 dump.stopped = true;
                             }
                         }
+                    }
+                    if e.failed > 0 {
+                        dump.stopped = true;
                     }
                 }
             }

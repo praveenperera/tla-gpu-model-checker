@@ -1643,7 +1643,8 @@ fn usage_error_with_json_prints_one_object() {
     assert!(message.contains("--frontier"), "{message}");
 
     // the labeled search behind --dump-dot and --coverage is a breadth-first search on the
-    // CPU with its own visited set, which stops at the first violation and saves no checkpoint
+    // CPU with its own visited set, which stops at the first violation, saves no checkpoint
+    // and has no fixed table for --slots to size
     for flags in [
         &["--dump-dot", "g.dot", "--gpu"][..],
         &["--coverage", "--gpu"],
@@ -1654,11 +1655,16 @@ fn usage_error_with_json_prints_one_object() {
         &["--coverage", "--simulate"],
         &["--dump-dot", "g.dot", "--checkpoint", "ck"],
         &["--coverage", "--recover", "ck"],
+        &["--coverage", "--slots", "1"],
+        &["--dump-dot", "g.dot", "--slots", "2^20"],
     ] {
         let out = run(&[&["check", "cli/tests/specs/Jugs.tla", "--json"][..], flags].concat());
         assert_eq!(out.status.code(), Some(1), "{flags:?}");
         let v = json(&out);
         assert_eq!(v["error"]["kind"], "usage", "{flags:?}");
+        let message = v["error"]["message"].as_str().expect("a message");
+        let other = flags.iter().rfind(|f| f.starts_with("--")).expect("a flag");
+        assert!(message.contains(other), "{flags:?}: {message}");
     }
 }
 
@@ -3289,6 +3295,15 @@ fn dump_dot_and_coverage_match_tlc() {
             coverage: None,
             pruned: 0,
         },
+        Case {
+            // Big's step to the state that fails Small is written before Div fails to
+            // evaluate, as TLC tries Big first; the run reports the violation
+            args: &["cli/tests/specs/DivStep.tla"],
+            oracle: "divstep",
+            exit: 12,
+            coverage: None,
+            pruned: 0,
+        },
     ];
 
     let dir = tempfile::tempdir().expect("temp dir");
@@ -3379,6 +3394,48 @@ fn dump_dot_and_coverage_match_tlc() {
         (Some(2), Some(1))
     );
 
+    // A builds x = 1 once and B, the next action, three times; neither labeling list says
+    // which of the four copies is whose, so the extra copies go to A. The totals and the
+    // graph's states and steps are TLC's; TLC's split is A 1:1 and B 0:3
+    let multi = dir.path().join("multilabel.dot");
+    let multi_arg = multi.to_str().expect("utf-8 path");
+    let out = run(&[
+        "check",
+        "cli/tests/specs/MultiLabel.tla",
+        "--coverage",
+        "--dump-dot",
+        multi_arg,
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(counts(&v), (2, 5, 2), "{v}");
+    assert_eq!(
+        coverage_rows(&v),
+        [
+            ("Init".to_string(), 1, 1),
+            ("A".to_string(), 1, 3),
+            ("B".to_string(), 0, 1)
+        ]
+    );
+    let ours = parse_dot(&std::fs::read_to_string(&multi).expect("the dump"));
+    let tlc = parse_dot(
+        &std::fs::read_to_string(repo().join("results/tlc/dump/multilabel.dot"))
+            .expect("TLC's dump"),
+    );
+    let steps = |g: &Dot| -> Vec<(String, String)> {
+        g.edges
+            .iter()
+            .map(|(a, b, _)| (a.clone(), b.clone()))
+            .collect()
+    };
+    assert_eq!(
+        (&ours.states, &ours.initial, &ours.ranks, steps(&ours)),
+        (&tlc.states, &tlc.initial, &tlc.ranks, steps(&tlc))
+    );
+    let labels: Vec<&str> = ours.edges.iter().map(|e| e.2.as_str()).collect();
+    assert_eq!(labels, ["A", "A", "A", "B"]);
+
     // the flags leave the verdict of a model with liveness PROPERTIES to the liveness pass,
     // which reports the initial state's violation before the deadlock or the failed
     // division after it, and the diagnostics stop where it stopped
@@ -3436,12 +3493,40 @@ fn dump_dot_and_coverage_match_tlc() {
         [("Init".to_string(), 1, 1), ("Next".to_string(), 2, 2)]
     );
 
+    // and at the first step whose action PROPERTY fails to evaluate: A's step to x = 1, so
+    // B's step from the same state is not written. TLC writes that edge twice, the same edge
+    // of its strict digraph
+    let act = dir.path().join("actionfail.dot");
+    let act_arg = act.to_str().expect("utf-8 path");
+    let out = run(&[
+        "check",
+        "cli/tests/specs/ActionFail.tla",
+        "--cpu",
+        "--coverage",
+        "--dump-dot",
+        act_arg,
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(76), "{}", stdout(&out));
+    let mut tlc = parse_dot(
+        &std::fs::read_to_string(repo().join("results/tlc/dump/actionfail.dot"))
+            .expect("TLC's dump"),
+    );
+    tlc.edges.dedup();
+    let ours = parse_dot(&std::fs::read_to_string(&act).expect("the dump"));
+    assert_eq!(ours, tlc);
+    assert_eq!(
+        ours.edges,
+        [("x = 0".to_string(), "x = 1".to_string(), "A".to_string())]
+    );
+
     // a run that ends in an error still reports what it explored: a step that fails to
     // evaluate stops LiveDiv's search before any state is new, and Prop's conjunct fails to
-    // evaluate on LiveAssert's first level
+    // evaluate on LiveAssert's first step, x = 0 to itself, where TLC's dump stops too while
+    // the counts take the whole level
     for (spec, extra, code, next, graph) in [
         ("LiveDiv", &["--skip-liveness"][..], 75, (0, 0), (1, 0)),
-        ("LiveAssert", &[][..], 76, (1, 2), (2, 2)),
+        ("LiveAssert", &[][..], 76, (1, 2), (1, 1)),
     ] {
         let tla = format!("cli/tests/specs/{spec}.tla");
         let mut args = vec![
@@ -4500,11 +4585,14 @@ fn checkpoints_resume_under_every_cpu_backend() {
 
 /// `--dump-dot` and `--coverage` under every CPU backend: the zero-rustc backends run the
 /// labeled search through the model ABI, so each writes the dump and counts rustc does and
-/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`
+/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, and
+/// each places a successor that fails to evaluate where `successors` met it
 #[test]
 fn dump_dot_and_coverage_agree_across_cpu_backends() {
-    let cases: [(&str, &[&str], &str, i32); 5] = [
+    let cases: [(&str, &[&str], &str, i32); 6] = [
         ("cli/tests/specs/Coverage.tla", &[], "ok", 0),
+        // the dump keeps Big's step, built before Div fails to evaluate
+        ("cli/tests/specs/DivStep.tla", &[], "violation", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",

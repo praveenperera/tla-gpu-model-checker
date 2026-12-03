@@ -269,11 +269,11 @@ struct CheckArgs {
     /// Write the explored state graph to PATH as Graphviz DOT, as TLC's `-dump dot,actionlabels`
     /// does: initial states filled, one edge per generated transition labeled with its action.
     /// CPU only; runs a deterministic search that labels every transition
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover"])]
+    #[arg(long, value_name = "PATH", conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     dump_dot: Option<PathBuf>,
     /// Report how many states each action generated and how many were new, as TLC's
     /// `-coverage` does, flagging actions that generated none. CPU only
-    #[arg(long, conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover"])]
+    #[arg(long, conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     coverage: bool,
     /// Print one JSON object on stdout instead of the human-readable summary
     #[arg(long)]
