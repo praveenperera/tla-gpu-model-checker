@@ -131,3 +131,18 @@ fn init_codes_name_a_failing_initial_state() {
     assert_eq!(codes.len(), model.init_states());
     assert!(codes.iter().any(|&c| c != 0), "{codes:?}");
 }
+
+/// A buffer past Metal's limit is an `AllocError`, which the CLI routes to the CPU
+#[test]
+fn a_buffer_past_metal_s_limit_is_an_alloc_error() {
+    let gpu = warpspec_metal::runtime::Gpu::new().expect("a Metal device");
+    let e = gpu
+        .buffer(gpu.max_buffer() + 1, "the walks' states")
+        .err()
+        .expect("past the limit");
+    assert!(
+        e.downcast_ref::<warpspec_metal::runtime::AllocError>()
+            .is_some(),
+        "{e:#}"
+    );
+}

@@ -29,7 +29,7 @@ use warpspec_metal::bfs::{
 };
 use warpspec_metal::compact::{self, Full, Limit, MAX_CANDS, SpillOptions};
 use warpspec_metal::live;
-use warpspec_metal::runtime::{CompileError, Gpu as MetalGpu};
+use warpspec_metal::runtime::{AllocError, CompileError, Gpu as MetalGpu};
 use warpspec_metal::sim::{CHUNK, Options as SimOptions, Simulator};
 use warpspec_metal::trace::Tracer;
 use warpspec_metal::{InvFailure, Liveness, Model, ModelMeta};
@@ -1243,6 +1243,9 @@ fn simulate(
             describe(report, opts, &Backend::Cpu);
             return Ok(Stage::Then(Backend::Cpu));
         }
+        Err(e) if e.downcast_ref::<AllocError>().is_some() => {
+            return sim_off_gpu(opts, report, e);
+        }
         Err(e) => return Err(Stop::new(StopKind::GpuUnavailable, format!("{e:#}"))),
     };
     report.timings.build_s = sim.compile_s;
@@ -1263,9 +1266,6 @@ fn simulate(
     }
 
     let start = std::time::Instant::now();
-    fn failed(e: impl std::fmt::Display) -> Stop {
-        Stop::new(StopKind::Runner, format!("the Metal simulation: {e:#}"))
-    }
     let o = SimOptions {
         traces: plan.traces,
         depth: plan.depth,
@@ -1275,7 +1275,10 @@ fn simulate(
         group: GROUP,
     };
     // TLC checks every initial state before it walks from any
-    let codes = sim.init_codes().map_err(failed)?;
+    let codes = match sim.init_codes() {
+        Ok(c) => c,
+        Err(e) => return sim_off_gpu(opts, report, e),
+    };
     let (walked, ended, seconds, extra) = match gpu_sim::init_failure(&codes) {
         Some(e) => (
             Walked::default(),
@@ -1284,7 +1287,11 @@ fn simulate(
             json!({"device": sim.device()}),
         ),
         None => {
-            let out = sim.run(&o).map_err(failed)?;
+            // the walks' buffers, allocated per run, may not fit beside the model's
+            let out = match sim.run(&o) {
+                Ok(out) => out,
+                Err(e) => return sim_off_gpu(opts, report, e),
+            };
             let t = out.totals;
             let ended = match out.failed {
                 None => Ended::Passed,
@@ -1336,6 +1343,31 @@ fn simulate(
     }
     report.timings.run_s = start.elapsed().as_secs_f64();
     Ok(Stage::Done(verdict))
+}
+
+/// A simulation that failed with `e`: a buffer Metal could not give goes to the CPU under the
+/// auto choice with a capacity blocker, as the CUDA simulation's does, and `--gpu` refuses
+/// it; any other failure stops the check
+fn sim_off_gpu(
+    opts: &CheckOptions,
+    report: &mut Draft,
+    e: color_eyre::eyre::Report,
+) -> Result<Stage, Stop> {
+    if e.downcast_ref::<AllocError>().is_none() {
+        return Err(Stop::new(
+            StopKind::Runner,
+            format!("the Metal simulation: {e:#}"),
+        ));
+    }
+    let b = Blocker::new(
+        Kind::Capacity,
+        format!("the simulation's walks do not fit on the GPU: {e:#}"),
+        "lower --num-traces, which bounds the walks the GPU holds at once, or check on the CPU",
+    )
+    .about(SubjectKind::Flag, "--num-traces");
+    off_gpu(opts, report, Gpu::Metal, vec![b])?;
+    describe(report, opts, &Backend::Cpu);
+    Ok(Stage::Then(Backend::Cpu))
 }
 
 /// The counterexample of a simulation that `ended` on `cause`: the failing behavior walked
@@ -1423,6 +1455,52 @@ fn sim_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn check(extra: &[&str]) -> CheckOptions {
+        use clap::Parser;
+        let cli = crate::Cli::try_parse_from([&["warpspec", "check", "S.tla"], extra].concat())
+            .expect("the arguments parse");
+        let crate::Cmd::Check(args) = cli.cmd else {
+            panic!("a check")
+        };
+        crate::check_options(*args, crate::cpu_backend::CpuBackendChoice::Auto)
+    }
+
+    /// Walks whose buffers Metal cannot give go to the CPU with a capacity blocker under the
+    /// auto choice, as the CUDA simulation's do, and `--gpu` refuses them with it; any other
+    /// failure stops the check
+    #[test]
+    fn a_simulation_past_metal_s_memory_goes_to_the_cpu() {
+        let oom = || {
+            color_eyre::eyre::Report::new(AllocError(
+                "the walks' states: Metal could not allocate 68719476736 bytes".into(),
+            ))
+        };
+        let mut report = Draft::new(None);
+        let stage = sim_off_gpu(&check(&["--simulate"]), &mut report, oom()).expect("to the CPU");
+        assert!(matches!(stage, Stage::Then(Backend::Cpu)));
+        let off = report.gpu_ineligible.expect("a blocker");
+        assert_eq!(off.blockers[0].kind, Kind::Capacity);
+        assert_eq!(
+            off.blockers[0].subject.as_ref().map(|s| s.name.as_str()),
+            Some("--num-traces")
+        );
+        assert_eq!(report.backend, Some("cpu"));
+
+        let mut report = Draft::new(None);
+        assert!(sim_off_gpu(&check(&["--simulate", "--gpu"]), &mut report, oom()).is_err());
+        let refused = report.gpu_ineligible.expect("the blocker it refused with");
+        assert_eq!(refused.blockers[0].kind, Kind::Capacity);
+
+        let stop = sim_off_gpu(
+            &check(&["--simulate"]),
+            &mut Draft::new(None),
+            color_eyre::eyre::eyre!("a command buffer failed"),
+        )
+        .err()
+        .expect("any other failure stops the check");
+        assert_eq!(stop.kind, StopKind::Runner);
+    }
 
     /// An M4 Pro's limits: 28 GiB a buffer, a 36 GiB working set
     fn m4_pro() -> Limits {
