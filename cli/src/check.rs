@@ -220,35 +220,26 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
 
     report.continue_search = opts.continue_search;
     // checkpoints save the CPU search, so the default backend is the CPU's
-    let (backend, note) = match opts.simulate {
-        Some(_) => simulation_backend(opts.backend)?,
-        None => {
-            let choice = match (backend_choice(opts, report)?, &opts.checkpoint) {
-                (BackendChoice::Auto, Some(_)) => BackendChoice::Cpu,
-                (b, _) => b,
-            };
-            let setup = GpuSetup {
-                cache_root: &cache.root,
-                nvrtc: nvrtc_consent(
-                    opts,
-                    std::env::var("WARPSPEC_INSTALL_NVRTC").ok().as_deref(),
-                    cc_toolchain::interactive(),
-                ),
-                progress: opts.progress,
-            };
-            let backend = match Backend::resolve(choice, setup) {
-                Ok(b) => b,
-                Err((gpu, missing)) => {
-                    eligibility::off_gpu(opts, report, gpu, vec![missing])?;
-                    Backend::Cpu
-                }
-            };
-            (backend, None)
+    let choice = match (backend_choice(opts, report)?, &opts.checkpoint) {
+        (BackendChoice::Auto, Some(_)) => BackendChoice::Cpu,
+        (b, _) => b,
+    };
+    let setup = GpuSetup {
+        cache_root: &cache.root,
+        nvrtc: nvrtc_consent(
+            opts,
+            std::env::var("WARPSPEC_INSTALL_NVRTC").ok().as_deref(),
+            cc_toolchain::interactive(),
+        ),
+        progress: opts.progress,
+    };
+    let backend = match Backend::resolve(choice, setup) {
+        Ok(b) => b,
+        Err((gpu, missing)) => {
+            eligibility::off_gpu(opts, report, gpu, vec![missing])?;
+            Backend::Cpu
         }
     };
-    if let Some(n) = note {
-        note_to(report, opts, n);
-    }
     let backend = eligibility::unless_unsupported(opts, report, backend)?;
     if matches!(backend, Backend::Cpu) && opts.frontier.is_some() {
         // only the auto choice gets here: clap refuses --frontier with --cpu
@@ -541,6 +532,16 @@ fn run_into(opts: &CheckOptions, report: &mut Draft) -> Result<Verdict, Stop> {
     // the cache is on a disk the user chose for builds, where /tmp may be memory
     if let Search::Bfs(b) = &mut plan.search {
         b.auto_spill_dir = Some(cache.root.join("spill"));
+    }
+    // a GPU simulation's failing behavior, walked again alone for its trace
+    if let (Search::Simulate(sim), Some(behavior)) =
+        (&plan.search, cuda_found.as_ref().and_then(|f| f.replay))
+    {
+        plan.search = Search::Replay {
+            sim: *sim,
+            behavior,
+        };
+        plan.threads = 1;
     }
     let output = match (runner::run(&built.exe, &plan), &cuda_found) {
         (Ok(o), _) => o,
@@ -879,26 +880,6 @@ fn continued(report: &mut Draft, opts: &CheckOptions, verdict: &mut Verdict) {
             );
         }
         _ => {}
-    }
-}
-
-/// The backend a simulation runs on: the CPU, as no GPU backend walks random behaviors yet.
-/// The default backend says so in a note, and `--gpu` refuses
-fn simulation_backend(choice: BackendChoice) -> Result<(Backend, Option<String>), Stop> {
-    match choice {
-        BackendChoice::Cpu => Ok((Backend::Cpu, None)),
-        BackendChoice::Auto => Ok((
-            Backend::Cpu,
-            Some(
-                "simulating on the CPU: --simulate has no GPU kernels yet (--cpu skips this note)"
-                    .to_string(),
-            ),
-        )),
-        BackendChoice::Gpu => Err(Stop::new(
-            StopKind::Usage,
-            "--gpu: --simulate has no GPU kernels yet, so a simulation runs on the CPU only",
-        )
-        .with_hint("drop --gpu or pass --cpu to run the simulation on the CPU")),
     }
 }
 

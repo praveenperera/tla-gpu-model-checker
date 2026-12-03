@@ -1,5 +1,5 @@
 //! Checks a GPU backend cannot run, whatever found why: the machine (no device or toolchain),
-//! the flags (a mode the backend lacks), the generator (liveness PROPERTIES, what the lowering
+//! the flags (a mode the backend lacks, such as `--simulate` on cuda-oxide), the generator (liveness PROPERTIES, what the lowering
 //! refused) or the kernel compiler. Each reason is a warpspec-lir `gpu::Blocker`, naming the
 //! TLA+ variable, property or flag it concerns, where the spec declares it, and how to make
 //! the model GPU-eligible. Under the auto choice the check goes on on the CPU with a note;
@@ -91,12 +91,27 @@ pub fn off_gpu(
 }
 
 /// `backend`, or the CPU when a flag asks a GPU backend for what it does not support yet;
-/// `--gpu` refuses the flag instead
+/// `--gpu` refuses the flag instead. A simulation walks on the lowered kernels, which take
+/// `--no-deadlock` at run time, and cuda-oxide's runner has no simulation
 pub fn unless_unsupported(
     opts: &CheckOptions,
     report: &mut Draft,
     backend: Backend,
 ) -> Result<Backend, Stop> {
+    if opts.simulate.is_some() {
+        return Ok(match &backend {
+            Backend::Gpu(tc) if matches!(tc.build, CudaBuild::Oxide(_)) => {
+                off_gpu(
+                    opts,
+                    report,
+                    Gpu::Cuda,
+                    vec![crate::gpu_sim::oxide_blocker()],
+                )?;
+                Backend::Cpu
+            }
+            _ => backend,
+        });
+    }
     Ok(match lowered(&backend) {
         Some(gpu) if leaves_gpu(opts, report, gpu)? => Backend::Cpu,
         _ => backend,

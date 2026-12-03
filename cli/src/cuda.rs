@@ -5,23 +5,28 @@
 //!
 //! The search reports through the runner's own formats (its JSON summary, and a
 //! `checker error:` message on a stop), so `outcome::parse_runner` ranks its result exactly
-//! as it ranks the runner's, and a violation goes to the CPU runner only for its trace
+//! as it ranks the runner's, and a violation goes to the CPU runner only for its trace.
+//! `--simulate` compiles cu/sim.cuh in place of the search's kernels and walks random behaviors
+//! on the GPU; the CPU runner walks a failing behavior again alone (`--replay`) for its trace
 
 use std::path::Path;
 
 use serde_json::json;
 use warpspec_cuda::search::{Options, SearchError, Searched, SpillConfig};
-use warpspec_cuda::{CompileError, Model, ModelMeta};
+use warpspec_cuda::sim::{CHUNK, Options as SimOptions, Simulator};
+use warpspec_cuda::{CompileError, Model, ModelMeta, Program};
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::backend::{Backend, CudaBuild, GpuToolchain};
 use crate::cache::Cache;
 use crate::check::{CheckOptions, describe, note_to};
 use crate::eligibility::{Gpu, off_gpu};
+use crate::gpu_sim::{self, Ended, Walked};
 use crate::outcome::{
     EvalError, OverflowSite, RunnerOutcome, Stop, StopKind, Verdict, level_failures, parse_runner,
 };
 use crate::report::{CacheInfo, Draft};
+use crate::runner::Simulate;
 
 /// The table a search uses when `--slots` leaves it out, as the runner's default
 const DEFAULT_SLOTS: u64 = 1 << 27;
@@ -44,6 +49,9 @@ pub struct Found {
     /// Every failure the search's last level raised (`outcome::level_failures`), its verdict
     /// among them: the CPU, in TLC's order, may meet another of them first
     pub level: Vec<Verdict>,
+    /// The behavior a simulation found failing, which the CPU runner walks again alone
+    /// (`--replay`) rather than searching
+    pub replay: Option<u64>,
 }
 
 impl Found {
@@ -53,13 +61,18 @@ impl Found {
     /// way, on whichever of them TLC's order meets first; anything else is a disagreement
     pub fn settle(self, cpu: &RunnerOutcome) -> Result<(Verdict, Vec<String>), Stop> {
         let gpu = Gpu::Cuda.name();
+        let run = if self.replay.is_some() {
+            "simulation"
+        } else {
+            "search"
+        };
         // the trace is extra: a rerun that stopped before a verdict of the model, out of memory
         // or on a limit of its own, leaves the GPU's verdict standing
         if let Verdict::Stopped(stop) = &cpu.verdict {
             return Ok((
                 self.verdict,
                 vec![format!(
-                    "the {gpu} search found the violation; no counterexample trace: the CPU runner, rerun for it, stopped first: {}",
+                    "the {gpu} {run} found the violation; no counterexample trace: the CPU runner, rerun for it, stopped first: {}",
                     stop.message
                 )],
             ));
@@ -69,7 +82,7 @@ impl Found {
             // the CPU's, which names the action of an overflow in Next
             (
                 cpu.verdict.clone(),
-                format!("the {gpu} search found the violation"),
+                format!("the {gpu} {run} found the violation"),
             )
         } else if self.level.iter().any(same) {
             (
@@ -82,7 +95,7 @@ impl Found {
             return Err(Stop::new(
                 StopKind::Runner,
                 format!(
-                    "the {gpu} and CPU searches disagree: {gpu} found {:?}, the CPU {:?}",
+                    "the {gpu} and CPU {run}s disagree: {gpu} found {:?}, the CPU {:?}",
                     self.verdict, cpu.verdict
                 ),
             ));
@@ -181,7 +194,17 @@ pub fn stage(
         eprintln!("warpspec: compiling the model for {} with NVRTC", tc.arch);
     }
     let library = format!("{}, {}", nvrtc.path, nvrtc.source.name());
-    let kernels = match warpspec_cuda::compile(&nvrtc, &model, &tc.arch, cache_dir.as_deref()) {
+    let program = match opts.simulate {
+        Some(_) => Program::Simulate,
+        None => Program::Search,
+    };
+    let kernels = match warpspec_cuda::compile_program(
+        &nvrtc,
+        &model,
+        program,
+        &tc.arch,
+        cache_dir.as_deref(),
+    ) {
         Ok(k) => k,
         Err(e @ CompileError::UnsupportedArch { .. }) => {
             // the download is worth naming only when a pinned release compiles for the GPU
@@ -242,6 +265,9 @@ pub fn stage(
         return Ok(Stage::Done(Verdict::Built));
     }
 
+    if let Some(plan) = &opts.simulate {
+        return simulate(opts, plan, &model, &kernels, report);
+    }
     let search_opts = options(opts)?;
     let ran = match warpspec_cuda::search::run(&kernels, &search_opts) {
         Ok(s) => Ran::of(&model.meta, &tc, &search_opts, s),
@@ -299,10 +325,132 @@ pub fn stage(
             Some(Found {
                 level: level_failures(&ran.stderr),
                 verdict: parsed.verdict,
+                replay: None,
             }),
         )
     } else {
         Stage::Done(parsed.verdict)
+    })
+}
+
+/// A `--simulate` check on CUDA: the random walks of cu/sim.cuh, whose verdict and counts the
+/// check reports; a failing behavior goes to the CPU runner, which walks it again alone for its
+/// counterexample. A device or driver the walks cannot use goes to the CPU under the auto
+/// choice, as for the search
+fn simulate(
+    opts: &CheckOptions,
+    plan: &Simulate,
+    model: &Model,
+    kernels: &warpspec_cuda::Kernels,
+    report: &mut Draft,
+) -> Result<Stage, Stop> {
+    if let Some(stop) = gpu_sim::liveness(opts, &model.meta) {
+        return Err(stop);
+    }
+    let blocker = |e: SearchError| -> Result<Blocker, Stop> {
+        Ok(match e {
+            SearchError::Device(e) => Blocker::new(
+                Kind::Device,
+                format!("the CUDA driver cannot run the simulation: {e}"),
+                "install or update the NVIDIA driver so `nvidia-smi` lists the GPU",
+            ),
+            SearchError::Load(e) => Blocker::new(
+                Kind::KernelCompile,
+                format!("the CUDA driver could not load the model's simulation kernels: {e}"),
+                "set WARPSPEC_ARCH to this GPU's architecture, or update the NVIDIA driver to one that supports NVRTC's PTX",
+            )
+            .about(SubjectKind::Env, "WARPSPEC_ARCH"),
+            SearchError::Capacity(e) => Blocker::new(
+                Kind::Capacity,
+                e,
+                "lower --num-traces, or check on the CPU",
+            ),
+            SearchError::Stopped(m) => {
+                return Err(Stop::new(
+                    StopKind::Runner,
+                    format!("the CUDA simulation: {m}"),
+                ));
+            }
+        })
+    };
+    let sim = match Simulator::open(kernels) {
+        Ok(s) => s,
+        Err(e) => return to_cpu(opts, report, blocker(e)?),
+    };
+    // the runner's own words, which parse to the same stop
+    if model.meta.init_states() == 0 {
+        let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
+        return Ok(Stage::Done(parse_runner(false, "", msg).verdict));
+    }
+    let start = std::time::Instant::now();
+    let failed = |e: SearchError| Stop::new(StopKind::Runner, format!("the CUDA simulation: {e}"));
+    let o = SimOptions {
+        traces: plan.traces,
+        depth: plan.depth,
+        seed: plan.seed,
+        deadlock: gpu_sim::deadlock(opts, &model.meta),
+        chunk: CHUNK,
+    };
+    // TLC checks every initial state before it walks from any
+    let codes = sim.init_codes().map_err(failed)?;
+    let device = format!("{} ({})", sim.device(), kernels.arch());
+    let (walked, ended, seconds, extra) = match gpu_sim::init_failure(&codes) {
+        Some(e) => (
+            Walked::default(),
+            e,
+            start.elapsed().as_secs_f64(),
+            json!({"device": device}),
+        ),
+        None => {
+            let out = sim.run(&o).map_err(failed)?;
+            let t = out.totals;
+            let ended = match out.failed {
+                None => Ended::Passed,
+                Some(f) => Ended::Failed {
+                    id: f.id,
+                    steps: f.steps,
+                    err: f.err,
+                    code: f.code,
+                },
+            };
+            let walked = Walked {
+                completed: t.completed,
+                steps: t.steps,
+                generated: t.generated,
+                max_depth: t.max_depth,
+            };
+            let extra = json!({
+                "device": device, "walks_at_once": o.chunk.min(plan.traces),
+                "setup_s": out.setup_s, "chunks": out.chunks,
+            });
+            (walked, ended, out.seconds, extra)
+        }
+    };
+    let ran = gpu_sim::ran(&model.meta, plan, &walked, ended, seconds, extra);
+    report.timings.run_s = start.elapsed().as_secs_f64() + sim.setup_s;
+    let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
+    report.runner_log = parsed.log;
+    report.runner = parsed.raw;
+    if let (Some(s), Some(run)) = (report.simulation.as_mut(), parsed.simulation) {
+        report.timings.search_s = run.seconds;
+        s.run = Some(run);
+    }
+    let behavior = match ended {
+        Ended::Passed => None,
+        // the CPU runner checks Init's states first whichever behavior it walks
+        Ended::Init { .. } => Some(0),
+        Ended::Failed { id, .. } => Some(id),
+    };
+    Ok(match behavior.filter(|_| !opts.no_trace) {
+        Some(b) => Stage::Then(
+            Backend::Cpu,
+            Some(Found {
+                level: vec![parsed.verdict.clone()],
+                verdict: parsed.verdict,
+                replay: Some(b),
+            }),
+        ),
+        None => Stage::Done(parsed.verdict),
     })
 }
 
@@ -404,6 +552,7 @@ mod tests {
         Found {
             level: vec![verdict.clone()],
             verdict,
+            replay: None,
         }
     }
 
@@ -459,6 +608,7 @@ mod tests {
         let gpu = Found {
             level: vec![overflow.clone()],
             verdict: overflow,
+            replay: None,
         };
         // the CPU runner, out of memory, dies before it reaches the failure
         let cpu = parse_runner(false, "", "memory allocation of 68719476736 bytes failed\n");
@@ -497,6 +647,7 @@ mod tests {
         let gpu = Found {
             level: level_failures("Error: \n   0: checker error: encoding overflow\n"),
             verdict: overflow(None),
+            replay: None,
         };
         assert_eq!(
             format!("{:?}", gpu.level),

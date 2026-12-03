@@ -21,6 +21,7 @@ mod cuda;
 mod eligibility;
 mod generator;
 mod gpu_build;
+mod gpu_sim;
 #[cfg(all(feature = "metal", target_os = "macos"))]
 mod metal;
 mod nvrtc_install;
@@ -236,7 +237,9 @@ struct CheckArgs {
     dfid: Option<std::num::NonZeroU32>,
     /// Walk random behaviors instead of searching every reachable state, as TLC's -simulate
     /// does, to hunt for deep bugs in models too large to search; a failing behavior is its
-    /// own counterexample. Checks invariants and deadlock, on the CPU
+    /// own counterexample. Checks invariants and deadlock, on the GPU (Metal, or NVIDIA through
+    /// NVRTC) when the model is GPU-eligible, else on the CPU; a seed walks the same behaviors
+    /// on either
     #[arg(
         long,
         conflicts_with_all = ["slots", "compact", "frontier", "spill", "trace_limit", "continue_search", "dfid", "checkpoint", "recover"]
@@ -731,7 +734,7 @@ mod tests {
     #[test]
     fn no_deadlock_takes_lowered_gpu_checks_to_the_cpu() {
         use crate::backend::{Backend, CudaBuild, GpuToolchain, Oxide};
-        use crate::eligibility::{Gpu, Outcome, leaves_gpu, lowered};
+        use crate::eligibility::{Gpu, Outcome, leaves_gpu, lowered, unless_unsupported};
         use crate::report::Draft;
         use warpspec_lir::gpu::{Kind, SubjectKind};
 
@@ -790,5 +793,30 @@ mod tests {
         });
         assert_eq!(lowered(&oxide), None);
         assert_eq!(lowered(&Backend::Cpu), None);
+
+        // a simulation takes --no-deadlock on the lowered kernels, and leaves cuda-oxide
+        let sim = opts(&["--simulate", "--no-deadlock"]);
+        let mut report = Draft::new(None);
+        assert!(matches!(
+            unless_unsupported(&sim, &mut report, Backend::Cpu),
+            Ok(Backend::Cpu)
+        ));
+        assert!(report.gpu_ineligible.is_none());
+        assert!(matches!(
+            unless_unsupported(&sim, &mut report, oxide.clone()),
+            Ok(Backend::Cpu)
+        ));
+        let off = report.gpu_ineligible.expect("cuda-oxide has no simulation");
+        assert_eq!(
+            off.blockers[0].subject.as_ref().map(|s| s.name.as_str()),
+            Some("WARPSPEC_CUDA_BACKEND")
+        );
+        let stop = unless_unsupported(
+            &opts(&["--simulate", "--gpu"]),
+            &mut Draft::new(None),
+            oxide,
+        )
+        .expect_err("--gpu refuses it");
+        assert!(stop.message.contains("cuda-oxide"), "{}", stop.message);
     }
 }
