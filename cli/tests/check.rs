@@ -326,6 +326,98 @@ fn long_seq_spec(dir: &Path) -> PathBuf {
     dir.join("LongSeq.tla")
 }
 
+/// WARPSPEC_CUDA_BACKEND picks how CUDA kernels compile, and a value that names neither way
+/// stops `--gpu` with the variable named
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn cuda_backend_names_a_compiler() {
+    let out = warpspec(&["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"])
+        .env("WARPSPEC_CUDA_BACKEND", "clang")
+        .env("WARPSPEC_ARCH", "sm_120")
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert_eq!(v["error"]["kind"], "gpu_unavailable", "{v}");
+    let b = &v["gpu_ineligible"]["blockers"][0];
+    assert_eq!(b["kind"], "device", "{v}");
+    assert_eq!(b["subject"]["name"], "WARPSPEC_CUDA_BACKEND", "{v}");
+    assert_eq!(
+        b["reason"], "WARPSPEC_CUDA_BACKEND=clang is neither nvrtc nor oxide",
+        "{v}"
+    );
+}
+
+/// `--build-only` for an arch, on a machine with NVRTC and no GPU: the model compiles in this
+/// process, with no runner built, and a second check of it loads the kernels from the cache
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn nvrtc_builds_kernels_ahead_without_a_gpu() {
+    if let Err(e) = warpspec_cuda::nvrtc::Nvrtc::load() {
+        eprintln!("skipped: no NVRTC on this machine ({e})");
+        return;
+    }
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let build = || {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "cli/tests/specs/Jugs.tla",
+                "--gpu",
+                "--build-only",
+                "--json",
+            ])
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_ARCH", "sm_120")
+            .env_remove("WARPSPEC_CUDA_BACKEND")
+            .env_remove("WARPSPEC_NO_GPU")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "{}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        json(&out)
+    };
+    let cold = build();
+    assert_eq!(cold["result"], "built", "{cold}");
+    assert_eq!(cold["backend"], "gpu", "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    let key = cold["cache"]["key"].as_str().expect("a cache key");
+    let kernels = cache.path().join("cuda");
+    assert_eq!(
+        Path::new(cold["cache"]["dir"].as_str().expect("a dir")),
+        kernels
+    );
+    let cubin = std::fs::read(kernels.join(format!("{key}.cubin"))).expect("the CUBIN");
+    assert_eq!(&cubin[..4], b"\x7fELF");
+    let ptx = std::fs::read_to_string(kernels.join(format!("{key}.ptx"))).expect("the PTX");
+    for k in [
+        "ws_seed",
+        "ws_expand",
+        "ws_filter",
+        "ws_vinsert",
+        "ws_fingerprints",
+    ] {
+        assert!(
+            ptx.contains(&format!(".entry {k}(")),
+            "{k} is missing from the PTX"
+        );
+    }
+    // nothing of the per-spec runner: no model directory and no cargo target
+    assert!(!cache.path().join("models").exists());
+    assert!(!cache.path().join("target").exists());
+
+    let warm = build();
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(warm["cache"]["key"], key, "{warm}");
+}
+
 /// The generator's `--gpu-eligibility`: what keeps a model off the GPU, named and placed in
 /// the spec, with how to make it GPU-eligible
 #[test]
