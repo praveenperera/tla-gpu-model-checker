@@ -117,6 +117,14 @@ impl PostconditionReport {
     }
 }
 
+/// What `TLCGet("config")` says of the run, beside its mode and, for a simulation, its plan
+pub struct RunSettings {
+    /// The workers the check ran on, TLC's `-workers`
+    pub workers: usize,
+    /// Whether it checked deadlock: the cfg's CHECK_DEADLOCK, unless `--no-deadlock`
+    pub deadlock: bool,
+}
+
 /// The POSTCONDITIONs the cfg at `path` names, in order; a cfg that does not parse names
 /// none here, and the generator reports why
 pub fn configured(path: &std::path::Path) -> Vec<String> {
@@ -132,7 +140,7 @@ pub fn configured(path: &std::path::Path) -> Vec<String> {
 
 /// Evaluates the POSTCONDITIONs over the finished check, when TLC would, putting what they
 /// came to into `draft` and, when the check found nothing else, `verdict`
-pub fn apply(check: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
+pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: &mut Verdict) {
     let simulate = draft.mode == Mode::Simulate;
     let evaluated = match &*verdict {
         Verdict::Passed(_)
@@ -154,7 +162,7 @@ pub fn apply(check: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
     if !evaluated {
         return;
     }
-    let report = match evaluate(check, &request(draft, verdict)) {
+    let report = match evaluate(check, &request(run, draft, verdict)) {
         Ok(r) => r,
         Err(e) => PostconditionReport {
             error: Some(e),
@@ -178,8 +186,9 @@ pub fn apply(check: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
     draft.postcondition = Some(report);
 }
 
-/// What the generator reads: `{"mode", "counters", "stats", "missing", "counterexample"}`
-fn request(draft: &Draft, verdict: &Verdict) -> Value {
+/// What the generator reads: `{"mode", "config", "counters", "stats", "missing",
+/// "counterexample"}`
+fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
     let (mode, counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
             Some(r) => {
@@ -209,7 +218,8 @@ fn request(draft: &Draft, verdict: &Verdict) -> Value {
                 Some("the simulation reported no counts"),
             ),
         },
-        (_, Verdict::Passed(s)) => {
+        // a --continue search runs to its end, so its counts are TLC's too
+        (_, Verdict::Passed(s) | Verdict::Violations { stats: s, .. }) => {
             let (counters, stats) = bfs_counts(s);
             ("bfs", counters, stats, None)
         }
@@ -222,8 +232,21 @@ fn request(draft: &Draft, verdict: &Verdict) -> Value {
             ),
         ),
     };
+    let mut config = json!({
+        "worker": run.workers,
+        "deadlock": run.deadlock,
+    });
+    if let Some(sim) = &draft.simulation {
+        let p = &sim.plan;
+        config["seed"] = p.seed.to_string().into();
+        config["traces"] = p.traces.into();
+        config["depth"] = p.depth.into();
+        config["aril"] = "0".into();
+        config["sched"] = "random".into();
+    }
     json!({
         "mode": mode,
+        "config": config,
         "counters": counters,
         "stats": stats,
         "missing": missing,
@@ -281,12 +304,24 @@ fn counter_example(draft: &Draft, verdict: &Verdict) -> Value {
             None => s["tla"].clone(),
         })
         .collect();
-    let actions: Vec<Value> = steps
+    let mut actions: Vec<Value> = steps
         .iter()
         .enumerate()
         .skip(1)
         .map(|(i, s)| json!({ "from": i, "to": i + 1, "name": s["action"] }))
         .collect();
+    // TLC counts the step closing a lasso's cycle among its actions
+    if draft.trace.is_none()
+        && let Some(back) = draft.lasso_trace.as_ref().map(|l| &l["back_to"])
+    {
+        let last = steps.len();
+        actions.push(match (back["action"].as_str(), back["state"].as_u64()) {
+            (Some("Stuttering"), _) | (_, None) => {
+                json!({ "from": last, "to": last, "stuttering": true })
+            }
+            (name, Some(to)) => json!({ "from": last, "to": to, "name": name }),
+        });
+    }
     json!({ "states": states, "actions": actions })
 }
 

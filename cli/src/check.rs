@@ -240,10 +240,17 @@ impl Inputs {
 /// Runs a whole check; every failure ends up as the report's verdict
 pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
-    // TLC's integer overflow is told from the failing state, so under `--tlc-ints` the trace
-    // is always built and `--no-trace` only leaves it out of the report; the verdict and its
-    // exit code are the same either way
-    let hide_trace = opts.no_trace && opts.generator.ints == Ints::Tlc;
+    // TLC's integer overflow is told from the failing state, and a POSTCONDITION reads the
+    // counterexample, so for either the trace is always built and `--no-trace` only leaves it
+    // out of the report; the verdict and its exit code are the same either way
+    let cfg = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
+        .ok()
+        .map(|i| i.cfg);
+    let postconditions = cfg
+        .as_deref()
+        .is_some_and(|c| !crate::postcondition::configured(c).is_empty());
+    let hide_trace = opts.no_trace
+        && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search));
     if hide_trace {
         opts.no_trace = false;
     }
@@ -269,8 +276,14 @@ pub fn run(mut opts: CheckOptions) -> Report {
             crate::alias::apply(&run, &mut draft, &mut verdict);
         }
         // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
-        if !crate::postcondition::configured(&check.cfg).is_empty() {
-            crate::postcondition::apply(&check, &mut draft, &mut verdict);
+        if postconditions {
+            let settings = crate::postcondition::RunSettings {
+                workers: draft.threads.unwrap_or(1),
+                deadlock: !opts.no_deadlock
+                    && warpspec_syntax::cfg::parse_file(&check.cfg)
+                        .is_ok_and(|c| c.check_deadlock()),
+            };
+            crate::postcondition::apply(&check, &settings, &mut draft, &mut verdict);
         }
     }
     if hide_trace {

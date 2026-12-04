@@ -340,7 +340,15 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
         // the expansion unknown, so no successor kept is no deadlock then. It checks every
         // successor before it calls the state deadlocked, so a pruned one that failed an
         // invariant is the failure instead
-        if (n == 0 || ex.kept.is_empty()) && !ex.overflow && pruned_bad.is_none() && plan.deadlock {
+        let deadlock = (n == 0 || ex.kept.is_empty()) && !ex.overflow && pruned_bad.is_none() && plan.deadlock;
+        // and checks each successor's `[][A]_v` conjuncts, pruned ones included, before that,
+        // so a pruned successor failing one is the failure, not the deadlock
+        if deadlock && err == 0 {
+            if plan.props
+                && let Some((StepTo::Pruned(p), fault)) = action_fault::<P>(&cur, ex, &mut bits)
+            {
+                return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path), end: End::PrunedSuccessor(p) });
+            }
             err |= ERR_DEADLOCK;
         }
         if err != 0 {

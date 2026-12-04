@@ -62,6 +62,14 @@ pub enum FrameKind {
     Postcondition,
 }
 
+/// TLCExt's `Trace` at one state: `states[span]`, the behavior from its initial state up to
+/// that one, each a record of the variables
+#[derive(Clone, Debug)]
+pub struct Behavior {
+    pub states: std::rc::Rc<[CV]>,
+    pub span: std::ops::Range<usize>,
+}
+
 /// What a finished run tells its POSTCONDITIONs (TLC's `Tool.checkPostConditions`)
 #[derive(Clone, Debug)]
 pub struct Finished {
@@ -74,6 +82,9 @@ pub struct Finished {
     pub stats: Option<CV>,
     /// Why the run's counts are not known, which a read of one reports
     pub missing: Option<String>,
+    /// `TLCGet("config")`'s fields the run sets, such as its seed and workers, over the
+    /// generator's own
+    pub config: Vec<(String, CV)>,
     /// `CounterExample`: `[state |-> {<<i, s>>}, action |-> {<<<<i, s>>, a, <<j, t>>>>}]`
     pub counter_example: CV,
 }
@@ -220,8 +231,9 @@ pub struct Builtins {
     /// The finished run a POSTCONDITION reads
     finished: RefCell<Option<Finished>>,
     /// `Trace` where it is known: the states from an initial state to the one an ALIAS is
-    /// evaluated on, each a record of the variables
-    trace: RefCell<Option<CV>>,
+    /// evaluated on, each a record of the variables, as a range of the states of every trace
+    /// so that no state is copied unless `Trace` is read
+    trace: RefCell<Option<Behavior>>,
 }
 
 /// The TLC module's operators, evaluated natively unless a definition of the same name
@@ -380,7 +392,7 @@ impl Builtins {
     }
 
     /// Sets what `Trace` is, or leaves it unknown
-    pub fn set_trace(&self, trace: Option<CV>) {
+    pub fn set_trace(&self, trace: Option<Behavior>) {
         *self.trace.borrow_mut() = trace;
     }
 
@@ -777,7 +789,16 @@ impl Builtins {
             ));
         };
         match s.as_str() {
-            "config" => Ok(self.config_of(&run.mode)),
+            "config" => {
+                let mut fields = self.config_fields(&run.mode);
+                for (k, v) in &run.config {
+                    match fields.iter_mut().find(|(n, _)| n == k) {
+                        Some(f) => f.1 = v.clone(),
+                        None => fields.push((k.clone(), v.clone())),
+                    }
+                }
+                Ok(CV::rec(fields))
+            }
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
             "stats" => match (&run.stats, &run.missing) {
@@ -810,9 +831,9 @@ impl Builtins {
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),
             ("TLCExt!Trace", []) => match &*self.trace.borrow() {
                 // each state's behavior differs, so no enclosing definition is memoized
-                Some(t) => {
+                Some(b) => {
                     self.volatile();
-                    Ok(t.clone())
+                    Ok(CV::Tup(b.states[b.span.clone()].to_vec()))
                 }
                 // TLC has no current state after the run
                 None if self.in_post() => Err(eval_error(
@@ -878,14 +899,22 @@ impl Builtins {
 
     /// `TLCGet("config")` of a run in TLC's `mode`
     fn config_of(&self, mode: &str) -> CV {
-        CV::rec(vec![
+        CV::rec(self.config_fields(mode))
+    }
+
+    /// The fields of `TLCGet("config")` in TLC's `mode`; the simulator's has no fingerprint
+    fn config_fields(&self, mode: &str) -> Vec<(String, CV)> {
+        let mut f = vec![
             ("mode".into(), CV::Str(mode.into())),
             ("deadlock".into(), CV::Bool(self.config.deadlock)),
             ("worker".into(), CV::Int(1)),
             ("seed".into(), CV::Str(self.config.seed.to_string())),
-            ("fingerprint".into(), CV::Str("0".into())),
             ("install".into(), CV::Str(String::new())),
-        ])
+        ];
+        if mode != "simulate" {
+            f.push(("fingerprint".into(), CV::Str("0".into())));
+        }
+        f
     }
 
     /// A CommunityModules operator that TLC implements in Java, by its qualified name

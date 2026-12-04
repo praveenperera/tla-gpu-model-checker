@@ -12,9 +12,12 @@
 //! - `TLCGet("distinct")`, `"generated"`, `"diameter"`, `"queue"`, `"duration"` and `"stats"`
 //!   read the finished run's counts; under `-simulate` TLC leaves `distinct`, `generated` and
 //!   `queue` undefined, and `stats` holds the simulator's counts
+//! - `TLCGet("config")` holds the run's mode, seed, workers and deadlock check, and under
+//!   `-simulate` its traces and depth
 //! - TLCExt's `CounterExample` is `[state |-> {<<i, s>>}, action |-> {<<<<i, s>>, a, <<j, t>>>>}]`
 //!   over the states and steps of the counterexample the run printed, each action `a` a
-//!   record `[name, location]`, and `[state |-> {}, action |-> {}]` when there is none;
+//!   record `[name, location]`, and `[state |-> {}, action |-> {}]` when there is none; a
+//!   lasso's steps include the one closing its cycle, a stuttering one TLC's `UnnamedAction`.
 //!   `ToTrace(CounterExample)` is its states in order
 //! - `Trace` has no current state to end at, so evaluating it is an error
 //! - what it prints is printed, and the files it writes are written
@@ -81,6 +84,23 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             v => Some(CV::rec(ints(v)?)),
         },
         missing: req["missing"].as_str().map(str::to_string),
+        config: req["config"]
+            .as_object()
+            .into_iter()
+            .flatten()
+            .map(|(k, v)| {
+                let v = match v {
+                    Value::Bool(b) => CV::Bool(*b),
+                    Value::String(t) => CV::Str(t.clone()),
+                    Value::Number(n) => CV::Int(
+                        n.as_i64()
+                            .ok_or_else(|| eyre!("the run's config {k} is not an integer"))?,
+                    ),
+                    _ => bail!("the run's config {k} is {v}, not a Boolean, string or integer"),
+                };
+                Ok((k.clone(), v))
+            })
+            .collect::<Result<_>>()?,
         counter_example: counter_example(&modules, next, &req["counterexample"], &models)?,
     });
 
@@ -202,10 +222,19 @@ fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
 /// TLC's record for action `name`: the name and where its right-hand side is, or Next's when
 /// the spec defines no operator of that name, as for a disjunct of Next
 fn action(modules: &[Module], name: &str, next: &str) -> CV {
-    let (module, r) = match location(modules, name).or_else(|| location(modules, next)) {
-        Some((m, r)) => (m.to_string(), Some(r)),
-        None => (String::new(), None),
-    };
+    match location(modules, name).or_else(|| location(modules, next)) {
+        Some((m, r)) => action_at(name, m, Some(r)),
+        None => action_at(name, "", None),
+    }
+}
+
+/// TLC's record for a stuttering step closing a lasso, which no action of the spec takes
+fn stuttering() -> CV {
+    action_at("UnnamedAction", "--TLA+ BUILTINS--", None)
+}
+
+/// `[name, location]` of an action at `r` in `module`, or at line 0 when none
+fn action_at(name: &str, module: &str, r: Option<warpspec_syntax::Range>) -> CV {
     let n =
         |f: fn(&warpspec_syntax::Range) -> u32| CV::Int(r.as_ref().map_or(0, |r| i64::from(f(r))));
     CV::rec(vec![
@@ -217,14 +246,15 @@ fn action(modules: &[Module], name: &str, next: &str) -> CV {
                 ("beginColumn".into(), n(|r| r.begin_col)),
                 ("endLine".into(), n(|r| r.end_line)),
                 ("endColumn".into(), n(|r| r.end_col)),
-                ("module".into(), CV::Str(module)),
+                ("module".into(), CV::Str(module.to_string())),
             ]),
         ),
     ])
 }
 
 /// `CounterExample` from the run's `{"states": [{var: TLA+ text}], "actions": [{"from",
-/// "to", "name"}]}`, states numbered from 1, or the empty one for `null`
+/// "to", "name"}]}`, states numbered from 1, or the empty one for `null`; an action with
+/// `"stuttering": true` is a lasso closing on its last state
 fn counter_example(
     modules: &[Module],
     next: &str,
@@ -263,10 +293,13 @@ fn counter_example(
                 .map(|i| i as usize)
                 .ok_or(eyre!("a counterexample step has no {k}"))
         };
-        let name = a["name"].as_str().unwrap_or(next);
+        let taken = match a["stuttering"].as_bool() {
+            Some(true) => stuttering(),
+            _ => action(modules, a["name"].as_str().unwrap_or(next), next),
+        };
         actions.push(CV::Tup(vec![
             numbered(ix("from")?)?,
-            action(modules, name, next),
+            taken,
             numbered(ix("to")?)?,
         ]));
     }

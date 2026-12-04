@@ -19,4 +19,8 @@ Undefined == TLCGet("distinct") = CHOOSE n \in {} : TRUE
 States == /\ PrintT(ToTrace(CounterExample))
           /\ PrintT(Cardinality(CounterExample.action))
           /\ PrintT({a[2].name : a \in CounterExample.action})
+Config == PrintT(TLCGet("config"))
+\* fails at 2 without bounding x, so the search runs to 3 past it under -continue
+NotTwo == x # 2
+Totals == PrintT(<<TLCGet("distinct"), TLCGet("diameter"), TLCGet("stats").generated, Cardinality(CounterExample.state)>>)
 ====

@@ -3383,7 +3383,10 @@ fn compile_staged(
         if let Some(s) = init_brs.iter().find_map(consts) {
             // the behavior TLCExt's Trace gives there is that one state
             let state = CV::rec(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
-            g.builtins.set_trace(Some(CV::Tup(vec![state])));
+            g.builtins.set_trace(Some(const_eval::Behavior {
+                states: std::rc::Rc::from([state]),
+                span: 0..1,
+            }));
             let tried = a.eval(&g, &s, &s);
             g.builtins.set_trace(None);
             tried.map_err(e)?;
@@ -3940,6 +3943,8 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             .cloned()
             .collect())
     };
+    // each state as Trace holds it, made once for every step that reads it
+    let records: std::rc::Rc<[CV]> = states.iter().map(|s| CV::rec(s.clone())).collect();
     let mut steps = Vec::new();
     for st in req["steps"]
         .as_array()
@@ -3954,10 +3959,13 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         let (cur, next) = (ix(0)?, ix(1)?);
         // TLCExt's Trace is the behavior up to this state, from the first state of its trace
         let first = ix(2).unwrap_or(cur);
-        let trace = (first..=cur)
-            .map(|i| Ok(CV::rec(map(i)?.into_iter().collect())))
-            .collect::<Result<Vec<_>>>()?;
-        g.builtins.set_trace(Some(CV::Tup(trace)));
+        if first > cur || cur >= records.len() {
+            bail!("a step's trace starts after its state");
+        }
+        g.builtins.set_trace(Some(const_eval::Behavior {
+            states: records.clone(),
+            span: first..cur + 1,
+        }));
         // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs
         let out = a.step(&g, &map(cur)?, &map(next)?, &states[cur]);
         steps.push(out);

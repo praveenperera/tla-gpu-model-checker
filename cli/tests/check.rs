@@ -4948,6 +4948,27 @@ fn simulate_checks_each_behaviors_properties() {
     );
     assert!(text.contains("State 2: Stuttering"), "{text}");
 
+    // every successor fails the action property and the CONSTRAINT prunes it: TLC checks the
+    // property before it calls the state deadlocked
+    let out = run(&[
+        "check",
+        "cli/tests/specs/tlc/DeadPruned.tla",
+        "--simulate",
+        "--traces",
+        "3",
+        "--depth",
+        "5",
+        "--seed",
+        "1",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["violation"]["kind"], "action", "{v}");
+    assert_eq!(v["violation"]["property"], "Still", "{v}");
+    assert_eq!(xs(&v["trace"]), [0, 1], "{v}");
+
     // --skip-liveness leaves the PROPERTIES unchecked, as before
     let skipped = sim("CounterLiveness", &["--skip-liveness", "--json"]);
     assert_eq!(skipped.status.code(), Some(0), "{}", stdout(&skipped));
@@ -8747,4 +8768,82 @@ fn trace_validation_reads_the_diameter() {
         "{}",
         stdout(&out)
     );
+}
+
+/// What a POSTCONDITION reads of the run beyond its counts, each as TLC 2026.12.01 prints it
+/// for the same command line (TLC's own `install` and `fingerprint` aside)
+#[test]
+fn postconditions_read_the_run_s_settings_and_counterexample() {
+    let printed = |spec: &str, cfg: &str, extra: &[&str]| {
+        let spec = format!("cli/tests/specs/tlc/{spec}.tla");
+        let cfg = format!("cli/tests/specs/tlc/{cfg}.cfg");
+        let args = [&["check", &spec, &cfg, "--cpu", "--json"][..], extra].concat();
+        let out = run(&args);
+        let v = json(&out);
+        (out.status.code(), v["postcondition"]["printed"].clone(), v)
+    };
+
+    // TLCGet("config") is the run's: -simulate num=4 -depth 7 -seed 42 on one worker
+    let (code, p, v) = printed(
+        "Post",
+        "PostConfig",
+        &[
+            "--simulate",
+            "--traces",
+            "4",
+            "--depth",
+            "7",
+            "--seed",
+            "42",
+            "--threads",
+            "1",
+        ],
+    );
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(
+        p[0],
+        "[aril |-> \"0\", deadlock |-> FALSE, depth |-> 7, install |-> \"\", mode |-> \"simulate\", sched |-> \"random\", seed |-> \"42\", traces |-> 4, worker |-> 1]",
+        "{v}"
+    );
+    let (_, p, v) = printed("Post", "PostConfig", &["--threads", "2"]);
+    let bfs = p[0].as_str().expect("a line");
+    assert!(
+        bfs.contains("mode |-> \"bfs\"")
+            && bfs.contains("worker |-> 2")
+            && bfs.contains("deadlock |-> FALSE"),
+        "{v}"
+    );
+
+    // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering
+    let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];
+    let (code, p, v) = printed("PostLasso", "PostLasso", &sim);
+    assert_eq!(code, Some(13), "{v}");
+    let next = "[location |-> [beginColumn |-> 9, beginLine |-> 8, endColumn |-> 18, endLine |-> 8, module |-> \"PostLasso\"], name |-> \"Next\"]";
+    assert_eq!(
+        p,
+        serde_json::json!([
+            format!(
+                "[action |-> {{<<<<1, [x |-> 0]>>, {next}, <<2, [x |-> 1]>>>>, <<<<2, [x |-> 1]>>, {next}, <<1, [x |-> 0]>>>>}}, state |-> {{<<1, [x |-> 0]>>, <<2, [x |-> 1]>>}}]"
+            ),
+            "<<[x |-> 0], [x |-> 1]>>",
+        ]),
+        "{v}"
+    );
+    let (code, p, v) = printed("PostLasso", "PostLassoUnfair", &sim);
+    assert_eq!(code, Some(13), "{v}");
+    assert_eq!(
+        p[0],
+        "[action |-> {<<<<1, [x |-> 0]>>, [location |-> [beginColumn |-> 0, beginLine |-> 0, endColumn |-> 0, endLine |-> 0, module |-> \"--TLA+ BUILTINS--\"], name |-> \"UnnamedAction\"], <<1, [x |-> 0]>>>>}, state |-> {<<1, [x |-> 0]>>}]",
+        "{v}"
+    );
+
+    // --continue runs to its end, so its counts are TLC's, with no counterexample
+    let (_, p, v) = printed("Post", "PostContinue", &["--continue"]);
+    assert_eq!(p, serde_json::json!(["<<4, 4, 4, 0>>"]), "{v}");
+
+    // --no-trace keeps the trace out of the report, not from the POSTCONDITION
+    let (code, p, v) = printed("Post", "PostViolated", &["--no-trace"]);
+    assert_eq!(code, Some(12), "{v}");
+    assert!(v["trace"].is_null(), "{v}");
+    assert_eq!(p[0], "<<[x |-> 0], [x |-> 1], [x |-> 2]>>", "{v}");
 }

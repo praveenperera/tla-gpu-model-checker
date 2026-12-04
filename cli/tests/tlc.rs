@@ -332,6 +332,46 @@ const CASES: &[Case] = &[
         0,
     ),
     case(&["cli/tests/specs/tlc/LiveCounter"], 0),
+    // a successor the CONSTRAINT prunes fails the action property before the state is called
+    // deadlocked
+    case(
+        &[
+            "-simulate",
+            "num=3",
+            "-depth",
+            "5",
+            "-seed",
+            "1",
+            "cli/tests/specs/tlc/DeadPruned",
+        ],
+        13,
+    ),
+    case(
+        &[
+            "-simulate",
+            "num=2",
+            "-depth",
+            "6",
+            "-seed",
+            "1",
+            "cli/tests/specs/tlc/PostLasso",
+        ],
+        13,
+    ),
+    case(
+        &[
+            "-simulate",
+            "num=2",
+            "-depth",
+            "6",
+            "-seed",
+            "1",
+            "-config",
+            "PostLassoUnfair.cfg",
+            "cli/tests/specs/tlc/PostLasso",
+        ],
+        13,
+    ),
     // POSTCONDITION: TLC's exit 10 for one FALSE or failing to evaluate, and the violation's
     // code after a violation
     case(&["cli/tests/specs/tlc/Post"], 0),
