@@ -137,12 +137,14 @@ enum CacheCmd {
     /// downloaded NVRTC: models/ and inputs/ (generated models and runners), targets/,
     /// target-oxide/ and target/ (build directories), runtime/ and bundled/, ptx/ and cuda/
     /// (GPU kernels), and tmp/, spill/ and digests/. Area flags pick only those areas, and
-    /// --all adds nvrtc/. Lock files and entries warpspec does not write are kept, and a
-    /// missing cache directory is not an error. Run it while no check is running
+    /// --all adds nvrtc/. Only entries named as warpspec names them are removed: lock files
+    /// and anything else in those directories are kept, and a missing cache directory is not
+    /// an error. Refuses, exiting 1, while any warpspec process is using the cache
     Clean(CacheCleanArgs),
     /// Remove generated models (models/<key>/), least recently used first, until the rest are
     /// within --max-age or --max-bytes. A model's last use is the newest modification time
-    /// under its directory, which every check that uses it updates
+    /// under its directory, which every check that uses it updates. Refuses, exiting 1, while
+    /// any warpspec process is using the cache
     #[command(group(ArgGroup::new("limit").required(true).args(["max_age", "max_bytes"])))]
     Prune(CachePruneArgs),
 }
@@ -186,8 +188,8 @@ struct CachePruneArgs {
     #[command(flatten)]
     common: CacheDirArgs,
     /// Remove models last used more than DAYS days ago
-    #[arg(long, value_name = "DAYS")]
-    max_age: Option<u64>,
+    #[arg(long, value_name = "DAYS", value_parser = cache_cmd::parse_days)]
+    max_age: Option<cache_cmd::MaxAge>,
     /// Remove the least recently used models until the rest take at most BYTES (a number, or
     /// one with K, M, G or T for powers of 1024, such as 2G)
     #[arg(long, value_name = "BYTES", value_parser = cache_cmd::parse_bytes)]
@@ -584,8 +586,8 @@ fn main() -> ExitCode {
     }
 }
 
-/// `warpspec cache status|clean|prune`: exits 1 when the cache cannot be read or an entry
-/// cannot be removed
+/// `warpspec cache status|clean|prune`: exits 1 when the cache cannot be read, is in use, or
+/// an entry cannot be removed
 fn cache_command(cmd: CacheCmd) -> ExitCode {
     let common = match &cmd {
         CacheCmd::Status(a) => &a.common,
@@ -601,10 +603,14 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
         }
         ExitCode::from(1)
     };
-    let root = match cache::Cache::resolve(common.cache_dir.as_deref()) {
+    let root = match cache::Cache::resolve(common.cache_dir.as_deref())
+        .map_err(|e| format!("{e:#}"))
+        .and_then(cache_cmd::Root::open)
+    {
         Ok(r) => r,
-        Err(e) => return fail(format!("{e:#}")),
+        Err(e) => return fail(e),
     };
+    let unreadable = |e: std::io::Error| fail(format!("read {}: {e}", root.path().display()));
     let emit = |value: serde_json::Value, failed: bool| {
         if json {
             println!("{value}");
@@ -623,7 +629,7 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
                 }
                 emit(serde_json::to_value(&s).expect("a cache status"), false)
             }
-            Err(e) => fail(format!("read {}: {e}", root.display())),
+            Err(e) => unreadable(e),
         },
         CacheCmd::Clean(a) => {
             let selection = cache_cmd::CleanSelection {
@@ -632,20 +638,21 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
                 nvrtc: a.nvrtc,
                 all: a.all,
             };
-            let c = cache_cmd::clean(&root, &selection.areas());
+            let c = match cache_cmd::clean(&root, &selection.areas()) {
+                Ok(c) => c,
+                Err(e) => return unreadable(e),
+            };
             if !json {
                 cache_cmd::print_clean(&c);
             }
             emit(
                 serde_json::to_value(&c).expect("a cache clean"),
-                !c.failed.is_empty(),
+                !c.complete(),
             )
         }
         CacheCmd::Prune(a) => {
             let limit = match (a.max_age, a.max_bytes) {
-                (Some(days), _) => {
-                    cache_cmd::Limit::MaxAge(std::time::Duration::from_secs(days * 86_400))
-                }
+                (Some(age), _) => cache_cmd::Limit::MaxAge(age),
                 (None, Some(bytes)) => cache_cmd::Limit::MaxBytes(bytes),
                 (None, None) => unreachable!("clap requires --max-age or --max-bytes"),
             };
@@ -656,10 +663,10 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
                     }
                     emit(
                         serde_json::to_value(&p).expect("a cache prune"),
-                        !p.failed.is_empty(),
+                        !p.complete(),
                     )
                 }
-                Err(e) => fail(format!("read {}: {e}", root.display())),
+                Err(e) => unreadable(e),
             }
         }
     }

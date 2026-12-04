@@ -108,8 +108,10 @@ warpspec tlc -help
 `warpspec cache` works on the same cache directory as `check` and also takes `--cache-dir DIR` and `--json`:
 
 - `warpspec cache status` prints the path, the total size, the size of each area (models, build directories, runtime sources, GPU kernels, NVRTC, scratch, locks), the number of entries, and the oldest and newest entry times.
-- `warpspec cache clean` deletes everything warpspec wrote except the NVRTC it downloaded. `--models`, `--target` and `--nvrtc` delete only those areas, and `--all` deletes NVRTC too. Lock files and files warpspec did not create are never deleted, and a cache directory that does not exist is not an error. Run it when no check is running.
+- `warpspec cache clean` deletes everything warpspec wrote except the NVRTC it downloaded. `--models`, `--target` and `--nvrtc` delete only those areas, and `--all` deletes NVRTC too. It deletes only entries whose names match what warpspec writes, so lock files and anything else in the cache directory stay, even if `--cache-dir` points somewhere else by mistake. A cache directory that does not exist is not an error, and a path that is not a directory is.
 - `warpspec cache prune --max-age DAYS` or `--max-bytes BYTES` (such as `2G`) deletes generated models, least recently used first, until the rest fit the limit. `--dry-run` lists them without deleting anything.
+
+Every `warpspec` process that uses the cache, such as a running check or `install-nvrtc`, holds a shared lock on `cache.lock` in it. `clean` and `prune` need that lock to themselves, so while anything else holds it they delete nothing and exit 1 with a message saying the cache is in use. `clean` also skips `nvrtc/` while an NVRTC install holds `nvrtc/install.lock`, and exits 1 after cleaning the other areas.
 
 ### Exit codes
 

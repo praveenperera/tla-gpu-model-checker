@@ -2,24 +2,78 @@
 //! through the layout `cache.rs` owns
 //!
 //! An entry is one child of an area's top-level directory (`models/<key>/`, `inputs/<key>.json`,
-//! `targets/<hash>/`, `nvrtc/<release>/`, ...) or a top-level file such as a lock. Its size is
-//! the apparent size of every file under it, without following symlinks, and its time is the
-//! newest modification time of a file under it. A check rewrites `source.txt` in the model directory it
-//! uses, so a model entry's time is when a check last used it
+//! `targets/<hash>/`, `nvrtc/<release>/`, ...) or a top-level file such as a lock. Only an entry
+//! named as warpspec names it belongs to an area (`cache::child_area`); anything else, such as
+//! a user's file under `models/` or a directory `--cache-dir` named by mistake, is `other`,
+//! which `clean` and `prune` never delete, as they never delete locks. Both take the cache's
+//! in-use lock exclusively first, and refuse while any check holds it.
+//!
+//! An entry's size is the apparent size of every file under it, without following symlinks,
+//! and its time is the newest modification time of a file under it. A check rewrites
+//! `source.txt` in the model directory it uses, so a model entry's time is when a check last
+//! used it
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
-use crate::cache::{self, Area};
+use crate::cache::{self, Area, Maintenance};
+
+/// The cache root as the commands find it: absent, or a directory. A path that exists as
+/// anything else, or a symlink to nothing, is refused when parsed
+#[derive(Clone, Debug)]
+pub enum Root {
+    Missing(PathBuf),
+    Dir(PathBuf),
+}
+
+impl Root {
+    pub fn open(path: PathBuf) -> Result<Self, String> {
+        match std::fs::metadata(&path) {
+            Ok(m) if m.is_dir() => Ok(Self::Dir(path)),
+            Ok(_) => Err(format!(
+                "the cache directory {} is not a directory",
+                path.display()
+            )),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                if std::fs::symlink_metadata(&path).is_ok() {
+                    Err(format!(
+                        "the cache directory {} is a symlink to nothing",
+                        path.display()
+                    ))
+                } else {
+                    Ok(Self::Missing(path))
+                }
+            }
+            Err(e) => Err(format!("read {}: {e}", path.display())),
+        }
+    }
+
+    pub fn path(&self) -> &Path {
+        match self {
+            Self::Missing(p) | Self::Dir(p) => p,
+        }
+    }
+
+    fn exists(&self) -> bool {
+        matches!(self, Self::Dir(_))
+    }
+}
+
+/// `path` for a report, which a path that is not UTF-8 must not stop
+fn shown(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
+}
 
 /// One entry of the cache
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub area: Area,
+    /// The top-level name it is under, or is
+    pub top: String,
     pub path: PathBuf,
     pub bytes: u64,
     pub files: u64,
@@ -27,36 +81,43 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
 }
 
-/// Every entry under `root`, sorted by path; none when `root` does not exist
-pub fn scan(root: &Path) -> io::Result<Vec<Entry>> {
-    let top = match std::fs::read_dir(root) {
-        Ok(rd) => rd,
-        Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(Vec::new()),
-        Err(e) => return Err(e),
+/// Every entry under `root`, sorted by path; none when `root` is missing
+pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
+    let Root::Dir(dir) = root else {
+        return Ok(Vec::new());
     };
     let mut entries = Vec::new();
-    for item in top {
+    for item in std::fs::read_dir(dir)? {
         let item = item?;
-        let name = item.file_name();
-        let area = Area::of(&name.to_string_lossy());
+        let top = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
+        // not followed: a symlink is one entry of its own
         let is_dir = item.file_type()?.is_dir();
-        // an area directory holds one entry per child; anything else is one entry itself
-        if is_dir && area != Area::Other {
-            for child in std::fs::read_dir(&path)? {
-                entries.push(entry(area, child?.path()));
+        match (is_dir, Area::of_dir(&top)) {
+            // an area directory holds one entry per child
+            (true, Some(_)) => {
+                for child in std::fs::read_dir(&path)? {
+                    let child = child?;
+                    let name = child.file_name().to_string_lossy().into_owned();
+                    let area = cache::child_area(&top, &path, &name, child.file_type()?.is_dir());
+                    entries.push(entry(area, top.clone(), child.path()));
+                }
             }
-        } else {
-            entries.push(entry(area, path));
+            (true, None) => entries.push(entry(Area::Other, top, path)),
+            (false, _) => {
+                let area = Area::of_file(&top);
+                entries.push(entry(area, top, path));
+            }
         }
     }
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
 
-fn entry(area: Area, path: PathBuf) -> Entry {
+fn entry(area: Area, top: String, path: PathBuf) -> Entry {
     let mut e = Entry {
         area,
+        top,
         path,
         bytes: 0,
         files: 0,
@@ -91,6 +152,11 @@ fn walk(path: &Path, e: &mut Entry) {
     if let Ok(m) = meta.modified() {
         e.modified = Some(e.modified.map_or(m, |old| old.max(m)));
     }
+}
+
+/// Whether `e` is a generated model, `models/<key>/`
+fn is_model(e: &Entry) -> bool {
+    e.area == Area::Models && e.top == cache::MODELS
 }
 
 /// A time as seconds since the epoch and in RFC 3339 UTC
@@ -168,11 +234,32 @@ pub fn parse_bytes(s: &str) -> Result<u64, String> {
         .ok_or_else(|| format!("{s:?} is too large"))
 }
 
+/// `warpspec cache prune --max-age`: whole days, as a duration that fits
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct MaxAge {
+    pub days: u64,
+    pub age: Duration,
+}
+
+pub fn parse_days(s: &str) -> Result<MaxAge, String> {
+    let days: u64 = s
+        .trim()
+        .parse()
+        .map_err(|_| format!("{s:?} is not a whole number of days"))?;
+    let secs = days
+        .checked_mul(86_400)
+        .ok_or_else(|| format!("{s:?} days is too long"))?;
+    Ok(MaxAge {
+        days,
+        age: Duration::from_secs(secs),
+    })
+}
+
 #[derive(Debug, Serialize)]
 pub struct AreaStatus {
     pub name: &'static str,
-    /// The top-level directories (or files) it covers
-    pub dirs: Vec<&'static str>,
+    /// The top-level directories (or files) its entries are in
+    pub dirs: Vec<String>,
     pub bytes: u64,
     pub files: u64,
     pub entries: u64,
@@ -180,7 +267,7 @@ pub struct AreaStatus {
 
 #[derive(Debug, Serialize)]
 pub struct Status {
-    pub cache_dir: PathBuf,
+    pub cache_dir: String,
     pub exists: bool,
     pub total_bytes: u64,
     pub total_files: u64,
@@ -192,77 +279,49 @@ pub struct Status {
 }
 
 /// What the cache at `root` holds
-pub fn status(root: &Path) -> io::Result<Status> {
+pub fn status(root: &Root) -> io::Result<Status> {
     let entries = scan(root)?;
-    let mut by_area: BTreeMap<Area, AreaStatus> = BTreeMap::new();
+    let mut by_area: BTreeMap<Area, (u64, u64, u64, BTreeSet<String>)> = BTreeMap::new();
     for e in &entries {
-        let a = by_area.entry(e.area).or_insert_with(|| AreaStatus {
-            name: e.area.name(),
-            dirs: Vec::new(),
-            bytes: 0,
-            files: 0,
-            entries: 0,
-        });
-        a.bytes += e.bytes;
-        a.files += e.files;
-        a.entries += 1;
-        let top = top_name(root, &e.path);
-        let top = if e.area == Area::Locks && top != cache::BUILD_LOCK {
-            Some(cache::RUNTIME_LOCKS)
+        let a = by_area.entry(e.area).or_default();
+        a.0 += e.bytes;
+        a.1 += e.files;
+        a.2 += 1;
+        let top = if e.area == Area::Locks && e.top.starts_with("runtime-") {
+            cache::RUNTIME_LOCKS.to_string()
         } else {
-            cache_static(top)
+            e.top.clone()
         };
-        if let Some(top) = top
-            && !a.dirs.contains(&top)
-        {
-            a.dirs.push(top);
-        }
+        a.3.insert(top);
     }
     let times = entries.iter().filter_map(|e| e.modified);
     Ok(Status {
-        cache_dir: root.to_path_buf(),
-        exists: root.is_dir(),
+        cache_dir: shown(root.path()),
+        exists: root.exists(),
         total_bytes: entries.iter().map(|e| e.bytes).sum(),
         total_files: entries.iter().map(|e| e.files).sum(),
         entries: entries.len() as u64,
-        models: model_entries(&entries).count() as u64,
+        models: entries.iter().filter(|e| is_model(e)).count() as u64,
         oldest: times.clone().min().map(Stamp::of),
         newest: times.max().map(Stamp::of),
-        areas: Area::ALL.iter().filter_map(|a| by_area.remove(a)).collect(),
-    })
-}
-
-/// The first component of `path` under `root`
-fn top_name<'a>(root: &Path, path: &'a Path) -> &'a str {
-    path.strip_prefix(root)
-        .ok()
-        .and_then(|p| p.components().next())
-        .and_then(|c| c.as_os_str().to_str())
-        .unwrap_or("")
-}
-
-/// `name` as the layout spells it, for a static list of the directories an area covers
-fn cache_static(name: &str) -> Option<&'static str> {
-    Area::ALL
-        .iter()
-        .flat_map(|a| a.dirs())
-        .chain([cache::BUILD_LOCK])
-        .find(|d| *d == name)
-}
-
-/// The entries under `models/`, each one model and what was built from it
-fn model_entries(entries: &[Entry]) -> impl Iterator<Item = &Entry> {
-    entries.iter().filter(|e| {
-        e.area == Area::Models
-            && e.path
-                .parent()
-                .and_then(|p| p.file_name())
-                .is_some_and(|n| n == cache::MODELS)
+        areas: Area::ALL
+            .iter()
+            .filter_map(|a| {
+                let (bytes, files, entries, dirs) = by_area.remove(a)?;
+                Some(AreaStatus {
+                    name: a.name(),
+                    dirs: dirs.into_iter().collect(),
+                    bytes,
+                    files,
+                    entries,
+                })
+            })
+            .collect(),
     })
 }
 
 pub fn print_status(s: &Status) {
-    println!("cache directory: {}", s.cache_dir.display());
+    println!("cache directory: {}", s.cache_dir);
     if !s.exists {
         println!("  (does not exist yet; `warpspec check` creates it)");
         return;
@@ -278,16 +337,12 @@ pub fn print_status(s: &Status) {
     println!("oldest entry: {}", stamp(&s.oldest));
     println!("newest entry: {}", stamp(&s.newest));
     for a in &s.areas {
-        let dirs = if a.dirs.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", a.dirs.join(", "))
-        };
         println!(
-            "  {:<8} {:>10}  {:>6} entries{dirs}",
+            "  {:<8} {:>10}  {:>6} entries ({})",
             a.name,
             human_bytes(a.bytes),
-            a.entries
+            a.entries,
+            a.dirs.join(", ")
         );
     }
 }
@@ -303,8 +358,8 @@ pub struct CleanSelection {
 
 impl CleanSelection {
     /// With `--all`, every area warpspec writes; with any of `--models`, `--target` and
-    /// `--nvrtc`, only those; with none, every area but the downloaded NVRTC. Lock files and
-    /// anything warpspec does not write are never removed
+    /// `--nvrtc`, only those; with none, every area but the downloaded NVRTC. Locks and
+    /// `other` entries are in none
     pub fn areas(self) -> Vec<Area> {
         let everything = [
             Area::Models,
@@ -336,73 +391,136 @@ impl CleanSelection {
 
 #[derive(Debug, Serialize)]
 pub struct Removed {
-    pub path: PathBuf,
+    pub path: String,
     pub area: &'static str,
     pub bytes: u64,
     /// When the entry was last modified (for a model, last used)
     pub last_used: Option<Stamp>,
 }
 
+impl Removed {
+    fn of(e: &Entry) -> Self {
+        Self {
+            path: shown(&e.path),
+            area: e.area.name(),
+            bytes: e.bytes,
+            last_used: e.modified.map(Stamp::of),
+        }
+    }
+}
+
 #[derive(Debug, Serialize)]
 pub struct Failed {
-    pub path: PathBuf,
+    pub path: String,
     pub error: String,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Clean {
-    pub cache_dir: PathBuf,
+    pub cache_dir: String,
     pub exists: bool,
     pub areas: Vec<&'static str>,
+    /// Why nothing, or not every area, was cleaned: a check using the cache, or an NVRTC
+    /// install in progress
+    pub refused: Option<String>,
     pub removed: Vec<Removed>,
     pub removed_count: u64,
     pub freed_bytes: u64,
     pub failed: Vec<Failed>,
 }
 
-/// Removes the top-level directories of `areas` from the cache at `root`, which may not exist
-pub fn clean(root: &Path, areas: &[Area]) -> Clean {
+impl Clean {
+    pub fn complete(&self) -> bool {
+        self.refused.is_none() && self.failed.is_empty()
+    }
+}
+
+const BUSY: &str = "a warpspec process is using the cache; run this again once it finishes";
+
+/// Removes the entries of `areas` from the cache at `root`, which may be missing
+pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
     let mut out = Clean {
-        cache_dir: root.to_path_buf(),
-        exists: root.is_dir(),
+        cache_dir: shown(root.path()),
+        exists: root.exists(),
         areas: areas.iter().map(|a| a.name()).collect(),
+        refused: None,
         removed: Vec::new(),
         removed_count: 0,
         freed_bytes: 0,
         failed: Vec::new(),
     };
-    for area in areas {
-        for dir in area.dirs() {
-            let path = root.join(dir);
-            if std::fs::symlink_metadata(&path).is_err() {
-                continue;
-            }
-            let e = entry(*area, path);
-            remove(e, &mut out.removed, &mut out.failed);
+    let Root::Dir(dir) = root else {
+        return Ok(out);
+    };
+    let _held = match cache::maintenance(dir)? {
+        Maintenance::Held(f) => f,
+        Maintenance::Busy => {
+            out.refused = Some(BUSY.to_string());
+            return Ok(out);
         }
+    };
+    let mut areas = areas.to_vec();
+    // an install renames into nvrtc/ under its own lock, which a process that did not
+    // locate the cache could hold
+    let mut _nvrtc = None;
+    if areas.contains(&Area::Nvrtc) {
+        match nvrtc_lock(dir)? {
+            Some(Maintenance::Busy) => {
+                areas.retain(|a| *a != Area::Nvrtc);
+                out.refused = Some("an NVRTC install is in progress, so nvrtc/ was kept".into());
+            }
+            held => _nvrtc = held,
+        }
+    }
+    for e in scan(root)?.into_iter().filter(|e| areas.contains(&e.area)) {
+        remove(&e, &mut out.removed, &mut out.failed);
+    }
+    // the area directories go too once nothing else is left in them
+    for top in areas.iter().flat_map(|a| a.dirs()) {
+        let _ = std::fs::remove_dir(dir.join(top));
     }
     out.removed_count = out.removed.len() as u64;
     out.freed_bytes = out.removed.iter().map(|r| r.bytes).sum();
-    out
+    Ok(out)
 }
 
-fn remove(e: Entry, removed: &mut Vec<Removed>, failed: &mut Vec<Failed>) {
+/// `nvrtc/install.lock` taken without waiting, when `nvrtc/` exists
+fn nvrtc_lock(dir: &Path) -> io::Result<Option<Maintenance>> {
+    let nvrtc = dir.join(cache::NVRTC);
+    if !nvrtc.is_dir() {
+        return Ok(None);
+    }
+    let file = std::fs::File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(nvrtc.join(cache::NVRTC_INSTALL_LOCK))?;
+    match file.try_lock() {
+        Ok(()) => Ok(Some(Maintenance::Held(file))),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(Some(Maintenance::Busy)),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
+    }
+}
+
+fn remove(e: &Entry, removed: &mut Vec<Removed>, failed: &mut Vec<Failed>) -> bool {
+    debug_assert!(!matches!(e.area, Area::Locks | Area::Other));
     let res = match std::fs::symlink_metadata(&e.path) {
         Ok(m) if m.is_dir() => std::fs::remove_dir_all(&e.path),
         Ok(_) => std::fs::remove_file(&e.path),
         Err(err) => Err(err),
     };
     match res {
-        Ok(()) => removed.push(Removed {
-            path: e.path,
-            area: e.area.name(),
-            bytes: e.bytes,
-            last_used: e.modified.map(Stamp::of),
-        }),
-        Err(err) => failed.push(Failed {
-            path: e.path,
-            error: err.to_string(),
-        }),
+        Ok(()) => {
+            removed.push(Removed::of(e));
+            true
+        }
+        Err(err) => {
+            failed.push(Failed {
+                path: shown(&e.path),
+                error: err.to_string(),
+            });
+            false
+        }
     }
 }
 
@@ -410,23 +528,22 @@ pub fn print_clean(c: &Clean) {
     if !c.exists {
         println!(
             "cache directory {} does not exist; nothing to clean",
-            c.cache_dir.display()
+            c.cache_dir
         );
         return;
     }
     for r in &c.removed {
-        println!("removed {} ({})", r.path.display(), human_bytes(r.bytes));
+        println!("removed {} ({})", r.path, human_bytes(r.bytes));
     }
     for f in &c.failed {
-        eprintln!(
-            "warpspec: could not remove {}: {}",
-            f.path.display(),
-            f.error
-        );
+        eprintln!("warpspec: could not remove {}: {}", f.path, f.error);
+    }
+    if let Some(why) = &c.refused {
+        eprintln!("warpspec: {why}");
     }
     println!(
         "cleaned {} ({}): removed {} entries, freed {}",
-        c.cache_dir.display(),
+        c.cache_dir,
         c.areas.join(", "),
         c.removed_count,
         human_bytes(c.freed_bytes)
@@ -437,17 +554,19 @@ pub fn print_clean(c: &Clean) {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Limit {
     /// Those used within this long
-    MaxAge(Duration),
+    MaxAge(MaxAge),
     /// The most recently used that fit in this many bytes together
     MaxBytes(u64),
 }
 
 #[derive(Debug, Serialize)]
 pub struct Prune {
-    pub cache_dir: PathBuf,
+    pub cache_dir: String,
     pub dry_run: bool,
     pub max_age_days: Option<u64>,
     pub max_bytes: Option<u64>,
+    /// Why nothing was pruned: a check using the cache
+    pub refused: Option<String>,
     pub removed: Vec<Removed>,
     pub removed_count: u64,
     pub freed_bytes: u64,
@@ -456,39 +575,25 @@ pub struct Prune {
     pub failed: Vec<Failed>,
 }
 
+impl Prune {
+    pub fn complete(&self) -> bool {
+        self.refused.is_none() && self.failed.is_empty()
+    }
+}
+
 /// Removes model entries from the cache at `root`, least recently used first, until the rest
 /// are within `limit`; with `dry_run`, only says which
-pub fn prune(root: &Path, limit: Limit, dry_run: bool, now: SystemTime) -> io::Result<Prune> {
-    let entries = scan(root)?;
-    let mut models: Vec<Entry> = model_entries(&entries).cloned().collect();
-    // least recently used first; an entry with no readable time goes first
-    models.sort_by_key(|e| (e.modified, e.path.clone()));
-    let mut total: u64 = models.iter().map(|e| e.bytes).sum();
-    let evict: Vec<bool> = models
-        .iter()
-        .map(|e| match limit {
-            Limit::MaxAge(age) => {
-                let cutoff = now.checked_sub(age).unwrap_or(UNIX_EPOCH);
-                e.modified.is_none_or(|m| m < cutoff)
-            }
-            Limit::MaxBytes(max) => {
-                let over = total > max;
-                if over {
-                    total -= e.bytes;
-                }
-                over
-            }
-        })
-        .collect();
+pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::Result<Prune> {
     let (max_age_days, max_bytes) = match limit {
-        Limit::MaxAge(d) => (Some(d.as_secs() / 86_400), None),
+        Limit::MaxAge(a) => (Some(a.days), None),
         Limit::MaxBytes(b) => (None, Some(b)),
     };
     let mut out = Prune {
-        cache_dir: root.to_path_buf(),
+        cache_dir: shown(root.path()),
         dry_run,
         max_age_days,
         max_bytes,
+        refused: None,
         removed: Vec::new(),
         removed_count: 0,
         freed_bytes: 0,
@@ -496,25 +601,38 @@ pub fn prune(root: &Path, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         remaining_bytes: 0,
         failed: Vec::new(),
     };
-    for (e, evict) in models.into_iter().zip(evict) {
-        if !evict {
+    let _held = match root {
+        Root::Dir(dir) if !dry_run => match cache::maintenance(dir)? {
+            Maintenance::Held(f) => Some(f),
+            Maintenance::Busy => {
+                out.refused = Some(BUSY.to_string());
+                return Ok(out);
+            }
+        },
+        _ => None,
+    };
+    let mut models: Vec<Entry> = scan(root)?.into_iter().filter(is_model).collect();
+    // least recently used first; an entry with no readable time goes first
+    models.sort_by_key(|e| (e.modified, e.path.clone()));
+    let mut total: u64 = models.iter().map(|e| e.bytes).sum();
+    let cutoff = |age: Duration| now.checked_sub(age).unwrap_or(UNIX_EPOCH);
+    for e in models {
+        let evict = match limit {
+            Limit::MaxAge(a) => e.modified.is_none_or(|m| m < cutoff(a.age)),
+            Limit::MaxBytes(max) => total > max,
+        };
+        let gone = evict
+            && if dry_run {
+                out.removed.push(Removed::of(&e));
+                true
+            } else {
+                remove(&e, &mut out.removed, &mut out.failed)
+            };
+        if gone {
+            total -= e.bytes;
+        } else {
             out.remaining_count += 1;
             out.remaining_bytes += e.bytes;
-        } else if dry_run {
-            out.removed.push(Removed {
-                area: e.area.name(),
-                bytes: e.bytes,
-                last_used: e.modified.map(Stamp::of),
-                path: e.path,
-            });
-        } else {
-            let failed_before = out.failed.len();
-            let bytes = e.bytes;
-            remove(e, &mut out.removed, &mut out.failed);
-            if out.failed.len() > failed_before {
-                out.remaining_count += 1;
-                out.remaining_bytes += bytes;
-            }
         }
     }
     out.removed_count = out.removed.len() as u64;
@@ -523,21 +641,21 @@ pub fn prune(root: &Path, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
 }
 
 pub fn print_prune(p: &Prune) {
+    if let Some(why) = &p.refused {
+        eprintln!("warpspec: {why}");
+        return;
+    }
     let verb = if p.dry_run { "would remove" } else { "removed" };
     for r in &p.removed {
         let when = r.last_used.as_ref().map_or("-", |t| t.utc.as_str());
         println!(
             "{verb} {} ({}, last used {when})",
-            r.path.display(),
+            r.path,
             human_bytes(r.bytes)
         );
     }
     for f in &p.failed {
-        eprintln!(
-            "warpspec: could not remove {}: {}",
-            f.path.display(),
-            f.error
-        );
+        eprintln!("warpspec: could not remove {}: {}", f.path, f.error);
     }
     let freed = if p.dry_run { "would free" } else { "freed" };
     println!(
@@ -551,7 +669,7 @@ pub fn print_prune(p: &Prune) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CleanSelection, human_bytes, parse_bytes, utc};
+    use super::{CleanSelection, human_bytes, parse_bytes, parse_days, utc};
     use crate::cache::Area;
 
     #[test]
@@ -562,16 +680,20 @@ mod tests {
     }
 
     #[test]
-    fn byte_counts_parse_and_print() {
+    fn byte_counts_and_days_parse() {
         assert_eq!(parse_bytes("1500"), Ok(1500));
         assert_eq!(parse_bytes("2K"), Ok(2048));
         assert_eq!(parse_bytes("3MiB"), Ok(3 << 20));
         assert_eq!(parse_bytes("1g"), Ok(1 << 30));
         assert!(parse_bytes("lots").is_err());
         assert!(parse_bytes("5Q").is_err());
+        assert!(parse_bytes("99999999999T").is_err());
         assert_eq!(human_bytes(512), "512 B");
         assert_eq!(human_bytes(1536), "1.5 KiB");
         assert_eq!(human_bytes(3 << 30), "3.0 GiB");
+        assert_eq!(parse_days("7").map(|d| d.age.as_secs()), Ok(7 * 86_400));
+        assert!(parse_days("144115188075855872").is_err());
+        assert!(parse_days("-1").is_err());
     }
 
     #[test]

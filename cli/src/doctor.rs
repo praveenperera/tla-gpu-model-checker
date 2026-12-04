@@ -8,7 +8,7 @@ use std::process::Command;
 use serde::Serialize;
 
 use crate::cache::Cache;
-use crate::cache_cmd::human_bytes;
+use crate::cache_cmd::{Root, human_bytes};
 
 #[derive(Debug, Serialize)]
 pub struct Report {
@@ -27,13 +27,13 @@ pub struct Report {
 #[derive(Debug, Serialize)]
 pub struct Warpspec {
     pub version: &'static str,
-    pub path: Option<PathBuf>,
+    pub path: Option<String>,
 }
 
 #[derive(Debug, Serialize)]
 pub struct Generator {
     pub ok: bool,
-    pub path: Option<PathBuf>,
+    pub path: Option<String>,
     /// What `tla-gpu-gen --version` reports; None for a generator too old to say
     pub version: Option<String>,
     pub error: Option<String>,
@@ -55,14 +55,13 @@ pub struct Cranelift {
     pub error: Option<String>,
 }
 
+/// The GPU backend this platform has: Metal on macOS, CUDA elsewhere
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "snake_case")]
-#[cfg_attr(
-    target_os = "macos",
-    expect(dead_code, reason = "the JSON schema is the same on every platform")
-)]
 pub enum GpuKind {
+    #[cfg(target_os = "macos")]
     Metal,
+    #[cfg(not(target_os = "macos"))]
     Cuda,
     None,
 }
@@ -100,7 +99,7 @@ pub struct Rust {
 
 #[derive(Debug, Serialize)]
 pub struct CacheCheck {
-    pub path: Option<PathBuf>,
+    pub path: Option<String>,
     pub exists: bool,
     pub writable: bool,
     pub bytes: u64,
@@ -115,12 +114,12 @@ pub fn run(cache_dir: Option<&Path>) -> Report {
     let mut hints = Vec::new();
     let warpspec = Warpspec {
         version: env!("CARGO_PKG_VERSION"),
-        path: std::env::current_exe().ok(),
+        path: std::env::current_exe().ok().map(|p| shown(&p)),
     };
     let generator = generator(&mut hints);
     let cpu = cpu(&mut hints);
-    let cache = cache(cache_dir, &mut hints);
-    let gpu = gpu(cache.path.as_deref(), &mut hints);
+    let (cache, root) = cache(cache_dir, &mut hints);
+    let gpu = gpu(root.as_deref(), &mut hints);
     let rust = Rust {
         cargo: tool_version("cargo"),
         rustc: tool_version("rustc"),
@@ -152,24 +151,27 @@ fn generator(hints: &mut Vec<String>) -> Generator {
         }
     };
     let run = |arg: &str| crate::proc::output(Command::new(&path).arg(arg));
+    let not_gen = |what: String| {
+        (
+            false,
+            None,
+            Some(format!("{} is not tla-gpu-gen: {what}", path.display())),
+        )
+    };
     let (ok, version, error) = match run("--version") {
-        Ok(o) if o.status.success() => {
-            let text = String::from_utf8_lossy(&o.stdout);
-            let version = text.split_whitespace().last().map(str::to_string);
-            (true, version, None)
-        }
-        // a generator from before `--version` still answers `--help`
+        Ok(o) if o.status.success() => match parse_version(&String::from_utf8_lossy(&o.stdout)) {
+            Some(v) => (true, Some(v), None),
+            None => not_gen("--version printed no `tla-gpu-gen <version>` line".to_string()),
+        },
+        // a generator from before `--version` still answers `--help` with its usage
         Ok(_) => match run("--help") {
-            Ok(o) if o.status.success() => (true, None, None),
-            Ok(o) => (
-                false,
-                None,
-                Some(format!(
-                    "{} --help exited with {}",
-                    path.display(),
-                    o.status
-                )),
-            ),
+            Ok(o) if o.status.success() && is_usage(&String::from_utf8_lossy(&o.stdout)) => {
+                (true, None, None)
+            }
+            Ok(o) => not_gen(format!(
+                "it answers neither --version nor --help as tla-gpu-gen does (exit {})",
+                o.status
+            )),
             Err(e) => (false, None, Some(format!("run {}: {e}", path.display()))),
         },
         Err(e) => (false, None, Some(format!("run {}: {e}", path.display()))),
@@ -187,10 +189,36 @@ fn generator(hints: &mut Vec<String>) -> Generator {
     }
     Generator {
         ok,
-        path: Some(path),
+        path: Some(shown(&path)),
         version,
         error,
     }
+}
+
+/// The version in `tla-gpu-gen <major>.<minor>.<patch>[-pre]`, the first line clap prints
+fn parse_version(stdout: &str) -> Option<String> {
+    let line = stdout.lines().next()?;
+    let mut words = line.split_whitespace();
+    let (name, version) = (words.next()?, words.next()?);
+    let core = version.split(['-', '+']).next()?;
+    let numbers: Vec<&str> = core.split('.').collect();
+    let ok = name == "tla-gpu-gen"
+        && words.next().is_none()
+        && numbers.len() == 3
+        && numbers
+            .iter()
+            .all(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+    ok.then(|| version.to_string())
+}
+
+/// Whether `stdout` is tla-gpu-gen's `--help`
+fn is_usage(stdout: &str) -> bool {
+    stdout.contains("Usage: tla-gpu-gen")
+}
+
+/// `path` for a report, which a path that is not UTF-8 must not stop
+fn shown(path: &Path) -> String {
+    path.to_string_lossy().into_owned()
 }
 
 fn cpu(hints: &mut Vec<String>) -> Cpu {
@@ -202,7 +230,7 @@ fn cpu(hints: &mut Vec<String>) -> Cpu {
         },
         Err(e) => {
             hints.push(
-                "Cranelift cannot compile for this CPU, so CPU checks need --cpu-backend c or rustc"
+                "Cranelift cannot compile for this CPU, so CPU checks need --cpu-backend rustc and a Rust toolchain"
                     .to_string(),
             );
             Cranelift {
@@ -220,50 +248,70 @@ fn cpu(hints: &mut Vec<String>) -> Cpu {
     }
 }
 
-fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> CacheCheck {
-    let root = match Cache::resolve(flag) {
+/// The cache's report, and its root when one resolves
+fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<PathBuf>) {
+    let path = match Cache::resolve(flag) {
         Ok(r) => r,
         Err(e) => {
             hints.push("set WARPSPEC_CACHE_DIR or pass --cache-dir".to_string());
-            return CacheCheck {
+            let check = CacheCheck {
                 path: None,
                 exists: false,
                 writable: false,
                 bytes: 0,
                 error: Some(format!("{e:#}")),
             };
+            return (check, None);
         }
     };
-    let (writable, error) = match writable(&root) {
+    let root = Root::open(path.clone());
+    let (writable, error) = match root.as_ref().map_err(String::clone).and_then(writable) {
         Ok(()) => (true, None),
         Err(e) => {
             hints.push(format!(
-                "the cache directory {} is not writable: fix its permissions, or point WARPSPEC_CACHE_DIR or --cache-dir at a writable directory",
-                root.display()
+                "the cache directory {} is not writable: fix it, or point WARPSPEC_CACHE_DIR or --cache-dir at a writable directory",
+                path.display()
             ));
             (false, Some(e))
         }
     };
-    let bytes = crate::cache_cmd::status(&root).map_or(0, |s| s.total_bytes);
-    CacheCheck {
-        exists: root.is_dir(),
-        path: Some(root),
+    let root = root.ok();
+    let bytes = root
+        .as_ref()
+        .and_then(|r| crate::cache_cmd::status(r).ok())
+        .map_or(0, |s| s.total_bytes);
+    let check = CacheCheck {
+        exists: matches!(root, Some(Root::Dir(_))),
+        path: Some(shown(&path)),
         writable,
         bytes,
         error,
-    }
+    };
+    (check, Some(path))
 }
 
-/// Whether a file can be made in `root`, or, before it exists, in the nearest directory above
-/// it that does, where a check would create it
-fn writable(root: &Path) -> Result<(), String> {
-    let dir = root
-        .ancestors()
-        .find(|a| a.exists())
-        .ok_or_else(|| format!("no directory above {} exists", root.display()))?;
-    if !dir.is_dir() {
-        return Err(format!("{} is not a directory", dir.display()));
-    }
+/// Whether a file can be made in the cache, or, before it exists, in the nearest directory
+/// above it, where a check would create it
+fn writable(root: &Root) -> Result<(), String> {
+    let dir = match root {
+        Root::Dir(d) => d.as_path(),
+        Root::Missing(p) => {
+            // the nearest entry above that exists, a broken symlink included
+            let above = p
+                .ancestors()
+                .skip(1)
+                .find(|a| std::fs::symlink_metadata(a).is_ok())
+                .ok_or_else(|| format!("no directory above {} exists", p.display()))?;
+            if !above.is_dir() {
+                return Err(format!(
+                    "{} cannot be created: {} is not a directory",
+                    p.display(),
+                    above.display()
+                ));
+            }
+            above
+        }
+    };
     let probe = dir.join(format!(".warpspec-doctor-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
@@ -345,16 +393,29 @@ fn gpu(cache_root: Option<&Path>, hints: &mut Vec<String>) -> Gpu {
 fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
     use crate::download::Consent;
     match crate::nvrtc_install::find_or_install(root, arch, Consent::Refused, false) {
-        Ok(found) => Nvrtc {
-            ok: true,
-            version: Some(format!(
-                "{}.{}",
-                found.nvrtc.version.0, found.nvrtc.version.1
-            )),
-            path: Some(found.nvrtc.path.clone()),
-            source: Some(found.nvrtc.source.name()),
-            error: None,
-        },
+        Ok(found) => {
+            let n = &found.nvrtc;
+            let version = format!("{}.{}", n.version.0, n.version.1);
+            // discovery hands over an NVRTC that does not compile for the GPU when it finds
+            // no other, and one that cannot list its targets is left to the compile, as there
+            let unfit = unfit_for(
+                crate::nvrtc_install::capability(arch),
+                n.supported_archs().ok(),
+            );
+            if let Some(c) = unfit {
+                hints.push(format!(
+                    "NVRTC {version} at {} does not compile for sm_{c}: run `warpspec install-nvrtc`, or install a CUDA toolkit whose NVRTC does",
+                    n.path
+                ));
+            }
+            Nvrtc {
+                ok: unfit.is_none(),
+                error: unfit.map(|c| format!("NVRTC {version} does not compile for sm_{c}")),
+                version: Some(version),
+                path: Some(n.path.clone()),
+                source: Some(n.source.name()),
+            }
+        }
         Err(b) => {
             hints.push(
                 "no NVRTC for this GPU: run `warpspec install-nvrtc` so models the PTX emitter refuses, and --simulate, run on the GPU".to_string(),
@@ -370,6 +431,13 @@ fn nvrtc(root: &Path, arch: &str, hints: &mut Vec<String>) -> Nvrtc {
     }
 }
 
+/// The GPU's compute capability when NVRTC's targets (`archs`, None when it cannot list them)
+/// leave it out
+#[cfg(not(target_os = "macos"))]
+fn unfit_for(capability: Option<u32>, archs: Option<Vec<u32>>) -> Option<u32> {
+    capability.filter(|c| archs.is_some_and(|a| !a.contains(c)))
+}
+
 /// The first line `name --version` prints, when it runs
 fn tool_version(name: &str) -> Option<String> {
     let o = crate::proc::output(Command::new(name).arg("--version")).ok()?;
@@ -383,10 +451,7 @@ fn tool_version(name: &str) -> Option<String> {
 pub fn print(r: &Report) {
     let mark = |ok: bool| if ok { "ok  " } else { "FAIL" };
     let opt = |ok: bool| if ok { "ok  " } else { "--  " };
-    let path = |p: &Option<PathBuf>| {
-        p.as_ref()
-            .map_or("unknown path".to_string(), |p| p.display().to_string())
-    };
+    let path = |p: &Option<String>| p.as_deref().unwrap_or("unknown path").to_string();
     println!(
         "[ok  ] warpspec {} ({})",
         r.warpspec.version,
@@ -419,10 +484,12 @@ pub fn print(r: &Report) {
 
     let gpu = &r.gpu;
     match gpu.backend {
+        #[cfg(target_os = "macos")]
         GpuKind::Metal => println!(
             "[ok  ] GPU: Metal, {}",
             gpu.device.as_deref().unwrap_or("unknown device")
         ),
+        #[cfg(not(target_os = "macos"))]
         GpuKind::Cuda => {
             println!(
                 "[{}] GPU: NVIDIA {} ({}), CUDA driver {}",
@@ -433,12 +500,12 @@ pub fn print(r: &Report) {
             );
             if let Some(n) = &gpu.nvrtc {
                 match (&n.version, &n.error) {
-                    (Some(v), _) => println!(
+                    (Some(v), None) => println!(
                         "[ok  ] NVRTC {v} ({}, {})",
                         n.path.as_deref().unwrap_or("?"),
                         n.source.unwrap_or("?")
                     ),
-                    (None, e) => println!("[--  ] NVRTC: {}", e.as_deref().unwrap_or("not found")),
+                    (_, e) => println!("[--  ] NVRTC: {}", e.as_deref().unwrap_or("not found")),
                 }
             }
         }
@@ -464,7 +531,7 @@ pub fn print(r: &Report) {
         Some(p) => println!(
             "[{}] cache: {} ({}, {})",
             mark(cache.writable),
-            p.display(),
+            p,
             if cache.writable {
                 "writable"
             } else {
@@ -489,5 +556,45 @@ pub fn print(r: &Report) {
         println!("ready: warpspec can check specs on this machine");
     } else {
         println!("not ready: fix the FAIL lines above");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_version;
+
+    #[test]
+    fn only_tla_gpu_gen_s_version_line_is_a_version() {
+        assert_eq!(
+            parse_version("tla-gpu-gen 0.2.1\n").as_deref(),
+            Some("0.2.1")
+        );
+        assert_eq!(
+            parse_version("tla-gpu-gen 1.0.0-rc.1").as_deref(),
+            Some("1.0.0-rc.1")
+        );
+        for bogus in [
+            "",
+            "\n",
+            "true",
+            "something 1.0.0",
+            "tla-gpu-gen",
+            "tla-gpu-gen 1.0",
+            "tla-gpu-gen x.y.z",
+        ] {
+            assert_eq!(parse_version(bogus), None, "{bogus:?}");
+        }
+    }
+
+    /// An NVRTC that lists its targets without the GPU's does not fit; one that cannot list
+    /// them is left to the compile, as discovery leaves it
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn an_nvrtc_without_the_gpu_s_target_does_not_fit() {
+        use super::unfit_for;
+        assert_eq!(unfit_for(Some(120), Some(vec![75, 80, 90])), Some(120));
+        assert_eq!(unfit_for(Some(90), Some(vec![75, 80, 90])), None);
+        assert_eq!(unfit_for(Some(120), None), None);
+        assert_eq!(unfit_for(None, Some(vec![75])), None);
     }
 }
