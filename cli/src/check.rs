@@ -134,8 +134,8 @@ pub struct CheckOptions {
     pub compact: Option<u64>,
     /// GPU frontier buffer capacity in states; the runner's default when `None`
     pub frontier: Option<u64>,
-    /// `--gpu-device`: the CUDA device to check on, 0 unless given
-    pub gpu_device: usize,
+    /// `--gpu-device`, kept apart from device 0 so that a hint can name the flag it was given
+    pub gpu_device: Option<usize>,
     /// `--spill`, which needs `compact`
     pub spill: Option<runner::Spill>,
     /// `--checkpoint` and `--recover`, which run on the CPU
@@ -160,6 +160,13 @@ pub struct CheckOptions {
     pub diagnostics: runner::Diagnostics,
     /// `--diff-trace` and `--dump-trace-json`/`--dump-trace-tla`
     pub trace_output: crate::trace_dump::TraceOutput,
+}
+
+impl CheckOptions {
+    /// The CUDA device the check runs on: `--gpu-device`, or 0
+    pub fn device(&self) -> usize {
+        self.gpu_device.unwrap_or(0)
+    }
 }
 
 /// The spec and cfg, absolute and checked to exist
@@ -450,7 +457,7 @@ pub(crate) fn prepare(
         ),
         progress: opts.progress,
         simulate: opts.simulate.is_some(),
-        device: opts.gpu_device,
+        device: opts.device(),
     };
     let backend = match Backend::resolve(choice, setup) {
         Ok(b) => b,

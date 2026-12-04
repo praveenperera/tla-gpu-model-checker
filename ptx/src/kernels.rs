@@ -225,6 +225,23 @@ fn stride_loop(b: &mut Body, n: Reg) -> (Reg, u32, u32) {
     (i, top, end)
 }
 
+/// Goes to `skip` when no lane of this thread's warp has an index below `n`, so that a warp
+/// of a narrow or stopped level leaves before the warp reduction and the stats atomics
+/// rather than add zeros to them; every lane of a warp shares the base, so all of them leave
+fn skip_idle_warp(b: &mut Body, n: Reg, skip: u32) {
+    let t = tid(b);
+    let x = b.reg(Class::B32);
+    b.push(Inst::Sreg {
+        d: x,
+        s: Sreg::TidX,
+    });
+    let lane = b.op2(Op2::And, It::U32, x, 31);
+    let lane = b.cvt(It::U64, It::U32, lane);
+    let base = b.op2(Op2::Sub, It::U64, t, lane);
+    let idle = b.setp(Cmp::Ge, It::U64, base, n);
+    b.branch(idle, true, skip);
+}
+
 /// Steps `i` of a [`stride_loop`] by the grid's threads and goes back to its test
 fn next_index(b: &mut Body, i: Reg, top: u32) {
     let stride = nthreads(b);
@@ -625,9 +642,11 @@ impl Kernels<'_, '_> {
         (cur, count, sink, stats, flags)
     }
 
-    fn level_epilogue(b: &mut Body, sink: &SinkRegs, stats: Reg) {
+    /// Flushes the sink's counters, then `skip`, where an idle warp leaves
+    fn level_epilogue(b: &mut Body, sink: &SinkRegs, stats: Reg, skip: u32) {
         flush(b, stats, [sink.gen_all, sink.gen_in, sink.added, sink.err]);
         flush_inv(b, stats, sink.inv);
+        b.place(skip);
         b.push(Inst::Ret);
     }
 
@@ -647,12 +666,14 @@ impl Kernels<'_, '_> {
     fn seed(&self) -> Function {
         let mut b = Body::default();
         let (cur, n, sink, stats, _) = Self::level_prologue(&mut b);
+        let skip = b.label();
+        skip_idle_warp(&mut b, n, skip);
         let (i, top, done) = stride_loop(&mut b, n);
         let a = entry_addr(&mut b, cur, i, self.w);
         self.emit_at(&mut b, &sink, a);
         next_index(&mut b, i, top);
         b.place(done);
-        Self::level_epilogue(&mut b, &sink, stats);
+        Self::level_epilogue(&mut b, &sink, stats, skip);
         entry("ws_seed", &Self::LEVEL, b)
     }
 
@@ -661,6 +682,10 @@ impl Kernels<'_, '_> {
     fn ordered_seed(&self) -> Function {
         let mut b = Body::default();
         let (cur, n, sink, stats, _) = Self::level_prologue(&mut b);
+        // only thread 0 works, so only its warp, and only for a level that has states
+        let skip = b.label();
+        let busy = b.op2(Op2::Min, It::U64, n, 1);
+        skip_idle_warp(&mut b, busy, skip);
         let t = tid(&mut b);
         let done = b.label();
         let other = b.setp(Cmp::Ne, It::U64, t, 0);
@@ -675,7 +700,7 @@ impl Kernels<'_, '_> {
         update(&mut b, Op2::Add, It::U64, i, 1);
         b.goto(top);
         b.place(done);
-        Self::level_epilogue(&mut b, &sink, stats);
+        Self::level_epilogue(&mut b, &sink, stats, skip);
         entry("ws_seed", &Self::LEVEL, b)
     }
 
@@ -687,6 +712,8 @@ impl Kernels<'_, '_> {
         let (cur, n, sink, stats, flags) = Self::level_prologue(&mut b);
         let dl = b.op2(Op2::And, It::U64, flags, abi::FLAG_DEADLOCK);
         let check = b.setp(Cmp::Ne, It::U64, dl, 0);
+        let skip = b.label();
+        skip_idle_warp(&mut b, n, skip);
         let (i, top, done) = stride_loop(&mut b, n);
         let a = entry_addr(&mut b, cur, i, self.w);
         let s = load_state(&mut b, a, self.w);
@@ -702,7 +729,7 @@ impl Kernels<'_, '_> {
         update(&mut b, Op2::Or, It::U64, sink.err, flag);
         next_index(&mut b, i, top);
         b.place(done);
-        Self::level_epilogue(&mut b, &sink, stats);
+        Self::level_epilogue(&mut b, &sink, stats, skip);
         Ok(entry("ws_expand", &Self::LEVEL, b))
     }
 
@@ -783,6 +810,8 @@ impl Kernels<'_, '_> {
         let dup = b.imm(Class::B64, 0);
         let zero = b.imm(Class::B64, 0);
         let err = b.imm(Class::B64, 0);
+        let skip = b.label();
+        skip_idle_warp(&mut b, old_cap, skip);
         let (i, top, done) = stride_loop(&mut b, old_cap);
         let at = entry_addr(&mut b, old, i, 1);
         let fp = b.ld(Space::GlobalNc, Mt::U64, at, 0);
@@ -802,6 +831,7 @@ impl Kernels<'_, '_> {
         next_index(&mut b, i, top);
         b.place(done);
         flush(&mut b, stats, [moved, dup, zero, err]);
+        b.place(skip);
         b.push(Inst::Ret);
         entry("ws_rehash", &P, b)
     }

@@ -555,6 +555,27 @@ pub fn grown_frontier(frontier: u64, max: u64) -> u64 {
     frontier.saturating_mul(4).min(max)
 }
 
+/// The sizes a growth from `from` to `to` tries, largest first: `to`, then halving it while
+/// it is still more than `from`, so a GPU without memory for the whole step still takes a
+/// smaller one before the search stops growing
+pub fn growth_sizes(from: u64, to: u64) -> impl Iterator<Item = u64> {
+    std::iter::successors(Some(to), |&s| Some(s / 2)).take_while(move |&s| s > from)
+}
+
+/// The first of `sizes` whose buffers `alloc` finds memory for, with them, or None when none
+/// fits; `alloc` answers None for a size the GPU has no memory for
+pub fn first_fit<T, E>(
+    sizes: impl IntoIterator<Item = u64>,
+    mut alloc: impl FnMut(u64) -> Result<Option<T>, E>,
+) -> Result<Option<(u64, T)>, E> {
+    for size in sizes {
+        if let Some(b) = alloc(size)? {
+            return Ok(Some((size, b)));
+        }
+    }
+    Ok(None)
+}
+
 /// What the plain search does once its control words say it stopped
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Next {
@@ -622,7 +643,14 @@ fn try_alloc(gpu: &Gpu, n: u64, words: usize) -> R<Option<Buffer>> {
 }
 
 impl<'g> Plain<'g> {
-    fn new(gpu: &'g Gpu, opts: &Options, slots: u64, frontier: u64, init: &[u64]) -> R<Self> {
+    /// A table of `slots` able to grow to `max_slots`, and frontiers of `frontier` able to
+    /// grow to `max_frontier`, the first holding `init`
+    fn new(
+        gpu: &'g Gpu,
+        (slots, max_slots): (u64, u64),
+        (frontier, max_frontier): (u64, u64),
+        init: &[u64],
+    ) -> R<Self> {
         let w = gpu.w;
         let mut p = Self {
             gpu,
@@ -633,8 +661,8 @@ impl<'g> Plain<'g> {
             ctl: gpu.alloc(CTL_WORDS as u64, 1)?,
             slots,
             frontier,
-            max_slots: opts.max_slots,
-            max_frontier: opts.max_frontier,
+            max_slots,
+            max_frontier,
         };
         for b in [&mut p.table, &mut p.next_len, &mut p.stats, &mut p.ctl] {
             b.zero()?;
@@ -674,10 +702,13 @@ impl<'g> Plain<'g> {
         )
     }
 
-    /// Moves the table to one of `to` slots; false when the GPU has no memory for it, which
-    /// stops the table growing
+    /// Moves the table to one of `to` slots, or of the most of [`growth_sizes`] the GPU has
+    /// memory for beside the old one; false when it has none for any, which stops the table
+    /// growing
     fn grow_table(&mut self, to: u64, added: u64) -> R<bool> {
-        let Some(mut grown) = try_alloc(self.gpu, to, 1)? else {
+        let gpu = self.gpu;
+        let fit = first_fit(growth_sizes(self.slots, to), |s| try_alloc(gpu, s, 1))?;
+        let Some((to, mut grown)) = fit else {
             self.max_slots = self.slots;
             return Ok(false);
         };
@@ -698,16 +729,26 @@ impl<'g> Plain<'g> {
         Ok(true)
     }
 
-    /// Moves the frontiers to ones of `to` states, the level about to run, `n` states in
-    /// `front[cur]`, with them; false when the GPU has no memory for them, which stops the
-    /// frontiers growing
+    /// Moves the frontiers to ones of `to` states, or of the most of [`growth_sizes`] the GPU
+    /// has memory for, the level about to run, `n` states in `front[cur]`, with them; false
+    /// when it has none for any, which stops the frontiers growing
     fn grow_frontier(&mut self, to: u64, cur: usize, n: u64) -> R<bool> {
-        let w = self.gpu.w;
-        let (Some(a), Some(b)) = (try_alloc(self.gpu, to, w)?, try_alloc(self.gpu, to, w)?) else {
+        let (gpu, w) = (self.gpu, self.gpu.w);
+        // the level about to run writes the other frontier from its start, so the old one
+        // goes first, leaving its memory to the new pair
+        self.front[1 - cur] = gpu.alloc(1, w)?;
+        let pair = |s| -> R<Option<[Buffer; 2]>> {
+            Ok(match (try_alloc(gpu, s, w)?, try_alloc(gpu, s, w)?) {
+                (Some(a), Some(b)) => Some([a, b]),
+                _ => None,
+            })
+        };
+        let Some((to, mut front)) = first_fit(growth_sizes(self.frontier, to), pair)? else {
+            // the memory the old frontier freed takes it back
+            self.front[1 - cur] = gpu.alloc(self.frontier, w)?;
             self.max_frontier = self.frontier;
             return Ok(false);
         };
-        let mut front = [a, b];
         let words = usize::try_from(n)
             .ok()
             .and_then(|n| n.checked_mul(w))
@@ -721,6 +762,30 @@ impl<'g> Plain<'g> {
     /// Clears the step's stop, so that the next batch goes on
     fn resume(&mut self) -> R<()> {
         Ok(self.ctl.upload_at(CTL_STOPPED, &[0])?)
+    }
+}
+
+/// The plain search's growth so far, for its report: each table growth as [from, to, ms,
+/// whether a full table forced it], each frontier growth as [from, to, ms] and each restart
+/// with larger frontiers as [from, to, ms]
+#[derive(Clone, Default)]
+struct Growth {
+    table: Vec<Value>,
+    frontier: Vec<Value>,
+    restarts: Vec<Value>,
+}
+
+/// [`Plain::new`], or None when the GPU has no memory for its buffers
+fn try_plain<'g>(
+    gpu: &'g Gpu,
+    slots: (u64, u64),
+    frontier: (u64, u64),
+    init: &[u64],
+) -> R<Option<Plain<'g>>> {
+    match Plain::new(gpu, slots, frontier, init) {
+        Ok(p) => Ok(Some(p)),
+        Err(SearchError::Capacity(_)) => Ok(None),
+        Err(e) => Err(e),
     }
 }
 
@@ -743,127 +808,128 @@ fn plain(
     } else {
         u64::from(opts.batch.max(1))
     };
-    let (mut slots, mut frontier) = (opts.slots, opts.frontier.max(n_init));
-    let (mut table_grows, mut frontier_grows, mut restarts) = (Vec::new(), Vec::new(), Vec::new());
+    let mut p = Plain::new(
+        gpu,
+        (opts.slots, opts.max_slots),
+        (opts.frontier.max(n_init), opts.max_frontier),
+        &m.init,
+    )?;
+    gpu.dev.synchronize()?;
+    let setup_s = t_setup.elapsed().as_secs_f64();
+    let start = Instant::now();
+    let mut growth = Growth::default();
     let mut per_level = Vec::new();
-    let mut setup_s = None;
-    let mut start = Instant::now();
-    'search: loop {
-        let mut p = Plain::new(gpu, opts, slots, frontier, &m.init)?;
-        if setup_s.is_none() {
-            gpu.dev.synchronize()?;
-            setup_s = Some(t_setup.elapsed().as_secs_f64());
-            start = Instant::now();
+    // the level the next batch starts with
+    let mut level = 0u64;
+    // the depth and states of the level the next batch expands first; none for the seed's
+    let mut input = None;
+    loop {
+        let t_batch = Instant::now();
+        for l in level..level + per_batch {
+            p.queue(l, n_init)?;
         }
-        // the level the next batch starts with
-        let mut level = 0u64;
-        loop {
-            let t_batch = Instant::now();
-            for l in level..level + per_batch {
-                p.queue(l, n_init)?;
+        level += per_batch;
+        // the copy waits for the batch, the one sync a batch costs
+        let c = p.ctl.download_prefix(CTL_WORDS)?;
+        // with --levels a batch is one level, timed as the level it expanded
+        if let (true, Some((depth, n))) = (opts.levels, input) {
+            let ms = t_batch.elapsed().as_secs_f64() * 1e3;
+            eprintln!("level {depth} states {n} ms {ms:.3}");
+            per_level.push(json!([depth, n, ms]));
+        }
+        // a paused step took the next level and a refill runs this one again, both from
+        // the control words; a done search expands nothing more
+        input = Some((c[CTL_DEPTH], c[CTL_N]));
+        // the level the next batch starts with, and the counts before it; the batch's one
+        // extra copy, only for a run that shows progress
+        if let Some(hook) = opts.progress
+            && c[CTL_STOPPED] != STOP_DONE
+        {
+            let distinct = p.stats.download_prefix(3)?[2];
+            hook(
+                c[CTL_DEPTH],
+                c[CTL_SNAP] + m.init_generated,
+                distinct,
+                c[CTL_N],
+            );
+        }
+        if c[CTL_STOPPED] == 0 {
+            continue;
+        }
+        let st = p.stats.download_prefix(5)?;
+        let t_grow = Instant::now();
+        let was = (p.slots, p.frontier);
+        match next(
+            &c,
+            &st,
+            (p.slots, p.max_slots),
+            (p.frontier, p.max_frontier),
+        ) {
+            Next::Grow { table, frontier } => {
+                if table {
+                    p.grow_table(grown_slots(p.slots, p.max_slots), st[2])?;
+                }
+                if frontier {
+                    let cur = (c[CTL_DEPTH] % 2) as usize;
+                    p.grow_frontier(grown_frontier(p.frontier, p.max_frontier), cur, c[CTL_N])?;
+                }
             }
-            level += per_batch;
-            // the copy waits for the batch, the one sync a batch costs
-            let c = p.ctl.download_prefix(CTL_WORDS)?;
-            if opts.levels {
-                let ms = t_batch.elapsed().as_secs_f64() * 1e3;
-                eprintln!("level {} states {} ms {ms:.3}", c[CTL_DEPTH], c[CTL_N]);
-                per_level.push(json!([c[CTL_DEPTH], c[CTL_N], ms]));
+            Next::Refill => {
+                if !p.grow_table(grown_slots(p.slots, p.max_slots), st[2])? {
+                    let r = stopped_at(m, &c, &st, device, setup_s, start, per_level, &p, growth);
+                    return Ok(r);
+                }
+                // the level runs again from the counters it started with; the states it
+                // added stay added, in the table and in the next frontier
+                p.stats.upload_at(0, &c[CTL_SNAP..CTL_SNAP + 2])?;
+                p.stats.upload_at(3, &[st[3] & !ERR_TABLE_FULL])?;
             }
-            // the level the next batch starts with, and the counts before it; the batch's
-            // one extra copy, only for a run that shows progress
-            if let Some(hook) = opts.progress
-                && c[CTL_STOPPED] != STOP_DONE
-            {
-                let distinct = p.stats.download_prefix(3)?[2];
-                hook(
-                    c[CTL_DEPTH],
-                    c[CTL_SNAP] + m.init_generated,
-                    distinct,
-                    c[CTL_N],
+            Next::Restart => {
+                // the frontier-full stop, should the GPU have no memory for larger frontiers
+                let full = stopped_at(
+                    m,
+                    &c,
+                    &st,
+                    device.clone(),
+                    setup_s,
+                    start,
+                    per_level.clone(),
+                    &p,
+                    growth.clone(),
                 );
-            }
-            if c[CTL_STOPPED] == 0 {
+                let (slots, from, max_frontier) =
+                    ((p.slots, p.max_slots), p.frontier, p.max_frontier);
+                let to = grown_frontier(from, max_frontier);
+                // the old buffers go before the new ones are allocated
+                drop(p);
+                let fit = first_fit(growth_sizes(from, to), |f| {
+                    try_plain(gpu, slots, (f, max_frontier), &m.init)
+                })?;
+                let Some((f, fresh)) = fit else {
+                    return Ok(full);
+                };
+                p = fresh;
+                let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+                growth.restarts.push(json!([from, f, ms]));
+                (level, input) = (0, None);
                 continue;
             }
-            let st = p.stats.download_prefix(5)?;
-            let t_grow = Instant::now();
-            let was = (p.slots, p.frontier);
-            match next(
-                &c,
-                &st,
-                (p.slots, p.max_slots),
-                (p.frontier, p.max_frontier),
-            ) {
-                Next::Grow { table, frontier } => {
-                    if table {
-                        p.grow_table(grown_slots(p.slots, p.max_slots), st[2])?;
-                    }
-                    if frontier {
-                        let cur = (c[CTL_DEPTH] % 2) as usize;
-                        p.grow_frontier(grown_frontier(p.frontier, p.max_frontier), cur, c[CTL_N])?;
-                    }
-                }
-                Next::Refill => {
-                    if !p.grow_table(grown_slots(p.slots, p.max_slots), st[2])? {
-                        return Ok(stopped_at(
-                            m,
-                            &c,
-                            &st,
-                            device,
-                            setup_s,
-                            start,
-                            per_level,
-                            &p,
-                            table_grows,
-                            frontier_grows,
-                            restarts,
-                        ));
-                    }
-                    // the level runs again from the counters it started with; the states it
-                    // added stay added, in the table and in the next frontier
-                    p.stats.upload_at(0, &c[CTL_SNAP..CTL_SNAP + 2])?;
-                    p.stats.upload_at(3, &[st[3] & !ERR_TABLE_FULL])?;
-                }
-                Next::Restart => {
-                    let ms = t_grow.elapsed().as_secs_f64() * 1e3;
-                    restarts.push(json!([
-                        p.frontier,
-                        grown_frontier(p.frontier, p.max_frontier),
-                        ms
-                    ]));
-                    (slots, frontier) = (p.slots, grown_frontier(p.frontier, p.max_frontier));
-                    // the old buffers go before the new ones are allocated
-                    drop(p);
-                    continue 'search;
-                }
-                Next::Done => {
-                    return Ok(stopped_at(
-                        m,
-                        &c,
-                        &st,
-                        device,
-                        setup_s,
-                        start,
-                        per_level,
-                        &p,
-                        table_grows,
-                        frontier_grows,
-                        restarts,
-                    ));
-                }
+            Next::Done => {
+                let r = stopped_at(m, &c, &st, device, setup_s, start, per_level, &p, growth);
+                return Ok(r);
             }
-            let ms = t_grow.elapsed().as_secs_f64() * 1e3;
-            if p.slots != was.0 {
-                table_grows.push(json!([was.0, p.slots, ms, c[CTL_STOPPED] != STOP_PAUSE]));
-            }
-            if p.frontier != was.1 {
-                frontier_grows.push(json!([was.1, p.frontier, ms]));
-            }
-            p.resume()?;
-            // a paused step already took the next level; a refilled level is the depth's own
-            level = c[CTL_DEPTH];
         }
+        let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+        if p.slots != was.0 {
+            let forced = c[CTL_STOPPED] != STOP_PAUSE;
+            growth.table.push(json!([was.0, p.slots, ms, forced]));
+        }
+        if p.frontier != was.1 {
+            growth.frontier.push(json!([was.1, p.frontier, ms]));
+        }
+        p.resume()?;
+        // a paused step already took the next level; a refilled level is the depth's own
+        level = c[CTL_DEPTH];
     }
 }
 
@@ -875,13 +941,11 @@ fn stopped_at(
     c: &[u64],
     st: &[u64],
     device: String,
-    setup_s: Option<f64>,
+    setup_s: f64,
     start: Instant,
     per_level: Vec<Value>,
     p: &Plain,
-    table_grows: Vec<Value>,
-    frontier_grows: Vec<Value>,
-    restarts: Vec<Value>,
+    growth: Growth,
 ) -> Searched {
     let tot = Totals {
         // the seed kernel counts no generated states; Init's count comes from the model
@@ -892,14 +956,14 @@ fn stopped_at(
         widest: c[CTL_WIDEST],
     };
     let extra = json!({
-        "slots": p.slots, "frontier": p.frontier, "table_grows": table_grows,
-        "frontier_grows": frontier_grows, "frontier_restarts": restarts,
+        "slots": p.slots, "frontier": p.frontier, "table_grows": growth.table,
+        "frontier_grows": growth.frontier, "frontier_restarts": growth.restarts,
     });
     finish(
         tot,
         stopped(st[3], st[4]),
         device,
-        setup_s.unwrap_or_default(),
+        setup_s,
         start,
         per_level,
         extra,
@@ -1140,6 +1204,108 @@ mod tests {
         assert_eq!(front_at(2, 8), 1);
         assert_eq!(grown_frontier(1 << 20, 1 << 30), 1 << 22);
         assert_eq!(grown_frontier(1 << 29, 1 << 30), 1 << 30);
+    }
+
+    /// A GPU memory of `free` words: an allocation of `n` takes them while some remain
+    struct Memory {
+        free: u64,
+    }
+
+    impl Memory {
+        fn alloc(&mut self, n: u64) -> Result<Option<u64>, ()> {
+            Ok((n <= self.free).then(|| {
+                self.free -= n;
+                n
+            }))
+        }
+    }
+
+    /// Grows a table of `slots` the way `Plain::grow_table` does, the old table held while
+    /// the new one is allocated, until it holds `states` at under half full; the slots it
+    /// reached and whether it got there
+    fn grow_to(
+        mut slots: u64,
+        states: u64,
+        mut mem: Memory,
+        sizes: impl Fn(u64) -> Vec<u64>,
+    ) -> (u64, bool) {
+        mem.free -= slots;
+        while grow_at(slots, MAX_SLOTS) <= states {
+            let fit = first_fit(sizes(slots), |s| mem.alloc(s)).expect("no driver error");
+            let Some((to, _)) = fit else {
+                return (slots, false);
+            };
+            // the old table goes once its fingerprints moved
+            mem.free += slots;
+            slots = to;
+        }
+        (slots, true)
+    }
+
+    #[test]
+    fn growth_takes_a_smaller_step_when_the_gpu_lacks_memory_for_the_full_one() {
+        assert_eq!(
+            growth_sizes(1 << 22, 1 << 24).collect::<Vec<_>>(),
+            [1 << 24, 1 << 23]
+        );
+        assert_eq!(
+            growth_sizes(1 << 26, 1 << 27).collect::<Vec<_>>(),
+            [1 << 27]
+        );
+        assert_eq!(
+            growth_sizes(8, 8).count(),
+            0,
+            "a table at its limit takes no step"
+        );
+
+        // 2^23 states fill a 2^24-slot table to half; the fourfold step to 2^26 needs 5 * 2^24
+        // words at once, more than this GPU's 2^26, but the twofold one, which holds them,
+        // fits
+        let mem = || Memory { free: 1 << 26 };
+        let states = 1 << 23;
+        let full = |s| vec![grown_slots(s, MAX_SLOTS)];
+        let (stuck, done) = grow_to(1 << 24, states, mem(), full);
+        assert_eq!(
+            (stuck, done),
+            (1 << 24, false),
+            "the fourfold step alone stops"
+        );
+        let ladder = |s| growth_sizes(s, grown_slots(s, MAX_SLOTS)).collect();
+        let (slots, done) = grow_to(1 << 24, states, mem(), ladder);
+        assert!(done, "the search grows on in a smaller step");
+        assert_eq!(slots, 1 << 25);
+        assert!(grow_at(slots, MAX_SLOTS) > states);
+
+        // frontiers: the old frontier the next level overwrites goes before the new pair
+        // comes, so 2^20-state frontiers take the whole step to 2^22 on a GPU with room for
+        // the level's frontier and two new ones, though not for all four
+        let mut mem = Memory {
+            free: (1 << 20) + 2 * (1 << 22),
+        };
+        let pair = |m: &mut Memory, s| -> Result<Option<[u64; 2]>, ()> {
+            Ok(match (m.alloc(s)?, m.alloc(s)?) {
+                (Some(a), Some(b)) => Some([a, b]),
+                (a, b) => {
+                    m.free += a.unwrap_or(0) + b.unwrap_or(0);
+                    None
+                }
+            })
+        };
+        let sizes = || growth_sizes(1 << 20, grown_frontier(1 << 20, 1 << 30));
+        mem.free -= 1 << 20;
+        let both_held = first_fit(sizes(), |s| {
+            let mut m = Memory {
+                free: mem.free - (1 << 20),
+            };
+            pair(&mut m, s)
+        });
+        assert_eq!(
+            both_held.map(|f| f.map(|(s, _)| s)),
+            Ok(Some(1 << 21)),
+            "keeping both old frontiers leaves room for half the step"
+        );
+        let fit = first_fit(sizes(), |s| pair(&mut mem, s)).expect("no driver error");
+        assert_eq!(fit.map(|(s, _)| s), Some(1 << 22));
     }
 
     #[test]

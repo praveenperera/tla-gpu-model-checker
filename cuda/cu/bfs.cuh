@@ -177,6 +177,11 @@ WS_FN DevSink ws_sink(ws_u64* table, ws_u64 cap, ws_u64* next, ws_u64* next_len,
 WS_FN ws_u64 ws_tid() { return (ws_u64)blockIdx.x * blockDim.x + threadIdx.x; }
 WS_FN ws_u64 ws_nthreads() { return (ws_u64)gridDim.x * blockDim.x; }
 
+/// Whether no lane of this thread's warp has an index below `n`: such a warp leaves before
+/// ws_flush's warp reduction and atomics rather than add zeros, and as every lane shares the
+/// warp's base, all of them leave together
+WS_FN bool ws_warp_idle(ws_u64 n) { return ws_tid() - (threadIdx.x & 31u) >= n; }
+
 /// The states in a level: `n`, or with control words theirs, 0 once the search stopped
 WS_FN ws_u64 ws_level_n(ws_u64 n, const ws_u64* ctl) {
     if (ctl == 0) {
@@ -196,6 +201,10 @@ WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_le
                   ws_u64* table, ws_u64 cap, ws_u64* stats, const ws_u64* ctl, ws_u64 flags) {
     DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
     ws_u64 n = ws_level_n(n_cur, ctl);
+    // only thread 0 works, so only its warp, and only for a level that has states
+    if (ws_warp_idle(n < 1 ? n : 1)) {
+        return;
+    }
     if (ws_tid() == 0) {
         for (ws_u64 i = 0; i < n; i++) {
             State s = ws_load(cur + i * WS_W);
@@ -211,6 +220,9 @@ WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_le
                   ws_u64* table, ws_u64 cap, ws_u64* stats, const ws_u64* ctl, ws_u64 flags) {
     DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
     ws_u64 n = ws_level_n(n_cur, ctl);
+    if (ws_warp_idle(n)) {
+        return;
+    }
     for (ws_u64 i = ws_tid(); i < n; i += ws_nthreads()) {
         State s = ws_load(cur + i * WS_W);
         sink.emit(s);
@@ -226,6 +238,9 @@ WS_KERNEL ws_expand(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_
                     ws_u64* table, ws_u64 cap, ws_u64* stats, const ws_u64* ctl, ws_u64 flags) {
     DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
     ws_u64 n = ws_level_n(n_cur, ctl);
+    if (ws_warp_idle(n)) {
+        return;
+    }
     bool deadlock = (flags & WS_FLAG_DEADLOCK) != 0;
     for (ws_u64 i = ws_tid(); i < n; i += ws_nthreads()) {
         State s = ws_load(cur + i * WS_W);
@@ -265,6 +280,9 @@ WS_KERNEL ws_step(ws_u64* next_len, const ws_u64* stats, ws_u64* ctl, ws_u64 gro
 /// Inserts every fingerprint of the table `old` into `table`, grid-stride, counting in stats
 /// [moved, already there, 0, error bits]; a key `table` has no room for sets WS_ERR_TABLE_FULL
 WS_KERNEL ws_rehash(const ws_u64* old, ws_u64 old_cap, ws_u64* table, ws_u64 cap, ws_u64* stats) {
+    if (ws_warp_idle(old_cap)) {
+        return;
+    }
     ws_u64 moved = 0, dup = 0, err = 0;
     for (ws_u64 i = ws_tid(); i < old_cap; i += ws_nthreads()) {
         ws_u64 fp = old[i];

@@ -14,7 +14,7 @@
 
 use std::path::Path;
 
-use serde_json::json;
+use serde_json::{Value, json};
 use warpspec_cuda::search::{Options, SearchError, Searched, SpillConfig};
 use warpspec_cuda::sim::{CHUNK, Options as SimOptions, Simulator};
 use warpspec_cuda::{CompileError, Model, ModelMeta, Program};
@@ -507,7 +507,7 @@ fn search(
     let search_opts = options(opts, &model.meta)?;
     crate::progress::search_starts(report);
     let ran = match warpspec_cuda::search::run(kernels, &search_opts) {
-        Ok(s) => Ran::of(&model.meta, tc, &search_opts, s),
+        Ok(s) => Ran::of(&model.meta, &tc.arch, &search_opts, s),
         Err(SearchError::Device(e)) => {
             let b = Blocker::new(
                 Kind::Device,
@@ -542,6 +542,7 @@ fn search(
             stdout: String::new(),
             stderr: format!("Error: {msg}"),
             seconds: 0.0,
+            stopped: None,
         },
     };
     report.timings.run_s = ran.seconds;
@@ -550,7 +551,7 @@ fn search(
         report.timings.search_s = stats.search.seconds;
     }
     report.runner_log = parsed.log;
-    report.runner = parsed.raw;
+    report.runner = parsed.raw.or(ran.stopped);
     let violation = matches!(
         parsed.verdict,
         Verdict::Violated { .. }
@@ -585,7 +586,7 @@ fn simulate(
     if let Some(stop) = gpu_sim::liveness(opts, &model.meta) {
         return Err(stop);
     }
-    let sim = match Simulator::open(kernels, opts.gpu_device) {
+    let sim = match Simulator::open(kernels, opts.device()) {
         Ok(s) => s,
         Err(e) => return sim_off_gpu(opts, report, e),
     };
@@ -709,7 +710,7 @@ fn options(opts: &CheckOptions, meta: &ModelMeta) -> Result<Options, Stop> {
         None => (DEFAULT_FRONTIER, DEFAULT_FRONTIER),
     };
     Ok(Options {
-        device: opts.gpu_device,
+        device: opts.device(),
         slots,
         max_slots,
         frontier,
@@ -741,23 +742,16 @@ struct Ran {
     /// `Error: checker error: ...` when it stopped
     stderr: String,
     seconds: f64,
+    /// The report of a search that stopped, `{"extra": ...}`, so that `--json`'s `runner`
+    /// keeps how far its table and frontiers grew
+    stopped: Option<Value>,
 }
 
 impl Ran {
-    fn of(meta: &ModelMeta, tc: &GpuToolchain, o: &Options, s: Searched) -> Self {
+    fn of(meta: &ModelMeta, arch: &str, o: &Options, s: Searched) -> Self {
         let seconds = s.setup_s + s.seconds;
-        if let Some(stop) = s.stop {
-            return Self {
-                success: false,
-                stdout: String::new(),
-                stderr: format!("Error: {}", meta.stop_message(&stop)),
-                seconds,
-            };
-        }
-        let t = s.totals;
-        let secs = s.seconds.max(1e-9);
         let mut extra = s.extra;
-        extra["device"] = json!(format!("{} ({})", s.device, tc.arch));
+        extra["device"] = json!(format!("{} ({arch})", s.device));
         // the plain search reports the sizes its table and frontiers grew to
         if extra.get("slots").is_none() {
             extra["slots"] = json!(o.slots);
@@ -766,6 +760,17 @@ impl Ran {
             extra["frontier"] = json!(o.frontier);
         }
         extra["setup_s"] = json!(s.setup_s);
+        if let Some(stop) = s.stop {
+            return Self {
+                success: false,
+                stdout: String::new(),
+                stderr: format!("Error: {}", meta.stop_message(&stop)),
+                seconds,
+                stopped: Some(json!({ "extra": extra })),
+            };
+        }
+        let t = s.totals;
+        let secs = s.seconds.max(1e-9);
         let summary = json!({
             "spec": meta.name, "mode": "gpu", "generated_model": true,
             "state_bytes": meta.words * 8, "init": meta.init_states(), "distinct": t.distinct,
@@ -779,6 +784,7 @@ impl Ran {
             stdout: summary.to_string(),
             stderr: String::new(),
             seconds,
+            stopped: None,
         }
     }
 }
@@ -819,6 +825,38 @@ mod tests {
             "symmetry": false,
         }))
         .expect("metadata")
+    }
+
+    /// A search that grew its table and then stopped on a full one keeps its growth in
+    /// `--json`'s `runner.extra`, beside the stop
+    #[test]
+    fn a_stopped_search_keeps_how_far_it_grew() {
+        let grows = json!([[1u64 << 22, 1u64 << 24, 1.5, false]]);
+        let searched = |stop| Searched {
+            totals: Default::default(),
+            stop,
+            device: "GPU".into(),
+            setup_s: 0.25,
+            seconds: 1.0,
+            extra: json!({ "slots": 1u64 << 24, "frontier": 1u64 << 20, "table_grows": grows }),
+        };
+        let o = options(&check(&[]), &meta(true)).expect("options");
+        let full = warpspec_cuda::Stop {
+            err: warpspec_cuda::search::ERR_TABLE_FULL,
+            inv: 0,
+        };
+        let ran = Ran::of(&meta(true), "sm_90", &o, searched(Some(full)));
+        assert!(!ran.success);
+        assert!(ran.stderr.contains("table"), "{}", ran.stderr);
+        let extra = &ran.stopped.expect("the stopped search's report")["extra"];
+        assert_eq!(extra["table_grows"], grows);
+        assert_eq!(extra["slots"], json!(1u64 << 24));
+        assert_eq!(extra["device"], json!("GPU (sm_90)"));
+
+        let ran = Ran::of(&meta(true), "sm_90", &o, searched(None));
+        assert!(ran.success && ran.stopped.is_none());
+        let summary: Value = serde_json::from_str(&ran.stdout).expect("a JSON summary");
+        assert_eq!(summary["extra"]["table_grows"], grows);
     }
 
     /// `--no-deadlock` reaches the GPU kernels as their runtime flag, the cfg's

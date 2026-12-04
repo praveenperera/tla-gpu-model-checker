@@ -711,6 +711,64 @@ fn level_kernels_take_their_size_and_deadlock_at_run_time() {
     assert!(text.contains("p_flags") && text.contains("p_ctl"));
 }
 
+/// A warp with no state of its level leaves before the warp reduction and the stats atomics:
+/// the levels a batch queues after the search stopped, and the warps past a narrow level,
+/// touch nothing. The simulator's threads are each lane 0 of their own block, so thread t
+/// stands for a warp whose first index is t
+#[test]
+fn idle_warps_skip_the_stats_atomics() {
+    let (_, m) = models()
+        .into_iter()
+        .find(|(n, _)| n == "kvs_small")
+        .expect("kvs_small");
+    let p = ptx(&m);
+    let w = m.meta.words;
+    let frontier = 64u64;
+    let mut mc = Machine::new(&p);
+    let (cur, next) = (mc.mem.buffer(frontier * w), mc.mem.buffer(frontier * w));
+    let (next_len, stats, table) = (mc.mem.buffer(1), mc.mem.buffer(5), mc.mem.buffer(1 << 10));
+    let ctl = mc.mem.buffer(abi::CTL_WORDS as u64);
+    mc.mem.write_words(cur, &m.meta.init[..w as usize]);
+    let mut c = vec![0; abi::CTL_WORDS];
+    (c[abi::CTL_STOPPED], c[abi::CTL_N]) = (abi::STOP_DONE, 1);
+    mc.mem.write_words(ctl, &c);
+    let args = |kernel_ctl| {
+        [
+            cur,
+            frontier,
+            next,
+            next_len,
+            frontier,
+            table,
+            1 << 10,
+            stats,
+            kernel_ctl,
+            0,
+        ]
+    };
+    for k in ["ws_seed", "ws_expand"] {
+        sim(mc.launch(k, &args(ctl), 64)).expect("the level runs");
+    }
+    sim(mc.launch("ws_rehash", &[table, 0, table, 1 << 10, stats], 64)).expect("the rehash runs");
+    assert_eq!(
+        mc.atomics, 0,
+        "a stopped search's levels and an empty rehash flush nothing"
+    );
+    assert_eq!(mc.mem.words(stats, 5), [0; 5]);
+
+    // one state on 64 threads: thread 0 inserts it, appends it and flushes its four counters
+    let mut seed = args(0);
+    seed[1] = 1;
+    sim(mc.launch("ws_seed", &seed, 64)).expect("the seed runs");
+    let st = mc.mem.words(stats, 5);
+    assert_eq!(st[2], 1, "the seed adds its state");
+    assert!(
+        mc.atomics <= 8,
+        "{} atomics from one busy thread",
+        mc.atomics
+    );
+}
+
 #[test]
 fn fingerprints_kernel_matches_the_model() {
     let (name, m) = models()

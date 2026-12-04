@@ -844,7 +844,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         slots: args.slots,
         compact: args.compact,
         frontier: args.frontier,
-        gpu_device: args.gpu_device.unwrap_or(0),
+        gpu_device: args.gpu_device,
         spill: args.spill.map(|dir| runner::Spill {
             dir,
             ram: args.spill_ram,
@@ -1161,7 +1161,7 @@ mod tests {
                 let Cmd::Check(args) = cli.cmd else {
                     panic!("a check")
                 };
-                check_options(*args, CpuBackendChoice::Auto).gpu_device
+                check_options(*args, CpuBackendChoice::Auto).device()
             })
         };
         assert_eq!(parse(&[]).expect("parses"), 0);

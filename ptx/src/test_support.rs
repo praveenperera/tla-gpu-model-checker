@@ -152,6 +152,8 @@ pub(crate) struct Machine<'m, 'h> {
     ctaid: u32,
     /// Blocks of the launch running, each of one thread
     nctaid: u32,
+    /// Atomic instructions run so far, over every launch
+    pub atomics: u64,
 }
 
 fn width(t: It) -> u32 {
@@ -223,6 +225,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             fuel: 1 << 34,
             ctaid: 0,
             nctaid: 1,
+            atomics: 0,
         }
     }
 
@@ -524,6 +527,7 @@ impl<'m, 'h> Machine<'m, 'h> {
                     b,
                     c,
                 } => {
+                    self.atomics += 1;
                     let at = regs.get(*a).wrapping_add(*off as u64);
                     let old = self.mem.load(at, 8, Space::Global)?;
                     let x = Self::src(regs, *b, 64);
