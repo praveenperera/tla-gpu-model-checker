@@ -7459,9 +7459,6 @@ impl<'a> Gen<'a> {
             }
             return Ok(v);
         }
-        if let Some(sub) = self.positional(n) {
-            return self.ev(cx, &None, sub);
-        }
         self.standard_ident(n)
     }
 
@@ -7478,25 +7475,6 @@ impl<'a> Gen<'a> {
                 None => return Err(format!("unknown name {n}")),
             },
         }))
-    }
-
-    /// The subformula a positional name such as `Inv!2` or `Inv!2!1` picks: the k-th item
-    /// of the definition's top-level conjunction or disjunction list
-    pub fn positional(&self, n: &str) -> Option<&'a Ast> {
-        let mut parts = n.split('!');
-        let base = parts.next()?;
-        let d = self.defs.get(base).filter(|d| d.params.is_empty())?;
-        let mut a: &'a Ast = &d.body;
-        let mut any = false;
-        for p in parts {
-            let k: usize = p.parse().ok()?;
-            a = match a {
-                Ast::And(xs) | Ast::Or(xs) if (1..=xs.len()).contains(&k) => &xs[k - 1],
-                _ => return None,
-            };
-            any = true;
-        }
-        any.then_some(a)
     }
 
     /// The operator an argument names, for an operator parameter

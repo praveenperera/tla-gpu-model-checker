@@ -932,6 +932,40 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
     );
 }
 
+/// Subexpression selectors evaluate as TLC evaluates them: Selectors holds with TLC's counts,
+/// and SelectorsViolated breaks `Q!(3)` on TLC's trace, x = 0, 2, 4
+#[test]
+fn subexpression_selectors_match_tlc() {
+    let out = run(&[
+        "check",
+        "specs/regress/Selectors.tla",
+        "specs/regress/Selectors.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (5, 11, 3), "{v}");
+    let out = run(&[
+        "check",
+        "specs/regress/SelectorsViolated.tla",
+        "specs/regress/SelectorsViolated.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    let xs: Vec<&str> = v["trace"]
+        .as_array()
+        .expect("a trace")
+        .iter()
+        .map(|s| s["tla"]["x"].as_str().expect("x"))
+        .collect();
+    assert_eq!(xs, ["0", "2", "4"], "{v}");
+}
+
 /// The VIEW fails on Init's second state (ViewEvalErrorInit), or on its first, so that no
 /// initial state is kept (ViewEvalErrorNat): TLC's exit 75, named for the view rather than for
 /// a successor's encoding, which wider ints cannot fix

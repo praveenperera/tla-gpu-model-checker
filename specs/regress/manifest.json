@@ -4709,6 +4709,27 @@
           "result": "safety failure: Bad"
         }
       ]
+    },
+    {
+      "path": "specs/regress/Selectors.tla",
+      "models": [
+        {
+          "path": "specs/regress/Selectors.cfg",
+          "result": "success",
+          "distinctStates": 5,
+          "totalStates": 11,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SelectorsViolated.tla",
+      "models": [
+        {
+          "path": "specs/regress/SelectorsViolated.cfg",
+          "result": "safety failure: Inv"
+        }
+      ]
     }
   ]
 }

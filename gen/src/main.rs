@@ -419,6 +419,16 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         levels,
         standard: HashMap::new(),
     };
+    // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
+    // the selections every loaded module writes
+    let mut selections = warpspec_syntax::lower::Selections::default();
+    for file in checked.sources() {
+        if !STANDARD.contains(&&*file.name)
+            && let Ok(s) = warpspec_syntax::lower::Selections::of(&file.module)
+        {
+            selections.extend(s);
+        }
+    }
     for file in checked.sources() {
         if STANDARD.contains(&&*file.name) {
             if let Ok(m) = warpspec_syntax::lower::lower(&file.module) {
@@ -436,7 +446,7 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         if bundled::is_builtin_text(&file.name, &file.text) {
             uses.builtin_text.insert(file.name.to_string());
         }
-        let lowered = warpspec_syntax::lower::lower(&file.module);
+        let lowered = warpspec_syntax::lower::lower_selecting(&file.module, &selections);
         // TLC reads every numeral of the modules it loads before it computes a state
         if args.tlc_ints {
             let numeral = match &lowered {
