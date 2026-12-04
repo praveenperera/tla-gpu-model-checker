@@ -4475,6 +4475,84 @@
           "stateDepth": 5
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternLoopEffects.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternLoopEffects.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 4,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternChooseStrings.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternChooseStrings.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternLoopBool.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternLoopBool.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternTupleBind.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternTupleBind.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternLoopOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternLoopOrder.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 3,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternLazyProduct.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternLazyProduct.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternLazyDomain.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternLazyDomain.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }

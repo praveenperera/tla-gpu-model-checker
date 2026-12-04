@@ -35,7 +35,7 @@ mod symmetry;
 mod table;
 mod value;
 
-pub use arena::{ArenaConfig, InternArena, MAX_SUBSET_BASE};
+pub use arena::{ArenaConfig, InternArena, MAX_SUBSET_BASE, NameOrder};
 pub use error::{Rt, RtError, RtStatus};
 pub use fmt::{is_name, str_lit, write_str_lit};
 pub use snapshot::{Snapshot, SnapshotError};

@@ -12,7 +12,7 @@
 
 use std::fmt;
 
-use crate::arena::{ArenaConfig, InternArena, STR_SHARD_BITS, hash_bytes};
+use crate::arena::{ArenaConfig, InternArena, NameOrder, STR_SHARD_BITS, hash_bytes};
 use crate::value::{ArenaVal, Handle, Key, ModelId, StrId};
 
 /// A consistent copy of an arena's contents
@@ -94,12 +94,15 @@ impl InternArena {
         }
     }
 
-    /// An arena holding exactly a snapshot's contents, under the same handles
-    pub fn import_arena(snap: &Snapshot) -> Result<InternArena, SnapshotError> {
+    /// An arena holding exactly a snapshot's contents, under the same handles, ordering
+    /// names as `order` does: the order of the arena the snapshot was taken from, which its
+    /// sets and records are sorted in
+    pub fn import_arena(snap: &Snapshot, order: NameOrder) -> Result<InternArena, SnapshotError> {
         if snap.config.shard_bits > 16 {
             return Err(bad("more than 2^16 shards"));
         }
         let mut a = InternArena::empty(snap.config);
+        a.order = order;
         if snap.vals.len() != a.vals.shard_count() || snap.strs.len() != a.strs.shard_count() {
             return Err(bad("shard counts differ from the configuration"));
         }
@@ -178,7 +181,7 @@ impl InternArena {
         match v {
             ArenaVal::Set(xs) => self.in_stored_order(xs.iter().copied()),
             ArenaVal::Record(fs) => {
-                !fs.is_empty() && fs.windows(2).all(|w| self.str(w[0].0) < self.str(w[1].0))
+                !fs.is_empty() && fs.windows(2).all(|w| self.str_cmp(w[0].0, w[1].0).is_lt())
             }
             ArenaVal::Func(kv) => {
                 let on_1_to_n = kv.iter().enumerate().all(|(i, &(k, _))| {

@@ -257,6 +257,9 @@ pub struct Cx {
     pub when: crate::rt::When,
     /// The runtime effects (Print, PrintT, TLCSet) staged on this branch (`crate::rt`)
     pub effects: crate::rt::Effects,
+    /// Inside a runtime loop: the code of a number for the iteration, which each effect's
+    /// number is mixed with so every iteration's effect is its own (`rt::fx_at`)
+    pub fx_salt: Option<String>,
 }
 
 /// The name TLC gives an action: the cfg's NEXT, or the last operator Next reaches through
@@ -1465,6 +1468,14 @@ impl TlcOrder {
             rank.entry(n).or_insert(next);
         }
         TlcOrder(rank)
+    }
+
+    /// The ranked names, first ranked first, which a model's interned arena orders its
+    /// strings and model values by (`warpspec_intern::NameOrder`)
+    pub fn names(&self) -> Vec<&str> {
+        let mut ns: Vec<(&str, usize)> = self.0.iter().map(|(n, &r)| (n.as_str(), r)).collect();
+        ns.sort_by_key(|&(_, r)| r);
+        ns.into_iter().map(|(n, _)| n).collect()
     }
 
     /// TLC's order on values of one kind (`compareTo`), extended to a total order by

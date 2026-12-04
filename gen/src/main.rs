@@ -2237,6 +2237,8 @@ fn new_gen<'a>(
         scoped: scoped_values,
         tables,
     } = values;
+    // the arena interns constants in TLC's order of names, which `order` is about to own
+    let seeds = std::cell::RefCell::new(stage::dynv::Seeds::new(&order));
     let mut defs = HashMap::new();
     let mut vars = Vec::new();
     for m in modules {
@@ -2308,7 +2310,7 @@ fn new_gen<'a>(
         order,
         stops: Default::default(),
         builtins,
-        seeds: Default::default(),
+        seeds,
         startup: Vec::new(),
         tlc_ints: false,
     }

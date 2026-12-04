@@ -14,12 +14,14 @@
 //! arena is created, so the ids written into the generated code name the same values
 
 use super::*;
-use warpspec_intern::InternArena;
 use warpspec_intern::gm::{SeedOp, encode_seed, seed_op};
+use warpspec_intern::{InternArena, NameOrder};
 
 /// The constants a model interns, in the order its seed replays them
 pub struct Seeds {
     arena: InternArena,
+    /// The names in TLC's order, which the model's arena orders strings and model values by
+    order: Vec<String>,
     pub ops: Vec<(SeedOp, u32)>,
     vals: HashMap<CV, u32>,
     strs: HashMap<String, u32>,
@@ -31,8 +33,17 @@ pub struct Seeds {
 
 impl Default for Seeds {
     fn default() -> Self {
+        Seeds::new(&TlcOrder::default())
+    }
+}
+
+impl Seeds {
+    /// No constants yet, ordering names as TLC does in this model
+    pub fn new(order: &TlcOrder) -> Self {
+        let names = order.names();
         Seeds {
-            arena: InternArena::new(),
+            arena: InternArena::new().with_order(NameOrder::new(names.iter().copied())),
+            order: names.into_iter().map(String::from).collect(),
             ops: Vec::new(),
             vals: HashMap::new(),
             strs: HashMap::new(),
@@ -44,6 +55,7 @@ impl Default for Seeds {
 
 /// What a model holding interned handles adds to its generated code
 pub struct Prelude {
+    pub order: Vec<String>,
     pub ops: Vec<(SeedOp, u32)>,
     pub tables: Vec<Vec<u32>>,
     pub lazies: Vec<String>,
@@ -53,6 +65,7 @@ impl Seeds {
     /// The seed and tables to emit
     pub fn prelude(self) -> Prelude {
         Prelude {
+            order: self.order,
             ops: self.ops,
             tables: self.tables.into_iter().map(|(_, t)| t).collect(),
             lazies: self.lazies.into_iter().map(|(_, c)| c).collect(),
@@ -73,7 +86,7 @@ use ::warpspec_intern::InternArena;
 pub const INTERN_HOOKS: Option<(fn() -> Vec<u8>, fn(&[u8]) -> Result<(), String>)> =
     Some((intern_export, intern_install));
 
-static ARENA: gm::Model = gm::Model::new();
+static ARENA: gm::Model = gm::Model::new(&ORDER);
 
 /// The model's interned values, seeded on first use
 #[inline]
@@ -105,6 +118,12 @@ fn seed(a: &InternArena) {
             nums.len(),
             nums.join(", ")
         ));
+        let names: Vec<String> = p.order.iter().map(|x| crate::text::str_lit(x)).collect();
+        o.push_str(&format!(
+            "/// The names TLC interns, in its order, which orders the arena's strings and model values\nstatic ORDER: [&str; {}] = [{}];\n",
+            names.len(),
+            names.join(", ")
+        ));
         let lits: Vec<String> = strs.iter().map(|x| crate::text::str_lit(x)).collect();
         o.push_str(&format!(
             "/// The seed's strings\nstatic SEED_STR: [&str; {}] = [{}];\n",
@@ -132,6 +151,13 @@ fn seed(a: &InternArena) {
         self.ops.push((op, raw));
         Ok(raw)
     }
+}
+
+/// The loops over bounds' sets `hs`, outermost first: TLC varies the first bound fastest,
+/// so it is the innermost loop, which decides where a short-circuit stops and which error
+/// is reached first
+fn tlc_levels(bounds: &[Bound], hs: Vec<String>) -> Vec<(&Bound, String)> {
+    bounds.iter().zip(hs).rev().collect()
 }
 
 /// How a loop over a handle's members combines its body's values
@@ -811,6 +837,12 @@ impl Gen<'_> {
         sub.guard_tmps = HashMap::new();
         sub.raised = 0;
         sub.unlogged = 0;
+        // each iteration evaluates the body's effects again, so each has numbers of its own
+        let it = format!("it{n}");
+        sub.fx_salt = Some(match &cx.fx_salt {
+            Some(outer) => format!("rt::fx_at({outer}, {it} as u64)"),
+            None => format!("{it} as u64"),
+        });
         let r = body(&mut sub, V::H(elem.clone()))?;
         // a map's or function's value is interned inside the loop, with its checks
         let image = match fold {
@@ -912,10 +944,13 @@ impl Gen<'_> {
             cx,
             &format!("({ty}, bool, bool, bool, bool, bool)"),
             format!(
-                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; let mut ok0 = true; let mut ok1 = true; let mut ok2 = true; let mut ok3 = true; for &{elem} in ms.iter() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, ok0, ok1, ok2, ok3) }}"
+                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; let mut ok0 = true; let mut ok1 = true; let mut ok2 = true; let mut ok3 = true; for ({it}, &{elem}) in ms.iter().enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, ok0, ok1, ok2, ok3) }}"
             ),
         );
         self.check(cx, format!("{t}.1"), Kind::Error);
+        // a step that reads a Boolean or an integer from a handle fails where the member's
+        // value is not one, which is TLC's error too
+        let step_raises = matches!(r, V::H(_)) && !matches!(fold, Fold::Map | Fold::Fun);
         // only the kinds the body raises, so a slot that cannot prune is not taken for one
         // that can
         for (k, kind) in [
@@ -924,7 +959,7 @@ impl Gen<'_> {
             (2, Kind::Constrained),
             (3, Kind::Truncated),
         ] {
-            if oks.contains_key(&k) {
+            if oks.contains_key(&k) || (k == 0 && step_raises) {
                 self.check(cx, format!("{t}.{}", k + 2), kind);
             }
         }
@@ -993,7 +1028,8 @@ impl<'a> Gen<'a> {
         if fold == Fold::Fun && bounds.len() > 1 {
             return Err("a function constructor with several bounds over interned sets".into());
         }
-        self.h_nest(cx, env, bounds, &hs, fold, body).map(Some)
+        self.h_nest(cx, env, &tlc_levels(bounds, hs), fold, body)
+            .map(Some)
     }
 
     /// The number of branches `\E` (`all` false) or `\A` over `bounds` forks TLC's successor
@@ -1024,25 +1060,25 @@ impl<'a> Gen<'a> {
             hs.push(self.lift(cx, s)?);
         }
         let fold = if all { Fold::Prod } else { Fold::Sum };
-        self.h_count(cx, env, bounds, &hs, fold, body).map(Some)
+        self.h_count(cx, env, &tlc_levels(bounds, hs), fold, body)
+            .map(Some)
     }
 
     fn h_count(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        bounds: &'a [Bound],
-        hs: &[String],
+        levels: &[(&'a Bound, String)],
         fold: Fold,
         body: &'a Ast,
     ) -> R<V> {
-        let (b, rest) = bounds.split_first().unwrap();
-        self.h_loop(cx, &hs[0], fold, |sub, x| {
+        let ((b, s), rest) = levels.split_first().unwrap();
+        self.h_loop(cx, s, fold, |sub, x| {
             let env2 = self.h_bind(sub, env, b, &x)?;
             if rest.is_empty() {
                 self.mult(sub, &env2, body)
             } else {
-                self.h_count(sub, &env2, rest, &hs[1..], fold, body)
+                self.h_count(sub, &env2, rest, fold, body)
             }
         })
     }
@@ -1132,7 +1168,7 @@ impl<'a> Gen<'a> {
         for s in &sets {
             hs.push(self.lift(&mut b0, s)?);
         }
-        let g = self.h_witness_nest(&mut b0, env, bounds, &hs, body)?;
+        let g = self.h_witness_nest(&mut b0, env, &tlc_levels(bounds, hs), body)?;
         Ok(Some((b0, g)))
     }
 
@@ -1140,15 +1176,14 @@ impl<'a> Gen<'a> {
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        bounds: &'a [Bound],
-        hs: &[String],
+        levels: &[(&'a Bound, String)],
         body: &'a Ast,
     ) -> R<V> {
-        let (b, rest) = bounds.split_first().unwrap();
-        self.h_loop(cx, &hs[0], Fold::Any, |sub, x| {
+        let ((b, s), rest) = levels.split_first().unwrap();
+        self.h_loop(cx, s, Fold::Any, |sub, x| {
             let env2 = self.h_bind(sub, env, b, &x)?;
             if !rest.is_empty() {
-                return self.h_witness_nest(sub, &env2, rest, &hs[1..], body);
+                return self.h_witness_nest(sub, &env2, rest, body);
             }
             // the instance's branches, searched in order as `enabled` searches an action's
             let mut start = sub.clone();
@@ -1209,28 +1244,27 @@ impl<'a> Gen<'a> {
         )))
     }
 
-    /// The loop for bound `bounds[0]` over `hs[0]`, the rest nested inside it
+    /// The loop for bound `levels[0]` over its set's handle, the rest nested inside it
     fn h_nest(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
-        bounds: &'a [Bound],
-        hs: &[String],
+        levels: &[(&'a Bound, String)],
         fold: Fold,
         body: &'a Ast,
     ) -> R<V> {
-        let (b, rest) = bounds.split_first().unwrap();
+        let ((b, s), rest) = levels.split_first().unwrap();
         let inner_fold = match fold {
             // a nested set map's images are sets of images, unioned below
             Fold::Map if !rest.is_empty() => Fold::Map,
             f => f,
         };
-        let r = self.h_loop(cx, &hs[0], inner_fold, |sub, x| {
+        let r = self.h_loop(cx, s, inner_fold, |sub, x| {
             let env2 = self.h_bind(sub, env, b, &x)?;
             if rest.is_empty() {
                 self.ev(sub, &env2, body)
             } else {
-                self.h_nest(sub, &env2, rest, &hs[1..], fold, body)
+                self.h_nest(sub, &env2, rest, fold, body)
             }
         })?;
         if fold == Fold::Map && !rest.is_empty() {
@@ -1250,6 +1284,10 @@ impl<'a> Gen<'a> {
             return Ok(bind(env, n, Bind::Val(x.clone())));
         }
         let V::H(h) = x else { unreachable!() };
+        // TLC binds `<<a, b>>` only to a tuple of exactly as many elements
+        let n = b.names.len();
+        let fits = self.t(cx, "bool", format!("gm::is_tuple(arena(), {h}, {n})"));
+        self.check(cx, fits, Kind::Error);
         let mut env2 = env.clone();
         for (i, n) in b.names.iter().enumerate() {
             let k = self.h_const(&CV::Int(i as i64 + 1))?;

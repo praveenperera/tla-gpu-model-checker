@@ -1,5 +1,8 @@
 //! The intern arena: canonical construction, resolution and content hashes
 
+use std::cmp::Ordering;
+use std::collections::HashMap;
+
 use crate::error::{Rt, RtError};
 use crate::table::{Full, Table};
 use crate::value::{ArenaVal, DynVal, Handle, Key, ModelId, StrId};
@@ -28,6 +31,37 @@ impl Default for ArenaConfig {
 /// The strings table's shards
 pub(crate) const STR_SHARD_BITS: u32 = 4;
 
+/// TLC's order on strings and model values, which also orders record fields: by when TLC
+/// first interned each name (`UniqueString`), which a generated model knows from its spec
+/// and cfg. A name it does not rank comes after every ranked one, and two such names
+/// compare by content
+#[derive(Clone, Debug, Default)]
+pub struct NameOrder(HashMap<Box<str>, u32>);
+
+impl NameOrder {
+    /// The order of `names`, each ranked by its first occurrence
+    pub fn new<'s>(names: impl IntoIterator<Item = &'s str>) -> Self {
+        let mut rank = HashMap::new();
+        for n in names {
+            let next = rank.len() as u32;
+            rank.entry(n.into()).or_insert(next);
+        }
+        NameOrder(rank)
+    }
+
+    pub(crate) fn cmp(&self, a: &str, b: &str) -> Ordering {
+        if a == b {
+            return Ordering::Equal;
+        }
+        match (self.0.get(a), self.0.get(b)) {
+            (Some(x), Some(y)) => x.cmp(y),
+            (Some(_), None) => Ordering::Less,
+            (None, Some(_)) => Ordering::Greater,
+            (None, None) => a.cmp(b),
+        }
+    }
+}
+
 /// A stored value with what is known about it without walking it
 pub(crate) struct Node {
     pub(crate) val: ArenaVal,
@@ -55,6 +89,7 @@ pub struct InternArena {
     pub(crate) strs: Table<Box<str>>,
     pub(crate) models: Table<Box<str>>,
     pub(crate) consts: Consts,
+    pub(crate) order: NameOrder,
 }
 
 const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -133,6 +168,21 @@ impl InternArena {
         InternArena::with_config(ArenaConfig::default())
     }
 
+    /// This arena ordering strings and model values as `order` does, rather than by content
+    ///
+    /// # Panics
+    ///
+    /// When the arena already holds a string or a model value, which sets sorted under the
+    /// old order may hold
+    pub fn with_order(mut self, order: NameOrder) -> Self {
+        assert!(
+            self.str_count() == 0 && self.model_count() == 0,
+            "an arena's order is set before it holds strings or model values"
+        );
+        self.order = order;
+        self
+    }
+
     /// # Panics
     ///
     /// When `config.shard_bits` is over 16, or the capacity leaves no room for the four
@@ -154,6 +204,7 @@ impl InternArena {
             vals: Table::new(config.shard_bits, config.shard_capacity),
             strs: Table::new(STR_SHARD_BITS, u32::MAX),
             models: Table::new(0, u32::MAX),
+            order: NameOrder::default(),
             consts: Consts {
                 fls: Handle(0),
                 tru: Handle(0),
@@ -416,7 +467,7 @@ impl InternArena {
     /// The record with these fields, sorted by name; `[]` with no fields is the function on
     /// the empty set, `<<>>`
     pub fn intern_record(&self, mut fs: Vec<(StrId, Handle)>) -> Rt<Handle> {
-        fs.sort_by(|a, b| self.str(a.0).cmp(self.str(b.0)));
+        fs.sort_by(|a, b| self.str_cmp(a.0, b.0));
         if let Some(w) = fs.windows(2).find(|w| w[0].0 == w[1].0) {
             return Err(RtError::DuplicateKey {
                 key: format!("field {}", self.str(w[0].0)),
@@ -475,7 +526,7 @@ impl InternArena {
             })
             .collect();
         if let Some(fs) = names {
-            // strings sort in TLC's order by content, as record fields do
+            // strings sort in the arena's order, as record fields do
             return self.intern_key(Key::Record(&fs));
         }
         self.intern_key(Key::Func(kv))

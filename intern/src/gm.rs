@@ -13,7 +13,7 @@
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use crate::arena::InternArena;
+use crate::arena::{InternArena, NameOrder};
 use crate::error::{Rt, RtError};
 use crate::snapshot::Snapshot;
 use crate::symmetry::Perm;
@@ -161,20 +161,28 @@ pub fn seed_stream(a: &InternArena, stream: &[u32], strs: &[&str]) {
 /// checkpoint before it
 pub struct Model {
     cell: OnceLock<InternArena>,
+    /// The names TLC interns, in its order (`NameOrder`)
+    order: &'static [&'static str],
 }
 
 impl Model {
-    pub const fn new() -> Model {
+    /// A model's arena, ordering strings and model values as `order` lists them
+    pub const fn new(order: &'static [&'static str]) -> Model {
         Model {
             cell: OnceLock::new(),
+            order,
         }
+    }
+
+    fn order(&self) -> NameOrder {
+        NameOrder::new(self.order.iter().copied())
     }
 
     /// The arena, seeded by `seed` the first time it is reached
     #[inline]
     pub fn get(&self, seed: fn(&InternArena)) -> &InternArena {
         self.cell.get_or_init(|| {
-            let a = InternArena::new();
+            let a = InternArena::new().with_order(self.order());
             seed(&a);
             a
         })
@@ -184,7 +192,7 @@ impl Model {
     /// in place under its old id. Fails once the arena is in use
     pub fn install(&self, bytes: &[u8], seed: fn(&InternArena)) -> Result<(), String> {
         let snap = Snapshot::from_bytes(bytes).map_err(|e| e.0)?;
-        let a = InternArena::import_arena(&snap).map_err(|e| e.0)?;
+        let a = InternArena::import_arena(&snap, self.order()).map_err(|e| e.0)?;
         seed(&a);
         self.cell.set(a).map_err(|_| {
             "the model's interned values were in use before the checkpoint was restored".to_string()
@@ -199,7 +207,7 @@ impl Model {
 
 impl Default for Model {
     fn default() -> Self {
-        Model::new()
+        Model::new(&[])
     }
 }
 
@@ -407,6 +415,17 @@ pub fn subseq(a: &InternArena, s: u32, m: i64, n: i64) -> (u32, bool) {
     hok(a, a.rt_subseq(h(s), m, n))
 }
 
+/// Whether `x` is a tuple of exactly `n` elements, as a bound `<<a, b>> \in S` needs of
+/// each member of `S`
+#[inline]
+pub fn is_tuple(a: &InternArena, x: u32, n: usize) -> bool {
+    match a.get(h(x)) {
+        ArenaVal::Seq(xs) => xs.len() == n,
+        // `<<>>` is the empty sequence, and a function on `1..n` is stored as a sequence
+        _ => false,
+    }
+}
+
 /// `f[x]`, a sequence index included
 pub fn apply(a: &InternArena, f: u32, x: u32) -> (u32, bool) {
     hok(a, a.rt_apply(h(f), h(x)))
@@ -455,7 +474,7 @@ pub enum Lazy {
     Seq(Box<Lazy>),
     /// `[D -> R]`
     FuncSet(Box<Lazy>, Box<Lazy>),
-    /// `[f1 : S1, ...]`, fields by seeded string id, sorted by name
+    /// `[f1 : S1, ...]`, fields by seeded string id
     RecSet(Vec<(u32, Lazy)>),
     /// `S1 \X ... \X Sn`
     Product(Vec<Lazy>),
@@ -526,8 +545,12 @@ impl Lazy {
                     if have.len() != fs.len() {
                         return Ok(false);
                     }
-                    for ((n, s), (m, v)) in fs.iter().zip(have.iter()) {
-                        if *n != m.raw() || !s.holds(a, *v)? {
+                    // the fields compare by name, whatever order each lists them in
+                    for (n, s) in fs {
+                        let Some(&(_, v)) = have.iter().find(|(m, _)| m.raw() == *n) else {
+                            return Ok(false);
+                        };
+                        if !s.holds(a, v)? {
                             return Ok(false);
                         }
                     }
@@ -550,14 +573,121 @@ impl Lazy {
         })
     }
 
-    /// Whether this set is exactly the members `ks`, for a function set's domain
+    /// Whether this set is exactly the members `ks`, for a function set's domain: a finite
+    /// set is listed, at most as far as `ks` reaches, and compared member by member
     fn same_as(&self, a: &InternArena, ks: &[Handle]) -> Rt<bool> {
-        match self {
-            Lazy::Fin(s) => Ok(a.set_members(h(*s), "a function set")? == ks),
-            _ => Err(RtError::TooLarge {
+        match self.list(a, ks.len())? {
+            Listed::Set(s) => Ok(a.set_members(s, "a function set")? == ks),
+            Listed::Over => Ok(false),
+            Listed::Unlisted => Err(RtError::TooLarge {
                 what: "the domain of a function set",
                 size: usize::MAX,
             }),
+        }
+    }
+
+    /// This set's members interned as a set, when it is finite with at most `cap` of them
+    fn list(&self, a: &InternArena, cap: usize) -> Rt<Listed> {
+        Ok(match self {
+            Lazy::Fin(s) => match a.set_members(h(*s), "a function set")?.len() > cap {
+                true => Listed::Over,
+                false => Listed::Set(h(*s)),
+            },
+            Lazy::Int | Lazy::Nat | Lazy::Str | Lazy::Seq(_) | Lazy::FuncSet(..) => {
+                Listed::Unlisted
+            }
+            // `2^n` subsets of `n` members, so at most `log2(cap)` members are listed
+            Lazy::Subset(s) => match s.list(a, cap.max(1).ilog2() as usize)? {
+                Listed::Set(b) => Listed::Set(a.rt_subset(b)?),
+                other => other,
+            },
+            // a union holds each side, so a side past `cap` puts it past too
+            Lazy::Cup(l, r) => match (l.list(a, cap)?, r.list(a, cap)?) {
+                (Listed::Set(x), Listed::Set(y)) => {
+                    let u = a.rt_union(x, y)?;
+                    match a.set_members(u, "\\cup")?.len() > cap {
+                        true => Listed::Over,
+                        false => Listed::Set(u),
+                    }
+                }
+                (Listed::Unlisted, _) | (_, Listed::Unlisted) => Listed::Unlisted,
+                _ => Listed::Over,
+            },
+            Lazy::Product(ss) => {
+                let parts = ss.iter().map(|s| s.list(a, cap)).collect::<Rt<Vec<_>>>()?;
+                product(a, cap, &parts, |xs| a.intern_seq(xs))?
+            }
+            Lazy::RecSet(fs) => {
+                let parts = fs
+                    .iter()
+                    .map(|(_, s)| s.list(a, cap))
+                    .collect::<Rt<Vec<_>>>()?;
+                product(a, cap, &parts, |xs| {
+                    let fields = fs
+                        .iter()
+                        .zip(xs)
+                        .map(|((n, _), &x)| (StrId::from_raw(*n), x));
+                    a.intern_record(fields.collect())
+                })?
+            }
+        })
+    }
+}
+
+/// What listing a set no model lists comes to
+enum Listed {
+    /// Its members, interned as a set
+    Set(Handle),
+    /// Finite, with more members than were asked for
+    Over,
+    /// Infinite, or of a kind no listing covers
+    Unlisted,
+}
+
+/// The tuples or records `make` builds of one member of each of `parts`, when there are at
+/// most `cap` of them
+fn product(
+    a: &InternArena,
+    cap: usize,
+    parts: &[Listed],
+    make: impl Fn(&[Handle]) -> Rt<Handle>,
+) -> Rt<Listed> {
+    let mut members = Vec::new();
+    for p in parts {
+        if let Listed::Set(s) = p {
+            members.push(a.set_members(*s, "\\X")?);
+        }
+    }
+    // a part with no members leaves none, however large the others
+    if members.iter().any(|m| m.is_empty()) {
+        return Ok(Listed::Set(a.intern_set(Vec::new())?));
+    }
+    if parts.iter().any(|p| matches!(p, Listed::Unlisted)) {
+        return Ok(Listed::Unlisted);
+    }
+    let size = members
+        .iter()
+        .try_fold(1usize, |n, m| n.checked_mul(m.len()));
+    if members.len() < parts.len() || size.is_none_or(|n| n > cap) {
+        return Ok(Listed::Over);
+    }
+    // every combination, the last part's member varying fastest
+    let mut out = Vec::new();
+    let mut ix = vec![0usize; members.len()];
+    loop {
+        let xs: Vec<Handle> = ix.iter().zip(&members).map(|(&i, m)| m[i]).collect();
+        out.push(make(&xs)?);
+        let mut k = members.len();
+        loop {
+            if k == 0 {
+                return Ok(Listed::Set(a.intern_set(out)?));
+            }
+            k -= 1;
+            ix[k] += 1;
+            if ix[k] < members[k].len() {
+                break;
+            }
+            ix[k] = 0;
         }
     }
 }
@@ -630,14 +760,14 @@ mod tests {
         let gen_arena = InternArena::new();
         let seven = seed_op(&gen_arena, &SeedOp::Int(7)).unwrap();
         SEVEN.set(seven).unwrap();
-        let m = Model::new();
+        let m = Model::new(&[]);
         let a = m.get(seed);
         let (s, okay) = set_of(a, &[seven, int(a, 3).0, seven]);
         assert!(okay);
         assert_eq!(card(a, s), (2, true));
         assert_eq!(mem(a, seven, s), (true, true));
         let bytes = m.export(seed);
-        let restored = Model::new();
+        let restored = Model::new(&[]);
         restored.install(&bytes, seed).unwrap();
         let b = restored.get(seed);
         assert_eq!(b.rt_fmt_tlc(h(s)), "{3, 7}");

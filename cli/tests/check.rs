@@ -4563,6 +4563,50 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
     }
 }
 
+/// Loops over interned values evaluate as TLC does: each iteration's `TLCSet` acts, strings
+/// follow TLC's order, the first of several bounds varies fastest, a tuple bound or a body
+/// that is no Boolean raises TLC's error, and a function set's described domain is listed.
+/// Each spec's counts or verdict are TLC's (`specs/regress/manifest.json`)
+#[test]
+fn interned_loops_follow_tlc() {
+    // each spec with TLC's distinct, generated and depth, or None for its evaluation error
+    type Counts = Option<(u64, u64, u64)>;
+    let cases: [(&str, Counts); 7] = [
+        ("InternLoopEffects", Some((4, 4, 4))),
+        ("InternChooseStrings", Some((2, 2, 2))),
+        ("InternLoopBool", None),
+        ("InternTupleBind", None),
+        ("InternLoopOrder", Some((3, 3, 3))),
+        ("InternLazyProduct", Some((2, 2, 2))),
+        ("InternLazyDomain", Some((2, 2, 2))),
+    ];
+    for (name, want) in cases {
+        let spec = format!("specs/regress/{name}.tla");
+        let out = run(&["check", &spec, "--cpu", "--json"]);
+        let v = json(&out);
+        // the bug each spec pins sits in the arena's loops, so the model must reach them
+        assert!(
+            v["notes"].to_string().contains("held as handles"),
+            "{name}: {v}"
+        );
+        match want {
+            Some(c) => {
+                assert_eq!(out.status.code(), Some(0), "{name}: {v}");
+                assert_eq!(counts(&v), c, "{name}: {v}");
+            }
+            None => {
+                // TLC's exit for an invariant it fails to evaluate
+                assert_eq!(out.status.code(), Some(76), "{name}: {v}");
+                assert_eq!(v["error"]["kind"], "evaluation", "{name}: {v}");
+                assert_eq!(
+                    v["error"]["message"], "Error: Evaluating invariant Bad failed.",
+                    "{name}: {v}"
+                );
+            }
+        }
+    }
+}
+
 /// An interned model stays off the GPU: --gpu refuses it naming the variable, where the spec
 /// declares it and how to bound it, and the default backend checks it on the CPU
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
