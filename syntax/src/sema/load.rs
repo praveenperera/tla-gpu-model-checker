@@ -19,10 +19,10 @@ use std::rc::Rc;
 
 use crate::ast::{self, DefKind, Unit};
 use crate::diag::{Diagnostic, Phase};
-use crate::{Library, parser};
+use crate::{Library, SearchDir, parser};
 
 /// The standard modules of `tla2tools.jar`, which SANY finds when no directory has them
-const STANDARD_MODULES: &[(&str, &str)] = &[
+pub(crate) const STANDARD_MODULES: &[(&str, &str)] = &[
     ("Bags", include_str!("../../stdlib/Bags.tla")),
     ("FiniteSets", include_str!("../../stdlib/FiniteSets.tla")),
     ("Integers", include_str!("../../stdlib/Integers.tla")),
@@ -124,8 +124,13 @@ fn load_with(
         ]);
     };
     let mut spec = Spec {
-        dirs: std::iter::once(root_dir)
-            .chain(library.dirs().iter().cloned())
+        dirs: library
+            .path()
+            .iter()
+            .map(|dir| match dir {
+                SearchDir::RootDir => root_dir.clone(),
+                SearchDir::Dir(d) => d.clone(),
+            })
             .collect(),
         root_src: root_src.clone(),
         root_path: path.to_path_buf(),
@@ -565,7 +570,8 @@ impl Spec {
                         "circular dependency among .tla files; dependency cycle is: {}",
                         cycle.join(", ")
                     ),
-                ));
+                )
+                .in_file(self.units[target].file.path.clone()));
             }
             path.push(referencee);
             self.non_circularity_from(target, referencee, visited, path)?;

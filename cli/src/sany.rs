@@ -4,11 +4,13 @@
 //!
 //! Modules named by EXTENDS and INSTANCE resolve as `warpspec check` resolves them: the spec's
 //! directory, then each `--lib` directory, then each `TLA_PATH` directory, then the built-in
-//! CommunityModules, TLC and TLAPS modules, then the standard modules. Each error is printed
-//! on stderr as `FILE:LINE:COL: ...`, and the exit code is SANY's with `-error-codes`: 0 when
-//! every spec is accepted, 4 for a semantic or level error, and 255 for a spec that is missing
-//! or does not parse. SANY without `-error-codes` exits 0 on a semantic error; warpspec never
-//! does, so a rejected spec cannot pass for an accepted one
+//! CommunityModules, TLC and TLAPS modules, then SANY's standard modules. Run as
+//! `warpspec java ... tla2sany.SANY`, they resolve as Java SANY resolves them instead
+//! ([`Search::Java`]). Each error and warning is printed on stderr as `FILE:LINE:COL: ...`.
+//! The specs are checked in order, stopping at the first one rejected, and the exit code is
+//! SANY's with `-error-codes`: 0 when every spec is accepted, 4 for a semantic or level error,
+//! and 255 for a spec that is missing or does not parse. SANY without `-error-codes` exits 0
+//! on a semantic error; warpspec never does, so a rejected spec cannot pass for an accepted one
 
 use std::ffi::OsString;
 use std::fmt;
@@ -16,7 +18,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use serde_json::{Value, json};
-use warpspec_syntax::{Checked, Diagnostic, Phase, check_file};
+use warpspec_modules::Standard;
+use warpspec_syntax::{Checked, Diagnostic, Library, Phase, SearchDir, check_file};
+
+use crate::java::ModulePath;
 
 /// The colon- (`;` on Windows) separated directories searched after `--lib`
 pub const TLA_PATH: &str = "TLA_PATH";
@@ -28,17 +33,18 @@ warpspec sany: parse and check TLA+ modules as SANY does, with no Java
 
 Usage: warpspec sany [--lib DIR]... [--json] SPEC[.tla]...
 
-Checks each SPEC and every module it extends or instantiates: syntax, name resolution,
-arities and levels. Prints nothing when every spec is accepted, and each error on stderr as
-FILE:LINE:COL otherwise. Exits with SANY's codes: 0 accepted, 4 a semantic or level error,
-255 a spec that is missing or does not parse, and 1 for a bad command line.
+Checks each SPEC in order, with every module it extends or instantiates: syntax, name
+resolution, arities and levels, stopping at the first spec rejected. Prints each error and
+warning on stderr as FILE:LINE:COL, so an accepted spec prints nothing unless it has warnings.
+Exits with SANY's -error-codes codes: 0 accepted, 4 a semantic or level error, 255 a spec
+that is missing or does not parse, and 1 for a bad command line.
 
 Modules resolve from the spec's directory, then each --lib DIR, then each TLA_PATH directory,
-then the built-in CommunityModules, TLC and TLAPS modules, then the standard modules.
+then the built-in CommunityModules, TLC and TLAPS modules, then SANY's standard modules.
 
 Options:
   --lib DIR           another directory to look for modules in (repeatable)
-  --json              print one JSON object on stdout instead of errors on stderr
+  --json              print one JSON object on stdout instead of diagnostics on stderr
   -error-codes        accepted: warpspec always exits non-zero on an error
   -h, -help, --help   print this help";
 
@@ -140,9 +146,12 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     Ok(inv)
 }
 
-/// SANY reads `Spec` as `Spec.tla`
+/// SANY reads `Spec` as `Spec.tla`; an extension in any case is kept
 fn with_extension(spec: PathBuf) -> PathBuf {
-    if spec.extension().is_some_and(|e| e == "tla") {
+    if spec
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tla"))
+    {
         return spec;
     }
     let mut name = spec.into_os_string();
@@ -150,8 +159,8 @@ fn with_extension(spec: PathBuf) -> PathBuf {
     PathBuf::from(name)
 }
 
-/// How a spec fared, ordered by how badly, so a run's exit code is its worst spec's
-#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+/// How a spec fared
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Outcome {
     Accepted,
     /// A semantic or level error: SANY's exit 4 under `-error-codes`
@@ -191,16 +200,52 @@ impl SpecResult {
     }
 }
 
-/// Checks each spec of `inv` with `extra_libs` searched after its `--lib` directories
-pub fn run(inv: &Invocation, extra_libs: &[PathBuf]) -> Vec<SpecResult> {
-    let library = warpspec_modules::library(inv.libs.iter().chain(extra_libs).cloned().collect());
-    inv.specs
-        .iter()
-        .map(|spec| SpecResult {
-            spec: spec.clone(),
-            checked: check_file(spec, &library),
-        })
-        .collect()
+/// Where a run looks for the specs and their modules
+#[derive(Debug)]
+pub enum Search {
+    /// As `warpspec check` looks: the spec's directory, `--lib`, then `TLA_PATH`
+    Warpspec,
+    /// As Java SANY looks under `warpspec java`: the working directory, then the Java
+    /// command line's module path, never the spec's own directory. A spec not found where
+    /// its path points is looked up there too, as SANY looks up its root module
+    Java(ModulePath),
+}
+
+/// The library `inv`'s specs resolve through under `search`, with `tla_path` the `TLA_PATH`
+/// directories; SANY's standard modules always keep SANY's text
+fn library(inv: &Invocation, search: &Search, tla_path: &[PathBuf]) -> Library {
+    let path = match search {
+        Search::Warpspec => std::iter::once(SearchDir::RootDir)
+            .chain(inv.libs.iter().chain(tla_path).cloned().map(SearchDir::Dir))
+            .collect(),
+        // the empty path is the working directory, and keeps the names SANY prints relative
+        Search::Java(java) => std::iter::once(PathBuf::new())
+            .chain(java.dirs())
+            .chain(inv.libs.iter().cloned())
+            .map(SearchDir::Dir)
+            .collect(),
+    };
+    warpspec_modules::add_to(Library::with_path(path), Standard::Sany)
+}
+
+/// Checks the specs of `inv` in order, stopping after the first one rejected, as SANY does
+/// under `-error-codes`
+pub fn run(inv: &Invocation, search: &Search, tla_path: &[PathBuf]) -> Vec<SpecResult> {
+    let library = library(inv, search, tla_path);
+    let mut results = Vec::new();
+    for spec in &inv.specs {
+        let spec = match search {
+            Search::Warpspec => spec.clone(),
+            Search::Java(java) => java.find(spec),
+        };
+        let checked = check_file(&spec, &library);
+        let accepted = checked.accepted();
+        results.push(SpecResult { spec, checked });
+        if !accepted {
+            break;
+        }
+    }
+    results
 }
 
 /// The directories `TLA_PATH` names, in order
@@ -214,10 +259,14 @@ pub fn tla_path() -> Vec<PathBuf> {
         .unwrap_or_default()
 }
 
-/// `warpspec sany`: checks the specs the command line `args` names, with `libs` searched
-/// first, as `-DTLA-Library` names them to `warpspec java`
-pub fn main(args: &[OsString], libs: &[PathBuf]) -> ExitCode {
-    let mut inv = match parse(args) {
+/// The banner SANY prints first, which tools read to tell that SANY ran
+const BANNER: &str = "****** SANY2 Version 2.2 (warpspec sany)";
+
+/// `warpspec sany`: checks the specs the command line `args` names, looking for them and their
+/// modules as `search` says. Under [`Search::Java`] it also prints SANY's banner and progress
+/// lines on stdout, as Java SANY does, for tools that read them
+pub fn main(args: &[OsString], search: Search) -> ExitCode {
+    let inv = match parse(args) {
         Ok(inv) => inv,
         Err(ArgError::Help) => {
             println!("{HELP}");
@@ -235,26 +284,57 @@ pub fn main(args: &[OsString], libs: &[PathBuf]) -> ExitCode {
             return ExitCode::from(1);
         }
     };
-    inv.libs.splice(0..0, libs.iter().cloned());
-    let results = run(&inv, &tla_path());
-    let worst = results
-        .iter()
-        .map(SpecResult::outcome)
-        .max()
-        .unwrap_or(Outcome::Accepted);
+    // Java SANY knows no TLA_PATH
+    let tla_path = match search {
+        Search::Warpspec => tla_path(),
+        Search::Java(_) => Vec::new(),
+    };
+    let results = run(&inv, &search, &tla_path);
+    let last = results
+        .last()
+        .map_or(Outcome::Accepted, SpecResult::outcome);
     if inv.json {
-        println!("{}", to_json(&results, worst));
-    } else {
-        for r in &results {
-            for d in r.checked.errors() {
-                eprintln!("{}", Shown::new(d, &r.spec, "error"));
-            }
-            for d in r.checked.warnings() {
-                eprintln!("{}", Shown::new(d, &r.spec, "warning"));
-            }
+        println!("{}", to_json(&results, last));
+        return ExitCode::from(last.exit_code());
+    }
+    let java = matches!(search, Search::Java(_));
+    if java {
+        println!("\n{BANNER}\n");
+    }
+    for r in &results {
+        if java {
+            print_progress(r);
+        }
+        for d in r.checked.errors() {
+            eprintln!("{}", Shown::new(d, &r.spec, "error"));
+        }
+        for d in r.checked.warnings() {
+            eprintln!("{}", Shown::new(d, &r.spec, "warning"));
         }
     }
-    ExitCode::from(worst.exit_code())
+    ExitCode::from(last.exit_code())
+}
+
+/// SANY's progress lines for one spec: each file it parsed, then each module it processed
+fn print_progress(r: &SpecResult) {
+    let sources = r.checked.sources();
+    if sources.is_empty() {
+        println!("Parsing file {}", r.spec.display());
+        return;
+    }
+    let mut parsed: Vec<_> = sources.iter().collect();
+    parsed.sort_by_key(|f| f.parsed);
+    for f in parsed {
+        match &f.path {
+            Some(p) => println!("Parsing file {}", p.display()),
+            None => println!("Parsing file (built-in) {}.tla", f.name),
+        }
+    }
+    if r.checked.errors().iter().all(|d| d.phase != Phase::Parse) {
+        for f in sources {
+            println!("Semantic processing of module {}", f.name);
+        }
+    }
 }
 
 /// A diagnostic as `warpspec sany` prints it: `FILE:LINE:COL: PHASE error in module M: ...`
@@ -319,9 +399,9 @@ fn diagnostic_json(d: &Diagnostic, spec: &Path) -> Value {
     })
 }
 
-/// The JSON report: whether every spec was accepted, the exit code, and each spec's errors
-/// and warnings
-fn to_json(results: &[SpecResult], worst: Outcome) -> Value {
+/// The JSON report: whether every spec was accepted, the exit code, and the errors and
+/// warnings of each spec checked, the last of them the first rejected
+fn to_json(results: &[SpecResult], last: Outcome) -> Value {
     let specs: Vec<Value> = results
         .iter()
         .map(|r| {
@@ -338,8 +418,8 @@ fn to_json(results: &[SpecResult], worst: Outcome) -> Value {
         })
         .collect();
     json!({
-        "accepted": worst == Outcome::Accepted,
-        "exit_code": worst.exit_code(),
+        "accepted": last == Outcome::Accepted,
+        "exit_code": last.exit_code(),
         "specs": specs,
     })
 }
@@ -392,15 +472,9 @@ mod tests {
     }
 
     #[test]
-    fn the_worst_spec_sets_the_exit_code() {
-        assert!(Outcome::ParseError > Outcome::SemanticError);
-        assert!(Outcome::SemanticError > Outcome::Accepted);
-        assert_eq!(
-            [Outcome::Accepted, Outcome::SemanticError]
-                .into_iter()
-                .max()
-                .map(Outcome::exit_code),
-            Some(4)
-        );
+    fn keeps_an_extension_in_any_case() {
+        assert_eq!(with_extension("V.TLA".into()), PathBuf::from("V.TLA"));
+        assert_eq!(with_extension("V".into()), PathBuf::from("V.tla"));
+        assert_eq!(with_extension("a.b/V".into()), PathBuf::from("a.b/V.tla"));
     }
 }

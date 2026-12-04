@@ -1,13 +1,12 @@
 //! The TLA+ modules warpspec builds in, so specs that extend CommunityModules, TLC's extra
 //! modules or the TLAPS proof modules check without `--lib`. The generator (`tla-gpu-gen`)
-//! and `warpspec sany` resolve modules through [`library`], so both find the same ones
+//! and `warpspec sany` add them to their search path with [`add_to`], so both find the same
+//! ones
 //!
-//! A module is looked up in the spec's directory, then in each library directory, and only
-//! then here, so a copy on disk always wins
+//! A module is looked up on the search path first, and only then here, so a copy on disk
+//! always wins
 
-use std::path::PathBuf;
-
-use warpspec_syntax::Library;
+use warpspec_syntax::{Library, is_standard_module};
 
 macro_rules! bundle {
     ($($dir:literal / $name:literal),* $(,)?) => {
@@ -65,12 +64,24 @@ pub fn source(name: &str) -> Option<&'static str> {
     SOURCES.iter().find(|(n, _)| *n == name).map(|(_, s)| *s)
 }
 
-/// The library a spec's modules resolve through: the spec's own directory, then `dirs` in
-/// order, then the built-in modules, then the standard modules
-pub fn library(dirs: Vec<PathBuf>) -> Library {
-    all().fold(Library::new(dirs), |lib, (name, src)| {
-        lib.with_module(name, src)
-    })
+/// Which text a standard module that is also built in here takes: `Bags`, which the
+/// generator's copy extends with `TLC`, `Json`, which is CommunityModules' here, and `TLCExt`
+/// and `Randomization`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Standard {
+    /// SANY's own, as `tla2tools.jar` ships it, so a spec checks as SANY checks it: under
+    /// SANY's `Bags`, `Assert` is not in scope
+    Sany,
+    /// The copies built in here, which the generator evaluates
+    Generator,
+}
+
+/// `library` with the built-in modules after its search path, the standard modules among
+/// them as `standard` says
+pub fn add_to(library: Library, standard: Standard) -> Library {
+    all()
+        .filter(|(name, _)| standard == Standard::Generator || !is_standard_module(name))
+        .fold(library, |lib, (name, src)| lib.with_module(name, src))
 }
 
 #[cfg(test)]
@@ -92,5 +103,38 @@ mod tests {
                 });
             assert_eq!(named, Some(*name));
         }
+    }
+
+    /// A spec that extends `Bags` and calls `Assert` is rejected under SANY's `Bags`, which
+    /// does not extend `TLC`, and accepted under the generator's, which does
+    #[test]
+    fn standard_modules_stay_sanys() {
+        let dir = std::env::temp_dir().join(format!("warpspec-modules-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        let spec = dir.join("UsesBags.tla");
+        std::fs::write(
+            &spec,
+            "---- MODULE UsesBags ----\nEXTENDS Bags\nA == Assert(TRUE, \"msg\")\n====\n",
+        )
+        .expect("write the spec");
+        let check =
+            |standard| warpspec_syntax::check_file(&spec, &add_to(Library::default(), standard));
+        let sany = check(Standard::Sany);
+        let generator = check(Standard::Generator);
+        let _ = std::fs::remove_dir_all(&dir);
+        assert_eq!(
+            sany.errors()
+                .iter()
+                .map(|e| e.message.as_str())
+                .collect::<Vec<_>>(),
+            ["Unknown operator: `Assert'."]
+        );
+        assert!(generator.accepted(), "{:?}", generator.errors());
+        // the CommunityModules are built in either way
+        assert!(
+            add_to(Library::default(), Standard::Sany)
+                .modules()
+                .any(|(name, _)| name == "SequencesExt")
+        );
     }
 }

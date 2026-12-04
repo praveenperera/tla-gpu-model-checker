@@ -1,9 +1,15 @@
 //! `warpspec java`: a stand-in for `java` under the scripts, editors and agents that run the
 //! TLA+ tools as `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC ...` or
-//! `java ... tla2sany.SANY ...`. It skips the JVM's own options, keeps `-DTLA-Library` as the
-//! module search path, and runs the main class's warpspec counterpart: `tlc2.TLC` as
-//! `warpspec tlc` and `tla2sany.SANY` as `warpspec sany`. Any other main class is refused with
-//! an error, so a script never takes a tool that did not run for one that passed
+//! `java ... tla2sany.SANY ...`. It skips the JVM's own options, keeps the module search path
+//! the Java tools would read from the command line, and runs the main class's warpspec
+//! counterpart: `tlc2.TLC` as `warpspec tlc` and `tla2sany.SANY` as `warpspec sany`. Any other
+//! main class, and any JVM option it does not know, is refused with an error, so a script never
+//! takes a tool that did not run for one that passed
+//!
+//! The Java tools look for a module in their working directory, then (TLC only) in the root
+//! spec's directory, then in each directory of the `TLA-Library` system property, then under
+//! `tla2sany/StandardModules` on the classpath, and look up a root spec that is not where its
+//! path points the same way. [`ModulePath`] holds the part the command line gives
 
 use std::ffi::OsString;
 use std::fmt;
@@ -14,6 +20,12 @@ use crate::{sany, tlc};
 
 /// The Java system property SANY and TLC read their module search path from
 const TLA_LIBRARY: &str = "-DTLA-Library=";
+
+/// Where the TLA+ tools keep their standard modules, as a classpath resource
+const STANDARD_MODULES: &str = "tla2sany/StandardModules";
+
+/// The jar the TLA+ tools ship in, whose manifest names `tlc2.TLC`
+const TLA2TOOLS_JAR: &str = "tla2tools.jar";
 
 const USAGE: &str = "Usage: warpspec java [JVM_OPTIONS] MAIN_CLASS [ARGS]...";
 
@@ -28,9 +40,14 @@ counterpart, with the same arguments and exit codes:
   tlc2.TLC        warpspec tlc   (also `-jar tla2tools.jar`, whose main class it is)
   tla2sany.SANY   warpspec sany
 
-JVM options (-cp and -classpath with their path, -X..., -XX:..., -D..., -ea, -server, ...) are
-skipped, except -DTLA-Library=DIRS, whose directories are searched for modules as --lib
-directories are. Any other main class, such as pcal.trans, exits 1 with an error.";
+Modules are looked up as the Java tools look them up: in the working directory, then (TLC
+only) the spec's directory, then the directories of the last -DTLA-Library=DIRS, then
+tla2sany/StandardModules under each classpath directory, then the CommunityModules, TLC and
+TLAPS modules built into warpspec, then SANY's standard modules. A spec not found where its
+path points is looked up the same way.
+
+Other JVM options (-X..., -XX:..., -D..., -ea, -server, --add-opens, ...) are skipped. An
+unknown option, or any other main class, such as pcal.trans, exits 1 with an error.";
 
 /// The main classes warpspec runs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -51,12 +68,41 @@ impl Tool {
     }
 }
 
+/// The module search path a `java` command line gives the TLA+ tools, after the working
+/// directory (and, for TLC, the spec's own directory)
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ModulePath {
+    /// The directories of the `TLA-Library` property, in order
+    pub library: Vec<PathBuf>,
+    /// `tla2sany/StandardModules` under each classpath directory, in classpath order
+    pub classpath: Vec<PathBuf>,
+}
+
+impl ModulePath {
+    /// The directories searched, in order
+    pub fn dirs(&self) -> impl Iterator<Item = PathBuf> + '_ {
+        self.library.iter().chain(&self.classpath).cloned()
+    }
+
+    /// Where the tools read the root spec `spec` from: where its path points when there is a
+    /// file there, as the working directory comes first, else the first of the search path's
+    /// directories holding it; else `spec`, which then fails to load
+    pub fn find(&self, spec: &Path) -> PathBuf {
+        if spec.is_file() || spec.is_absolute() {
+            return spec.to_path_buf();
+        }
+        self.dirs()
+            .map(|dir| dir.join(spec))
+            .find(|p| p.is_file())
+            .unwrap_or_else(|| spec.to_path_buf())
+    }
+}
+
 /// A `java` command line, parsed
 #[derive(Debug, PartialEq)]
 pub struct Invocation {
     pub tool: Tool,
-    /// The directories `-DTLA-Library` names, in order
-    pub libs: Vec<PathBuf>,
+    pub path: ModulePath,
     /// The arguments after the main class, the tool's own
     pub args: Vec<OsString>,
 }
@@ -88,7 +134,7 @@ impl fmt::Display for ArgError {
             Self::NoMainClass => f.write_str("missing the main class, such as tlc2.TLC"),
             Self::UnknownJar(jar) => write!(
                 f,
-                "cannot tell the main class of {jar}: warpspec java runs -jar only for tla2tools.jar (tlc2.TLC); name the main class instead"
+                "cannot tell the main class of {jar}: warpspec java runs -jar only for {TLA2TOOLS_JAR} (tlc2.TLC); name the main class instead"
             ),
             Self::UnsupportedClass(class) if class == "pcal.trans" => f.write_str(
                 "pcal.trans, the PlusCal translator, has no warpspec counterpart yet; run it with Java and the TLA+ tools, then check the translated spec with warpspec",
@@ -101,11 +147,11 @@ impl fmt::Display for ArgError {
     }
 }
 
-/// JVM options whose value is the next argument
+/// The classpath options, whose value is the next argument or follows `=` for the long one
+const CLASSPATH: &[&str] = &["-cp", "-classpath", "--class-path"];
+
+/// Other JVM options whose value is the next argument, or follows `=`
 const WITH_VALUE: &[&str] = &[
-    "-cp",
-    "-classpath",
-    "--class-path",
     "-p",
     "--module-path",
     "--upgrade-module-path",
@@ -140,53 +186,88 @@ const SKIPPED_PREFIXES: &[&str] = &[
 /// JVM options that tune the JVM alone, whole
 const SKIPPED: &[&str] = &["-server", "-client", "-showversion", "--enable-preview"];
 
+/// The paths of a path-separated list, as Java splits a classpath or `TLA-Library`
+fn split(list: &str) -> impl Iterator<Item = PathBuf> + '_ {
+    std::env::split_paths(list).filter(|d| !d.as_os_str().is_empty())
+}
+
 /// The tool and its arguments a `java` command line runs
 pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
-    let mut libs = Vec::new();
+    // like any system property, and like the classpath, the last one given wins
+    let mut library: Option<String> = None;
+    let mut classpath: Option<String> = None;
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
+        let mut value = |flag: &str| {
+            args.next()
+                .map(|v| v.to_string_lossy().into_owned())
+                .ok_or_else(|| ArgError::MissingValue(flag.into()))
+        };
         let class = match &*text {
             "-help" | "-h" | "-?" | "--help" => return Err(ArgError::Help),
             "-version" | "--version" | "-fullversion" => return Err(ArgError::Version),
             "-jar" => {
-                let jar = args
-                    .next()
-                    .ok_or_else(|| ArgError::MissingValue("-jar".into()))?;
-                let jar = Path::new(jar);
-                let is_tla2tools = jar
+                let jar = value("-jar")?;
+                if Path::new(&jar)
                     .file_name()
-                    .is_some_and(|n| n.to_string_lossy().starts_with("tla2tools"));
-                if !is_tla2tools {
-                    return Err(ArgError::UnknownJar(jar.display().to_string()));
+                    .is_none_or(|n| n != TLA2TOOLS_JAR)
+                {
+                    return Err(ArgError::UnknownJar(jar));
                 }
-                // tla2tools.jar's manifest names tlc2.TLC
+                classpath = Some(jar);
                 "tlc2.TLC"
             }
+            flag if CLASSPATH.contains(&flag) => {
+                classpath = Some(value(flag)?);
+                continue;
+            }
             flag if WITH_VALUE.contains(&flag) => {
-                args.next()
-                    .ok_or_else(|| ArgError::MissingValue(flag.into()))?;
+                value(flag)?;
                 continue;
             }
             flag if flag.starts_with(TLA_LIBRARY) => {
-                let dirs = &flag[TLA_LIBRARY.len()..];
-                libs.extend(std::env::split_paths(dirs).filter(|d| !d.as_os_str().is_empty()));
+                library = Some(flag[TLA_LIBRARY.len()..].to_string());
                 continue;
             }
             flag if SKIPPED.contains(&flag)
-                || SKIPPED_PREFIXES.iter().any(|p| flag.starts_with(p))
-                // `--add-opens=a/b=c` and the like
-                || (flag.starts_with("--") && flag.contains('=')) =>
+                || SKIPPED_PREFIXES.iter().any(|p| flag.starts_with(p)) =>
             {
+                continue;
+            }
+            // the long options' `--name=value` form
+            flag if flag.starts_with("--") && flag.contains('=') => {
+                let (name, v) = flag.split_once('=').expect("contains =");
+                if name == "--class-path" {
+                    classpath = Some(v.to_string());
+                } else if !WITH_VALUE.contains(&name) {
+                    return Err(ArgError::Unknown(flag.into()));
+                }
                 continue;
             }
             flag if flag.starts_with('-') => return Err(ArgError::Unknown(flag.into())),
             class => class,
         };
         let tool = Tool::of(class).ok_or_else(|| ArgError::UnsupportedClass(class.into()))?;
+        let path = ModulePath {
+            library: library
+                .as_deref()
+                .map(split)
+                .into_iter()
+                .flatten()
+                .collect(),
+            classpath: classpath
+                .as_deref()
+                .map(split)
+                .into_iter()
+                .flatten()
+                .map(|entry| entry.join(STANDARD_MODULES))
+                .filter(|dir| dir.is_dir())
+                .collect(),
+        };
         return Ok(Invocation {
             tool,
-            libs,
+            path,
             args: args.cloned().collect(),
         });
     }
@@ -199,14 +280,14 @@ pub fn main(args: &[OsString]) -> ExitCode {
     match parse(args) {
         Ok(Invocation {
             tool: Tool::Tlc,
-            libs,
+            path,
             args,
-        }) => tlc::main(&args, &libs),
+        }) => tlc::main(&args, &path),
         Ok(Invocation {
             tool: Tool::Sany,
-            libs,
+            path,
             args,
-        }) => sany::main(&args, &libs),
+        }) => sany::main(&args, sany::Search::Java(path)),
         Err(ArgError::Help) => {
             println!("{HELP}");
             ExitCode::SUCCESS
@@ -234,20 +315,25 @@ mod tests {
         a.iter().map(OsString::from).collect()
     }
 
+    fn library(dirs: &[&str]) -> String {
+        let joined = std::env::join_paths(dirs).expect("joins");
+        format!("{TLA_LIBRARY}{}", joined.to_string_lossy())
+    }
+
     #[test]
     fn skips_jvm_options_and_keeps_the_library() {
-        let lib = std::env::join_paths(["a", "b"]).expect("joins");
-        let lib = format!("{TLA_LIBRARY}{}", lib.to_string_lossy());
         let inv = parse(&args(&[
             "-XX:+UseParallelGC",
             "-Xmx4g",
             "-cp",
             "/x/tla2tools.jar",
             "-Dtlc2.TLC.stopAfter=10",
-            &lib,
+            &library(&["a", "b"]),
             "-ea",
             "-server",
             "--add-opens=java.base/java.lang=ALL-UNNAMED",
+            "--add-opens",
+            "java.base/java.util=ALL-UNNAMED",
             "tlc2.TLC",
             "-workers",
             "4",
@@ -259,7 +345,11 @@ mod tests {
             inv,
             Invocation {
                 tool: Tool::Tlc,
-                libs: vec!["a".into(), "b".into()],
+                path: ModulePath {
+                    library: vec!["a".into(), "b".into()],
+                    // a jar holds no directory of modules
+                    classpath: Vec::new(),
+                },
                 // the tool's own arguments are passed on whole, JVM-like or not
                 args: args(&["-workers", "4", "-cp", "Spec"]),
             }
@@ -269,6 +359,35 @@ mod tests {
         assert_eq!((inv.tool, inv.args), (Tool::Sany, args(&["S.tla"])));
         let inv = parse(&args(&["-jar", "/opt/tla2tools.jar", "S"])).expect("parses");
         assert_eq!(inv.tool, Tool::Tlc);
+    }
+
+    /// A system property given twice takes its last value, as a classpath does
+    #[test]
+    fn the_last_library_and_classpath_win() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (first, last) = (dir.path().join("first"), dir.path().join("last"));
+        for d in [&first, &last] {
+            std::fs::create_dir_all(d.join(STANDARD_MODULES)).expect("create the directory");
+        }
+        let (first, last) = (first.to_string_lossy(), last.to_string_lossy());
+        let inv = parse(&args(&[
+            &library(&["a", "b"]),
+            "-cp",
+            &first,
+            &library(&["c"]),
+            "--class-path",
+            &last,
+            "tla2sany.SANY",
+            "S",
+        ]))
+        .expect("the arguments parse");
+        assert_eq!(
+            inv.path,
+            ModulePath {
+                library: vec!["c".into()],
+                classpath: vec![Path::new(&*last).join(STANDARD_MODULES)],
+            }
+        );
     }
 
     #[test]
@@ -287,14 +406,18 @@ mod tests {
                 .to_string()
                 .contains("PlusCal")
         );
-        assert_eq!(
-            parse(&args(&["-jar", "other.jar"])),
-            Err(ArgError::UnknownJar("other.jar".into()))
-        );
-        assert_eq!(
-            parse(&args(&["-bogus", "tlc2.TLC"])),
-            Err(ArgError::Unknown("-bogus".into()))
-        );
+        for jar in ["other.jar", "tla2tools-old.jar", "/x/tla2tools.jar.bak"] {
+            assert_eq!(
+                parse(&args(&["-jar", jar])),
+                Err(ArgError::UnknownJar(jar.into()))
+            );
+        }
+        for flag in ["-bogus", "--bogus=x", "--bogus"] {
+            assert_eq!(
+                parse(&args(&[flag, "tlc2.TLC"])),
+                Err(ArgError::Unknown(flag.into()))
+            );
+        }
         assert_eq!(parse(&args(&["-version"])), Err(ArgError::Version));
     }
 }
