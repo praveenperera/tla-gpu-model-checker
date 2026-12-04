@@ -404,7 +404,7 @@ pub struct Live<'a> {
     /// temporal conjuncts: the property's name and the formula
     pub temporal: Vec<(String, Tf)>,
     /// the SPECIFICATION's fairness conjuncts, lowered only when a temporal conjunct needs them
-    pub fair_src: Vec<&'a Ast>,
+    pub fair_src: Vec<crate::act::Scoped<'a>>,
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
     /// such as `<>[][A]_v`, conjoined into every check
     pub assume: Vec<Tf>,
@@ -469,6 +469,9 @@ impl LiveCode {
         !(self.inits.is_empty() && self.actions.is_empty() && self.checks.is_empty())
     }
 }
+
+/// The prefix of an error that TLC raises too, reading the cfg: its exit 151
+pub const CONFIG_ERROR: &str = "TLC rejects the cfg: ";
 
 fn leak(a: Ast) -> &'static Ast {
     // the generator runs once per model, so leaking a built formula is free
@@ -550,15 +553,27 @@ fn action<'a>(
         }
     }
     let base_after = base.clone();
-    for mut b in g.enumerate(at.ast, &at.env, base)? {
-        if b.ghost || b.over.is_some() {
-            return Err("\\cdot in a liveness action".into());
+    for mut b in g.isolated(|| g.enumerate(at.ast, &at.env, base))? {
+        // a successor of a composition's first action is no step, and ENABLED builds none
+        if b.ghost {
+            continue;
         }
         let mut error_only = b.dead || b.failed.is_some();
         let mut changed = None;
         if !error_only && !step {
             let (n, ne) = (b.checks.len(), b.err_at.len());
-            match g.ev(&mut b, &at.env, unch) {
+            // v is compared with the current state, not the one a composition's first
+            // action built
+            let over = b.over.take();
+            let src = b.src;
+            if over.is_some() {
+                b.src = Some("s");
+                b.memo.clear();
+            }
+            let same = g.ev(&mut b, &at.env, unch);
+            b.over = over;
+            b.src = src;
+            match same {
                 Ok(same) => changed = Some(g.not(&mut b, same)?),
                 // a branch that raises an error wherever its guards hold, such as a CASE with
                 // no arm true, never builds a step, so its subscript is never compared
@@ -680,7 +695,9 @@ impl<'a> Live<'a> {
                         _ => Level::State,
                     },
                 },
-                Ast::Temporal(..) | Ast::BoxAction(..) => Level::Temporal,
+                // `[A]_v` and `<<A>>_v` are actions, unless A or v is temporal
+                Ast::BoxAction(..) | Ast::Temporal("<<>>_", _) => kids(seen).max(Level::Action),
+                Ast::Temporal(..) => Level::Temporal,
                 Ast::Prime(_) | Ast::Unchanged(_) => kids(seen).max(Level::Action),
                 Ast::Ident(n) | Ast::Apply(n, _) => {
                     let body: Option<(&'a Ast, Env<'a>)> = match lookup(env, n) {
@@ -805,9 +822,30 @@ impl<'a> Live<'a> {
                     self.state_atom(a, AtomKind::Pred, env, format!("{name}: initial predicate"));
                 self.inits.push((inner.to_string(), k));
             }
+            // TLC refuses an action-level PROPERTY conjunct as it reads the cfg
+            // (SpecProcessor.processConfigProps, TLC_CONFIG_PROPERTY_ACTION_LEVEL*)
             Level::Action => {
+                let advice = match a {
+                    Ast::BoxAction(..) => format!(
+                        "To check that action {inner} holds in *every* step of the behavior, \
+                         define a temporal property by applying the \"always\" temporal \
+                         operator ([]) to the formula {inner}"
+                    ),
+                    Ast::Temporal("<<>>_", _) => format!(
+                        "To check that infinitely many {inner} steps occur, define a temporal \
+                         property by applying the \"always eventually\" temporal operator \
+                         combination ([]<>) to the formula {inner}"
+                    ),
+                    _ => format!(
+                        "To check that action {inner} holds in *every* step of the behavior, \
+                         define a temporal property: rewrite {inner} as [][{inner}]_v, where v \
+                         is a state function (typically the tuple of variables)"
+                    ),
+                };
                 return Err(format!(
-                    "PROPERTY {name} has an action-level conjunct; TLC takes [][A]_v or <><<A>>_v"
+                    "{CONFIG_ERROR}The formula {inner} is an action-level formula (i.e., it \
+                     contains no temporal operators). Only temporal-level (or state-level) \
+                     formulas are allowed under PROPERTY or PROPERTIES. {advice}"
                 ));
             }
             Level::Temporal => match a {
@@ -1022,8 +1060,8 @@ impl<'a> Live<'a> {
         let mut notes = Vec::new();
         let mut fair = Vec::new();
         if !self.temporal.is_empty() {
-            for a in std::mem::take(&mut self.fair_src) {
-                self.fairness(g, a, &None, &mut fair)?;
+            for (a, env) in std::mem::take(&mut self.fair_src) {
+                self.fairness(g, a, &env, &mut fair)?;
             }
         }
 
@@ -1077,6 +1115,7 @@ impl<'a> Live<'a> {
             let mut base = Cx::on("s");
             base.no_family = true;
             base.live = true;
+            base.step = true;
             for (n, l) in &lay.vars {
                 let v = g.read_lay(&mut base, "t", l)?;
                 base.assigns.insert(n.clone(), v);

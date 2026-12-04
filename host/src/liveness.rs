@@ -645,7 +645,12 @@ fn search<P: Spec>(
         return Ok(reduced);
     }
 
-    let mut full = explore::<P>(Nodes::States, Checks::Temporal, inline, threads, text, deadlock, &mut Totals::default(), mem)?;
+    // the second search expands the states again, so nothing prints a second time
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    crate::rt::set_level(0);
+    let full = explore::<P>(Nodes::States, Checks::Temporal, inline, threads, text, deadlock, &mut Totals::default(), mem);
+    crate::rt::mute(was);
+    let mut full = full?;
     for k in ["distinct", "generated_all", "generated_in_model", "depth", "widest_level"] {
         full[k] = reduced[k].clone();
     }
@@ -775,6 +780,7 @@ fn explore<P: Spec>(
     while lo < g.states() {
         let hi = g.states();
         tot.depth += 1;
+        crate::rt::set_level(tot.depth);
         tot.widest = tot.widest.max((hi - lo) as u64);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, (hi - lo) as u64);
         // in memory, the level would take about its width times the last chunk's bytes per

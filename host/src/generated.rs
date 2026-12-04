@@ -2066,6 +2066,8 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
         let (inline, caps, decode, deadlock) = (args.inline, &args.live_caps, !args.trace.no_trace, args.deadlock::<P>());
         Some(match args.liveness_engine {
             LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l, args.symmetry_liveness)),
+            // the other passes expand states out of the search's order, some more than once
+            _ if P::meta().runtime.is_some() => Err(eyre!("{RUNTIME_OPERATORS}, which only the tarjan liveness pass runs as TLC does; use --liveness-engine tarjan")),
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
             LiveEngine::Coloring => crate::fair::cpu::<P>(inline, threads, slots, caps, deadlock),
             LiveEngine::Cross => live().and_then(|l| crate::fair::cross::<P>(inline, threads, slots, caps, decode, deadlock, &l)),

@@ -36,7 +36,7 @@ use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
 use cv::{CV, EVAL_ERROR};
 use shadow::Loaded;
-use stage::{Cx, Env, Gen, V};
+use stage::{Bind, Cx, Env, Gen, V};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -1355,6 +1355,79 @@ fn checked<'a>(g: &Gen<'a>, named: &'a HashMap<String, Ast>, n: &str) -> Option<
     g.cfg_def(n).map(|d| &d.body)
 }
 
+/// TLC's error on the first state it would explore when the SPECIFICATION has no
+/// `[][Next]_v` (TLC_STATES_AND_NO_NEXT_ACTION, its exit 75)
+pub(crate) const NO_NEXT: &str = "No next state actions defined to generate successor states from.";
+
+/// The SPECIFICATION's state predicates as one Init and its scope. A constant TLC computed at
+/// startup is dropped when TRUE and refused otherwise, as TLC's `processConfigSpec` does;
+/// predicates from different scopes are conjoined through names bound to each in its own
+fn spec_inits<'a>(
+    g: &Gen<'a>,
+    levels: &HashMap<String, Level>,
+    leaves: Vec<act::Scoped<'a>>,
+) -> Result<Option<act::Scoped<'a>>> {
+    let mut kept = Vec::new();
+    for (a, env) in leaves {
+        if let (Ast::Ident(n), None) = (a, &env) {
+            let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+            let value = match g.consts.get(n.as_str()) {
+                Some(c) => Some(c.clone()),
+                None => match g.defs.get(r) {
+                    Some(d)
+                        if d.params.is_empty()
+                            && (levels.get(r) == Some(&Level::Constant)
+                                || !above_constant(g, &d.body, &mut HashSet::new())) =>
+                    {
+                        match startup_value(g, &d.body) {
+                            Startup::Value(v) => Some(v),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                },
+            };
+            match value {
+                Some(CV::Bool(true)) => continue,
+                Some(CV::Bool(false)) => {
+                    return Err(config_error(format!(
+                        "The spec is trivially false because {n} is false."
+                    )));
+                }
+                Some(v) => {
+                    return Err(config_error(format!(
+                        "The operator {n}, which equals {v}, cannot be used as a spec"
+                    )));
+                }
+                None => {}
+            }
+        }
+        kept.push((a, env));
+    }
+    Ok(match kept.len() {
+        0 => None,
+        1 => kept.pop(),
+        // the generator runs once per model, so leaking the joined Init is free
+        _ if kept.iter().all(|(_, e)| e.is_none()) => Some((
+            Box::leak(Box::new(Ast::And(
+                kept.into_iter().map(|(a, _)| a.clone()).collect(),
+            ))),
+            None,
+        )),
+        _ => {
+            let mut env = None;
+            let mut names = Vec::new();
+            for (k, (a, e)) in kept.into_iter().enumerate() {
+                // no TLA+ source can write the name, so it shadows nothing
+                let n = format!("(SPECIFICATION conjunct {k})");
+                env = stage::bind(&env, &n, Bind::Lazy(a, e));
+                names.push(Ast::Ident(n));
+            }
+            Some((Box::leak(Box::new(Ast::And(names))), env))
+        }
+    })
+}
+
 /// What evaluating a constant-level definition once, as TLC does at startup, gives
 enum Startup {
     /// Its value
@@ -2597,6 +2670,7 @@ fn new_gen<'a>(
         dead_actions: Default::default(),
         quiet_sets: Default::default(),
         cont: Default::default(),
+        rest: Default::default(),
         cdot,
         bits: Default::default(),
         rt: Default::default(),
@@ -2682,7 +2756,12 @@ fn compile_staged(
             "the {what} {n} named in the cfg is not defined in the spec"
         ))
     };
-    let (init_ast, next_ast): (&Ast, &Ast) = match (&cfg.spec, &cfg.init, &cfg.next) {
+    // with no [][Next]_v in the SPECIFICATION TLC computes the initial states and stops on
+    // the first it would explore
+    let mut no_next = false;
+    let ((init_ast, init_env), (next_ast, next_env)): (act::Scoped, act::Scoped) = match (
+        &cfg.spec, &cfg.init, &cfg.next,
+    ) {
         (Some(s), _, _) => {
             if !g.defs.contains_key(s.as_str()) {
                 return Err(undefined("SPECIFICATION", s));
@@ -2716,15 +2795,21 @@ fn compile_staged(
                     "The configuration file did not specify the initial state predicate",
                 ));
             }
-            let (i, n, f) = g.spec_parts(s).map_err(e)?;
-            fair_src = f;
-            match i {
-                _ if stateless => {
-                    let none: &'static Ast = Box::leak(Box::new(Ast::Bool(false)));
-                    (none, none)
+            let parts = g.spec_parts(s).map_err(|r| match r {
+                act::SpecRefusal::Config(m) => config_error(m),
+                act::SpecRefusal::Unsupported(m) => eyre!(m),
+            })?;
+            fair_src = parts.fair;
+            let inits = spec_inits(&g, &levels, parts.init)?;
+            let none: &'static Ast = Box::leak(Box::new(Ast::Bool(false)));
+            match (inits, parts.next) {
+                _ if stateless => ((none, None), (none, None)),
+                (Some(i), Some(n)) => (i, n),
+                (Some(i), None) => {
+                    no_next = true;
+                    (i, (none, None))
                 }
-                Some(i) => (i, n),
-                None => {
+                (None, _) => {
                     return Err(config_error(
                         "The configuration file did not specify the initial state predicate",
                     ));
@@ -2732,20 +2817,26 @@ fn compile_staged(
             }
         }
         (None, Some(i), Some(n)) => (
-            &g.defs
-                .get(i.as_str())
-                .ok_or_else(|| undefined("INIT", i))?
-                .body,
-            &g.defs
-                .get(n.as_str())
-                .ok_or_else(|| undefined("NEXT", n))?
-                .body,
+            (
+                &g.defs
+                    .get(i.as_str())
+                    .ok_or_else(|| undefined("INIT", i))?
+                    .body,
+                None,
+            ),
+            (
+                &g.defs
+                    .get(n.as_str())
+                    .ok_or_else(|| undefined("NEXT", n))?
+                    .body,
+                None,
+            ),
         ),
         (None, None, None) if g.vars.is_empty() => {
             check_no_behavior(&modules, &g.defs, &cfg, &skipped)?;
             // with no variables and no behavior, TLC checks the ASSUMEs and finds no state
             let none: &'static Ast = Box::leak(Box::new(Ast::Bool(false)));
-            (none, none)
+            ((none, None), (none, None))
         }
         _ => {
             return Err(config_error(
@@ -2773,12 +2864,23 @@ fn compile_staged(
             ));
             prop_invs.extend(ps.into_iter().map(|p| (n.clone(), p, None)));
         } else if args.skip_liveness {
+            // TLC refuses a PROPERTY it cannot read as it reads the cfg, so skipping
+            // liveness does not skip that
+            if d.params.is_empty()
+                && let Err(m) = liveness::Live::default().property(&g, n, &d.body, &None)
+                && let Some(m) = m.strip_prefix(liveness::CONFIG_ERROR)
+            {
+                return Err(config_error(m));
+            }
             unchecked.push(n.clone());
         } else {
             if !d.params.is_empty() {
                 bail!("PROPERTY {n} takes parameters");
             }
             live.property(&g, n, &d.body, &None).map_err(|m| {
+                if let Some(m) = m.strip_prefix(liveness::CONFIG_ERROR) {
+                    return config_error(m);
+                }
                 let m = if m.starts_with("PROPERTY ") {
                     m
                 } else {
@@ -2879,7 +2981,7 @@ fn compile_staged(
             None => {
                 if init_vals.is_none() {
                     g.rt.restart();
-                    let brs = g.enumerate(init_ast, &None, Cx { init: true, when: rt::When::Init, ..Default::default() }).map_err(|m| init_failed(&format!("{v}: no TypeOK type, and Init does not enumerate before a layout: "), m))?;
+                    let brs = g.enumerate(init_ast, &init_env, Cx { init: true, when: rt::When::Init, ..Default::default() }).map_err(|m| init_failed(&format!("{v}: no TypeOK type, and Init does not enumerate before a layout: "), m))?;
                     // with no state to take a type from, TLC stops on Init's first error
                     if let Some(why) = brs
                         .iter()
@@ -2968,7 +3070,7 @@ fn compile_staged(
         None => g
             .enumerate(
                 init_ast,
-                &None,
+                &init_env,
                 Cx {
                     init: true,
                     when: {
@@ -3100,7 +3202,7 @@ fn compile_staged(
     let init_brs = g
         .enumerate(
             init_ast,
-            &None,
+            &init_env,
             Cx {
                 init: true,
                 when: rt::When::Init,
@@ -3371,7 +3473,16 @@ fn compile_staged(
     g.actions.borrow_mut().clear();
     g.dead_actions.borrow_mut().clear();
     g.note_action(&cx);
-    let brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
+    let brs = if no_next {
+        // TLC's TLC_STATES_AND_NO_NEXT_ACTION, raised on the first state it would explore
+        let mut b = cx;
+        b.checks.push(("false".into(), stage::Kind::Error));
+        b.failed = Some(NO_NEXT.into());
+        b.label.push("(no next-state action)".into());
+        vec![b]
+    } else {
+        g.enumerate(next_ast, &next_env, cx).map_err(e)?
+    };
     let actions = g.actions.take();
     let dead_actions = g.dead_actions.take();
     let mut slots = Vec::new();
@@ -3802,9 +3913,18 @@ fn compile_staged(
         constraint: rt_constraint,
         invariants: invariant_effects,
     });
-    if rt.is_some() && live.on() {
+    // the liveness pass expands each state once, in the search's order, as TLC's search
+    // does, so the level and the registers the ASSUMEs set read as TLC's. TLC's liveness
+    // checker evaluates Next again for each step and ENABLED atom, printing each time,
+    // which the pass's atoms do not, and checks the steps out of the order a register
+    // write would need
+    let prints = ops.iter().any(|o| o.name == "Print" || o.name == "PrintT");
+    let acts = !live.step.is_empty()
+        || !live.fair.is_empty()
+        || live.names.iter().any(|n| n.contains("ENABLED"));
+    if live.on() && (g.rt.writes() || (prints && acts)) {
         bail!(
-            "{} with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)",
+            "{} with liveness PROPERTIES is not supported: TLC's liveness checker evaluates the actions again as it checks steps and ENABLED (--skip-liveness checks safety only)",
             rt::names(&ops)
         );
     }
@@ -7249,6 +7369,58 @@ mod tests {
                 .unwrap_or_else(|| panic!("{case} must be refused"));
             assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
         }
+    }
+
+    /// A SPECIFICATION TLC rejects reading the cfg, and an action-level PROPERTY, give TLC's
+    /// messages; a print the liveness checker would repeat is refused, while a CONSTRAINT on
+    /// `TLCGet("level")` is checked with the liveness pass
+    #[test]
+    fn spec_parts_and_runtime_operators_under_liveness_follow_tlc() {
+        let base = "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\n";
+        let main = |extra: &str| format!("{base}{extra}");
+        let refused = [
+            (
+                "falsespec",
+                main("Sane == 1 > 2\nSpec == Init /\\ [][Next]_x /\\ Sane"),
+                "SPECIFICATION Spec\n",
+                "The spec is trivially false because Sane is false.",
+            ),
+            (
+                "varspec",
+                main("Spec == Init /\\ x"),
+                "SPECIFICATION Spec\n",
+                "The operator x, which is a variable, cannot be used as a spec",
+            ),
+            (
+                "actionprop",
+                main("Spec == Init /\\ [][Next]_x\nGrows == x' >= x"),
+                "SPECIFICATION Spec\nPROPERTY Grows\n",
+                "The formula Grows is an action-level formula",
+            ),
+            (
+                "printlive",
+                main(
+                    "Step == PrintT(x) /\\ Next\nSpec == Init /\\ [][Step]_x /\\ WF_x(Step)\nP == <>(x = 1)",
+                ),
+                "SPECIFICATION Spec\nPROPERTY P\n",
+                "PrintT with liveness PROPERTIES is not supported",
+            ),
+        ];
+        for (case, src, cfg, want) in &refused {
+            let err = compile_main(case, &[("Main", src)], cfg)
+                .err()
+                .unwrap_or_else(|| panic!("{case} must be refused"));
+            assert!(format!("{err:?}").contains(want), "{case}: {err:?}");
+        }
+        let level = main(
+            "Spec == Init /\\ [][Next]_x /\\ WF_x(Next)\nBound == TLCGet(\"level\") < 4\nP == <>(x = 1)",
+        );
+        compile_main(
+            "levellive",
+            &[("Main", &level)],
+            "SPECIFICATION Spec\nCONSTRAINT Bound\nPROPERTY P\n",
+        )
+        .expect("a CONSTRAINT on the level is checked with liveness");
     }
 
     /// Stateful parameterized instances and `X = [M]v` cfg values the generator cannot model

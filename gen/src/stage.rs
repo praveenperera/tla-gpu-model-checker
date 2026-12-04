@@ -232,6 +232,12 @@ pub struct Cx {
     pub over: Option<Rc<BTreeMap<String, V>>>,
     /// in the second action of `A \\cdot B`, which may not compose again
     pub cdot_second: bool,
+    /// the branch's assignments hold the successor of a step it is checked on, as a liveness
+    /// step atom's do, so `A \\cdot B` is evaluated as TLC evaluates it, not walked
+    pub step: bool,
+    /// the conjuncts after an action composition were already walked on this branch, which
+    /// TLC walks once after A and again after B (`Gen::rest`)
+    pub rest_done: bool,
     /// the level of the state being evaluated, when it is known while staging
     /// (`--explain-error`), which `TLCGet("level")` then reads as a constant
     pub level: Option<i64>,
@@ -438,6 +444,43 @@ fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
     }
 }
 
+thread_local! {
+    static SUGAR: std::cell::RefCell<HashMap<usize, &'static Ast>> = Default::default();
+}
+
+/// `[A]_v` as `A \/ UNCHANGED v` and `<<A>>_v` as `A /\ ~UNCHANGED v`, what TLC evaluates
+/// them as in an action (Tool.java, OPCODE_sa and OPCODE_aa): A first, then v compared. None
+/// for any other node. Each form is built once per node, as the generator runs once per model
+pub fn action_sugar(e: &Ast) -> Option<&'static Ast> {
+    let desugared = match e {
+        Ast::BoxAction(a, v) => Ast::Or(vec![(**a).clone(), Ast::Unchanged(v.clone())]),
+        Ast::Temporal("<<>>_", xs) if xs.len() == 2 => Ast::And(vec![
+            xs[0].clone(),
+            Ast::Not(Box::new(Ast::Unchanged(Box::new(xs[1].clone())))),
+        ]),
+        _ => return None,
+    };
+    let key = e as *const Ast as usize;
+    Some(SUGAR.with(|m| {
+        *m.borrow_mut()
+            .entry(key)
+            .or_insert_with(|| Box::leak(Box::new(desugared)))
+    }))
+}
+
+/// The error reading `v'` before the action assigns it. In Next TLC raises its evaluation
+/// error where the read is reached, as when a conjunct reads `v'` before a later one assigns
+/// it; elsewhere the read is outside what the generator stages
+fn unassigned_prime(cx: &Cx, v: &str) -> String {
+    if cx.when == crate::rt::When::Next && !cx.live && !cx.init {
+        eval_error(format!(
+            "In evaluation, the identifier {v} is either undefined or not an operator."
+        ))
+    } else {
+        format!("{v}' read before it is assigned")
+    }
+}
+
 pub fn lookup<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Bind<'a>> {
     lookup_frame(env, name).map(|f| &f.b)
 }
@@ -532,6 +575,11 @@ pub struct Gen<'a> {
     pub quiet_sets: Cell<bool>,
     /// whether more conjuncts follow the action being enumerated
     pub cont: Cell<bool>,
+    /// the conjuncts that follow the action being enumerated, innermost last, each with its
+    /// scope; None where they are not a conjunction list `\\cdot` can walk again. Held
+    /// without their lifetime, so `Gen` stays covariant in it: an entry is pushed and popped
+    /// around the enumeration that reads it (`act::Gen::with_rest`)
+    pub rest: RefCell<Vec<Option<crate::act::RestErased>>>,
     /// whether a module writes `\\cdot`, so `act::CDOT` is action composition
     pub cdot: bool,
     /// Boolean temps that test one bit of a runtime bitset word: temp -> (word code, bit),
@@ -7687,7 +7735,7 @@ impl<'a> Gen<'a> {
                 .assigns
                 .get(v)
                 .cloned()
-                .ok_or_else(|| format!("{v}' read before it is assigned"));
+                .ok_or_else(|| unassigned_prime(cx, v));
         }
         if cx.init {
             return cx
@@ -8359,7 +8407,12 @@ impl<'a> Gen<'a> {
     /// Whether `e` reads no primed variable and has no UNCHANGED, so every branch TLC
     /// forks it into yields the same successor; unknown names count as primeless
     pub fn is_primeless(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        !self.reaches(e, env, &|a| matches!(a, Ast::Prime(_) | Ast::Unchanged(_)))
+        !self.reaches(e, env, &|a| {
+            matches!(
+                a,
+                Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal("<<>>_", _)
+            )
+        })
     }
 
     /// Whether `e` has no `\/`, quantifier or `=>`, so TLC's successor walk evaluates it as
@@ -9444,6 +9497,12 @@ impl<'a> Gen<'a> {
                 }
                 _ => {
                     let g = graph(s).ok_or("Tail of a non-sequence")?;
+                    // Init is constant, so Tail(<<>>) there is reached, and TLC reports it
+                    if g.is_empty() && cx.init {
+                        return Err(eval_error(
+                            "Attempted to apply Tail to the empty sequence".into(),
+                        ));
+                    }
                     // Tail(<<>>), or Tail of a function whose domain is not 1..n, is TLC's
                     // error where it is reached, so an unreached branch holding one still checks
                     if g.is_empty() || seq_graph(s).is_none() {
@@ -11693,7 +11752,7 @@ impl<'a> Gen<'a> {
                     cx.assigns
                         .get(v)
                         .cloned()
-                        .ok_or_else(|| format!("{v}' read before it is assigned"))?
+                        .ok_or_else(|| unassigned_prime(cx, v))?
                 }
                 _ if cx.init => return Err(format!("prime of {x:?} in Init")),
                 // e' for an expression: e with every variable read primed
@@ -11720,7 +11779,7 @@ impl<'a> Gen<'a> {
                         .assigns
                         .get(&v)
                         .cloned()
-                        .ok_or_else(|| format!("{v}' read before it is assigned"))?;
+                        .ok_or_else(|| unassigned_prime(cx, &v))?;
                     let old = self.read_old(cx, &v)?;
                     let same = self.eq(cx, &new, &old)?;
                     acc = self.and(cx, acc, same)?;
@@ -12227,6 +12286,10 @@ impl<'a> Gen<'a> {
             }
             Ast::Lambda(..) => return Err("LAMBDA as a value".into()),
             Ast::Temporal("ENABLED", xs) if xs.len() == 1 => self.enabled(cx, env, &xs[0])?,
+            // `[A]_v` and `<<A>>_v` as actions, outside a temporal formula
+            Ast::BoxAction(..) | Ast::Temporal("<<>>_", _) if let Some(d) = action_sugar(e) => {
+                return self.ev(cx, env, d);
+            }
             Ast::BoxAction(..) | Ast::Temporal(..) => {
                 return Err(format!(
                     "temporal formula outside SPECIFICATION: {:.200}",
@@ -12491,7 +12554,7 @@ impl<'a> Gen<'a> {
             enabled_at: frames_made(),
             ..Default::default()
         };
-        let brs = self.enumerate(a, env, base)?;
+        let brs = self.isolated(|| self.enumerate(a, env, base))?;
         let mut seen: std::collections::HashSet<String> = cx.stmts.iter().cloned().collect();
         // TLC searches A only where the IF and CASE conditions around the ENABLED hold
         let mut reach = V::C(CV::Bool(true));
@@ -12527,6 +12590,91 @@ impl<'a> Gen<'a> {
                 continue;
             }
             acc = self.or(cx, acc, g)?;
+            if matches!(acc, V::C(CV::Bool(true))) {
+                break;
+            }
+        }
+        Ok(acc)
+    }
+
+    /// `A \\cdot B` on a step whose successor `cx` assigns every variable, as TLC evaluates it
+    /// (Tool.java eval, OPCODE_cdot): A from the current state into a state with nothing
+    /// assigned, then B as a Boolean from each of those states to the successor, until one
+    /// holds. Anywhere else the composition is outside an action
+    fn ev_cdot(&self, cx: &mut Cx, env: &Env<'a>, a: &'a Ast, b: &'a Ast) -> R<V> {
+        if cx.primed
+            || cx.init
+            || cx.over.is_some()
+            || !self.vars.iter().all(|v| cx.assigns.contains_key(v))
+        {
+            return Err("\\cdot outside an action".into());
+        }
+        let base = Cx {
+            stmts: Vec::new(),
+            src: cx.src,
+            cache: cx.cache.clone(),
+            memo: cx
+                .memo
+                .iter()
+                .filter(|(_, m)| !m.used_prime)
+                .map(|(k, m)| (k.clone(), m.clone()))
+                .collect(),
+            conds: cx.conds.clone(),
+            no_family: true,
+            witness: true,
+            when: cx.when,
+            level: cx.level,
+            ..Default::default()
+        };
+        let brs = self.isolated(|| self.enumerate(a, env, base))?;
+        let mut seen: HashSet<String> = cx.stmts.iter().cloned().collect();
+        let mut reach = V::C(CV::Bool(true));
+        for c in cx.conds.clone() {
+            reach = self.and(cx, reach, V::B(format!("({c})")))?;
+        }
+        let mut acc = V::C(CV::Bool(false));
+        for br in brs {
+            if br.ghost {
+                return Err("\\cdot inside the first action of \\cdot".into());
+            }
+            for st in &br.stmts {
+                if seen.insert(st.clone()) {
+                    cx.stmts.push(st.clone());
+                }
+            }
+            let mut g = V::C(CV::Bool(true));
+            for c in br.pre.iter().chain(&br.post) {
+                g = self.and(cx, g, V::B(c.clone()))?;
+            }
+            let open = self.not(cx, acc.clone())?;
+            let open = self.and(cx, reach.clone(), open)?;
+            for (c, k) in self.witness_checks(cx, &br, &g, &open)? {
+                self.push_check(cx, c, k);
+            }
+            if br.dead || br.failed.is_some() {
+                continue;
+            }
+            let at = self.and(cx, g, open)?;
+            let held = match &at {
+                V::C(CV::Bool(false)) => continue,
+                V::C(CV::Bool(true)) => None,
+                v => Some(bv(v)?),
+            };
+            // B reads the state A built as its unprimed variables, and nothing staged over
+            // the current state
+            let over = cx.over.replace(Rc::new(br.assigns.clone()));
+            let src = cx.src.take();
+            let memo = std::mem::take(&mut cx.memo);
+            let r = match &held {
+                Some(cs) => Self::under(cx, cs, true, |cx| self.ev(cx, env, b)),
+                None => self.ev(cx, env, b),
+            };
+            cx.over = over;
+            cx.src = src;
+            cx.memo = memo;
+            let v = r?;
+            let v = self.and(cx, at, v)?;
+            acc = self.or(cx, acc, v)?;
             if matches!(acc, V::C(CV::Bool(true))) {
                 break;
             }
@@ -13092,7 +13240,7 @@ impl<'a> Gen<'a> {
                 kv.sort_by(|a, b| a.0.cmp(&b.0));
                 Ok(norm(V::Fun(kv)))
             }
-            op if op == crate::act::CDOT && self.cdot => Err("\\cdot outside an action".into()),
+            op if op == crate::act::CDOT && self.cdot => self.ev_cdot(cx, env, a, b),
             _ => Err(format!("unsupported operator {op}")),
         }
     }

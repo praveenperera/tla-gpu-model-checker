@@ -1492,6 +1492,174 @@ fn subexpression_selectors_match_tlc() {
     assert_eq!(xs, ["0", "2", "4"], "{v}");
 }
 
+/// What TLC 2026.12.01 (faafd17, one worker, `-Dtlc2.tool.impl.Tool.cdot=true`) gives for a
+/// SPECIFICATION it splits without a top-level `[][Next]_v`, an action-level PROPERTY, a
+/// `\cdot` followed by more conjuncts, a primed variable read before Next assigns it, an
+/// ALIAS and a CONSTRAINT reading `TLCGet("level")`, and `Tail(<<>>)` in Init, on both CPU
+/// backends
+#[test]
+fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
+    /// What TLC reported: its exit code, and its counts on a pass
+    struct Case {
+        spec: &'static str,
+        cfg: &'static str,
+        code: i32,
+        counts: Option<(u64, u64, u64)>,
+        message: Option<&'static str>,
+    }
+    let case = |spec, cfg, code, counts, message| Case {
+        spec,
+        cfg,
+        code,
+        counts,
+        message,
+    };
+    let cases = [
+        // TLC_STATES_AND_NO_NEXT_ACTION, on the first state it would expand
+        case("SpecParts", "SpecPartsInitOnly", 75, None, None),
+        case("SpecParts", "SpecPartsLetBoxed", 0, Some((2, 3, 2)), None),
+        case(
+            "SpecParts",
+            "SpecPartsFalseConjunct",
+            151,
+            None,
+            Some("The spec is trivially false because Sane is false."),
+        ),
+        case(
+            "SpecParts",
+            "SpecPartsVarSpec",
+            151,
+            None,
+            Some("The operator x, which is a variable, cannot be used as a spec"),
+        ),
+        case(
+            "ActProp",
+            "ActProp",
+            151,
+            None,
+            Some("The formula Grows is an action-level formula"),
+        ),
+        case("CdotRest", "CdotRest", 0, Some((2, 4, 2)), None),
+        case(
+            "PrimeOrder",
+            "PrimeOrderReached",
+            75,
+            None,
+            Some("computing a successor with action Reached"),
+        ),
+        case(
+            "PrimeOrder",
+            "PrimeOrderUnreached",
+            0,
+            Some((1, 2, 1)),
+            None,
+        ),
+        case("AliasLevel", "AliasLevel", 12, None, None),
+        // TLC keeps no state the CONSTRAINT rejects, and finds no behavior failing either
+        // PROPERTY in what it keeps
+        case("LevelLive", "LevelLive", 0, Some((3, 4, 3)), None),
+        case("LevelLive", "LevelLiveViolated", 0, Some((3, 4, 3)), None),
+        case(
+            "InitTailEmpty",
+            "InitTailEmpty",
+            75,
+            None,
+            Some("Attempted to apply Tail to the empty sequence"),
+        ),
+    ];
+    // each check spends most of its time starting up or compiling, so they run side by side
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = cases
+            .iter()
+            .flat_map(|c| ["jit", "rustc"].map(move |b| (c, b)))
+            .map(|(c, backend)| {
+                scope.spawn(move || {
+                    let spec = format!("specs/regress/{}.tla", c.spec);
+                    let cfg = format!("specs/regress/{}.cfg", c.cfg);
+                    let out = run(&[
+                        "check",
+                        &spec,
+                        &cfg,
+                        "--cpu",
+                        "--cpu-backend",
+                        backend,
+                        "--json",
+                    ]);
+                    let v = json(&out);
+                    let mut why = Vec::new();
+                    if out.status.code() != Some(c.code) {
+                        why.push(format!("exit {:?}, TLC {}", out.status.code(), c.code));
+                    }
+                    if let Some(want) = c.counts
+                        && (v["stats"].is_null() || counts(&v) != want)
+                    {
+                        why.push(format!("counts {}, TLC {want:?}", v["stats"]));
+                    }
+                    if let Some(m) = c.message
+                        && !v["error"]["message"]
+                            .as_str()
+                            .unwrap_or_default()
+                            .contains(m)
+                    {
+                        why.push(format!("message {}, TLC {m}", v["error"]["message"]));
+                    }
+                    if c.cfg == "AliasLevel" {
+                        // TLC prints each state's level, 1 to 4, through the ALIAS
+                        let levels: Vec<Value> = v["trace"]
+                            .as_array()
+                            .map(|t| t.iter().map(|s| s["vars"]["level"].clone()).collect())
+                            .unwrap_or_default();
+                        if levels != [1, 2, 3, 4].map(Value::from) {
+                            why.push(format!("ALIAS levels {levels:?}, TLC 1 to 4"));
+                        }
+                    }
+                    (!why.is_empty())
+                        .then(|| format!("{} {backend}: {}: {v}", c.cfg, why.join("; ")))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|r| r.join().expect("a check"))
+            .collect()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// A print in Next is refused with liveness PROPERTIES whose fairness evaluates Next again,
+/// where TLC's liveness checker prints once more for each evaluation
+#[test]
+fn printt_with_fairness_is_refused() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        dir.path().join("PrintLive.tla"),
+        "---- MODULE PrintLive ----\nEXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ PrintT(x) /\\ x' = x + 1\nSpec == Init /\\ [][Next]_x /\\ WF_x(Next)\nDone == <>(x = 2)\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("PrintLive.cfg"),
+        "SPECIFICATION Spec\nPROPERTY Done\n",
+    )
+    .expect("write the cfg");
+    let spec = dir.path().join("PrintLive.tla");
+    let cfg = dir.path().join("PrintLive.cfg");
+    let out = run(&[
+        "check",
+        spec.to_str().unwrap(),
+        cfg.to_str().unwrap(),
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    let v = json(&out);
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("PrintT with liveness PROPERTIES is not supported"),
+        "{v}"
+    );
+}
+
 /// The VIEW fails on Init's second state (ViewEvalErrorInit), or on its first, so that no
 /// initial state is kept (ViewEvalErrorNat): TLC's exit 75, named for the view rather than for
 /// a successor's encoding, which wider ints cannot fix
