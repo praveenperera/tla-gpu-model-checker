@@ -464,26 +464,6 @@ fn lookup_frame<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Frame<'a>> {
     None
 }
 
-/// Standard-module operators, which are not loaded from source, plus CommunityModules
-/// folds, whose definitions recurse through CHOOSE
-const BUILTIN_OPS: &[&str] = &[
-    "Len",
-    "Head",
-    "Tail",
-    "Append",
-    "Seq",
-    "SubSeq",
-    "Cardinality",
-    "IsFiniteSet",
-    "FoldFunctionOnSet",
-    "FoldSet",
-    "Range",
-    "Print",
-    "PrintT",
-    "Assert",
-    "SelectSeq",
-];
-
 /// The prefix of a name that calls the evaluator's own operator, which no definition, operator
 /// parameter or cfg substitution replaces: a named instance's `I!Len` of a standard module is
 /// `!standard!Len` applied to its parameters. No TLA+ name starts with `!`
@@ -495,6 +475,9 @@ pub struct Gen<'a> {
     /// implements itself (`bundled::NATIVE`); any other definition of such a name is staged
     /// as written
     pub natives: HashSet<&'static str>,
+    /// The operators of `bundled::BUILTIN` the evaluator computes itself, those whose
+    /// definition in scope is their standard or CommunityModules module's own
+    pub evaluated: HashSet<&'static str>,
     pub vars: Vec<String>,
     pub consts: HashMap<String, CV>,
     pub subst: HashMap<String, String>,
@@ -8665,7 +8648,7 @@ impl<'a> Gen<'a> {
     fn builtin(&self, n: &str) -> bool {
         match n {
             _ if self.natives.contains(n) => true,
-            _ => BUILTIN_OPS.contains(&n),
+            _ => self.evaluated.contains(n),
         }
     }
 

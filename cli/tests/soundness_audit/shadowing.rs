@@ -62,7 +62,7 @@ fn modified(module: &str, from: &str, to: &str) -> String {
 }
 
 /// A modified local Naturals or Sequences is loaded by TLC, but the generator would evaluate
-/// the built-in module natively in its place: TLC 2.19 still binds its Java `+` and `Len` by
+/// the built-in module natively in its place: TLC still binds its Java `+` and `Len` by
 /// module name, yet fails on the copy's `ASSUME FALSE` (exit 10) where the built-in Naturals
 /// passes
 #[test]
@@ -107,9 +107,11 @@ fn modified_local_standard_modules_are_refused() {
     }
 }
 
-/// A local proof module's ASSUME, or an operator it defines that the generator reads as the
-/// standard one, would be skipped with the module: TLC 2.19 fails on the ASSUME (exit 10),
-/// and with TLAPS's `a + b == 0` finds 1 distinct state where the built-in `+` counts on
+/// A local proof module's ASSUME, an operator it defines that the generator evaluates itself,
+/// or a print TLC makes at startup would be skipped with the module: TLC fails on the ASSUME
+/// (exit 10), with TLAPS's `a + b == 0` finds 1 distinct state where the built-in `+` counts
+/// on, with its `Range(s) == {0}` finds `Range(<<1>>) # {0}` FALSE (exit 151), and prints
+/// "hi" for its uncalled `Hello == PrintT("hi")`
 #[test]
 fn local_proof_modules_with_assumptions_or_standard_operators_are_refused() {
     let cases = [
@@ -122,6 +124,16 @@ fn local_proof_modules_with_assumptions_or_standard_operators_are_refused() {
             "---- MODULE TLAPS ----\na + b == 0\n====\n",
             "---- MODULE Counter ----\nEXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == TRUE\n====\n",
             "local proof module TLAPS defines operator +, which the generator only evaluates as a standard operator",
+        ),
+        (
+            "---- MODULE TLAPS ----\nRange(s) == {0}\n====\n",
+            "---- MODULE Counter ----\nEXTENDS Naturals, TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Range(<<1>>) # {0}\n====\n",
+            "local proof module TLAPS defines Range, which shadows an operator the generator evaluates itself",
+        ),
+        (
+            "---- MODULE TLAPS ----\nEXTENDS TLC\nHello == PrintT(\"hi\")\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS EXTENDS TLC, and TLC evaluates its definitions at startup",
         ),
     ];
     for backend in BACKENDS {
@@ -156,6 +168,31 @@ fn unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules() {
             assert_eq!(code, Some(0), "{module} on {backend}: {v}");
             assert_eq!(v["result"], base["result"], "{module} on {backend}: {v}");
             assert_eq!(counts(&v), counts(&base), "{module} on {backend}: {v}");
+        }
+    }
+}
+
+/// A spec's own definition named after an operator the evaluator computes, which no module it
+/// extends defines, is the one TLC evaluates: `Range(s) == {0}` makes the invariant FALSE
+/// once x = 1, and `Len(s) == s[1] + 1` is 2 there, each violated with trace x = 0, 1, where
+/// the evaluator's own Range and Len once passed
+#[test]
+fn a_spec_s_own_definition_of_a_native_name_is_evaluated() {
+    let range = "---- MODULE Counter ----\nEXTENDS Naturals\nVARIABLE x\nRange(s) == {0}\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == Range(<<x + 1>>) = {0} => x < 1\n====\n";
+    let len = "---- MODULE Counter ----\nEXTENDS Naturals\nVARIABLE x\nLen(s) == s[1] + 1\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == Len(<<x>>) # 2\n====\n";
+    for backend in BACKENDS {
+        for tla in [range, len] {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let (code, v) = check(dir.path(), tla, backend);
+            assert_eq!(code, Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+            let xs: Vec<i64> = v["trace"]
+                .as_array()
+                .expect("a trace")
+                .iter()
+                .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                .collect();
+            assert_eq!(xs, [0, 1], "{backend}: {v}");
         }
     }
 }

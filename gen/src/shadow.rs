@@ -9,7 +9,7 @@ use std::rc::Rc;
 use warpspec_syntax::SourceFile;
 use warpspec_syntax::ast::{DefKind, Unit};
 
-use crate::{STANDARD, STANDARD_OPS};
+use crate::{STANDARD, STANDARD_OPS, bundled};
 
 /// The modules of `STANDARD` that hold TLAPS theorems and proofs, which no model evaluates;
 /// every other one is a standard module whose operators are evaluated natively
@@ -32,8 +32,9 @@ pub enum Loaded {
     /// unmodified copy on disk, which the generator stands in for
     BuiltIn,
     /// A local proof module whose text differs from the built-in one but holds only
-    /// theorems, proofs and definitions that no standard operator's name or symbol shadows,
-    /// none of which TLC evaluates unless the spec calls them
+    /// theorems, proofs and definitions of names the evaluator computes no operator for, so a
+    /// call of one is refused as unknown, and reaches no TLC module, so what TLC evaluates of
+    /// them at startup prints nothing
     Theorems,
     /// A local copy holding something TLC evaluates that the generator would ignore
     Ignored(Ignored),
@@ -60,7 +61,11 @@ enum Why {
     Declares(Rc<str>),
     /// a proof module's EXTENDS of a module outside `STANDARD`, which is skipped with it
     Extends(Rc<str>),
-    /// a proof module's definition of an operator in `STANDARD_OPS`
+    /// a proof module's EXTENDS of TLC, whose Print and PrintT TLC calls at startup in every
+    /// definition without parameters, which the generator skips
+    Prints,
+    /// a proof module's definition of an operator the evaluator computes itself, which the
+    /// spec's calls would reach in place of the skipped definition
     Shadows(Rc<str>),
     /// a proof module's definition of an operator symbol, which the generator only reads as
     /// a standard operator
@@ -115,6 +120,11 @@ fn skipped_proof(file: &SourceFile) -> Option<Why> {
     {
         return Some(Why::Extends(m.name.clone()));
     }
+    // a proof module reaches no other module that prints: an INSTANCE is refused below, and
+    // each module it extends is built in or a local copy checked as this one is
+    if module.extends.iter().any(|m| &*m.name == "TLC") {
+        return Some(Why::Prints);
+    }
     // `instantiated` also holds the instances in LET and in proofs
     if !module.instantiated.is_empty() {
         return Some(Why::Instance);
@@ -134,7 +144,7 @@ fn skipped_proof(file: &SourceFile) -> Option<Why> {
 
 /// Why a proof module may not define `name`, if it may not
 fn defines(name: &Rc<str>) -> Option<Why> {
-    if STANDARD_OPS.contains(&&**name) {
+    if STANDARD_OPS.contains(&&**name) || bundled::evaluated_natively(name) {
         Some(Why::Shadows(name.clone()))
     } else if !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') {
         Some(Why::Symbol(name.clone()))
@@ -171,9 +181,13 @@ impl fmt::Display for Ignored {
                 f,
                 "local proof module {m} EXTENDS {x}, which the generator skips"
             ),
+            Why::Prints => write!(
+                f,
+                "local proof module {m} EXTENDS TLC, and TLC evaluates its definitions at startup, printing what they print, while the generator skips them"
+            ),
             Why::Shadows(x) => write!(
                 f,
-                "local proof module {m} defines {x}, which shadows a standard operator"
+                "local proof module {m} defines {x}, which shadows an operator the generator evaluates itself"
             ),
             Why::Symbol(x) => write!(
                 f,

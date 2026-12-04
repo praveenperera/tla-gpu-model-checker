@@ -2515,6 +2515,7 @@ fn new_gen<'a>(
         .chain(scoped_values.iter().map(|s| s.module.as_str()))
         .collect();
     let natives = bundled::natives(modules, &uses.builtin_text, &substituted, &scoped);
+    let evaluated = bundled::builtins(modules);
     // each final definition's fresh variables; a name two modules share is refused above
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = modules
         .iter()
@@ -2532,6 +2533,7 @@ fn new_gen<'a>(
     Gen {
         defs,
         natives,
+        evaluated,
         vars,
         consts: cfg
             .constants
@@ -6037,7 +6039,19 @@ mod tests {
                 "TLAPS",
                 "Len(s) == 999",
                 tlaps,
-                "local proof module TLAPS defines Len, which shadows a standard operator",
+                "local proof module TLAPS defines Len, which shadows an operator the generator evaluates itself",
+            ),
+            (
+                "TLAPS",
+                "Range(s) == {0}",
+                "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Range(<<1>>) # {0}",
+                "local proof module TLAPS defines Range, which shadows an operator the generator evaluates itself",
+            ),
+            (
+                "TLAPS",
+                "EXTENDS TLC\nHello == PrintT(\"hi\")",
+                tlaps,
+                "local proof module TLAPS EXTENDS TLC, and TLC evaluates its definitions at startup",
             ),
             (
                 "TLAPS",
