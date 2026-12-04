@@ -305,13 +305,51 @@ fn checking(cmd: &str, args: &[&str]) -> Output {
         .expect("run warpspec")
 }
 
-/// TLC's output without the line that times the run
+/// TLC's output without what depends on the clock: the line that times the run, and every
+/// timestamp, such as `Starting... (2026-12-04 03:26:40)`, which two runs may print a second
+/// apart
 fn untimed(o: &Output) -> String {
     stdout(o)
         .lines()
         .filter(|l| !l.starts_with("Finished in "))
-        .map(|l| format!("{l}\n"))
+        .map(|l| format!("{}\n", mask_timestamps(l)))
         .collect()
+}
+
+/// `line` with each `YYYY-MM-DD HH:MM:SS` replaced by `<time>`
+fn mask_timestamps(line: &str) -> String {
+    const SHAPE: &[u8] = b"dddd-dd-dd dd:dd:dd";
+    let fits = |b: &[u8]| {
+        b.len() >= SHAPE.len()
+            && SHAPE.iter().zip(b).all(|(&want, &got)| match want {
+                b'd' => got.is_ascii_digit(),
+                _ => got == want,
+            })
+    };
+    let bytes = line.as_bytes();
+    let (mut out, mut at) = (String::new(), 0);
+    let mut i = 0;
+    while i < bytes.len() {
+        if fits(&bytes[i..]) {
+            out.push_str(&line[at..i]);
+            out.push_str("<time>");
+            i += SHAPE.len();
+            at = i;
+        } else {
+            i += 1;
+        }
+    }
+    out.push_str(&line[at..]);
+    out
+}
+
+#[test]
+fn masks_timestamps() {
+    assert_eq!(
+        mask_timestamps("Starting... (2026-12-04 03:26:40) at 2026-12-04 03:26:41."),
+        "Starting... (<time>) at <time>."
+    );
+    assert_eq!(mask_timestamps("4 states generated"), "4 states generated");
 }
 
 #[test]
