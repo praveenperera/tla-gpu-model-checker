@@ -49,6 +49,40 @@ pub struct GenFlags {
     /// TLC's `-postCondition Mod!Op`s: the root module extends each Mod, and each Op is
     /// evaluated once the check is done, before the cfg's checks
     pub postconditions: Vec<crate::postcondition::Operator>,
+    /// The run's seed (`--seed`), as the bits of TLC's Java long: what the constants draw
+    /// from and `TLCGet("config").seed` reports, as generated, searched and evaluated after
+    /// the run alike; `check` sets it from the simulation's seed or the search's `-seed`
+    pub seed: u64,
+    /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports
+    pub fp: FpIndex,
+}
+
+/// TLC's `-fp N`: which of its 131 irreducible polynomials fingerprints the states, 0 unless
+/// given, where TLC picks one at random; warpspec's own fingerprints do not depend on it
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct FpIndex(u8);
+
+impl FpIndex {
+    /// The largest index TLC takes
+    pub const MAX: u8 = 130;
+
+    /// Index `n`, when TLC takes it
+    pub fn new(n: i64) -> Option<Self> {
+        u8::try_from(n).ok().filter(|n| *n <= Self::MAX).map(Self)
+    }
+
+    pub fn get(self) -> u8 {
+        self.0
+    }
+}
+
+/// The run's settings `TLCGet("config")` reports, which every generator run over the spec
+/// is given so that each evaluates as the others did
+fn run_settings(cmd: &mut Command, flags: &GenFlags) {
+    cmd.arg("--seed")
+        .arg(flags.seed.to_string())
+        .arg("--fp")
+        .arg(flags.fp.get().to_string());
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -381,6 +415,7 @@ fn run(
     if flags.all_init {
         cmd.arg("--all-init");
     }
+    run_settings(&mut cmd, flags);
     let record = match effects {
         EffectMode::Perform => None,
         EffectMode::Record(r) => {
@@ -578,6 +613,7 @@ impl AfterCheck {
         if self.flags.ints == Ints::Tlc {
             cmd.arg("--tlc-ints");
         }
+        run_settings(&mut cmd, &self.flags);
         java_io_args(&mut cmd);
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
@@ -724,8 +760,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {} {:?}",
-            flags.ints, flags.skip_liveness, flags.all_init, flags.postconditions
+            "{:?} {} {} {:?} {} {}",
+            flags.ints,
+            flags.skip_liveness,
+            flags.all_init,
+            flags.postconditions,
+            flags.seed,
+            flags.fp.get()
         )
         .as_bytes(),
     );

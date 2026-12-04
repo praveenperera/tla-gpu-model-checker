@@ -27,6 +27,9 @@ use std::path::{Path, PathBuf};
 pub struct Config {
     /// The seed `RandomElement` draws from, which `TLCGet("config").seed` reports
     pub seed: u64,
+    /// The polynomial TLC fingerprints states with, which `TLCGet("config").fingerprint`
+    /// reports
+    pub fingerprint: i64,
     /// The cfg's CHECK_DEADLOCK
     pub deadlock: bool,
     /// The directory relative file names are resolved against, TLC's working directory
@@ -65,6 +68,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             seed: 0,
+            fingerprint: crate::fp64::POLYS[0],
             deadlock: true,
             io_dir: PathBuf::from("."),
             replay: None,
@@ -618,6 +622,11 @@ impl Builtins {
             .collect()
     }
 
+    /// The named register `k` as the ASSUMEs left it, if they set it
+    pub fn named_register(&self, k: &str) -> Option<CV> {
+        self.registers.borrow().get(&CV::Str(k.into())).cloned()
+    }
+
     /// Whether an ASSUME encloses the current evaluation, which TLC evaluates with constant
     /// control
     pub fn in_assume(&self) -> bool {
@@ -851,6 +860,20 @@ impl Builtins {
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
             )),
         }
+    }
+
+    /// TLC's `-dumpTrace`, a POSTCONDITION of its own: writes `text` to `path`, creating the
+    /// directories it names, and prints that it wrote the file it names `shown`
+    pub fn dump_trace(&self, path: &str, shown: &str, text: &str) -> R<()> {
+        let name = format!("-dumpTrace {shown}");
+        self.enter(FrameKind::Postcondition, &name);
+        let written = self.write_file(path, text.as_bytes(), false, true, "-dumpTrace");
+        if written.is_ok() {
+            let line = CV::Str(format!("CounterExample written: {shown}"));
+            self.print(self.tlc_string(&line), "-dumpTrace");
+        }
+        self.leave(true, &name)?;
+        written
     }
 
     /// `PrintT(v)`, TRUE
@@ -1289,11 +1312,18 @@ impl Builtins {
             ("mode".into(), CV::Str(mode.into())),
             ("deadlock".into(), CV::Bool(self.config.deadlock)),
             ("worker".into(), CV::Int(1)),
-            ("seed".into(), CV::Str(self.config.seed.to_string())),
+            // TLC reports its seed and polynomial as the Java longs they are
+            (
+                "seed".into(),
+                CV::Str((self.config.seed as i64).to_string()),
+            ),
             ("install".into(), CV::Str(String::new())),
         ];
         if mode != "simulate" {
-            f.push(("fingerprint".into(), CV::Str("0".into())));
+            f.push((
+                "fingerprint".into(),
+                CV::Str(self.config.fingerprint.to_string()),
+            ));
         }
         for (k, v) in &self.config.run {
             match f.iter_mut().find(|(n, _)| n == k) {

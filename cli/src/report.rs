@@ -485,7 +485,7 @@ impl Report {
                     println!("hint: {h}");
                 }
             }
-            Verdict::Violations { found, stats } => {
+            Verdict::Violations { found, stats, .. } => {
                 for f in found.all() {
                     match &f.trace_text {
                         Some(t) => println!("{t}\n"),

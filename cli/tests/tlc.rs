@@ -1521,7 +1521,7 @@ fn postconditions_read_what_tlc_reads() {
         (
             "PostArgDefs!UsesArg",
             1,
-            Some("the postcondition UsesArg reads its parameters"),
+            Some("the postcondition UsesArg reads its parameter, which TLC evaluates unbound"),
         ),
     ] {
         let (got, text) = post(op);
@@ -1608,6 +1608,275 @@ fn dumps_follow_the_postconditions_before_them() {
         let text = stdout(&out);
         assert_eq!(out.status.code(), Some(12), "{args:?}: {text}");
         assert_eq!([json.exists(), tla.exists()], written, "{args:?}: {text}");
+    }
+}
+
+/// The CPU backends the regressions against TLC run on
+const BACKENDS: [&str; 2] = ["jit", "rustc"];
+
+/// `warpspec tlc` with `args` on the CPU backend `backend`, run in `dir`
+fn tlc_on(backend: &str, dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("tlc")
+        .args(args)
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .current_dir(dir)
+        .output()
+        .expect("run warpspec tlc")
+}
+
+/// A working directory holding copies of the specs' `files`
+fn workdir(files: &[&str]) -> tempfile::TempDir {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    for f in files {
+        std::fs::copy(repo().join(DIR).join(f), work.path().join(f)).expect("copy the spec");
+    }
+    work
+}
+
+/// TLC computes a constant definition once, at startup, so a `_POSSIBLE` predicate or a
+/// POSTCONDITION reads the file it read then, before an ASSUME wrote it (TLC 2026.11.28)
+#[test]
+fn checks_after_the_run_read_the_startup_values() {
+    for backend in BACKENDS {
+        let work = workdir(&[
+            "PossibleSnapshot.tla",
+            "PossibleSnapshot.cfg",
+            "PostSnapshot.tla",
+            "PostSnapshot.cfg",
+            "SnapshotOps.tla",
+        ]);
+        let value = work.path().join("value.json");
+        std::fs::write(&value, "[false]\n").expect("write the startup value");
+        let out = tlc_on(backend, work.path(), &["-workers", "1", "PossibleSnapshot"]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 25 of module PossibleSnapshot was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        // the ASSUME wrote the file all the same
+        assert_eq!(
+            std::fs::read_to_string(&value).expect("the written value"),
+            "[true]"
+        );
+
+        std::fs::write(&value, "[false]\n").expect("write the startup value");
+        let args = ["-workers", "1", "-postCondition", "SnapshotOps!P"];
+        let out = tlc_on(
+            backend,
+            work.path(),
+            &[&args[..], &["PostSnapshot"]].concat(),
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Postcondition P at line 4, col 6 to line 4, col 43 of module SnapshotOps is false.\n"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// `TLCGet("config")` reports the run's `-seed` and `-fp` alike as the model is generated,
+/// searched and checked after the run, as TLC does (TLC 2026.11.28)
+#[test]
+fn the_config_record_is_the_runs() {
+    let spec = |s: &str| format!("{DIR}/{s}");
+    for backend in BACKENDS {
+        let run = |args: &[&str]| {
+            let out = tlc_on(backend, &repo(), &[&["-workers", "1"][..], args].concat());
+            (out.status.code(), stdout(&out))
+        };
+        // Init reads the seed, so x = 1 and P is never witnessed
+        let (code, text) = run(&["-seed", "42", &spec("SearchSeed")]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 6, col 6 to line 6, col 10 of module SearchSeed was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        // -fp 1's polynomial is no "0"
+        let (code, text) = run(&["-fp", "1", &spec("Fingerprint")]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 6, col 6 to line 6, col 48 of module Fingerprint was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        for (fp, poly) in [
+            ("1", "-2699332217222594175"),
+            ("130", "-7929249073132661339"),
+        ] {
+            let args = ["-fp", fp, "-config", "FingerprintShow.cfg"];
+            let (code, text) = run(&[&args[..], &[spec("Fingerprint").as_str()]].concat());
+            assert_eq!(code, Some(0), "{backend} -fp {fp}: {text}");
+            assert!(
+                text.contains(&format!("\"{poly}\"\n")),
+                "{backend} -fp {fp}: {text}"
+            );
+        }
+    }
+}
+
+/// The POSTCONDITIONs' replay of the ASSUMEs reads the processes they ran with the run's
+/// seed, which the generation that ran them had too (TLC 2026.11.28)
+#[cfg(unix)]
+#[test]
+fn the_assumes_replay_reads_the_runs_seed() {
+    for backend in BACKENDS {
+        let work = workdir(&["SeedReplayExec.tla", "SeedReplayExec.cfg"]);
+        let out = tlc_on(
+            backend,
+            work.path(),
+            &["-workers", "1", "-seed", "42", "SeedReplayExec"],
+        );
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert!(text.contains("(\"s:run\" :> <<0>>)\n"), "{backend}: {text}");
+    }
+}
+
+/// TLC's -continue searches past a violated invariant to the end, where a false
+/// POSTCONDITION exits 10 (TLC 2026.11.28)
+#[test]
+fn continue_exits_as_its_postconditions() {
+    for backend in BACKENDS {
+        let args = [
+            "-workers",
+            "1",
+            "-continue",
+            "-postCondition",
+            "ContinueOps!Fail",
+            "cli/tests/specs/tlc/ContinuePost",
+        ];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("x = 1\n\nError: Postcondition Fail at line 2, col 9 to line 2, col 13 of module ContinueOps is false.\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("Invariant Inv is violated."),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("No error has been found"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC counts `_POSSIBLE` from what an ASSUME left in its register, summing a worker's
+/// value only while it is a function, which warpspec's values cannot tell from a record;
+/// TLC exits 10 here, and warpspec refuses rather than guess
+#[test]
+fn possible_refuses_a_register_an_assume_set() {
+    for backend in BACKENDS {
+        let args = ["-workers", "1", "cli/tests/specs/tlc/ReservedCounts"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("_POSSIBLE P: an ASSUME sets _POSSIBLE's register \"s:_possible\""),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC writes a -dumpTrace file as a POSTCONDITION of its own, so one after it reads the
+/// file and its line comes between theirs (TLC 2026.11.28)
+#[test]
+fn dumps_are_written_among_the_postconditions() {
+    for backend in BACKENDS {
+        let work = workdir(&["DumpRead.tla", "DumpRead.cfg", "DumpOps.tla"]);
+        let args = [
+            "-workers",
+            "1",
+            "-postCondition",
+            "DumpOps!Pre",
+            "-dumpTrace",
+            "json",
+            "trace.json",
+            "-postCondition",
+            "DumpOps!ReadDump",
+            "-postCondition",
+            "DumpOps!Post",
+            "DumpRead",
+        ];
+        let out = tlc_on(backend, work.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("x = 1\n\n\"BEFORE TRACE\"\n\"CounterExample written: trace.json\"\n<<\"x\">>\n\"AFTER TRACE\"\n"),
+            "{backend}: {text}"
+        );
+        assert_eq!(
+            text.matches("CounterExample written").count(),
+            1,
+            "{backend}: {text}"
+        );
+        assert!(work.path().join("trace.json").is_file(), "{backend}");
+    }
+}
+
+/// After a breadth-first search whose liveness check failed, the POSTCONDITIONs read the
+/// finished search's counts (TLC 2026.11.28)
+#[test]
+fn postconditions_read_the_counts_after_a_liveness_violation() {
+    for backend in BACKENDS {
+        let args = ["-workers", "1", "cli/tests/specs/tlc/PostLiveStats"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(13), "{backend}: {text}");
+        let after = text.split_once("Back to state").map(|(_, t)| t);
+        assert!(
+            after.is_some_and(|t| t.contains("\n\n3\n2\n")),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// `-view` prints a record built through an operator with parameters in the order the
+/// operator builds it (TLC 2026.11.28); the JIT does not check a VIEW
+#[test]
+fn view_prints_through_operators_with_parameters() {
+    let args = ["-workers", "1", "-view", "cli/tests/specs/tlc/ParamView"];
+    let out = tlc_on("rustc", &repo(), &args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    for line in [
+        "1: <Initial predicate>\n[z |-> 0, a |-> 1]\n",
+        ">\n[z |-> 1, a |-> 1]\n",
+        ">\n[z |-> 2, a |-> 1]\n",
+    ] {
+        assert!(text.contains(line), "{line}: {text}");
+    }
+    let out = tlc_on("jit", &repo(), &args);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("the cfg's VIEW V is checked by the rustc CPU runner and cuda-oxide only"),
+        "{text}"
+    );
+}
+
+/// TLC evaluates a -postCondition operator with its parameters unbound, which fails only
+/// where it reads one (TLC 2026.11.28)
+#[test]
+fn postcondition_parameters_fail_only_when_read() {
+    for backend in BACKENDS {
+        let args = [
+            "-workers",
+            "1",
+            "-postCondition",
+            "ArgOps!P",
+            "cli/tests/specs/tlc/ArgUnused",
+        ];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
     }
 }
 

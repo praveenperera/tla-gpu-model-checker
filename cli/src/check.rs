@@ -132,8 +132,9 @@ pub struct CheckOptions {
     pub simulate: Option<Simulate>,
     /// `--replay N`: walk behavior N of the simulation alone, on the CPU
     pub replay: Option<u64>,
-    /// TLC's `-seed` given to a search, which draws nothing from it but whose
-    /// `TLCGet("config").seed` the POSTCONDITIONs and `_POSSIBLE` predicates read
+    /// TLC's `-seed` given to a search, which draws nothing from it but which
+    /// `TLCGet("config").seed` reports; the generator's seed (`GenFlags::seed`) is it, or the
+    /// simulation's
     pub seed: Option<u64>,
     pub threads: Threads,
     pub slots: Option<u64>,
@@ -306,6 +307,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
     let mut after = None;
     let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
     let mut trace_output = opts.trace_output.clone();
+    // the counterexample files not yet written, which TLC writes among the command line's
+    // POSTCONDITIONs
+    let mut pending = None;
     if let Some(check) = after {
         // every backend's trace is in the draft by now, so one pass explains them all, over the
         // states' own variables, before the ALIAS rewrites them
@@ -327,6 +331,8 @@ pub fn run(mut opts: CheckOptions) -> Report {
             let diffed = crate::alias::apply_view(&check, diff, &mut draft, &mut verdict);
             trace_output.diff &= !diffed;
         }
+        // the dumps hold the states as they print, through the ALIAS
+        let dumps = pending.insert(trace_output.render(&opts.generator.libs, &draft, &verdict));
         // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
         if postconditions {
             let settings = crate::postcondition::RunSettings {
@@ -334,10 +340,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 deadlock: !opts.no_deadlock
                     && warpspec_syntax::cfg::parse_file(&check.cfg)
                         .is_ok_and(|c| c.check_deadlock()),
-                seed: opts.seed,
                 possible_log: opts.diagnostics.possible_log.as_deref(),
             };
-            crate::postcondition::apply(&check, &settings, &mut draft, &mut verdict);
+            crate::postcondition::apply(&check, &settings, dumps, &mut draft, &mut verdict);
         }
     }
     drop(possible);
@@ -347,13 +352,14 @@ pub fn run(mut opts: CheckOptions) -> Report {
         draft.lasso_trace = None;
         draft.trace_text = None;
     }
-    // the dumps hold the states as they print, through the ALIAS
-    trace_output.apply(
-        &opts.generator.libs,
-        opts.simulate.is_some(),
-        &mut draft,
-        &mut verdict,
-    );
+    // a trace the check hides is dumped nowhere either
+    let pending = match hide_trace {
+        true => Vec::new(),
+        false => {
+            pending.unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict))
+        }
+    };
+    trace_output.apply(&pending, opts.simulate.is_some(), &mut draft, &mut verdict);
     draft.timings.total_s = start.elapsed().as_secs_f64();
     Report { draft, verdict }
 }
@@ -529,11 +535,16 @@ pub(crate) fn prepare(
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
+    // every generator run evaluates `TLCGet("config")` as the run reports it
+    let flags = GenFlags {
+        seed: opts.simulate.map_or(opts.seed.unwrap_or(0), |s| s.seed),
+        ..opts.generator.clone()
+    };
     *after = Some(AfterCheck {
         gen_bin: gen_bin.clone(),
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
-        flags: opts.generator.clone(),
+        flags: flags.clone(),
         bundled: bundled.modules_dir(),
         cache: cache.clone(),
         assumed_io: None,
@@ -548,7 +559,7 @@ pub(crate) fn prepare(
     let plan = GenPlan {
         gen_bin,
         inputs: inputs.clone(),
-        flags: opts.generator.clone(),
+        flags,
         modules: bundled.modules_dir(),
         cache: cache.clone(),
         no_cache: opts.no_cache,

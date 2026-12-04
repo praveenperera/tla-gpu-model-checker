@@ -24,8 +24,9 @@
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck};
-use crate::outcome::{AfterKind, Stats, Stop, StopKind, Verdict};
+use crate::outcome::{AfterContinue, AfterKind, Stats, Stop, StopKind, Verdict};
 use crate::report::{Draft, Mode};
+use crate::trace_dump::{Rendered, Written};
 
 /// What the report says about the POSTCONDITIONs
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -163,15 +164,14 @@ impl PostconditionReport {
     }
 }
 
-/// What `TLCGet("config")` says of the run, beside its mode and, for a simulation, its plan,
-/// and where the run wrote what the `_POSSIBLE` predicates are counted over
+/// What `TLCGet("config")` says of the run, beside its mode, its seed and fingerprint, which
+/// the generator is given with every run (`GenFlags`), and, for a simulation, its plan; and
+/// where the run wrote what the `_POSSIBLE` predicates are counted over
 pub struct RunSettings<'a> {
     /// The workers the check ran on, TLC's `-workers`
     pub workers: usize,
     /// Whether it checked deadlock: the cfg's CHECK_DEADLOCK, unless `--no-deadlock`
     pub deadlock: bool,
-    /// TLC's `-seed` given to a search, which `TLCGet("config").seed` reports
-    pub seed: Option<u64>,
     /// The witness log the runner wrote for the cfg's `_POSSIBLE` predicates, when it names
     /// any (`tla-gpu-host --possible-log`)
     pub possible_log: Option<&'a std::path::Path>,
@@ -260,8 +260,16 @@ impl Configured {
 }
 
 /// Evaluates the POSTCONDITIONs over the finished check, when TLC would, putting what they
-/// came to into `draft` and, when the check found nothing else, `verdict`
-pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: &mut Verdict) {
+/// came to into `draft` and, when the check found nothing else, `verdict`. The rendered
+/// `dumps` are written among the command line's POSTCONDITIONs, as TLC writes them, and
+/// taken from `dumps` once the evaluation has written those it reached
+pub fn apply(
+    check: &AfterCheck,
+    run: &RunSettings,
+    dumps: &mut Vec<Rendered>,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) {
     let evaluated = match &*verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
@@ -286,8 +294,38 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
     }
+    req["dumps"] = dumps
+        .iter()
+        .map(|r| {
+            let path = &r.dump.path;
+            json!({
+                "after": r.dump.after_postconditions,
+                "path": std::path::absolute(path).unwrap_or_else(|_| path.clone()),
+                "shown": path.display().to_string(),
+                "text": r.text.as_ref().ok(),
+                "error": r.text.as_ref().err(),
+            })
+        })
+        .collect();
     let report = match evaluate(check, &req) {
-        Ok(r) => r,
+        Ok((r, written)) => {
+            // the evaluation wrote each dump it reached, among the POSTCONDITIONs, and TLC
+            // stopped before the others
+            draft.trace_dumps = written
+                .into_iter()
+                .filter_map(|(i, error)| {
+                    let d = &dumps.get(i)?.dump;
+                    Some(Written {
+                        format: d.format,
+                        path: d.path.clone(),
+                        announced: error.is_none(),
+                        error,
+                    })
+                })
+                .collect();
+            dumps.clear();
+            r
+        }
         Err(e) => PostconditionReport {
             error: Some(e),
             ..PostconditionReport::default()
@@ -313,6 +351,18 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
                 "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from the cfg to check the model without it",
             ));
         }
+    } else if let Verdict::Violations { found, after, .. } = verdict
+        && found.tlc_stop().is_none()
+    {
+        // TLC's -continue searched past its violations to the end, so the POSTCONDITIONs
+        // decide its exit as they do a clean finish's; the violations stay reported
+        *after = if report.failed().is_some() {
+            AfterContinue::Failed
+        } else if report.refusal().is_some() {
+            AfterContinue::Refused
+        } else {
+            AfterContinue::Held
+        };
     }
     draft.postcondition = Some(report);
 }
@@ -350,8 +400,10 @@ fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
                 Some("the simulation reported no counts"),
             ),
         },
-        // a --continue search runs to its end, so its counts are TLC's too
-        (_, Verdict::Passed(s) | Verdict::Violations { stats: s, .. }) => {
+        // a --continue search runs to its end, so its counts are TLC's too, and so does a
+        // breadth-first search whose liveness check, run once it ended, failed
+        (_, Verdict::Passed(s) | Verdict::Violations { stats: s, .. })
+        | (Mode::Exhaustive, Verdict::LivenessViolated { stats: Some(s), .. }) => {
             let (counters, stats) = bfs_counts(s);
             ("bfs", counters, stats, None)
         }
@@ -368,13 +420,8 @@ fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
         "worker": run.workers,
         "deadlock": run.deadlock,
     });
-    // TLC reports the seed as the Java long it parsed
-    if let Some(seed) = run.seed {
-        config["seed"] = (seed as i64).to_string().into();
-    }
     if let Some(sim) = &draft.simulation {
         let p = &sim.plan;
-        config["seed"] = (p.seed as i64).to_string().into();
         config["traces"] = p.traces.into();
         config["depth"] = p.depth.into();
         config["aril"] = "0".into();
@@ -462,8 +509,9 @@ fn counter_example(draft: &Draft, verdict: &Verdict) -> Value {
     json!({ "states": states, "actions": actions })
 }
 
-/// The generator's verdict on each POSTCONDITION
-fn evaluate(check: &AfterCheck, req: &Value) -> Result<PostconditionReport, String> {
+/// The generator's verdict on each POSTCONDITION, and what became of each dump it reached,
+/// by its place in the request
+fn evaluate(check: &AfterCheck, req: &Value) -> Result<(PostconditionReport, Dumped), String> {
     let scratch = check
         .cache
         .scratch("postcondition")
@@ -477,8 +525,20 @@ fn evaluate(check: &AfterCheck, req: &Value) -> Result<PostconditionReport, Stri
         .map_err(|e| format!("POSTCONDITION: read {}: {e}", out.display()))?;
     let v: Value = serde_json::from_str(&text)
         .map_err(|e| format!("POSTCONDITION: the generator's output: {e}"))?;
-    parse(&v)
+    let dumped = (v["dumps"].as_array().into_iter().flatten())
+        .map(|d| {
+            let i = d["index"]
+                .as_u64()
+                .ok_or_else(|| format!("POSTCONDITION: a dump the generator wrote: {d}"))?;
+            Ok((i as usize, d["error"].as_str().map(str::to_string)))
+        })
+        .collect::<Result<_, String>>()?;
+    Ok((parse(&v)?, dumped))
 }
+
+/// Each dump the generator reached, by its place in the request, and why it was not written
+/// when it was not
+type Dumped = Vec<(usize, Option<String>)>;
 
 /// The generator's `{"results": [{name, location, outcome, message}], "printed": [line]}`
 fn parse(v: &Value) -> Result<PostconditionReport, String> {

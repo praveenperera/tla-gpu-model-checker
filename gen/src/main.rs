@@ -19,6 +19,7 @@ mod const_eval;
 mod cv;
 mod emit;
 mod explain;
+mod fp64;
 mod gpu;
 mod layout;
 mod liveness;
@@ -117,6 +118,10 @@ struct Args {
     /// `TLCGet("config").seed` reports; the same seed draws the same values
     #[arg(long, default_value_t = 0)]
     seed: u64,
+    /// TLC's `-fp`: which of TLC's fingerprint polynomials `TLCGet("config").fingerprint`
+    /// reports
+    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]
+    fp: u8,
     /// The directory relative file names given to IOUtils, Json and CSV operators resolve
     /// against, TLC's working directory; the generator's own by default
     #[arg(long)]
@@ -2671,6 +2676,7 @@ fn builtins_config(
 ) -> Result<const_eval::Config> {
     Ok(const_eval::Config {
         seed: args.seed,
+        fingerprint: fp64::POLYS[usize::from(args.fp)],
         deadlock: cfg.check_deadlock,
         io_dir: args.io_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
         replay: args.io_replay.as_deref().map(read_io_record).transpose()?,

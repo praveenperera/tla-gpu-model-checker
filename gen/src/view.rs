@@ -94,7 +94,7 @@ impl View {
                 .enumerate()
                 .map(|(i, (name, x))| {
                     let x = match element(g, body, i) {
-                        Some(e) => p.printed(e, &[], x, 0),
+                        Some((e, scope)) => p.printed(&e, &scope, x, 0),
                         None => to_tlc_string(x),
                     };
                     format!("/\\ {name} = {x}\n")
@@ -155,17 +155,54 @@ fn def_body<'a>(g: &Gen<'a>, name: &str) -> Option<&'a Ast> {
         .map(|d| &d.body)
 }
 
-/// The expression of element `i` of the tuple `body` builds, when it builds one
-fn element<'a>(g: &Gen<'a>, body: &'a Ast, i: usize) -> Option<&'a Ast> {
-    let mut body = body;
+/// The expression of element `i` of the tuple `body` builds, when it builds one, and the
+/// definitions it sees
+fn element(g: &Gen, body: &Ast, i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
+    let (mut body, mut scope) = (body.clone(), Vec::new());
     for _ in 0..PRINT_DEPTH {
-        match body {
-            Ast::Tuple(es) => return es.get(i),
-            Ast::Ident(n) => body = def_body(g, n)?,
+        (body, scope) = match &body {
+            Ast::Tuple(es) => return Some((es.get(i)?.clone(), scope)),
+            Ast::Ident(n) => (def_body(g, n)?.clone(), Vec::new()),
+            Ast::Apply(n, args) => applied(g, &scope, n, args)?,
             _ => return None,
-        }
+        };
     }
     None
+}
+
+/// The body of operator `n`, which `scope` or the module defines, applied to `args` written
+/// in `scope`, and the definitions it sees: its parameters stand for the arguments. None for
+/// one that takes an operator, or where binding a parameter would capture a name the
+/// arguments read
+fn applied(g: &Gen, scope: &[Rc<Def>], n: &str, args: &[Ast]) -> Option<(Ast, Vec<Rc<Def>>)> {
+    // a LET's own definitions shadow the module's, and see the LET's earlier ones
+    let (d, mut inner): (&Def, Vec<Rc<Def>>) = match scope.iter().rev().find(|d| d.name == n) {
+        Some(d) => (d, scope.to_vec()),
+        None => (g.defs.get(g.resolved(n))?, Vec::new()),
+    };
+    if d.params.len() != args.len() || d.op_arity.iter().any(|a| *a > 0) {
+        return None;
+    }
+    let captures = |q: &String| {
+        args.iter().any(|a| crate::pinst::mentions(a, q))
+            || scope.iter().any(|s| crate::pinst::mentions(&s.body, q))
+    };
+    if d.params.iter().any(captures) {
+        return None;
+    }
+    for (p, a) in d.params.iter().zip(args) {
+        let body = match scope {
+            [] => a.clone(),
+            _ => Ast::Let(scope.to_vec(), Box::new(a.clone())),
+        };
+        inner.push(Rc::new(Def {
+            name: p.clone(),
+            params: Vec::new(),
+            op_arity: Vec::new(),
+            body,
+        }));
+    }
+    Some((d.body.clone(), inner))
 }
 
 /// What prints a VIEW's value over one state as TLC evaluated it
@@ -198,6 +235,11 @@ impl Printer<'_, '_> {
                     None => to_tlc_string(v),
                 }
             }
+            // an operator's body, its parameters standing for the arguments
+            (Ast::Apply(n, args), _) => match applied(self.g, scope, n, args) {
+                Some((b, inner)) => self.printed(&b, &inner, v, depth + 1),
+                None => to_tlc_string(v),
+            },
             (Ast::Let(defs, b), _) => {
                 let scope: Vec<Rc<Def>> = scope.iter().chain(defs).cloned().collect();
                 self.printed(b, &scope, v, depth + 1)

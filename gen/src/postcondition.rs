@@ -32,10 +32,11 @@
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
+use std::rc::Rc;
 
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
-use warpspec_syntax::lower::{Ast, Module};
+use warpspec_syntax::lower::{Ast, Def, Module};
 
 use crate::const_eval::{self, Finished, FrameKind};
 use crate::cv::{CV, EVAL_ERROR};
@@ -100,25 +101,21 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     if !cfg.possible.is_empty() {
         g.order.intern(const_eval::POSSIBLE_REGISTER);
     }
-    // the registers the ASSUMEs set, which `TLCGet("all:named")` reads; what they print,
-    // write and run was printed, written and run as the model was generated, so the replay
-    // reads the files and processes as that generation saw them and performs nothing
-    if reaches_named_set(
-        &g,
-        modules.iter().flat_map(|m| &m.assumes).map(|a| &a.expr),
-        [],
-    ) {
-        let seen = match &req["assumed_io"] {
-            Value::Null => None,
-            v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
-        };
-        let performed = g.builtins.replaying(seen);
-        let printed = g.builtins.take_io();
-        let assumed = crate::check_assumes(&g, &modules);
-        g.builtins.replace_io(printed);
-        g.builtins.replayed(performed);
-        assumed?;
-    }
+    // TLC computed its constant definitions and checked the ASSUMEs once, at startup: a
+    // definition keeps the value it had then, and `TLCGet("all:named")` reads the registers
+    // the ASSUMEs set. What they printed, wrote and ran was printed, written and run as the
+    // model was generated, so the replay reads the files and processes as that generation saw
+    // them and performs nothing; what is evaluated after it reads the files as they are now
+    let seen = match &req["assumed_io"] {
+        Value::Null => None,
+        v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
+    };
+    let performed = g.builtins.replaying(seen);
+    let printed = g.builtins.take_io();
+    let assumed = crate::check_assumes(&g, &modules);
+    g.builtins.replace_io(printed);
+    g.builtins.replayed(performed);
+    assumed?;
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");
     let at = |modules: &[Module], op: &str| {
@@ -126,16 +123,38 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     };
     let workers = req["config"]["worker"].as_u64().unwrap_or(1).max(1);
     let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
+    // `_Track` counts on from what the register holds, and TLC's `_Counts` sums a worker's
+    // value only while it is a function, not a record, a kind warpspec's values do not keep;
+    // so the counts are `_POSSIBLE`'s alone only when nothing else writes its register
+    let foreign = (!preds.is_empty()).then(|| {
+        let what = if g
+            .builtins
+            .named_register(const_eval::POSSIBLE_REGISTER)
+            .is_some()
+        {
+            "an ASSUME sets"
+        } else if search_sets_named(&g, &cfg, Some(const_eval::POSSIBLE_REGISTER)) {
+            "the spec may write"
+        } else {
+            return None;
+        };
+        Some(format!(
+            "{what} _POSSIBLE's register \"{}\", which TLC's counts start from and sum only while it holds a function rather than a record, which warpspec's values do not tell apart",
+            const_eval::POSSIBLE_REGISTER
+        ))
+    }).flatten();
     // what TLC counted, when the cfg names a _POSSIBLE: over the run's witness log, unless
     // the run kept none it could count as TLC does
-    let counts =
-        (!preds.is_empty()).then(|| match (&req["possible_log"], &req["possible_missing"]) {
-            (_, Value::String(why)) => Err(possible::Uncounted::Inexact(why.clone())),
-            (Value::String(log), _) => {
+    let counts = (!preds.is_empty()).then(|| {
+        match (&req["possible_log"], &req["possible_missing"], foreign) {
+            (.., Some(why)) => Err(possible::Uncounted::Inexact(why)),
+            (_, Value::String(why), _) => Err(possible::Uncounted::Inexact(why.clone())),
+            (Value::String(log), ..) => {
                 possible::count(&g, &cfg, &preds, Path::new(log), &models, workers)
             }
             _ => Err("the run kept no witness log".into()),
-        });
+        }
+    });
     g.builtins.set_finished(Finished {
         mode: req["mode"].as_str().unwrap_or("bfs").to_string(),
         counters: ints(&req["counters"])?.into_iter().collect(),
@@ -145,7 +164,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         },
         missing: req["missing"].as_str().map(str::to_string),
         counter_example: counter_example(&modules, next, &req["counterexample"], &models)?,
-        named_unknown: search_sets_named(&g, &cfg).then(|| {
+        named_unknown: search_sets_named(&g, &cfg, None).then(|| {
             "the spec may write a named register as it explores, whose value warpspec does not keep".to_string()
         }),
         possible: counts.as_ref().map(|c| {
@@ -171,13 +190,18 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         results.push(json!({"kind": "possible", "name": name, "location": at.unwrap_or_else(|| name.clone()), "outcome": "error", "message": why}));
         stopped = true;
     }
-    // TLC's command line's postconditions come first
-    for (p, written) in args
+    // TLC's command line's postconditions come first, its -dumpTrace files written among
+    // them where the command line names them
+    let dumps = Dump::parse(&req["dumps"])?;
+    let mut dumped = Vec::new();
+    for (i, (p, written)) in args
         .postconditions
         .iter()
         .zip(&postconditions_written)
+        .enumerate()
         .filter(|_| !stopped)
     {
+        dump_upto(&g, &dumps, i, &mut dumped);
         let found = crate::postcondition_def(&modules, &p.module, &p.op);
         // TLC names the module that writes OP, which MOD may inherit it from
         let at = found
@@ -192,15 +216,16 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
                 "Could not find operator: {} in module: {}",
                 p.op, p.module
             )),
-            // TLC evaluates the body with its parameters unbound, failing where it reads one,
-            // a place warpspec does not name
-            Some(d) if d.params.iter().any(|a| crate::pinst::mentions(&d.body, a)) => {
-                Outcome::Refused(format!(
-                    "the postcondition {} reads its parameters, which TLC evaluates unbound and fails where it reads one",
-                    p.op
-                ))
-            }
-            Some(d) => eval_one(&g, &p.op, &d.body),
+            Some(d) => match eval_one(&g, &p.op, &unbound_params(d)) {
+                // TLC fails where it reads one, a place warpspec does not name
+                Outcome::Error(m) | Outcome::Refused(m) if m.contains(UNBOUND) => {
+                    Outcome::Refused(format!(
+                        "the postcondition {} reads its parameter, which TLC evaluates unbound and fails where it reads it",
+                        p.op
+                    ))
+                }
+                o => o,
+            },
         };
         let (kind, message) = outcome.json();
         results.push(json!({"kind": "postcondition", "name": p.op, "location": at, "outcome": kind, "message": message}));
@@ -208,6 +233,9 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             stopped = true;
             break;
         }
+    }
+    if !stopped {
+        dump_upto(&g, &dumps, args.postconditions.len(), &mut dumped);
     }
     for (i, p) in preds.iter().enumerate().filter(|_| !stopped) {
         let (outcome, message) = match counts.as_ref().expect("counted when there are predicates") {
@@ -251,9 +279,101 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     io.printed.extend(printed_counts);
     std::fs::write(
         &args.out,
-        serde_json::to_string(&json!({"results": results, "printed": io.printed}))?,
+        serde_json::to_string(
+            &json!({"results": results, "printed": io.printed, "dumps": dumped}),
+        )?,
     )?;
     Ok(())
+}
+
+/// A `-dumpTrace` file the CLI rendered, which TLC writes as a POSTCONDITION of its own
+struct Dump {
+    /// How many of the command line's `-postCondition`s come before it
+    after: usize,
+    /// Where it is written
+    path: String,
+    /// The path as the command line gave it, which TLC prints
+    shown: String,
+    /// What is written, or why the CLI could not render it
+    text: Result<String, String>,
+}
+
+impl Dump {
+    /// The request's `dumps`: `[{after, path, shown, text}]`, with `error` in place of a
+    /// `text` the CLI could not render
+    fn parse(v: &Value) -> Result<Vec<Self>> {
+        let field = |d: &Value, k: &str| {
+            d[k].as_str()
+                .map(str::to_string)
+                .ok_or_else(|| eyre!("a dump has no {k}: {d}"))
+        };
+        v.as_array()
+            .into_iter()
+            .flatten()
+            .map(|d| {
+                Ok(Self {
+                    after: d["after"]
+                        .as_u64()
+                        .ok_or_else(|| eyre!("a dump has no after: {d}"))?
+                        as usize,
+                    path: field(d, "path")?,
+                    shown: field(d, "shown")?,
+                    text: match d["text"].as_str() {
+                        Some(t) => Ok(t.to_string()),
+                        None => Err(field(d, "error")?),
+                    },
+                })
+            })
+            .collect()
+    }
+}
+
+/// Writes the dumps not yet written that follow at most `upto` of the command line's
+/// postconditions, in order, noting in `dumped` what became of each
+fn dump_upto(g: &stage::Gen, dumps: &[Dump], upto: usize, dumped: &mut Vec<Value>) {
+    for (i, d) in dumps
+        .iter()
+        .enumerate()
+        .skip(dumped.len())
+        .take_while(|(_, d)| d.after <= upto)
+    {
+        let error = match &d.text {
+            Ok(text) => g
+                .builtins
+                .dump_trace(&d.path, &d.shown, text)
+                .err()
+                .map(|m| {
+                    m.strip_prefix(EVAL_ERROR)
+                        .map_or_else(|| m.clone(), str::to_string)
+                }),
+            Err(m) => Some(m.clone()),
+        };
+        dumped.push(json!({"index": i, "error": error}));
+    }
+}
+
+/// What a name begins with that stands for a parameter TLC leaves unbound, which no TLA+
+/// name can begin with, so that reading it fails with it in the message
+const UNBOUND: &str = "\u{1}unbound parameter ";
+
+/// The body of `-postCondition`'s operator `d` as TLC evaluates it: with its parameters
+/// unbound, so that reading one fails where TLC's evaluation fails, and an unread one is no
+/// matter
+fn unbound_params(d: &Def) -> Ast {
+    if d.params.is_empty() {
+        return d.body.clone();
+    }
+    let unbound = d.params.iter().zip(&d.op_arity).map(|(a, n)| {
+        Rc::new(Def {
+            name: a.clone(),
+            params: (0..*n)
+                .map(|i| format!("{UNBOUND}{a} argument {i}"))
+                .collect(),
+            op_arity: vec![0; *n],
+            body: Ast::Ident(format!("{UNBOUND}{a}")),
+        })
+    });
+    Ast::Let(unbound.collect(), Box::new(d.body.clone()))
 }
 
 /// POSTCONDITION `name`, whose value is `body`, evaluated as TLC evaluates it after the run
@@ -294,9 +414,10 @@ fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
 
 /// Whether the search may write a named register, through a definition what the cfg names
 /// reaches that calls `TLCSet` with a key that is no number; only the ASSUMEs' writes are
-/// known once the run has finished
-fn search_sets_named(g: &stage::Gen, cfg: &crate::cfg::Base) -> bool {
-    let named = [&cfg.spec, &cfg.init, &cfg.next, &cfg.view, &cfg.alias]
+/// known once the run has finished. With `key`, only a write that may be to that register
+/// counts
+fn search_sets_named(g: &stage::Gen, cfg: &crate::cfg::Base, key: Option<&str>) -> bool {
+    let mut stack: Vec<String> = [&cfg.spec, &cfg.init, &cfg.next, &cfg.view, &cfg.alias]
         .into_iter()
         .flatten()
         .chain(&cfg.invariants)
@@ -304,25 +425,9 @@ fn search_sets_named(g: &stage::Gen, cfg: &crate::cfg::Base) -> bool {
         .chain(&cfg.constraints)
         .chain(&cfg.action_constraints)
         .chain(&cfg.possible)
-        .cloned();
-    reaches_named_set(g, [], named)
-}
-
-/// Whether the expressions `exprs` or the definitions `names`, through the definitions they
-/// reach, a helper's or an INSTANCE's included, may call `TLCSet` with a key that is no
-/// number
-fn reaches_named_set<'a>(
-    g: &stage::Gen,
-    exprs: impl IntoIterator<Item = &'a Ast>,
-    names: impl IntoIterator<Item = String>,
-) -> bool {
-    let mut stack: Vec<String> = names.into_iter().collect();
-    for a in exprs {
-        if sets_named(a) {
-            return true;
-        }
-        uses(a, &mut stack);
-    }
+        .cloned()
+        .collect();
+    // through the definitions they reach, a helper's or an INSTANCE's included
     let mut seen = HashSet::new();
     while let Some(n) = stack.pop() {
         let n = g.subst.get(&n).cloned().unwrap_or(n);
@@ -332,7 +437,7 @@ fn reaches_named_set<'a>(
         let Some(d) = g.defs.get(n.as_str()) else {
             continue;
         };
-        if sets_named(&d.body) {
+        if sets_named(&d.body, key) {
             return true;
         }
         uses(&d.body, &mut stack);
@@ -350,13 +455,19 @@ fn uses(a: &Ast, out: &mut Vec<String>) {
     }
 }
 
-/// Whether `a` calls `TLCSet`, or an instance's `I!TLCSet`, with a key that is no number
-fn sets_named(a: &Ast) -> bool {
+/// Whether `a` calls `TLCSet`, or an instance's `I!TLCSet`, with a key that is no number,
+/// and with `key`, one that may be `key`
+fn sets_named(a: &Ast, key: Option<&str>) -> bool {
     let tlc_set = |op: &str| op == "TLCSet" || op.ends_with("!TLCSet");
-    matches!(a, Ast::Apply(op, args) if tlc_set(op) && !matches!(args.first(), Some(Ast::Num(_))))
+    let named = |k: Option<&Ast>| match (k, key) {
+        (Some(Ast::Num(_)), _) => false,
+        (Some(Ast::Str(k)), Some(key)) => k == key,
+        _ => true,
+    };
+    matches!(a, Ast::Apply(op, args) if tlc_set(op) && named(args.first()))
         || warpspec_syntax::lower::children(a)
             .into_iter()
-            .any(sets_named)
+            .any(|c| sets_named(c, key))
 }
 
 /// The operator the cfg's substitutions make of `name`

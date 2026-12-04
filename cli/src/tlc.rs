@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use crate::backend::BackendChoice;
 use crate::check::{self, CheckOptions, Threads};
 use crate::cpu_backend::{self, CpuBackendChoice};
-use crate::generator::{GenFlags, Ints};
+use crate::generator::{FpIndex, GenFlags, Ints};
 use crate::java::ModulePath;
 use crate::outcome::{
     self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
@@ -99,6 +99,8 @@ Options:
   -depth N            with -simulate, the most steps a behavior takes [default: 100]
   -seed N             with -simulate, the seed of every random choice; a search
                       reports it as the config record's seed
+  -fp N               which of TLC's 131 fingerprint polynomials the config record's
+                      fingerprint reports; warpspec fingerprints states its own way
   -checkpoint MIN     save the search every MIN minutes into -metadir; 0 saves none
                       [default: 0, where TLC's is 30]
   -recover DIR        resume the search a checkpoint in DIR saved
@@ -122,7 +124,7 @@ Options:
                       added to the spec's EXTENDS, before the cfg's _POSSIBLE predicates and
                       POSTCONDITIONs; may be given more than once
   -userFile FILE      write what Print and PrintT print to FILE instead of stdout
-  -cleanup, -terse, -gzip, -fp N, -fpbits N, -fpmem X, -maxSetSize N, -noGenerateSpecTE,
+  -cleanup, -terse, -gzip, -fpbits N, -fpmem X, -maxSetSize N, -noGenerateSpecTE,
   -teSpecOutDir DIR, -lncheck WHEN, -aril N
                       accepted and ignored with a warning: they tune TLC itself
   -generateSpecTE, -debugger
@@ -172,12 +174,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "-noGenerateSpecTE",
         Takes::Nothing,
         "warpspec writes no trace-exploration spec",
-    ),
-    (
-        "-fp",
-        // the index of one of TLC's 131 irreducible polynomials
-        Takes::Integer { min: 0, max: 130 },
-        "warpspec chooses its own fingerprint function",
     ),
     (
         "-fpbits",
@@ -255,6 +251,9 @@ pub struct Invocation {
     /// `-seed N` outside `-simulate`: the search draws nothing from it, but
     /// `TLCGet("config").seed` reports it
     pub seed: Option<u64>,
+    /// `-fp N`: warpspec fingerprints the states its own way, but
+    /// `TLCGet("config").fingerprint` reports TLC's polynomial N
+    pub fp: FpIndex,
     /// The last `-userFile FILE`, where what Print and PrintT print goes instead of the
     /// standard output; reading the command line created, and so truncated, each one given,
     /// as TLC does, before it reads the options after it
@@ -348,6 +347,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         trace_output: TraceOutput::default(),
         postconditions: Vec::new(),
         seed: None,
+        fp: FpIndex::default(),
         user_file: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
@@ -396,6 +396,16 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                     .parse()
                     .map_err(|_| bad("-seed", &v, "expected an integer".into()))?;
                 seed = Some(n as u64);
+            }
+            "-fp" => {
+                let v = value("-fp")?;
+                inv.fp = v.parse().ok().and_then(FpIndex::new).ok_or_else(|| {
+                    bad(
+                        "-fp",
+                        &v,
+                        format!("expected an integer from 0 to {}", FpIndex::MAX),
+                    )
+                })?;
             }
             "-checkpoint" => {
                 let v = value("-checkpoint")?;
@@ -746,6 +756,7 @@ impl Invocation {
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
                 postconditions: self.postconditions.clone(),
+                fp: self.fp,
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -1534,8 +1545,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             &draft.notes,
         ),
     }
-    // TLC prints its own PrintT line for each counterexample file it wrote
-    for w in &draft.trace_dumps {
+    // TLC prints its own PrintT line for each counterexample file it wrote, which the
+    // POSTCONDITIONs' output holds for those written among them
+    for w in draft.trace_dumps.iter().filter(|w| !w.announced) {
         out.push(match &w.error {
             None => Line::Output(format!("\"CounterExample written: {}\"", w.path.display())),
             Some(e) => Msg::new(
@@ -2390,7 +2402,6 @@ mod tests {
         let accepted = [
             ("-fpbits", "0"),
             ("-fpbits", "30"),
-            ("-fp", "130"),
             ("-maxSetSize", "1"),
             ("-maxSetSize", "2147483647"),
             ("-aril", "-1"),
@@ -2401,6 +2412,11 @@ mod tests {
         for (flag, v) in accepted {
             let inv = parsed(&[flag, v, "S"]).unwrap_or_else(|e| panic!("{flag} {v}: {e}"));
             assert_eq!(inv.ignored[0].0, flag);
+        }
+        // -fp is parsed, for the config record's fingerprint
+        for v in ["0", "130"] {
+            let inv = parsed(&["-fp", v, "S"]).unwrap_or_else(|e| panic!("-fp {v}: {e}"));
+            assert_eq!(inv.fp.get().to_string(), v);
         }
         for v in ["0", "2147483647"] {
             assert!(
@@ -2414,6 +2430,7 @@ mod tests {
             ("-coverage", "-1"),
             ("-coverage", "2147483648"),
             ("-fp", "131"),
+            ("-fp", "-1"),
             ("-maxSetSize", "0"),
             ("-maxSetSize", "2147483648"),
             ("-aril", "9223372036854775808"),

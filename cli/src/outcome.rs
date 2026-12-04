@@ -129,8 +129,13 @@ pub enum Verdict {
         message: String,
         stats: Option<Stats>,
     },
-    /// `--continue` searched every reachable state and found these failures
-    Violations { found: Violations, stats: Stats },
+    /// `--continue` searched every reachable state and found these failures, then checked
+    /// the POSTCONDITIONs and `_POSSIBLE` predicates as `after` says
+    Violations {
+        found: Violations,
+        stats: Stats,
+        after: AfterContinue,
+    },
     /// TLC would stop with an error here too
     Error(EvalError),
     /// The check could not run to an answer
@@ -398,6 +403,19 @@ impl Found {
     }
 }
 
+/// How the POSTCONDITIONs and `_POSSIBLE` predicates came out once a `--continue` search ran
+/// past its violations to its end, as TLC checks them then
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum AfterContinue {
+    /// Each held, or there were none
+    #[default]
+    Held,
+    /// One failed, which TLC exits 10 for
+    Failed,
+    /// warpspec cannot evaluate one, which TLC would
+    Refused,
+}
+
 /// The failures of a `--continue` search, never empty, the one that sets the exit code
 /// first and the rest in the runner's order (an invariant's in the cfg's)
 #[derive(Clone, Debug)]
@@ -585,12 +603,18 @@ impl Verdict {
     }
 
     /// TLC's exit code under `-continue`, which searches past a violated invariant and exits
-    /// 0 when nothing else failed; any other failure stops TLC's search with its own code
+    /// 0 when nothing else failed, a POSTCONDITION after the search included; any other
+    /// failure stops TLC's search with its own code
     pub fn continued_exit_code(&self) -> u8 {
         match self {
-            Self::Violations { found, .. } => found
-                .tlc_stop()
-                .map_or(0, |f| f.failure.verdict().exit_code()),
+            // a search TLC stopped exits as that failure, and one that ran to its end as the
+            // POSTCONDITIONs checked after it
+            Self::Violations { found, after, .. } => match (found.tlc_stop(), after) {
+                (Some(f), _) => f.failure.verdict().exit_code(),
+                (None, AfterContinue::Held) => 0,
+                (None, AfterContinue::Failed) => 10,
+                (None, AfterContinue::Refused) => StopKind::Generation.exit_code(),
+            },
             v => v.exit_code(),
         }
     }
@@ -1172,7 +1196,11 @@ fn continued(
     };
     let trace = found.primary().trace.clone();
     RunnerOutcome {
-        verdict: Verdict::Violations { found, stats },
+        verdict: Verdict::Violations {
+            found,
+            stats,
+            after: AfterContinue::Held,
+        },
         raw,
         trace,
         lasso_trace: None,
@@ -1563,6 +1591,7 @@ mod tests {
         let Verdict::Violations {
             ref found,
             ref stats,
+            ..
         } = out.verdict
         else {
             panic!("violations: {:?}", out.verdict)

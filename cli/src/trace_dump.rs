@@ -89,6 +89,13 @@ pub struct TraceDump {
     pub after_postconditions: usize,
 }
 
+/// A counterexample file to write, with its text, or why it has none
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rendered {
+    pub dump: TraceDump,
+    pub text: Result<String, String>,
+}
+
 /// A counterexample file the check wrote, or why it could not
 #[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 pub struct Written {
@@ -96,6 +103,10 @@ pub struct Written {
     pub path: PathBuf,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<String>,
+    /// Whether the POSTCONDITIONs' output already says it was written, as TLC's own PrintT
+    /// among them did
+    #[serde(skip)]
+    pub announced: bool,
 }
 
 /// How a check prints and saves its counterexample: TLC's `-difftrace` and `-dumpTrace`
@@ -153,12 +164,30 @@ impl TraceOutput {
         })
     }
 
-    /// Applies these to a finished check: writes the dumps of its counterexample, reading
-    /// the spec's modules from `libs`, and diffs the traces it prints; a `simulated` trace
-    /// diffs its last state too, as TLC's simulator prints it
+    /// The dumps of the finished check's counterexample, rendered from the spec's modules,
+    /// read from `libs`; none when it has no counterexample TLC dumps
+    pub fn render(&self, libs: &[PathBuf], draft: &Draft, verdict: &Verdict) -> Vec<Rendered> {
+        if self.dumps.is_empty() {
+            return Vec::new();
+        }
+        let (Some(trace), Some(spec)) = (counterexample(draft, verdict), &draft.spec) else {
+            return Vec::new();
+        };
+        let info = SpecInfo::load(spec, libs);
+        (self.dumps.iter())
+            .map(|d| Rendered {
+                dump: d.clone(),
+                text: render(&trace, &info, d),
+            })
+            .collect()
+    }
+
+    /// Applies these to a finished check: writes `pending`, the rendered dumps the
+    /// POSTCONDITIONs' evaluation did not write among them, and diffs the traces it prints;
+    /// a `simulated` trace diffs its last state too, as TLC's simulator prints it
     pub fn apply(
         &self,
-        libs: &[PathBuf],
+        pending: &[Rendered],
         simulated: bool,
         draft: &mut Draft,
         verdict: &mut Verdict,
@@ -171,17 +200,10 @@ impl TraceOutput {
                 .take_while(|c| c.kind == AfterKind::Postcondition && c.holds == Holds::True)
                 .count()
         });
-        let dumps: Vec<TraceDump> = (self.dumps.iter())
-            .filter(|d| d.after_postconditions <= held)
-            .cloned()
+        let due: Vec<&Rendered> = (pending.iter())
+            .filter(|r| r.dump.after_postconditions <= held)
             .collect();
-        if !dumps.is_empty()
-            && let Some(trace) = counterexample(draft, verdict)
-            && let Some(spec) = &draft.spec
-        {
-            let info = SpecInfo::load(spec, libs);
-            draft.trace_dumps = write_all(&trace, &info, &dumps);
-        }
+        draft.trace_dumps.extend(write_all(&due));
         if self.diff {
             if let Some(t) = &mut draft.trace_text {
                 *t = diff_trace(t, !simulated);
@@ -633,12 +655,14 @@ pub fn render(trace: &Trace, info: &SpecInfo, dump: &TraceDump) -> Result<String
     }
 }
 
-/// Writes each of `dumps` for `trace`, saying what became of each
-pub fn write_all(trace: &Trace, info: &SpecInfo, dumps: &[TraceDump]) -> Vec<Written> {
+/// Writes each of `dumps`, saying what became of each
+pub fn write_all(dumps: &[&Rendered]) -> Vec<Written> {
     dumps
         .iter()
-        .map(|d| {
-            let error = render(trace, info, d)
+        .map(|r| {
+            let d = &r.dump;
+            let error = (r.text.as_ref())
+                .map_err(Clone::clone)
                 .and_then(|text| {
                     // TLC creates the directories the path names
                     let dirs = match d.path.parent() {
@@ -653,6 +677,7 @@ pub fn write_all(trace: &Trace, info: &SpecInfo, dumps: &[TraceDump]) -> Vec<Wri
                 format: d.format,
                 path: d.path.clone(),
                 error,
+                announced: false,
             }
         })
         .collect()
