@@ -1313,11 +1313,6 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     // full table, as in the plain search; this state's successors the engine
                     // did not keep as misses are dropped
                     acc.expand.add(f);
-                    if self.orbits && !*full {
-                        // a dropped successor leaves the level `settled` from here, so the
-                        // misses found so far, this state's kept ones too, are checked first
-                        self.drain(out, acc, next, *full)?;
-                    }
                     *full = true;
                     a = b;
                     self.spanned(out, acc, next, *full)?;
@@ -1368,8 +1363,10 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     /// Whether the errors a level found so far are the ones the run stops with, so its misses
     /// need no more sifting. Under `check_new` they are only once the visited set lacks a state
     /// the level found: a write failed, or, where a fingerprint stands for several states, one
-    /// state's successors overflowed and some were dropped, after which a later miss may be a
-    /// copy of a dropped one that fails an invariant TLC never checks. Otherwise a new state's
+    /// state's successors overflowed and some were dropped, after which any miss of the level
+    /// not yet checked, found before the overflow or after, may be a copy of a dropped one
+    /// that fails an invariant TLC never checks; they are dropped unchecked and unwritten, and
+    /// the expansion's faults and the failures checked before stand. Otherwise a new state's
     /// failed invariant outranks an overflow or a full table and an earlier invariant a later
     /// one, and only states the hot tier holds stay out of later batches, so the level drains
     /// to its end
@@ -1833,11 +1830,13 @@ mod tests {
     /// An engine over one-word states `s << 32 | i` whose fingerprint leaves `s` out, so states
     /// that differ only there are SYMMETRY copies. State 1 has the successors 0 to 3, through a
     /// candidate buffer of two; state 2 has one successor, a copy of state 1's last, that fails
-    /// an invariant (OverflowOrbit in the CLI's specs)
+    /// an invariant (OverflowOrbit in the CLI's specs); state 3 deadlocks
     struct OrbitDrop {
         hot: HashSet<u64>,
         /// The states each `check_new` call took
         checked: Vec<usize>,
+        /// A spill directory deleted once a span overflows, as a disk lost just then would be
+        lose_on_overflow: Option<PathBuf>,
     }
 
     impl Engine for OrbitDrop {
@@ -1851,7 +1850,11 @@ mod tests {
 
         fn expand(&mut self, words: &[u64], _seed: bool, out: &mut Misses) -> Result<Expanded> {
             let x = words[0];
-            let succ: Vec<u64> = if x == 1 { (0..4).map(|i| (1 << 32) | i).collect() } else { vec![(2 << 32) | 3] };
+            let succ: Vec<u64> = match x {
+                1 => (0..4).map(|i| (1 << 32) | i).collect(),
+                2 => vec![(2 << 32) | 3],
+                _ => Vec::new(),
+            };
             for &next in succ.iter().take(2) {
                 let fp = next & 0xffff_ffff;
                 if !self.hot.contains(&fp) {
@@ -1860,9 +1863,13 @@ mod tests {
                 }
             }
             if succ.len() > 2 {
+                if let Some(d) = self.lose_on_overflow.take() {
+                    std::fs::remove_dir_all(d)?;
+                }
                 return Ok(Expanded::Overflow(Faults::default()));
             }
-            Ok(Expanded::Done(Counts { gen_all: 1, gen_in: 1, ..Counts::default() }))
+            let expand = Faults { err: if succ.is_empty() { 16 } else { 0 }, inv: 0 };
+            Ok(Expanded::Done(Counts { gen_all: 1, gen_in: 1, expand, ..Counts::default() }))
         }
 
         fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
@@ -1893,14 +1900,18 @@ mod tests {
     }
 
     /// Where a fingerprint stands for an orbit, a successor the candidate buffer dropped may
-    /// share its orbit with a later state, which is then no new orbit and never checked: the
-    /// level checks what it found before the overflow, the kept successors too, and stops on
-    /// the full buffer rather than the invariant the copy breaks. Without orbits the copy is
-    /// a state of its own, which TLC checks too
+    /// share its orbit with another state of the level, which is then no new orbit and never
+    /// checked. The level's states need not run in TLC's order, as CUDA's filter appends them in
+    /// any order, so the copy may come before the overflow as well as after: no miss of the
+    /// level is checked or written once a state's successors were dropped, and the run stops on
+    /// the full buffer, or on a deadlock the expansion found, which a disk lost just then
+    /// cannot replace. Without orbits the copy is a state of its own, which TLC checks too
     #[test]
     fn an_overflow_never_checks_a_copy_of_a_dropped_successor() {
-        let cfg = Config { dir: dir("orbit-drop"), ram: 0 };
         let check = |err: u64, inv: u32| -> Result<()> {
+            if err & 16 != 0 {
+                bail!("checker error: deadlock");
+            }
             if err & 1 != 0 {
                 bail!("checker error: invariant {inv} violated");
             }
@@ -1909,18 +1920,36 @@ mod tests {
             }
             Ok(())
         };
-        for (orbits, want, checked) in [(true, "checker error: table full", vec![2]), (false, "checker error: invariant 2 violated", vec![3])] {
-            let mut eng = OrbitDrop { hot: HashSet::new(), checked: Vec::new() };
+        /// A level of `states`, with or without orbits and a disk lost on the overflow; the
+        /// error it stops with and the states each check took
+        struct Case {
+            name: &'static str,
+            orbits: bool,
+            states: [u64; 2],
+            lose: bool,
+            want: &'static str,
+            checked: &'static [usize],
+        }
+        let case = |name, orbits, states, lose, want, checked| Case { name, orbits, states, lose, want, checked };
+        let cases = [
+            case("orbit-drop", true, [1, 2], false, "checker error: table full", &[]),
+            case("orbit-drop-late", true, [2, 1], false, "checker error: table full", &[]),
+            case("orbit-drop-lost-disk", true, [1, 3], true, "checker error: deadlock", &[]),
+            case("orbit-drop-plain", false, [1, 2], false, "checker error: invariant 2 violated", &[3]),
+        ];
+        for Case { name, orbits, states, lose, want, checked } in cases {
+            let cfg = Config { dir: dir(name), ram: 0 };
+            let mut eng = OrbitDrop { hot: HashSet::new(), checked: Vec::new(), lose_on_overflow: lose.then(|| cfg.dir.clone()) };
             let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits };
             let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
             let mut cur = Frontier::new(1, s.chunk);
-            cur.push(&mut s.store, &[1, 2]).unwrap();
+            cur.push(&mut s.store, &states).unwrap();
             cur.seal(&mut s.store).unwrap();
             let Err(err) = s.level(cur, Frontier::new(1, s.chunk), Misses::default(), Counts::default(), false, 1) else {
-                panic!("the level stops");
+                panic!("{name}: the level stops");
             };
-            assert_eq!(err.to_string(), want);
-            assert_eq!(eng.checked, checked);
+            assert_eq!(err.to_string(), want, "{name}");
+            assert_eq!(eng.checked, checked, "{name}");
         }
     }
 

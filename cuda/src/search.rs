@@ -1123,23 +1123,33 @@ fn compact(
     loop {
         let t_level = Instant::now();
         let n_cand = cand_len.download_prefix(1)?[0];
+        let full = stats.download_prefix(5)?[3] & (ERR_TABLE_FULL | ERR_FRONTIER_FULL) != 0;
 
         // filter the candidates the buffer kept, then check the invariants of the new ones,
         // whatever else stopped the level: a failed one in the kept candidates outranks a
-        // full table or buffer, as in the plain search
+        // full table or buffer, as in the plain search. Under a SYMMETRY a successor the
+        // table or buffer dropped may share its orbit with a kept one, which would then pass
+        // the set as new and could break an invariant TLC, having seen the dropped one first,
+        // never checks, so a level that dropped any checks none; the expansion's own faults,
+        // a deadlock say, still come first
         next_len.zero()?;
-        gpu.filter(
-            &cand,
-            n_cand.min(cands),
-            &next,
-            &next_len,
-            frontier,
-            &set,
-            nb,
-            &fstats,
-        )?;
-        let n_next = next_len.download_prefix(1)?[0];
-        gpu.check(&next, n_next.min(frontier), &stats)?;
+        let n_next = if m.symmetry && (full || n_cand > cands) {
+            0
+        } else {
+            gpu.filter(
+                &cand,
+                n_cand.min(cands),
+                &next,
+                &next_len,
+                frontier,
+                &set,
+                nb,
+                &fstats,
+            )?;
+            let n_next = next_len.download_prefix(1)?[0];
+            gpu.check(&next, n_next.min(frontier), &stats)?;
+            n_next
+        };
         let st = stats.download_prefix(5)?;
         let f = fstats.download_prefix(4)?;
         if let Some(stop) = stopped(st[3] | f[3], st[4]) {

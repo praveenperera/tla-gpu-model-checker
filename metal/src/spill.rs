@@ -1214,11 +1214,6 @@ impl<E: Engine> Search<'_, E> {
                     // the state cannot run in parts, so it is skipped, keeping the errors its
                     // expansion found, and the level ends in this limit
                     acc.expand.add(f);
-                    if self.orbits && self.full.is_none() {
-                        // the dropped successors leave the level `blinded` from here, so the
-                        // misses found so far, this state's kept ones too, are checked first
-                        self.drain(out, next, acc, Batch::More)?;
-                    }
                     self.full.get_or_insert(Limit::Span(full));
                     a = b;
                     self.spanned(out, next, acc)?;
@@ -1235,9 +1230,13 @@ impl<E: Engine> Search<'_, E> {
     }
 
     /// Drains the batch of misses `out` once a span has run and the batch is full, so a
-    /// chunk's misses never gather past one batch and one span
+    /// chunk's misses never gather past one batch and one span, or drops them once the level
+    /// is `blinded`
     fn spanned(&mut self, out: &mut Misses, next: &mut Frontier, acc: &mut Counts) -> Result<()> {
-        if out.fps.len() >= self.batch {
+        if self.blinded() {
+            out.words.clear();
+            out.fps.clear();
+        } else if out.fps.len() >= self.batch {
             self.drain(out, next, acc, Batch::More)?;
         }
         Ok(())
@@ -1323,7 +1322,9 @@ impl<E: Engine> Search<'_, E> {
     /// Whether the visited set lacks states the level found, so that it can no longer tell a
     /// new state from a copy of one: a write of a failing level's states failed, or, under a
     /// SYMMETRY, the level dropped some, the successors of a state that overflowed or, without
-    /// `--spill`, those the compact set found no entry for. The failures found before stay the
+    /// `--spill`, those the compact set found no entry for. Every miss of the level not yet
+    /// checked, found before the drop or after, may then be a copy of a dropped state, so none
+    /// is checked or written; the expansion's faults and the failures checked before stay the
     /// run's, ahead of the limit. Without a SYMMETRY a later copy of a dropped state is that
     /// state, so checking it checks what TLC checks, and a violation later in the level still
     /// outranks the limit, as TLC finds it
@@ -1350,15 +1351,20 @@ impl<E: Engine> Search<'_, E> {
                 }
 
                 if !self.spilling {
-                    let g = self.eng.geo();
-                    self.full = Some(Limit::SetFull {
-                        depth: self.depth,
-                        lost,
-                        held: self.held - lost,
-                        cap: g.nb * g.per as u64,
-                        buckets: g.nb,
-                        per: g.per,
-                    });
+                    // the keys that found no entry are not held, and the first full insert is
+                    // the one reported
+                    self.held -= lost;
+                    if !matches!(self.full, Some(Limit::SetFull { .. })) {
+                        let g = self.eng.geo();
+                        self.full = Some(Limit::SetFull {
+                            depth: self.depth,
+                            lost,
+                            held: self.held,
+                            cap: g.nb * g.per as u64,
+                            buckets: g.nb,
+                            per: g.per,
+                        });
+                    }
                     return Ok(());
                 }
 
@@ -1507,14 +1513,16 @@ mod tests {
     /// span keeping its first `cap`. A successor fails the invariant its state's low 8 bits
     /// name, when nonzero, and its fingerprint leaves those bits out, so states that differ
     /// only there are SYMMETRY copies. The successors whose fingerprints the hot tier lacks are
-    /// the misses
+    /// the misses. A state with no successor deadlocks
     struct Mock {
         succ: fn(u64) -> Range<u64>,
         cap: u64,
         /// Inserts fail once `check_new` found a fault
         failing_writes: bool,
-        /// The first insert finds no entry for its first key
-        lossy: bool,
+        /// Keys the hot tier holds, past which an insert finds no entry
+        room: usize,
+        /// A spill directory deleted once a span overflows, as a disk lost just then would be
+        lose_on_overflow: Option<PathBuf>,
         /// The hot tier's buckets
         nb: u64,
         hot: BTreeSet<u64>,
@@ -1536,7 +1544,8 @@ mod tests {
                 succ,
                 cap,
                 failing_writes: false,
-                lossy: false,
+                room: usize::MAX,
+                lose_on_overflow: None,
                 nb: 1 << 24,
                 hot: BTreeSet::new(),
                 checked: Vec::new(),
@@ -1575,15 +1584,22 @@ mod tests {
                 if let [s] = words {
                     self.misses(*s, self.cap, out);
                 }
+                if let Some(d) = self.lose_on_overflow.take() {
+                    std::fs::remove_dir_all(d)?;
+                }
                 return Ok(Expanded::Overflow(Faults::default(), Full::Candidates));
             }
+            let mut expand = Faults::default();
             for &s in words {
+                if (self.succ)(s).is_empty() {
+                    expand.err |= ERR_DEADLOCK;
+                }
                 self.misses(s, u64::MAX, out);
             }
             Ok(Expanded::Done(Counts {
                 gen_all: n,
                 gen_in: n,
-                expand: Faults::default(),
+                expand,
             }))
         }
 
@@ -1612,9 +1628,9 @@ mod tests {
             if self.failing_writes && self.failed {
                 bail!("disk full");
             }
-            let lost = std::mem::take(&mut self.lossy);
-            self.hot.extend(&fps[usize::from(lost)..]);
-            Ok(u64::from(lost))
+            let fit = fps.len().min(self.room.saturating_sub(self.hot.len()));
+            self.hot.extend(&fps[..fit]);
+            Ok((fps.len() - fit) as u64)
         }
 
         fn flush_hot(
@@ -1691,11 +1707,11 @@ mod tests {
     #[test]
     fn a_full_set_never_checks_a_copy_of_a_lost_state() {
         // without --spill a batch is four times 2^16 misses; the first state's fill one, and the
-        // set loses the first of them, whose copy the second state, failing invariant 2, makes
+        // set loses the last of them, whose copy the second state, failing invariant 2, makes
         let batch = 4 * MIN_BATCH;
         let init = [1 << 8, 1 << 8 | 2];
         let mut eng = Mock::new(|_| 0..4 * MIN_BATCH as u64, batch as u64);
-        eng.lossy = true;
+        eng.room = batch - 1;
         let err = search(&mut eng, &shape(&init, true), None, 2, false)
             .err()
             .expect("the full set stops the search");
@@ -1706,29 +1722,77 @@ mod tests {
         assert_eq!(eng.checked, [batch]);
     }
 
-    /// The first state's successors overflow the candidate buffer, which keeps two of its four
-    /// and drops the one the second state's successor is a SYMMETRY copy of (OverflowOrbit in
-    /// the CLI's specs). The copy is no new orbit, so it is never checked, and the run stops on
-    /// the full buffer, not on the invariant it breaks; the kept two are checked first
+    /// One state's successors overflow the candidate buffer, which keeps two of its four and
+    /// drops the one another state's successor is a SYMMETRY copy of (OverflowOrbit in the
+    /// CLI's specs). The copy is no new orbit, so it is never checked, and the run stops on the
+    /// full buffer, not on the invariant it breaks. A level's states need not run in TLC's
+    /// order, as CUDA's filter appends them in any order, so the copy may come first, from a
+    /// span that fits, and wait as a miss for the overflow: none of the level's misses is
+    /// checked once one state's successors were dropped
     #[test]
     fn an_overflow_never_checks_a_copy_of_a_dropped_successor() {
         fn succ(s: u64) -> Range<u64> {
             if s & 0xff == 0 { 0..4 } else { 3..4 }
         }
-        let init = [1 << 8, 1 << 8 | 2];
         let cfg = spill_to("overflow-orbit");
-        for spill in [None, Some(&cfg)] {
-            let mut eng = Mock::new(succ, 2);
-            let err = search(&mut eng, &shape(&init, true), spill, 2, false)
-                .err()
-                .expect("the full buffer stops the search");
-            assert_eq!(
-                err.downcast_ref::<Limit>(),
-                Some(&Limit::Span(Full::Candidates)),
-                "{err:#}"
-            );
-            assert_eq!(eng.checked, [2]);
+        for init in [[1 << 8, 1 << 8 | 2], [1 << 8 | 2, 1 << 8]] {
+            for spill in [None, Some(&cfg)] {
+                let mut eng = Mock::new(succ, 2);
+                let err = search(&mut eng, &shape(&init, true), spill, 2, false)
+                    .err()
+                    .expect("the full buffer stops the search");
+                assert_eq!(
+                    err.downcast_ref::<Limit>(),
+                    Some(&Limit::Span(Full::Candidates)),
+                    "{err:#}"
+                );
+                assert!(eng.checked.is_empty(), "{init:?}: {:?}", eng.checked);
+            }
         }
+    }
+
+    /// Once an overflow under a SYMMETRY dropped successors the level writes nothing more, so
+    /// a disk lost just then cannot take the place of a deadlock later in the level
+    #[test]
+    fn a_lost_disk_after_an_orbit_overflow_keeps_the_deadlock() {
+        // the first state keeps 300 of its 400 successors, past a frontier chunk of 256, and
+        // the second has none
+        fn succ(s: u64) -> Range<u64> {
+            if s >> 8 == 1 { 0..400 } else { 0..0 }
+        }
+        let cfg = spill_to("orbit-overflow-lost-disk");
+        let mut eng = Mock::new(succ, 300);
+        eng.lose_on_overflow = Some(cfg.dir.clone());
+        let searched = search(
+            &mut eng,
+            &shape(&[1 << 8, 2 << 8], true),
+            Some(&cfg),
+            2,
+            false,
+        )
+        .expect("search");
+        let Searched::Stopped(stop) = searched else {
+            panic!("the search should stop on the deadlock");
+        };
+        assert_eq!(stop.err, ERR_DEADLOCK);
+        assert!(eng.checked.is_empty(), "{:?}", eng.checked);
+    }
+
+    /// Without a SYMMETRY a full set goes on checking the level, and the set is reported as the
+    /// first insert that found it full left it, however many inserts follow
+    #[test]
+    fn a_full_set_reports_its_first_loss() {
+        let batch = 4 * MIN_BATCH;
+        let mut eng = Mock::new(|_| 0..4 * MIN_BATCH as u64, batch as u64);
+        eng.room = 100;
+        let err = search(&mut eng, &shape(&[1 << 8, 2 << 8], false), None, 2, false)
+            .err()
+            .expect("the full set stops the search");
+        let Some(&Limit::SetFull { lost, held, .. }) = err.downcast_ref::<Limit>() else {
+            panic!("the search should stop on the full set: {err:#}");
+        };
+        assert_eq!((lost, held), (batch as u64 - 100, 100));
+        assert_eq!(eng.checked, [batch, batch]);
     }
 
     /// A level whose last batch fails an invariant ends the run, so its new states go to no
