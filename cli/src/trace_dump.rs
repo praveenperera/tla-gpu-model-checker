@@ -25,7 +25,8 @@ use serde_json::{Map, Value, json};
 use warpspec_syntax::Range;
 use warpspec_syntax::ast::{DefKind, Expr, ExprKind, Module, Unit};
 
-use crate::outcome::Verdict;
+use crate::outcome::{AfterKind, Verdict};
+use crate::postcondition::Holds;
 use crate::report::Draft;
 
 /// A counterexample file format of TLC's `-dumpTrace`
@@ -83,6 +84,9 @@ pub struct TraceDump {
     /// As given, relative to the working directory as in TLC
     pub path: PathBuf,
     pub module: ModuleName,
+    /// How many of the command line's `-postCondition`s precede it: TLC writes the file as
+    /// a POSTCONDITION of its own among them, so one that fails before it leaves it unwritten
+    pub after_postconditions: usize,
 }
 
 /// A counterexample file the check wrote, or why it could not
@@ -159,12 +163,24 @@ impl TraceOutput {
         draft: &mut Draft,
         verdict: &mut Verdict,
     ) {
-        if !self.dumps.is_empty()
+        // the command line's POSTCONDITIONs come first, so those that held before the first
+        // that did not are a prefix of what was checked
+        let held = draft.postcondition.as_ref().map_or(usize::MAX, |r| {
+            r.checked
+                .iter()
+                .take_while(|c| c.kind == AfterKind::Postcondition && c.holds == Holds::True)
+                .count()
+        });
+        let dumps: Vec<TraceDump> = (self.dumps.iter())
+            .filter(|d| d.after_postconditions <= held)
+            .cloned()
+            .collect();
+        if !dumps.is_empty()
             && let Some(trace) = counterexample(draft, verdict)
             && let Some(spec) = &draft.spec
         {
             let info = SpecInfo::load(spec, libs);
-            draft.trace_dumps = write_all(&trace, &info, &self.dumps);
+            draft.trace_dumps = write_all(&trace, &info, &dumps);
         }
         if self.diff {
             if let Some(t) = &mut draft.trace_text {

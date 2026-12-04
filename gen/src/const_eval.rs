@@ -149,6 +149,10 @@ struct Frame {
     /// The operator behind a value read inside the frame that a definition drew once, which
     /// a definition the cfg substitutes for a constant draws again for itself
     via: Option<&'static str>,
+    /// Whether TLC's computation of the frame at startup, before any checker holds a
+    /// register, fails, as reading a register or writing a numbered one does there: TLC
+    /// then computes the definition at each use, where its named writes land
+    startup_fails: bool,
 }
 
 /// What a frame left behind, which the caller turns into a memo decision
@@ -519,6 +523,7 @@ impl Builtins {
             writes: Vec::new(),
             volatile: false,
             via: None,
+            startup_fails: false,
         });
     }
 
@@ -528,7 +533,12 @@ impl Builtins {
     /// draw again for each state
     pub fn leave(&self, constant: bool, name: &str) -> R<Leave> {
         let mut frames = self.frames.borrow_mut();
-        let f = frames.pop().expect("leave without enter");
+        let mut f = frames.pop().expect("leave without enter");
+        // TLC computed the definition at startup, where its named writes went nowhere, and
+        // each use reads the value it computed then
+        if f.kind == FrameKind::Def && !f.startup_fails {
+            f.writes.clear();
+        }
         self.rng.set(f.outer_rng);
         let settled = f.kind != FrameKind::Def || (constant && !f.volatile);
         // a constant frame that only read a count, inside an ASSUME, settles with the ASSUME
@@ -777,6 +787,26 @@ impl Builtins {
         }
     }
 
+    /// Evaluates from here on over `seen`, an earlier run's record, performing nothing, as a
+    /// replay of what that run already did; gives back what [`Builtins::replayed`] restores
+    pub fn replaying(&mut self, seen: Option<Record>) -> (Option<Record>, Effects) {
+        self.runs.borrow_mut().clear();
+        self.last_run.set(None);
+        let replay = std::mem::replace(&mut self.config.replay, seen);
+        (
+            replay,
+            std::mem::replace(&mut self.config.effects, Effects::Withhold),
+        )
+    }
+
+    /// Ends [`Builtins::replaying`], restoring the record and effects it gave back
+    pub fn replayed(&mut self, (replay, effects): (Option<Record>, Effects)) {
+        self.runs.borrow_mut().clear();
+        self.last_run.set(None);
+        self.config.replay = replay;
+        self.config.effects = effects;
+    }
+
     /// What the constants printed, wrote and read so far, emptied
     pub fn take_io(&self) -> Io {
         std::mem::take(&mut self.io.borrow_mut())
@@ -1023,6 +1053,7 @@ impl Builtins {
                     ));
                 }
                 self.volatile();
+                self.fails_at_startup();
                 self.register(k)
                     .ok_or_else(|| eval_error(format!("TLCGet({i}) of a register never set")))
             }
@@ -1047,6 +1078,7 @@ impl Builtins {
                         ));
                     }
                     self.volatile();
+                    self.fails_at_startup();
                     self.register(k).ok_or_else(|| {
                         eval_error(format!("TLCGet(\"{s}\") of a register never set"))
                     })
@@ -1168,6 +1200,14 @@ impl Builtins {
         pending.or_else(|| self.registers.borrow().get(k).cloned())
     }
 
+    /// Marks the frames enclosing this evaluation as failing when TLC computes them at
+    /// startup, which it then computes at each use instead
+    fn fails_at_startup(&self) {
+        for f in self.frames.borrow_mut().iter_mut() {
+            f.startup_fails = true;
+        }
+    }
+
     /// Marks the frames enclosing this evaluation as reading something TLC computes per
     /// evaluation, so none of them is memoized
     fn volatile(&self) {
@@ -1191,22 +1231,24 @@ impl Builtins {
         }
         // TLC computes each definition without parameters at startup, before a checker exists
         // to hold a named register, so the write goes nowhere and each use reads the TRUE it
-        // computed then; an integer register's write fails there, which TLC swallows,
-        // computing the definition at each use instead
+        // computed then, unless that computation fails (see `leave`); an integer register's
+        // write fails there, which TLC swallows, computing the definition at each use instead
         let named = matches!(k, CV::Str(s) if s.starts_with("s:"));
-        if named
-            && self
-                .frames
-                .borrow()
-                .iter()
-                .any(|f| f.kind == FrameKind::Def)
-        {
-            return Ok(CV::Bool(true));
+        let in_def = self
+            .frames
+            .borrow()
+            .iter()
+            .any(|f| f.kind == FrameKind::Def);
+        if matches!(k, CV::Int(_)) {
+            self.fails_at_startup();
         }
-        // TLC computes a definition that sets a register at each use, as TLCSet is not constant
-        self.volatile();
+        // TLC computes a definition that sets a register at each use, as TLCSet is not
+        // constant, unless it computed the definition at startup
+        if !(named && in_def) {
+            self.volatile();
+        }
         // TLCSet("exit", TRUE) stops a search, and there is none yet
-        if matches!(k, CV::Int(_)) || matches!(k, CV::Str(s) if s.starts_with("s:")) {
+        if matches!(k, CV::Int(_)) || named {
             self.frames
                 .borrow_mut()
                 .last_mut()

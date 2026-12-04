@@ -144,7 +144,7 @@ pub fn count(
         if std::mem::replace(&mut inits_counted, true) {
             return Ok(());
         }
-        for vals in init_copies(g, cfg)? {
+        for vals in init_copies(g, cfg)?.kept {
             let mut s = State {
                 assigns: (*vals).clone(),
                 vals,
@@ -164,6 +164,9 @@ pub fn count(
             serde_json::from_str(&line).map_err(|e| format!("the witness log: {e}: {line}"))?;
         if let Some(why) = v.get("inexact").and_then(Value::as_str) {
             return Err(why.into());
+        }
+        if let Some(why) = v.get("init_violated").and_then(Value::as_str) {
+            return at_init_violation(g, cfg, preds, workers, why);
         }
         if let Some(s) = v.get("s") {
             states.push(State::parse(g, s, models)?);
@@ -201,9 +204,86 @@ pub fn count(
     Ok(counts)
 }
 
-/// Each copy of an initial state TLC evaluates the state predicates on, in order: every state
-/// of each of Init's branches the cfg's own CONSTRAINTs keep, repeats included
-fn init_copies(g: &Gen, cfg: &Base) -> Result<Vec<Rc<BTreeMap<String, V>>>, Uncounted> {
+/// What TLC evaluated the predicates on when an initial state failed an invariant (`why`):
+/// each copy of Init's states the CONSTRAINTs keep, in an order warpspec does not know, up
+/// to the first that fails a predicate, where TLC stops with that error, or an invariant.
+/// Only what holds whatever the order is given
+fn at_init_violation(
+    g: &Gen,
+    cfg: &Base,
+    preds: &[Pred],
+    workers: u64,
+    why: &str,
+) -> Result<Counts, Uncounted> {
+    let unknown = || {
+        Uncounted::Inexact(format!(
+            "{why}, and which initial states TLC computed before it is not known"
+        ))
+    };
+    let copies = init_copies(g, cfg)?;
+    // a state the CONSTRAINTs prune has its invariants checked but no predicate evaluated
+    if copies.pruned || copies.kept.is_empty() {
+        return Err(unknown());
+    }
+    let mut failed = None;
+    let mut held = Vec::new();
+    for vals in &copies.kept {
+        let mut s = State {
+            assigns: (**vals).clone(),
+            vals: vals.clone(),
+            held: None,
+        };
+        match held_in(g, preds, &mut s) {
+            Ok(h) => held.push(h),
+            Err(e @ Uncounted::Fails { .. }) => {
+                failed.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    let mut counts: Counts = vec![None; preds.len()];
+    match failed {
+        // whichever copy TLC computes first stops its search with the error
+        Some(e) if held.is_empty() => return Err(e),
+        Some(_) => return Err(unknown()),
+        None => {}
+    }
+    let one_state = copies.kept.iter().all(|v| same_state(v, &copies.kept[0]));
+    let never = held.iter().flatten().all(|h| *h != Some(true));
+    if !one_state && !never {
+        return Err(unknown());
+    }
+    // the first copy fails the invariant when every copy is one state, and when none
+    // witnesses any predicate how many TLC computed changes no count
+    for (p, h) in held[0].iter().enumerate() {
+        if let Some(h) = h {
+            let c = counts[p].get_or_insert(0);
+            if *h {
+                *c += workers;
+            }
+        }
+    }
+    Ok(counts)
+}
+
+/// Whether two states give their variables the same values
+fn same_state(a: &BTreeMap<String, V>, b: &BTreeMap<String, V>) -> bool {
+    a.len() == b.len()
+        && a.iter()
+            .zip(b)
+            .all(|((x, u), (y, w))| x == y && matches!((u, w), (V::C(u), V::C(w)) if u == w))
+}
+
+/// Init's states as TLC evaluates the state predicates on them
+struct InitCopies {
+    /// Each copy TLC evaluates the predicates on, in order: every state of each of Init's
+    /// branches the cfg's own CONSTRAINTs keep, repeats included
+    kept: Vec<Rc<BTreeMap<String, V>>>,
+    /// Whether the CONSTRAINTs pruned any
+    pruned: bool,
+}
+
+fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
     let init: &Ast = match (&cfg.spec, &cfg.init) {
         (Some(s), _) => g
             .spec_parts(s)
@@ -212,7 +292,7 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<Vec<Rc<BTreeMap<String, V>>>, Unco
             .ok_or("the SPECIFICATION names no Init")?,
         (None, Some(i)) => {
             &g.defs
-                .get(i.as_str())
+                .get(g.resolved(i))
                 .ok_or_else(|| format!("INIT {i} is not defined"))?
                 .body
         }
@@ -229,7 +309,10 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<Vec<Rc<BTreeMap<String, V>>>, Unco
             },
         )
         .map_err(|m| format!("Init's states: {m}"))?;
-    let mut out = Vec::new();
+    let mut out = InitCopies {
+        kept: Vec::new(),
+        pruned: false,
+    };
     for b in brs {
         if !b.checks.is_empty() || !b.pre.is_empty() || !b.post.is_empty() {
             return Err(
@@ -271,7 +354,9 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<Vec<Rc<BTreeMap<String, V>>>, Unco
             }
         }
         if kept {
-            out.push(vals);
+            out.kept.push(vals);
+        } else {
+            out.pruned = true;
         }
     }
     Ok(out)

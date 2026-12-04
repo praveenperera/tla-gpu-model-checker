@@ -2410,6 +2410,12 @@ fn mk_var(u: Rc<Univ>, code: String, fields: Vec<(String, V)>) -> V {
 }
 
 impl<'a> Gen<'a> {
+    /// The operator the cfg's `n <- m` makes of the name `n`: `m`, whose definition TLC
+    /// binds `n` to, or `n` itself
+    pub fn resolved<'n>(&'n self, n: &'n str) -> &'n str {
+        self.subst.get(n).map_or(n, String::as_str)
+    }
+
     pub fn t(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
         let key = format!("{ty}={expr}");
         if let Some(v) = cx.cse.get(&key) {

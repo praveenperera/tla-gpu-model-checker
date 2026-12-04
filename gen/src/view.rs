@@ -5,8 +5,9 @@
 //! as many elements as the body has parameters (SANY's `allParams`, the constants and
 //! variables it reads, directly or through the definitions it uses) prints one line
 //! `/\ p = v` per parameter, the parameters in the order of the variables, the tuple's
-//! elements in its own order; any other value prints as itself on one line, without the
-//! newline that ends a state's lines, so no blank line follows it
+//! elements in its own order; any other value, and any value of a body that is no operator
+//! application, such as a LET, prints as itself on one line, without the newline that ends a
+//! state's lines, so no blank line follows it
 //!
 //! TLC orders the parameters in a set that holds one of those that are not variables, the
 //! first SANY's hash set of them yields, which follows each node's unique id; the generator
@@ -75,35 +76,39 @@ impl View {
     }
 
     fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, String> {
-        let v = self.eval(g, state)?;
+        let over: Rc<BTreeMap<String, V>> = Rc::new(
+            state
+                .iter()
+                .map(|(k, v)| (k.clone(), V::C(v.clone())))
+                .collect(),
+        );
+        let v = self.eval(g, &over)?;
         let body = &self.def.body;
+        let p = Printer { g, over };
         match &v {
-            CV::Tup(xs) if xs.len() == self.params => Ok(self
+            // a LET is no operator application, whose value TLC prints as itself
+            CV::Tup(xs) if xs.len() == self.params && !matches!(body, Ast::Let(..)) => Ok(self
                 .lines
                 .iter()
                 .zip(xs)
                 .enumerate()
-                .map(|(i, (p, x))| {
+                .map(|(i, (name, x))| {
                     let x = match element(g, body, i) {
-                        Some(e) => printed(g, e, x, 0),
+                        Some(e) => p.printed(e, &[], x, 0),
                         None => to_tlc_string(x),
                     };
-                    format!("/\\ {p} = {x}\n")
+                    format!("/\\ {name} = {x}\n")
                 })
                 .collect()),
-            _ => Ok(printed(g, body, &v, 0)),
+            _ => Ok(p.printed(body, &[], &v, 0)),
         }
     }
 
-    fn eval(&self, g: &Gen, state: &[(String, CV)]) -> Result<CV, String> {
+    fn eval(&self, g: &Gen, over: &Rc<BTreeMap<String, V>>) -> Result<CV, String> {
         let name = &self.name;
         let cannot = |why: &str| format!("-view: VIEW {name} cannot be printed: {why}");
-        let over: BTreeMap<String, V> = state
-            .iter()
-            .map(|(k, v)| (k.clone(), V::C(v.clone())))
-            .collect();
         let mut cx = Cx {
-            over: Some(Rc::new(over)),
+            over: Some(over.clone()),
             ..Default::default()
         };
         let v =
@@ -163,38 +168,99 @@ fn element<'a>(g: &Gen<'a>, body: &'a Ast, i: usize) -> Option<&'a Ast> {
     None
 }
 
-/// `v`, the value of `body`, as TLC prints it without normalizing it: a record `body` builds
-/// lists its fields in the order `body` does, and anything else prints normalized
-fn printed(g: &Gen, body: &Ast, v: &CV, depth: usize) -> String {
-    if depth > PRINT_DEPTH {
-        return to_tlc_string(v);
-    }
-    match (body, v) {
-        (Ast::Ident(n), _) => match def_body(g, n) {
-            Some(b) => printed(g, b, v, depth + 1),
-            None => to_tlc_string(v),
-        },
-        (Ast::Record(fs), CV::Rec(vals)) if fs.len() == vals.len() => {
-            let fields: Option<Vec<String>> = fs
-                .iter()
-                .map(|(n, e)| {
-                    let (_, x) = vals.iter().find(|(k, _)| k == n)?;
-                    Some(format!("{n} |-> {}", printed(g, e, x, depth + 1)))
-                })
-                .collect();
-            match fields {
-                Some(fs) => format!("[{}]", fs.join(", ")),
-                None => to_tlc_string(v),
+/// What prints a VIEW's value over one state as TLC evaluated it
+struct Printer<'g, 'a> {
+    g: &'g Gen<'a>,
+    over: Rc<BTreeMap<String, V>>,
+}
+
+impl Printer<'_, '_> {
+    /// `v`, the value of `body`, as TLC prints it without normalizing it: a record `body`
+    /// builds lists its fields in the order `body` does, through the definitions, LETs and
+    /// branches TLC evaluated, and anything else prints normalized. `scope` holds the LET
+    /// definitions `body` sees
+    fn printed(&self, body: &Ast, scope: &[Rc<Def>], v: &CV, depth: usize) -> String {
+        if depth > PRINT_DEPTH {
+            return to_tlc_string(v);
+        }
+        let next = |b: &Ast, v: &CV| self.printed(b, scope, v, depth + 1);
+        match (body, v) {
+            (Ast::Ident(n), _) => {
+                // a LET's own definitions shadow the module's
+                if let Some(d) = scope.iter().rev().find(|d| d.name == *n) {
+                    return match d.params.is_empty() {
+                        true => next(&d.body, v),
+                        false => to_tlc_string(v),
+                    };
+                }
+                match def_body(self.g, n) {
+                    Some(b) => self.printed(b, &[], v, depth + 1),
+                    None => to_tlc_string(v),
+                }
             }
+            (Ast::Let(defs, b), _) => {
+                let scope: Vec<Rc<Def>> = scope.iter().chain(defs).cloned().collect();
+                self.printed(b, &scope, v, depth + 1)
+            }
+            (Ast::If(c, t, e), _) => match self.holds(scope, c) {
+                Some(true) => next(t, v),
+                Some(false) => next(e, v),
+                None => to_tlc_string(v),
+            },
+            // TLC takes the first arm whose guard holds, else OTHER
+            (Ast::Case(arms, other), _) => {
+                for (guard, arm) in arms {
+                    match self.holds(scope, guard) {
+                        Some(true) => return next(arm, v),
+                        Some(false) => {}
+                        None => return to_tlc_string(v),
+                    }
+                }
+                match other {
+                    Some(o) => next(o, v),
+                    None => to_tlc_string(v),
+                }
+            }
+            (Ast::Record(fs), CV::Rec(vals)) if fs.len() == vals.len() => {
+                let fields: Option<Vec<String>> = fs
+                    .iter()
+                    .map(|(n, e)| {
+                        let (_, x) = vals.iter().find(|(k, _)| k == n)?;
+                        Some(format!("{n} |-> {}", next(e, x)))
+                    })
+                    .collect();
+                match fields {
+                    Some(fs) => format!("[{}]", fs.join(", ")),
+                    None => to_tlc_string(v),
+                }
+            }
+            (Ast::Tuple(es), CV::Tup(xs)) if es.len() == xs.len() => {
+                let xs: Vec<String> = es.iter().zip(xs).map(|(e, x)| next(e, x)).collect();
+                format!("<<{}>>", xs.join(", "))
+            }
+            _ => to_tlc_string(v),
         }
-        (Ast::Tuple(es), CV::Tup(xs)) if es.len() == xs.len() => {
-            let xs: Vec<String> = es
-                .iter()
-                .zip(xs)
-                .map(|(e, x)| printed(g, e, x, depth + 1))
-                .collect();
-            format!("<<{}>>", xs.join(", "))
+    }
+
+    /// The value of the condition `c` over the state, which sees the LET definitions
+    /// `scope`; None when it is not a Boolean the state gives
+    fn holds(&self, scope: &[Rc<Def>], c: &Ast) -> Option<bool> {
+        let e = match scope {
+            [] => c.clone(),
+            _ => Ast::Let(scope.to_vec(), Box::new(c.clone())),
+        };
+        let mut cx = Cx {
+            over: Some(self.over.clone()),
+            ..Default::default()
+        };
+        match self.g.ev(&mut cx, &None, &e) {
+            Ok(V::C(CV::Bool(b)))
+                if cx.failed.is_none()
+                    && (cx.checks.iter()).all(|(code, _)| const_bool(code) == Some(true)) =>
+            {
+                Some(b)
+            }
+            _ => None,
         }
-        _ => to_tlc_string(v),
     }
 }

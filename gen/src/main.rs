@@ -490,7 +490,9 @@ pub fn postcondition_def<'m>(
 ) -> Option<(&'m Module, &'m Rc<Def>)> {
     let find = |name: &str| modules.iter().find(|m| m.name == name);
     let root = find(module)?;
-    if let Some(d) = root.defs.iter().find(|d| d.name == op) {
+    // a LOCAL one that clashes with another module's goes by the name its rename gave it
+    let local = local_name(op, module);
+    if let Some(d) = (root.defs.iter()).find(|d| d.name == op || d.name == local) {
         return Some((root, d));
     }
     let mut todo: Vec<&str> = root.extends.iter().map(String::as_str).collect();
@@ -1081,6 +1083,11 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
     })
 }
 
+/// The name `rename_local_clashes` gives the LOCAL definition `x` that `owner` hides
+fn local_name(x: &str, owner: &str) -> String {
+    format!("{x}__local_{owner}")
+}
+
 /// What `rename_local_clashes` did
 struct LocalRenames {
     /// The origins (module, name) of the definitions that still share a name with another in
@@ -1214,7 +1221,7 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
             {
                 continue;
             }
-            let y = format!("{x}__local_{owner}");
+            let y = local_name(x, &owner);
             // y may already be this very definition, renamed in the copy an INSTANCE's group
             // loaded of the module
             let free = bodies.get(&y).is_none_or(|b| {
@@ -2478,6 +2485,9 @@ struct Front {
     /// The definition the cfg's VIEW names (through a `<-`) as its module wrote it: TLC
     /// takes the view's body from there, past the cfg's module-scoped overrides
     view_written: Option<Rc<Def>>,
+    /// The definition each `-postCondition` names as its module wrote it, past the cfg's
+    /// module-scoped override of that definition, in the command line's order
+    postconditions_written: Vec<Option<Rc<Def>>>,
     /// The order TLC sorts strings and model values in
     order: stage::TlcOrder,
     /// The constant function each cfg table `F(a, b) = v` became, by its constant's name
@@ -2520,14 +2530,29 @@ fn front(args: &Args) -> Result<Front> {
             .rfind(|d| d.name == *r)
             .cloned()
     });
+    // TLC evaluates a `-postCondition` M!OP's body as M wrote it, past a module-scoped
+    // override of OP itself, so a copy takes only the overrides that rewrite other names
+    let mut written = (!args.postconditions.is_empty() && !cfg.scoped_substitutions.is_empty())
+        .then(|| modules.clone());
     for (m, x, y) in &cfg.scoped_substitutions {
         if let Some((_, n)) = shared.iter().find(|(om, _)| om == m) {
             bail!(
                 "CONSTANT {x} <-[{m}] {y}: a module holds {m}'s {n} and another of that name (a LOCAL definition), which the generator cannot tell apart"
             );
         }
-        scope_subst(&mut modules, m, x, y)?;
+        scope_subst(&mut modules, m, x, y, true)?;
+        if let Some(w) = &mut written {
+            scope_subst(w, m, x, y, false)?;
+        }
     }
+    let postconditions_written = args
+        .postconditions
+        .iter()
+        .map(|p| {
+            postcondition_def(written.as_deref().unwrap_or(&modules), &p.module, &p.op)
+                .map(|(_, d)| d.clone())
+        })
+        .collect();
     for s in &scoped_values {
         // TLC lets the substitution override the value, in either order
         if cfg
@@ -2631,6 +2656,7 @@ fn front(args: &Args) -> Result<Front> {
         levels,
         all_params,
         view_written,
+        postconditions_written,
         order,
         tables,
     })
@@ -2926,13 +2952,15 @@ fn compile_staged(
                 }
             }
         }
+        // the cfg's `Init <- Other` makes Other's definition the initial predicate, as TLC
+        // looks INIT and NEXT up after it applies the substitutions
         (None, Some(i), Some(n)) => (
             &g.defs
-                .get(i.as_str())
+                .get(g.resolved(i))
                 .ok_or_else(|| undefined("INIT", i))?
                 .body,
             &g.defs
-                .get(n.as_str())
+                .get(g.resolved(n))
                 .ok_or_else(|| undefined("NEXT", n))?
                 .body,
         ),
@@ -3561,7 +3589,7 @@ fn compile_staged(
     cx.when = rt::When::Next;
     // TLC names Next's actions after the cfg's NEXT until it splits Next at another operator
     if let (None, Some(n)) = (&cfg.spec, &cfg.next) {
-        cx.act.enter(n);
+        cx.act.enter(g.resolved(n));
     }
     g.actions.borrow_mut().clear();
     g.dead_actions.borrow_mut().clear();
@@ -5402,8 +5430,9 @@ fn lower_cpu(
 
 /// Applies the cfg's `x <-[M] y`: a definition of x that module M makes (directly or through an
 /// INSTANCE of M) becomes y, and when M defines no x, such as a built-in Nat it reads, M's own
-/// definitions read y wherever they name x
-fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str) -> Result<()> {
+/// definitions read y wherever they name x. With `replace` false a definition of x keeps the
+/// body M wrote, as TLC evaluates a `-postCondition` M!x past the override
+fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str, replace: bool) -> Result<()> {
     use std::rc::Rc;
     use warpspec_syntax::lower::Def;
     // (module index, def index, name in its own module) of every definition M made
@@ -5421,6 +5450,9 @@ fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str) -> Result<()> 
         bail!("CONSTANT {x} <-[{m}] {y}: no module {m} is loaded");
     }
     let defines = owned.iter().any(|(_, _, n)| n == x);
+    if defines && !replace {
+        return Ok(());
+    }
     for (i, j, n) in owned {
         let d = modules[i].defs[j].clone();
         let body = if defines {

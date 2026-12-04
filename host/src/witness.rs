@@ -8,7 +8,8 @@
 //! in the order the search meets it, each initial state the search starts from as `{"i": n}`
 //! (the generator counts Init's copies from Init itself, as the model keeps each once), each
 //! run of copies of a kept successor as `{"e": [from, to, copies]}`, and `{"inexact": why}`
-//! when the search stopped where it cannot say what TLC had evaluated
+//! when the search stopped where it cannot say what TLC had evaluated, or
+//! `{"init_violated": why}` when it stopped on an initial state that fails an invariant
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -77,6 +78,17 @@ impl WitnessLog {
             .ok_or_else(|| color_eyre::eyre::eyre!("checker error: a step's state is not in the witness log"))?;
         let b = self.id::<P>(t)?;
         self.line(&json!({ "e": [a, b, copies] }))
+    }
+
+    /// Says the search stopped at its initial states, one of which fails an invariant
+    /// (`why`), where what TLC had evaluated is known only when the order it computed them
+    /// in does not matter, which the generator decides from Init
+    pub fn init_violated(&mut self, why: &str) -> Result<()> {
+        if !self.inexact {
+            self.inexact = true;
+            self.line(&json!({ "init_violated": why }))?;
+        }
+        Ok(())
     }
 
     /// Says what TLC had evaluated when it stopped is not known, and why

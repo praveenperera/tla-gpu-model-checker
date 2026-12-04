@@ -170,6 +170,8 @@ pub struct RunSettings<'a> {
     pub workers: usize,
     /// Whether it checked deadlock: the cfg's CHECK_DEADLOCK, unless `--no-deadlock`
     pub deadlock: bool,
+    /// TLC's `-seed` given to a search, which `TLCGet("config").seed` reports
+    pub seed: Option<u64>,
     /// The witness log the runner wrote for the cfg's `_POSSIBLE` predicates, when it names
     /// any (`tla-gpu-host --possible-log`)
     pub possible_log: Option<&'a std::path::Path>,
@@ -280,7 +282,11 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
     if !evaluated {
         return;
     }
-    let report = match evaluate(check, &request(run, draft, verdict)) {
+    let mut req = request(run, draft, verdict);
+    if let Some(r) = &check.assumed_io {
+        req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
+    }
+    let report = match evaluate(check, &req) {
         Ok(r) => r,
         Err(e) => PostconditionReport {
             error: Some(e),
@@ -312,7 +318,8 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
 }
 
 /// What the generator reads: `{"mode", "config", "counters", "stats", "missing",
-/// "counterexample", "possible_log"}`
+/// "counterexample", "possible_log"}`, to which `apply` adds the generation's I/O record as
+/// `assumed_io`
 fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
     let (mode, counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
@@ -361,9 +368,13 @@ fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
         "worker": run.workers,
         "deadlock": run.deadlock,
     });
+    // TLC reports the seed as the Java long it parsed
+    if let Some(seed) = run.seed {
+        config["seed"] = (seed as i64).to_string().into();
+    }
     if let Some(sim) = &draft.simulation {
         let p = &sim.plan;
-        config["seed"] = p.seed.to_string().into();
+        config["seed"] = (p.seed as i64).to_string().into();
         config["traces"] = p.traces.into();
         config["depth"] = p.depth.into();
         config["aril"] = "0".into();

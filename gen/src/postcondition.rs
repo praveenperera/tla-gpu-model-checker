@@ -76,6 +76,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         order,
         tables,
         levels,
+        postconditions_written,
         ..
     } = front(args)?;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
@@ -83,7 +84,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // replayed here included, as TLC evaluated them under the run's
     let mut config = builtins_config(args, &cfg, &scoped_values)?;
     config.run = run_config(&req["config"])?;
-    let g = new_gen(
+    let mut g = new_gen(
         &modules,
         &mut uses,
         &cfg,
@@ -99,16 +100,23 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     if !cfg.possible.is_empty() {
         g.order.intern(const_eval::POSSIBLE_REGISTER);
     }
-    // the registers the ASSUMEs set, which `TLCGet("all:named")` reads; what they print and
-    // write was printed and written as the model was generated
+    // the registers the ASSUMEs set, which `TLCGet("all:named")` reads; what they print,
+    // write and run was printed, written and run as the model was generated, so the replay
+    // reads the files and processes as that generation saw them and performs nothing
     if reaches_named_set(
         &g,
         modules.iter().flat_map(|m| &m.assumes).map(|a| &a.expr),
         [],
     ) {
+        let seen = match &req["assumed_io"] {
+            Value::Null => None,
+            v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
+        };
+        let performed = g.builtins.replaying(seen);
         let printed = g.builtins.take_io();
         let assumed = crate::check_assumes(&g, &modules);
         g.builtins.replace_io(printed);
+        g.builtins.replayed(performed);
         assumed?;
     }
     let models = alias::model_values(&g);
@@ -164,7 +172,12 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         stopped = true;
     }
     // TLC's command line's postconditions come first
-    for p in args.postconditions.iter().filter(|_| !stopped) {
+    for (p, written) in args
+        .postconditions
+        .iter()
+        .zip(&postconditions_written)
+        .filter(|_| !stopped)
+    {
         let found = crate::postcondition_def(&modules, &p.module, &p.op);
         // TLC names the module that writes OP, which MOD may inherit it from
         let at = found
@@ -173,14 +186,19 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
                 || p.op.clone(),
                 |(m, r)| format!("{r} of module {}", m.name),
             );
-        // TLC evaluates the body module MOD gives OP, past the cfg's substitution for OP
-        let outcome = match found.map(|(_, d)| d) {
+        // TLC evaluates the body module MOD gives OP, past the cfg's substitutions for OP
+        let outcome = match written {
             None => Outcome::Refused(format!(
                 "Could not find operator: {} in module: {}",
                 p.op, p.module
             )),
-            Some(d) if !d.params.is_empty() => {
-                Outcome::Error(format!("The postcondition {} takes parameters", p.op))
+            // TLC evaluates the body with its parameters unbound, failing where it reads one,
+            // a place warpspec does not name
+            Some(d) if d.params.iter().any(|a| crate::pinst::mentions(&d.body, a)) => {
+                Outcome::Refused(format!(
+                    "the postcondition {} reads its parameters, which TLC evaluates unbound and fails where it reads one",
+                    p.op
+                ))
             }
             Some(d) => eval_one(&g, &p.op, &d.body),
         };

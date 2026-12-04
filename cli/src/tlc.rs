@@ -97,7 +97,8 @@ Options:
   -dfid N             depth-first iterative deepening to behaviors of at most N states
   -simulate [num=N]   walk N random behaviors [default: 10000, where TLC's is unbounded]
   -depth N            with -simulate, the most steps a behavior takes [default: 100]
-  -seed N             with -simulate, the seed of every random choice
+  -seed N             with -simulate, the seed of every random choice; a search
+                      reports it as the config record's seed
   -checkpoint MIN     save the search every MIN minutes into -metadir; 0 saves none
                       [default: 0, where TLC's is 30]
   -recover DIR        resume the search a checkpoint in DIR saved
@@ -251,6 +252,9 @@ pub struct Invocation {
     pub trace_output: TraceOutput,
     /// `-postCondition Mod!Op`, in order
     pub postconditions: Vec<crate::postcondition::Operator>,
+    /// `-seed N` outside `-simulate`: the search draws nothing from it, but
+    /// `TLCGet("config").seed` reports it
+    pub seed: Option<u64>,
     /// The last `-userFile FILE`, where what Print and PrintT print goes instead of the
     /// standard output; reading the command line created, and so truncated, each one given,
     /// as TLC does, before it reads the options after it
@@ -343,6 +347,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         dump: None,
         trace_output: TraceOutput::default(),
         postconditions: Vec::new(),
+        seed: None,
         user_file: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
@@ -473,6 +478,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                     format,
                     path: PathBuf::from(file),
                     module: ModuleName::AsTlc,
+                    after_postconditions: inv.postconditions.len(),
                 });
             }
             flag if flag.starts_with('-') && flag.len() > 1 => {
@@ -552,10 +558,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             inv.ignored
                 .push(("-depth".into(), "it applies only to -simulate"));
         }
-        if seed.is_some() {
-            inv.ignored
-                .push(("-seed".into(), "it applies only to -simulate"));
-        }
+        inv.seed = seed;
     }
     // TLC writes no counterexample file under either
     if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.dumps.is_empty() {
@@ -729,6 +732,7 @@ impl Invocation {
             cpu_backend,
             simulate: self.simulate,
             replay: None,
+            seed: self.seed,
             threads: self.workers,
             slots: None,
             compact: None,
@@ -2264,11 +2268,13 @@ mod tests {
                     format: TraceFormat::Json,
                     path: "t.json".into(),
                     module: ModuleName::AsTlc,
+                    after_postconditions: 0,
                 },
                 TraceDump {
                     format: TraceFormat::Tla,
                     path: "t.tla".into(),
                     module: ModuleName::AsTlc,
+                    after_postconditions: 0,
                 }
             ]
         );
@@ -2283,10 +2289,11 @@ mod tests {
         assert_eq!(bare.spec, PathBuf::from("S.tla"));
         assert_eq!(bare.simulate.map(|s| s.traces), Some(10_000));
 
-        let inv = parsed(&["-depth", "5", "-seed", "1", "-dfid", "6", "S"]).expect("parses");
+        let inv = parsed(&["-depth", "5", "-seed", "-1", "-dfid", "6", "S"]).expect("parses");
         assert_eq!(inv.dfid, NonZeroU32::new(6));
+        assert_eq!(inv.seed, Some(-1i64 as u64));
         let ignored: Vec<&str> = inv.ignored.iter().map(|(f, _)| f.as_str()).collect();
-        assert_eq!(ignored, ["-depth", "-seed"]);
+        assert_eq!(ignored, ["-depth"]);
 
         let cp = parsed(&["-checkpoint", "0", "S"]).expect("parses");
         assert_eq!(cp.checkpoint_minutes, None);

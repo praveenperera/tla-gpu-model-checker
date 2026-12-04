@@ -551,6 +551,9 @@ pub struct AfterCheck {
     pub flags: GenFlags,
     pub bundled: PathBuf,
     pub cache: crate::cache::Cache,
+    /// The I/O record of the generation that checked the model (`--io-record`), whose
+    /// processes the POSTCONDITIONs' replay of the ASSUMEs reads instead of running again
+    pub assumed_io: Option<String>,
 }
 
 impl AfterCheck {

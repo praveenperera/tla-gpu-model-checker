@@ -105,7 +105,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         Site::Next => {
             let next = match (&cfg.spec, &cfg.next) {
                 (Some(spec), _) => g.spec_parts(spec).map_err(|m| eyre!(m))?.1,
-                (None, Some(n)) => &g.defs.get(n.as_str()).ok_or(eyre!("no NEXT {n}"))?.body,
+                (None, Some(n)) => &g.defs.get(g.resolved(n)).ok_or(eyre!("no NEXT {n}"))?.body,
                 (None, None) => bail!("the cfg names no NEXT"),
             };
             let constraints = cfg

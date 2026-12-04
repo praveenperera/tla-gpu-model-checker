@@ -903,6 +903,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             format,
             path: path?,
             module: trace_dump::ModuleName::Stem,
+            after_postconditions: 0,
         })
     })
     .collect();
@@ -922,6 +923,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             seed: args.seed.unwrap_or_else(check::random_seed),
         }),
         replay: args.replay,
+        seed: None,
         threads: args.threads,
         slots: args.slots,
         compact: args.compact,

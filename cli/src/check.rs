@@ -132,6 +132,9 @@ pub struct CheckOptions {
     pub simulate: Option<Simulate>,
     /// `--replay N`: walk behavior N of the simulation alone, on the CPU
     pub replay: Option<u64>,
+    /// TLC's `-seed` given to a search, which draws nothing from it but whose
+    /// `TLCGet("config").seed` the POSTCONDITIONs and `_POSSIBLE` predicates read
+    pub seed: Option<u64>,
     pub threads: Threads,
     pub slots: Option<u64>,
     pub compact: Option<u64>,
@@ -331,6 +334,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 deadlock: !opts.no_deadlock
                     && warpspec_syntax::cfg::parse_file(&check.cfg)
                         .is_ok_and(|c| c.check_deadlock()),
+                seed: opts.seed,
                 possible_log: opts.diagnostics.possible_log.as_deref(),
             };
             crate::postcondition::apply(&check, &settings, &mut draft, &mut verdict);
@@ -532,6 +536,7 @@ pub(crate) fn prepare(
         flags: opts.generator.clone(),
         bundled: bundled.modules_dir(),
         cache: cache.clone(),
+        assumed_io: None,
     });
 
     report.continue_search = opts.continue_search;
@@ -630,6 +635,12 @@ pub(crate) fn prepare(
         }
     };
     report.timings.generate_s = generated.seconds;
+    // TLC ran the ASSUMEs' processes once, so evaluating the POSTCONDITIONs replays what this
+    // generation saw them give
+    if let Some(a) = after.as_mut() {
+        a.assumed_io =
+            (generated.io_record.as_deref()).and_then(|p| std::fs::read_to_string(p).ok());
+    }
     // the summary states the cfg's deadlock check, which --no-deadlock overrides at run time
     report.model_summary = generated.summary.as_ref().map(|s| {
         if opts.no_deadlock {

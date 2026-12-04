@@ -619,8 +619,10 @@ fn search<P: Spec>(
     // TLC evaluates the _POSSIBLE state predicates on each initial state as it computes it,
     // and stops at the first that fails a check, whose place among them is not known here
     if let Some(w) = dump.witness.as_mut() {
-        if dump.stopped || bound.levels == Some(0) {
-            w.inexact("an initial state fails a check, and which initial states TLC computed before it is not known")?;
+        if dump.stopped {
+            w.init_violated("an initial state fails an invariant")?;
+        } else if bound.levels == Some(0) {
+            w.inexact("the search stopped at its initial states, and which TLC computed is not known")?;
         } else {
             for s in P::init() {
                 w.init::<P>(s)?;

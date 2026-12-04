@@ -1196,6 +1196,71 @@ fn possible_reads_the_run_as_tlc_does() {
     );
 }
 
+/// The _POSSIBLE predicates are evaluated on the states and steps of the INIT and NEXT the
+/// cfg's overrides make, on the run's -seed, and on an initial state that fails an
+/// invariant, as TLC evaluates them
+#[test]
+fn possible_reads_what_the_run_evaluated() {
+    let run = |args: &[&str], spec: &str| {
+        let spec = format!("cli/tests/specs/tlc/{spec}");
+        let args = [&["-workers", "1"][..], args, &[spec.as_str()][..]].concat();
+        let out = tlc(&args);
+        (out.status.code(), stdout(&out))
+    };
+    // Init <- OtherInit starts at x = 1, so Zero is never witnessed
+    let (code, text) = run(&["-config", "PossibleOverrideInit.cfg"], "PossibleOverride");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("[Zero |-> 0]\nError: The _POSSIBLE predicate Zero at line 10, col 9 to line 10, col 13 of module PossibleOverride was never witnessed.\n"),
+        "{text}"
+    );
+    // Next <- OtherNext reaches x = 2
+    let (code, text) = run(&["-config", "PossibleOverrideNext.cfg"], "PossibleOverride");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(!text.contains("never witnessed"), "{text}");
+
+    // the seed a search was given, as the Java long TLC parsed
+    let (code, text) = run(&["-seed", "123"], "PossibleSeed");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("[Unseeded |-> 0]\nError: The _POSSIBLE predicate Unseeded at line 7, col 13 to line 7, col 50 of module PossibleSeed was never witnessed.\n"),
+        "{text}"
+    );
+    let (code, text) = run(&["-seed", "5"], "PossibleSeed");
+    assert_eq!(code, Some(0), "{text}");
+    for args in [
+        &["-seed", "-7", "-config", "PossibleSeedShow.cfg"][..],
+        &[
+            "-simulate",
+            "num=1",
+            "-seed",
+            "-7",
+            "-config",
+            "PossibleSeedShow.cfg",
+        ],
+    ] {
+        let (code, text) = run(args, "PossibleSeed");
+        assert_eq!(code, Some(0), "{args:?}: {text}");
+        assert!(text.contains("\"-7\"\n"), "{args:?}: {text}");
+    }
+
+    // TLC evaluated One on the initial state before its invariant failed
+    let (code, text) = run(&[], "PossibleInitInv");
+    assert_eq!(code, Some(12), "{text}");
+    assert!(
+        text.contains("Error: Invariant Inv is violated by the initial state:\nx = 0\n\n[One |-> 0]\nError: The _POSSIBLE predicate One at line 8, col 8 to line 8, col 12 of module PossibleInitInv was never witnessed.\n"),
+        "{text}"
+    );
+    // TLC stops with Fails's error before the invariant, which warpspec does not reproduce
+    let (code, text) = run(&["-config", "PossibleInitInvFails.cfg"], "PossibleInitInv");
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("Error: _POSSIBLE Fails: evaluating it on a state the search met fails"),
+        "{text}"
+    );
+    assert!(!text.contains("Invariant Inv is violated"), "{text}");
+}
+
 /// A CONSTRAINT that keeps none of Init's states still counts their level, as TLC does
 /// (issue #35): depth 1 in the totals, the JSON report and TLCGet("diameter")
 #[test]
@@ -1391,6 +1456,159 @@ fn postconditions_read_what_tlc_reads() {
         text.contains("Error: Parsing or semantic analysis failed.\n"),
         "{text}"
     );
+
+    // TLC evaluates the body MOD wrote, past a module-scoped override of OP itself
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "PostOverrideScoped.cfg",
+        "-postCondition",
+        "PostDefs!Good",
+        "cli/tests/specs/tlc/PostOverride",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(10), "{text}");
+    assert!(
+        text.contains(
+            "Error: Postcondition Good at line 2, col 9 to line 2, col 13 of module PostDefs is false.\n"
+        ),
+        "{text}"
+    );
+
+    // a constant definition that reads a register is computed at its use, where its named
+    // write lands, and one that only writes at startup, where it goes nowhere
+    let out = tlc(&["-workers", "1", "cli/tests/specs/tlc/PostNamedRead"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(
+            "(\"s:w\" :> <<1>> @@ \"s:o\" :> <<1>> @@ \"s:l\" :> <<4>> @@ \"s:n\" :> <<2>>)\n"
+        ),
+        "{text}"
+    );
+
+    // TLC evaluates an operator's body with its parameters unbound, and finds MOD's own
+    // LOCAL definition whatever another module defines LOCAL by the same name
+    let post = |op: &str| {
+        let out = tlc(&[
+            "-workers",
+            "1",
+            "-postCondition",
+            op,
+            "cli/tests/specs/tlc/PostArg",
+        ]);
+        (out.status.code(), stdout(&out))
+    };
+    for (op, code, error) in [
+        ("PostArgDefs!WithArg", 0, None),
+        (
+            "PostArgDefs!FalseArg",
+            10,
+            Some(
+                "Error: Postcondition FalseArg at line 4, col 19 to line 4, col 23 of module PostArgDefs is false.\n",
+            ),
+        ),
+        (
+            "PostArgDefs!Only",
+            10,
+            Some(
+                "Error: Postcondition Only at line 6, col 15 to line 6, col 19 of module PostArgDefs is false.\n",
+            ),
+        ),
+        ("PostArgOther!Only", 0, None),
+        // TLC fails where the body reads a parameter, a place warpspec does not name
+        (
+            "PostArgDefs!UsesArg",
+            1,
+            Some("the postcondition UsesArg reads its parameters"),
+        ),
+    ] {
+        let (got, text) = post(op);
+        assert_eq!(got, Some(code), "{op}: {text}");
+        match error {
+            Some(e) => assert!(text.contains(e), "{op}: {text}"),
+            None => assert!(!text.contains("Error:"), "{op}: {text}"),
+        }
+    }
+}
+
+/// An ASSUME's process runs once, as TLC runs it, though a POSTCONDITION reads the named
+/// register it set
+#[cfg(unix)]
+#[test]
+fn assumes_run_their_processes_once() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    for f in ["PostNamedExec.tla", "PostNamedExec.cfg"] {
+        std::fs::copy(repo().join(DIR).join(f), work.path().join(f)).expect("copy the spec");
+    }
+    let out = tlc_in(work.path(), &["-workers", "1", "PostNamedExec"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(
+        std::fs::read_to_string(work.path().join("runs.txt")).expect("the process's file"),
+        "ran\n"
+    );
+}
+
+/// TLC writes each -dumpTrace file as a POSTCONDITION of its own, among the command line's
+/// -postConditions, so one that fails before it leaves the file unwritten
+#[test]
+fn dumps_follow_the_postconditions_before_them() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let (json, tla) = (work.path().join("t.json"), work.path().join("t.tla"));
+    let (json_s, tla_s) = (json.to_str().expect("UTF-8"), tla.to_str().expect("UTF-8"));
+    for (args, written) in [
+        (
+            &[
+                "-postCondition",
+                "PostDefs!Good",
+                "-dumpTrace",
+                "json",
+                json_s,
+            ][..],
+            [false, false],
+        ),
+        (
+            &[
+                "-dumpTrace",
+                "json",
+                json_s,
+                "-postCondition",
+                "PostDefs!Good",
+                "-dumpTrace",
+                "tla",
+                tla_s,
+            ],
+            [true, false],
+        ),
+        (
+            &[
+                "-postCondition",
+                "PostDefs!Bad",
+                "-dumpTrace",
+                "json",
+                json_s,
+                "-dumpTrace",
+                "tla",
+                tla_s,
+            ],
+            [true, true],
+        ),
+    ] {
+        let _ = std::fs::remove_file(&json);
+        let _ = std::fs::remove_file(&tla);
+        let args = [
+            &["-workers", "1"][..],
+            args,
+            &["cli/tests/specs/tlc/PostDump"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{args:?}: {text}");
+        assert_eq!([json.exists(), tla.exists()], written, "{args:?}: {text}");
+    }
 }
 
 /// `-userFile` writes what Print and PrintT print to the file, startup's included, and
@@ -1528,6 +1746,25 @@ fn view_prints_constants_and_records_as_tlc_does() {
         "State 1: <Initial predicate>\n[yCopy |-> 17, xCopy |-> 0, const |-> 6, nested |-> [z |-> 1, a |-> 7]]\n\
          State 2: <Next>\n[yCopy |-> 17, xCopy |-> 1, const |-> 6, nested |-> [z |-> 1, a |-> 7]]\n\
          State 3: <Next>\n[yCopy |-> 17, xCopy |-> 2, const |-> 6, nested |-> [z |-> 1, a |-> 7]]\n"
+    );
+    // a LET's tuple prints as itself, and each record as the branch TLC took builds it
+    assert_eq!(
+        run("ViewConstsLet.cfg"),
+        "State 1: <Initial predicate>\n<<7, 6, 17, 0>>\n\
+         State 2: <Next>\n<<7, 6, 17, 1>>\n\
+         State 3: <Next>\n<<7, 6, 17, 2>>\n"
+    );
+    assert_eq!(
+        run("ViewConstsBranch.cfg"),
+        "State 1: <Initial predicate>\n[z |-> 0, a |-> 7]\n\
+         State 2: <Next>\n[q |-> 1, b |-> 17]\n\
+         State 3: <Next>\n[q |-> 2, b |-> 17]\n"
+    );
+    assert_eq!(
+        run("ViewConstsArms.cfg"),
+        "State 1: <Initial predicate>\n[y |-> 0, b |-> 7]\n\
+         State 2: <Next>\n[z |-> 1, a |-> 6]\n\
+         State 3: <Next>\n[y |-> 2, b |-> 7]\n"
     );
 }
 
