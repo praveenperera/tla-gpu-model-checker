@@ -159,9 +159,10 @@ const BUILTIN: &[(&str, &str)] = &[
 
 /// The operators of `BUILTIN` that mean their module's definition where the spec calls them:
 /// those no lowered module defines, and those whose last definition, as a later one replaces
-/// an earlier one, is their module's own. A spec's own `Range` or, without Sequences, its own
-/// `Len` is staged as written, as TLC evaluates it
-pub fn builtins(modules: &[Module]) -> HashSet<&'static str> {
+/// an earlier one, is their module's own with its built-in text (`builtin_text`). A spec's
+/// own `Range`, a local `Functions.tla` or a nested module `Functions` that changes it, or,
+/// without Sequences, a spec's own `Len` is staged as written, as TLC evaluates it
+pub fn builtins(modules: &[Module], builtin_text: &HashSet<String>) -> HashSet<&'static str> {
     BUILTIN
         .iter()
         .filter(|(owner, op)| {
@@ -171,10 +172,11 @@ pub fn builtins(modules: &[Module]) -> HashSet<&'static str> {
                 .find(|m| m.defs.iter().any(|d| d.name == *op));
             last.is_none_or(|m| {
                 // a definition a bare INSTANCE brought in is its module of origin's
-                m.origins
+                let origin = m
+                    .origins
                     .get(*op)
-                    .map_or(m.name.as_str(), |(om, _)| om.as_str())
-                    == *owner
+                    .map_or(m.name.as_str(), |(om, _)| om.as_str());
+                origin == *owner && builtin_text.contains(*owner)
             })
         })
         .map(|(_, op)| *op)

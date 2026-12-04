@@ -196,3 +196,32 @@ fn a_spec_s_own_definition_of_a_native_name_is_evaluated() {
         }
     }
 }
+
+/// A CommunityModules module the spec supplies itself, as a local `Functions.tla` or a nested
+/// module, is the one TLC evaluates, not the evaluator's native Range: with `Range(s) == {0}`
+/// the local file violates Inv on the initial state x = 0 (exit 12), since TLC evaluates
+/// `Range(<<x + 1>>)` on states though Range ignores its argument, and the nested module makes
+/// the constant invariant FALSE at startup (exit 151)
+#[test]
+fn a_spec_s_own_community_module_is_evaluated() {
+    let functions = "---- MODULE Functions ----\nRange(s) == {0}\n====\n";
+    let local = "---- MODULE Counter ----\nEXTENDS Naturals, Functions\nVARIABLE x\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1\nInv == Range(<<x + 1>>) # {0}\n====\n";
+    let inner = "---- MODULE Counter ----\nEXTENDS Naturals\n---- MODULE Functions ----\nRange(s) == {0}\n====\nINSTANCE Functions\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Range(<<1>>) # {0}\n====\n";
+    for backend in BACKENDS {
+        let (code, v) = beside("Functions", functions, local, backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        let xs: Vec<i64> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().expect("x"))
+            .collect();
+        assert_eq!(xs, [0], "{backend}: {v}");
+
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let (code, v) = check(dir.path(), inner, backend);
+        assert_eq!(code, Some(151), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "config", "{backend}: {v}");
+    }
+}

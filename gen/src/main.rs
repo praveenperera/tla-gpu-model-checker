@@ -1379,6 +1379,18 @@ fn startup_value(g: &Gen, body: &Ast) -> Startup {
     }
 }
 
+/// The body of definition `r` when TLC computes it once at startup as a constant: it has no
+/// parameters and its level is constant. TLC decides that by a bound on the level that counts
+/// every argument (`reach`), so `Inv == Range(<<x>>) # {0}` is evaluated on states though
+/// SANY finds it constant when Range ignores its argument
+fn startup_constant<'a>(g: &Gen<'a>, levels: &HashMap<String, Level>, r: &str) -> Option<&'a Ast> {
+    let d = g.defs.get(r)?;
+    (levels.get(r) == Some(&Level::Constant)
+        && d.params.is_empty()
+        && !reach(r, g, &mut HashMap::new()).1)
+        .then_some(&d.body)
+}
+
 /// Whether the cfg's INVARIANT or PROPERTY `n` is a constant-level definition, which TLC
 /// evaluates once at startup rather than on states
 fn constant_check<'a>(
@@ -1390,9 +1402,7 @@ fn constant_check<'a>(
     if constants.contains(n) {
         return None;
     }
-    let r = g.subst.get(n).map_or(n, String::as_str);
-    let d = g.defs.get(r)?;
-    (levels.get(r) == Some(&Level::Constant) && d.params.is_empty()).then_some(&d.body)
+    startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
 }
 
 /// Refuses a constant-level INVARIANT or PROPERTY whose value is not TRUE, as TLC does once,
@@ -1499,6 +1509,67 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
     Ok(())
 }
 
+/// The operators that print, draw, or read or write a file through TLC's Java
+const ACTS: &[&str] = &[
+    "Print",
+    "PrintT",
+    "RandomElement",
+    "JsonSerialize",
+    "ndJsonSerialize",
+    "CSVWrite",
+    "IOSerialize",
+    "Serialize",
+    "JsonDeserialize",
+    "ndJsonDeserialize",
+    "Deserialize",
+    "CSVWriteRecord",
+    "CSVRead",
+    "CSVRecords",
+    "CBORSerialize",
+    "CBORDeserialize",
+    "SVGSerialize",
+    "RandomSubset",
+    "RandomSetOfSubsets",
+    "TestRandomSetOfSubsets",
+];
+
+/// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
+/// one that is not at constant level, as TLC bounds a level (`getLevelBound`): through every
+/// name its body and its calls' arguments use, whether or not the callee reads them
+fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, bool) {
+    if let Some(r) = seen.get(n) {
+        return *r;
+    }
+    let r = if ACTS.contains(&n) {
+        (true, false)
+    } else if matches!(n, "TLCGet" | "TLCSet") || g.vars.iter().any(|v| v == n) {
+        (false, true)
+    } else if let Some(d) = g.defs.get(n) {
+        // a recursive definition reaches what it reaches without itself
+        seen.insert(n.to_string(), (false, false));
+        let mut names = BTreeSet::new();
+        idents(&d.body, &mut names);
+        names.iter().fold((false, false), |(a, s), m| {
+            let (ma, ms) = reach(m, g, seen);
+            (a || ma, s || ms)
+        })
+    } else {
+        (false, false)
+    };
+    seen.insert(n.to_string(), r);
+    r
+}
+
+/// The names `a` uses, as identifiers or operators it applies
+fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) {
+    if let Ast::Ident(x) | Ast::Apply(x, _) = a {
+        out.insert(x);
+    }
+    for c in warpspec_syntax::lower::children(a) {
+        idents(c, out);
+    }
+}
+
 /// The definitions TLC computes before the ASSUMEs that print, draw, or read or write a file
 /// through its Java, in module order. TLC evaluates every definition without parameters at
 /// constant level once at startup and keeps its value; only those reaching such an operator
@@ -1507,61 +1578,6 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
 /// reaches a variable, `TLCGet` or `TLCSet` is not at constant level, and TLC computes it at
 /// each use
 fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
-    const ACTS: &[&str] = &[
-        "Print",
-        "PrintT",
-        "RandomElement",
-        "JsonSerialize",
-        "ndJsonSerialize",
-        "CSVWrite",
-        "IOSerialize",
-        "Serialize",
-        "JsonDeserialize",
-        "ndJsonDeserialize",
-        "Deserialize",
-        "CSVWriteRecord",
-        "CSVRead",
-        "CSVRecords",
-        "CBORSerialize",
-        "CBORDeserialize",
-        "SVGSerialize",
-        "RandomSubset",
-        "RandomSetOfSubsets",
-        "TestRandomSetOfSubsets",
-    ];
-    /// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
-    /// one that is not at constant level
-    fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, bool) {
-        if let Some(r) = seen.get(n) {
-            return *r;
-        }
-        let r = if ACTS.contains(&n) {
-            (true, false)
-        } else if matches!(n, "TLCGet" | "TLCSet") || g.vars.iter().any(|v| v == n) {
-            (false, true)
-        } else if let Some(d) = g.defs.get(n) {
-            // a recursive definition reaches what it reaches without itself
-            seen.insert(n.to_string(), (false, false));
-            let mut names = BTreeSet::new();
-            idents(&d.body, &mut names);
-            names.iter().fold((false, false), |(a, s), m| {
-                let (ma, ms) = reach(m, g, seen);
-                (a || ma, s || ms)
-            })
-        } else {
-            (false, false)
-        };
-        seen.insert(n.to_string(), r);
-        r
-    }
-    fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) {
-        if let Ast::Ident(x) | Ast::Apply(x, _) = a {
-            out.insert(x);
-        }
-        for c in warpspec_syntax::lower::children(a) {
-            idents(c, out);
-        }
-    }
     let mut seen = HashMap::new();
     modules
         .iter()
@@ -2513,7 +2529,7 @@ fn new_gen<'a>(
         .chain(scoped_values.iter().map(|s| s.module.as_str()))
         .collect();
     let natives = bundled::natives(modules, &uses.builtin_text, &substituted, &scoped);
-    let evaluated = bundled::builtins(modules);
+    let evaluated = bundled::builtins(modules, &uses.builtin_text);
     // each final definition's fresh variables; a name two modules share is refused above
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = modules
         .iter()
@@ -2661,11 +2677,8 @@ fn compile_staged(
             // TLC computes a constant SPECIFICATION as it computes the initial states, and
             // refuses it with its value
             let r = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
-            if let Some(d) = g.defs.get(r)
-                && d.params.is_empty()
-                && levels.get(r) == Some(&Level::Constant)
-            {
-                match startup_value(&g, &d.body) {
+            if let Some(body) = startup_constant(&g, &levels, r) {
+                match startup_value(&g, body) {
                     Startup::Value(v) => {
                         return Err(config_error(format!("The value of {s} is equal to {v}")));
                     }
