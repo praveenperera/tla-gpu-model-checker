@@ -1994,23 +1994,27 @@ impl<'a> Gen<'a> {
         }
         self.log_check(cx, &ok, kind);
         // a check that one of its own guards states holds wherever it is evaluated
-        if cx.conds.contains(&ok) {
-            return;
+        if cx.conds.is_empty() || !cx.conds.contains(&ok) {
+            let guard = self.conds_guard(cx);
+            self.add_check(cx, guard, ok, kind);
         }
-        let guard = if cx.conds.is_empty() {
-            None
-        } else {
-            let all = cx.conds.join(" && ");
-            Some(match cx.guard_tmps.get(&all) {
-                Some(t) => t.clone(),
-                None => {
-                    let t = self.t(cx, "bool", all.clone());
-                    cx.guard_tmps.insert(all, t.clone());
-                    t
-                }
-            })
-        };
-        self.add_check(cx, guard, ok, kind);
+    }
+
+    /// The temp holding the conjunction of the conds of the arms being evaluated, true
+    /// exactly where TLC evaluates them; None outside any arm
+    pub fn conds_guard(&self, cx: &mut Cx) -> Option<String> {
+        if cx.conds.is_empty() {
+            return None;
+        }
+        let all = cx.conds.join(" && ");
+        Some(match cx.guard_tmps.get(&all) {
+            Some(t) => t.clone(),
+            None => {
+                let t = self.t(cx, "bool", all.clone());
+                cx.guard_tmps.insert(all, t.clone());
+                t
+            }
+        })
     }
 
     /// Records a check raised under the current conds in every memoized staging in

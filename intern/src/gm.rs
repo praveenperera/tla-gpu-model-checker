@@ -538,11 +538,10 @@ impl Lazy {
                     return other_kind("a function");
                 }
                 let dom = a.rt_domain(x)?;
-                let ks = a.set_members(dom, "\\in")?;
-                if !d.same_as(a, ks)? {
+                if !d.same_as(a, dom, matches!(a.get(x), ArenaVal::Seq(_)))? {
                     return Ok(false);
                 }
-                for &k in ks {
+                for &k in a.set_members(dom, "\\in")? {
                     if !r.holds(a, a.rt_apply(x, k)?)? {
                         return Ok(false);
                     }
@@ -554,12 +553,13 @@ impl Lazy {
                     if have.len() != fs.len() {
                         return Ok(false);
                     }
-                    // the fields compare by name, whatever order each lists them in
-                    for (n, s) in fs {
-                        let Some(&(_, v)) = have.iter().find(|(m, _)| m.raw() == *n) else {
-                            return Ok(false);
-                        };
-                        if !s.holds(a, v)? {
+                    // TLC walks both field lists in its order of names, stopping at the first
+                    // name that differs or value outside its set, so that order decides
+                    // which field's error it meets
+                    let mut want: Vec<&(u32, Lazy)> = fs.iter().collect();
+                    want.sort_by_key(|(n, _)| a.str_rank(StrId::from_raw(*n)));
+                    for (&(m, v), (n, s)) in have.iter().zip(want) {
+                        if m.raw() != *n || !s.holds(a, v)? {
                             return Ok(false);
                         }
                     }
@@ -595,11 +595,15 @@ impl Lazy {
         }
     }
 
-    /// Whether this set is exactly the members `ks`, for a function set's domain: a finite
-    /// set is listed, at most as far as `ks` reaches, and compared member by member
-    fn same_as(&self, a: &InternArena, ks: &[Handle]) -> Rt<bool> {
-        match self.list(a, ks.len())? {
-            Listed::Set(s) => Ok(a.set_members(s, "a function set")? == ks),
+    /// Whether this set equals `dom`, a function's domain, as TLC's `SetOfFcnsValue.member`
+    /// decides: a finite set is listed, at most as far as `dom` reaches, and compared with
+    /// TLC's equality, which fails on members it cannot compare. A sequence's domain asks
+    /// the set (`fcn.intv.equals`), any other function's the set asks it
+    fn same_as(&self, a: &InternArena, dom: Handle, seq: bool) -> Rt<bool> {
+        let n = a.set_members(dom, "\\in")?.len();
+        match self.list(a, n)? {
+            Listed::Set(s) if seq => a.rt_eq(dom, s),
+            Listed::Set(s) => a.rt_eq(s, dom),
             Listed::Over => Ok(false),
             Listed::Unlisted => Err(RtError::TooLarge {
                 what: "the domain of a function set",

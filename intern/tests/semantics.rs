@@ -804,6 +804,21 @@ fn described_sets_refuse_other_kinds_as_tlc_does() {
     assert_eq!(gm::mem_lazy(&a, f2, &sets[6]), (false, true));
     assert_eq!(gm::mem_lazy(&a, fx, &sets[6]), (false, false));
     assert_eq!(gm::mem_lazy(&a, rec1, &sets[6]), (false, false));
+    // <<1>> \in [{"bad"} -> Nat] compares the domains {1} and {"bad"}: TLC's error
+    let bad_dom = Lazy::FuncSet(Box::new(Lazy::Fin(h(&a, set(vec![s("bad")])).raw())), nat());
+    let one_seq = h(&a, seq(ints(&[1]))).raw();
+    assert_eq!(gm::mem_lazy(&a, one_seq, &bad_dom), (false, false));
+    // fields are checked in TLC's order of names: in an arena that met "z" before "a",
+    // [z |-> 1, a |-> 2] meets 1 \in STRING first, or else 1 \in {0}
+    let b = InternArena::new();
+    let za = h(&b, rec(vec![("z", int(1)), ("a", int(2))])).raw();
+    let (z, a_) = (b.str_id("z").unwrap().raw(), b.str_id("a").unwrap().raw());
+    let zero = || Lazy::Fin(h(&b, set(ints(&[0]))).raw());
+    let str_first = Lazy::RecSet(vec![(a_, zero()), (z, Lazy::Str)]);
+    assert_eq!(gm::mem_lazy(&b, za, &str_first), (false, false));
+    let zero_first = Lazy::RecSet(vec![(a_, Lazy::Str), (z, zero())]);
+    assert_eq!(gm::mem_lazy(&b, za, &zero_first), (false, true));
+
     let sub = Lazy::Subset(nat());
     assert_eq!(gm::mem_lazy(&a, untyped, &sub), (false, false));
     assert_eq!(gm::mem_lazy(&a, one, &sub), (false, false));

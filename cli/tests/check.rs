@@ -4591,6 +4591,10 @@ fn interned_loops_follow_tlc() {
         ("InternModelNat", Tlc::Pass(2, 2, 2)),
         ("InternFunDomain", Tlc::Pass(2, 2, 2)),
         ("InternProdStop", Tlc::Pass(1, 1, 1)),
+        ("InternSkippedNames", Tlc::Violation),
+        ("InternDomainKinds", Tlc::EvalError),
+        ("InternRecFieldOrder", Tlc::EvalError),
+        ("InternRecFieldOrderRev", Tlc::Pass(2, 2, 2)),
     ];
     for (name, want) in cases {
         let spec = format!("specs/regress/{name}.tla");

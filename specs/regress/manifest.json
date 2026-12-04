@@ -4607,6 +4607,45 @@
           "stateDepth": 1
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternSkippedNames.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternSkippedNames.cfg",
+          "result": "safety failure: Bad"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternDomainKinds.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternDomainKinds.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternRecFieldOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternRecFieldOrder.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternRecFieldOrderRev.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternRecFieldOrderRev.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }

@@ -305,13 +305,24 @@ impl Gen<'_> {
     }
 
     /// Calls `gm::f` with the arena, binding `(value, ok)` and raising TLC's error where the
-    /// evaluation reaches a failure; the value's temp
+    /// evaluation reaches a failure; the value's temp. Inside an arm TLC may skip, the call
+    /// runs only where TLC evaluates it, since a call can intern a new string and so rank it
+    /// before strings TLC builds first
     pub fn h_call(&self, cx: &mut Cx, ty: &str, f: &str, args: &str) -> String {
-        let t = self.t(
-            cx,
-            &format!("({ty}, bool)"),
-            format!("gm::{f}(arena(), {args})"),
-        );
+        let call = format!("gm::{f}(arena(), {args})");
+        let call = match self.conds_guard(cx) {
+            None => call,
+            // a skipped arm's value is never read, so any value of its type stands in
+            Some(g) => {
+                let unread = match ty {
+                    "u32" => "gm::boolean(arena(), false)".to_string(),
+                    "bool" => "false".to_string(),
+                    _ => "Default::default()".to_string(),
+                };
+                format!("if {g} {{ {call} }} else {{ ({unread}, true) }}")
+            }
+        };
+        let t = self.t(cx, &format!("({ty}, bool)"), call);
         self.check(cx, format!("{t}.1"), Kind::Error);
         self.t(cx, ty, format!("{t}.0"))
     }
