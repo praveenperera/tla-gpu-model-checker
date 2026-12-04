@@ -6,7 +6,7 @@
 //! and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table
 
 use crate::cv::{CV, Sym, Univ};
-use crate::stage::{Kind, V};
+use crate::stage::{Kind, SparseHelpers, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -1263,39 +1263,26 @@ pub fn slot_of(fp: u64, cap: u64) -> u64 {
 "#,
     );
     live(&mut o, &m.live);
-    let helpers = sparse_helpers(&o);
-    o.push_str(&helpers);
+    o.push_str(&sparse_helpers(&m.sparse));
     o
 }
 
-/// The sparse-set helpers the model's code `o` calls, one copy per size: `sp_build_K_L` for
-/// each `K` slots built from `L` candidates, `sp_keep_K` for each `K`. They are spelled out
-/// per size rather than over const generics, which the MSL lowering (warpspec-lir) lacks
-fn sparse_helpers(o: &str) -> String {
-    // the digits and underscores of each call's suffix, such as "16_20" in sp_build_16_20(
-    let sizes = |prefix: &str| -> BTreeSet<String> {
-        o.match_indices(prefix)
-            .filter_map(|(i, _)| {
-                let rest = &o[i + prefix.len()..];
-                let end = rest.find(|c: char| !c.is_ascii_digit() && c != '_')?;
-                (end > 0 && rest[end..].starts_with('(')).then(|| rest[..end].to_string())
-            })
-            .collect()
-    };
+/// The sparse-set helpers `h` records the model's code calling, one copy per size:
+/// `sp_build_K_L` for each `K` slots built from `L` candidates, `sp_keep_K` for each `K`.
+/// They are spelled out per size rather than over const generics, which the MSL lowering
+/// (warpspec-lir) lacks
+fn sparse_helpers(h: &SparseHelpers) -> String {
     let mut out = String::new();
-    for kl in sizes("sp_build_") {
-        let Some((k, l)) = kl.split_once('_') else {
-            continue;
-        };
+    for &(k, l) in &h.build {
         out.push_str(
             &SP_BUILD
-                .replace("SP_KL", &kl)
-                .replace("SP_K", k)
-                .replace("SP_L", l),
+                .replace("SP_KL", &format!("{k}_{l}"))
+                .replace("SP_K", &k.to_string())
+                .replace("SP_L", &l.to_string()),
         );
     }
-    for k in sizes("sp_keep_") {
-        out.push_str(&SP_KEEP.replace("SP_K", &k));
+    for &k in &h.keep {
+        out.push_str(&SP_KEEP.replace("SP_K", &k.to_string()));
     }
     out
 }

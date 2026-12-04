@@ -25,6 +25,7 @@ use map::holds_map;
 mod fold;
 mod rtfun;
 mod sparse;
+pub use sparse::SparseHelpers;
 
 #[derive(Clone, Debug)]
 pub enum V {
@@ -572,6 +573,8 @@ pub struct Gen<'a> {
     pub stops: RefCell<HashMap<usize, (Rc<Univ>, StopRows)>>,
     /// The constants the model interns, which its seed replays (`dynv`)
     pub seeds: RefCell<dynv::Seeds>,
+    /// The sparse-set helpers the staged code calls, which the model defines
+    pub sparse: RefCell<SparseHelpers>,
     /// The definitions TLC computes once at startup that print, draw, or read or write a file
     /// (`startup_defs`), in module order: a use reads the value computed then, so an
     /// invariant, constraint or action never inlines one and prints again for each state

@@ -1806,6 +1806,8 @@ pub struct Model {
     pub interned: Vec<(String, String)>,
     /// what TLC's runtime operators need, for a model that runs them as the search does
     pub rt: Option<rt::RtModel>,
+    /// The sparse-set helpers the model's code calls, recorded as their calls were staged
+    pub sparse: stage::SparseHelpers,
 }
 
 /// The cfg's VIEW staged over `s`: the statements, the checks evaluating it raised (joined, or
@@ -2563,6 +2565,7 @@ fn new_gen<'a>(
         stops: Default::default(),
         builtins,
         seeds,
+        sparse: Default::default(),
         startup: Vec::new(),
         tlc_ints: false,
     }
@@ -3884,6 +3887,7 @@ fn compile_staged(
         init_error,
         live,
         rt,
+        sparse: g.sparse.take(),
     };
     notes.extend(g.builtins.take_notes());
     let report = Report {
