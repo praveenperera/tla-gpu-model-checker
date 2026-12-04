@@ -363,6 +363,69 @@ fn a_level_that_already_failed_writes_no_spill_file() {
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
+/// A guard of 1500 conjuncts nests the model's IR 1500 deep, which lowering, compiling,
+/// cloning and dropping it recurse through; none of that may run on a main thread, whose
+/// stack here is 256 KiB, in the CLI or in the runner, nor may the trace's compile
+#[cfg(unix)]
+#[test]
+fn a_deeply_nested_model_checks_and_traces_on_a_small_main_stack() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // `% (k + 7) # k + 5` keeps each conjunct runtime-valued, so the generator folds none
+    let guard: String = (1..=1500)
+        .map(|k| format!("        /\\ (x * {k} + y) % {} # {}\n", k + 7, k + 5))
+        .collect();
+    let spec = dir.path().join("DeepGuard.tla");
+    std::fs::write(
+        &spec,
+        format!(
+            "---- MODULE DeepGuard ----\nEXTENDS Naturals\nVARIABLES x, y\n\
+             Init == x = 0 /\\ y = 0\nNext ==\n{guard}        \
+             /\\ x' = (x + 1) % 3\n        /\\ y' = (y + x) % 5\n\
+             Small == x + y < 3\n====\n"
+        ),
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("DeepGuard.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Small\n",
+    )
+    .expect("write the cfg");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.arg("check")
+        .arg(&spec)
+        .args(["--cpu", "--cpu-backend", "jit", "--threads", "1", "--json"])
+        .arg("--cache-dir")
+        .arg(dir.path().join("cache"))
+        .env("WARPSPEC_GEN", generator())
+        .current_dir(repo());
+    // SAFETY: setrlimit is a plain system call, safe between fork and exec
+    unsafe {
+        cmd.pre_exec(|| {
+            // the main thread's stack is RLIMIT_STACK at exec, and the CLI's children
+            // inherit it
+            let small = libc::rlimit {
+                rlim_cur: 256 << 10,
+                rlim_max: 256 << 10,
+            };
+            libc::setrlimit(libc::RLIMIT_STACK, &small);
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["property"], "Small", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
+    assert_eq!(
+        v["trace"][2]["vars"],
+        serde_json::json!({"x": 2, "y": 1}),
+        "{v}"
+    );
+}
+
 #[test]
 fn a_level_waiting_on_a_full_table_ends_promptly() {
     // most of the level waits for room in the table, and the states that wait are checked
