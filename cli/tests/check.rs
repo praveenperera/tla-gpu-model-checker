@@ -2988,25 +2988,68 @@ State 6: <Send>
         let quiet = sim("cli/tests/specs/Jugs.tla", &["--gpu", "--no-trace"], 12);
         assert!(quiet["trace"].is_null(), "{quiet}");
 
-        // the kernels check invariants and deadlock only, as the CPU runner does
-        let live = run(&[
-            "check",
-            "specs/regress/LiveCounter.tla",
-            "specs/regress/LiveCounter.cfg",
-            "--simulate",
-            "--gpu",
-            "--json",
-        ]);
-        assert_eq!(live.status.code(), Some(1), "{}", stdout(&live));
-        let v = json(&live);
+        // the kernels check invariants and deadlock only, so --gpu refuses a model with
+        // PROPERTIES, naming each, and the default backend simulates it on the CPU
+        let live = |backend: &[&str]| {
+            let args = [
+                &[
+                    "check",
+                    "specs/regress/LiveCounter.tla",
+                    "specs/regress/LiveCounter.cfg",
+                    "--simulate",
+                    "--json",
+                ][..],
+                backend,
+            ]
+            .concat();
+            warpspec(&args)
+                .env_remove("WARPSPEC_NO_GPU")
+                .output()
+                .expect("run warpspec")
+        };
+        let out = live(&["--gpu"]);
+        assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+        let v = json(&out);
         assert_eq!(v["error"]["kind"], "usage", "{v}");
+        let hint = v["error"]["hint"].as_str().expect("hint");
         assert!(
-            v["error"]["hint"]
-                .as_str()
-                .expect("hint")
-                .contains("--skip-liveness"),
+            hint.contains("--skip-liveness") && hint.contains("--cpu"),
             "{v}"
         );
+        let off = &v["gpu_ineligible"];
+        assert_eq!(off["outcome"], "refused", "{v}");
+        let named: Vec<&str> = off["blockers"]
+            .as_array()
+            .expect("blockers")
+            .iter()
+            .map(|b| {
+                assert_eq!(b["kind"], "liveness", "{v}");
+                b["subject"]["name"].as_str().expect("a property")
+            })
+            .collect();
+        assert_eq!(
+            named,
+            ["Steps", "ReachesN", "InfOftenZero", "ZeroLeadsToN"],
+            "{v}"
+        );
+        assert!(
+            off["blockers"][0]["reason"]
+                .as_str()
+                .expect("reason")
+                .contains("PROPERTY Steps is checked on each simulated behavior"),
+            "{v}"
+        );
+
+        let out = live(&[]);
+        assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+        let v = json(&out);
+        assert_eq!(v["backend"], "cpu", "{v}");
+        assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
+
+        // without the PROPERTIES, the GPU simulates
+        let out = live(&["--gpu", "--skip-liveness"]);
+        assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+        assert_eq!(json(&out)["backend"], "metal");
     }
 }
 
@@ -4830,27 +4873,137 @@ fn simulate_safe_spec_walks_every_trace() {
     assert!(text.contains("rerun with --seed 11"), "{text}");
 }
 
+/// `--simulate` checks each behavior it walks against the cfg's PROPERTIES as TLC's simulator
+/// does, finding TLC's own counterexample from the same seed here: an action property on every
+/// step, and a temporal one over the behavior with each of its states stuttering
 #[test]
-fn simulate_refuses_unchecked_properties_with_hints() {
-    let live = run(&[
+fn simulate_checks_each_behaviors_properties() {
+    let sim = |cfg: &str, extra: &[&str]| {
+        let cfg = format!("cli/tests/specs/tlc/{cfg}.cfg");
+        let args = [
+            &[
+                "check",
+                "cli/tests/specs/tlc/Counter.tla",
+                &cfg,
+                "--simulate",
+                "--traces",
+                "5",
+                "--depth",
+                "5",
+                "--seed",
+                "1",
+                "--cpu",
+            ][..],
+            extra,
+        ]
+        .concat();
+        run(&args)
+    };
+    let xs = |v: &Value| -> Vec<Value> {
+        v.as_array()
+            .expect("steps")
+            .iter()
+            .map(|s| s["vars"]["x"].clone())
+            .collect()
+    };
+
+    // TLC 2026.12.01 with -simulate num=5 -depth 5 -seed 1 prints this trace too
+    let out = sim("CounterActionProperty", &["--json"]);
+    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["kind"], "action", "{v}");
+    assert_eq!(v["violation"]["property"], "Increases", "{v}");
+    assert_eq!(xs(&v["trace"]), [0, 1, 2, 0], "{v}");
+    let text = stdout(&sim("CounterActionProperty", &[]));
+    assert!(
+        text.contains(
+            "Error: Action property Increases is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"
+        ),
+        "{text}"
+    );
+
+    // the failing behavior walks alone under --replay, to the same trace
+    let failing = v["simulation"]["failing_trace"].as_u64().expect("failing");
+    let replay = sim(
+        "CounterActionProperty",
+        &["--replay", &failing.to_string(), "--json"],
+    );
+    assert_eq!(replay.status.code(), Some(13), "{}", stdout(&replay));
+    assert_eq!(json(&replay)["trace"], v["trace"]);
+
+    // TLC's lasso: the initial state stuttering forever never reaches 5
+    let out = sim("CounterLiveness", &["--json"]);
+    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["violation"]["kind"], "temporal", "{v}");
+    assert_eq!(v["violation"]["property"], "ReachesFive", "{v}");
+    let lasso = &v["lasso_trace"];
+    assert_eq!(xs(&lasso["cycle"]), [0], "{v}");
+    assert_eq!(lasso["back_to"]["action"], "Stuttering", "{v}");
+    let text = stdout(&sim("CounterLiveness", &[]));
+    assert!(
+        text.contains("Error: Temporal property ReachesFive was violated."),
+        "{text}"
+    );
+    assert!(text.contains("State 2: Stuttering"), "{text}");
+
+    // --skip-liveness leaves the PROPERTIES unchecked, as before
+    let skipped = sim("CounterLiveness", &["--skip-liveness", "--json"]);
+    assert_eq!(skipped.status.code(), Some(0), "{}", stdout(&skipped));
+}
+
+/// TLC's simulator never checks an initial-state PROPERTY (it exits 0 on this cfg), where its
+/// breadth-first search does; warpspec's simulation checks it on each initial state it walks
+/// from, and reports it as TLC's breadth-first search does
+#[test]
+fn simulate_checks_initial_state_properties() {
+    let args = [
         "check",
-        "specs/regress/LiveCounter.tla",
-        "specs/regress/LiveCounter.cfg",
+        "cli/tests/specs/tlc/Counter.tla",
+        "cli/tests/specs/tlc/CounterInitProperty.cfg",
         "--simulate",
+        "--seed",
+        "1",
+        "--cpu",
+    ];
+    let out = run(&[&args[..], &["--json"]].concat());
+    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["violation"]["kind"], "initial", "{v}");
+    assert_eq!(v["violation"]["property"], "StartsAtOne", "{v}");
+    let text = stdout(&run(&args));
+    // TLC's breadth-first search, word for word
+    assert!(
+        text.contains("Error: Property StartsAtOne is violated by the initial state:\nx = 0"),
+        "{text}"
+    );
+}
+
+/// Fair behaviors satisfy every PROPERTY of the cfg, temporal and action alike
+#[test]
+fn simulate_passes_a_fair_spec_s_properties() {
+    let out = run(&[
+        "check",
+        "cli/tests/specs/tlc/LiveCounter.tla",
+        "--simulate",
+        "--traces",
+        "50",
+        "--depth",
+        "20",
+        "--seed",
+        "7",
         "--cpu",
         "--json",
     ]);
-    assert_eq!(live.status.code(), Some(1), "{}", stdout(&live));
-    let v = json(&live);
-    assert_eq!(v["error"]["kind"], "usage");
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .expect("hint")
-            .contains("--skip-liveness"),
-        "{v}"
-    );
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["simulation"]["traces_completed"], 50, "{v}");
+}
 
+#[test]
+fn simulate_refuses_search_only_flags() {
     let bfs_flag = run(&[
         "check",
         "cli/tests/specs/Jugs.tla",
@@ -8500,5 +8653,98 @@ fn writes_tlcs_state_dump_and_counterexample_files() {
             "State 6:\n/\\ a = 2\n/\\ r = [k |-> \"q\"]\n/\\ s = {0, 1}\n/\\ w = <<7, 0, 1>>\n\n"
         ),
         "{text}"
+    );
+}
+
+/// The cfg's POSTCONDITIONs, evaluated once the check is done over its counts, as TLC
+/// 2026.12.01 does: the messages and exit codes below are TLC's
+#[test]
+fn postconditions_read_the_finished_run() {
+    let post = |cfg: &str, extra: &[&str]| {
+        let cfg = format!("cli/tests/specs/tlc/{cfg}.cfg");
+        let args = [
+            &["check", "cli/tests/specs/tlc/Post.tla", &cfg, "--cpu"][..],
+            extra,
+        ]
+        .concat();
+        run(&args)
+    };
+
+    // TLCGet's counters, the stats record, the level and an empty CounterExample
+    let out = post("Post", &["--json"]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["postcondition"]["checked"][0]["name"], "Counted", "{v}");
+    assert_eq!(v["postcondition"]["checked"][0]["outcome"], "true", "{v}");
+
+    // the first that is FALSE is TLC's error, after those that hold
+    let out = post("PostFalse", &["--json"]);
+    assert_eq!(out.status.code(), Some(10), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["kind"], "postcondition", "{v}");
+    assert_eq!(v["violation"]["property"], "Miscounted", "{v}");
+    assert_eq!(v["stats"]["distinct"], 4, "{v}");
+    let text = stdout(&post("PostFalse", &[]));
+    assert!(
+        text.contains(
+            "Error: Postcondition Miscounted at line 17, col 15 to line 17, col 36 of module Post is false.\n4 states generated, 4 distinct states found, 0 states left on queue."
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("No error has been found"), "{text}");
+
+    let out = post("PostFailed", &[]);
+    assert_eq!(out.status.code(), Some(10), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains(
+            "Error: Evaluating postcondition Undefined at line 18, col 14 to line 18, col 56 of module Post failed."
+        ),
+        "{}",
+        stdout(&out)
+    );
+
+    // after a violation, CounterExample is its trace and the violation's exit code stands
+    let out = post("PostViolated", &["--json"]);
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(
+        v["postcondition"]["printed"],
+        serde_json::json!(["<<[x |-> 0], [x |-> 1], [x |-> 2]>>", "2", "{\"Next\"}"]),
+        "{v}"
+    );
+
+    // TLC's simulator counts no distinct states
+    let out = post("Post", &["--simulate", "--seed", "1"]);
+    assert_eq!(out.status.code(), Some(10), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("TLCGet(distinct) was undefined."),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// EWD998ChanTrace's trace validation: a POSTCONDITION accepts the log when the search's
+/// diameter reaches its end, and prints the first entry no behavior explains otherwise
+#[test]
+fn trace_validation_reads_the_diameter() {
+    let check = |cfg: &str| {
+        run(&[
+            "check",
+            "cli/tests/specs/TraceLog.tla",
+            &format!("cli/tests/specs/TraceLog{cfg}.cfg"),
+            "--cpu",
+        ])
+    };
+    let out = check("Matched");
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let out = check("Unmatched");
+    assert_eq!(out.status.code(), Some(10), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains(
+            "<<\"Failed matching the trace to (a prefix of) a behavior:\", 7>>  FALSE\nError: Postcondition TraceAccepted at line 19, col 5 to line 21, col 91 of module TraceLog is false."
+        ),
+        "{}",
+        stdout(&out)
     );
 }
