@@ -234,7 +234,9 @@ impl Spec {
         let root_unit = self.parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))?;
         let root_mod = self.units[root_unit].root;
         for &extra in extra {
-            if root == extra || self.mods[root_mod].extends.iter().any(|e| **e == *extra) {
+            // the root module named again extends itself, which the circularity test refuses
+            // as SANY does
+            if self.mods[root_mod].extends.iter().any(|e| **e == *extra) {
                 continue;
             }
             self.mods[root_mod].extends.push(Rc::from(extra));

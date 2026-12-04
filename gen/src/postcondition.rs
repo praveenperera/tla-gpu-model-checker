@@ -78,6 +78,11 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         levels,
         ..
     } = front(args)?;
+    let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    // every evaluation reads the run's settings, the ASSUMEs and _POSSIBLE predicates
+    // replayed here included, as TLC evaluated them under the run's
+    let mut config = builtins_config(args, &cfg, &scoped_values)?;
+    config.run = run_config(&req["config"])?;
     let g = new_gen(
         &modules,
         &mut uses,
@@ -88,20 +93,19 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         },
         cdot,
         order.clone(),
-        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
+        const_eval::Builtins::new(config, order),
     );
-    let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     // TLC interns `_POSSIBLE`'s register as it builds its `_Possible` module, after the spec
     if !cfg.possible.is_empty() {
         g.order.intern(const_eval::POSSIBLE_REGISTER);
     }
     // the registers the ASSUMEs set, which `TLCGet("all:named")` reads; what they print and
     // write was printed and written as the model was generated
-    if modules
-        .iter()
-        .flat_map(|m| &m.assumes)
-        .any(|a| sets_named(&a.expr))
-    {
+    if reaches_named_set(
+        &g,
+        modules.iter().flat_map(|m| &m.assumes).map(|a| &a.expr),
+        [],
+    ) {
         let printed = g.builtins.take_io();
         let assumed = crate::check_assumes(&g, &modules);
         g.builtins.replace_io(printed);
@@ -112,13 +116,16 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let at = |modules: &[Module], op: &str| {
         location(modules, op).map(|(m, r)| format!("{r} of module {m}"))
     };
+    let workers = req["config"]["worker"].as_u64().unwrap_or(1).max(1);
     let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
     // what TLC counted, when the cfg names a _POSSIBLE: over the run's witness log, unless
     // the run kept none it could count as TLC does
     let counts =
         (!preds.is_empty()).then(|| match (&req["possible_log"], &req["possible_missing"]) {
             (_, Value::String(why)) => Err(possible::Uncounted::Inexact(why.clone())),
-            (Value::String(log), _) => possible::count(&g, &cfg, &preds, Path::new(log), &models),
+            (Value::String(log), _) => {
+                possible::count(&g, &cfg, &preds, Path::new(log), &models, workers)
+            }
             _ => Err("the run kept no witness log".into()),
         });
     g.builtins.set_finished(Finished {
@@ -129,23 +136,6 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             v => Some(CV::rec(ints(v)?)),
         },
         missing: req["missing"].as_str().map(str::to_string),
-        config: req["config"]
-            .as_object()
-            .into_iter()
-            .flatten()
-            .map(|(k, v)| {
-                let v = match v {
-                    Value::Bool(b) => CV::Bool(*b),
-                    Value::String(t) => CV::Str(t.clone()),
-                    Value::Number(n) => CV::Int(
-                        n.as_i64()
-                            .ok_or_else(|| eyre!("the run's config {k} is not an integer"))?,
-                    ),
-                    _ => bail!("the run's config {k} is {v}, not a Boolean, string or integer"),
-                };
-                Ok((k.clone(), v))
-            })
-            .collect::<Result<_>>()?,
         counter_example: counter_example(&modules, next, &req["counterexample"], &models)?,
         named_unknown: search_sets_named(&g, &cfg).then(|| {
             "the spec may write a named register as it explores, whose value warpspec does not keep".to_string()
@@ -175,13 +165,16 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     }
     // TLC's command line's postconditions come first
     for p in args.postconditions.iter().filter(|_| !stopped) {
-        let module = modules.iter().find(|m| m.name == p.module);
-        let at = module
-            .and_then(|m| m.body_ranges.get(&p.op))
-            .map_or_else(|| p.op.clone(), |r| format!("{r} of module {}", p.module));
+        let found = crate::postcondition_def(&modules, &p.module, &p.op);
+        // TLC names the module that writes OP, which MOD may inherit it from
+        let at = found
+            .and_then(|(m, _)| Some((m, m.body_ranges.get(&p.op)?)))
+            .map_or_else(
+                || p.op.clone(),
+                |(m, r)| format!("{r} of module {}", m.name),
+            );
         // TLC evaluates the body module MOD gives OP, past the cfg's substitution for OP
-        let def = module.and_then(|m| m.defs.iter().find(|d| d.name == p.op));
-        let outcome = match def {
+        let outcome = match found.map(|(_, d)| d) {
             None => Outcome::Refused(format!(
                 "Could not find operator: {} in module: {}",
                 p.op, p.module
@@ -285,7 +278,7 @@ fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
 /// reaches that calls `TLCSet` with a key that is no number; only the ASSUMEs' writes are
 /// known once the run has finished
 fn search_sets_named(g: &stage::Gen, cfg: &crate::cfg::Base) -> bool {
-    let mut stack: Vec<String> = [&cfg.spec, &cfg.init, &cfg.next, &cfg.view, &cfg.alias]
+    let named = [&cfg.spec, &cfg.init, &cfg.next, &cfg.view, &cfg.alias]
         .into_iter()
         .flatten()
         .chain(&cfg.invariants)
@@ -293,8 +286,25 @@ fn search_sets_named(g: &stage::Gen, cfg: &crate::cfg::Base) -> bool {
         .chain(&cfg.constraints)
         .chain(&cfg.action_constraints)
         .chain(&cfg.possible)
-        .cloned()
-        .collect();
+        .cloned();
+    reaches_named_set(g, [], named)
+}
+
+/// Whether the expressions `exprs` or the definitions `names`, through the definitions they
+/// reach, a helper's or an INSTANCE's included, may call `TLCSet` with a key that is no
+/// number
+fn reaches_named_set<'a>(
+    g: &stage::Gen,
+    exprs: impl IntoIterator<Item = &'a Ast>,
+    names: impl IntoIterator<Item = String>,
+) -> bool {
+    let mut stack: Vec<String> = names.into_iter().collect();
+    for a in exprs {
+        if sets_named(a) {
+            return true;
+        }
+        uses(a, &mut stack);
+    }
     let mut seen = HashSet::new();
     while let Some(n) = stack.pop() {
         let n = g.subst.get(&n).cloned().unwrap_or(n);
@@ -322,9 +332,10 @@ fn uses(a: &Ast, out: &mut Vec<String>) {
     }
 }
 
-/// Whether `a` calls `TLCSet` with a key that is no number
+/// Whether `a` calls `TLCSet`, or an instance's `I!TLCSet`, with a key that is no number
 fn sets_named(a: &Ast) -> bool {
-    matches!(a, Ast::Apply(op, args) if op == "TLCSet" && !matches!(args.first(), Some(Ast::Num(_))))
+    let tlc_set = |op: &str| op == "TLCSet" || op.ends_with("!TLCSet");
+    matches!(a, Ast::Apply(op, args) if tlc_set(op) && !matches!(args.first(), Some(Ast::Num(_))))
         || warpspec_syntax::lower::children(a)
             .into_iter()
             .any(sets_named)
@@ -355,6 +366,26 @@ fn location<'m>(modules: &'m [Module], op: &str) -> Option<(&'m str, warpspec_sy
 }
 
 /// The integer fields of JSON object `v`, as (name, value)
+/// `TLCGet("config")`'s fields the run set, from the request's `config`
+fn run_config(v: &Value) -> Result<Vec<(String, CV)>> {
+    v.as_object()
+        .into_iter()
+        .flatten()
+        .map(|(k, v)| {
+            let v = match v {
+                Value::Bool(b) => CV::Bool(*b),
+                Value::String(t) => CV::Str(t.clone()),
+                Value::Number(n) => CV::Int(
+                    n.as_i64()
+                        .ok_or_else(|| eyre!("the run's config {k} is not an integer"))?,
+                ),
+                _ => bail!("the run's config {k} is {v}, not a Boolean, string or integer"),
+            };
+            Ok((k.clone(), v))
+        })
+        .collect()
+}
+
 fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
     let Some(o) = v.as_object() else {
         return Ok(Vec::new());

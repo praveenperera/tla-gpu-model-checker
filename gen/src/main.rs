@@ -473,15 +473,42 @@ impl PostconditionOp {
 /// the check is done and stops on without one; warpspec refuses it before the check
 fn check_postcondition_ops(modules: &[Module], ops: &[PostconditionOp]) -> Result<()> {
     for p in ops {
-        let defined = modules
-            .iter()
-            .filter(|m| m.name == p.module)
-            .any(|m| m.defs.iter().any(|d| d.name == p.op));
-        if !defined {
+        if postcondition_def(modules, &p.module, &p.op).is_none() {
             bail!("Could not find operator: {} in module: {}", p.op, p.module);
         }
     }
     Ok(())
+}
+
+/// The definition `-postCondition MOD!OP` names and the module that writes it, as TLC looks
+/// OP up among MOD's definitions: MOD's own, LOCAL ones included, then those MOD inherits
+/// through EXTENDS, which leave out the extended modules' LOCAL ones
+pub fn postcondition_def<'m>(
+    modules: &'m [Module],
+    module: &str,
+    op: &str,
+) -> Option<(&'m Module, &'m Rc<Def>)> {
+    let find = |name: &str| modules.iter().find(|m| m.name == name);
+    let root = find(module)?;
+    if let Some(d) = root.defs.iter().find(|d| d.name == op) {
+        return Some((root, d));
+    }
+    let mut todo: Vec<&str> = root.extends.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    while let Some(n) = todo.pop() {
+        if !seen.insert(n) {
+            continue;
+        }
+        let Some(m) = find(n) else { continue };
+        let local = m.decls.iter().any(|d| {
+            matches!(d, warpspec_syntax::lower::Decl::Sym { name, local: true, .. } if name == op)
+        });
+        if let Some(d) = m.defs.iter().find(|d| d.name == op).filter(|_| !local) {
+            return Some((m, d));
+        }
+        todo.extend(m.extends.iter().map(String::as_str));
+    }
+    None
 }
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
@@ -1422,23 +1449,58 @@ fn undefined_in_cfg(section: &str, name: &str) -> color_eyre::Report {
 
 /// Checks the cfg's `_POSSIBLE` predicates as TLC does while it builds the module that tracks
 /// them (`SpecProcessor.processConfigPossible`): each names an operator without parameters
-/// below temporal level, and none twice. A state-level one beside an ACTION_CONSTRAINT is
-/// refused, as TLC counts it on the successors the ACTION_CONSTRAINT prunes, which the
-/// search that counts them never sees
-fn check_possible(g: &Gen, cfg: &cfg::Base, levels: &HashMap<String, Level>) -> Result<()> {
+/// below temporal level that is no constant, the root module does not declare LOCAL, and none
+/// twice. A state-level one beside an ACTION_CONSTRAINT is refused, as TLC counts it on the
+/// successors the ACTION_CONSTRAINT prunes, which the search that counts them never sees
+fn check_possible(
+    g: &Gen,
+    cfg: &cfg::Base,
+    levels: &HashMap<String, Level>,
+    root_locals: &HashSet<String>,
+) -> Result<()> {
     for (i, n) in cfg.possible.iter().enumerate() {
-        // TLC generates one definition per name, which SANY rejects as a redefinition
-        if cfg.possible[..i].contains(n) {
-            return Err(Rejected::Spec(format!(
-                "{}: _POSSIBLE names {n} twice",
+        // TLC generates one definition per name, which SANY rejects as a redefinition, in a
+        // module that extends the root one and so does not see its LOCAL definitions
+        let analysis = |why: &str| -> color_eyre::Report {
+            Rejected::Spec(format!(
+                "{}: _POSSIBLE {why}",
                 warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED
             ))
-            .into());
+            .into()
+        };
+        if cfg.possible[..i].contains(n) {
+            return Err(analysis(&format!("names {n} twice")));
+        }
+        if root_locals.contains(n) {
+            return Err(analysis(&format!(
+                "names {n}, which the root module defines LOCAL"
+            )));
         }
         let op = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
-        if g.defs.get(op).is_some_and(|d| !d.params.is_empty()) {
+        let def = g.defs.get(op);
+        if def.is_some_and(|d| !d.params.is_empty()) {
             return Err(config_error(format!(
                 "TLC requires possible not to take any argument, but one was given: {n}"
+            )));
+        }
+        // TLC replaces each constant definition by its value at startup, then rejects a
+        // value; a cfg value is one, while a numeral or string literal stays a definition,
+        // as does one whose evaluation fails, and `n <- m` binds n to m's definition, which
+        // that replacement never reaches
+        let constant = g.consts.contains_key(op)
+            || (op == n.as_str()
+                && levels.get(op) == Some(&Level::Constant)
+                && def.is_some_and(|d| {
+                    if matches!(d.body, Ast::Num(_) | Ast::Str(_)) {
+                        return false;
+                    }
+                    let mut cx = Cx::on("s");
+                    matches!(g.ev(&mut cx, &None, &d.body), Ok(V::C(c)) if !Gen::unnormalizable(&c))
+                        && cx.checks.is_empty()
+                }));
+        if constant {
+            return Err(config_error(format!(
+                "The possible {n} cannot be a constant."
             )));
         }
         let level = levels.get(op).copied().unwrap_or(Level::State);
@@ -2600,6 +2662,7 @@ fn builtins_config(
         } else {
             const_eval::Effects::Perform
         },
+        run: Vec::new(),
     })
 }
 
@@ -2758,6 +2821,12 @@ fn compile_staged(
         ..
     } = front(args)?;
     let named = checked_names(&cfg);
+    let root_locals = args
+        .spec
+        .file_stem()
+        .and_then(|s| uses.locals.get(&*s.to_string_lossy()))
+        .map(|l| l.own.clone())
+        .unwrap_or_default();
     let mut g = new_gen(
         &modules,
         &mut uses,
@@ -2780,7 +2849,7 @@ fn compile_staged(
         ));
     }
     check_cfg_names(&g, &cfg)?;
-    check_possible(&g, &cfg, &levels)?;
+    check_possible(&g, &cfg, &levels, &root_locals)?;
     check_postcondition_ops(&modules, &args.postconditions)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares

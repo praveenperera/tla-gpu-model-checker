@@ -18,7 +18,10 @@
 //! TLC stopped is not known. This module evaluates each predicate over that log, as TLC would.
 //! The model keeps each initial state once, and under a VIEW one per view, while TLC evaluates
 //! the CONSTRAINTs, and so the state predicates, on every copy Init gives before it
-//! fingerprints it, so the initial states are counted from Init's own branches
+//! fingerprints it, so the initial states are counted from Init's own branches. TLC computes
+//! them on its main thread, whose register writes land on every worker, so with N workers
+//! `_Counts`, the sum over the workers, counts each initial state N times; the successors are
+//! split among the workers, which leaves their sum one worker's
 //!
 //! TLC evaluates the predicates as it explores, so one that fails to evaluate on a state the
 //! search met stops TLC's search there with that error, before the state's invariants, and one
@@ -115,14 +118,15 @@ impl From<&str> for Uncounted {
 }
 
 /// Counts each of `preds` over Init's states and the witness log at `log`, in the order TLC
-/// evaluates them; an error says why TLC's counts are not known, or that TLC would stop its
-/// search evaluating a predicate
+/// evaluates them, summed over TLC's `workers` as `_Counts` sums them; an error says why
+/// TLC's counts are not known, or that TLC would stop its search evaluating a predicate
 pub fn count(
     g: &Gen,
     cfg: &Base,
     preds: &[Pred],
     log: &Path,
     models: &HashSet<String>,
+    workers: u64,
 ) -> Result<Counts, Uncounted> {
     let file = std::fs::File::open(log)
         .map_err(|e| format!("the run wrote no witness log ({}: {e})", log.display()))?;
@@ -148,7 +152,7 @@ pub fn count(
             };
             for (p, h) in held_in(g, preds, &mut s)?.iter().enumerate() {
                 if let Some(h) = h {
-                    bump(counts, p, *h, 1);
+                    bump(counts, p, *h, workers);
                 }
             }
         }

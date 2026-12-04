@@ -49,6 +49,22 @@ const CFG_NOT_DEFINED: (&str, &str) = (
     " specified in the configuration file is not defined in the specification.",
     " specified in the configuration file\nis not defined in the specification.",
 );
+/// TLC's code for a cfg error the generator words as TLC does, by its wording: a name the cfg
+/// gives that takes arguments (`EC.TLC_CONFIG_ID_REQUIRES_NO_ARG`), whose value is not what the
+/// section takes (`EC.TLC_CONFIG_ID_HAS_VALUE`), or that is a constant
+/// (`EC.TLC_CONFIG_ID_MUST_NOT_BE_CONSTANT`)
+fn cfg_error_code(message: &str) -> u16 {
+    if message.starts_with("TLC requires ") && message.contains(" not to take any argument") {
+        2228
+    } else if message.starts_with("The ") && message.ends_with(" cannot be a constant.") {
+        2233
+    } else if message.starts_with("The ") && message.contains(" is equal to ") {
+        2230
+    } else {
+        CODE_GENERAL
+    }
+}
+
 /// TLC's code for `Parsing or semantic analysis failed.` with what failed after it
 /// (`EC.TLC_PARSING_FAILED2`)
 const CODE_PARSING_FAILED_WITH: u16 = 2171;
@@ -235,9 +251,10 @@ pub struct Invocation {
     pub trace_output: TraceOutput,
     /// `-postCondition Mod!Op`, in order
     pub postconditions: Vec<crate::postcondition::Operator>,
-    /// Each `-userFile FILE`, in order: TLC creates every one as it reads the command line,
-    /// and what Print and PrintT print goes to the last instead of the standard output
-    pub user_files: Vec<PathBuf>,
+    /// The last `-userFile FILE`, where what Print and PrintT print goes instead of the
+    /// standard output; reading the command line created, and so truncated, each one given,
+    /// as TLC does, before it reads the options after it
+    pub user_file: Option<PathBuf>,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
     /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
@@ -326,7 +343,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         dump: None,
         trace_output: TraceOutput::default(),
         postconditions: Vec::new(),
-        user_files: Vec::new(),
+        user_file: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
@@ -388,7 +405,10 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 let v = args.next().ok_or_else(|| {
                     ArgError::Tlc("Error: need to specify the full qualified file.".into())
                 })?;
-                inv.user_files.push(PathBuf::from(v));
+                std::fs::File::create(&v).map_err(|_| {
+                    ArgError::Tlc("Error: Failed to create user output log file.".into())
+                })?;
+                inv.user_file = Some(PathBuf::from(v));
             }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
@@ -788,17 +808,17 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
         }
         Err(e) => return bad_command_line(args, &e),
     };
-    // TLC creates each file as it reads the command line, truncating it, and prints to the last
-    let mut prints = Prints::default();
-    for path in &inv.user_files {
-        match std::fs::File::create(path) {
-            Ok(f) => prints = Prints(Some(Arc::new(Mutex::new(f)))),
+    // reading the command line created the file, so its prints append to what is there
+    let prints = match &inv.user_file {
+        None => Prints::default(),
+        Some(path) => match std::fs::OpenOptions::new().append(true).open(path) {
+            Ok(f) => Prints(Some(Arc::new(Mutex::new(f)))),
             Err(_) => {
                 let e = ArgError::Tlc("Error: Failed to create user output log file.".into());
                 return bad_command_line(args, &e);
             }
-        }
-    }
+        },
+    };
     let env = std::env::var(cpu_backend::ENV).ok();
     let live = Arc::new(Mutex::new(Live::default()));
     let report = match CpuBackendChoice::resolve(None, env.as_deref()) {
@@ -1478,6 +1498,9 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 .filter(|_| s.kind == StopKind::Config);
             let (code, mut text) = match undefined {
                 Some(head) => (CODE_CFG_NOT_DEFINED, format!("{head}{}", CFG_NOT_DEFINED.1)),
+                None if s.kind == StopKind::Config => {
+                    (cfg_error_code(&s.message), s.message.clone())
+                }
                 None => (CODE_GENERAL, s.message.clone()),
             };
             if let Some(h) = &s.hint {

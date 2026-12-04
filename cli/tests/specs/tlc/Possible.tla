@@ -24,4 +24,8 @@ Live == <>(x = 2)
 Twice(p) == p
 
 Counted == DOMAIN _Counts = {"AtOne", "Wrap"} /\ _Counts["AtOne"] = 1 /\ _Counts["Wrap"] = 1
+
+\* TLC rejects a constant, and cannot see a LOCAL definition from the module it generates
+Constant == TRUE
+LOCAL Hidden == x = 0
 ====

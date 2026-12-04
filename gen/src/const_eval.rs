@@ -44,6 +44,10 @@ pub struct Config {
     pub models: BTreeSet<String>,
     /// Whether this run may write files and start processes
     pub effects: Effects,
+    /// `TLCGet("config")`'s fields a finished run set, such as its workers and deadlock
+    /// check, over the generator's own: every evaluation after the run, its `_POSSIBLE`
+    /// predicates' included, reads the settings the run had
+    pub run: Vec<(String, CV)>,
 }
 
 /// Whether a generator run may change what lies outside the spec
@@ -67,6 +71,7 @@ impl Default for Config {
             env: Vec::new(),
             models: BTreeSet::new(),
             effects: Effects::Perform,
+            run: Vec::new(),
         }
     }
 }
@@ -103,9 +108,6 @@ pub struct Finished {
     pub stats: Option<CV>,
     /// Why the run's counts are not known, which a read of one reports
     pub missing: Option<String>,
-    /// `TLCGet("config")`'s fields the run sets, such as its seed and workers, over the
-    /// generator's own
-    pub config: Vec<(String, CV)>,
     /// `CounterExample`: `[state |-> {<<i, s>>}, action |-> {<<<<i, s>>, a, <<j, t>>>>}]`
     pub counter_example: CV,
     /// The `_POSSIBLE` witness counts as TLC's `_Possible!_Counts` gives them, a record from
@@ -1069,36 +1071,37 @@ impl Builtins {
             ));
         };
         match s.as_str() {
-            "config" => {
-                let mut fields = self.config_fields(&run.mode);
-                for (k, v) in &run.config {
-                    match fields.iter_mut().find(|(n, _)| n == k) {
-                        Some(f) => f.1 = v.clone(),
-                        None => fields.push((k.clone(), v.clone())),
-                    }
-                }
-                Ok(CV::rec(fields))
-            }
+            "config" => Ok(self.config_of(&run.mode)),
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
-            // the named registers, each a tuple of its value on each of TLC's workers, which
-            // warpspec counts as one: those the ASSUMEs set, then `_POSSIBLE`'s
+            // the named registers, each a tuple of its value on each of TLC's workers: those
+            // the ASSUMEs set, which TLC sets on every worker, then `_POSSIBLE`'s, once a
+            // predicate was evaluated
             "all:named" => {
+                let unknown =
+                    |why: &str| format!("TLCGet(\"all:named\") in a POSTCONDITION: {why}");
                 if let Some(why) = &run.named_unknown {
-                    return Err(format!("TLCGet(\"all:named\") in a POSTCONDITION: {why}"));
+                    return Err(unknown(why));
                 }
+                let workers = self.workers();
                 let mut named: Vec<(CV, CV)> = self
                     .registers
                     .borrow()
                     .iter()
                     .filter(|(k, _)| matches!(k, CV::Str(s) if s.starts_with("s:")))
-                    .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone()])))
+                    .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone(); workers])))
                     .collect();
-                if run.possible.is_some() {
-                    named.push((
-                        CV::Str(POSSIBLE_REGISTER.into()),
-                        CV::Tup(vec![run.possible_counts()?]),
-                    ));
+                let counts = match run.possible {
+                    Some(_) => run.possible_counts()?,
+                    None => CV::Tup(Vec::new()),
+                };
+                if counts != CV::Tup(Vec::new()) {
+                    if workers > 1 {
+                        return Err(unknown(&format!(
+                            "each of TLC's {workers} workers keeps its own _POSSIBLE counts, of the successors it happened to explore, which warpspec does not reproduce; run with -workers 1"
+                        )));
+                    }
+                    named.push((CV::Str(POSSIBLE_REGISTER.into()), CV::Tup(vec![counts])));
                 }
                 Ok(match named.is_empty() {
                     true => CV::Tup(Vec::new()),
@@ -1186,6 +1189,20 @@ impl Builtins {
                 "a register TLC writes for each worker as it explores",
             ));
         }
+        // TLC computes each definition without parameters at startup, before a checker exists
+        // to hold a named register, so the write goes nowhere and each use reads the TRUE it
+        // computed then; an integer register's write fails there, which TLC swallows,
+        // computing the definition at each use instead
+        let named = matches!(k, CV::Str(s) if s.starts_with("s:"));
+        if named
+            && self
+                .frames
+                .borrow()
+                .iter()
+                .any(|f| f.kind == FrameKind::Def)
+        {
+            return Ok(CV::Bool(true));
+        }
         // TLC computes a definition that sets a register at each use, as TLCSet is not constant
         self.volatile();
         // TLCSet("exit", TRUE) stops a search, and there is none yet
@@ -1210,6 +1227,20 @@ impl Builtins {
         CV::rec(self.config_fields(mode))
     }
 
+    /// The workers the run had, which TLC keeps a copy of each register for
+    fn workers(&self) -> usize {
+        self.config
+            .run
+            .iter()
+            .find(|(k, _)| k == "worker")
+            .and_then(|(_, v)| match v {
+                CV::Int(n) => usize::try_from(*n).ok(),
+                _ => None,
+            })
+            .unwrap_or(1)
+            .max(1)
+    }
+
     /// The fields of `TLCGet("config")` in TLC's `mode`; the simulator's has no fingerprint
     fn config_fields(&self, mode: &str) -> Vec<(String, CV)> {
         let mut f = vec![
@@ -1221,6 +1252,12 @@ impl Builtins {
         ];
         if mode != "simulate" {
             f.push(("fingerprint".into(), CV::Str("0".into())));
+        }
+        for (k, v) in &self.config.run {
+            match f.iter_mut().find(|(n, _)| n == k) {
+                Some(field) => field.1 = v.clone(),
+                None => f.push((k.clone(), v.clone())),
+            }
         }
         f
     }
