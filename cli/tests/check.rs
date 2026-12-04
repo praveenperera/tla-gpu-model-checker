@@ -6256,22 +6256,31 @@ fn interned_values_keep_a_model_on_the_cpu() {
 
     // WARPSPEC_ARCH skips the probe and no device is visible, so the check can only pass if
     // the blocker sends it to the CPU before anything runs on a GPU
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
-    cmd.args(["check", spec[0], "--json", "--cache-dir"])
-        .arg(&cache)
-        .env("WARPSPEC_GEN", generator())
-        .env("WARPSPEC_ARCH", "sm_120")
-        .env("CUDA_VISIBLE_DEVICES", "")
-        .env_remove("WARPSPEC_CUDA_BACKEND")
-        .env_remove("WARPSPEC_NO_GPU")
-        .stdin(std::process::Stdio::null())
-        .current_dir(repo());
-    let out = cmd.output().expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(0), "{v}");
-    assert_eq!(v["backend"], "cpu", "{v}");
+    let default_check = |extra: &[&str]| {
+        let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.args(["check", spec[0], "--json", "--cache-dir"])
+            .arg(&cache)
+            .args(extra)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_ARCH", "sm_120")
+            .env("CUDA_VISIBLE_DEVICES", "")
+            .env_remove("WARPSPEC_CUDA_BACKEND")
+            .env_remove("WARPSPEC_NO_GPU")
+            .stdin(std::process::Stdio::null())
+            .current_dir(repo());
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        assert_eq!(v["backend"], "cpu", "{v}");
+        assert_eq!(counts(&v), (31, 86, 3), "{v}");
+        v
+    };
+    // a model this small finishes on the tier-0 interpreter before any GPU is considered
+    let v = default_check(&[]);
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    // the compiled model is where the blocker decides between the GPU and the CPU
+    let v = default_check(&["--cpu-backend", "jit"]);
     assert_eq!(v["cpu_backend"], "jit", "{v}");
-    assert_eq!(counts(&v), (31, 86, 3), "{v}");
     assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
     assert_eq!(
         v["gpu_ineligible"]["blockers"][0]["kind"], "interned_handle",
