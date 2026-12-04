@@ -11,7 +11,7 @@ use serde_json::json;
 use warpspec_cuda::live::{self, LiveError, LiveKernels, Verdict};
 use warpspec_cuda::search::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Options, Searched};
 use warpspec_cuda::{CompileError, Model};
-use warpspec_lir::gpu::{Blocker, Kind};
+use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 use warpspec_lir::meta::{Liveness, ModelMeta};
 
 use crate::backend::GpuToolchain;
@@ -69,6 +69,24 @@ pub fn no_nvrtc_pass() -> Blocker {
         "the cfg's PROPERTIES need the liveness pass, which CUDA runs only with the kernels warpspec-ptx writes, not NVRTC's",
         format!("unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX, or {SKIP}"),
     )
+}
+
+/// What keeps a safety search with `o` from sizing the liveness pass before it starts: a
+/// fixed `--frontier` smaller than Init stops it at once, and the CPU, which ignores
+/// `--frontier`, may meet a failure TLC reports before that
+pub fn frontier_too_small(meta: &ModelMeta, o: &Options) -> Option<Blocker> {
+    let init = meta.init_states() as u64;
+    (init > o.max_frontier).then(|| {
+        Blocker::new(
+            Kind::Capacity,
+            format!(
+                "--frontier {}: the safety search that sizes the CUDA liveness pass cannot start, as Init has {init} states",
+                o.max_frontier
+            ),
+            format!("raise --frontier to {init} or more, or leave it out so it grows"),
+        )
+        .about(SubjectKind::Flag, "--frontier")
+    })
 }
 
 /// The liveness kernels of `model` from its Rust `src`, or the blocker that keeps the pass off

@@ -102,14 +102,15 @@ impl Found {
         }
         let same = |v: &Verdict| same_failure(v, &cpu.verdict);
         let (verdict, found) = if same(&self.verdict) {
-            // the CPU's, which names the action of an overflow in Next
+            // the CPU's, which names the action of an overflow in Next and carries the lasso
+            // it printed, with the GPU search's counts and timings
             (
-                cpu.verdict.clone(),
+                cpu.verdict.clone().with_stats_of(&self.verdict),
                 format!("the {gpu} {run} found the violation"),
             )
         } else if self.level.iter().any(same) {
             (
-                cpu.verdict.clone(),
+                cpu.verdict.clone().with_stats_of(&self.verdict),
                 format!(
                     "the {gpu} search's last level failed more than one way; the CPU runner, in TLC's order, met this failure first"
                 ),
@@ -335,6 +336,18 @@ struct Compiled {
     library: String,
 }
 
+impl Compiled {
+    /// Whether every kernel the check runs came from the cache
+    fn hit(&self) -> bool {
+        self.kernels.cached() && self.live.as_ref().is_none_or(|l| l.cached)
+    }
+
+    /// Seconds spent compiling or loading every kernel the check runs
+    fn build_s(&self) -> f64 {
+        self.kernels.compile_s() + self.live.as_ref().map_or(0.0, |l| l.compile_s)
+    }
+}
+
 /// Records `c` in the report and, unless the check only builds, searches with its kernels; or
 /// the blocker of a driver that cannot load them
 fn run(
@@ -349,10 +362,10 @@ fn run(
         key: c.kernels.key().to_string(),
         // a check with a lowering always runs the generator, which writes it
         inputs_hit: false,
-        hit: c.kernels.cached(),
+        hit: c.hit(),
         dir: c.cache_dir.clone(),
     });
-    report.timings.build_s = c.kernels.compile_s();
+    report.timings.build_s = c.build_s();
     if opts.build_only {
         note_to(
             report,
@@ -607,6 +620,11 @@ fn search(
     live: Option<&LiveKernels>,
 ) -> Result<Result<Stage, Blocker>, Stop> {
     let search_opts = options(opts, &model.meta)?;
+    if live.is_some()
+        && let Some(b) = cuda_live::frontier_too_small(&model.meta, &search_opts)
+    {
+        return to_cpu(opts, report, vec![b]).map(Ok);
+    }
     crate::progress::search_starts(report);
     let ran = match warpspec_cuda::search::run(kernels, &search_opts) {
         Ok(s) => match live {
@@ -1211,5 +1229,117 @@ mod tests {
             notes,
             ["the CUDA search found the violation; the CPU runner reconstructed its trace"]
         );
+    }
+    /// A fixed --frontier smaller than Init stops the safety search that sizes the liveness
+    /// pass before it starts, so the default backend checks the model on the CPU, which
+    /// ignores --frontier, and --gpu refuses it, naming the flag
+    #[test]
+    fn a_frontier_smaller_than_init_keeps_liveness_off_the_gpu() {
+        let two = ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0, 1], "init_generated": 2,
+            "check_deadlock": true, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata");
+        let sized = |args: &[&str]| {
+            let o = options(&check(args), &two).expect("options");
+            cuda_live::frontier_too_small(&two, &o)
+        };
+        assert!(sized(&[]).is_none());
+        assert!(sized(&["--frontier", "2"]).is_none());
+        let b = sized(&["--frontier", "1"]).expect("a blocker");
+        assert_eq!(b.kind, Kind::Capacity);
+        assert!(b.reason.contains("Init has 2 states"), "{}", b.reason);
+        assert_eq!(
+            b.subject.as_ref().map(|s| s.name.as_str()),
+            Some("--frontier")
+        );
+
+        let mut report = Draft::new(None);
+        let stage = to_cpu(&check(&["--frontier", "1"]), &mut report, vec![b.clone()]);
+        assert!(matches!(stage, Ok(Stage::Then(Backend::Cpu, None))));
+        assert_eq!(
+            report.gpu_ineligible.expect("the fallback").blockers,
+            std::slice::from_ref(&b)
+        );
+        let refused = to_cpu(
+            &check(&["--frontier", "1", "--gpu"]),
+            &mut Draft::new(None),
+            vec![b],
+        );
+        assert!(refused.is_err());
+    }
+
+    /// A liveness violation the GPU found and the CPU runner retraced reports the GPU
+    /// search's counts and seconds, as the check's timings do, with the CPU's lasso
+    #[test]
+    fn a_retraced_liveness_violation_keeps_the_gpu_search_stats() {
+        let gpu = parse_runner(
+            false,
+            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":0.25,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":2,"cycle":2},"mode":"cuda-liveness"}"#,
+            "",
+        );
+        let cpu = parse_runner(
+            false,
+            r#"{"init":1,"distinct":4,"generated_all":5,"depth":3,"widest_level":1,"seconds":7.5,"status":"liveness_violated","kind":"temporal","property":"StaysLow","lasso":{"stem":0,"cycle":4},"counterexample":{"stem":[],"cycle":[{"state":1,"action":"Initial predicate","vars":{"x":0},"tla":{"x":"0"}}],"back_to":{"state":1,"action":"Reset","slot":1}}}"#,
+            "Error: Temporal property StaysLow was violated.\n",
+        );
+        let found = Found {
+            gpu: Gpu::Cuda,
+            level: vec![gpu.verdict.clone()],
+            verdict: gpu.verdict.clone(),
+            replay: None,
+        };
+        let (v, _) = found.settle(&cpu).expect("the searches agree");
+        let Verdict::LivenessViolated {
+            property,
+            lasso,
+            stats,
+        } = v
+        else {
+            panic!("not a liveness violation: {v:?}")
+        };
+        assert_eq!(property, "StaysLow");
+        assert_eq!(lasso, Some(crate::outcome::Lasso { stem: 0, cycle: 4 }));
+        assert_eq!(stats.expect("the counts").search.seconds, 0.25);
+    }
+
+    /// A check whose search kernels came from the cache but whose liveness kernels did not
+    /// is no cache hit, and its build time counts both
+    #[test]
+    fn the_cache_hit_and_build_time_cover_the_liveness_kernels() {
+        let src = std::fs::read_to_string(
+            Path::new(env!("CARGO_MANIFEST_DIR")).join("../model/gen/live_weak.rs"),
+        )
+        .expect("the model");
+        let low = warpspec_lir::lower_model(&src, "live_weak", warpspec_lir::Dialect::Cuda)
+            .expect("the lowering");
+        let model = Model {
+            meta: low.meta,
+            cu: low.code,
+        };
+        let dir = tempfile::tempdir().expect("a cache");
+        let compiled = || Compiled {
+            kernels: warpspec_cuda::compile_direct(&model, &src, "sm_89", Some(dir.path()))
+                .expect("the search's kernels"),
+            live: Some(
+                warpspec_cuda::live::compile_direct_live(&model, &src, "sm_89", Some(dir.path()))
+                    .expect("the liveness kernels"),
+            ),
+            cache_dir: Some(dir.path().to_path_buf()),
+            library: String::new(),
+        };
+        assert!(!compiled().hit());
+        let warm = compiled();
+        assert!(warm.hit());
+        let live = warm.live.as_ref().expect("liveness kernels");
+        std::fs::remove_file(dir.path().join(format!("{}.ptx", live.key))).expect("drop it");
+        let partial = compiled();
+        assert!(partial.kernels.cached());
+        assert!(!partial.hit());
+        let live_s = partial.live.as_ref().expect("liveness kernels").compile_s;
+        assert!(live_s > 0.0);
+        assert_eq!(partial.build_s(), partial.kernels.compile_s() + live_s);
     }
 }

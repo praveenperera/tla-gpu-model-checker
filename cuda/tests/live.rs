@@ -28,7 +28,9 @@ struct Buf {
 /// The simulated GPU: threads one after another over memory that checks every access
 struct Sim<'p>(RefCell<Machine<'p>>);
 
-impl Device for Sim<'_> {
+// SAFETY: every buffer is simulator memory of the words asked for, which the simulator checks
+// each access against, and the kernels are the liveness module the program was written as
+unsafe impl Device for Sim<'_> {
     type Buf = Buf;
 
     fn name(&self) -> String {
@@ -64,7 +66,7 @@ impl Device for Sim<'_> {
         Ok(self.0.borrow().words(b.a + 8 * at, n))
     }
 
-    fn launch(&self, name: &str, args: &[Arg<'_, Buf>], n: u64) -> Result<(), LiveError> {
+    unsafe fn launch(&self, name: &str, args: &[Arg<'_, Buf>], n: u64) -> Result<(), LiveError> {
         let params: Vec<u64> = args
             .iter()
             .map(|a| match a {
@@ -368,6 +370,82 @@ fn live_models_on_the_gpu() {
         match want {
             Some(p) => assert_eq!(violated(&out).0, p, "{name}"),
             None => assert_eq!(out.verdict, Verdict::Holds, "{name}"),
+        }
+    }
+}
+
+/// The host walks the checks by the metadata's liveness tables and the kernels index by the
+/// tables they were written from, so the cache keys the PTX by the metadata's tables and a
+/// cached file must carry that key, and metadata whose tables are not the IR's is refused
+#[test]
+fn cached_liveness_kernels_match_the_metadata_tables() {
+    let name = "live_weak";
+    let src = source(name);
+    let model = lowered(name, &src);
+    let dir = tempfile::tempdir().expect("a cache directory");
+    let fresh = live::compile_direct_live(&model, &src, "sm_89", Some(dir.path()))
+        .expect("the liveness kernels");
+    assert!(!fresh.cached);
+    assert!(
+        fresh
+            .ptx
+            .starts_with(&format!("// warpspec liveness tables {}\n", fresh.key)),
+        "{}",
+        &fresh.ptx[..80]
+    );
+    let hit = live::compile_direct_live(&model, &src, "sm_89", Some(dir.path())).expect("a hit");
+    assert!(hit.cached);
+    assert_eq!(
+        (hit.key.as_str(), hit.ptx.as_str()),
+        (fresh.key.as_str(), fresh.ptx.as_str())
+    );
+
+    // a file under the key without its header, such as another writer's, is written again
+    let file = dir.path().join(format!("{}.ptx", fresh.key));
+    let body = fresh.ptx.split_once('\n').expect("the header line").1;
+    std::fs::write(&file, body).expect("overwrite the entry");
+    let rewritten =
+        live::compile_direct_live(&model, &src, "sm_89", Some(dir.path())).expect("a rewrite");
+    assert!(!rewritten.cached);
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the entry"),
+        fresh.ptx
+    );
+
+    // other tables are another key, and the IR does not have them
+    let mut other = model.clone();
+    let Some(Liveness::Lowered(t)) = &mut other.meta.liveness else {
+        unreachable!("lowered above")
+    };
+    t.fair.clear();
+    let err = live::compile_direct_live(&other, &src, "sm_89", Some(dir.path()))
+        .expect_err("tables the IR does not have");
+    assert!(
+        err.to_string()
+            .contains("not the ones in the model's metadata"),
+        "{err}"
+    );
+}
+
+/// The driver reads one argument per parameter a kernel declares, so the counts the CUDA
+/// device checks each launch against are the ones the PTX declares
+#[test]
+fn launch_parameter_counts_are_the_kernels() {
+    for name in ["live_weak", "live_eachdone", "live_review_mixed"] {
+        let src = source(name);
+        let model = lowered(name, &src);
+        let k = live::compile_direct_live(&model, &src, "sm_89", None).expect("the kernels");
+        let want = live::kernel_params(model.live_meta().expect("tables"));
+        assert!(want.len() > 3, "{name}");
+        for (kernel, params) in want {
+            let decl = format!(".entry {kernel}(");
+            let at = k
+                .ptx
+                .find(&decl)
+                .unwrap_or_else(|| panic!("{name}: no {kernel}"));
+            let list = &k.ptx[at + decl.len()..];
+            let list = &list[..list.find(')').expect("the parameter list")];
+            assert_eq!(list.matches(".param").count(), params, "{name} {kernel}");
         }
     }
 }

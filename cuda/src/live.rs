@@ -111,7 +111,15 @@ pub enum Arg<'a, B> {
 
 /// What the pass needs of a GPU: buffers of u64 words, and the liveness module's kernels by
 /// name, each launched on one thread per item
-pub trait Device {
+///
+/// # Safety
+///
+/// The pass's kernels index the buffers it allocates through the sizes it asked for, so an
+/// implementation must give [`Device::alloc`] at least the words requested, and its buffers
+/// and kernels must be the ones [`Device::launch`] runs: a buffer of another device, or a
+/// kernel other than the liveness module's of the model [`run`] checks, lets a kernel read
+/// and write past its buffers
+pub unsafe trait Device {
     type Buf;
 
     /// The GPU's name, for reports
@@ -124,7 +132,13 @@ pub trait Device {
     fn upload(&self, b: &mut Self::Buf, at: u64, data: &[u64]) -> R<()>;
     fn download(&self, b: &Self::Buf, at: u64, n: u64) -> R<Vec<u64>>;
     /// Runs kernel `name` on `n` threads with `args` in the kernel's parameter order
-    fn launch(&self, name: &str, args: &[Arg<'_, Self::Buf>], n: u64) -> R<()>;
+    ///
+    /// # Safety
+    ///
+    /// `name` must be a kernel of the liveness module, `args` its parameters in number and
+    /// order (`warpspec_ptx::live`'s `REC_PARAMS`, `RESOLVE_PARAMS` and `PROD_PARAMS`), and
+    /// every buffer large enough for the items the kernel indexes given the other arguments
+    unsafe fn launch(&self, name: &str, args: &[Arg<'_, Self::Buf>], n: u64) -> R<()>;
 }
 
 /// The liveness module of a model, written as PTX by warpspec-ptx
@@ -143,6 +157,11 @@ pub struct LiveKernels {
 /// The liveness kernels of `model` for `arch`, from `rs`, the generator's Rust model, cached
 /// in `cache` as [`crate::compile_direct`] caches the search's; a model the liveness kernels
 /// do not cover fails with the [`CompileError::Direct`] blocker that says why
+///
+/// The host sizes its buffers and walks the checks from `model`'s metadata, and the kernels
+/// index them by the tables they were written from, so the two must be the same tables: the
+/// key covers the metadata's, freshly written PTX must come from IR whose tables equal them,
+/// and cached PTX must carry the key in its first line
 pub fn compile_direct_live(
     model: &Model,
     rs: &str,
@@ -151,10 +170,24 @@ pub fn compile_direct_live(
 ) -> Result<LiveKernels, CompileError> {
     let start = Instant::now();
     let target = crate::compile::target(arch)?;
+    let refuse = |why: String| CompileError::Direct(Blocker::construct(warpspec_ptx::BACKEND, why));
+    let Some(live) = model.live_meta() else {
+        return Err(refuse(
+            "the model's metadata has no lowered liveness pass".into(),
+        ));
+    };
     let words = model.meta.words.to_string();
+    let tables = serde_json::to_string(live).expect("liveness tables serialize");
     let key = {
         let mut h = Sha256::new();
-        for part in ["warpspec-ptx-live", warpspec_ptx::SOURCES, arch, &words, rs] {
+        for part in [
+            "warpspec-ptx-live",
+            warpspec_ptx::SOURCES,
+            arch,
+            &words,
+            &tables,
+            rs,
+        ] {
             h.update((part.len() as u64).to_le_bytes());
             h.update(part.as_bytes());
         }
@@ -164,6 +197,7 @@ pub fn compile_direct_live(
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
+    let header = live_header(&key);
     let kernels = |ptx: String, cached: bool| LiveKernels {
         model: model.clone(),
         ptx,
@@ -172,22 +206,32 @@ pub fn compile_direct_live(
         cached,
         compile_s: start.elapsed().as_secs_f64(),
     };
+    // an entry without the header, such as one a truncated write left, is written again
     if let Some(dir) = cache
         && let Some((_, Some(ptx))) = read_cached(dir, &key)
+        && ptx.starts_with(&header)
     {
         return Ok(kernels(ptx, true));
     }
     let lir = warpspec_lir::lower(rs).map_err(CompileError::Direct)?;
     if lir.meta.words != model.meta.words as u64 {
-        return Err(CompileError::Direct(Blocker::construct(
-            warpspec_ptx::BACKEND,
-            format!(
-                "the IR has {} words per state and the metadata {}",
-                lir.meta.words, model.meta.words
-            ),
+        return Err(refuse(format!(
+            "the IR has {} words per state and the metadata {}",
+            lir.meta.words, model.meta.words
         )));
     }
-    let ptx = warpspec_ptx::emit_live(&lir, target).map_err(CompileError::Direct)?;
+    match &lir.live {
+        warpspec_lir::ir::Liveness::Lowered(l) if l.meta().as_ref() == Ok(live) => {}
+        _ => {
+            return Err(refuse(
+                "the IR's liveness tables are not the ones in the model's metadata".into(),
+            ));
+        }
+    }
+    let ptx = format!(
+        "{header}{}",
+        warpspec_ptx::emit_live(&lir, target).map_err(CompileError::Direct)?
+    );
     if let Some(dir) = cache {
         // a cache that cannot be written costs nothing: the PTX is in hand
         let _ = write_cached(dir, &key, None, Some(&ptx));
@@ -195,14 +239,38 @@ pub fn compile_direct_live(
     Ok(kernels(ptx, false))
 }
 
-/// CUDA device 0 with a liveness module loaded
+/// Every kernel of the liveness module for the tables `live`, with the number of parameters
+/// it declares
+pub fn kernel_params(live: &LiveMeta) -> Vec<(String, usize)> {
+    let mut names = vec![
+        (abi::SEED.to_string(), abi::REC_PARAMS.len() + 1),
+        (abi::EXPAND.to_string(), abi::REC_PARAMS.len() + 1),
+        (abi::RESOLVE.to_string(), abi::RESOLVE_PARAMS.len()),
+    ];
+    for c in 0..live.checks.len() {
+        names.extend(
+            Sweep::ALL
+                .iter()
+                .map(|s| (s.kernel(c), abi::PROD_PARAMS.len())),
+        );
+    }
+    names
+}
+
+/// The first line of the liveness PTX cached under `key`
+fn live_header(key: &str) -> String {
+    format!("// warpspec liveness tables {key}\n")
+}
+
+/// A CUDA device with a liveness module loaded
 pub struct Cuda {
     dev: driver::Device,
-    fns: HashMap<String, Function>,
+    /// Each kernel, with the number of parameters it declares
+    fns: HashMap<String, (Function, usize)>,
 }
 
 impl Cuda {
-    /// Opens device 0 and loads `kernels`' module, every kernel of its checks
+    /// Opens CUDA device `device` and loads `kernels`' module, every kernel of its checks
     pub fn open(kernels: &LiveKernels, device: usize) -> R<Self> {
         let live = kernels
             .model
@@ -216,29 +284,23 @@ impl Cuda {
         let module = dev
             .load_module(image)
             .map_err(|e| LiveError::Load(e.to_string()))?;
-        let mut names = vec![
-            abi::SEED.to_string(),
-            abi::EXPAND.to_string(),
-            abi::RESOLVE.to_string(),
-        ];
-        for c in 0..live.checks.len() {
-            names.extend(Sweep::ALL.iter().map(|s| s.kernel(c)));
-        }
         // the functions keep the module loaded
-        let fns = names
+        let fns = kernel_params(live)
             .into_iter()
-            .map(|n| {
+            .map(|(n, params)| {
                 let f = module
                     .function(&n)
                     .map_err(|e| LiveError::Load(e.to_string()))?;
-                Ok((n, f))
+                Ok((n, (f, params)))
             })
             .collect::<R<_>>()?;
         Ok(Cuda { dev, fns })
     }
 }
 
-impl Device for Cuda {
+// SAFETY: buffers are the driver's allocations of the words asked for, on this device, and
+// the kernels are the liveness module `open` loaded
+unsafe impl Device for Cuda {
     type Buf = Buffer;
 
     fn name(&self) -> String {
@@ -269,11 +331,18 @@ impl Device for Cuda {
         Ok(out)
     }
 
-    fn launch(&self, name: &str, args: &[Arg<'_, Buffer>], n: u64) -> R<()> {
-        let f = self
+    unsafe fn launch(&self, name: &str, args: &[Arg<'_, Buffer>], n: u64) -> R<()> {
+        let (f, params) = self
             .fns
             .get(name)
             .ok_or_else(|| LiveError::Load(format!("no kernel {name}")))?;
+        // the driver reads one argument per declared parameter, whatever was passed
+        if args.len() != *params {
+            return Err(checker(format!(
+                "{name} takes {params} parameters, and was given {}",
+                args.len()
+            )));
+        }
         let args: Vec<driver::Arg<'_>> = args
             .iter()
             .map(|a| match a {
@@ -282,8 +351,8 @@ impl Device for Cuda {
             })
             .collect();
         let grid = n.div_ceil(u64::from(BLOCK)).clamp(1, u64::from(u32::MAX)) as u32;
-        // SAFETY: every kernel of the module takes u64 parameters only, the callers pass one
-        // per parameter in order, and `run` sized each buffer for the items the kernels index
+        // SAFETY: every kernel of the module takes u64 parameters only, the count was checked
+        // above, and the caller's contract gives them in order with buffers sized for `n`
         Ok(unsafe { self.dev.launch(f, grid, BLOCK, &args) }?)
     }
 }
@@ -560,7 +629,9 @@ impl<D: Device> Run<'_, D> {
             Arg::U64(n),
         ];
         args.push(extra);
-        self.dev.launch(kernel, &args, n)
+        // SAFETY: the recording's parameters in REC_PARAMS order and the kernel's one extra,
+        // with every buffer allocated for cap_states states and cap_edges edges
+        unsafe { self.dev.launch(kernel, &args, n) }
     }
 
     /// Launches `sweep` of check `c` over items `lo .. lo + n`
@@ -587,7 +658,9 @@ impl<D: Device> Run<'_, D> {
             Arg::U64(a.need),
             Arg::U64(a.need_x),
         ];
-        self.dev.launch(&sweep.kernel(c), &args, a.n)?;
+        // SAFETY: PROD_PARAMS in order, the per-cell buffers allocated for n states times the
+        // largest tableau and the graph's for its states and edges
+        unsafe { self.dev.launch(&sweep.kernel(c), &args, a.n) }?;
         self.launches += 1;
         Ok(())
     }
@@ -820,16 +893,20 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
                     run.n, run.m, opts.edges
                 )));
             }
-            run.dev.launch(
-                abi::RESOLVE,
-                &[
-                    Arg::Buf(&run.ids),
-                    Arg::Buf(&run.dst),
-                    Arg::U64(u64::from(run.n)),
-                    Arg::U64(u64::from(run.m)),
-                ],
-                u64::from(run.m),
-            )?;
+            // SAFETY: RESOLVE_PARAMS in order; the ids cover the table and the targets the m
+            // edges recorded, which the check above bounds by what was allocated
+            unsafe {
+                run.dev.launch(
+                    abi::RESOLVE,
+                    &[
+                        Arg::Buf(&run.ids),
+                        Arg::Buf(&run.dst),
+                        Arg::U64(u64::from(run.n)),
+                        Arg::U64(u64::from(run.m)),
+                    ],
+                    u64::from(run.m),
+                )
+            }?;
             let mut found = Verdict::Holds;
             for (c, chk) in live.checks.iter().enumerate() {
                 let before = run.launches;
