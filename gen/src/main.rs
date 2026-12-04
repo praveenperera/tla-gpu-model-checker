@@ -314,6 +314,11 @@ fn init_failed(context: &str, m: String) -> color_eyre::Report {
 }
 
 /// How TLC's error evaluating Init is worded, before why it failed
+/// The end of the note on a slot whose branch count can pass `stage::MULT_MAX`, which the
+/// runner's overflow hint looks for
+const BRANCH_COUNT_NOTE: &str =
+    "which a run cannot count, so reaching that stops it as an encoding overflow";
+
 const INIT_FAILED: &str = "Evaluating Init failed: ";
 
 /// TLC's error evaluating Init, for `why`
@@ -3780,6 +3785,24 @@ fn compile_staged(
         notes.push(format!(
             "{pruned_slots} slots check the invariants{} on the successors CONSTRAINT or ACTION_CONSTRAINT prune, as TLC does",
             if live.actions.is_empty() { "" } else { " and [][A]_v conjuncts" }
+        ));
+    }
+    // TLC counts each copy of a successor a primeless fork generates, which `build` packs
+    // only up to MULT_MAX
+    let wide: BTreeSet<&str> = slots
+        .iter()
+        .filter(|s| {
+            let most = s.cx.mult.iter().fold(1i64, |m, v| {
+                m.saturating_mul(g.irange(v).map_or(stage::MULT_CAP, |(_, hi)| hi))
+            });
+            most > stage::MULT_MAX
+        })
+        .map(|s| s.cx.act.name.as_deref().unwrap_or("Next"))
+        .collect();
+    for action in wide {
+        notes.push(format!(
+            "{action}: its primeless forks may generate one successor more than {} times, {BRANCH_COUNT_NOTE}",
+            stage::MULT_MAX
         ));
     }
     for s in &slots {
@@ -7654,6 +7677,85 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
             out.to_str().unwrap(),
         ]);
         generate(&args).expect(name).1.types
+    }
+
+    /// A primeless fork past MULT_MAX copies of one successor packs as 0, constant or computed
+    /// at run time, rather than wrapping `build`'s u32 to a count it then emits that many
+    /// times; nested forks past i32 saturate rather than raise TLC's integer overflow, and the
+    /// traced successors of Metal and CUDA read the 0 as one copy and an overflow
+    #[test]
+    fn wide_branch_counts_pack_as_zero_on_every_dialect() {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let fork = |n: u32, body: &str| {
+            (0..3)
+                .map(|i| {
+                    format!(
+                        "/\\ \\E a{i} \\in 1..{n} : {}",
+                        body.replace('@', &format!("a{i}"))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n    ")
+        };
+        let spec = |forks: &str| {
+            format!(
+                "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    {forks}\n    /\\ x' = 1\nInv == x = 0"
+            )
+        };
+        // (case, spec, what `build` packs the count as, whether the count is noted as wide);
+        // `@` in a fork's body is its bound variable
+        let cases = [
+            // 1024^3 = 2^30, one past MULT_MAX
+            (
+                "const-wide",
+                spec(&fork(1024, "TRUE")),
+                "let k: u32 = 0u32;",
+                true,
+            ),
+            // 1023 * 1023 * 1023 fits
+            (
+                "const-fits",
+                spec(&fork(1023, "TRUE")),
+                "let k: u32 = 1070599167u32;",
+                false,
+            ),
+            // each count is known only at run time, up to 1024 each
+            (
+                "runtime",
+                spec(&fork(1024, "@ > x")),
+                "let k: u32 = if km3 > 1073741823u64 { 0u32 } else { km3 as u32 };",
+                true,
+            ),
+            // 2^31 branches: past i32, still no integer overflow
+            (
+                "nested",
+                spec("/\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)"),
+                "let k: u32 = 0u32;",
+                true,
+            ),
+        ];
+        for (case, main, packed, noted) in cases {
+            let (m, r) = compile_model(case, &[("Main", &main)], cfg)
+                .unwrap_or_else(|e| panic!("{case}: {e}\n{main}"));
+            let src = emit::file(&m, &r);
+            assert!(src.contains(packed), "{case}: no `{packed}`\n{src}");
+            // the product `build` once packed, which wraps past u32
+            assert!(
+                !src.contains(") as u32) * (("),
+                "{case}: a wrapping u32 product"
+            );
+            assert_eq!(
+                r.notes.iter().any(|n| n.contains(crate::BRANCH_COUNT_NOTE)),
+                noted,
+                "{case}: {:?}",
+                r.notes
+            );
+            for d in [Dialect::Msl, Dialect::Cuda] {
+                let low = warpspec_lir::lower_model(&src, case, d)
+                    .unwrap_or_else(|e| panic!("{case} {d:?}: {}", e.reason));
+                assert!(low.code.contains("bool wide"), "{case} {d:?}");
+            }
+        }
     }
 
     /// Sparse sets lower to MSL for Metal and to CUDA C++ for NVRTC: their helpers are spelled

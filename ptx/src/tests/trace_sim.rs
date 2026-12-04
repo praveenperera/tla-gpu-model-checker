@@ -175,21 +175,24 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         }
     }
     for (k, r, t, from) in builds {
-        let (c, j) = (r & 3, r >> 2);
+        // a count past MULT_MAX packs as 0: one copy, and an overflow
+        let (c, raw) = (r & 3, r >> 2);
+        let wide = c != 2 && raw == 0;
+        let j = raw.max(1);
         if c != 2 {
-            out.generated += j;
+            out.generated = out.generated.saturating_add(j);
         }
-        if c == 0 && j > 0 {
+        if c == 0 {
             let fp = one("fingerprint", &t)?;
             let code = one("invariants_hold", &t)? as u32;
             for _ in 0..j {
                 out.kept.push((k, t.clone(), fp, code));
             }
         }
-        if c == 3 && j > 0 && out.over == u32::MAX {
+        if (c == 3 || wide) && out.over == u32::MAX {
             out.over = k;
         }
-        if c == 1 && j > 0 && has("pruned") {
+        if c == 1 && has("pruned") {
             let kv = Value::Int(Int::U32, i128::from(k));
             let code = scalar(&call("pruned", &mut [words(s), kv, words(&from)])?) as u32;
             if trunc != 0 && code == trunc {
@@ -389,6 +392,34 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
     assert_eq!((got.kept.len(), got.generated, got.over), (0, 2, u32::MAX));
     let pruned: Vec<(u32, u32)> = got.pruned.iter().map(|p| (p.code, p.slot)).collect();
     assert_eq!(pruned, [(1, 0), (1, 1)]);
+}
+
+/// wide_fork from x = 0 and from x = 2 forks 2^30 copies of one successor, past what `build`
+/// packs: the kernels keep or check one copy and name the slot as the overflow, as
+/// `successors` emits one copy and overflows
+#[test]
+fn trace_kernels_count_a_wide_fork_once_and_overflow() {
+    let m = model("wide_fork");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let x = |s: &[u64]| s[0] & 3;
+    let states = sample(&m, &it, 20);
+    // (x, successors kept, pruned failures)
+    for (at, kept, pruned) in [(0, 1, 0), (2, 0, 1)] {
+        let s = states
+            .iter()
+            .find(|s| x(s) == at)
+            .unwrap_or_else(|| panic!("a reachable x = {at}"));
+        let got = ptx_traced(&p, m.meta.words, 1, s).expect("no trap");
+        assert_eq!(
+            (got.kept.len(), got.generated, got.over, got.pruned.len()),
+            (kept, 1, 0, pruned),
+            "x = {at}"
+        );
+        let mut rec = Rec::default();
+        interp_call(&it, "successors", s, Some(&mut rec)).expect("successors runs");
+        assert_eq!((rec.generated, rec.overflow), (1, true), "x = {at}");
+    }
 }
 
 // ---- the simulation kernels

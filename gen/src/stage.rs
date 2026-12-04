@@ -781,16 +781,78 @@ fn bv(v: &V) -> R<String> {
     }
 }
 
-/// The product of a slot's branch-count factors as a u32 expression
-pub fn mult_expr(vs: &[V]) -> R<String> {
-    if vs.is_empty() {
-        return Ok("1u32".into());
+/// The largest branch count `build` packs above its 2-bit outcome; a count past it packs as
+/// 0, which a consumer reads as one copy and a run stopped by an overflow
+pub const MULT_MAX: i64 = 0x3fff_ffff;
+
+/// Where branch counts saturate, one past every count `build` packs: TLC never bounds a count
+/// as it bounds integers, and two counts in `0..=MULT_CAP` multiply within an i64
+pub const MULT_CAP: i64 = MULT_MAX + 1;
+
+/// A slot's branch count, the product of its factors, as `build` packs it
+#[derive(Clone, Debug, PartialEq)]
+pub enum Mult {
+    /// A count known at generation time, already 0 where it passes `MULT_MAX`
+    Const(u32),
+    /// A constant factor in `1..=MULT_MAX` and the runtime factors, i64 expressions that
+    /// each hold a count the slot's guard keeps positive
+    Runtime(u64, Vec<String>),
+}
+
+impl Mult {
+    /// The count of factors `vs`, each a constant or runtime integer count
+    pub fn of(vs: &[V]) -> R<Self> {
+        let mut c: i64 = 1;
+        let mut rt = Vec::new();
+        for v in vs {
+            match v {
+                // a slot whose count is 0 builds nothing, so its guard drops it before here
+                V::C(CV::Int(n)) if *n < 1 => {
+                    return Err(format!("a branch count of {n} on a slot that builds"));
+                }
+                V::C(CV::Int(n)) => c = c.saturating_mul(*n).min(MULT_CAP),
+                V::I(code) => rt.push(code.clone()),
+                _ => return Err(format!("expected an integer branch count, got {v:?}")),
+            }
+        }
+        let packed = |c: i64| u32::try_from(c).ok().filter(|_| c <= MULT_MAX).unwrap_or(0);
+        Ok(match (c, rt.is_empty()) {
+            (_, true) => Mult::Const(packed(c)),
+            (MULT_CAP, false) => Mult::Const(0),
+            (_, false) => Mult::Runtime(c as u64, rt),
+        })
     }
-    let parts: R<Vec<String>> = vs
-        .iter()
-        .map(|v| iv(v).map(|x| format!("(({x}) as u32)")))
-        .collect();
-    Ok(parts?.join(" * "))
+
+    /// The expressions the count reads, which its statements must define
+    pub fn roots(&self) -> &[String] {
+        match self {
+            Mult::Const(_) => &[],
+            Mult::Runtime(_, rt) => rt,
+        }
+    }
+
+    /// The statements that define `k: u32`, the packed count: each factor is capped at
+    /// `MULT_CAP` before it multiplies, so the u64 product never wraps, and a product past
+    /// `MULT_MAX` packs as 0
+    pub fn define(&self, ind: &str) -> String {
+        match self {
+            Mult::Const(c) => format!("{ind}let k: u32 = {c}u32;\n"),
+            Mult::Runtime(c, rt) => {
+                let mut o = format!("{ind}let km0: u64 = {c}u64;\n");
+                for (i, f) in rt.iter().enumerate() {
+                    o.push_str(&format!(
+                        "{ind}let km{}: u64 = (km{i} * (({f}) as u64).min({MULT_CAP}u64)).min({MULT_CAP}u64);\n",
+                        i + 1
+                    ));
+                }
+                o.push_str(&format!(
+                    "{ind}let k: u32 = if km{n} > {MULT_MAX}u64 {{ 0u32 }} else {{ km{n} as u32 }};\n",
+                    n = rt.len()
+                ));
+                o
+            }
+        }
+    }
 }
 
 fn iv(v: &V) -> R<String> {
@@ -8203,6 +8265,51 @@ impl<'a> Gen<'a> {
         walk(self, e, env, bad, &mut Vec::new())
     }
 
+    /// `a * b` (`mul`) or `a + b` of two branch counts, which TLC never bounds as it bounds
+    /// integers: past `MULT_CAP` a count saturates there, rather than raising TLC's integer
+    /// overflow, and `build` packs it as one past `MULT_MAX`
+    fn mult_combine(&self, cx: &mut Cx, mul: bool, a: V, b: V) -> R<V> {
+        use V::C;
+        let op = |x: i64, y: i64| {
+            if mul {
+                x.saturating_mul(y)
+            } else {
+                x.saturating_add(y)
+            }
+        };
+        match (&a, &b) {
+            (C(CV::Int(x)), C(CV::Int(y))) => return Ok(C(CV::Int(op(*x, *y).min(MULT_CAP)))),
+            (C(CV::Int(0)), _) | (_, C(CV::Int(0))) if mul => return Ok(C(CV::Int(0))),
+            (C(CV::Int(1)), _) if mul => return Ok(b),
+            (_, C(CV::Int(1))) if mul => return Ok(a),
+            (C(CV::Int(0)), _) => return Ok(b),
+            (_, C(CV::Int(0))) => return Ok(a),
+            _ => {}
+        }
+        // each operand within 0..=MULT_CAP, so neither the sum nor the product leaves an i64
+        let capped = |v: &V| -> R<(String, (i64, i64))> {
+            let x = iv(v)?;
+            Ok(match self.irange(v) {
+                Some((lo, hi)) if hi <= MULT_CAP => (x, (lo.max(0), hi)),
+                Some((lo, _)) => (
+                    format!("{x}.min({MULT_CAP}i64)"),
+                    (lo.clamp(0, MULT_CAP), MULT_CAP),
+                ),
+                None => (format!("{x}.min({MULT_CAP}i64)"), (0, MULT_CAP)),
+            })
+        };
+        let (x, (alo, ahi)) = capped(&a)?;
+        let (y, (blo, bhi)) = capped(&b)?;
+        let sym = if mul { "*" } else { "+" };
+        let hi = op(ahi, bhi);
+        let e = if hi > MULT_CAP {
+            format!("({x} {sym} {y}).min({MULT_CAP}i64)")
+        } else {
+            format!("{x} {sym} {y}")
+        };
+        Ok(self.ti(cx, e, Some((op(alo, blo).min(MULT_CAP), hi.min(MULT_CAP)))))
+    }
+
     /// The number of branches TLC's successor walk forks a primeless `e` into: `\/`
     /// adds, `/\` and `\A` multiply, `\E` sums over its witnesses, IF and CASE take
     /// their arm (Tool.java getNextStates); any other formula is 1 if true, else 0
@@ -8218,7 +8325,7 @@ impl<'a> Gen<'a> {
                     // later one's checks need the earlier ones to yield
                     let go = self.positive(cx, acc.clone())?;
                     let m = self.mult_after(cx, env, &go, true, x)?;
-                    acc = self.arith(cx, "*", acc, m)?;
+                    acc = self.mult_combine(cx, true, acc, m)?;
                     if matches!(acc, C(CV::Int(0))) {
                         break;
                     }
@@ -8229,7 +8336,7 @@ impl<'a> Gen<'a> {
                 let mut acc = zero();
                 for x in xs {
                     let m = self.mult(cx, env, x)?;
-                    acc = self.arith(cx, "+", acc, m)?;
+                    acc = self.mult_combine(cx, false, acc, m)?;
                 }
                 acc
             }
@@ -8254,11 +8361,11 @@ impl<'a> Gen<'a> {
                         continue;
                     }
                     let m = self.select(cx, &g, m, if *all { one() } else { zero() })?;
-                    acc = self.arith(cx, if *all { "*" } else { "+" }, acc, m)?;
+                    acc = self.mult_combine(cx, *all, acc, m)?;
                 }
                 if !ones.is_empty() {
                     let n = self.count(cx, ones)?;
-                    acc = self.arith(cx, "+", acc, n)?;
+                    acc = self.mult_combine(cx, false, acc, n)?;
                 }
                 acc
             }
