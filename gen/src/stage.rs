@@ -232,6 +232,10 @@ pub struct Cx {
     pub over: Option<Rc<BTreeMap<String, V>>>,
     /// in the second action of `A \\cdot B`, which may not compose again
     pub cdot_second: bool,
+    /// walking the conjuncts after an action of `A \\cdot B`, where TLC hands a composition's
+    /// first successors to a vector that counts none as generated, so a composition there
+    /// builds no ghost
+    pub cdot_inner: bool,
     /// the branch's assignments hold the successor of a step it is checked on, as a liveness
     /// step atom's do, so `A \\cdot B` is evaluated as TLC evaluates it, not walked
     pub step: bool,
@@ -304,12 +308,25 @@ pub struct Cx {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StepLevels {
     pub now: i64,
-    pub next: i64,
+    pub next: NextLevel,
+}
+
+/// The level of the next state an action reads
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum NextLevel {
+    /// Past the level of the state being expanded
+    Past(i64),
+    /// This level whatever the current state's, as the empty state TLC evaluates the first
+    /// action of a Boolean `A \cdot B` into has its initial level (Tool.java eval, OPCODE_cdot)
+    Fixed(i64),
 }
 
 impl Default for StepLevels {
     fn default() -> Self {
-        Self { now: 0, next: 1 }
+        Self {
+            now: 0,
+            next: NextLevel::Past(1),
+        }
     }
 }
 
@@ -319,7 +336,7 @@ impl StepLevels {
     pub fn first(self) -> Self {
         Self {
             now: self.now,
-            next: self.now,
+            next: NextLevel::Past(self.now),
         }
     }
 
@@ -515,11 +532,12 @@ pub fn action_sugar(e: &Ast) -> Option<&'static Ast> {
     }))
 }
 
-/// The error reading `v'` before the action assigns it. In Next TLC raises its evaluation
-/// error where the read is reached, as when a conjunct reads `v'` before a later one assigns
-/// it; elsewhere the read is outside what the generator stages
+/// The error reading `v'` before the action assigns it. TLC raises its evaluation error
+/// where the read is reached, as when a conjunct reads `v'` before a later one assigns it,
+/// in Next, ENABLED or the first action of a composition a property or invariant tests;
+/// Init reads no primes
 fn unassigned_prime(cx: &Cx, v: &str) -> String {
-    if cx.when == crate::rt::When::Next && !cx.live && !cx.init {
+    if !cx.init {
         eval_error(format!("{UNDEFINED_IDENT}{v}{UNDEFINED_IDENT_END}"))
     } else {
         format!("{v}' read before it is assigned")
@@ -8473,13 +8491,6 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// Whether `e` is an action, TLC's level 2: it reads a primed variable and has no
-    /// temporal operator or ENABLED, which would make it a temporal formula or a state
-    /// predicate
-    pub fn is_action_level(&self, e: &'a Ast, env: &Env<'a>) -> bool {
-        !self.is_primeless(e, env) && !self.reaches(e, env, &|a| matches!(a, Ast::Temporal(..)))
-    }
-
     /// Whether `e` has no `\/`, quantifier or `=>`, so TLC's successor walk evaluates it as
     /// it evaluates a Boolean, walking no branch evaluation would skip; unknown names count
     /// as forkless
@@ -12588,15 +12599,24 @@ impl<'a> Gen<'a> {
         if cx.primed {
             return Err("ENABLED under a prime".into());
         }
-        if cx.init {
-            return Err("ENABLED in Init".into());
-        }
         // a state known only at run time in the second action of `A \\cdot B` is not
-        // searched; one held as constants, as an ALIAS's is, is searched from those values
-        let over = match &cx.over {
-            Some(o) if o.values().all(is_const) => Some(o.clone()),
-            Some(_) => return Err("ENABLED in the second action of \\cdot".into()),
-            None => None,
+        // searched; one held as constants, as an ALIAS's is or an initial state Init has
+        // assigned every variable of, is searched from those values
+        let over = if cx.init {
+            if !self
+                .vars
+                .iter()
+                .all(|v| cx.assigns.get(v).is_some_and(is_const))
+            {
+                return Err("ENABLED in Init before it assigns every variable a constant".into());
+            }
+            Some(Rc::new(cx.assigns.clone()))
+        } else {
+            match &cx.over {
+                Some(o) if o.values().all(is_const) => Some(o.clone()),
+                Some(_) => return Err("ENABLED in the second action of \\cdot".into()),
+                None => None,
+            }
         };
         let known_state = over.is_some();
         let base = Cx {
@@ -12689,6 +12709,11 @@ impl<'a> Gen<'a> {
             witness: true,
             when: cx.when,
             level: cx.level,
+            // A's successor is a fresh state at TLC's initial level, not one past this one
+            step_levels: StepLevels {
+                now: cx.step_levels.now,
+                next: NextLevel::Fixed(1),
+            },
             ..Default::default()
         };
         let brs = self.isolated(|| self.enumerate(a, env, base))?;

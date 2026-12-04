@@ -346,9 +346,9 @@ pub fn tableau(f: &Tf) -> R<Tableau> {
     Ok(Tableau { nodes, accept })
 }
 
-/// How a formula reads the behavior
+/// How a formula reads the behavior, SANY's level
 #[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Debug)]
-enum Level {
+pub(crate) enum Level {
     /// a constant or state predicate
     State,
     /// reads primed variables
@@ -672,7 +672,7 @@ impl<'a> Live<'a> {
 
     /// The level of `a`: an action reads primes, a temporal formula has a temporal operator,
     /// and `ENABLED` of an action is a state predicate
-    fn level(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> Level {
+    pub(crate) fn level(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> Level {
         fn walk<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>, seen: &mut Vec<usize>) -> Level {
             let kids = |seen: &mut Vec<usize>| {
                 warpspec_syntax::lower::children(a)
@@ -699,6 +699,18 @@ impl<'a> Live<'a> {
                 Ast::BoxAction(..) | Ast::Temporal("<<>>_", _) => kids(seen).max(Level::Action),
                 Ast::Temporal(..) => Level::Temporal,
                 Ast::Prime(_) | Ast::Unchanged(_) => kids(seen).max(Level::Action),
+                // SANY's level of a call is its body's with the arguments in place of the
+                // parameters, so an argument the body never reads adds nothing
+                Ast::Apply(n, args)
+                    if let Ok(Some((b, e))) = g.user_call(env, n, args)
+                        && !seen.contains(&(b as *const Ast as usize)) =>
+                {
+                    let k = b as *const Ast as usize;
+                    seen.push(k);
+                    let l = walk(g, b, &e, seen);
+                    seen.retain(|&s| s != k);
+                    l
+                }
                 Ast::Ident(n) | Ast::Apply(n, _) => {
                     let body: Option<(&'a Ast, Env<'a>)> = match lookup(env, n) {
                         Some(Bind::Lazy(b, e)) | Some(Bind::Op(_, _, b, e)) => {

@@ -1625,6 +1625,50 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         ),
         // the first initial state fails, and the invariant never prints the second
         case("LiveRuntimeInit", "LiveRuntimeInit", 12, None, None),
+        // the first initial state fails its initial property before the second's invariant
+        // runs
+        case("LiveInitProp", "LiveInitProp", 13, None, None),
+        // x = 257, reached from initial states in two chunks, is checked once
+        case(
+            "LiveChunkShared",
+            "LiveChunkShared",
+            13,
+            Some((258, 515, 2)),
+            None,
+        ),
+        // the successors after the violating step are not generated
+        case("LiveActionStops", "LiveActionStops", 13, None, None),
+        // A's successor in a Boolean A \cdot B is at TLC's initial level
+        case("CdotConstraintLevel", "CdotConstraintLevel", 12, None, None),
+        // ENABLED Next is an initial predicate, so the spec has no next-state action
+        case("SpecLevels", "SpecLevelsEnabled", 75, None, None),
+        case(
+            "SpecLevels",
+            "SpecLevelsAngle",
+            151,
+            None,
+            Some("TLC cannot handle this conjunct of the spec"),
+        ),
+        case("SpecLevels", "SpecLevelsIgnore", 0, Some((2, 3, 2)), None),
+        case("PropIgnoreArg", "PropIgnoreArg", 0, Some((2, 3, 2)), None),
+        // the late y' read is never reached in the property, and is reached under ENABLED
+        case(
+            "CdotPrimeLate",
+            "CdotPrimeLateProp",
+            0,
+            Some((2, 3, 2)),
+            None,
+        ),
+        case(
+            "CdotPrimeLate",
+            "CdotPrimeLateEnabled",
+            75,
+            None,
+            Some("Evaluating invariant Can failed"),
+        ),
+        // the second composition follows the first, and only the first's A counts
+        case("CdotSeq", "CdotSeq", 0, Some((2, 3, 2)), None),
+        case("CdotSeq", "CdotSeqInv", 12, None, None),
         // TLC keeps no state the CONSTRAINT rejects, and finds no behavior failing either
         // PROPERTY in what it keeps
         case("LevelLive", "LevelLive", 0, Some((3, 4, 3)), None),
@@ -1676,8 +1720,24 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                     if c.cfg == "LiveFirst" && v["prints"] != serde_json::json!([]) {
                         why.push(format!("prints {}, TLC none", v["prints"]));
                     }
-                    if c.cfg == "LiveRuntimeInit" && v["prints"] != serde_json::json!(["0"]) {
+                    if matches!(c.cfg, "LiveRuntimeInit" | "LiveInitProp")
+                        && v["prints"] != serde_json::json!(["0"])
+                    {
                         why.push(format!("prints {}, TLC 0", v["prints"]));
+                    }
+                    if c.cfg == "LiveChunkShared"
+                        && v["prints"] != serde_json::json!(["\"check 257\""])
+                    {
+                        why.push(format!("prints {}, TLC \"check 257\" once", v["prints"]));
+                    }
+                    // TLC's depth at a violation is the trace's, so only its other counts
+                    if c.cfg == "LiveActionStops"
+                        && (v["stats"]["distinct"] != 2 || v["stats"]["generated"] != 2)
+                    {
+                        why.push(format!(
+                            "stats {}, TLC 2 distinct of 2 generated",
+                            v["stats"]
+                        ));
                     }
                     if c.cfg == "AliasLevelNext" {
                         // the primed level and x' are the next state's, and the last state's

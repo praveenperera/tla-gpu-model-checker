@@ -27,6 +27,7 @@ mod product;
 mod store;
 
 use std::time::Instant;
+use std::sync::{Mutex, PoisonError};
 
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
@@ -89,15 +90,13 @@ struct Expansion<St> {
     action: Option<(ActionFail, u32, StepTo<St>)>,
     /// a step atom whose evaluation raised an error (1-based)
     atom_err: u32,
-    /// The new successors whose invariants an ordered search checked as it met them
-    checked: FpSet,
     /// The first error reading the spilled runs, which ends the search
     io: Option<color_eyre::eyre::Report>,
 }
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, checked: FpSet::default(), io: None }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, io: None }
     }
 
     fn bytes(&self) -> usize {
@@ -203,6 +202,9 @@ struct EdgeSink<'a, P: Spec> {
     cur: P::St,
     cur_id: u32,
     known: &'a Index,
+    /// The new successors whose invariants an ordered search checked as it met them, across
+    /// every expansion of the chunk, as the map gains them only once the chunk is merged
+    checked: &'a Mutex<FpSet>,
     out: &'a mut Expansion<P::St>,
     ew: usize,
 }
@@ -230,7 +232,7 @@ impl<P: Spec> EdgeSink<'_, P> {
         // TLC checks a new successor's invariants as it generates it, before the `[][A]_v`
         // conjuncts on the step to it, and stops at the first that fails (Worker.addElement).
         // A state the map lacks may be one a run holds, which is not new
-        if real && self.ordered && fresh && self.unspilled(fp) && self.out.checked.insert(fp) {
+        if real && self.ordered && fresh && self.unspilled(fp) && self.checked.lock().unwrap_or_else(PoisonError::into_inner).insert(fp) {
             let c = P::invariants_hold(t);
             if c != 0 {
                 self.out.inv = first_failure(self.out.inv, c);
@@ -294,10 +296,17 @@ impl<P: Spec> EdgeSink<'_, P> {
 
 impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
     fn generated(&mut self) {
+        // an ordered search that halted generates nothing more, as TLC stops there
+        if self.ordered && crate::rt::halted() {
+            return;
+        }
         self.out.gen_all += 1;
     }
 
     fn emit(&mut self, s: &P::St) {
+        if self.ordered && crate::rt::halted() {
+            return;
+        }
         self.out.gen_in += 1;
         self.push(s, true);
     }
@@ -856,9 +865,11 @@ fn explore<P: Spec>(
         while a < hi {
             // a spilled level goes a chunk at a time, of about a fifth of the budget
             let b = if mem.spilling() { (a + (budget / 5 / per_state.max(64)).max(16)).min(hi) } else { hi };
+            let checked = Mutex::new(FpSet::default());
             let mut parts = {
                 let words = g.states.range(a * P::W, b * P::W)?;
                 let known = &index;
+                let checked = &checked;
                 par_range(
                     0,
                     b - a,
@@ -875,6 +886,7 @@ fn explore<P: Spec>(
                             cur: s,
                             cur_id: id,
                             known,
+                            checked,
                             out,
                             ew,
                         };
@@ -1177,6 +1189,12 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
                 let e = P::live_state(&s, from == 0 && safety, &mut bits[at..]);
                 if e != 0 && *aerr == 0 {
                     *aerr = e;
+                }
+                // TLC checks an initial state's properties right after its invariants, and
+                // stops at the first that fails before it checks the next state
+                let bit = |a: u32| bits[at + a as usize / 64] >> (a % 64) & 1 == 1;
+                if ordered && !crate::rt::halted() && P::meta().live.init.iter().any(|&(_, a)| !bit(a)) {
+                    crate::rt::halt();
                 }
             },
         )

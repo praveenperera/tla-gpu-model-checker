@@ -665,6 +665,7 @@ impl<'a> Gen<'a> {
         if walk_rest && (rest.is_empty() || rest.iter().any(Option::is_none)) {
             return Err("\\cdot followed by more conjuncts of a \\A".into());
         }
+        let inner = br.cdot_inner;
         let mut br = br;
         br.no_family = true;
         br.act.fixed = true;
@@ -691,6 +692,8 @@ impl<'a> Gen<'a> {
                 continue;
             }
             let ts = if walk_rest {
+                let mut ab = ab;
+                ab.cdot_inner = true;
                 self.walk_rest(ab, &rest)?
             } else {
                 vec![ab]
@@ -710,7 +713,7 @@ impl<'a> Gen<'a> {
                         carrier.dead = true;
                         firsts.push(carrier);
                     }
-                } else {
+                } else if !inner {
                     let mut ghost = t.clone();
                     ghost.ghost = true;
                     ghost.rest_done = walk_rest;
@@ -730,7 +733,13 @@ impl<'a> Gen<'a> {
             b0.src = None;
             b0.memo.clear();
             b0.used_prime = false;
-            out.extend(self.enumerate(b, env, b0)?);
+            // the conjuncts after the composition, which the caller walks next, are outside B
+            // and may compose again, though uncounted as in A's walk
+            out.extend(self.enumerate(b, env, b0)?.into_iter().map(|mut c| {
+                c.cdot_second = false;
+                c.cdot_inner = true;
+                c
+            }));
         }
         Ok(out)
     }
@@ -1634,12 +1643,15 @@ impl<'a> Gen<'a> {
         };
         // TLC conjoins a state predicate into Init and refuses an action outside [][Next]_v
         // (SpecProcessor's TLC_CANT_HANDLE_CONJUNCT), rather than check it as Init
+        let cant_handle = || {
+            Config(
+                "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+                    .into(),
+            )
+        };
         let init = |a: &'a Ast, env: &Env<'a>, parts: &mut SpecParts<'a>| {
-            if self.is_action_level(a, env) {
-                return Err(Config(
-                    "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
-                        .into(),
-                ));
+            if crate::liveness::Live::level(self, a, env) == crate::liveness::Level::Action {
+                return Err(cant_handle());
             }
             parts.init.push((a, env.clone()));
             Ok(())
@@ -1661,6 +1673,10 @@ impl<'a> Gen<'a> {
                 }
                 _ => Err(Unsupported("[] of something other than [Next]_vars".into())),
             },
+            // ENABLED makes a state predicate, which TLC conjoins into Init
+            Ast::Temporal("ENABLED", _) => init(a, env, parts),
+            // an action outside [][Next]_v, as `x' = 0` is
+            Ast::Temporal("<<>>_", _) | Ast::BoxAction(..) => Err(cant_handle()),
             Ast::Temporal(op, _) => Err(Unsupported(format!(
                 "unsupported temporal operator {op} in SPECIFICATION"
             ))),

@@ -35,7 +35,7 @@ use warpspec_trace::Val;
 
 use crate::cv::{CV, EVAL_ERROR, R, Sym, eval_error};
 use crate::layout::value;
-use crate::stage::{Bind, Cx, Env, Gen, Kind, StepLevels, V, lookup};
+use crate::stage::{Bind, Cx, Env, Gen, Kind, NextLevel, StepLevels, V, lookup};
 
 /// The levels of a trace step's state and of the state it steps to, as TLC numbers the
 /// states it prints: the next state of a trace's last state is the state itself
@@ -325,7 +325,7 @@ impl<'a> Alias<'a> {
             level: Some(levels.cur),
             step_levels: StepLevels {
                 now: 0,
-                next: levels.next - levels.cur,
+                next: NextLevel::Past(levels.next - levels.cur),
             },
             ..Default::default()
         };

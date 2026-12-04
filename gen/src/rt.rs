@@ -24,7 +24,7 @@ use warpspec_lir::gpu::{Blocker, Kind as BlockerKind, Location, SubjectKind};
 use warpspec_syntax::lower::Ast;
 
 use crate::cv::{CV, R, Univ, eval_error};
-use crate::stage::{Cx, Env, Gen, Kind, V};
+use crate::stage::{Cx, Env, Gen, Kind, NextLevel, V};
 use crate::ty::Ty;
 
 /// When TLC evaluates an expression, which decides what the runtime operators do there
@@ -337,8 +337,12 @@ impl<'a> Gen<'a> {
                 && let Ok(Some(Key::Level)) = self.tlc_key(cx, env, k)
             {
                 self.volatile();
-                let past = if cx.primed { cx.step_levels.next } else { 0 };
-                return Some(Ok(V::C(CV::Int(l + past))));
+                let level = match cx.step_levels.next {
+                    _ if !cx.primed => l,
+                    NextLevel::Past(p) => l + p,
+                    NextLevel::Fixed(f) => f,
+                };
+                return Some(Ok(V::C(CV::Int(level))));
             }
             return None;
         }
@@ -428,7 +432,10 @@ impl<'a> Gen<'a> {
         // past the level of the state Next expands: its successor's under a prime, and an
         // action composition's states inside one
         let past = match cx.when {
-            When::Next if cx.primed => Some(cx.step_levels.next),
+            When::Next if cx.primed => match cx.step_levels.next {
+                NextLevel::Past(p) => Some(p),
+                NextLevel::Fixed(f) => return Ok(V::C(CV::Int(f))),
+            },
             When::Next => Some(cx.step_levels.now),
             _ => None,
         };
