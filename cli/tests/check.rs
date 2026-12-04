@@ -86,16 +86,19 @@ fn spill_to_files_keeps_tlc_counts() {
     assert!(spill["file_runs"].as_u64().expect("file runs") > 0, "{v}");
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 
+    // without --compact, --spill spills the liveness pass, which a safety-only cfg lacks
     let usage = run(&[
         "check",
         "specs/ewd998/EWD998.tla",
+        "specs/ewd998/EWD998_N3_safety.cfg",
         "--cpu",
         "--spill",
         dir.to_str().expect("utf-8"),
     ]);
     assert_eq!(usage.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&usage.stderr).contains("--compact"),
+        stdout(&usage)
+            .contains("this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
         "{usage:?}"
     );
 }

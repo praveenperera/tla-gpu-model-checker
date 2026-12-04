@@ -460,7 +460,7 @@ fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
 
 /// The liveness pass when the model needs one, then the search; the runner's JSON object,
 /// with `coverage` and `dump_dot` added
-pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<Value> {
+pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &crate::liveness::LiveSpill) -> Result<Value> {
     // this search neither stops at INIT_ERROR nor keeps the liveness pass off the graph of
     // views, so a VIEW model, generated or a library's, stays on the plain search
     if P::meta().view {
@@ -484,6 +484,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<V
             threads,
             !args.trace.no_trace,
             args.deadlock::<P>(),
+            live,
             &mut tot,
         );
         // a step that fails a [][A]_v conjunct stops the pass as a violation, and one that
@@ -727,6 +728,7 @@ mod tests {
             compact: None,
             spill: &spill,
             auto: &auto,
+            live_dir: None,
             ck: &ck,
             diag,
         };
