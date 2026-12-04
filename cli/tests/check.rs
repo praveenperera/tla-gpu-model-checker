@@ -939,9 +939,12 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
 /// errors, `[j \in 1..n |-> e]` past a word, `<-` with a built-in constant, a PROPERTY or
 /// INVARIANT that is a constant, EXCEPT and SelectSeq over empty or enum-typed functions,
 /// `:>` and `@@` with runtime keys, set operations mixing model values with integers, Bags'
-/// IsABag as TLC's Java computes it, ENABLED of an operator argument in an instance, sequences
-/// of tuples checked by index, a SPECIFICATION over no variables or without Init, and a
-/// function over a domain Next has not widened yet applied to a runtime value. The
+/// IsABag as TLC's Java computes it, on records and functions over runtime sets too, ENABLED
+/// of an operator argument or a LET in an instance, sequences of tuples checked by index, a
+/// SPECIFICATION over no variables, without Init or that is a constant, a function over a
+/// domain Next has not widened yet applied to a runtime value, a cfg `<-` of a defined
+/// INVARIANT or PROPERTY, an invariant that is no Boolean or fails on an initial state, even one
+/// a CONSTRAINT prunes, and `\o` of sequences whose joined elements need a wider word. The
 /// verdict and a pass's counts are TLC's, read from specs/regress/manifest.json, whose TLC
 /// logs are under results/tlc/regress
 #[test]
@@ -1001,6 +1004,18 @@ fn generator_parity_fixtures_match_tlc() {
         "InvNotBoolean",
         "ConstPropError",
         "InitInvariantError",
+        "CfgOverrideDefined",
+        "StatelessSpecValue",
+        "StatelessSpecError",
+        "StatelessSpecDiv",
+        "ConcatCutCap",
+        "ConcatTwoPacked",
+        "BagRuntime",
+        "BagSparse",
+        "BagVarRecord",
+        "VarRecordDomain",
+        "InvRuntimeNotBoolean",
+        "InitPrunedInvError",
     ];
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
@@ -1041,6 +1056,7 @@ fn generator_parity_fixtures_match_tlc() {
                         }
                         "evaluation error" => code == Some(75) && v["result"] == "error",
                         "config error" => code == Some(151),
+                        "initial property failure" => code == Some(13),
                         r => {
                             let inv = r.strip_prefix("safety failure: ").expect("a verdict");
                             code == Some(12) && v["violation"]["property"] == inv
@@ -1055,6 +1071,36 @@ fn generator_parity_fixtures_match_tlc() {
             .collect()
     });
     assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// An invariant whose evaluation fails on an initial state is TLC's error computing the
+/// initial states, exit 75, which the runner tells without a trace: under --no-trace, and
+/// under a --trace-limit too small to hold the initial states
+#[test]
+fn an_initial_states_invariant_error_needs_no_trace() {
+    for extra in [
+        &[][..],
+        &["--no-trace"],
+        &["--trace-limit", "1"],
+        &["--dfid", "5"],
+    ] {
+        let mut args = vec![
+            "check",
+            "specs/regress/InitInvariantError.tla",
+            "specs/regress/InitInvariantError.cfg",
+            "--cpu",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{extra:?}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{extra:?}: {v}");
+        assert_eq!(
+            v["error"]["message"], "Error: Evaluating invariant Inv failed on an initial state.",
+            "{extra:?}: {v}"
+        );
+    }
 }
 
 /// Subexpression selectors evaluate as TLC evaluates them: Selectors holds with TLC's counts,

@@ -1290,13 +1290,14 @@ impl<'a> Gen<'a> {
         self.defs.get(n).copied().filter(|d| d.params.is_empty())
     }
 
-    /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: a definition of
-    /// that name, else the one a `<-` puts in place of a constant of that name, which TLC
-    /// checks under the constant's name
+    /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: the one a `<-`
+    /// puts in place of that name, constant or definition, which TLC checks under the name,
+    /// else the definition of that name
     pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
-        self.defs
+        self.subst
             .get(n)
-            .or_else(|| self.subst.get(n).and_then(|r| self.defs.get(r.as_str())))
+            .and_then(|r| self.defs.get(r.as_str()))
+            .or_else(|| self.defs.get(n))
             .copied()
     }
 

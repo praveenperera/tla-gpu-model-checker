@@ -5817,7 +5817,6 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether two packed sequence types differ only in their cap
     /// A packed sequence type's element type
     fn seq_parts_elem(t: &Ty) -> Ty {
         match t {
@@ -5826,6 +5825,7 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Whether two packed sequence types differ only in their cap
     fn seq_kin(a: &Ty, b: &Ty) -> bool {
         matches!((a, b), (Ty::Seq { elem: x, .. }, Ty::Seq { elem: y, .. }) if x == y)
     }
@@ -6712,7 +6712,8 @@ impl<'a> Gen<'a> {
                         if *x > hi {
                             self.check(cx, "false".into(), kind(hi_e));
                         }
-                        format!("{}u64", (x - lo).clamp(0, hi - lo))
+                        // a range a CONSTRAINT emptied holds no value, and the checks above fail
+                        format!("{}u64", (x - lo).clamp(0, (hi - lo).max(0)))
                     }
                     V::I(c) => {
                         self.check(cx, format!("{c} >= {lo}"), kind(lo_e));
@@ -9735,8 +9736,8 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// A packed sequence of type `t` as one whose elements are `elem`, keeping its cap, when
-    /// that type still packs into the word `t` takes
+    /// A packed sequence of type `t` as one whose elements are `elem`, in the word `t` takes,
+    /// with the cap cut where the wider elements need it (see `seq_recast_to`)
     fn seq_retype(&self, cx: &mut Cx, t: Rc<Ty>, c: String, elem: &Ty) -> R<(Rc<Ty>, String)> {
         let Ty::Seq { elem: e, .. } = &*t else {
             unreachable!()
@@ -9751,18 +9752,30 @@ impl<'a> Gen<'a> {
         Ok((Rc::new(to), c))
     }
 
-    /// The packed sequence type `t` with elements of type `elem`, when its values fit the
-    /// word `t` is held in
+    /// The packed sequence type `t` with elements of type `elem`, in the word `t` is held in.
+    /// Where `t`'s cap of the wider elements does not fit it, the cap is cut to what does, and
+    /// recasting a value longer than that fails an overflow check, as a sequence's capacity
+    /// is cut elsewhere; None when not even one element fits
     fn seq_recast_to(t: &Ty, elem: &Ty) -> Option<Ty> {
         let Ty::Seq { cap, cap_c, .. } = t else {
             return None;
         };
-        let to = Ty::Seq {
+        let room = Word::of(t).room();
+        let at = |cap: Option<usize>, cap_c: bool| Ty::Seq {
             elem: Box::new(elem.clone()),
-            cap: *cap,
-            cap_c: *cap_c,
+            cap,
+            cap_c,
         };
-        (to.width().is_ok_and(|w| w <= Word::of(t).room()) && elem_fits_word(&to)).then_some(to)
+        let fits = |to: &Ty| to.width().is_ok_and(|w| w <= room) && elem_fits_word(to);
+        let to = at(*cap, *cap_c);
+        if fits(&to) {
+            return Some(to);
+        }
+        let mut cut = (*cap)?;
+        while cut > 1 && !fits(&at(Some(cut), false)) {
+            cut -= 1;
+        }
+        Some(at(Some(cut), false)).filter(fits)
     }
 
     /// a \o b with a packed operand; the result has room for both while that fits a word,
@@ -9926,8 +9939,6 @@ impl<'a> Gen<'a> {
         Ok(acc)
     }
 
-    /// DyadicRationals' Reduce as TLC's Java override computes it: the record [num, den]
-    /// divided through by the gcd of its fields, which is the same record when that is 1
     /// IsABag(b) as TLC's Java computes it: whether b is a function every value of which is
     /// a positive integer. Anything else, a value that is no function included, is not a bag,
     /// where the module's definition would stop on comparing a string with Nat
@@ -9945,7 +9956,6 @@ impl<'a> Gen<'a> {
                         .collect();
                     g.mem(cx, v, &V::C(CV::set(sub)))
                 }
-                V::Var(..) => Err(format!("IsABag of a function holding {v:?}")),
                 // a Boolean, a set, a record, a function or a tuple is no positive integer
                 _ => Ok(V::C(CV::Bool(false))),
             }
@@ -9985,6 +9995,32 @@ impl<'a> Gen<'a> {
                     acc = self.and(cx, acc, ok)?;
                 }
             }
+            // a record is a function of its fields, those of its field set
+            V::Var(u, c, fields) => {
+                let shape = V::E(u.clone(), c.clone());
+                for (f, v) in fields {
+                    let has = self.has_field(cx, &shape, f)?;
+                    if matches!(has, V::C(CV::Bool(false))) {
+                        continue;
+                    }
+                    let ok = positive(self, cx, v)?;
+                    let out = self.not(cx, has)?;
+                    let ok = self.or(cx, out, ok)?;
+                    acc = self.and(cx, acc, ok)?;
+                }
+            }
+            // a function over a runtime set: the values at the members it holds
+            V::RtFun(_, members) => {
+                for (_, has, v) in members {
+                    if matches!(has, V::C(CV::Bool(false))) {
+                        continue;
+                    }
+                    let ok = positive(self, cx, v)?;
+                    let out = self.not(cx, has.clone())?;
+                    let ok = self.or(cx, out, ok)?;
+                    acc = self.and(cx, acc, ok)?;
+                }
+            }
             // one of several constants: those that are bags
             V::E(u, _) => {
                 let bags = u
@@ -10017,6 +10053,8 @@ impl<'a> Gen<'a> {
         Ok(acc)
     }
 
+    /// DyadicRationals' Reduce as TLC's Java override computes it: the record [num, den]
+    /// divided through by the gcd of its fields, which is the same record when that is 1
     fn dyadic_reduce(&self, cx: &mut Cx, r: &V) -> R<V> {
         let fields: Vec<&str> = match r {
             V::Rec(fs) => fs.iter().map(|(n, _)| n.as_str()).collect(),
@@ -10441,6 +10479,8 @@ impl<'a> Gen<'a> {
             ("DOMAIN", v) => match &v {
                 V::Map { keys, dom, .. } => V::Set(keys.clone(), dom.clone()),
                 V::RtFun(dom, _) => (**dom).clone(),
+                // a variant record's field set, one of its universe's
+                V::Var(u, c, _) => V::E(u.clone(), c.clone()),
                 V::Seq(t, c) => {
                     let len = self.seq_len(cx, t, c);
                     self.runtime_range(cx, &C(CV::Int(1)), &len)?
@@ -12094,6 +12134,17 @@ impl<'a> Gen<'a> {
 
 /// The variables an `ENABLED` primes as its own (`Cx::fresh`), if any
 pub type Fresh = Option<Rc<HashSet<String>>>;
+
+/// Whether a staged value may be a Boolean: one that cannot, such as an integer, a set or a
+/// record, is TLC's error where it expects one
+pub fn may_be_bool(v: &V) -> bool {
+    match v {
+        V::C(c) => matches!(c, CV::Bool(_)),
+        V::B(_) => true,
+        V::E(u, _) => u.list.iter().any(|x| matches!(x, CV::Bool(_))),
+        _ => false,
+    }
+}
 
 /// Whether `n` is one of the fresh variables `f`
 pub fn is_fresh(f: &Fresh, n: &str) -> bool {

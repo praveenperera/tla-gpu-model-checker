@@ -5401,6 +5401,180 @@
           "result": "evaluation error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/CfgOverrideDefined.tla",
+      "models": [
+        {
+          "path": "specs/regress/CfgOverrideDefinedInv.cfg",
+          "result": "safety failure: A"
+        },
+        {
+          "path": "specs/regress/CfgOverrideDefinedProp.cfg",
+          "result": "initial property failure"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/StatelessSpecValue.tla",
+      "models": [
+        {
+          "path": "specs/regress/StatelessSpecTrueProp.cfg",
+          "result": "success",
+          "distinctStates": 0,
+          "totalStates": 0,
+          "stateDepth": 0
+        },
+        {
+          "path": "specs/regress/StatelessSpecFalseProp.cfg",
+          "result": "config error"
+        },
+        {
+          "path": "specs/regress/StatelessSpecNumProp.cfg",
+          "result": "config error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/StatelessSpecError.tla",
+      "models": [
+        {
+          "path": "specs/regress/StatelessSpecError.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/StatelessSpecErrorProp.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/StatelessSpecDiv.tla",
+      "models": [
+        {
+          "path": "specs/regress/StatelessSpecDiv.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ConcatCutCap.tla",
+      "models": [
+        {
+          "path": "specs/regress/ConcatCutCap.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ConcatTwoPacked.tla",
+      "models": [
+        {
+          "path": "specs/regress/ConcatTwoPacked.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/BagRuntime.tla",
+      "models": [
+        {
+          "path": "specs/regress/BagRuntimeRecord.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        },
+        {
+          "path": "specs/regress/BagRuntimeRtFun.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        },
+        {
+          "path": "specs/regress/BagRuntimeValue.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/BagSparse.tla",
+      "models": [
+        {
+          "path": "specs/regress/BagSparse.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/BagVarRecord.tla",
+      "models": [
+        {
+          "path": "specs/regress/BagVarRecord.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        },
+        {
+          "path": "specs/regress/BagVarRecordValue.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarRecordDomain.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarRecordDomain.cfg",
+          "result": "success",
+          "distinctStates": 4,
+          "totalStates": 6,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/VarRecordDomainBad.cfg",
+          "result": "safety failure: Bad"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InvRuntimeNotBoolean.tla",
+      "models": [
+        {
+          "path": "specs/regress/InvRuntimeNotBoolean.cfg",
+          "result": "evaluation error"
+        },
+        {
+          "path": "specs/regress/PropRuntimeNotBoolean.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InitPrunedInvError.tla",
+      "models": [
+        {
+          "path": "specs/regress/InitPrunedInvError.cfg",
+          "result": "evaluation error"
+        }
+      ]
     }
   ]
 }

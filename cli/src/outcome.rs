@@ -1090,6 +1090,8 @@ const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --
 enum CheckerError {
     Violated(String),
     EvalError(String),
+    /// An invariant's evaluation error an initial state raised
+    InitEvalError(String),
     Overflow(OverflowSite),
     InitView,
     Deadlock,
@@ -1105,9 +1107,15 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
         let e = if let Some(n) = part.strip_prefix("invariant violated: ") {
             CheckerError::Violated(n.to_string())
         } else if let Some(n) = part.strip_prefix("error evaluating invariant ") {
-            CheckerError::EvalError(n.to_string())
+            match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+                Some(n) => CheckerError::InitEvalError(n.to_string()),
+                None => CheckerError::EvalError(n.to_string()),
+            }
         } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
-            CheckerError::EvalError(n.to_string())
+            match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+                Some(n) => CheckerError::InitEvalError(n.to_string()),
+                None => CheckerError::EvalError(n.to_string()),
+            }
         } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
             CheckerError::Overflow(OverflowSite::Invariant(n.to_string()))
         } else if part == tla_gpu_host::generated::INIT_VIEW_ERROR {
@@ -1152,6 +1160,11 @@ fn checker_errors(errs: &str) -> Verdict {
     if let Some(CheckerError::EvalError(n)) = find(|e| matches!(e, CheckerError::EvalError(_))) {
         return Verdict::Error(EvalError::Invariant(n.clone()));
     }
+    if let Some(CheckerError::InitEvalError(n)) =
+        find(|e| matches!(e, CheckerError::InitEvalError(_)))
+    {
+        return Verdict::Error(EvalError::InitInvariant(n.clone()));
+    }
     // the initial states hold no deeper error, and the run stops once they are checked
     if find(|e| matches!(e, CheckerError::InitView)).is_some() {
         return Verdict::Error(EvalError::InitView);
@@ -1188,6 +1201,7 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
         .filter_map(|e| match e {
             CheckerError::Violated(property) => Some(Verdict::Violated { property }),
             CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
+            CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
             CheckerError::Overflow(n) => Some(Verdict::Error(EvalError::EncodingOverflow(n))),
             CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
             CheckerError::Deadlock => Some(Verdict::Deadlock),

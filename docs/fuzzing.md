@@ -55,7 +55,7 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | deadlock | 11 | `counterexample` |
 | invariant or `[]P` property violated | 12 | `counterexample` |
 | temporal, initial-state or action property violated | 13 | `counterexample` |
-| an invariant whose evaluation failed | 76 (75 on an initial state, which the adapter's `--no-trace` run cannot tell, so it reports 76) | `fail` (spec_eval) |
+| an invariant whose evaluation failed | 76, or 75 on an initial state | `fail` (spec_eval) |
 | `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
 | `init_evaluation`: computing the initial states, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
 | a spec SANY rejects, or a cfg TLC rejects (`error.kind` `spec` or `config`) | 150 or 151 | `fail` |
