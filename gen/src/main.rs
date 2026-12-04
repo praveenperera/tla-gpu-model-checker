@@ -120,8 +120,10 @@ struct Args {
     no_effects: bool,
     /// After performing the file writes, record here what a second run needs to see what
     /// this one saw, as a JSON object of `files` (each written file's bytes before this run
-    /// wrote it, null when it did not exist), `ran` (each process's exit value and output)
-    /// and `seen` (each file read after a process, as the read found it)
+    /// wrote it, null when it did not exist), `ran` (each process's exit value and output),
+    /// `seen` (each file read, as the read found it, by the processes run before it) and
+    /// `probed` (each lookup of a directory, link or permission that resolving or checking
+    /// a path made, likewise)
     #[arg(long)]
     io_record: Option<PathBuf>,
     /// Read files and process results from an `--io-record`, as they were for that run, so a
@@ -1507,6 +1509,16 @@ fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
         "Serialize",
         "JsonDeserialize",
         "ndJsonDeserialize",
+        "Deserialize",
+        "CSVWriteRecord",
+        "CSVRead",
+        "CSVRecords",
+        "CBORSerialize",
+        "CBORDeserialize",
+        "SVGSerialize",
+        "RandomSubset",
+        "RandomSetOfSubsets",
+        "TestRandomSetOfSubsets",
     ];
     /// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
     /// one that is not at constant level
@@ -2385,7 +2397,11 @@ fn front(args: &Args) -> Result<Front> {
 
 /// What the Java operators read from the command line: the seed, the I/O directory, the
 /// files a first run found and the caller's environment
-fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
+fn builtins_config(
+    args: &Args,
+    cfg: &cfg::Base,
+    scoped: &[cfg::ScopedValue],
+) -> Result<const_eval::Config> {
     Ok(const_eval::Config {
         seed: args.seed,
         deadlock: cfg.check_deadlock,
@@ -2399,7 +2415,7 @@ fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
                 None => (kv.clone(), None),
             })
             .collect(),
-        models: cfg_models(cfg),
+        models: cfg_models(cfg, scoped),
         effects: if args.no_effects {
             const_eval::Effects::Withhold
         } else {
@@ -2408,8 +2424,8 @@ fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
     })
 }
 
-/// The model values a cfg's constants and operator tables name
-fn cfg_models(cfg: &cfg::Base) -> BTreeSet<String> {
+/// The model values a cfg's constants, scoped values (`X = [M]v`) and operator tables name
+fn cfg_models(cfg: &cfg::Base, scoped: &[cfg::ScopedValue]) -> BTreeSet<String> {
     fn walk(v: &cfg::Value, out: &mut BTreeSet<String>) {
         match v {
             cfg::Value::Model(m) => {
@@ -2422,6 +2438,9 @@ fn cfg_models(cfg: &cfg::Base) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     for (_, v) in &cfg.constants {
         walk(v, &mut out);
+    }
+    for s in scoped {
+        walk(&s.value, &mut out);
     }
     for t in &cfg.tables {
         for (args, v) in &t.rows {
@@ -2566,7 +2585,7 @@ fn compile_staged(
         },
         cdot,
         order.clone(),
-        const_eval::Builtins::new(builtins_config(args, &cfg)?, order),
+        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
     check_constants(&modules, &g.defs, &cfg)?;
@@ -4521,7 +4540,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         },
         cdot,
         order.clone(),
-        const_eval::Builtins::new(builtins_config(args, &cfg)?, order),
+        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     let name = cfg
         .alias

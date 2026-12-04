@@ -100,22 +100,26 @@ fn replay_sees_what_the_recorded_run_saw() {
     );
 }
 
-/// Reads a file before any process runs, then runs one that rewrites it and writes another,
-/// and one that replaces that other with a directory; TLC passes every ASSUME
+/// Reads a file before any process runs, through a directory and a link that the last
+/// process removes, then runs one that rewrites it and writes another, and one that replaces
+/// that other with a directory; TLC passes every ASSUME
 const ORDER_SPEC: &str = r#"---- MODULE Rp ----
 EXTENDS TLC, IOUtils
 VARIABLE x
 O == [format |-> "TXT", charset |-> "UTF-8", openOptions |-> <<"WRITE">>]
 ASSUME Deserialize("f.txt", O).stdout = "one"
+ASSUME Deserialize("sub/../f.txt", O).stdout = "one" /\ Deserialize("ln/g.txt", O).stdout = "g"
 ASSUME IOExec(<<"sh", "-c", "printf two > f.txt; printf a > d">>).exitValue = 0
 ASSUME Deserialize("f.txt", O).stdout = "two" /\ Deserialize("d", O).stdout = "a"
-ASSUME IOExec(<<"sh", "-c", "rm d; mkdir d">>).exitValue = 0
+ASSUME IOExec(<<"sh", "-c", "rm d; mkdir d; rm -r sub ln real">>).exitValue = 0
 ASSUME Deserialize("d", O).stderr = "Deserialize error reading from the file: java.io.IOException: Is a directory"
 Init == x = 0
 Next == UNCHANGED x
 ====
 "#;
 
+// the fixture makes a symbolic link, which Windows lets only some users make
+#[cfg(unix)]
 #[test]
 fn replay_keeps_reads_before_processes_and_files_they_replace() {
     let dir = tempfile::tempdir().expect("a temporary directory");
@@ -123,14 +127,20 @@ fn replay_keeps_reads_before_processes_and_files_they_replace() {
     std::fs::write(dir.join("Rp.tla"), ORDER_SPEC).expect("write the spec");
     std::fs::write(dir.join("Rp.cfg"), "INIT Init\nNEXT Next\n").expect("write the cfg");
     std::fs::write(dir.join("f.txt"), "one").expect("write f.txt");
+    std::fs::create_dir(dir.join("sub")).expect("make sub");
+    std::fs::create_dir(dir.join("real")).expect("make real");
+    std::fs::write(dir.join("real/g.txt"), "g").expect("write g.txt");
+    std::os::unix::fs::symlink("real", dir.join("ln")).expect("link ln");
 
     let out = generate(dir, &["--io-record", "rec.json"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(read(dir, "f.txt"), "two");
     assert!(dir.join("d").is_dir());
+    assert!(!dir.join("sub").exists() && !dir.join("ln").exists());
 
     // the disk now holds what the processes left, so only the record shows the first read
-    // saw "one" and the file d before it became a directory
+    // saw "one" through sub and ln, which are gone, and the file d before it became a
+    // directory
     let out = generate(dir, &["--no-effects", "--io-replay", "rec.json"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(read(dir, "f.txt"), "two");

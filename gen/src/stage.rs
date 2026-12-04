@@ -1527,6 +1527,8 @@ enum Top {
     Model(Option<char>),
     Fcn,
     Set,
+    /// TLC's `Any`, which compares with no value but a model value
+    Any,
 }
 
 fn top_cv(c: &CV) -> Top {
@@ -1536,6 +1538,7 @@ fn top_cv(c: &CV) -> Top {
         CV::Str(_) => Top::Str,
         CV::Model(m) => Top::Model(model_type(m)),
         CV::Tup(_) | CV::Rec(_) | CV::Fun(_) => Top::Fcn,
+        CV::Sym(s) if matches!(**s, crate::cv::Sym::Any) => Top::Any,
         CV::Set(_) | CV::Sym(_) => Top::Set,
     }
 }
@@ -1611,6 +1614,10 @@ enum Clash {
 
 fn clash(a: Top, b: Top) -> Option<Clash> {
     match (a, b) {
+        // `Any = m` is false for any model value, where `a_X = Any` stops on a typed one,
+        // and Any stops on itself
+        (Top::Any, Top::Model(_)) => Some(Clash::Unequal),
+        (Top::Any, _) | (_, Top::Any) => Some(Clash::Error),
         (Top::Model(None), Top::Model(_)) | (Top::Model(_), Top::Model(None)) => None,
         (Top::Model(Some(x)), Top::Model(Some(y))) => (x != y).then_some(Clash::Error),
         (Top::Model(None), _) | (_, Top::Model(None)) => Some(Clash::Unequal),
@@ -1620,6 +1627,17 @@ fn clash(a: Top, b: Top) -> Option<Clash> {
 
 /// The evaluation error TLC raises comparing `a` with `b`
 fn clash_error(a: &V, b: &V) -> String {
+    // TLC's AnyValue raises its own message, naming the value it was compared with
+    let any = |v: &V| matches!(v, V::C(c) if c.is_any());
+    if any(a) || any(b) {
+        let other = if any(a) { b } else { a };
+        let other = match other {
+            V::C(c) if c.is_any() => "ANY".to_string(),
+            V::C(c) => c.to_string(),
+            v => format!("{v:?}"),
+        };
+        return eval_error(format!("Attempted to compare ANY with the value\n{other}"));
+    }
     eval_error(format!(
         "cannot compare {a:?} and {b:?}, which TLC stops on"
     ))
@@ -8389,6 +8407,24 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// Whether TLC holds the value of `e` as a function (`FcnRcdValue`) rather than as the
+    /// tuple or record it may equal: a function constructor, `:>` or `@@`, or an EXCEPT of
+    /// one, also through operators of no arguments. Any other form answers false
+    fn built_as_function(&self, env: &Env<'a>, e: &'a Ast, depth: usize) -> bool {
+        // a definition that names itself is not a constructor TLC evaluates
+        if depth > 64 {
+            return false;
+        }
+        match e {
+            Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => true,
+            Ast::Except(base, _) => self.built_as_function(env, base, depth + 1),
+            Ast::Ident(n) => self
+                .nullary_body(env, n)
+                .is_some_and(|(body, scope)| self.built_as_function(&scope, body, depth + 1)),
+            _ => false,
+        }
+    }
+
     /// The body and scope of the operator of no arguments `n` names, a LET definition, a
     /// module's or one a cfg substitution gives; None for any other name
     fn nullary_body(&self, env: &Env<'a>, n: &str) -> Option<(&'a Ast, Env<'a>)> {
@@ -8910,6 +8946,12 @@ impl<'a> Gen<'a> {
                 for p in params {
                     args.push(self.ev(cx, env, p)?);
                 }
+                // which arguments TLC holds as functions, which some Java takes only as a
+                // tuple or record, though they are equal values
+                let fcns: Vec<bool> = params
+                    .iter()
+                    .map(|p| self.built_as_function(env, p, 0))
+                    .collect();
                 // SetToSeq of a set known only at run time: its members in TLC's order, which
                 // the Java sorts the set into
                 if let ("SequencesExt!SetToSeq", [s]) = (op, args.as_slice())
@@ -8925,7 +8967,7 @@ impl<'a> Gen<'a> {
                         _ => return Err(crate::bundled::override_error(op)),
                     }
                 }
-                return match self.builtins.java(op, &vals) {
+                return match self.builtins.java(op, &vals, &fcns) {
                     Some(r) => r.map(V::C),
                     None => Err(crate::bundled::override_error(op)),
                 };

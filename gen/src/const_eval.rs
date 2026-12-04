@@ -170,6 +170,24 @@ pub type Snapshot = BTreeMap<PathBuf, FileWas>;
 /// the read: a process may change any file, so only reading it tells
 pub type Seen = BTreeMap<String, FileWas>;
 
+/// A fact about the disk that a run looked up to resolve or check a path, which a process
+/// may change as it may change a file's bytes
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Probe {
+    /// Where a path that exists leads, links followed, or nothing for one that does not
+    Canonical(Option<PathBuf>),
+    /// Whether a path is a directory
+    Dir(bool),
+    /// Whether a path is itself a link, a dangling one included
+    Link(bool),
+    /// Whether opening a file that exists to write is denied
+    Denied(bool),
+}
+
+/// The disk facts a run looked up, by [`Builtins`]'s key for the lookup
+pub type Probed = BTreeMap<String, Probe>;
+
 /// What an IOUtils process run gave: its exit value, standard output and standard error
 pub type Ran = (i64, String, String);
 
@@ -183,12 +201,19 @@ pub struct Record {
     pub ran: BTreeMap<String, Ran>,
     /// What each file the run read after a process held then
     pub seen: Seen,
+    /// What the run found looking up the paths it resolved and checked
+    pub probed: Probed,
 }
 
 impl Record {
     /// The record as JSON
     pub fn to_json(&self) -> R<String> {
-        let v = serde_json::json!({ "files": self.files, "ran": self.ran, "seen": self.seen });
+        let v = serde_json::json!({
+            "files": self.files,
+            "ran": self.ran,
+            "seen": self.seen,
+            "probed": self.probed,
+        });
         serde_json::to_string(&v).map_err(|e| e.to_string())
     }
 
@@ -200,10 +225,10 @@ impl Record {
             return Err(format!("an I/O record that is not a JSON object: {text}"));
         };
         let mut part = |k: &str| m.remove(k).unwrap_or_else(|| serde_json::json!({}));
-        let (files, ran, seen) = (part("files"), part("ran"), part("seen"));
+        let (files, ran, seen, probed) = (part("files"), part("ran"), part("seen"), part("probed"));
         if let Some(k) = m.keys().next() {
             return Err(format!(
-                "an I/O record with the field {k:?}, which is none of files, ran and seen"
+                "an I/O record with the field {k:?}, which is none of files, ran, seen and probed"
             ));
         }
         let parse = |what: &str, e: serde_json::Error| format!("the I/O record's {what}: {e}");
@@ -211,6 +236,7 @@ impl Record {
             files: serde_json::from_value(files).map_err(|e| parse("files", e))?,
             ran: serde_json::from_value(ran).map_err(|e| parse("ran", e))?,
             seen: serde_json::from_value(seen).map_err(|e| parse("seen", e))?,
+            probed: serde_json::from_value(probed).map_err(|e| parse("probed", e))?,
         })
     }
 }
@@ -231,6 +257,8 @@ pub struct Io {
     /// What each file the evaluation read after a process held then, which a second run
     /// replays
     pub seen: Seen,
+    /// What each disk lookup found, which a second run replays
+    pub probed: Probed,
 }
 
 impl Io {
@@ -245,6 +273,7 @@ impl Io {
             files: before,
             ran: self.ran.clone(),
             seen: self.seen.clone(),
+            probed: self.probed.clone(),
         })
     }
 }
@@ -293,6 +322,8 @@ thread_local! {
     /// What each file read after a process held then, by read key: a later round must see
     /// what the first saw, though the disk has moved on since
     static SEEN: RefCell<Seen> = const { RefCell::new(Seen::new()) };
+    /// What each disk lookup found, by lookup key, for the same reason
+    static PROBED: RefCell<Probed> = const { RefCell::new(Probed::new()) };
 }
 
 /// Forgets what an earlier generation in this process ran, flushed and read, which the
@@ -302,6 +333,7 @@ pub fn begin_generation() {
     RAN.with(|r| r.borrow_mut().clear());
     FLUSHED.with(|f| *f.borrow_mut() = (0, Snapshot::new()));
     SEEN.with(|s| s.borrow_mut().clear());
+    PROBED.with(|s| s.borrow_mut().clear());
 }
 
 /// What file `p` holds on disk now
@@ -1112,17 +1144,26 @@ impl Builtins {
     }
 
     /// A CommunityModules operator that TLC implements in Java, by its qualified name
-    /// `Module!Op`, applied to constant `args`; `None` when the generator does not compute it
-    pub fn java(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
-        self.java_op(op, args).map(|r| r.map_err(|m| self.fail(m)))
+    /// `Module!Op`, applied to constant `args`, where `fcns` tells which of them TLC holds as functions
+    /// rather than as the tuples or records they equal; `None` when the generator does not
+    /// compute it
+    pub fn java(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
+        self.java_op(op, args, fcns)
+            .map(|r| r.map_err(|m| self.fail(m)))
     }
 
-    fn java_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
+    fn java_op(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
+        if let Some(r) = self.java_classes(op, args, fcns) {
+            return Some(r);
+        }
         if let Some(r) = self.tlc_ext(op, args) {
             return Some(r);
         }
         Some(match (op, args) {
             // the Java lists the set as TLC normalizes it
+            ("SequencesExt!SetToSeq", [s]) if !matches!(s, CV::Set(_) | CV::Sym(_)) => {
+                Err(eval_error(format!("SetToSeq of {s}, which is not a set")))
+            }
             ("SequencesExt!SetToSeq", [s]) => s.elems().and_then(|xs| {
                 if crate::stage::sort_stops(&xs, &self.order) {
                     return Err(eval_error(format!(
@@ -1192,6 +1233,15 @@ impl Builtins {
             ("Statistics!ChiSquare", [e, a, CV::Str(alpha)]) => {
                 chi_square(e, a, alpha, &self.order)
             }
+            // an argument of a type the Java does not take, such as a path that is no string,
+            // is TLC's evaluation error
+            (op, args) if JAVA_TYPED.contains(&op) => Err(eval_error(format!(
+                "{op} of {}, an argument of a type TLC's Java rejects",
+                args.iter()
+                    .map(|a| a.to_string())
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))),
             _ => return None,
         })
     }
@@ -1220,6 +1270,46 @@ impl Builtins {
             .clone()
     }
 
+    /// What the Java gives for an argument TLC holds as a function where it takes only a
+    /// tuple (a process's command and template arguments) or a record (TXT options, an SVG
+    /// element): an evaluation error, or for the options, the error record the Java's cast
+    /// gives. A function in any other place passes, as it does in TLC
+    fn java_classes(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
+        let fcn = |i: usize| fcns.get(i).copied().unwrap_or(false);
+        let not_seq = |name: &str, i: usize| {
+            Some(Err(eval_error(format!(
+                "The argument of {name} should be a sequence, but instead it is:\n{}",
+                args[i]
+            ))))
+        };
+        let cast = |name: &str| {
+            Some(Ok(self.exec_record(
+                1,
+                String::new(),
+                format!(
+                    "{name} error invalid parameters: java.lang.ClassCastException: class tlc2.value.impl.FcnRcdValue cannot be cast to class tlc2.value.impl.RecordValue (tlc2.value.impl.FcnRcdValue and tlc2.value.impl.RecordValue are in unnamed module of loader 'app')"
+                ),
+            )))
+        };
+        match op {
+            "IOUtils!IOExec" if fcn(0) => not_seq("IOExec", 0),
+            "IOUtils!IOEnvExec" if fcn(1) => not_seq("IOEnvExec", 1),
+            "IOUtils!IOExecTemplate" if fcn(0) || fcn(1) => {
+                not_seq("IOExecTemplate", if fcn(0) { 0 } else { 1 })
+            }
+            "IOUtils!IOEnvExecTemplate" if fcn(1) || fcn(2) => {
+                not_seq("IOEnvExecTemplate", if fcn(1) { 1 } else { 2 })
+            }
+            "IOUtils!Serialize" if fcn(2) => cast("Serialize"),
+            "IOUtils!Deserialize" if fcn(1) => cast("Deserialize"),
+            "SVG!SVGElemToString" if fcn(0) => Some(Err(eval_error(format!(
+                "SVGElemToString of {}, a function rather than a record",
+                args[0]
+            )))),
+            _ => None,
+        }
+    }
+
     /// `p` resolved against the I/O directory as the system resolves it: a `..` steps out
     /// of what the name before it links to, and fails after a directory that is neither on
     /// disk nor made by a write recorded before. Whatever part exists is spelled canonically,
@@ -1241,9 +1331,9 @@ impl Builtins {
             match c {
                 Component::CurDir => {}
                 Component::ParentDir => {
-                    if cur.is_dir() {
-                        cur = cur.canonicalize().map_err(|_| missing())?;
-                    } else if !self.made_dir(&on_disk(&cur)) {
+                    if self.is_dir(&cur) {
+                        cur = self.canonical(&cur).ok_or_else(missing)?;
+                    } else if !self.made_dir(&self.on_disk(&cur)) {
                         return Err(missing());
                     }
                     cur.pop();
@@ -1251,7 +1341,86 @@ impl Builtins {
                 c => cur.push(c),
             }
         }
-        Ok(on_disk(&cur))
+        Ok(self.on_disk(&cur))
+    }
+
+    /// `p` with the part of it that exists spelled canonically, links followed
+    fn on_disk(&self, p: &Path) -> PathBuf {
+        let mut base = p.to_path_buf();
+        let mut rest = Vec::new();
+        loop {
+            if let Some(mut c) = self.canonical(&base) {
+                for r in rest.iter().rev() {
+                    c.push(r);
+                }
+                return c;
+            }
+            match (base.file_name().map(|f| f.to_os_string()), base.parent()) {
+                (Some(f), Some(up)) => {
+                    rest.push(f);
+                    base = up.to_path_buf();
+                }
+                _ => return p.to_path_buf(),
+            }
+        }
+    }
+
+    /// What looking up `kind` of `p` found, as the record replayed holds it, as an earlier
+    /// round of this generation found it, or as the disk answers now: after the same process
+    /// the answer is the same, though a later process may have changed the disk since
+    fn probe(&self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
+        let count = self.last_run.get().map_or(0, |l| l.count);
+        let key = format!("{count}:{kind}:{}", p.display());
+        let found = (self.config.replay.as_ref())
+            .and_then(|r| r.probed.get(&key).cloned())
+            .or_else(|| PROBED.with(|s| s.borrow().get(&key).cloned()))
+            .unwrap_or_else(live);
+        PROBED.with(|s| s.borrow_mut().insert(key.clone(), found.clone()));
+        self.io.borrow_mut().probed.insert(key, found.clone());
+        found
+    }
+
+    /// Where `p` leads, if it exists
+    fn canonical(&self, p: &Path) -> Option<PathBuf> {
+        match self.probe("canonical", p, || Probe::Canonical(p.canonicalize().ok())) {
+            Probe::Canonical(c) => c,
+            _ => p.canonicalize().ok(),
+        }
+    }
+
+    /// Whether `p` is a directory
+    fn is_dir(&self, p: &Path) -> bool {
+        match self.probe("dir", p, || Probe::Dir(p.is_dir())) {
+            Probe::Dir(d) => d,
+            _ => p.is_dir(),
+        }
+    }
+
+    /// Whether `p` is itself a link, which Java's `CREATE_NEW` finds there even when it
+    /// leads nowhere
+    fn is_link(&self, p: &Path) -> bool {
+        let live = || {
+            p.symlink_metadata()
+                .is_ok_and(|m| m.file_type().is_symlink())
+        };
+        match self.probe("link", p, || Probe::Link(live())) {
+            Probe::Link(l) => l,
+            _ => live(),
+        }
+    }
+
+    /// Whether this user may not open file `p` to write, which Java fails on
+    fn write_denied(&self, p: &Path) -> bool {
+        let live = || {
+            std::fs::OpenOptions::new()
+                .write(true)
+                .open(p)
+                .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+        };
+        match self.probe("denied", p, || Probe::Denied(live())) {
+            Probe::Denied(d) => d,
+            _ => live(),
+        }
     }
 
     /// Whether a recorded write that makes its directories makes `dir`
@@ -1285,7 +1454,7 @@ impl Builtins {
         if !mkdir
             && let Some(dir) = p.parent()
             && !dir.as_os_str().is_empty()
-            && !dir.is_dir()
+            && !self.is_dir(dir)
             && !self.made_dir(dir)
         {
             return Err(eval_error(format!(
@@ -1411,7 +1580,13 @@ impl Builtins {
                 _ => Err(not_bytes()),
             })
             .collect::<R<Vec<u8>>>()?;
-        cbor::decode(&bytes, "FromCBOR", &|m| self.has_model(m), &self.order)
+        cbor::decode(
+            &bytes,
+            "FromCBOR",
+            &|m| self.has_model(m),
+            &self.order,
+            self.evaluates_once(),
+        )
     }
 
     /// Whether model value `m` exists for CBOR's decoder: the cfg defines it or a
@@ -1436,8 +1611,23 @@ impl Builtins {
             self.effect(format!("reads {}", p.display()));
             return Err(eval_error(format!("{op}: the file does not exist.")));
         }
-        let bytes = self.read_bytes(path, "CBORDeserialize")?;
-        cbor::decode(&bytes, &op, &|m| self.has_model(m), &self.order)
+        self.effect(format!("reads {}", p.display()));
+        let bytes = match self.view(&p) {
+            FileWas::Bytes(b) => b,
+            FileWas::Dir => {
+                return Err(eval_error(format!(
+                    "{op}: java.io.IOException: Is a directory"
+                )));
+            }
+            _ => self.read_bytes(path, "CBORDeserialize")?,
+        };
+        cbor::decode(
+            &bytes,
+            &op,
+            &|m| self.has_model(m),
+            &self.order,
+            self.evaluates_once(),
+        )
     }
 
     fn json_serialize(&self, path: &str, v: &CV) -> R<CV> {
@@ -1547,6 +1737,10 @@ impl Builtins {
                 "CSVRead of the columns {columns}, which are not a sequence"
             )));
         };
+        // the Java reads the columns' names only once it has a file to read
+        let Some(text) = self.read_if_exists(path, "CSVRead")? else {
+            return Ok(CV::Tup(Vec::new()));
+        };
         let names = cols
             .iter()
             .map(|c| match c {
@@ -1556,9 +1750,6 @@ impl Builtins {
                 ))),
             })
             .collect::<R<Vec<String>>>()?;
-        let Some(text) = self.read_if_exists(path, "CSVRead")? else {
-            return Ok(CV::Tup(Vec::new()));
-        };
         let mut out = Vec::new();
         for line in java_lines(&text) {
             let vals = java_split(line, delim)?;
@@ -1831,18 +2022,31 @@ impl Builtins {
         self.effect(format!("reads {}", p.display()));
         let was = self.view(&p);
         let is_dir = was == FileWas::Dir;
-        // Java writes bytes without decoding what was there, so any bytes may be replaced
+        // Java writes bytes without decoding what was there, so any bytes may be replaced;
+        // it reads none, so a file it may write but not read takes a write that replaces or
+        // extends it whole
+        let whole = has("TRUNCATE_EXISTING") || has("APPEND");
         let prior = match was {
+            FileWas::Missing if has("CREATE_NEW") && self.is_link(&p) => {
+                // CREATE_NEW finds the link itself and makes nothing where it leads
+                return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
+            }
             FileWas::Missing => None,
             FileWas::Dir => Some(Vec::new()),
             FileWas::Bytes(b) => Some(b),
+            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || self.write_denied(&p) => {
+                Some(Vec::new())
+            }
             FileWas::Unreadable(e) => {
-                return Err(eval_error(format!("Serialize: {}: {e}", p.display())));
+                return Err(format!(
+                    "Serialize over part of {}, which the generator cannot read to keep the rest: {e}",
+                    p.display()
+                ));
             }
         };
         let missing_dir = p
             .parent()
-            .is_some_and(|d| !d.as_os_str().is_empty() && !d.is_dir() && !self.made_dir(d));
+            .is_some_and(|d| !d.as_os_str().is_empty() && !self.is_dir(d) && !self.made_dir(d));
         match &prior {
             None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
                 return failed(format!("java.nio.file.NoSuchFileException: {path}"));
@@ -1857,12 +2061,7 @@ impl Builtins {
             }
             // a file this user may not write, which Java opens and fails on; opening it to
             // write without truncating leaves it as it was
-            Some(_)
-                if std::fs::OpenOptions::new()
-                    .write(true)
-                    .open(&p)
-                    .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied) =>
-            {
+            Some(_) if self.write_denied(&p) => {
                 return failed(format!("java.nio.file.AccessDeniedException: {path}"));
             }
             _ => {}
@@ -1934,7 +2133,7 @@ impl Builtins {
         if *k < 0 {
             return Err(eval_error(format!("RandomSubset of {k} elements")));
         }
-        let mut xs = finite_members(s, "RandomSubset")?;
+        let mut xs = self.normalized_members(s, "RandomSubset")?;
         self.drawing("RandomSubset")?;
         let k = (*k as usize).min(xs.len());
         // a partial Fisher-Yates shuffle draws the first k
@@ -1959,7 +2158,7 @@ impl Builtins {
                 "{op} of {k} and {n}, which are not natural"
             )));
         }
-        let xs = finite_members(s, op)?;
+        let xs = self.normalized_members(s, op)?;
         // TLC refuses more picks than SUBSET S has members
         if xs.len() < 63 && *k as u128 > 1u128 << xs.len() {
             return Err(eval_error(format!(
@@ -1988,6 +2187,18 @@ impl Builtins {
         Ok(CV::set(out))
     }
 
+    /// The members of finite set `s`, which the Java normalizes before it draws, so a set
+    /// whose members TLC cannot compare fails even when nothing is drawn
+    fn normalized_members(&self, s: &CV, op: &str) -> R<Vec<CV>> {
+        let xs = finite_members(s, op)?;
+        if crate::stage::sort_stops(&xs, &self.order) {
+            return Err(eval_error(format!(
+                "{op} of {s}, whose members TLC cannot compare"
+            )));
+        }
+        Ok(xs)
+    }
+
     /// Refuses a draw outside every frame, which TLC makes anew for each state, and marks the
     /// frame as drawing
     fn drawing(&self, op: &'static str) -> R<()> {
@@ -2002,16 +2213,12 @@ impl Builtins {
     }
 
     /// TLCGetOrDefault(k, d): register `k` as the ASSUMEs left it, or `d` when it was never
-    /// set or `k` names no register
+    /// set or `k` names no register, a negative index included
     fn tlc_get_or_default(&self, k: &CV, d: &CV) -> R<CV> {
-        let register = matches!(k, CV::Int(_)) || matches!(k, CV::Str(s) if s.starts_with("s:"));
+        let register =
+            matches!(k, CV::Int(i) if *i >= 0) || matches!(k, CV::Str(s) if s.starts_with("s:"));
         if !register {
             return Ok(d.clone());
-        }
-        if let CV::Int(i) = k
-            && *i < 0
-        {
-            return Err(eval_error(format!("TLCGetOrDefault of register {i}")));
         }
         if !self.in_assume() {
             return Err(per_state(
@@ -2171,11 +2378,10 @@ fn chi_square(expected: &CV, actual: &CV, alpha: &str, ord: &TlcOrder) -> R<CV> 
             .collect()
     };
     let (e, o) = (counts(expected)?, counts(actual)?);
-    let alpha: f64 = alpha
-        .trim()
-        .parse()
-        .map_err(|_| bad(format!("the significance \"{alpha}\" is not a number")))?;
-    if !(alpha > 0.0 && alpha <= 0.5) {
+    let alpha = java_parse_double(alpha)
+        .ok_or_else(|| bad(format!("the significance \"{alpha}\" is not a number")))??;
+    // a NaN passes the Java's range check, and its test then never rejects
+    if alpha <= 0.0 || alpha > 0.5 {
         return Err(bad(format!("the significance {alpha} is outside (0, 0.5]")));
     }
     if e.len() < 2 {
@@ -2448,6 +2654,80 @@ fn record_fields(v: &CV) -> Option<Vec<(String, CV)>> {
 }
 
 /// The members of finite set `s` in value order, or the error TLC's Randomization gives
+/// The Java operators whose arms above take every argument of the types the Java accepts,
+/// so any other arguments are the Java's error
+const JAVA_TYPED: &[&str] = &[
+    "Json!JsonSerialize",
+    "Json!ndJsonSerialize",
+    "Json!JsonDeserialize",
+    "Json!ndJsonDeserialize",
+    "CSV!CSVWrite",
+    "CSV!CSVWriteRecord",
+    "CSV!CSVRead",
+    "CSV!CSVRecords",
+    "CBOR!CBORSerialize",
+    "CBOR!CBORDeserialize",
+    "Statistics!ChiSquare",
+];
+
+/// `s` as Java's `Double.parseDouble` reads it: `None` for what Java rejects, and an error
+/// for a hexadecimal form too long for the generator to round as Java does
+fn java_parse_double(s: &str) -> Option<R<f64>> {
+    // Java trims every character up to the space
+    let t = s.trim_matches(|c: char| c <= ' ');
+    let (neg, body) = match t.as_bytes().first() {
+        Some(b'-') => (true, &t[1..]),
+        Some(b'+') => (false, &t[1..]),
+        _ => (false, t),
+    };
+    let sign = |x: f64| if neg { -x } else { x };
+    match body {
+        "NaN" => return Some(Ok(f64::NAN)),
+        "Infinity" => return Some(Ok(sign(f64::INFINITY))),
+        _ => {}
+    }
+    // a float type suffix, which Java accepts on either form
+    let body = body.strip_suffix(['f', 'F', 'd', 'D']).unwrap_or(body);
+    if let Some(hex) = body.strip_prefix("0x").or_else(|| body.strip_prefix("0X")) {
+        let (mant, exp) = hex.split_once(['p', 'P'])?;
+        let (int, frac) = mant.split_once('.').unwrap_or((mant, ""));
+        let digits = format!("{int}{frac}");
+        if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return None;
+        }
+        let exp = exp.strip_prefix('+').unwrap_or(exp);
+        if exp.trim_start_matches('-').is_empty()
+            || !exp
+                .trim_start_matches('-')
+                .bytes()
+                .all(|b| b.is_ascii_digit())
+            || exp.matches('-').count() > 1
+        {
+            return None;
+        }
+        let digits = digits.trim_start_matches('0');
+        // 13 hex digits hold a double's 53 bits exactly, so no rounding is left to differ
+        if digits.len() > 13 {
+            return Some(Err(format!(
+                "a hexadecimal significance of {} digits, which the generator does not round",
+                digits.len()
+            )));
+        }
+        let m = u64::from_str_radix(if digits.is_empty() { "0" } else { digits }, 16).ok()?;
+        let e: i32 = exp.parse().ok()?;
+        let e = e.checked_sub(4 * frac.len() as i32)?;
+        return Some(Ok(sign(m as f64 * 2f64.powi(e))));
+    }
+    // Rust also reads "inf" and "nan", which Java does not
+    if !body
+        .bytes()
+        .all(|b| b.is_ascii_digit() || matches!(b, b'.' | b'e' | b'E' | b'+' | b'-'))
+    {
+        return None;
+    }
+    body.parse::<f64>().ok().map(|x| Ok(sign(x)))
+}
+
 fn finite_members(s: &CV, op: &str) -> R<Vec<CV>> {
     if !s.finite().unwrap_or(false) {
         return Err(eval_error(format!(
@@ -2503,26 +2783,6 @@ fn java_split(line: &str, delim: &str) -> R<Vec<String>> {
 
 /// `p` with its longest part on disk spelled canonically, links resolved, and the rest as
 /// given
-fn on_disk(p: &Path) -> PathBuf {
-    let mut base = p.to_path_buf();
-    let mut rest = Vec::new();
-    loop {
-        if let Ok(mut c) = base.canonicalize() {
-            for r in rest.iter().rev() {
-                c.push(r);
-            }
-            return c;
-        }
-        match (base.file_name().map(|f| f.to_os_string()), base.parent()) {
-            (Some(f), Some(up)) => {
-                rest.push(f);
-                base = up.to_path_buf();
-            }
-            _ => return p.to_path_buf(),
-        }
-    }
-}
-
 /// What every refusal of an operator TLC evaluates for each state says, so the generator
 /// can add where the spec calls it
 pub const PER_STATE: &str = "the generated model does not track it yet";

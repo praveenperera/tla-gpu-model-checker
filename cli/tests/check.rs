@@ -10861,8 +10861,29 @@ fn review_fixtures_exit_as_tlc_does() {
         ("SvgComputedNames", 0),
         // malformed UTF-8 lengths and a read-only file, which the test makes
         ("TextErrors", 0),
+        // Any, registers, CSVRead, ChiSquare's significance, functions where the Java takes
+        // a tuple or record, and CBOR's strings, keys and model values
+        ("JavaParity", 0),
+        // reads and writes in definitions nothing uses, which TLC computes at startup
+        ("StartupEffects", 0),
+        // CREATE_NEW on a link that leads nowhere, and a file this user may only write
+        ("TextLinks", 0),
     ] {
         let dir = tempfile::tempdir().expect("a temporary directory");
+        if spec == "StartupEffects" {
+            std::fs::write(dir.path().join("t.txt"), "old").expect("write t.txt");
+            std::fs::write(dir.path().join("r.csv"), "y\n").expect("write r.csv");
+            std::fs::write(dir.path().join("c.cbor"), [1]).expect("write c.cbor");
+        }
+        if spec == "TextLinks" {
+            std::os::unix::fs::symlink("target.txt", dir.path().join("dangling"))
+                .expect("link dangling");
+            let wo = dir.path().join("writeonly.txt");
+            std::fs::write(&wo, "old").expect("write writeonly.txt");
+            let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o200);
+            std::fs::set_permissions(&wo, perm).expect("make writeonly.txt write-only");
+        }
         if spec == "TextErrors" {
             for (f, b) in [
                 ("f1", &b"a\xe2A"[..]),
@@ -10917,5 +10938,73 @@ fn review_fixtures_exit_as_tlc_does() {
                 "old"
             );
         }
+        if spec == "TextLinks" {
+            assert!(!dir.path().join("target.txt").exists());
+            let wo = dir.path().join("writeonly.txt");
+            let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o600);
+            std::fs::set_permissions(&wo, perm).expect("make writeonly.txt readable");
+            assert_eq!(std::fs::read_to_string(&wo).expect("writeonly.txt"), "b");
+        }
+        if spec == "StartupEffects" {
+            assert!(dir.path().join("frame003.svg").exists());
+            assert!(!dir.path().join("e.txt").exists());
+        }
+    }
+}
+
+/// An ASSUME on which TLC 1.8.0 with CommunityModules stops with an evaluation error (exit
+/// 10), each checked against TLC: `Any` compared, a function where the Java takes a tuple
+/// or record, a set whose members TLC cannot compare, and arguments of a type the Java
+/// rejects
+#[test]
+fn review_rejections_exit_as_tlc_does() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::create_dir(dir.path().join("adir")).expect("make adir");
+    std::fs::write(
+        dir.path().join("Rj.cfg"),
+        "CONSTANT a_X = a_X\nINIT Init\nNEXT Next\n",
+    )
+    .expect("write Rj.cfg");
+    for assume in [
+        r##"Any \in {Any}"##,
+        r##"Any \in {1}"##,
+        r##"1 \in {Any}"##,
+        r##""a" \in {Any, "a"}"##,
+        r##"[Any -> {1}] = {}"##,
+        r##"Any = {}"##,
+        r##"{} = Any"##,
+        r##"a_X = Any"##,
+        r##"IOExec([i \in 1 .. 1 |-> "true"]).exitValue = 0"##,
+        r##"IOExec(1 :> "true").exitValue = 0"##,
+        r##"IOExec([[i \in 1 .. 1 |-> "true"] EXCEPT ![1] = "true"]).exitValue = 0"##,
+        r##"IOExecTemplate(<<"echo", "%s">>, [i \in 1 .. 1 |-> "a"]).exitValue = 0"##,
+        r##"SVGElemToString([k \in {"name", "attrs", "children", "innerText"} |-> IF k = "name" THEN "g" ELSE IF k = "attrs" THEN [a |-> "1"] ELSE IF k = "children" THEN <<>> ELSE ""]) # """##,
+        r##"RandomSubset(0, {1, "a"}) = {}"##,
+        r##"RandomSetOfSubsets(0, 0, {1, "a"}) = {}"##,
+        r##"SetToSeq(<<1>>) = <<1>>"##,
+        r##"CBORDeserialize(1) = 1"##,
+        r##"CBORDeserialize("adir") = 1"##,
+        r##"CBORSerialize(1, 2)"##,
+        r##"CSVRead(1, "#", "nope.csv") = <<>>"##,
+        r##"CSVWriteRecord([a |-> 1], "#", 1, "w.csv")"##,
+        r##"ChiSquare(1, 2, "0.5")"##,
+        r##"ChiSquare(<<1, 2>>, <<1, 2>>, 1)"##,
+        r##"ChiSquare(<<1, 2>>, <<1, 2>>, "inf") \/ TRUE"##,
+        r##"ChiSquare(<<1, 2>>, <<1, 2>>, "0x") \/ TRUE"##,
+        r##"FromCBOR(<<217, 1, 2>> \o ToCBOR(<<(<<"zz">> :> "x") @@ (<<"aa">> :> 1), (<<"zz">> :> 3) @@ (<<"aa">> :> 2)>>)) # {}"##,
+    ] {
+        std::fs::write(
+            dir.path().join("Rj.tla"),
+            format!(
+                "---- MODULE Rj ----\nEXTENDS Integers, Sequences, SequencesExt, TLC, IOUtils, CBOR, SVG, Statistics, Randomization, CSV\nCONSTANT a_X\nVARIABLE x\nASSUME {assume}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+        )
+        .expect("write Rj.tla");
+        let out = warpspec(&["check", "Rj.tla", "--cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(out.status.code(), Some(10), "{assume}: {}", stdout(&out));
     }
 }
