@@ -987,6 +987,9 @@ pub(crate) struct Shape<'a> {
     pub init_generated: u64,
     /// What Init's states the CONSTRAINT prunes fail, which no kernel sees
     pub init_faults: Faults,
+    /// Whether a fingerprint stands for a SYMMETRY orbit rather than one state, so that a
+    /// state sharing a visited state's fingerprint may fail an invariant the visited one holds
+    pub orbits: bool,
 }
 
 /// How a search ended
@@ -1032,6 +1035,8 @@ struct Search<'e, E: Engine> {
     levels: Option<Vec<Value>>,
     /// Folded into the seed level's faults, so they count even when Init keeps no state
     init_faults: Faults,
+    /// `Shape::orbits`
+    orbits: bool,
     /// The write that failed while a level whose errors already stop the run kept its new
     /// states in the visited set, after which the level can no longer tell a new state from
     /// a copy, so it reports the failures it found before
@@ -1075,6 +1080,7 @@ pub(crate) fn search<E: Engine>(
         full: None,
         levels: levels.then(Vec::new),
         init_faults: shape.init_faults,
+        orbits: shape.orbits,
         blind: None,
         eng,
     };
@@ -1228,13 +1234,13 @@ impl<E: Engine> Search<'_, E> {
     /// Drops the misses some run or an earlier miss of the batch holds, counts the invariants
     /// the rest fail in `acc`, and appends them to `next` in the order they were found and adds
     /// them to the hot tier, unless the level's errors so far end the run, when they go to the
-    /// hot tier alone. Once such a write failed, the misses are dropped unchecked
+    /// hot tier alone. Once the level is `blinded`, the misses are dropped unchecked
     fn drain(&mut self, m: &mut Misses, next: &mut Frontier, acc: &mut Counts) -> Result<()> {
         let n = m.fps.len();
         if n == 0 {
             return Ok(());
         }
-        if self.blind.is_some() {
+        if self.blinded() {
             // the visited set lacks states the level already found, so a miss may be a copy of
             // one, under a SYMMETRY a different state that fails another invariant
             m.words.clear();
@@ -1289,6 +1295,16 @@ impl<E: Engine> Search<'_, E> {
         }
         next.push(&mut self.store, &words)?;
         self.insert(&fps)
+    }
+
+    /// Whether the visited set lacks states the level found, so that it can no longer tell a
+    /// new state from a copy of one: a write of a failing level's states failed, or, without
+    /// `--spill`, the compact set found no entry for some under a SYMMETRY. The failures found
+    /// before stay the run's, ahead of a full set. Without a SYMMETRY a copy of a lost state is
+    /// that state, checked already, so the level goes on checking and a violation later in it
+    /// still outranks the full set, as TLC finds it
+    fn blinded(&self) -> bool {
+        self.blind.is_some() || (self.orbits && matches!(self.full, Some(Limit::SetFull { .. })))
     }
 
     /// Adds new states' fingerprints to the hot tier, flushing it whenever it would pass
@@ -1462,17 +1478,27 @@ mod tests {
     }
 
     /// An engine of one-word states. A state `s` below `WIDE` has no successor; any other
-    /// state's successors are `per` misses, `s << 32 | i`, that overflow any span of more than
-    /// that state, and its one-state span overflows too, once `per` passes `kept`. A miss
-    /// fails the invariant its state's low 8 bits name, when nonzero
+    /// state's successors are `per` states `s << 32 | i`, that overflow any span of more than
+    /// that state, and its one-state span overflows too, once `per` passes `kept`. A successor
+    /// fails the invariant its state's low 8 bits name, when nonzero, and its fingerprint
+    /// leaves those bits out, so states that differ only there are SYMMETRY copies. The
+    /// successors whose fingerprints the hot tier lacks are the misses
     struct Mock {
         per: u64,
         kept: u64,
         /// Inserts fail once `check_new` found a fault
         failing_writes: bool,
+        /// The first insert finds no entry for its first key
+        lossy: bool,
+        hot: BTreeSet<u64>,
         /// The states each `check_new` call took
         checked: Vec<usize>,
         failed: bool,
+    }
+
+    /// A miss of state `s`, and its fingerprint
+    fn miss(s: u64, i: u64) -> (u64, u64) {
+        (s << 32 | i, (s & !0xff) << 32 | i)
     }
 
     const WIDE: u64 = 1 << 8;
@@ -1483,8 +1509,21 @@ mod tests {
                 per,
                 kept,
                 failing_writes,
+                lossy: false,
+                hot: BTreeSet::new(),
                 checked: Vec::new(),
                 failed: false,
+            }
+        }
+    }
+
+    impl Mock {
+        fn misses(&self, s: u64, n: u64, out: &mut Misses) {
+            for (w, f) in (0..n).map(|i| miss(s, i)) {
+                if !self.hot.contains(&f) {
+                    out.words.push(w);
+                    out.fps.push(f);
+                }
             }
         }
     }
@@ -1506,18 +1545,12 @@ mod tests {
             let wide = words.iter().any(|&s| s >= WIDE);
             if wide && (words.len() > 1 || self.per > self.kept) {
                 if words.len() == 1 {
-                    for i in 0..self.kept {
-                        out.words.push(words[0] << 32 | i);
-                        out.fps.push(words[0] << 32 | i);
-                    }
+                    self.misses(words[0], self.kept, out);
                 }
                 return Ok(Expanded::Overflow(Faults::default(), Full::Candidates));
             }
             for &s in words.iter().filter(|&&s| s >= WIDE) {
-                for i in 0..self.per {
-                    out.words.push(s << 32 | i);
-                    out.fps.push(s << 32 | i);
-                }
+                self.misses(s, self.per, out);
             }
             Ok(Expanded::Done(Counts {
                 gen_all: words.len() as u64 * self.per,
@@ -1546,11 +1579,13 @@ mod tests {
             Ok(())
         }
 
-        fn insert(&mut self, _fps: &[u64]) -> Result<u64> {
+        fn insert(&mut self, fps: &[u64]) -> Result<u64> {
             if self.failing_writes && self.failed {
                 bail!("disk full");
             }
-            Ok(0)
+            let lost = std::mem::take(&mut self.lossy);
+            self.hot.extend(&fps[usize::from(lost)..]);
+            Ok(u64::from(lost))
         }
 
         fn flush_hot(
@@ -1567,6 +1602,7 @@ mod tests {
             init,
             init_generated: init.len() as u64,
             init_faults: Faults::default(),
+            orbits: true,
         }
     }
 
@@ -1615,6 +1651,27 @@ mod tests {
         };
         assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 5));
         assert_eq!(eng.checked, [MIN_BATCH]);
+    }
+
+    /// Without `--spill`, once the compact set found no entry for a state, a later SYMMETRY
+    /// copy of it is no new state, so it is never checked: the run stops on the full set, not
+    /// on an invariant the copy breaks and TLC never checks
+    #[test]
+    fn a_full_set_never_checks_a_copy_of_a_lost_state() {
+        // without --spill a batch is four times 2^16 misses; the first state's fill one, and the
+        // set loses the first of them, whose copy the second state, failing invariant 2, makes
+        let batch = 4 * MIN_BATCH;
+        let init = [WIDE, WIDE | 2];
+        let mut eng = Mock::new(batch as u64, batch as u64, false);
+        eng.lossy = true;
+        let err = search(&mut eng, &shape(&init), None, 2, false)
+            .err()
+            .expect("the full set stops the search");
+        let Some(&Limit::SetFull { lost, .. }) = err.downcast_ref::<Limit>() else {
+            panic!("the search should stop on the full set: {err:#}");
+        };
+        assert_eq!(lost, 1);
+        assert_eq!(eng.checked, [batch]);
     }
 
     #[test]

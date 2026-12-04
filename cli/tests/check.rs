@@ -336,9 +336,16 @@ const GPU_TIGHT: &[&str] = &["--slots", "4"];
 /// and so does one state whose successors overflow the bounded buffers, on the ones it kept
 /// rather than on the full buffer (WideViol), which without the invariant the same flags fill
 /// (WideViolTypeOK). The exact search, and the compact and spill searches on the CPU and the
-/// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict
+/// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict.
+/// With Metal the test is `metal::`'s, which macOS CI runs when the runner has a GPU
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
 #[test]
 fn compact_and_spill_check_invariants_only_on_new_orbits() {
+    orbit_checks();
+}
+
+/// The body of `compact_and_spill_check_invariants_only_on_new_orbits`
+fn orbit_checks() {
     let dir = target().join("compact-sym-defer");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("spill dir");
@@ -3218,6 +3225,31 @@ State 6: <Send>
         let v = json(&full);
         assert_eq!(v["backend"], "metal");
         assert_eq!(v["error"]["kind"], "capacity", "{v}");
+    }
+
+    /// `compact_and_spill_check_invariants_only_on_new_orbits` on Metal
+    #[test]
+    fn compact_and_spill_on_metal_check_invariants_only_on_new_orbits() {
+        orbit_checks();
+    }
+
+    /// A state of the level past a full frontier still has its invariants checked, and the
+    /// violation outranks the full frontier, as TLC, with no frontier, reports it
+    #[test]
+    fn an_invariant_past_a_full_frontier_on_metal_still_fails() {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/LateFrontierInvariant.tla",
+            "--gpu",
+            "--frontier",
+            "2",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{v}");
     }
 
     #[test]

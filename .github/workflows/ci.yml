@@ -11,7 +11,8 @@
 #            capacity must give the same counts and verdicts
 #   macos    on Apple silicon: the generator's tests, warpspec's unit tests and the CLI suites
 #            that need no corpus (CLI_TESTS below), then, when the runner's GPU is one the
-#            Metal backend accepts, the Metal crate's smoke tests and check.rs's Metal module
+#            Metal backend accepts, the Metal crate's unit and smoke tests and check.rs's
+#            Metal module
 #   windows  the generator's tests, warpspec's unit tests and the same CLI suites on Windows
 #   action   the repository's action.yml installs the released warpspec on Linux, macOS and
 #            Windows and checks the skill's example with it
@@ -215,7 +216,7 @@ jobs:
       - name: Metal tests
         if: steps.metal.outputs.supported == 'true'
         run: |
-          cargo test --locked -p warpspec-metal --test golden --test sim -- --test-threads 2
+          cargo test --locked -p warpspec-metal --lib --test golden --test sim -- --test-threads 2
           cargo test --locked -p warpspec-metal --test lowered every_model_lowers_and_compiles
           cargo test --locked -p warpspec --test check metal:: -- --test-threads 2
 

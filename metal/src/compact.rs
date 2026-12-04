@@ -597,6 +597,7 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
             err: init_pruned.err,
             inv: init_pruned.inv,
         },
+        orbits: model.meta.symmetry,
     };
     let searched = spill::search(&mut eng, &shape, spill.as_ref(), threads, opts.levels)?;
     let seconds = start.elapsed().as_secs_f64();
