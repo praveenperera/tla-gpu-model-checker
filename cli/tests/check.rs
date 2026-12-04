@@ -10053,13 +10053,13 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
 /// a function variable, or holding records of another field; records whose field is an
 /// integer or a boolean by turns; an EXCEPT on a value that is a tuple or a record, or
 /// records of other fields, by turns, whose index writes a register, whose key is no string,
-/// a runtime record or clashes inside a tuple with the domain's, or whose replacement or
-/// path fails on a member never held there or at a key it lacks; an EXCEPT on a sequence at
-/// an untyped model value or whose replacement fails only outside it; and folds over a
-/// runtime set that write TLC's registers, skip their recursive call, never reach their
-/// base, compare values of different kinds, at the top or inside records and only where
-/// reached, or call an operator the config replaces, each against TLC 2026.11.28's verdict
-/// and counts
+/// a runtime record, one holding a sequence, or clashes inside a tuple with the domain's, or
+/// whose replacement or path fails on a member never held there or at a key it lacks; an
+/// EXCEPT on a sequence at an untyped model value or whose replacement fails only outside
+/// it; and folds over a runtime set that write TLC's registers, skip their recursive call,
+/// never reach their base, compare values of different kinds, at the top or inside records
+/// and only where reached, or call an operator the config replaces, each against TLC
+/// 2026.11.28's verdict and counts
 #[test]
 fn variant_records_and_set_folds_match_tlc() {
     let check = |spec: &str| {
@@ -10100,9 +10100,9 @@ fn variant_records_and_set_folds_match_tlc() {
         ("VarTransferShape", (4289, 8514, 2)),
         ("RecordKeyExcept", (2, 4, 1)),
         ("SeqAbsentReplacement", (2, 3, 2)),
-        ("SeqFunctionModelKey", (2, 3, 2)),
         ("VarPackedTuple", (66, 4291, 2)),
         ("VarPackedTupleRight", (66, 4291, 2)),
+        ("RecordPackedSequenceKey", (2, 3, 2)),
     ] {
         let v = check(spec);
         assert_eq!(v["result"], "ok", "{spec}: {v}");
@@ -10144,6 +10144,15 @@ fn variant_records_and_set_folds_match_tlc() {
         let v = check(spec);
         assert_eq!(v["result"], "error", "{spec}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{spec}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
+    }
+    // an untyped model value as a sequence's EXCEPT key is TLC's error on the tuple <<0>>
+    // but leaves `[i \in {1} |-> 0]` as it is, which a packed sequence does not tell apart,
+    // so the run stops as unsure on both rather than answer for one
+    for spec in ["SeqFunctionModelKey", "RuntimeTupleModelKey"] {
+        let v = check(spec);
+        assert_eq!(v["result"], "error", "{spec}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{spec}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
     }
 }

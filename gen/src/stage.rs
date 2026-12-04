@@ -9984,20 +9984,26 @@ impl<'a> Gen<'a> {
         let Ty::Seq { elem, .. } = &**t else {
             unreachable!()
         };
-        // an untyped model value is unequal to every integer, so it is outside the domain of
-        // a function on 1..n built from a set, which TLC leaves as it is
-        if top(key) == Some(Top::Model(None)) {
-            return Ok(V::Seq(t.clone(), c.to_string()));
-        }
-        // TLC stops on any other key that is no integer, a typed model value included, where
-        // the sequence has elements; an empty one is taken as the function built empty, such
-        // as `[p \in {} |-> 0]`, which TLC leaves as it is, rather than the tuple <<>>, which
-        // the run does not tell apart from it (`specs/regress/EmptyExcept.tla`)
-        if matches!(top(key), Some(k) if k != Top::Int) {
+        // TLC looks a key that is no integer up before the EXCEPT (`select`): the tuple
+        // `<<0>>` and the function `[i \in 1..1 |-> 0]` stop on it, while `[i \in {1} |-> 0]`
+        // compares it with its domain's keys, which stops on all but an untyped model value,
+        // unequal to them, so that one leaves it as it is. Values here are kept by value, so
+        // which TLC holds is not known: on such a key the run stops as unsure where the
+        // sequence has elements, and on any other it is TLC's error. An empty one is taken as
+        // the function built empty, such as `[p \in {} |-> 0]`, which TLC leaves as it is,
+        // rather than the tuple <<>> (`specs/regress/EmptyExcept.tla`)
+        if let Some(k) = top(key)
+            && k != Top::Int
+        {
+            let kind = if k == Top::Model(None) {
+                Kind::Overflow
+            } else {
+                Kind::Error
+            };
             let len = self.seq_len(cx, t, c);
             let empty = self.eq(cx, &len, &V::C(CV::Int(0)))?;
             if !matches!(empty, V::C(CV::Bool(true))) {
-                self.check(cx, bv(&empty)?, Kind::Error);
+                self.check(cx, bv(&empty)?, kind);
             }
             return Ok(V::Seq(t.clone(), c.to_string()));
         }

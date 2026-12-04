@@ -833,7 +833,7 @@ impl<'a> Gen<'a> {
                     return Ok((no(), unsure));
                 }
             };
-            return self.ordered_clash(cx, &pairs);
+            return self.ordered_clash(cx, V::C(CV::Bool(true)), &pairs);
         }
         match (a, b) {
             (V::C(_) | V::E(..), _) => Ok((self.cmp_clash(cx, a, &V::C(b.clone()))?, no())),
@@ -846,7 +846,25 @@ impl<'a> Gen<'a> {
                     .zip(ys)
                     .map(|((_, x), y)| (x, y.clone()))
                     .collect();
-                self.ordered_clash(cx, &pairs)
+                self.ordered_clash(cx, V::C(CV::Bool(true)), &pairs)
+            }
+            // a sequence compares with a tuple as a tuple of its length does, so one of
+            // another length is unequal before any element is compared
+            (V::Seq(t, c), CV::Tup(ys)) if matches!(&**t, Ty::Seq { cap: Some(_), .. }) => {
+                let Ty::Seq { cap: Some(cap), .. } = &**t else {
+                    unreachable!()
+                };
+                if ys.len() > *cap {
+                    return Ok((no(), no()));
+                }
+                let len = self.seq_len(cx, t, c);
+                let at = self.eq(cx, &len, &V::C(CV::Int(ys.len() as i64)))?;
+                let mut pairs = Vec::new();
+                for (i, y) in ys.iter().enumerate() {
+                    let x = self.seq_at(cx, t, c, &V::C(CV::Int(i as i64 + 1)))?;
+                    pairs.push((x, y.clone()));
+                }
+                self.ordered_clash(cx, at, &pairs)
             }
             // functions on 1..n of two lengths are unequal before any element is compared
             (V::Tup(_) | V::Fun(_), CV::Tup(_)) if super::seq_graph(a).is_some() => {
@@ -878,21 +896,21 @@ impl<'a> Gen<'a> {
     }
 
     /// Where TLC stops comparing values pairwise in order, as (sure, unsure): each pair is
-    /// compared only where every earlier pair is equal
-    fn ordered_clash(&self, cx: &mut Cx, pairs: &[(V, CV)]) -> R<(V, V)> {
+    /// compared only where `reached` holds and every earlier pair is equal
+    fn ordered_clash(&self, cx: &mut Cx, mut reached: V, pairs: &[(V, CV)]) -> R<(V, V)> {
         let no = || V::C(CV::Bool(false));
-        let (mut sure, mut unsure, mut reached) = (no(), no(), V::C(CV::Bool(true)));
+        let (mut sure, mut unsure) = (no(), no());
         for (x, y) in pairs {
+            if matches!(reached, V::C(CV::Bool(false))) {
+                break;
+            }
             let (s, u) = self.clash_with(cx, x, y)?;
             let s = self.and(cx, reached.clone(), s)?;
             let u = self.and(cx, reached.clone(), u)?;
             sure = self.or(cx, sure, s)?;
             unsure = self.or(cx, unsure, u)?;
-            let same = self.eq(cx, x, &V::C(y.clone()))?;
+            let same = self.test_reached(cx, &reached, |cx| self.eq(cx, x, &V::C(y.clone())))?;
             reached = self.and(cx, reached, same)?;
-            if matches!(reached, V::C(CV::Bool(false))) {
-                break;
-            }
         }
         Ok((sure, unsure))
     }

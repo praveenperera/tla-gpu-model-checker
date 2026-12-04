@@ -6086,6 +6086,27 @@
           "result": "evaluation error: Inv"
         }
       ]
+    },
+    {
+      "path": "specs/regress/RecordPackedSequenceKey.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordPackedSequenceKey.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RuntimeTupleModelKey.tla",
+      "models": [
+        {
+          "path": "specs/regress/RuntimeTupleModelKey.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
     }
   ]
 }
