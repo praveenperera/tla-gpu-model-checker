@@ -726,32 +726,18 @@ fn plain_output_reads_as_tlcs() {
 
 #[test]
 fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
-    let tuned = tlc(&[
-        "-cleanup",
-        "-fpmem",
-        "0.5",
-        "-coverage",
-        "1",
-        "cli/tests/specs/tlc/Counter",
-    ]);
+    let tuned = tlc(&["-cleanup", "-fpmem", "0.5", "cli/tests/specs/tlc/Counter"]);
     let text = stdout(&tuned);
     assert_eq!(tuned.status.code(), Some(0), "{text}");
     assert!(text.contains("Warning: -fpmem is ignored: "), "{text}");
-    // the warning names warpspec's own coverage, not a coverage it lacks
-    assert!(
-        text.contains(
-            "Warning: -coverage is ignored: `warpspec check --coverage` reports each action's coverage.\n"
-        ),
-        "{text}"
-    );
     let quiet = tlc(&["-nowarning", "-cleanup", "cli/tests/specs/tlc/Counter"]);
     assert!(!stdout(&quiet).contains("Warning:"), "{}", stdout(&quiet));
 
     let dump = tlc(&[
         "-tool",
         "-dump",
-        "dot",
-        "states.dot",
+        "dot,constrained",
+        "states",
         "cli/tests/specs/tlc/Counter",
     ]);
     assert_eq!(dump.status.code(), Some(1));
@@ -763,7 +749,7 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
     assert_eq!((*code, *class), (1102, 1));
     assert!(
         text.starts_with(
-            "the TLC option -dump is not supported: `warpspec check --dump-dot FILE` writes the state graph as DOT"
+            "the TLC option -dump dot,constrained is not supported: warpspec does not write the states the CONSTRAINT prunes"
         ),
         "{text}"
     );
@@ -787,7 +773,7 @@ fn ignores_tlc_tuning_and_refuses_what_it_cannot_honour() {
         let error = text.lines().nth(1).unwrap_or_default();
         assert!(error.starts_with(want), "{args:?}: {text}");
     }
-    // a number TLC parses, though it ignores the option, is not the next option
+    // the number -coverage takes is not the next option
     let coverage = tlc(&[
         "-tool",
         "-coverage",
@@ -923,7 +909,7 @@ fn a_cfg_tlc_cannot_read_stops_it_before_sany() {
     let f = frames(&stdout(&malformed));
     let c = codes(&f);
     assert!(!c.contains(&2220), "{f:#?}");
-    assert_eq!(c[c.len() - 2..], [5002, 2186], "{f:#?}");
+    assert_eq!(c[c.len() - 2..], [5006, 2186], "{f:#?}");
 
     // a missing spec with its cfg found is SANY's, as in TLC
     let spec = tlc(&[
@@ -951,4 +937,379 @@ fn tool_frames_the_aliass_warnings() {
             && t == "ALIAS NotRecord is no record on states 1, 2, 3, 4; as TLC does, those states print their variables."),
         "{f:#?}"
     );
+}
+
+/// TLC's jar with the CommunityModules jar beside it (`CommunityModules-deps.jar`), which
+/// `-dumpTrace` needs, as a classpath, when both are at hand
+fn tlc_with_community_modules() -> Option<std::ffi::OsString> {
+    let jar = tlc_jar()?;
+    let modules = jar.with_file_name("CommunityModules-deps.jar");
+    if !modules.is_file() {
+        return None;
+    }
+    std::env::join_paths([jar, modules]).ok()
+}
+
+/// TLC from the classpath `cp` with `args`, run in `dir` with its metadata under `meta`
+fn tlc_from(cp: &std::ffi::OsStr, dir: &Path, meta: &Path, args: &[&str]) -> Output {
+    Command::new("java")
+        .arg("-cp")
+        .arg(cp)
+        .args(["tlc2.TLC", "-noGenerateSpecTE", "-workers", "1", "-metadir"])
+        .arg(meta)
+        .args(args)
+        .current_dir(dir)
+        .output()
+        .expect("run TLC")
+}
+
+/// `warpspec tlc` with `args`, run in `dir`
+fn tlc_in(dir: &Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .arg("tlc")
+        .args(args)
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_NO_GPU", "1")
+        .current_dir(dir)
+        .output()
+        .expect("run warpspec tlc")
+}
+
+/// The command lines of the dump tests, on `Dumps` at `spec`, each writing into its own
+/// working directory
+fn dump_runs(spec: &str) -> [Vec<&str>; 5] {
+    [
+        vec![
+            "-tool",
+            "-config",
+            "DumpsInvariant.cfg",
+            "-difftrace",
+            "-dumpTrace",
+            "json",
+            "inv.json",
+            "-dumpTrace",
+            "tla",
+            "inv.tla",
+            spec,
+        ],
+        vec![
+            "-tool",
+            "-config",
+            "DumpsLiveness.cfg",
+            "-difftrace",
+            "-dumpTrace",
+            "json",
+            "live.json",
+            "-dumpTrace",
+            "tla",
+            "live.tla",
+            spec,
+        ],
+        vec!["-tool", "-coverage", "1", "-dump", "states", spec],
+        vec!["-dump", "dot,colorize,actionlabels", "graph", spec],
+        vec!["-tool", "-coverage", "1", "-config", "DumpsSpec.cfg", spec],
+    ]
+}
+
+/// The `-tool` frames of `out`, dropping the lines TLC and warpspec print outside them, such
+/// as `-dumpTrace`'s and SANY's for the CommunityModules
+fn framed(out: &str) -> Vec<(u16, u8, String)> {
+    let mut kept = Vec::new();
+    let mut inside = false;
+    for line in out.lines() {
+        if line.starts_with("@!@!@STARTMSG ") {
+            inside = true;
+        }
+        if inside {
+            kept.push(line);
+        }
+        if line.starts_with("@!@!@ENDMSG ") {
+            inside = false;
+        }
+    }
+    frames(&kept.join("\n"))
+}
+
+/// The steps of a trace's `-tool` frames, without the action's location TLC gives and
+/// warpspec does not
+fn steps(frames: &[(u16, u8, String)]) -> Vec<String> {
+    frames
+        .iter()
+        .filter(|(c, ..)| [2217, 2122].contains(c))
+        .map(|(_, _, t)| match (t.find(" line "), t.find('>')) {
+            (Some(at), Some(end)) if at < end => format!("{}{}", &t[..at], &t[end..]),
+            _ => t.clone(),
+        })
+        .collect()
+}
+
+/// The coverage frames of `frames` warpspec writes, without the timestamp
+fn coverage(frames: &[(u16, u8, String)]) -> Vec<(u16, String)> {
+    frames
+        .iter()
+        .filter(|(c, ..)| [2201, 2772, 2773, 2202].contains(c))
+        .map(|(c, _, t)| match *c {
+            2201 => (*c, t.split(" at ").next().unwrap_or_default().to_string()),
+            _ => (*c, t.clone()),
+        })
+        .collect()
+}
+
+/// A DOT graph with its nodes numbered in the order they first appear and without its rank
+/// groups, which TLC writes at the end and warpspec level by level
+fn dot_shape(dot: &str) -> Vec<String> {
+    let mut ids: Vec<String> = Vec::new();
+    let mut number = |id: &str| match ids.iter().position(|i| i == id) {
+        Some(n) => n,
+        None => {
+            ids.push(id.to_string());
+            ids.len() - 1
+        }
+    };
+    dot.lines()
+        .filter(|l| !l.starts_with("{rank = same;"))
+        .map(|l| {
+            let is_id = |w: &str| w.parse::<i64>().is_ok();
+            let mut words = l.splitn(2, ' ');
+            let (head, rest) = (words.next().unwrap_or_default(), words.next());
+            match rest {
+                Some(rest) if is_id(head) => match rest.strip_prefix("-> ") {
+                    Some(edge) => {
+                        let (to, label) = edge.split_once(' ').unwrap_or((edge, ""));
+                        format!("n{} -> n{} {label}", number(head), number(to))
+                    }
+                    None => format!("n{} {rest}", number(head)),
+                },
+                _ => l.to_string(),
+            }
+        })
+        .collect()
+}
+
+const DUMPS_STATES: &str = "State 1:\n/\\ a = 0\n/\\ r = [k |-> \"p\"]\n/\\ s = {}\n/\\ w = <<>>\n\n\
+State 2:\n/\\ a = 1\n/\\ r = [k |-> \"p\"]\n/\\ s = {0}\n/\\ w = <<0>>\n\n\
+State 3:\n/\\ a = 2\n/\\ r = [k |-> \"p\"]\n/\\ s = {0, 1}\n/\\ w = <<0, 1>>\n\n\
+State 4:\n/\\ a = 0\n/\\ r = [k |-> \"q\"]\n/\\ s = {0, 1}\n/\\ w = <<7>>\n\n\
+State 5:\n/\\ a = 1\n/\\ r = [k |-> \"q\"]\n/\\ s = {0, 1}\n/\\ w = <<7, 0>>\n\n\
+State 6:\n/\\ a = 2\n/\\ r = [k |-> \"q\"]\n/\\ s = {0, 1}\n/\\ w = <<7, 0, 1>>\n\n";
+
+const DUMPS_TRACE_JSON: &str = r#"{"counterexample":{"action":[[[1,{"a":0,"r":{"k":"p"},"s":[],"w":[]}],{"name":"Step","location":{"beginLine":7,"beginColumn":9,"endLine":7,"endColumn":82,"module":"Dumps"}},[2,{"a":1,"r":{"k":"p"},"s":[0],"w":[0]}]],[[2,{"a":1,"r":{"k":"p"},"s":[0],"w":[0]}],{"name":"Step","location":{"beginLine":7,"beginColumn":9,"endLine":7,"endColumn":82,"module":"Dumps"}},[3,{"a":2,"r":{"k":"p"},"s":[0,1],"w":[0,1]}]]],"state":[[1,{"a":0,"r":{"k":"p"},"s":[],"w":[]}],[2,{"a":1,"r":{"k":"p"},"s":[0],"w":[0]}],[3,{"a":2,"r":{"k":"p"},"s":[0,1],"w":[0,1]}]]},"vars":["a","r","s","w"]}"#;
+
+const DUMPS_TRACE_TLA: &str = "---- MODULE inv ----\nLOCAL INSTANCE TLC\n\nCounterExample == \n\t\
+[action |-> {<<<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
+[name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>>>, \
+<<<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, \
+[name |-> \"Step\", location |-> [beginLine |-> 7, beginColumn |-> 9, endLine |-> 7, endColumn |-> 82, module |-> \"Dumps\"]], \
+<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>>>}, \
+state |-> {<<1, [a |-> 0, r |-> [k |-> \"p\"], s |-> {}, w |-> <<>>]>>, \
+<<2, [a |-> 1, r |-> [k |-> \"p\"], s |-> {0}, w |-> <<0>>]>>, \
+<<3, [a |-> 2, r |-> [k |-> \"p\"], s |-> {0, 1}, w |-> <<0, 1>>]>>}]\n\n====";
+
+#[test]
+fn dumps_states_traces_and_coverage_as_tlc_does() {
+    let spec = repo().join(DIR).join("Dumps");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let dirs: Vec<PathBuf> = (0..5)
+        .map(|i| {
+            let dir = work.path().join(format!("w{i}"));
+            std::fs::create_dir(&dir).expect("a run directory");
+            dir
+        })
+        .collect();
+    let runs = dump_runs(spec);
+    let outs: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = runs
+            .iter()
+            .zip(&dirs)
+            .map(|(args, dir)| s.spawn(move || stdout(&tlc_in(dir, args))))
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("the run finished"))
+            .collect()
+    });
+    let read = |dir: &Path, file: &str| {
+        std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+
+    // -dumpTrace writes TLC's json and tla, and says so outside the frames, as TLC does
+    assert_eq!(read(&dirs[0], "inv.json"), DUMPS_TRACE_JSON);
+    assert_eq!(read(&dirs[0], "inv.tla"), DUMPS_TRACE_TLA);
+    for file in ["inv.json", "inv.tla"] {
+        let said = format!("\"CounterExample written: {file}\"");
+        assert!(outs[0].lines().any(|l| l == said), "{}", outs[0]);
+    }
+    // the lasso's last step goes back to the state the loop starts at
+    let live: Value = serde_json::from_str(&read(&dirs[1], "live.json")).expect("json");
+    let actions = live["counterexample"]["action"]
+        .as_array()
+        .expect("actions");
+    assert_eq!(actions.len(), 6, "{live}");
+    assert_eq!(actions[5][1]["name"], "Back");
+    assert_eq!(actions[5][2][0], 4);
+    assert!(read(&dirs[1], "live.tla").starts_with("---- MODULE live ----\n"));
+
+    // -difftrace prints the first state whole, then what each step changes, but the last
+    // state of a safety trace whole
+    let inv = framed(&outs[0]);
+    assert_eq!(
+        steps(&inv),
+        [
+            "1: <Initial predicate>\n/\\ a = 0\n/\\ r = [k |-> \"p\"]\n/\\ s = {}\n/\\ w = <<>>\n",
+            "2: <Step>\n/\\ a = 1\n/\\ s = {0}\n/\\ w = <<0>>\n",
+            "3: <Step>\n/\\ a = 2\n/\\ r = [k |-> \"p\"]\n/\\ s = {0, 1}\n/\\ w = <<0, 1>>\n",
+        ],
+        "{inv:#?}"
+    );
+
+    // -coverage reports the initial predicate by the cfg's name and each action, with where
+    // the spec defines it
+    let cov = framed(&outs[2]);
+    assert_eq!(
+        coverage(&cov),
+        [
+            (2201, "The coverage statistics".to_string()),
+            (
+                2773,
+                "<Init line 6, col 1 to line 6, col 4 of module Dumps>: 1:1".to_string()
+            ),
+            (
+                2772,
+                "<Step line 7, col 1 to line 7, col 4 of module Dumps>: 4:4".to_string()
+            ),
+            (
+                2772,
+                "<Back line 8, col 1 to line 8, col 4 of module Dumps>: 1:2".to_string()
+            ),
+            (2202, "End of statistics.".to_string()),
+        ],
+        "{cov:#?}"
+    );
+    let at = |code| cov.iter().position(|(c, ..)| *c == code);
+    assert!(at(2201) > at(2193) && at(2202) < at(2199), "{cov:#?}");
+    // under a SPECIFICATION, the initial predicate is the one the formula opens with
+    let spec_cov = coverage(&framed(&outs[4]));
+    assert_eq!(
+        spec_cov[1],
+        (
+            2773,
+            "<Begin line 10, col 1 to line 10, col 5 of module Dumps>: 1:1".to_string()
+        ),
+        "{spec_cov:#?}"
+    );
+
+    // -dump adds TLC's extensions, and -dump dot colors each action's edges, with a legend
+    assert_eq!(read(&dirs[2], "states.dump"), DUMPS_STATES);
+    let dot = read(&dirs[3], "graph.dot");
+    assert!(
+        dot.contains("[label=\"Back\",color=\"3\",fontcolor=\"3\"];")
+            && dot.trim_end().ends_with(
+                "subgraph cluster_legend {graph[style=bold];label = \"Next State Actions\" style=\"solid\"\n\
+                 node [ labeljust=\"l\",colorscheme=\"paired12\",style=filled,shape=record ]\n\
+                 Back [label=\"Back\",fillcolor=3]\nStep [label=\"Step\",fillcolor=2]\n}}"
+            ),
+        "{dot}"
+    );
+
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/), no CommunityModules-deps.jar beside it, or no java"
+        );
+        return;
+    };
+    let theirs: Vec<PathBuf> = (0..5)
+        .map(|i| {
+            let dir = work.path().join(format!("t{i}"));
+            std::fs::create_dir(&dir).expect("a run directory");
+            dir
+        })
+        .collect();
+    let touts: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = runs
+            .iter()
+            .zip(&theirs)
+            .map(|(args, dir)| {
+                let (cp, meta) = (&cp, work.path().join(dir.file_name().expect("a name")));
+                s.spawn(move || stdout(&tlc_from(cp, dir, &meta.with_extension("meta"), args)))
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("TLC finished"))
+            .collect()
+    });
+    for (i, file) in [
+        (0, "inv.json"),
+        (0, "inv.tla"),
+        (1, "live.json"),
+        (1, "live.tla"),
+        (2, "states.dump"),
+    ] {
+        assert_eq!(read(&dirs[i], file), read(&theirs[i], file), "{file}");
+    }
+    assert_eq!(
+        dot_shape(&read(&dirs[3], "graph.dot")),
+        dot_shape(&read(&theirs[3], "graph.dot"))
+    );
+    for i in [0, 1] {
+        assert_eq!(
+            steps(&framed(&outs[i])),
+            steps(&framed(&touts[i])),
+            "{}",
+            touts[i]
+        );
+    }
+    for i in [2, 4] {
+        assert_eq!(
+            coverage(&framed(&outs[i])),
+            coverage(&framed(&touts[i])),
+            "{}",
+            touts[i]
+        );
+    }
+}
+
+#[test]
+fn malformed_cfgs_get_tlcs_codes() {
+    let cases: [(&str, u16); 4] = [
+        // a keyword at the end of the file
+        ("CONSTANT Limit = 3\nINIT", 5003),
+        (
+            "CONSTANT Limit = 3\nINIT Init\nINIT Init\nNEXT Next\n",
+            5004,
+        ),
+        ("CONSTANT Limit 3\nINIT Init\nNEXT Next\n", 5006),
+        // a string the line ends inside
+        ("CONSTANT Limit = \"abc\nINIT Init\nNEXT Next\n", 5007),
+    ];
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = repo().join(DIR).join("Counter");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    let jar = tlc_jar().map(std::ffi::OsString::from);
+    for (i, (text, code)) in cases.into_iter().enumerate() {
+        let cfg = work.path().join(format!("c{i}.cfg"));
+        std::fs::write(&cfg, text).expect("write the cfg");
+        let args = [
+            "-tool",
+            "-config",
+            cfg.to_str().expect("a UTF-8 path"),
+            spec,
+        ];
+        let ours = tlc_in(work.path(), &args);
+        assert_eq!(ours.status.code(), Some(151), "{text:?}");
+        let f = frames(&stdout(&ours));
+        let c = codes(&f);
+        assert_eq!(c[c.len() - 2..], [code, 2186], "{text:?}: {f:#?}");
+        assert_eq!(f[f.len() - 2].1, 1, "{text:?}: {f:#?}");
+        if let Some(jar) = &jar {
+            let meta = work.path().join(format!("m{i}"));
+            let theirs = tlc_from(jar, work.path(), &meta, &args);
+            assert_eq!(theirs.status.code(), Some(151), "{text:?}");
+            let t = codes(&framed(&stdout(&theirs)));
+            assert_eq!(t[t.len() - 2..], [code, 2186], "TLC on {text:?}");
+        }
+    }
 }
