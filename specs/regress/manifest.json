@@ -5575,6 +5575,22 @@
           "result": "evaluation error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/SnapshotFold.tla",
+      "models": [
+        {
+          "path": "specs/regress/SnapshotFold.cfg",
+          "result": "success",
+          "distinctStates": 860,
+          "totalStates": 1763,
+          "stateDepth": 9
+        },
+        {
+          "path": "specs/regress/SnapshotFoldUnfair.cfg",
+          "result": "liveness failure: Terminates"
+        }
+      ]
     }
   ]
 }

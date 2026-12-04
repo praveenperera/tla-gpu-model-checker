@@ -22,6 +22,7 @@ pub mod dynv;
 mod map;
 mod rec;
 use map::holds_map;
+mod fold;
 mod rtfun;
 mod sparse;
 
@@ -500,6 +501,8 @@ pub struct Gen<'a> {
     pub rec_cache: RefCell<HashMap<(String, usize), bool>>,
     /// The loops recursive operators called on runtime values are lowered to (`rec`)
     pub rec: rec::Loops,
+    /// The recursive operator bodies read as folds over a runtime set (`fold`)
+    pub folds: fold::Folds,
     /// Bounds known at generation time for runtime integer temps, by temp name
     pub ibounds: RefCell<HashMap<String, (i64, i64)>>,
     /// The most members a runtime bitset can hold, by the codes of its words, where that is
@@ -1151,6 +1154,28 @@ fn possible(g: &Gen, v: &V) -> Option<Vec<CV>> {
             }
             acc.into_iter().map(CV::Tup).collect()
         }
+        // each shape's values: a model value the record may be instead, or the records of
+        // a field set
+        V::Var(u, _, fs) => {
+            let mut out = Vec::new();
+            for sh in &u.list {
+                if crate::ty::is_atom_shape(sh) {
+                    out.push(sh.clone());
+                    continue;
+                }
+                let names = sh.elems().ok()?;
+                let view: Vec<(String, V)> = fs
+                    .iter()
+                    .filter(|(n, _)| names.contains(&CV::Str(n.clone())))
+                    .cloned()
+                    .collect();
+                out.extend(possible(g, &V::Rec(view))?);
+                if out.len() > MAX {
+                    return None;
+                }
+            }
+            out
+        }
         V::Set(u, ws) => {
             // every subset of the elements the bitset may hold
             let may: Vec<&CV> = u
@@ -1281,6 +1306,13 @@ fn regraph(like: &V, g: Vec<(CV, V)>) -> V {
 fn rec_parts(v: &V) -> Option<(V, Vec<(String, V)>)> {
     if let V::Var(u, c, fs) = v {
         return Some((V::E(u.clone(), c.clone()), fs.clone()));
+    }
+    // an untyped model value a variant record may hold instead, such as `NULL`: its own
+    // shape, with no fields
+    if let V::C(x @ CV::Model(m)) = v
+        && model_type(m).is_none()
+    {
+        return Some((V::C(x.clone()), vec![]));
     }
     if !matches!(v, V::Rec(_) | V::Fun(_) | V::C(CV::Rec(_) | CV::Fun(_))) {
         return None;
@@ -1457,6 +1489,8 @@ fn top(v: &V) -> Option<Top> {
             }
             first
         }
+        // a variant record that may be a model value instead has no one kind
+        V::Var(u, ..) if u.list.iter().any(crate::ty::is_atom_shape) => return None,
         V::Rec(_)
         | V::Fun(_)
         | V::Tup(_)
@@ -2004,6 +2038,9 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
 fn mk_var(u: Rc<Univ>, code: String, fields: Vec<(String, V)>) -> V {
     if u.len() == 1 {
         let names = &u.list[0];
+        if crate::ty::is_atom_shape(names) {
+            return V::C(names.clone());
+        }
         return norm(V::Rec(
             fields
                 .into_iter()
@@ -3478,6 +3515,7 @@ impl<'a> Gen<'a> {
     fn has_field(&self, cx: &mut Cx, shape: &V, f: &str) -> R<V> {
         let name = CV::Str(f.to_string());
         Ok(match shape {
+            V::C(atom) if crate::ty::is_atom_shape(atom) => V::C(CV::Bool(false)),
             V::C(names) => V::C(CV::Bool(name.member(names)?)),
             V::E(u, c) => {
                 let has: Vec<String> = u
@@ -3550,7 +3588,14 @@ impl<'a> Gen<'a> {
         if matches!(a, V::Map { .. }) || matches!(b, V::Map { .. }) {
             return self.map_eq(cx, a, b);
         }
-        let Some((x, (sb, fb))) = Self::var_sides(a, b).map_err(|()| clash_error(a, b))? else {
+        let sides = match Self::var_sides(a, b) {
+            Ok(sides) => sides,
+            // unequal where the variant is a model value; `var_tri` raises TLC's error where
+            // it is a record
+            Err(()) if self.var_record(cx, a, b).is_some() => None,
+            Err(()) => return Err(clash_error(a, b)),
+        };
+        let Some((x, (sb, fb))) = sides else {
             return Ok(V::C(CV::Bool(false)));
         };
         let same = self.eq_in(cx, &x.0, &sb)?;
@@ -3562,7 +3607,15 @@ impl<'a> Gen<'a> {
     /// `var_eq` as TLC evaluates it, field by field in TLC's order of their names
     fn var_tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Tri> {
         let Ok(sides) = Self::var_sides(a, b) else {
-            return Ok(Tri::stop());
+            // a variant that may be a model value instead is unequal to a value of another
+            // kind where it is one, and TLC stops on comparing it where it is a record
+            return Ok(match self.var_record(cx, a, b) {
+                Some(rec) => Tri {
+                    eq: V::C(CV::Bool(false)),
+                    err: rec,
+                },
+                None => Tri::stop(),
+            });
         };
         let Some((x, (sb, fb))) = sides else {
             return Ok(Tri::val(V::C(CV::Bool(false))));
@@ -3580,6 +3633,27 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// For a side of `a = b` that is a variant record that may be an untyped model value
+    /// instead: whether it is a record. None when neither side is one
+    fn var_record(&self, cx: &mut Cx, a: &V, b: &V) -> Option<V> {
+        let (u, c) = [a, b].into_iter().find_map(|v| match v {
+            V::Var(u, c, _) if u.list.iter().any(crate::ty::is_atom_shape) => Some((u, c)),
+            _ => None,
+        })?;
+        let recs: Vec<String> = u
+            .list
+            .iter()
+            .enumerate()
+            .filter(|(_, sh)| !crate::ty::is_atom_shape(sh))
+            .map(|(i, _)| i.to_string())
+            .collect();
+        Some(if recs.is_empty() {
+            V::C(CV::Bool(false))
+        } else {
+            V::B(self.t(cx, "bool", format!("matches!({c}, {})", recs.join(" | "))))
+        })
+    }
+
     /// A variant record `x` in the record set `[n : s, ...]`, tested per field set `x` may
     /// have as TLC tests it: false for another number of fields, else field by field in
     /// name order, false at the first name that differs or value outside its set, so a
@@ -3594,7 +3668,11 @@ impl<'a> Gen<'a> {
             _ => unreachable!(),
         };
         let mut acc = V::C(CV::Bool(false));
-        for sh in shapes {
+        // a model value a variant record may hold is in no record set
+        for sh in shapes
+            .into_iter()
+            .filter(|sh| !crate::ty::is_atom_shape(sh))
+        {
             let names = sh.elems()?;
             let mut ok = self.eq(cx, &shape, &V::C(sh.clone()))?;
             if names.len() != fs.len() {
@@ -4046,6 +4124,12 @@ impl<'a> Gen<'a> {
         // Init gives only <<>> and an invariant is staged before Next stores any: no state
         // holds one of its values, so any integer stands for it until a later round widens it
         if u.list.is_empty() && u.tag.is_some() {
+            return Ok(V::C(CV::Int(0)));
+        }
+        // an empty universe no round widens holds no value, so reaching it stops the run as
+        // an overflow
+        if u.list.is_empty() {
+            self.check(cx, "false".into(), Kind::Overflow);
             return Ok(V::C(CV::Int(0)));
         }
         let ints: Vec<(usize, i64)> = u
@@ -6631,6 +6715,15 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// Whether the constant `x` is of the kind values of the aggregate or boolean type `t`
+    /// are, so encoding it yields its bits or a check on its shape rather than no encoding
+    fn holds_kind(t: &Ty, x: &CV) -> bool {
+        match t {
+            Ty::Bool => matches!(x, CV::Bool(_)),
+            _ => x.graph().is_some(),
+        }
+    }
+
     /// The `t.width()` bits that encode `v`, recording range checks: a u64, or a u128 for a
     /// sequence wider than a word
     pub fn encode(&self, cx: &mut Cx, t: &Ty, v: &V) -> R<String> {
@@ -6678,7 +6771,15 @@ impl<'a> Gen<'a> {
             for (i, x) in u.list.iter().enumerate().rev() {
                 let hit = format!("{c} == {i}");
                 cx.conds.push(hit.clone());
-                let e = self.encode(cx, t, &V::C(x.clone()));
+                // a member of another kind, such as the model value a variable holds before
+                // it holds a record, is outside the encoding where the value is that member,
+                // as a record of another shape is
+                let e = if Self::holds_kind(t, x) {
+                    self.encode(cx, t, &V::C(x.clone()))
+                } else {
+                    self.check(cx, "false".into(), Kind::Overflow);
+                    Ok(Word::of(t).zero().into())
+                };
                 cx.conds.pop();
                 let e = e?;
                 acc = Some(match acc {
@@ -6837,7 +6938,21 @@ impl<'a> Gen<'a> {
                 let mut parts = Vec::new();
                 match &shape {
                     V::C(x) if !shapes.idx.contains_key(x) => {
-                        want(shapes, x);
+                        // a record of a field set the type lacks files its values, from which
+                        // the next round types that field set's fields; a model value files
+                        // itself
+                        if crate::ty::is_atom_shape(x) {
+                            want(shapes, x);
+                        } else if shapes.tag.is_some() {
+                            match possible(self, v) {
+                                Some(ps) => ps.iter().for_each(|p| want(shapes, p)),
+                                None => {
+                                    if let Some(rep) = self::shape(self, v) {
+                                        want(shapes, &rep);
+                                    }
+                                }
+                            }
+                        }
                         self.check(cx, "false".into(), Kind::Overflow);
                         return Ok("0u64".into());
                     }
@@ -6915,6 +7030,10 @@ impl<'a> Gen<'a> {
                 lit.trim_end_matches("u32").parse::<u128>().unwrap()
             }
             Ty::Var { shapes, fields } => {
+                // a model value the record may be instead: its index, and no fields
+                if let CV::Model(_) = v {
+                    return Ok(*shapes.idx.get(v).ok_or_else(bad)? as u128);
+                }
                 let CV::Rec(fs) = v else {
                     return Err(bad());
                 };
@@ -8250,12 +8369,16 @@ impl<'a> Gen<'a> {
         // the recursion takes no more stack than `nested` does
         self.rt.enter(n);
         // recursion given interned values nests per call; over other runtime values a loop
-        // computes it when one can
+        // computes it when one can, and a fold of a scalar over a runtime set, which no loop
+        // takes, stages once per member
         let r = if args.iter().any(Self::holds_h) {
             self.call_rec_h(cx, &op, n, args)
         } else {
             let looped = if args.iter().any(|v| !is_const(v)) {
-                self.nested(n, || self.rec_loop(cx, &op, n, &args))
+                match self.nested(n, || self.rec_loop(cx, &op, n, &args)) {
+                    Ok(None) => self.fold_set(cx, &op, n, &args),
+                    r => r,
+                }
             } else {
                 Ok(None)
             };
@@ -10276,24 +10399,36 @@ impl<'a> Gen<'a> {
 
     /// An enum of records, or of functions, as a record or function of its per-key values, so
     /// EXCEPT can rebuild it. The keys are those of the largest group of members sharing one
-    /// domain; the value being any other member stops the run, as TLC's EXCEPT would fail
+    /// domain; the value being any other member stops the run, as TLC's EXCEPT would fail.
+    /// Members that are no function at all, such as the model value a PlusCal variable starts
+    /// at before it holds a record, raise TLC's error where the value is one of them
     fn unpack_enum(&self, cx: &mut Cx, v: V) -> R<V> {
         let V::E(u, _) = &v else { return Ok(v) };
         let u = u.clone();
-        let recs = u.list.iter().all(|x| matches!(x, CV::Rec(_)));
-        let funs = u.list.iter().all(|x| matches!(x, CV::Fun(_)));
+        let (shaped, other): (Vec<&CV>, Vec<&CV>) = u
+            .list
+            .iter()
+            .partition(|x| matches!(x, CV::Rec(_) | CV::Fun(_)));
+        let recs = !shaped.is_empty() && shaped.iter().all(|x| matches!(x, CV::Rec(_)));
+        let funs = !shaped.is_empty() && shaped.iter().all(|x| matches!(x, CV::Fun(_)));
         if !(recs || funs) {
             return Ok(v);
         }
         let mut groups: BTreeMap<Vec<CV>, usize> = BTreeMap::new();
-        for x in &u.list {
+        for x in &shaped {
             let ks = x.graph().unwrap().into_iter().map(|(k, _)| k).collect();
             *groups.entry(ks).or_default() += 1;
         }
         let Some((keys, _)) = groups.into_iter().max_by_key(|(_, n)| *n) else {
             return Ok(v);
         };
-        for x in &u.list {
+        for x in other {
+            let hit = self.eq(cx, &v, &V::C(x.clone()))?;
+            let ok = self.not(cx, hit)?;
+            let ok = bv(&ok)?;
+            self.check(cx, ok, Kind::Error);
+        }
+        for x in shaped {
             if x.graph().unwrap().iter().map(|(k, _)| k).ne(keys.iter()) {
                 let hit = self.eq(cx, &v, &V::C(x.clone()))?;
                 let ok = self.not(cx, hit)?;
@@ -10360,6 +10495,13 @@ impl<'a> Gen<'a> {
             let V::C(CV::Str(f)) = &key else {
                 return Err(format!("EXCEPT on a record whose fields vary, at {key:?}"));
             };
+            // a model value the record may be instead is no function, so EXCEPT on it is
+            // TLC's error
+            for (i, sh) in u.list.iter().enumerate() {
+                if crate::ty::is_atom_shape(sh) {
+                    self.check(cx, format!("{c} != {i}"), Kind::Error);
+                }
+            }
             let Some(i) = fs.iter().position(|(n, _)| n == f) else {
                 return Ok(v);
             };
@@ -10386,6 +10528,14 @@ impl<'a> Gen<'a> {
             V::E(..) => self.unpack_enum(cx, v)?,
             v => v,
         };
+        // an enum of no function, such as model values a record replaces in a later round,
+        // is TLC's error wherever the EXCEPT is reached
+        if let V::E(u, _) = &v
+            && !u.list.iter().any(|x| x.graph().is_some())
+        {
+            self.check(cx, "false".into(), Kind::Error);
+            return Ok(v);
+        }
         let g = graph(&v).ok_or_else(|| format!("EXCEPT on a non-function {v:?}"))?;
         let mut out = Vec::new();
         for (d, old) in g {

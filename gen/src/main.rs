@@ -165,7 +165,7 @@ struct Args {
 pub const INIT_EVAL_ERROR: &str = "Evaluating the initial states failed";
 
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
-const DEFAULT_INT_BITS: u32 = 5;
+pub(crate) const DEFAULT_INT_BITS: u32 = 5;
 
 /// Modules TLC builds in, which are never read from source here
 const STANDARD: &[&str] = &[
@@ -2096,15 +2096,25 @@ fn describe(t: &Ty) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Ty::Var { shapes, fields } => format!(
-            "one of {} records [{}]",
-            shapes.len(),
-            fields
-                .iter()
-                .map(|(n, t)| format!("{n}: {}", describe(t)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Ty::Var { shapes, fields } => {
+            let (atoms, recs): (Vec<&CV>, Vec<&CV>) =
+                shapes.list.iter().partition(|sh| ty::is_atom_shape(sh));
+            let recs = format!(
+                "one of {} records [{}]",
+                recs.len(),
+                fields
+                    .iter()
+                    .map(|(n, t)| format!("{n}: {}", describe(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if atoms.is_empty() {
+                recs
+            } else {
+                let atoms: Vec<String> = atoms.iter().map(|a| a.to_string()).collect();
+                format!("{recs} or {}", atoms.join(", "))
+            }
+        }
         Ty::Fun(kv) => {
             let first = kv.first().map(|(_, t)| describe(t)).unwrap_or_default();
             if kv.iter().all(|(_, t)| describe(t) == first) {
@@ -2441,6 +2451,7 @@ fn new_gen<'a>(
         h_rec: Default::default(),
         rec_cache: Default::default(),
         rec: Default::default(),
+        folds: Default::default(),
         ibounds: Default::default(),
         card_bounds: Default::default(),
         intervals: Default::default(),
