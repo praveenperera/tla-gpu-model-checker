@@ -773,6 +773,8 @@ fn iv(v: &V) -> R<String> {
     match v {
         V::C(CV::Int(i)) => Ok(int_lit(*i)),
         V::I(c) => Ok(c.clone()),
+        // TLC stops on a constant that is no integer where it needs one, as in `TRUE + 1`
+        V::C(_) => Err(eval_error(format!("expected an integer, got {v:?}"))),
         _ => Err(format!("expected an integer, got {v:?}")),
     }
 }
@@ -3650,6 +3652,9 @@ impl<'a> Gen<'a> {
     /// `var_eq` as TLC evaluates it, field by field in TLC's order of their names
     fn var_tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Tri> {
         let Ok(sides) = Self::var_sides(a, b) else {
+            if let Some(t) = self.var_const_tri(cx, a, b) {
+                return Ok(t);
+            }
             // a variant that may be a model value instead is unequal to a value of another
             // kind where it is one, and TLC stops on comparing it where it is a record
             return Ok(match self.var_record(cx, a, b) {
@@ -3673,6 +3678,63 @@ impl<'a> Gen<'a> {
         Ok(Tri {
             eq: self.and(cx, same, fields.eq)?,
             err: fields.err,
+        })
+    }
+
+    /// TLC's `a = b` where one side is a variant record and the other a constant that is no
+    /// record, such as a tuple, taken per field set the variant may have as TLC compares a
+    /// value of that domain with the constant: FALSE or TLC's error by side and size, as
+    /// `<<1, 2>> = [f |-> 0]` is FALSE while `[f |-> 0] = <<1, 2>>` and `<<0>> = [f |-> 0]`
+    /// stop TLC. None for other sides, or where the outcome depends on the fields' values
+    fn var_const_tri(&self, cx: &mut Cx, a: &V, b: &V) -> Option<Tri> {
+        let (u, c, k, var_left) = match (a, b) {
+            (V::Var(u, c, _), V::C(k)) => (u, c, k, true),
+            (V::C(k), V::Var(u, c, _)) => (u, c, k, false),
+            _ => return None,
+        };
+        let outcome = |sh: &CV, filler: &CV| -> Option<bool> {
+            let rep = match sh {
+                CV::Set(names) => CV::Rec(
+                    names
+                        .iter()
+                        .map(|n| match n {
+                            CV::Str(n) => Some((n.clone(), filler.clone())),
+                            _ => None,
+                        })
+                        .collect::<Option<_>>()?,
+                ),
+                atom => atom.clone(),
+            };
+            let r = if var_left {
+                cv_tlc_eq(&rep, k, &self.order)
+            } else {
+                cv_tlc_eq(k, &rep, &self.order)
+            };
+            match r {
+                Ok(true) => None,
+                Ok(false) => Some(false),
+                Err(_) => Some(true),
+            }
+        };
+        let mut stops = Vec::new();
+        for (i, sh) in u.list.iter().enumerate() {
+            // the domains decide when two fillers of different kinds agree
+            let stop = outcome(sh, &CV::Int(0))?;
+            if outcome(sh, &CV::Str(String::new()))? != stop {
+                return None;
+            }
+            if stop {
+                stops.push(i.to_string());
+            }
+        }
+        let err = match stops.len() {
+            0 => V::C(CV::Bool(false)),
+            n if n == u.list.len() => V::C(CV::Bool(true)),
+            _ => V::B(self.t(cx, "bool", format!("matches!({c}, {})", stops.join(" | ")))),
+        };
+        Some(Tri {
+            eq: V::C(CV::Bool(false)),
+            err,
         })
     }
 
@@ -10576,7 +10638,16 @@ impl<'a> Gen<'a> {
                     self.check(cx, "false".into(), Kind::Error);
                     return Ok(None);
                 }
-                self.except_at(cx, env, V::C(x.clone()), keys, e).map(Some)
+                match self.except_at(cx, env, V::C(x.clone()), keys, e) {
+                    Ok(one) => Ok(Some(one)),
+                    // TLC's own error on this member, such as `@ + 1` on a Boolean field, is
+                    // raised where it is the one held, which may be nowhere the EXCEPT is
+                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        self.check(cx, "false".into(), Kind::Error);
+                        Ok(None)
+                    }
+                    Err(m) => Err(m),
+                }
             })?;
             let Some(one) = one else {
                 continue;
@@ -10639,10 +10710,19 @@ impl<'a> Gen<'a> {
         // lacks it, as a function is for a key outside its domain
         if let V::Var(u, c, fs) = &v {
             let V::C(CV::Str(f)) = key else {
-                // a runtime key is each field name it may be, where it is that one
+                // TLC looks a record up by strings alone, and a model value the record may
+                // be instead is no function; a runtime key is each field name it may be,
+                // where it is that one
+                self.key_stops(cx, key, |t| t != Top::Str)?;
+                for (i, sh) in u.list.iter().enumerate() {
+                    if crate::ty::is_atom_shape(sh) {
+                        self.check(cx, format!("{c} != {i}"), Kind::Error);
+                    }
+                }
                 let names = possible(self, key)
-                    .filter(|ps| ps.iter().all(|p| matches!(p, CV::Str(_))))
-                    .ok_or_else(|| format!("EXCEPT on a record whose fields vary, at {key:?}"))?;
+                    .ok_or_else(|| format!("EXCEPT on a record whose fields vary, at {key:?}"))?
+                    .into_iter()
+                    .filter(|p| matches!(p, CV::Str(_)));
                 let mut acc = v.clone();
                 for name in names {
                     let hit = self.eq(cx, key, &V::C(name.clone()))?;
@@ -10717,7 +10797,27 @@ impl<'a> Gen<'a> {
         } else {
             v
         };
-        let g = graph(&v).ok_or_else(|| format!("EXCEPT on a non-function {v:?}"))?;
+        let Some(g) = graph(&v) else {
+            // a value that is no function, such as an integer the path reaches in one of the
+            // values a variable may hold, is TLC's error wherever the EXCEPT is reached
+            if matches!(v, V::C(_) | V::I(_) | V::B(_)) {
+                self.check(cx, "false".into(), Kind::Error);
+                return Ok(v);
+            }
+            return Err(format!("EXCEPT on a non-function {v:?}"));
+        };
+        // TLC looks a record up by strings alone, a tuple by integers alone, and a key of
+        // another function by comparing it with the domain's keys
+        match &v {
+            V::Rec(_) | V::C(CV::Rec(_)) => self.key_stops(cx, key, |t| t != Top::Str)?,
+            V::Tup(_) | V::C(CV::Tup(_)) => self.key_stops(cx, key, |t| t != Top::Int)?,
+            _ => {
+                let ds: Vec<Top> = g.iter().map(|(d, _)| top_cv(d)).collect();
+                self.key_stops(cx, key, |t| {
+                    ds.iter().any(|&d| clash(t, d) == Some(Clash::Error))
+                })?
+            }
+        }
         let mut out = Vec::new();
         for (d, old) in g {
             let hit = self.eq(cx, key, &V::C(d.clone()))?;
@@ -10734,6 +10834,31 @@ impl<'a> Gen<'a> {
             out.push((d, new));
         }
         Ok(regraph(&v, out))
+    }
+
+    /// Raises TLC's error where the EXCEPT key `key` is of a kind `stops` says TLC cannot
+    /// look up, as a record takes strings alone and a tuple integers alone
+    fn key_stops(&self, cx: &mut Cx, key: &V, stops: impl Fn(Top) -> bool) -> R<()> {
+        if let Some(t) = top(key) {
+            if stops(t) {
+                self.check(cx, "false".into(), Kind::Error);
+            }
+            return Ok(());
+        }
+        // a key of several kinds stops TLC where it is one of those
+        let Some(ps) = possible(self, key) else {
+            return Ok(());
+        };
+        let mut hit = V::C(CV::Bool(false));
+        for p in ps.into_iter().filter(|p| stops(top_cv(p))) {
+            let h = self.eq(cx, key, &V::C(p))?;
+            hit = self.or(cx, hit, h)?;
+        }
+        let ok = self.not(cx, hit)?;
+        if !matches!(ok, V::C(CV::Bool(true))) {
+            self.check(cx, bv(&ok)?, Kind::Error);
+        }
+        Ok(())
     }
 
     // ---- the evaluator ------------------------------------------------------------
@@ -10810,8 +10935,16 @@ impl<'a> Gen<'a> {
             ("DOMAIN", v) => match &v {
                 V::Map { keys, dom, .. } => V::Set(keys.clone(), dom.clone()),
                 V::RtFun(dom, _) => (**dom).clone(),
-                // a variant record's field set, one of its universe's
-                V::Var(u, c, _) => V::E(u.clone(), c.clone()),
+                // a variant record's field set, one of its universe's; an untyped model value
+                // it may be instead is TLC's error
+                V::Var(u, c, _) => {
+                    if let Some(rec) = self.is_record(cx, &v)
+                        && !matches!(rec, C(CV::Bool(true)))
+                    {
+                        self.check(cx, bv(&rec)?, Kind::Error);
+                    }
+                    V::E(u.clone(), c.clone())
+                }
                 V::Seq(t, c) => {
                     let len = self.seq_len(cx, t, c);
                     self.runtime_range(cx, &C(CV::Int(1)), &len)?
@@ -10819,19 +10952,6 @@ impl<'a> Gen<'a> {
                 V::E(..) => self
                     .enum_domain(cx, &v)?
                     .ok_or("DOMAIN of a non-function")?,
-                // an untyped model value a variant record may be instead is TLC's error, and
-                // a record has its field set's names
-                V::Var(..) => match self.is_record(cx, &v) {
-                    Some(rec) if !matches!(rec, C(CV::Bool(true))) => {
-                        let cs = bv(&rec)?;
-                        self.check(cx, cs.clone(), Kind::Error);
-                        Self::under(cx, &cs, true, |cx| self.enum_domain(cx, &v))?
-                            .ok_or("DOMAIN of a non-function")?
-                    }
-                    _ => self
-                        .enum_domain(cx, &v)?
-                        .ok_or("DOMAIN of a non-function")?,
-                },
                 _ => C(CV::set(
                     graph(&v)
                         .ok_or("DOMAIN of a non-function")?

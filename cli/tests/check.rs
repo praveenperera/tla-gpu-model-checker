@@ -10047,14 +10047,15 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
 }
 
 /// A variable that is NULL or one of many records, typed as a variant record, compared with
-/// functions, tuples and sets of functions, joined with other model values and field sets,
+/// functions, tuples from either side and sets of functions, joined with other model values and field sets,
 /// chosen by IF against model values and tuples, given to DOMAIN, an EXCEPT with a runtime
 /// key and the arena, or stored in a function variable; records whose field is an integer or
 /// a boolean by turns; an EXCEPT on a value that is a tuple or a record, or records of other
-/// fields, by turns, whose index writes a register; and folds over a runtime set that write
-/// TLC's registers, skip their recursive call, never reach their base, compare values of
-/// different kinds or call an operator the config replaces, each against TLC 2026.11.28's
-/// verdict and counts
+/// fields, by turns, whose index writes a register, whose key is no string, or whose
+/// replacement or path fails on a member never held there; and folds over a runtime set
+/// that write TLC's registers, skip their recursive call, never reach their base, compare
+/// values of different kinds, at the top or inside records, or call an operator the config
+/// replaces, each against TLC 2026.11.28's verdict and counts
 #[test]
 fn variant_records_and_set_folds_match_tlc() {
     let check = |spec: &str| {
@@ -10083,6 +10084,10 @@ fn variant_records_and_set_folds_match_tlc() {
         ("VarInternEq", (132, 198, 2)),
         ("EnumExceptDomain", (3, 7, 2)),
         ("FoldOverrideLazy", (2, 4, 1)),
+        ("VarRecordTuple", (66, 4291, 2)),
+        ("VarInternDomain", (132, 198, 2)),
+        ("ExceptGuardedReplacement", (3, 7, 2)),
+        ("ExceptNestedFailed", (3, 7, 2)),
     ] {
         let v = check(spec);
         assert_eq!(v["result"], "ok", "{spec}: {v}");
@@ -10103,8 +10108,14 @@ fn variant_records_and_set_folds_match_tlc() {
         assert_eq!(v["result"], "violation", "{spec}: {v}");
         assert_eq!(v["violation"]["property"], "Inv", "{spec}: {v}");
     }
-    // DOMAIN of NULL, and comparing `TRUE` with `{}` in a fold, are TLC's errors
-    for spec in ["VarNullDomain", "FoldMixedSet"] {
+    // DOMAIN of NULL, comparing `TRUE` or a record of `TRUE` with `{}` in a fold, and an
+    // EXCEPT on a record at an integer key are TLC's errors
+    for spec in [
+        "VarNullDomain",
+        "FoldMixedSet",
+        "FoldMixedNested",
+        "ExceptMixedKey",
+    ] {
         let v = check(spec);
         assert_eq!(v["result"], "error", "{spec}: {v}");
         assert_eq!(v["error"]["kind"], "evaluation", "{spec}: {v}");

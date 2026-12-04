@@ -946,8 +946,34 @@ impl<'a> Gen<'a> {
 
     /// The domain of a value held as one of a set of constant functions, such as a variable
     /// typed by a small TypeOK set of functions on different domains: a set over every key
-    /// they have. None when a member is no function
+    /// they have. A member that is no function, such as a model value standing for none, is
+    /// TLC's error where it is the one held. None when no member is a function
     pub(super) fn enum_domain(&self, cx: &mut Cx, v: &V) -> R<Option<V>> {
+        if let V::E(u, c) = v
+            && u.list.iter().any(|x| x.graph().is_none())
+        {
+            let funs: Vec<String> = (0..u.list.len())
+                .filter(|&i| u.list[i].graph().is_some())
+                .map(|i| i.to_string())
+                .collect();
+            if funs.is_empty() {
+                return Ok(None);
+            }
+            let held = self.t(cx, "bool", format!("matches!({c}, {})", funs.join(" | ")));
+            self.check(cx, held.clone(), Kind::Error);
+            let keys = u
+                .list
+                .iter()
+                .filter_map(CV::graph)
+                .flatten()
+                .map(|(k, _)| k);
+            let keys = union(keys.collect(), vec![]);
+            return Self::under(cx, &held, true, |cx| {
+                Ok(self
+                    .as_map(cx, v, &keys)?
+                    .map(|(dom, _)| V::Set(keys.clone(), dom)))
+            });
+        }
         let Some(keys) = self.keys_of(v) else {
             return Ok(None);
         };

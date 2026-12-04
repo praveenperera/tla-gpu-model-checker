@@ -108,9 +108,10 @@ impl<'a> Gen<'a> {
         if members.len() > MAX_FOLD_MEMBERS {
             return Ok(None);
         }
-        // TLC compares the set with {} at each call, which stops on a set holding values it
-        // cannot order, such as an integer and a Boolean; the recursion meets that error
-        let mut kinds = HashSet::new();
+        // TLC sorts the set to compare it with {} at each call, which stops on a set holding
+        // values it cannot order, such as an integer and a Boolean, or records whose fields
+        // are; the recursion meets that error
+        let mut all = BTreeSet::new();
         for (e2, _, _) in &members {
             let Some(Bind::Val(x)) = lookup(e2, &fold.bound.names[0]) else {
                 unreachable!()
@@ -118,9 +119,9 @@ impl<'a> Gen<'a> {
             let Some(ps) = possible(self, x) else {
                 return Ok(None);
             };
-            kinds.extend(ps.iter().filter_map(cv_kind));
+            all.extend(ps);
         }
-        if kinds.len() > 1 {
+        if sort_stops(&all.into_iter().collect::<Vec<_>>(), &self.order) {
             return Ok(None);
         }
         // the base is reached on every set, at the end of the chain of calls

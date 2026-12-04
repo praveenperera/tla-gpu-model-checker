@@ -5825,6 +5825,72 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/FoldMixedNested.tla",
+      "models": [
+        {
+          "path": "specs/regress/FoldMixedNested.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarRecordTuple.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarRecordTuple.cfg",
+          "result": "success",
+          "distinctStates": 66,
+          "totalStates": 4291,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ExceptMixedKey.tla",
+      "models": [
+        {
+          "path": "specs/regress/ExceptMixedKey.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ExceptGuardedReplacement.tla",
+      "models": [
+        {
+          "path": "specs/regress/ExceptGuardedReplacement.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 7,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ExceptNestedFailed.tla",
+      "models": [
+        {
+          "path": "specs/regress/ExceptNestedFailed.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 7,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarInternDomain.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarInternDomain.cfg",
+          "result": "success",
+          "distinctStates": 132,
+          "totalStates": 198,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }
