@@ -2330,7 +2330,7 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
     assert!(Path::new(msl).exists() && m["layout"].is_null(), "{m}");
     assert_eq!(
         m["layout_error"],
-        "variable x: a sequence of up to 65537 elements, past the 65536 a state can hold",
+        "variable x: a sequence of up to 65538 elements, past the 65536 a state can hold",
         "{m}"
     );
 

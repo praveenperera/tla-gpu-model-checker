@@ -1959,7 +1959,9 @@ impl<'a> Gen<'a> {
                 // does below, so a successor that grows past it is encoded and reported as
                 // violating it rather than stopping the run as an overflow. Where that room
                 // alone would push the sequence past what the encoding holds, the bound itself
-                // is the cap, and such a successor stops the run as an overflow
+                // is the cap, and such a successor stops the run as an overflow. A sequence the
+                // invariant keeps empty gets no room either: room would type elements no state
+                // holds, which a SYMMETRY must then map (specs/regress/SymEmptySeq.tla)
                 let wide = |n: usize| {
                     elem.width().is_ok_and(|w| {
                         u64::from(ty::clog2(n as u128 + 1)) + n as u64 * u64::from(w)
@@ -1967,7 +1969,7 @@ impl<'a> Gen<'a> {
                     })
                 };
                 let h = h as usize;
-                let room = if from_constraint || wide(h + 1) {
+                let room = if from_constraint || h == 0 || wide(h + 1) {
                     h
                 } else {
                     h + 1
