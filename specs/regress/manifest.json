@@ -4338,6 +4338,143 @@
           "result": "safety failure: Inv"
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternSetOfSets.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternSetOfSets.cfg",
+          "result": "success",
+          "distinctStates": 482,
+          "totalStates": 1366,
+          "stateDepth": 4
+        },
+        {
+          "path": "specs/regress/InternSetOfSetsTrace.cfg",
+          "result": "safety failure: Small"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternShapes.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternShapes.cfg",
+          "result": "success",
+          "distinctStates": 107,
+          "totalStates": 152,
+          "stateDepth": 9
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternSym.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternSym.cfg",
+          "result": "success",
+          "distinctStates": 31,
+          "totalStates": 86,
+          "stateDepth": 3
+        },
+        {
+          "path": "specs/regress/InternSymTrace.cfg",
+          "result": "safety failure: Small"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/EmptyFunApply.tla",
+      "models": [
+        {
+          "path": "specs/regress/EmptyFunApply.cfg",
+          "result": "success",
+          "distinctStates": 6,
+          "totalStates": 14,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/TupleToSeq.tla",
+      "models": [
+        {
+          "path": "specs/regress/TupleToSeq.cfg",
+          "result": "success",
+          "distinctStates": 8,
+          "totalStates": 13,
+          "stateDepth": 4
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/KeyTyped.tla",
+      "models": [
+        {
+          "path": "specs/regress/KeyTyped.cfg",
+          "result": "safety failure: TypeOK"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SetMapCard.tla",
+      "models": [
+        {
+          "path": "specs/regress/SetMapCard.cfg",
+          "result": "success",
+          "distinctStates": 208,
+          "totalStates": 3329,
+          "stateDepth": 3
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecAgeBound.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecAgeBound.cfg",
+          "result": "success",
+          "distinctStates": 256,
+          "totalStates": 769,
+          "stateDepth": 12
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/KeySubset.tla",
+      "models": [
+        {
+          "path": "specs/regress/KeySubset.cfg",
+          "result": "success",
+          "distinctStates": 60,
+          "totalStates": 301,
+          "stateDepth": 5
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternTemps.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternTemps.cfg",
+          "result": "success",
+          "distinctStates": 121,
+          "totalStates": 121,
+          "stateDepth": 5
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/RecShapeWiden.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecShapeWiden.cfg",
+          "result": "success",
+          "distinctStates": 19,
+          "totalStates": 19,
+          "stateDepth": 5
+        }
+      ]
     }
   ]
 }

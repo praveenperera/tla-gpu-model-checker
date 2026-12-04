@@ -758,6 +758,9 @@ impl<'a> Gen<'a> {
             V::Map { .. } => {
                 return Err("printing a function whose domain varies is not supported".into());
             }
+            V::H(_) => {
+                return Err("printing a value held in the interned arena is not supported".into());
+            }
             V::Var(u, c, fields) => {
                 for (j, shape) in u.list.iter().enumerate() {
                     let g = self.both(cx, on, &format!("{c} == {j}u64"));
