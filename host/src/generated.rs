@@ -604,6 +604,9 @@ pub(crate) fn traced<P: Spec>(
         Err(e) if e.is::<Stopped>() => e,
         other => return other,
     };
+    // the search has stopped, and what follows only explains how: no progress report shows it
+    // running while its states are explored again
+    crate::progress::pause();
     let mut stop = e.downcast::<Stopped>()?;
     if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause {
         stop.initial = fails_initially::<P>(threads, code);
