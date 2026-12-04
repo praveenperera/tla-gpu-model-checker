@@ -4,7 +4,9 @@
 //! for one set of inputs, `digests/` the SHA-256 of the generator executable the input keys
 //! cover, and `targets/<hash>/` the cargo build directory every runner built from runtime
 //! `<hash>` shares, where the host library compiles once and a new model recompiles only the
-//! runner binary
+//! runner binary. `ptx/` and `cuda/` hold compiled GPU kernels, `target-oxide/` cuda-oxide's
+//! build directory, `nvrtc/` the NVRTC `warpspec install-nvrtc` downloads, `spill/` a search's
+//! spilled states and `tmp/` scratch space. [`Area`] sorts these for `warpspec cache`
 
 use std::fs::File;
 use std::path::{Path, PathBuf};
@@ -23,8 +25,17 @@ pub struct Cache {
 
 impl Cache {
     /// `--cache-dir`, else `$WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec` or the platform's
-    /// default (`default_root`)
+    /// default (`default_root`), created when missing
     pub fn locate(flag: Option<&Path>) -> Result<Self> {
+        let root = Self::resolve(flag)?;
+        std::fs::create_dir_all(&root)
+            .wrap_err_with(|| format!("create cache directory {}", root.display()))?;
+        Ok(Self { root })
+    }
+
+    /// The absolute cache root `locate` uses, without creating it, for the commands that only
+    /// inspect or empty the cache
+    pub fn resolve(flag: Option<&Path>) -> Result<PathBuf> {
         let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
         let root = match flag {
             Some(dir) => dir.to_path_buf(),
@@ -36,22 +47,40 @@ impl Cache {
                 },
             },
         };
-        std::fs::create_dir_all(&root)
-            .wrap_err_with(|| format!("create cache directory {}", root.display()))?;
-        let root = std::path::absolute(&root)?;
-        Ok(Self { root })
+        std::path::absolute(&root)
+            .wrap_err_with(|| format!("resolve cache directory {}", root.display()))
     }
 
     pub fn runtime_dir(&self, hash: &str) -> PathBuf {
-        self.root.join("runtime").join(hash)
+        self.root.join(RUNTIME).join(hash)
     }
 
     pub fn bundled_dir(&self, hash: &str) -> PathBuf {
-        self.root.join("bundled").join(hash)
+        self.root.join(BUNDLED).join(hash)
     }
 
     pub fn model_dir(&self, key: &str) -> PathBuf {
-        self.root.join("models").join(key)
+        self.root.join(MODELS).join(key)
+    }
+
+    /// Kernels warpspec-ptx wrote, by model
+    pub fn ptx_dir(&self) -> PathBuf {
+        self.root.join(PTX)
+    }
+
+    /// Kernels NVRTC compiled, by model
+    pub fn cuda_dir(&self) -> PathBuf {
+        self.root.join(CUDA)
+    }
+
+    /// Where a search spills states it cannot hold in memory
+    pub fn spill_dir(&self) -> PathBuf {
+        self.root.join(SPILL)
+    }
+
+    /// cuda-oxide's cargo target directory for `arch`
+    pub fn oxide_target_dir(&self, arch: &str) -> PathBuf {
+        self.root.join(OXIDE_TARGETS).join(arch)
     }
 
     /// The generation recorded for the generator inputs `key` (`generator::input_key`)
@@ -73,7 +102,7 @@ impl Cache {
     }
 
     fn inputs_file(&self, key: &str) -> PathBuf {
-        self.root.join("inputs").join(format!("{key}.json"))
+        self.root.join(INPUTS).join(format!("{key}.json"))
     }
 
     /// Lowercase hex SHA-256 of the executable at `path` before the program runs: remembered
@@ -124,13 +153,13 @@ impl Cache {
     }
 
     fn digest_memo(&self, id: &str) -> PathBuf {
-        self.root.join("digests").join(&id[..32])
+        self.root.join(DIGESTS).join(&id[..32])
     }
 
     /// The cargo target directory the runners built from runtime `hash` share. Another
     /// warpspec's runtime gets its own, so it never builds over this one's host library
     pub fn target_dir(&self, hash: &str) -> PathBuf {
-        self.root.join("targets").join(hash)
+        self.root.join(TARGETS).join(hash)
     }
 
     /// A fresh directory under `tmp/` for one invocation's scratch files, removed when the
@@ -141,7 +170,7 @@ impl Cache {
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = self.root.join("tmp").join(format!(
+        let dir = self.root.join(TMP).join(format!(
             "{tag}-{}-{nanos}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
@@ -155,7 +184,9 @@ impl Cache {
     pub fn runtime_lock(&self, hash: &str) -> Result<File> {
         std::fs::create_dir_all(&self.root)
             .wrap_err_with(|| format!("create {}", self.root.display()))?;
-        let path = self.root.join(format!("runtime-{hash}.lock"));
+        let path = self
+            .root
+            .join(format!("{RUNTIME_LOCK_PREFIX}{hash}{LOCK_SUFFIX}"));
         let file = File::options()
             .create(true)
             .truncate(false)
@@ -170,7 +201,7 @@ impl Cache {
     /// Holds the build lock until dropped. Runner builds share `targets/<hash>/`, and each copies
     /// the binary cargo writes at one fixed path out of it, so they take turns
     pub fn build_lock(&self, on_wait: impl FnOnce()) -> Result<File> {
-        let path = self.root.join("build.lock");
+        let path = self.root.join(BUILD_LOCK);
         let file = File::options()
             .create(true)
             .truncate(false)
@@ -188,6 +219,112 @@ impl Cache {
             }
         }
         Ok(file)
+    }
+}
+
+pub const MODELS: &str = "models";
+pub const INPUTS: &str = "inputs";
+pub const TARGETS: &str = "targets";
+pub const OXIDE_TARGETS: &str = "target-oxide";
+/// The cargo target directory every runner shared before `targets/<hash>/`
+pub const LEGACY_TARGET: &str = "target";
+pub const RUNTIME: &str = "runtime";
+pub const BUNDLED: &str = "bundled";
+pub const PTX: &str = "ptx";
+pub const CUDA: &str = "cuda";
+pub const NVRTC: &str = "nvrtc";
+pub const TMP: &str = "tmp";
+pub const SPILL: &str = "spill";
+pub const DIGESTS: &str = "digests";
+pub const BUILD_LOCK: &str = "build.lock";
+const RUNTIME_LOCK_PREFIX: &str = "runtime-";
+/// The runtime locks, `runtime-<hash>.lock`, as reports name them together
+pub const RUNTIME_LOCKS: &str = "runtime-*.lock";
+const LOCK_SUFFIX: &str = ".lock";
+
+/// Every top-level directory or file the cache writes, by the area it belongs to
+const LAYOUT: &[(&str, Area)] = &[
+    (MODELS, Area::Models),
+    (INPUTS, Area::Models),
+    (TARGETS, Area::Build),
+    (OXIDE_TARGETS, Area::Build),
+    (LEGACY_TARGET, Area::Build),
+    (RUNTIME, Area::Runtime),
+    (BUNDLED, Area::Runtime),
+    (PTX, Area::Kernels),
+    (CUDA, Area::Kernels),
+    (NVRTC, Area::Nvrtc),
+    (TMP, Area::Scratch),
+    (SPILL, Area::Scratch),
+    (DIGESTS, Area::Scratch),
+    (BUILD_LOCK, Area::Locks),
+];
+
+/// What a top-level entry of the cache holds
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Area {
+    /// Generated models with their compiled runners and lowerings, and the generator
+    /// records that point at them
+    Models,
+    /// Cargo build directories for rustc-built runners and cuda-oxide kernels
+    Build,
+    /// The embedded host sources and the generator's bundled modules
+    Runtime,
+    /// GPU kernels compiled as PTX or with NVRTC
+    Kernels,
+    /// NVRTC downloaded from NVIDIA
+    Nvrtc,
+    /// Scratch space, spilled states and remembered executable digests
+    Scratch,
+    /// The lock files concurrent checks coordinate through
+    Locks,
+    /// Anything warpspec does not write
+    Other,
+}
+
+impl Area {
+    pub const ALL: [Self; 8] = [
+        Self::Models,
+        Self::Build,
+        Self::Runtime,
+        Self::Kernels,
+        Self::Nvrtc,
+        Self::Scratch,
+        Self::Locks,
+        Self::Other,
+    ];
+
+    /// The area of the top-level cache entry `name`
+    pub fn of(name: &str) -> Self {
+        if let Some((_, area)) = LAYOUT.iter().find(|(n, _)| *n == name) {
+            return *area;
+        }
+        if name.starts_with(RUNTIME_LOCK_PREFIX) && name.ends_with(LOCK_SUFFIX) {
+            return Self::Locks;
+        }
+        Self::Other
+    }
+
+    /// The top-level directories this area owns
+    pub fn dirs(self) -> impl Iterator<Item = &'static str> {
+        LAYOUT
+            .iter()
+            .filter(move |(n, a)| *a == self && *n != BUILD_LOCK)
+            .map(|(n, _)| *n)
+    }
+
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Models => "models",
+            Self::Build => "build",
+            Self::Runtime => "runtime",
+            Self::Kernels => "kernels",
+            Self::Nvrtc => "nvrtc",
+            Self::Scratch => "scratch",
+            Self::Locks => "locks",
+            Self::Other => "other",
+        }
     }
 }
 
