@@ -7314,6 +7314,66 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
         out
     }
 
+    /// A product of 64 two-element groups has order 2^64, past `usize`; the note gives it
+    /// exactly, and `canon` takes the 65 images factor by factor
+    #[test]
+    fn a_symmetry_past_usize_reports_its_order() {
+        std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(|| {
+                let pairs: Vec<(String, String)> =
+                    (1..=64).map(|i| (format!("a{i}"), format!("b{i}"))).collect();
+                let names: Vec<&str> = pairs
+                    .iter()
+                    .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+                    .collect();
+                let perms: Vec<String> = pairs
+                    .iter()
+                    .map(|(a, b)| format!("Permutations({{{a}, {b}}})"))
+                    .collect();
+                let spec = format!(
+                    "---- MODULE FactorOrder ----\nEXTENDS TLC\nCONSTANTS {}\nVARIABLE f\nS == {{{}}}\nInit == f = [v \\in S |-> FALSE]\nNext == \\E v \\in S : f' = [f EXCEPT ![v] = TRUE]\nPerms == {}\n====\n",
+                    names.join(", "),
+                    names.join(", "),
+                    perms.join(" \\cup ")
+                );
+                let consts: Vec<String> = names.iter().map(|n| format!("{n} = {n}")).collect();
+                let cfg = format!(
+                    "CONSTANTS {}\nINIT Init\nNEXT Next\nSYMMETRY Perms\n",
+                    consts.join("\n")
+                );
+                let dir = std::env::temp_dir().join("tla-gpu-gen-factor-order");
+                std::fs::create_dir_all(&dir).unwrap();
+                let (tla, cfg_path, out) = (
+                    dir.join("FactorOrder.tla"),
+                    dir.join("FactorOrder.cfg"),
+                    dir.join("model.rs"),
+                );
+                std::fs::write(&tla, spec).unwrap();
+                std::fs::write(&cfg_path, cfg).unwrap();
+                let args = Args::parse_from([
+                    "tla-gpu-gen",
+                    tla.to_str().unwrap(),
+                    cfg_path.to_str().unwrap(),
+                    out.to_str().unwrap(),
+                ]);
+                let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(model.sym_gens.len(), 64);
+                let note = report
+                    .notes
+                    .iter()
+                    .find(|n| n.starts_with("SYMMETRY"))
+                    .expect("a note");
+                assert!(
+                    note.contains("18446744073709551616 images, found factor by factor over 65 images"),
+                    "{note}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
     /// `canon` finds the least image factor by factor only for a product group whose factors'
     /// images are independent, and then exactly the whole group's (checked against the orbits
     /// enumerated in full); groups whose sets meet in a variable are walked whole

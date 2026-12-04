@@ -295,6 +295,62 @@ fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
+#[test]
+fn a_full_table_hands_a_step_property_to_the_liveness_pass() {
+    // the plain search checks [][A]_v PROPERTIES, but the liveness pass reports them and takes
+    // no --slots, so two slots for three states stop neither run as they would a safety check
+    let check = |cfg: &str| {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/StepSlots.tla",
+            cfg,
+            "--cpu",
+            "--slots",
+            "2",
+            "--json",
+        ]);
+        (out.status.code(), json(&out))
+    };
+    let (code, v) = check("cli/tests/specs/StepSlots.cfg");
+    assert_eq!(code, Some(13), "{v}");
+    assert_eq!(v["violation"]["property"], "StepOK", "{v}");
+    let xs: Vec<u64> = v["trace"]
+        .as_array()
+        .expect("a trace")
+        .iter()
+        .map(|s| s["vars"]["x"].as_u64().expect("x"))
+        .collect();
+    assert_eq!(xs, [0, 1, 2], "{v}");
+
+    let (code, v) = check("cli/tests/specs/StepSlotsFine.cfg");
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(v["stats"]["distinct"], 3, "{v}");
+}
+
+#[test]
+fn a_step_property_under_symmetry_keeps_the_liveness_pass() {
+    // the plain search checks the steps of the state each orbit keeps, which its workers race
+    // to insert, so only a model without a SYMMETRY has it check a [][A]_v PROPERTY; the
+    // liveness pass keeps the state a one-worker search meets first, as TLC does
+    let mode = |spec: &str, cfg: &str| {
+        let out = run(&["check", spec, cfg, "--cpu", "--threads", "4", "--json"]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{v}");
+        v["runner"]["mode"].as_str().expect("a mode").to_string()
+    };
+    assert_eq!(
+        mode(
+            "cli/tests/specs/StepSlots.tla",
+            "cli/tests/specs/StepSlotsFine.cfg"
+        ),
+        "cpu"
+    );
+    assert_eq!(
+        mode("specs/regress/SymFactor.tla", "specs/regress/SymFactor.cfg"),
+        "cpu-liveness"
+    );
+}
+
 #[cfg(unix)]
 #[test]
 fn a_level_that_already_failed_writes_no_spill_file() {

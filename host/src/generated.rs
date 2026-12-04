@@ -200,7 +200,8 @@ pub(crate) enum Props {
     /// The PROPERTIES are the liveness pass's, or there are none
     Off,
     /// Each initial state and each step Next generates, pruned or kept, is checked; the first
-    /// failure, or an error evaluating a conjunct, hands the run to the liveness pass
+    /// failure, an error evaluating a conjunct or a full table hands the run to the liveness
+    /// pass. Never under a SYMMETRY, whose kept states depend on the workers' order
     Checked,
 }
 
@@ -1862,8 +1863,11 @@ impl WithModel for CpuBfs<'_> {
             // PROPERTIES of initial-state and [][A]_v conjuncts alone need no state graph, so
             // the plain search checks them, and hands a failure to the liveness pass to report;
             // a model with runtime operators keeps to the pass, as running the spec again would
-            // print and set what it did a second time
-            if P::meta().live.steps_only() && args.liveness_engine == crate::fair::LiveEngine::Tarjan && P::meta().runtime.is_none() && compact.is_none() && !ck.active() {
+            // print and set what it did a second time. Under a SYMMETRY the steps checked are
+            // those of the state kept for each orbit, which the plain search's workers race to
+            // insert, where the pass keeps the first a one-worker search meets, so a PROPERTY
+            // that is not symmetric would hold or fail by the race
+            if P::meta().live.steps_only() && !P::meta().symmetry && args.liveness_engine == crate::fair::LiveEngine::Tarjan && P::meta().runtime.is_none() && compact.is_none() && !ck.active() {
                 props = Props::Checked;
             } else if compact.is_some() {
                 bail!("the liveness pass keeps its own state graph; --compact needs --skip-liveness");
@@ -1900,7 +1904,7 @@ impl WithModel for CpuBfs<'_> {
                     None => Sizing::Auto(auto.config()?),
                 };
                 let run = match cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>(), props) {
-                    Err(e) if e.is::<ToLiveness>() => cpu_live::<P>(args, threads, LEVEL_SLOTS).ok_or_else(|| eyre!("the model's build has no liveness pass to report its PROPERTY"))?,
+                    Err(e) if e.is::<ToLiveness>() => cpu_live::<P>(args, threads, level).ok_or_else(|| eyre!("the model's build has no liveness pass to report its PROPERTY"))?,
                     run => run,
                 };
                 traced::<P>(run, t, trace::PrunedChecks::Checked, threads)
@@ -2264,6 +2268,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
         }
 
+        // the liveness pass sizes its own graph, which --slots does not bound, so a full table
+        // hands the run to it rather than stop where the pass would not
+        if props == Props::Checked && part.err & ERR_TABLE_FULL != 0 {
+            return Err(Report::new(ToLiveness));
+        }
         // a level's errors stop the run once all of it has run, whichever worker found them
         check::<P>(part.err, part.inv)?;
         if seed {
