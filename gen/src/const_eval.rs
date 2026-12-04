@@ -108,6 +108,22 @@ pub struct Finished {
     pub config: Vec<(String, CV)>,
     /// `CounterExample`: `[state |-> {<<i, s>>}, action |-> {<<<<i, s>>, a, <<j, t>>>>}]`
     pub counter_example: CV,
+    /// The `_POSSIBLE` witness counts as TLC's `_Possible!_Counts` gives them, a record from
+    /// each predicate's name to its count; None when the cfg names no `_POSSIBLE`, and why
+    /// they are unknown when the run did not count them as TLC does
+    pub possible: Option<Result<CV, String>>,
+}
+
+impl Finished {
+    /// `_Possible!_Counts`: the witness counts, or the empty function when the cfg names no
+    /// `_POSSIBLE`, as TLC's Java gives them
+    fn possible_counts(&self) -> R<CV> {
+        match &self.possible {
+            None => Ok(CV::Tup(Vec::new())),
+            Some(Ok(c)) => Ok(c.clone()),
+            Some(Err(why)) => Err(format!("the _POSSIBLE counts in a POSTCONDITION: {why}")),
+        }
+    }
 }
 
 /// One evaluation that TLC performs once when its value is constant
@@ -1049,6 +1065,15 @@ impl Builtins {
             }
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
+            // the named registers of each of TLC's workers; warpspec counts as one worker, and
+            // the only named register it keeps is `_POSSIBLE`'s
+            "all:named" => match &run.possible {
+                None => Ok(CV::Tup(Vec::new())),
+                Some(_) => Ok(CV::fun(vec![(
+                    CV::Str(POSSIBLE_REGISTER.into()),
+                    CV::Tup(vec![run.possible_counts()?]),
+                )])),
+            },
             "stats" => match (&run.stats, &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
@@ -1075,6 +1100,10 @@ impl Builtins {
             ("TLCExt!CounterExample", []) if self.in_post() => match &*self.finished.borrow() {
                 Some(run) => Ok(run.counter_example.clone()),
                 None => Err("CounterExample in a POSTCONDITION evaluated with no finished run".into()),
+            },
+            ("_Possible!_Counts", []) if self.in_post() => match &*self.finished.borrow() {
+                Some(run) => run.possible_counts(),
+                None => Err("_Counts in a POSTCONDITION evaluated with no finished run".into()),
             },
             ("TLCExt!ToTrace", [ce]) => to_trace(ce),
             ("TLCExt!Trace", []) => match &*self.trace.borrow() {
@@ -2810,6 +2839,10 @@ fn java_split(line: &str, delim: &str) -> R<Vec<String>> {
 pub const PER_STATE: &str = "the generated model does not track it yet";
 
 /// The counters of a run `TLCGet` reads by name
+/// The named register TLC's `_Possible` module counts each `_POSSIBLE` predicate's
+/// witnesses in
+const POSSIBLE_REGISTER: &str = "s:_possible";
+
 const COUNTERS: &[&str] = &["distinct", "generated", "diameter", "queue", "duration"];
 
 /// TLCExt's `ToTrace(CE)`: the states of counterexample `CE`, a record whose `state` is a set

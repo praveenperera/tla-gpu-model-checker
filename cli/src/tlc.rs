@@ -40,6 +40,18 @@ const CODE_GENERAL: u16 = 1000;
 const CODE_NUMBER_TOO_BIG: u16 = 2265;
 /// TLC's code for a cfg it cannot read (`EC.CFG_ERROR_READING_FILE`)
 const CODE_CFG_UNREADABLE: u16 = 5001;
+/// TLC's code for a name the cfg gives that the spec does not define
+/// (`EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED`), whose text ends [`CFG_NOT_DEFINED`]
+const CODE_CFG_NOT_DEFINED: u16 = 2229;
+/// The end of the generator's text for [`CODE_CFG_NOT_DEFINED`], TLC's word for word but for
+/// its line break, which the generator's error report joins with a space
+const CFG_NOT_DEFINED: (&str, &str) = (
+    " specified in the configuration file is not defined in the specification.",
+    " specified in the configuration file\nis not defined in the specification.",
+);
+/// TLC's code for `Parsing or semantic analysis failed.` with what failed after it
+/// (`EC.TLC_PARSING_FAILED2`)
+const CODE_PARSING_FAILED_WITH: u16 = 2171;
 /// TLC's code for its warning that symmetry during liveness checking may miss violations,
 /// whose text is [`SYMMETRY_LIVENESS_WARNING`]
 const CODE_SYMMETRY_LIVENESS: u16 = 2279;
@@ -705,6 +717,7 @@ impl Invocation {
             diagnostics: runner::Diagnostics {
                 dump: self.dump.clone(),
                 coverage: self.coverage,
+                possible_log: None,
             },
             trace_output: self.trace_output.clone(),
             symmetry_liveness: Some(SymmetryRequest::tlc(
@@ -1243,6 +1256,18 @@ fn head_until_search(out: &mut Lines, report: &Report, inv: &Invocation, clock: 
     if let Verdict::Stopped(s) = verdict
         && s.kind == StopKind::Spec
     {
+        // TLC reports SANY rejecting the module it generates for the _POSSIBLE predicates in
+        // one message, with no detail
+        let possible = warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED;
+        if s.message.starts_with(possible) {
+            out.push(Msg::new(
+                CODE_PARSING_FAILED_WITH,
+                Class::Error,
+                format!("Parsing or semantic analysis failed.{possible}"),
+            ));
+            finish(out, clock);
+            return false;
+        }
         out.push(Msg::new(CODE_GENERAL, Class::Error, s.message.clone()));
         out.push(Msg::new(
             3002,
@@ -1385,11 +1410,18 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             }
         }
         Verdict::Stopped(s) => {
-            let mut text = s.message.clone();
+            let undefined = s
+                .message
+                .strip_suffix(CFG_NOT_DEFINED.0)
+                .filter(|_| s.kind == StopKind::Config);
+            let (code, mut text) = match undefined {
+                Some(head) => (CODE_CFG_NOT_DEFINED, format!("{head}{}", CFG_NOT_DEFINED.1)),
+                None => (CODE_GENERAL, s.message.clone()),
+            };
             if let Some(h) = &s.hint {
                 text.push_str(&format!("\nhint: {h}"));
             }
-            out.push(Msg::new(CODE_GENERAL, Class::Error, text));
+            out.push(Msg::new(code, Class::Error, text));
         }
         Verdict::Paused { checkpoint, .. } => out.push(Msg::new(
             CODE_GENERAL,
@@ -1556,9 +1588,9 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
     }
 }
 
-/// What the POSTCONDITIONs printed, then TLC's error for one that does not hold
-/// (`EC.TLC_POSTCONDITION_FALSE`, `EC.TLC_POSTCONDITION_EVALUATION_ERROR`) or warpspec's for
-/// one it could not evaluate
+/// What the `_POSSIBLE` checks and POSTCONDITIONs printed, then TLC's error for one that does
+/// not hold (`EC.TLC_POSSIBLE_UNWITNESSED`, `EC.TLC_POSTCONDITION_FALSE`,
+/// `EC.TLC_POSTCONDITION_EVALUATION_ERROR`) or warpspec's for one it could not evaluate
 fn postcondition(out: &mut Lines, draft: &crate::report::Draft) {
     let Some(p) = &draft.postcondition else {
         return;
@@ -1568,12 +1600,8 @@ fn postcondition(out: &mut Lines, draft: &crate::report::Draft) {
     }
     match p.failed() {
         Some(c) => {
-            let code = match c.holds {
-                crate::postcondition::Holds::False => 2404,
-                _ => 2405,
-            };
             if let Some(e) = c.tlc_error() {
-                out.push(Msg::new(code, Class::Error, e));
+                out.push(Msg::new(c.tlc_code(), Class::Error, e));
             }
         }
         None => {

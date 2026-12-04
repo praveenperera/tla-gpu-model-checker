@@ -202,8 +202,12 @@ impl Report {
                 json!({ "kind": "temporal", "property": property, "lasso": lasso }),
                 Value::Null,
             ),
-            Verdict::PostconditionFailed { postcondition, .. } => (
-                json!({ "kind": "postcondition", "property": postcondition }),
+            Verdict::PostconditionFailed {
+                kind,
+                postcondition,
+                ..
+            } => (
+                json!({ "kind": kind.name(), "property": postcondition }),
                 Value::Null,
             ),
             Verdict::Error(e) => {

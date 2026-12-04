@@ -272,9 +272,23 @@ pub fn run(mut opts: CheckOptions) -> Report {
     let cfg = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
         .ok()
         .map(|i| i.cfg);
-    let postconditions = cfg
+    let configured = cfg
         .as_deref()
-        .is_some_and(|c| !crate::postcondition::configured(c).is_empty());
+        .map(crate::postcondition::Configured::read)
+        .unwrap_or_default();
+    let postconditions = configured.any();
+    // TLC counts the _POSSIBLE predicates as its search meets each state and step, which the
+    // CPU's labeled search writes to a witness log here for the generator to count them over;
+    // the scratch space holds it until they are checked
+    let possible = match configured.possible.is_empty() {
+        true => None,
+        false => Cache::locate(opts.cache_dir.as_deref())
+            .and_then(|c| c.scratch("possible"))
+            .ok(),
+    };
+    if let Some(s) = &possible {
+        opts.diagnostics.possible_log = Some(s.path().join("witness.jsonl"));
+    }
     let hide_trace = opts.no_trace
         && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search));
     if hide_trace {
@@ -308,10 +322,12 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 deadlock: !opts.no_deadlock
                     && warpspec_syntax::cfg::parse_file(&check.cfg)
                         .is_ok_and(|c| c.check_deadlock()),
+                possible_log: opts.diagnostics.possible_log.as_deref(),
             };
             crate::postcondition::apply(&check, &settings, &mut draft, &mut verdict);
         }
     }
+    drop(possible);
     initial_invariant_error(&mut draft, &mut verdict);
     if hide_trace {
         draft.trace = None;
@@ -1243,13 +1259,14 @@ fn zero_rustc_stage(
     }
 }
 
-/// `--dump-dot`, `--dump-states` and `--coverage` with a flag their labeled breadth-first
-/// search cannot take;
-/// clap refuses these combinations, and a caller building CheckOptions may not
+/// `--dump-dot`, `--dump-states`, `--coverage` or a cfg's `_POSSIBLE` with a flag their
+/// labeled breadth-first search cannot take;
+/// clap refuses the flags' combinations, and a caller building CheckOptions may not
 fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
     if !opts.diagnostics.any() {
         return Ok(());
     }
+    let flags = opts.diagnostics.dump.is_some() || opts.diagnostics.coverage;
     let other = [
         (
             opts.continue_search,
@@ -1288,13 +1305,21 @@ fn diagnostics_conflict(opts: &CheckOptions) -> Result<(), Stop> {
             "their visited set grows as it needs, with no fixed table",
         ),
     ];
-    match other.into_iter().find(|o| o.0) {
-        Some((_, flag, why)) => Err(Stop::new(
+    match (other.into_iter().find(|o| o.0), flags) {
+        (Some((_, flag, why)), true) => Err(Stop::new(
             StopKind::Usage,
             format!("--dump-dot, --dump-states and --coverage do not combine with {flag}: {why}"),
         )
         .with_hint(format!("drop {flag}"))),
-        None => Ok(()),
+        // the labeled search counts the _POSSIBLE predicates where one-worker TLC evaluates them
+        (Some((_, flag, _)), false) => Err(Stop::new(
+            StopKind::Usage,
+            format!(
+                "the cfg's _POSSIBLE predicates are counted by the CPU's breadth-first search on its own, which does not combine with {flag}"
+            ),
+        )
+        .with_hint(format!("drop {flag}, or the cfg's _POSSIBLE section"))),
+        (None, _) => Ok(()),
     }
 }
 

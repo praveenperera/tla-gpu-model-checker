@@ -23,6 +23,7 @@ use serde_json::{Value, json};
 
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
+use crate::witness::WitnessLog;
 use crate::generated::{
     GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error, init_pruned_inv,
     summary,
@@ -52,12 +53,24 @@ pub struct DiagArgs {
     /// which the CLI adds from the generator's list of Next's actions
     #[arg(long)]
     pub coverage: bool,
+    /// Write the states and steps TLC evaluates the cfg's `_POSSIBLE` predicates on to PATH,
+    /// up to where one-worker TLC stops, as JSON lines the generator counts them over
+    #[arg(long, value_name = "PATH")]
+    pub possible_log: Option<PathBuf>,
 }
 
 impl DiagArgs {
     /// Whether the run needs this search
     pub fn any(&self) -> bool {
-        self.dump().is_some() || self.coverage
+        self.dump().is_some() || self.coverage || self.possible_log.is_some()
+    }
+
+    /// What asked for this search and why it cannot run a model, for a refusal
+    pub fn cannot_run(&self) -> &'static str {
+        match self.dump().is_some() || self.coverage {
+            true => "--dump-dot and --coverage do not run as TLC does",
+            false => "the search that counts the cfg's _POSSIBLE predicates does not run as TLC does",
+        }
     }
 
     /// The file a dump goes to and its format, when one is asked for
@@ -350,9 +363,11 @@ fn expand<P: Spec>(
     outs.into_iter().map(|(_, r)| r).collect()
 }
 
-/// The dump while it is still being written, and once it has stopped
+/// The dump and the witness log while they are still being written, and once they have
+/// stopped
 struct Dump {
     w: Option<DumpWriter>,
+    witness: Option<WitnessLog>,
     /// The search passed the point where one-worker TLC stops
     stopped: bool,
 }
@@ -369,6 +384,10 @@ enum Ended {
 impl Dump {
     fn live(&mut self) -> Option<&mut DumpWriter> {
         if self.stopped { None } else { self.w.as_mut() }
+    }
+
+    fn witness(&mut self) -> Option<&mut WitnessLog> {
+        if self.stopped { None } else { self.witness.as_mut() }
     }
 
     fn level(&mut self) -> Result<()> {
@@ -389,6 +408,10 @@ fn diagnostics(cov: Option<&Coverage>, dump: Dump) -> Result<Value> {
     if let Some(w) = dump.w {
         let (field, report) = w.finish()?;
         out[field] = report;
+    }
+
+    if let Some(w) = dump.witness {
+        w.finish()?;
     }
 
     Ok(out)
@@ -427,7 +450,13 @@ impl std::error::Error for Diagnosed {
 fn with_diag(e: Report, diag: Value) -> Report {
     match e.downcast::<Stopped>() {
         Ok(mut s) => {
-            let base = s.summary.take().unwrap_or_else(|| json!({}));
+            // a breadth-first stop has no summary, so the runner gives TLC's totals at the stop
+            // from the failing level's counts only when it has none; the diagnostics fill it,
+            // so those counts go in here
+            let base = s.summary.take().unwrap_or_else(|| match crate::progress::last_level() {
+                Some(at) => json!({ "stopped_bfs": at }),
+                None => json!({}),
+            });
             s.summary = Some(merged(base, &diag));
             Report::new(s)
         }
@@ -517,6 +546,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
             .dump()
             .map(|(path, format)| DumpWriter::create(path, format))
             .transpose()?,
+        witness: diag.possible_log.as_deref().map(WitnessLog::create).transpose()?,
         stopped: false,
     };
     let res = search::<P>(
@@ -586,6 +616,18 @@ fn search<P: Spec>(
         }
     }
 
+    // TLC evaluates the _POSSIBLE state predicates on each initial state as it computes it,
+    // and stops at the first that fails a check, whose place among them is not known here
+    if let Some(w) = dump.witness.as_mut() {
+        if dump.stopped || bound.levels == Some(0) {
+            w.inexact("an initial state fails a check, and which initial states TLC computed before it is not known")?;
+        } else {
+            for s in P::init() {
+                w.init::<P>(P::fingerprint(s), s)?;
+            }
+        }
+    }
+
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC
     tot.gen_all += P::meta().init_generated;
     tot.distinct = level.len() as u64;
@@ -634,6 +676,11 @@ fn search<P: Spec>(
                     // ranked as a kept one would be, and the dump after this state
                     err |= e.pruned_err;
                     inv = first_failure(inv, e.pruned_inv);
+                    if e.pruned_err != 0
+                        && let Some(w) = dump.witness()
+                    {
+                        w.inexact("a successor the CONSTRAINT prunes fails a check, and which of the other successors TLC generated before it is not known")?;
+                    }
                     if e.dead {
                         err |= ERR_DEADLOCK;
                         dump.stopped = true;
@@ -661,16 +708,21 @@ fn search<P: Spec>(
                         // first step that fails a [][A]_v conjunct
                         let stops = new && s.inv != 0;
                         let mut fails = false;
-                        if let Some(w) = dump.live() {
+                        if !dump.stopped && (dump.w.is_some() || dump.witness.is_some()) {
                             fails = action_stop && fails_action::<P>(from, &s.t, &mut bits);
                             let mult = if stops || fails {
                                 1
                             } else {
                                 s.before_failure
                             };
-                            w.edge(e.fp, s.fp, P::meta().slot_names[s.slot as usize], mult)?;
-                            if new {
-                                w.node::<P>(s.fp, &s.t)?;
+                            if let Some(w) = dump.live() {
+                                w.edge(e.fp, s.fp, P::meta().slot_names[s.slot as usize], mult)?;
+                                if new {
+                                    w.node::<P>(s.fp, &s.t)?;
+                                }
+                            }
+                            if let Some(w) = dump.witness() {
+                                w.step::<P>(e.fp, s.fp, &s.t, mult)?;
                             }
                         }
                         dump.stopped |= fails;
@@ -956,6 +1008,7 @@ mod tests {
         let mut cov = Coverage::new::<P>();
         let mut dump = Dump {
             w: Some(DumpWriter::create(&small, Format::Dot { labels: true, colorize: false }).unwrap()),
+            witness: None,
             stopped: false,
         };
         let Ended::Done(out) =

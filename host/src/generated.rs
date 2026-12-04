@@ -2003,7 +2003,7 @@ impl WithModel for CpuBfs<'_> {
             // the labeled search checks a level's successors once it is expanded and keeps no
             // level, so it would run TLC's runtime operators out of TLC's order
             if P::meta().runtime.is_some() {
-                bail!("{RUNTIME_OPERATORS}, which --dump-dot and --coverage do not run as TLC does; run without them");
+                bail!("{RUNTIME_OPERATORS}, which {}; run without them", diag.cannot_run());
             }
             return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
         }

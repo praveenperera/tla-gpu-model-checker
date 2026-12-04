@@ -232,6 +232,28 @@ fn every_kind_of_report_matches_the_schema() {
     assert_eq!(post_false["violation"]["kind"], "postcondition");
     assert_eq!(post_false["violation"]["property"], "Miscounted");
 
+    // a _POSSIBLE predicate never witnessed, after the ones that were
+    let unwitnessed = check(
+        &v,
+        &[
+            "cli/tests/specs/tlc/Possible.tla",
+            "cli/tests/specs/tlc/PossibleState.cfg",
+            "--cpu",
+        ],
+        10,
+        "violation",
+    );
+    assert_eq!(unwitnessed["violation"]["kind"], "possible");
+    assert_eq!(unwitnessed["violation"]["property"], "Never");
+    let checked = &unwitnessed["postcondition"]["checked"];
+    assert_eq!(checked[0]["kind"], "possible");
+    assert_eq!(checked[0]["outcome"], "true");
+    assert_eq!(checked[1]["outcome"], "false");
+    assert_eq!(
+        unwitnessed["postcondition"]["printed"][0],
+        "[AtOne |-> 1, Never |-> 0]"
+    );
+
     let eval = check(
         &v,
         &[

@@ -1,0 +1,93 @@
+//! The witness log `--possible-log` writes: what TLC evaluates the cfg's `_POSSIBLE`
+//! predicates on, as JSON lines, which the generator counts them over once the check is done
+//! (gen/src/possible.rs)
+//!
+//! TLC evaluates a state predicate on each copy of every initial state and every successor
+//! the CONSTRAINT keeps, and an action on each copy of every such step, up to where its search
+//! stops. The log gives each state's TLA+ text once, as `{"s": {var: text}}`, numbered from 0
+//! in the order the search meets it, each copy of an initial state as `{"i": n}`, each run of
+//! copies of a kept successor as `{"e": [from, to, copies]}`, and `{"inexact": why}` when the
+//! search stopped where it cannot say what TLC had evaluated
+
+use std::collections::HashMap;
+use std::fs::File;
+use std::io::{BufWriter, Write};
+use std::path::Path;
+
+use color_eyre::eyre::{Result, WrapErr};
+use serde_json::{Value, json};
+
+use crate::generated::Spec;
+
+pub struct WitnessLog {
+    out: BufWriter<File>,
+    /// Each state's number, by fingerprint
+    ids: HashMap<u64, u64>,
+    /// Set once the log says where TLC stopped is not known, after which it writes nothing
+    inexact: bool,
+}
+
+impl WitnessLog {
+    pub fn create(path: &Path) -> Result<Self> {
+        let file = File::create(path).wrap_err_with(|| format!("--possible-log {}", path.display()))?;
+        Ok(Self {
+            out: BufWriter::with_capacity(1 << 20, file),
+            ids: HashMap::new(),
+            inexact: false,
+        })
+    }
+
+    /// The number of state `s`, writing its text the first time
+    fn id<P: Spec>(&mut self, fp: u64, s: &P::St) -> Result<u64> {
+        if let Some(&n) = self.ids.get(&fp) {
+            return Ok(n);
+        }
+        let n = self.ids.len() as u64;
+        let (_, tla) = crate::trace::vars_json::<P>(s)?;
+        self.line(&json!({ "s": tla }))?;
+        self.ids.insert(fp, n);
+        Ok(n)
+    }
+
+    fn line(&mut self, v: &Value) -> Result<()> {
+        serde_json::to_writer(&mut self.out, v)?;
+        self.out.write_all(b"\n")?;
+        Ok(())
+    }
+
+    /// One copy of initial state `s`
+    pub fn init<P: Spec>(&mut self, fp: u64, s: &P::St) -> Result<()> {
+        if self.inexact {
+            return Ok(());
+        }
+        let n = self.id::<P>(fp, s)?;
+        self.line(&json!({ "i": n }))
+    }
+
+    /// `copies` copies of the step from the state `from` (met before) to successor `t`
+    pub fn step<P: Spec>(&mut self, from: u64, fp: u64, t: &P::St, copies: u32) -> Result<()> {
+        if self.inexact || copies == 0 {
+            return Ok(());
+        }
+        let a = *self
+            .ids
+            .get(&from)
+            .ok_or_else(|| color_eyre::eyre::eyre!("checker error: a step's state is not in the witness log"))?;
+        let b = self.id::<P>(fp, t)?;
+        self.line(&json!({ "e": [a, b, copies] }))
+    }
+
+    /// Says what TLC had evaluated when it stopped is not known, and why
+    pub fn inexact(&mut self, why: &str) -> Result<()> {
+        if !self.inexact {
+            self.inexact = true;
+            self.line(&json!({ "inexact": why }))?;
+        }
+        Ok(())
+    }
+
+    pub fn finish(mut self) -> Result<()> {
+        self.out.flush()?;
+        Ok(())
+    }
+}

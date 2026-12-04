@@ -24,6 +24,7 @@ mod layout;
 mod liveness;
 mod locate;
 mod pinst;
+mod possible;
 mod postcondition;
 mod rt;
 mod shadow;
@@ -1323,15 +1324,71 @@ fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
         ("ACTION_CONSTRAINT", &cfg.action_constraints[..]),
         ("SYMMETRY", cfg.symmetry.as_slice()),
         ("POSTCONDITION", &cfg.postconditions[..]),
+        ("_POSSIBLE", &cfg.possible[..]),
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
     match named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
-        Some((what, n)) => Err(config_error(format!(
-            "the {what} {n} named in the cfg is not defined in the spec"
-        ))),
+        Some((what, n)) => Err(undefined_in_cfg(what, n)),
         None => Ok(()),
     }
+}
+
+/// TLC's error for a name the cfg's section `section` gives that the spec does not define
+/// (`EC.TLC_CONFIG_SPECIFIED_NOT_DEFINED`), which names the section as TLC does
+fn undefined_in_cfg(section: &str, name: &str) -> color_eyre::Report {
+    let what = match section {
+        "SPECIFICATION" => "name",
+        "INIT" => "initial predicate",
+        "NEXT" => "next state action",
+        "PROPERTY" => "property",
+        "INVARIANT" => "invariant",
+        "CONSTRAINT" => "constraint",
+        "ACTION_CONSTRAINT" => "action constraint",
+        "SYMMETRY" => "symmetry function",
+        "POSTCONDITION" => "post condition",
+        "_POSSIBLE" => "possible",
+        other => other,
+    };
+    config_error(format!(
+        "The {what} {name} specified in the configuration file\nis not defined in the specification."
+    ))
+}
+
+/// Checks the cfg's `_POSSIBLE` predicates as TLC does while it builds the module that tracks
+/// them (`SpecProcessor.processConfigPossible`): each names an operator without parameters
+/// below temporal level, and none twice. A state-level one beside an ACTION_CONSTRAINT is
+/// refused, as TLC counts it on the successors the ACTION_CONSTRAINT prunes, which the
+/// search that counts them never sees
+fn check_possible(g: &Gen, cfg: &cfg::Base, levels: &HashMap<String, Level>) -> Result<()> {
+    for (i, n) in cfg.possible.iter().enumerate() {
+        // TLC generates one definition per name, which SANY rejects as a redefinition
+        if cfg.possible[..i].contains(n) {
+            return Err(Rejected::Spec(format!(
+                "{}: _POSSIBLE names {n} twice",
+                warpspec_syntax::cfg::POSSIBLE_ANALYSIS_FAILED
+            ))
+            .into());
+        }
+        let op = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
+        if g.defs.get(op).is_some_and(|d| !d.params.is_empty()) {
+            return Err(config_error(format!(
+                "TLC requires possible not to take any argument, but one was given: {n}"
+            )));
+        }
+        let level = levels.get(op).copied().unwrap_or(Level::State);
+        if level == Level::Temporal {
+            return Err(config_error(format!(
+                "The possible of {n} is equal to a temporal formula; only state- and action-level predicates are supported"
+            )));
+        }
+        if level < Level::Action && !cfg.action_constraints.is_empty() {
+            bail!(
+                "_POSSIBLE {n} is a state predicate beside an ACTION_CONSTRAINT: TLC counts it on the successors the ACTION_CONSTRAINT prunes, which warpspec's search does not see; remove the ACTION_CONSTRAINT or the _POSSIBLE entry"
+            );
+        }
+    }
+    Ok(())
 }
 
 /// The cfg's invariants and constraints as names, which `checked` hands out for one TLC
@@ -2652,6 +2709,7 @@ fn compile_staged(
         ));
     }
     check_cfg_names(&g, &cfg)?;
+    check_possible(&g, &cfg, &levels)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -2677,11 +2735,7 @@ fn compile_staged(
         g.rt.seed(i, &v);
     }
     let mut fair_src = Vec::new();
-    let undefined = |what: &str, n: &str| {
-        config_error(format!(
-            "the {what} {n} named in the cfg is not defined in the spec"
-        ))
-    };
+    let undefined = undefined_in_cfg;
     let (init_ast, next_ast): (&Ast, &Ast) = match (&cfg.spec, &cfg.init, &cfg.next) {
         (Some(s), _, _) => {
             if !g.defs.contains_key(s.as_str()) {

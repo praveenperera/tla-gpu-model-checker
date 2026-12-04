@@ -445,6 +445,108 @@ const CASES: &[Case] = &[
         ],
         10,
     ),
+    // _POSSIBLE: exit 10 for a predicate never witnessed when the search found nothing else,
+    // the violation's code after one, and TLC's cfg and SANY codes for a name it cannot track
+    case(
+        &[
+            "-config",
+            "PossibleWitnessed.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleState.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleMixed.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleNoSteps.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        11,
+    ),
+    case(
+        &[
+            "-deadlock",
+            "-config",
+            "PossibleNoSteps.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleConstraint.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleActionConstraint.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        10,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleViolated.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        12,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleUndefined.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleArgs.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleTemporal.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        151,
+    ),
+    case(
+        &[
+            "-config",
+            "PossibleDuplicate.cfg",
+            "cli/tests/specs/tlc/Possible",
+        ],
+        150,
+    ),
+    // a CONSTRAINT that keeps none of Init's states leaves the depth at 1, as TLC's
+    // TLCGet("diameter") in the POSTCONDITION says (issue #35)
+    case(&["cli/tests/specs/tlc/AllPruned"], 0),
     // the evaluation errors TLC gives codes apart: a false Assert in Next or in a [][A]_v
     // conjunct exits 14, an error computing an initial state 75, any other error in a [][A]_v
     // conjunct 255
@@ -694,6 +796,217 @@ fn tlc_and_check_exit_as_tlc_does() {
             }
         }
     });
+}
+
+/// The text between `Computing initial states...` and `Finished in`, without the line that
+/// ends Init, which carries the time
+fn verdict_text(text: &str) -> String {
+    let tail = text
+        .split_once("Computing initial states...\n")
+        .map_or(text, |(_, t)| t);
+    let tail = tail.rsplit_once("Finished in ").map_or(tail, |(t, _)| t);
+    tail.lines()
+        .filter(|l| !l.starts_with("Finished computing initial states"))
+        .map(|l| format!("{l}\n"))
+        .collect()
+}
+
+/// The cfg's `_POSSIBLE` predicates: the counts and the error TLC prints for the first never
+/// witnessed, after a deadlock or an invariant's counterexample too, as `java tlc2.TLC
+/// -workers 1` prints them on each cfg
+#[test]
+fn possible_reads_as_tlcs() {
+    let unwitnessed = |name: &str, at: &str| {
+        format!(
+            "Error: The _POSSIBLE predicate {name} at {at} of module Possible was never witnessed.\n\
+             Others may be unwitnessed too; only witnessed predicates appear with a\n\
+             non-zero count in the record printed above.\n\
+             See https://explain.tlapl.us/possible-conditions for additional details.\n"
+        )
+    };
+    let never = unwitnessed("Never", "line 14, col 10 to line 14, col 14");
+    let cases = [
+        (
+            &["-config", "PossibleMixed.cfg"][..],
+            10,
+            format!(
+                "[AtOne |-> 1, AtTwo |-> 1, Never |-> 0, Wrap |-> 1, Jump |-> 0]\n{never}\
+                 4 states generated, 3 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 3.\n"
+            ),
+        ),
+        // the CONSTRAINT prunes x = 2 before TLC evaluates AtTwo there
+        (
+            &["-config", "PossibleConstraint.cfg"][..],
+            10,
+            format!(
+                "[AtOne |-> 1, AtTwo |-> 0]\n{}\
+                 3 states generated, 2 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 2.\n",
+                unwitnessed("AtTwo", "line 13, col 10 to line 13, col 14")
+            ),
+        ),
+        // the ACTION_CONSTRAINT prunes the only step Wrap holds on
+        (
+            &["-config", "PossibleActionConstraint.cfg"][..],
+            10,
+            format!(
+                "[Wrap |-> 0]\n{}\
+                 4 states generated, 3 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 3.\n",
+                unwitnessed("Wrap", "line 17, col 9 to line 17, col 23")
+            ),
+        ),
+        // no step evaluates the action, so the record is empty
+        (
+            &["-deadlock", "-config", "PossibleNoSteps.cfg"][..],
+            10,
+            format!(
+                "<<>>\n{}\
+                 1 states generated, 1 distinct states found, 0 states left on queue.\n\
+                 The depth of the complete state graph search is 1.\n",
+                unwitnessed("Jump", "line 18, col 9 to line 18, col 18")
+            ),
+        ),
+        (
+            &["-config", "PossibleWitnessed.cfg"][..],
+            0,
+            "Model checking completed. No error has been found.\n\
+             4 states generated, 3 distinct states found, 0 states left on queue.\n\
+             The depth of the complete state graph search is 3.\n"
+                .to_string(),
+        ),
+    ];
+    for (args, exit, want) in cases {
+        let args = [
+            &["-workers", "1"][..],
+            args,
+            &["cli/tests/specs/tlc/Possible"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(exit), "{args:?}: {text}");
+        assert_eq!(verdict_text(&text), want, "{args:?}");
+    }
+
+    // after an invariant's counterexample, the counts so far
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "PossibleViolated.cfg",
+        "cli/tests/specs/tlc/Possible",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert!(
+        text.contains(&format!("x = 2\n\n[AtOne |-> 1, Never |-> 0]\n{never}")),
+        "{text}"
+    );
+
+    // the deadlock's trace, then the counts
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "PossibleNoSteps.cfg",
+        "cli/tests/specs/tlc/Possible",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(11), "{text}");
+    assert!(
+        text.contains("Error: Deadlock reached.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\n<<>>\nError: The _POSSIBLE predicate Jump"),
+        "{text}"
+    );
+}
+
+/// `-tool` frames the unwitnessed predicate, an undefined name and a name given twice under
+/// TLC's codes, with TLC's text
+#[test]
+fn tool_frames_possible_as_tlc_does() {
+    let run = |cfg: &str| {
+        let out = tlc(&[
+            "-tool",
+            "-workers",
+            "1",
+            "-config",
+            cfg,
+            "cli/tests/specs/tlc/Possible",
+        ]);
+        // the counts PrintT prints are outside any frame, as TLC's are
+        framed(&stdout(&out))
+    };
+    let mixed = run("PossibleMixed.cfg");
+    assert!(
+        mixed.iter().any(|(c, k, t)| *c == 2780
+            && *k == 1
+            && t.starts_with("The _POSSIBLE predicate Never at line 14, col 10")),
+        "{mixed:?}"
+    );
+    let undefined = run("PossibleUndefined.cfg");
+    assert!(
+        undefined.contains(&(
+            2229,
+            1,
+            "The possible Nope specified in the configuration file\nis not defined in the specification.".to_string()
+        )),
+        "{undefined:?}"
+    );
+    let twice = run("PossibleDuplicate.cfg");
+    assert!(
+        twice.contains(&(
+            2171,
+            1,
+            "Parsing or semantic analysis failed._POSSIBLE: semantic analysis of generated module failed".to_string()
+        )),
+        "{twice:?}"
+    );
+}
+
+/// What warpspec cannot count as TLC does it refuses: a search other than the CPU's
+/// breadth-first one, and a state predicate beside an ACTION_CONSTRAINT, which TLC counts on
+/// the successors the ACTION_CONSTRAINT prunes
+#[test]
+fn possible_refuses_what_it_cannot_count() {
+    for (args, why) in [
+        (
+            &["-simulate", "num=2", "-config", "PossibleMixed.cfg"][..],
+            "does not combine with --simulate",
+        ),
+        (
+            &["-continue", "-config", "PossibleMixed.cfg"][..],
+            "does not combine with --continue",
+        ),
+        (
+            &["-config", "PossibleStateAction.cfg"][..],
+            "is a state predicate beside an ACTION_CONSTRAINT",
+        ),
+    ] {
+        let args = [args, &["cli/tests/specs/tlc/Possible"]].concat();
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{args:?}: {text}");
+        assert!(text.contains(why), "{args:?}: {text}");
+    }
+}
+
+/// A CONSTRAINT that keeps none of Init's states still counts their level, as TLC does
+/// (issue #35): depth 1 in the totals, the JSON report and TLCGet("diameter")
+#[test]
+fn init_states_the_constraint_prunes_count_a_level() {
+    let out = tlc(&["-workers", "1", "cli/tests/specs/tlc/AllPruned"]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert_eq!(
+        verdict_text(&text),
+        "1\nModel checking completed. No error has been found.\n\
+         4 states generated, 0 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 1.\n"
+    );
+    let v = json(&check(&["cli/tests/specs/tlc/AllPruned"]));
+    assert_eq!(v["stats"]["depth"], 1, "{v}");
+    assert_eq!(v["stats"]["distinct"], 0, "{v}");
 }
 
 /// TLC's jar, when it is at hand

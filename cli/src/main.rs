@@ -890,6 +890,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
     let diagnostics = runner::Diagnostics {
         dump,
         coverage: args.coverage,
+        possible_log: None,
     };
     let dumps = [
         (trace_dump::TraceFormat::Json, args.dump_trace_json),

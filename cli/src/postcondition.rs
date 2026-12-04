@@ -14,11 +14,17 @@
 //! is refused rather than given a different number: the counts of a breadth-first search
 //! stopped by a violation (TLC's depend on its workers' timing), and the `behavior` and
 //! `actions` records of a simulation's `TLCGet("stats")`
+//!
+//! The cfg's `_POSSIBLE` predicates are checked here too, before the POSTCONDITIONs, as TLC
+//! checks them: the runner's labeled search writes what TLC evaluates them on, up to where
+//! one-worker TLC stops, to a witness log, and the generator counts each over it
+//! (gen/src/possible.rs). One that never held prints the counts and is TLC's error `The
+//! _POSSIBLE predicate P ... was never witnessed.`, exit 10 when the check found nothing else
 
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck};
-use crate::outcome::{Stats, Stop, StopKind, Verdict};
+use crate::outcome::{AfterKind, Stats, Stop, StopKind, Verdict};
 use crate::report::{Draft, Mode};
 
 /// What the report says about the POSTCONDITIONs
@@ -32,9 +38,10 @@ pub struct PostconditionReport {
     pub error: Option<String>,
 }
 
-/// One POSTCONDITION and what it came to
+/// One POSTCONDITION or `_POSSIBLE` predicate and what it came to
 #[derive(Clone, Debug, PartialEq)]
 pub struct Checked {
+    pub kind: AfterKind,
     pub name: String,
     /// Where its definition's right-hand side is, as TLC names it:
     /// `line a, col b to line c, col d of module M`
@@ -42,10 +49,11 @@ pub struct Checked {
     pub holds: Holds,
 }
 
-/// What one POSTCONDITION came to
+/// What one POSTCONDITION came to, or whether a `_POSSIBLE` predicate was witnessed
 #[derive(Clone, Debug, PartialEq)]
 pub enum Holds {
     True,
+    /// FALSE, or for a `_POSSIBLE` predicate, never witnessed
     False,
     /// TLC's evaluation fails too, with this message
     Failed(String),
@@ -55,15 +63,31 @@ pub enum Holds {
 
 impl Checked {
     /// TLC's error for a POSTCONDITION that does not hold (`EC.TLC_POSTCONDITION_FALSE` and
-    /// `EC.TLC_POSTCONDITION_EVALUATION_ERROR`), without its `Error: `
+    /// `EC.TLC_POSTCONDITION_EVALUATION_ERROR`) or a `_POSSIBLE` predicate never witnessed
+    /// (`EC.TLC_POSSIBLE_UNWITNESSED`), without its `Error: `
     pub fn tlc_error(&self) -> Option<String> {
         let (name, at) = (&self.name, &self.location);
-        match &self.holds {
-            Holds::True | Holds::Refused(_) => None,
-            Holds::False => Some(format!("Postcondition {name} at {at} is false.")),
-            Holds::Failed(m) => Some(format!(
+        match (&self.holds, self.kind) {
+            (Holds::True | Holds::Refused(_), _) => None,
+            (Holds::False, AfterKind::Possible) => Some(format!(
+                "The _POSSIBLE predicate {name} at {at} was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details."
+            )),
+            (Holds::False, AfterKind::Postcondition) => {
+                Some(format!("Postcondition {name} at {at} is false."))
+            }
+            (Holds::Failed(m), _) => Some(format!(
                 "Evaluating postcondition {name} at {at} failed.\n{m}"
             )),
+        }
+    }
+
+    /// TLC's message code for its error (`EC`): 2780 for a `_POSSIBLE` predicate never
+    /// witnessed, 2404 for a POSTCONDITION that is FALSE, 2405 for one that failed
+    pub fn tlc_code(&self) -> u16 {
+        match (&self.holds, self.kind) {
+            (Holds::False, AfterKind::Possible) => 2780,
+            (Holds::False, AfterKind::Postcondition) => 2404,
+            _ => 2405,
         }
     }
 }
@@ -79,8 +103,13 @@ impl PostconditionReport {
     /// Why the POSTCONDITIONs could not all be evaluated, when they could not
     pub fn refusal(&self) -> Option<String> {
         self.error.clone().or_else(|| {
-            self.checked.iter().find_map(|c| match &c.holds {
-                Holds::Refused(m) => Some(format!("POSTCONDITION {}: {m}", c.name)),
+            self.checked.iter().find_map(|c| match (&c.holds, c.kind) {
+                (Holds::Refused(m), AfterKind::Postcondition) => {
+                    Some(format!("POSTCONDITION {}: {m}", c.name))
+                }
+                (Holds::Refused(m), AfterKind::Possible) => {
+                    Some(format!("_POSSIBLE {}: {m}", c.name))
+                }
                 _ => None,
             })
         })
@@ -110,38 +139,55 @@ impl PostconditionReport {
                     Holds::Failed(m) => ("failed", Some(m)),
                     Holds::Refused(m) => ("refused", Some(m)),
                 };
-                json!({ "name": c.name, "location": c.location, "outcome": outcome, "message": message })
+                json!({ "kind": c.kind.name(), "name": c.name, "location": c.location, "outcome": outcome, "message": message })
             })
             .collect();
         json!({ "checked": checked, "printed": self.printed, "error": self.error })
     }
 }
 
-/// What `TLCGet("config")` says of the run, beside its mode and, for a simulation, its plan
-pub struct RunSettings {
+/// What `TLCGet("config")` says of the run, beside its mode and, for a simulation, its plan,
+/// and where the run wrote what the `_POSSIBLE` predicates are counted over
+pub struct RunSettings<'a> {
     /// The workers the check ran on, TLC's `-workers`
     pub workers: usize,
     /// Whether it checked deadlock: the cfg's CHECK_DEADLOCK, unless `--no-deadlock`
     pub deadlock: bool,
+    /// The witness log the runner wrote for the cfg's `_POSSIBLE` predicates, when it names
+    /// any (`tla-gpu-host --possible-log`)
+    pub possible_log: Option<&'a std::path::Path>,
 }
 
-/// The POSTCONDITIONs the cfg at `path` names, in order; a cfg that does not parse names
-/// none here, and the generator reports why
-pub fn configured(path: &std::path::Path) -> Vec<String> {
-    warpspec_syntax::cfg::parse_file(path)
-        .map(|c| {
-            c.postconditions
-                .iter()
-                .map(|n| n.as_str().to_string())
-                .collect()
-        })
-        .unwrap_or_default()
+/// What TLC checks once the check is done, as the cfg at `path` names it: its `_POSSIBLE`
+/// predicates and its POSTCONDITIONs, in order; a cfg that does not parse names none here,
+/// and the generator reports why
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Configured {
+    pub possible: Vec<String>,
+    pub postconditions: Vec<String>,
+}
+
+impl Configured {
+    pub fn read(path: &std::path::Path) -> Self {
+        let names =
+            |ns: &[warpspec_syntax::cfg::Name]| ns.iter().map(|n| n.as_str().to_string()).collect();
+        warpspec_syntax::cfg::parse_file(path)
+            .map(|c| Self {
+                possible: names(&c.possible),
+                postconditions: names(&c.postconditions),
+            })
+            .unwrap_or_default()
+    }
+
+    /// Whether anything is checked once the check is done
+    pub fn any(&self) -> bool {
+        !self.possible.is_empty() || !self.postconditions.is_empty()
+    }
 }
 
 /// Evaluates the POSTCONDITIONs over the finished check, when TLC would, putting what they
 /// came to into `draft` and, when the check found nothing else, `verdict`
 pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: &mut Verdict) {
-    let simulate = draft.mode == Mode::Simulate;
     let evaluated = match &*verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
@@ -149,9 +195,9 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
         | Verdict::PropertyViolated { .. }
         | Verdict::Deadlock
         | Verdict::Violations { .. } => true,
-        // the simulator checks them after each behavior's liveness; the breadth-first
-        // search returns before it
-        Verdict::LivenessViolated { .. } => simulate,
+        // the simulator checks them after each behavior's liveness, and the breadth-first
+        // search once its liveness check fails; TLC's depth-first one is not known to
+        Verdict::LivenessViolated { .. } => matches!(draft.mode, Mode::Simulate | Mode::Exhaustive),
         // the search did not finish, or TLC stopped before evaluating them
         Verdict::Error(_)
         | Verdict::Stopped(_)
@@ -173,13 +219,14 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
     if finished_clean {
         if let Some(c) = report.failed() {
             *verdict = Verdict::PostconditionFailed {
+                kind: c.kind,
                 postcondition: c.name.clone(),
                 message: c.tlc_error().unwrap_or_default(),
                 stats: verdict.stats().cloned(),
             };
         } else if let Some(r) = report.refusal() {
             *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, r).with_hint(
-                "the search itself found no error; remove the POSTCONDITION from the cfg to check the model without it",
+                "the search itself found no error; remove the POSTCONDITION or _POSSIBLE entry from the cfg to check the model without it",
             ));
         }
     }
@@ -187,7 +234,7 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
 }
 
 /// What the generator reads: `{"mode", "config", "counters", "stats", "missing",
-/// "counterexample"}`
+/// "counterexample", "possible_log"}`
 fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
     let (mode, counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
@@ -251,6 +298,7 @@ fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
         "stats": stats,
         "missing": missing,
         "counterexample": counter_example(draft, verdict),
+        "possible_log": run.possible_log.map(|p| p.display().to_string()),
     })
 }
 
@@ -351,6 +399,10 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
         .ok_or("POSTCONDITION: the generator's output has no results")?
         .iter()
         .map(|r| {
+            let kind = match r["kind"].as_str() {
+                Some("possible") => AfterKind::Possible,
+                _ => AfterKind::Postcondition,
+            };
             let holds = match r["outcome"].as_str() {
                 Some("true") => Holds::True,
                 Some("false") => Holds::False,
@@ -359,6 +411,7 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
                 o => return Err(format!("POSTCONDITION: unknown outcome {o:?}")),
             };
             Ok(Checked {
+                kind,
                 name: text(r, "name"),
                 location: text(r, "location"),
                 holds,

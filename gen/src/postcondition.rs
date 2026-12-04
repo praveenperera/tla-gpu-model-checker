@@ -36,7 +36,7 @@ use warpspec_syntax::lower::{Ast, Module};
 use crate::const_eval::{self, Finished, FrameKind};
 use crate::cv::{CV, EVAL_ERROR};
 use crate::stage::{self, Cx, V};
-use crate::{CfgValues, Front, alias, builtins_config, front, new_gen};
+use crate::{CfgValues, Front, alias, builtins_config, front, new_gen, possible};
 
 /// How one POSTCONDITION came out
 enum Outcome {
@@ -59,6 +59,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         cdot,
         order,
         tables,
+        levels,
         ..
     } = front(args)?;
     let g = new_gen(
@@ -76,6 +77,18 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");
+    let at = |modules: &[Module], op: &str| {
+        location(modules, op).map(|(m, r)| format!("{r} of module {m}"))
+    };
+    let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
+    // what TLC counted, when the cfg names a _POSSIBLE: over the run's witness log, unless
+    // the run kept none it could count as TLC does
+    let counts =
+        (!preds.is_empty()).then(|| match (&req["possible_log"], &req["possible_missing"]) {
+            (_, Value::String(why)) => Err(why.clone()),
+            (Value::String(log), _) => possible::count(&g, &preds, Path::new(log), &models),
+            _ => Err("the run kept no witness log".to_string()),
+        });
     g.builtins.set_finished(Finished {
         mode: req["mode"].as_str().unwrap_or("bfs").to_string(),
         counters: ints(&req["counters"])?.into_iter().collect(),
@@ -102,10 +115,35 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             })
             .collect::<Result<_>>()?,
         counter_example: counter_example(&modules, next, &req["counterexample"], &models)?,
+        possible: counts.as_ref().map(|c| {
+            c.as_ref()
+                .map(|c| possible::record(&preds, c))
+                .map_err(Clone::clone)
+        }),
     });
 
     let mut results = Vec::new();
-    for name in &cfg.postconditions {
+    // the record of counts `_CheckName` prints before an unwitnessed predicate's error
+    let mut printed_counts = None;
+    // TLC checks the _POSSIBLE predicates before the cfg's POSTCONDITIONs, and stops at the
+    // first that fails
+    let mut stopped = false;
+    for (i, p) in preds.iter().enumerate() {
+        let (outcome, message) = match counts.as_ref().expect("counted when there are predicates") {
+            Err(why) => ("refused", Some(why.clone())),
+            Ok(c) if c[i].is_none_or(|n| n == 0) => {
+                printed_counts = Some(possible::printed(&preds, c, |n| g.order.rank(n)));
+                ("false", None)
+            }
+            Ok(_) => ("true", None),
+        };
+        results.push(json!({"kind": "possible", "name": p.name, "location": p.location, "outcome": outcome, "message": message}));
+        if outcome != "true" {
+            stopped = true;
+            break;
+        }
+    }
+    for name in cfg.postconditions.iter().filter(|_| !stopped) {
         let op = substituted(&g.subst, name)?;
         let at = match location(&modules, op) {
             Some((m, r)) => format!("{r} of module {m}"),
@@ -123,16 +161,17 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             Outcome::Error(m) => ("error", Some(m.as_str())),
             Outcome::Refused(m) => ("refused", Some(m.as_str())),
         };
-        results.push(json!({"name": name, "location": at, "outcome": kind, "message": message}));
+        results.push(json!({"kind": "postcondition", "name": name, "location": at, "outcome": kind, "message": message}));
         if !matches!(outcome, Outcome::True) {
             break;
         }
     }
 
-    let io = g.builtins.take_io();
+    let mut io = g.builtins.take_io();
     if !args.no_effects {
         io.apply().map_err(|m| eyre!(m))?;
     }
+    io.printed.extend(printed_counts);
     std::fs::write(
         &args.out,
         serde_json::to_string(&json!({"results": results, "printed": io.printed}))?,

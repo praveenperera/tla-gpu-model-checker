@@ -412,17 +412,19 @@ pub struct Checkpoint {
     pub recover: Option<PathBuf>,
 }
 
-/// `--dump-dot PATH`, `--dump-states PATH` and `--coverage`, which the CPU driver alone
-/// reports
+/// `--dump-dot PATH`, `--dump-states PATH`, `--coverage` and the witness log of a cfg's
+/// `_POSSIBLE` predicates, which the CPU driver's labeled search alone writes
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct Diagnostics {
     pub dump: Option<StateDump>,
     pub coverage: bool,
+    /// Where the search writes what TLC evaluates the cfg's `_POSSIBLE` predicates on
+    pub possible_log: Option<PathBuf>,
 }
 
 impl Diagnostics {
     pub fn any(&self) -> bool {
-        self.dump.is_some() || self.coverage
+        self.dump.is_some() || self.coverage || self.possible_log.is_some()
     }
 }
 
@@ -909,6 +911,9 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
                 }
                 if bfs.diagnostics.coverage {
                     cmd.arg("--coverage");
+                }
+                if let Some(path) = &bfs.diagnostics.possible_log {
+                    cmd.arg("--possible-log").arg(path);
                 }
             }
         }

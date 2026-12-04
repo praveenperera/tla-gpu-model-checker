@@ -6,6 +6,28 @@ use std::path::PathBuf;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
+/// What TLC checks once the search is done, in this order: the command line's
+/// postconditions (`-postcondition`), the cfg's `_POSSIBLE` predicates, then its
+/// `POSTCONDITION`s
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum AfterKind {
+    /// A `POSTCONDITION`, from the cfg or the command line
+    Postcondition,
+    /// A `_POSSIBLE` predicate, which fails when the search never witnessed it
+    Possible,
+}
+
+impl AfterKind {
+    /// The kind's name in `--json`'s `violation.kind` and `postcondition.checked[].kind`
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Postcondition => "postcondition",
+            Self::Possible => "possible",
+        }
+    }
+}
+
 /// The search's totals, as TLC reports them
 #[derive(Clone, Debug, Serialize, PartialEq)]
 pub struct Stats {
@@ -99,8 +121,10 @@ pub enum Verdict {
     /// A reachable state has no successor and the cfg checks deadlock
     Deadlock,
     /// The check found nothing else, but a `POSTCONDITION` is FALSE or failed to evaluate
-    /// after it, which TLC exits 10 for; `message` is TLC's error, the stats the run's
+    /// after it, or a `_POSSIBLE` predicate was never witnessed, which TLC exits 10 for;
+    /// `message` is TLC's error, the stats the run's
     PostconditionFailed {
+        kind: AfterKind,
         postcondition: String,
         message: String,
         stats: Option<Stats>,
@@ -1221,10 +1245,17 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
 fn stats_of(v: &Value) -> Option<Stats> {
     let u = |k: &str| v.get(k).and_then(Value::as_u64);
     let f = |k: &str| v.get(k).and_then(Value::as_f64);
+    let generated = u("generated_all")?;
     Some(Stats {
         distinct: u("distinct")?,
-        generated: u("generated_all")?,
-        depth: u("depth")?,
+        generated,
+        // TLC's depth counts the level of the initial states Init generated even when the
+        // CONSTRAINT pruned them all, which no search expands: only Init generates states
+        // before the first level, so states generated at depth 0 are those (issue #35)
+        depth: match u("depth")? {
+            0 if generated > 0 => 1,
+            d => d,
+        },
         search: SearchStats {
             init: u("init")?,
             widest_level: u("widest_level").unwrap_or(0),

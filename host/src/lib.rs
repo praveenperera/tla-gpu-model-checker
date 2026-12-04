@@ -44,6 +44,7 @@ mod simulate;
 pub mod model_abi;
 mod spill;
 pub mod trace;
+mod witness;
 
 pub use color_eyre::eyre::Result as ModelResult;
 pub use generated::{Registry, WithModel};
