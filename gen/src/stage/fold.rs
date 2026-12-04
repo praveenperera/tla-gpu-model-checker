@@ -108,6 +108,21 @@ impl<'a> Gen<'a> {
         if members.len() > MAX_FOLD_MEMBERS {
             return Ok(None);
         }
+        // TLC compares the set with {} at each call, which stops on a set holding values it
+        // cannot order, such as an integer and a Boolean; the recursion meets that error
+        let mut kinds = HashSet::new();
+        for (e2, _, _) in &members {
+            let Some(Bind::Val(x)) = lookup(e2, &fold.bound.names[0]) else {
+                unreachable!()
+            };
+            let Some(ps) = possible(self, x) else {
+                return Ok(None);
+            };
+            kinds.extend(ps.iter().filter_map(cv_kind));
+        }
+        if kinds.len() > 1 {
+            return Ok(None);
+        }
         // the base is reached on every set, at the end of the chain of calls
         let base_env = bind(scope, fold.set, Bind::Val(V::C(CV::Set(vec![]))));
         let mut acc = self.ev(cx, &base_env, fold.base)?;
@@ -162,6 +177,21 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// The definition TLC evaluates for the global name `n`: the replacement a cfg
+    /// substitution such as `Step <- Write` names, or `n`'s own; None for an operator the
+    /// evaluator implements, a constant the cfg gives a value, or a name with no definition
+    fn evaluated_def(&self, n: &str) -> Option<&'a Def> {
+        if self.consts.contains_key(n) {
+            return None;
+        }
+        let n = match self.subst.get(n) {
+            Some(r) if r != n && self.defs.contains_key(r.as_str()) => r.as_str(),
+            _ if self.builtin(n) => return None,
+            _ => n,
+        };
+        self.defs.get(n).copied()
+    }
+
     /// Whether evaluating `e` in `env` reaches no operator in [`EFFECTS`], through the
     /// definitions and operator arguments it names; `seen` holds the bodies already walked,
     /// each with its scope
@@ -173,17 +203,14 @@ impl<'a> Gen<'a> {
                     Some((*body, scope.clone()))
                 }
                 Some(Bind::Val(_)) => None,
-                None => self.defs.get(x.as_str()).map(|d| (&d.body, None)),
+                None if is_effect(self.subst.get(x.as_str()).unwrap_or(x)) => return false,
+                None => self.evaluated_def(x).map(|d| (&d.body, None)),
             };
-            match reached {
-                Some((body, scope)) => {
-                    let key = (body as *const Ast as usize, frame_id(&scope));
-                    if seen.insert(key) && !self.pure(body, &scope, seen) {
-                        return false;
-                    }
+            if let Some((body, scope)) = reached {
+                let key = (body as *const Ast as usize, frame_id(&scope));
+                if seen.insert(key) && !self.pure(body, &scope, seen) {
+                    return false;
                 }
-                None if lookup(env, x).is_none() && is_effect(x) => return false,
-                None => {}
             }
         }
         warpspec_syntax::lower::children(e)
@@ -263,7 +290,7 @@ impl<'a> Gen<'a> {
                 Some((*params, *body, scope.clone(), opaque))
             }
             Some(_) => return false,
-            None => self.defs.get(name).map(|&d| {
+            None => self.evaluated_def(name).map(|d| {
                 (
                     d.params.as_slice(),
                     &d.body,

@@ -1303,6 +1303,45 @@ fn regraph(like: &V, g: Vec<(CV, V)>) -> V {
 
 /// The field set of a record-like value and its fields: a constant set of names for a record
 /// or a function on strings, or a runtime index into the field sets of a variant record
+/// Requests that a function leaf `t` inferred from Init's values, into which a successor
+/// stores `v`, which may be a value of another kind such as `NULL`, be typed again as an
+/// enum of every value it holds (`Ty::infer`)
+fn widen_kind(t: &Ty, v: &V) {
+    let path = match t {
+        Ty::Map { keys, .. } => map_path(keys),
+        Ty::Fun(kv) => kv
+            .first()
+            .and_then(|(_, e)| e.inferred_path())
+            .and_then(|t| t.strip_suffix("[_]")),
+        _ => None,
+    };
+    if let Some(path) = path {
+        widen_leaf(path, v);
+    }
+}
+
+/// The path `Ty::infer` typed a map leaf under, read off its keys' universe
+fn map_path(keys: &Univ) -> Option<&str> {
+    keys.tag.as_deref().and_then(|t| t.strip_suffix("[dom]"))
+}
+
+/// Files each value `v` may be that is no function, for the leaf at `path` to hold
+fn widen_leaf(path: &str, v: &V) {
+    let others: Vec<&CV> = match v {
+        V::C(x) => vec![x],
+        V::Var(u, ..) => u
+            .list
+            .iter()
+            .filter(|sh| crate::ty::is_atom_shape(sh))
+            .collect(),
+        V::E(u, _) => u.list.iter().collect(),
+        _ => vec![],
+    };
+    for x in others.into_iter().filter(|x| x.graph().is_none()) {
+        WIDEN.with(|w| w.borrow_mut().push((path.to_string(), x.clone())));
+    }
+}
+
 fn rec_parts(v: &V) -> Option<(V, Vec<(String, V)>)> {
     if let V::Var(u, c, fs) = v {
         return Some((V::E(u.clone(), c.clone()), fs.clone()));
@@ -3541,6 +3580,10 @@ impl<'a> Gen<'a> {
     /// fields; Err where TLC stops on comparing them, and None where they are simply unequal
     fn var_sides(a: &V, b: &V) -> Result<Option<VarSides>, ()> {
         let parts = |v: &V| match v {
+            // the empty function, `<<>>` as TLC writes it, is a function with no fields, so it
+            // differs from every record by its domain
+            V::C(CV::Tup(xs)) if xs.is_empty() => Ok(Some((V::C(CV::set(vec![])), vec![]))),
+            V::Tup(xs) if xs.is_empty() => Ok(Some((V::C(CV::set(vec![])), vec![]))),
             V::Var(..) | V::Rec(_) | V::Fun(_) | V::C(_) | V::Tup(_) | V::Seq(..) => {
                 Ok(rec_parts(v))
             }
@@ -6793,6 +6836,9 @@ impl<'a> Gen<'a> {
             let g = self.rtfun_on(cx, v, &keys, &like)?;
             return self.encode(cx, t, &g);
         }
+        // a value that is no function, such as `NULL` or the model value a variant record
+        // may be instead, makes a function leaf inferred from Init an enum of every value
+        widen_kind(t, v);
         let w = t.width()?;
         // only a sequence is held in a u128; an aggregate holding one is never packed whole
         if w > 64 && !t.is_wide() {
@@ -6821,6 +6867,7 @@ impl<'a> Gen<'a> {
                 let e = if Self::holds_kind(t, x) {
                     self.encode(cx, t, &V::C(x.clone()))
                 } else {
+                    widen_kind(t, &V::C(x.clone()));
                     self.check(cx, "false".into(), Kind::Overflow);
                     Ok(Word::of(t).zero().into())
                 };
@@ -9823,7 +9870,7 @@ impl<'a> Gen<'a> {
         t: &Rc<Ty>,
         c: &str,
         key: &V,
-        rest: &'a [PathEl],
+        rest: &[V],
         e: &'a Ast,
     ) -> R<V> {
         let (lw, ew, _) = Self::seq_parts(t);
@@ -9850,7 +9897,7 @@ impl<'a> Gen<'a> {
         };
         let r = (|| {
             let old = self.seq_at(cx, t, c, key)?;
-            let new = self.except(cx, env, old, rest, e)?;
+            let new = self.except_at(cx, env, old, rest, e)?;
             self.encode(cx, elem, &new)
         })();
         if pushed {
@@ -10442,12 +10489,14 @@ impl<'a> Gen<'a> {
     }
 
     /// An enum of records, or of functions, as a record or function of its per-key values, so
-    /// EXCEPT can rebuild it. The keys are those of the largest group of members sharing one
-    /// domain; the value being any other member stops the run, as TLC's EXCEPT would fail.
-    /// Members that are no function at all, such as the model value a PlusCal variable starts
-    /// at before it holds a record, raise TLC's error where the value is one of them. An enum
-    /// that also holds functions of another kind, such as tuples, is left as it is
-    fn unpack_enum(&self, cx: &mut Cx, v: V) -> R<V> {
+    /// EXCEPT can rebuild it. With `largest`, the keys are those of the largest group of
+    /// members sharing one domain, and the value being any other member stops the run;
+    /// without it, an enum whose members differ in domain is left as it is, for EXCEPT to
+    /// take member by member. Members that are no function at all, such as the model value a
+    /// PlusCal variable starts at before it holds a record, raise TLC's error where the value
+    /// is one of them. An enum that also holds functions of another kind, such as tuples, is
+    /// left as it is
+    fn unpack_enum(&self, cx: &mut Cx, v: V, largest: bool) -> R<V> {
         let V::E(u, _) = &v else { return Ok(v) };
         let u = u.clone();
         let (shaped, other): (Vec<&CV>, Vec<&CV>) = u
@@ -10467,6 +10516,9 @@ impl<'a> Gen<'a> {
         for x in &shaped {
             let ks = x.graph().unwrap().into_iter().map(|(k, _)| k).collect();
             *groups.entry(ks).or_default() += 1;
+        }
+        if groups.len() > 1 && !largest {
+            return Ok(v);
         }
         let Some((keys, _)) = groups.into_iter().max_by_key(|(_, n)| *n) else {
             return Ok(v);
@@ -10504,16 +10556,16 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// The EXCEPT of one of several constants of different kinds, such as a tuple and a
-    /// record a variable holds by turns: each member's own, where it is the one held, and
-    /// TLC's error where the one held is no function
+    /// The EXCEPT at the path `keys` of one of several constants, such as a tuple and a
+    /// record, or records of different fields, a variable holds by turns: each member's own,
+    /// where it is the one held, and TLC's error where the one held is no function
     fn enum_except(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
         u: &Rc<Univ>,
         c: &str,
-        path: &'a [PathEl],
+        keys: &[V],
         e: &'a Ast,
     ) -> R<V> {
         let mut acc: Option<V> = None;
@@ -10524,7 +10576,7 @@ impl<'a> Gen<'a> {
                     self.check(cx, "false".into(), Kind::Error);
                     return Ok(None);
                 }
-                self.except(cx, env, V::C(x.clone()), path, e).map(Some)
+                self.except_at(cx, env, V::C(x.clone()), keys, e).map(Some)
             })?;
             let Some(one) = one else {
                 continue;
@@ -10540,45 +10592,68 @@ impl<'a> Gen<'a> {
         acc.ok_or_else(|| "EXCEPT on an enum of no function".into())
     }
 
+    /// `[v EXCEPT !path = e]`. TLC evaluates every index of the path once, before it looks
+    /// any key up, so an index's effects happen once and an error in a later index is raised
+    /// even where an earlier key is absent and the value stays as it is
     fn except(&self, cx: &mut Cx, env: &Env<'a>, v: V, path: &'a [PathEl], e: &'a Ast) -> R<V> {
-        let Some((first, rest)) = path.split_first() else {
+        let mut keys = Vec::with_capacity(path.len());
+        for el in path {
+            keys.push(match el {
+                PathEl::Field(f) => V::C(CV::Str(f.clone())),
+                PathEl::Idx(args) => {
+                    let mut ks = Vec::new();
+                    for a in args {
+                        ks.push(self.ev(cx, env, a)?);
+                    }
+                    if ks.len() == 1 {
+                        ks.pop().unwrap()
+                    } else {
+                        norm(V::Tup(ks))
+                    }
+                }
+            });
+        }
+        self.except_at(cx, env, v, &keys, e)
+    }
+
+    /// The EXCEPT of `v` at the evaluated path `keys`, with `@` the old value at its end
+    pub(super) fn except_at(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        v: V,
+        keys: &[V],
+        e: &'a Ast,
+    ) -> R<V> {
+        let Some((key, rest)) = keys.split_first() else {
             let env2 = bind(env, "@", Bind::Val(v));
             return self.ev(cx, &env2, e);
         };
-        let key = match first {
-            PathEl::Field(f) => V::C(CV::Str(f.clone())),
-            PathEl::Idx(args) => {
-                let mut ks = Vec::new();
-                for a in args {
-                    ks.push(self.ev(cx, env, a)?);
-                }
-                if ks.len() == 1 {
-                    ks.pop().unwrap()
-                } else {
-                    norm(V::Tup(ks))
-                }
-            }
-        };
-        // TLC evaluates the whole path before it looks a key up, so an error in a later index
-        // is raised even where an earlier key is absent and the value stays as it is
-        for el in rest {
-            if let PathEl::Idx(args) = el {
-                for a in args {
-                    self.ev(cx, env, a)?;
-                }
-            }
-        }
         if let V::H(f) = &v {
-            return self.h_except(cx, env, f, &key, rest, e);
+            return self.h_except(cx, env, f, key, rest, e);
         }
         if let V::Seq(t, c) = &v {
-            return self.seq_except(cx, env, t, c, &key, rest, e);
+            return self.seq_except(cx, env, t, c, key, rest, e);
         }
         // a variant record changes the field where it has it, and is unchanged where it
         // lacks it, as a function is for a key outside its domain
         if let V::Var(u, c, fs) = &v {
-            let V::C(CV::Str(f)) = &key else {
-                return Err(format!("EXCEPT on a record whose fields vary, at {key:?}"));
+            let V::C(CV::Str(f)) = key else {
+                // a runtime key is each field name it may be, where it is that one
+                let names = possible(self, key)
+                    .filter(|ps| ps.iter().all(|p| matches!(p, CV::Str(_))))
+                    .ok_or_else(|| format!("EXCEPT on a record whose fields vary, at {key:?}"))?;
+                let mut acc = v.clone();
+                for name in names {
+                    let hit = self.eq(cx, key, &V::C(name.clone()))?;
+                    let mut path = vec![V::C(name)];
+                    path.extend_from_slice(rest);
+                    let upd = Self::under(cx, &bv(&hit)?, true, |cx| {
+                        self.except_at(cx, env, v.clone(), &path, e)
+                    })?;
+                    acc = self.select(cx, &hit, upd, acc)?;
+                }
+                return Ok(acc);
             };
             // a model value the record may be instead is no function, so EXCEPT on it is
             // TLC's error
@@ -10594,10 +10669,11 @@ impl<'a> Gen<'a> {
             let has = self.has_field(cx, &V::E(u.clone(), c.clone()), f)?;
             let new = match &has {
                 V::C(CV::Bool(false)) => return Ok(v),
-                V::C(_) => self.except(cx, env, old, rest, e)?,
+                V::C(_) => self.except_at(cx, env, old, rest, e)?,
                 V::B(g) => {
-                    let upd =
-                        Self::under(cx, g, true, |cx| self.except(cx, env, old.clone(), rest, e))?;
+                    let upd = Self::under(cx, g, true, |cx| {
+                        self.except_at(cx, env, old.clone(), rest, e)
+                    })?;
                     self.select(cx, &has, upd, old)?
                 }
                 _ => unreachable!(),
@@ -10606,11 +10682,16 @@ impl<'a> Gen<'a> {
             fs[i].1 = new;
             return Ok(V::Var(u.clone(), c.clone(), fs));
         }
-        if let V::Map { keys, dom, vals } = v {
-            return self.map_except(cx, env, keys, dom, vals, &key, rest, e);
+        if let V::Map {
+            keys: ks,
+            dom,
+            vals,
+        } = v
+        {
+            return self.map_except(cx, env, ks, dom, vals, key, rest, e);
         }
         let v = match v {
-            V::E(..) => self.unpack_enum(cx, v)?,
+            V::E(..) => self.unpack_enum(cx, v, false)?,
             v => v,
         };
         // an enum of no function, such as model values a record replaces in a later round,
@@ -10621,19 +10702,31 @@ impl<'a> Gen<'a> {
             self.check(cx, "false".into(), Kind::Error);
             return Ok(v);
         }
-        if let V::E(u, c) = &v {
-            return self.enum_except(cx, env, u, c, path, e);
-        }
+        let v = if let V::E(u, c) = &v {
+            // the members' own EXCEPTs, where they can be joined into one value; else the
+            // record or function of the largest group of members sharing one domain
+            let mut tried = cx.clone();
+            if let Ok(out) = self.enum_except(&mut tried, env, u, c, keys, e) {
+                *cx = tried;
+                return Ok(out);
+            }
+            match self.unpack_enum(cx, v.clone(), true)? {
+                V::E(..) => return self.enum_except(cx, env, u, c, keys, e),
+                v => v,
+            }
+        } else {
+            v
+        };
         let g = graph(&v).ok_or_else(|| format!("EXCEPT on a non-function {v:?}"))?;
         let mut out = Vec::new();
         for (d, old) in g {
-            let hit = self.eq(cx, &key, &V::C(d.clone()))?;
+            let hit = self.eq(cx, key, &V::C(d.clone()))?;
             let new = match hit {
                 V::C(CV::Bool(false)) => old,
-                V::C(CV::Bool(true)) => self.except(cx, env, old, rest, e)?,
+                V::C(CV::Bool(true)) => self.except_at(cx, env, old, rest, e)?,
                 _ => {
                     cx.conds.push(bv(&hit)?);
-                    let upd = self.except(cx, env, old.clone(), rest, e);
+                    let upd = self.except_at(cx, env, old.clone(), rest, e);
                     cx.conds.pop();
                     self.select(cx, &hit, upd?, old)?
                 }
@@ -10728,15 +10821,17 @@ impl<'a> Gen<'a> {
                     .ok_or("DOMAIN of a non-function")?,
                 // an untyped model value a variant record may be instead is TLC's error, and
                 // a record has its field set's names
-                V::Var(..) => {
-                    if let Some(rec) = self.is_record(cx, &v)
-                        && !matches!(rec, C(CV::Bool(true)))
-                    {
-                        self.check(cx, bv(&rec)?, Kind::Error);
+                V::Var(..) => match self.is_record(cx, &v) {
+                    Some(rec) if !matches!(rec, C(CV::Bool(true))) => {
+                        let cs = bv(&rec)?;
+                        self.check(cx, cs.clone(), Kind::Error);
+                        Self::under(cx, &cs, true, |cx| self.enum_domain(cx, &v))?
+                            .ok_or("DOMAIN of a non-function")?
                     }
-                    self.enum_domain(cx, &v)?
-                        .ok_or("DOMAIN of a non-function")?
-                }
+                    _ => self
+                        .enum_domain(cx, &v)?
+                        .ok_or("DOMAIN of a non-function")?,
+                },
                 _ => C(CV::set(
                     graph(&v)
                         .ok_or("DOMAIN of a non-function")?

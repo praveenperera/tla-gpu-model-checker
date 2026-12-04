@@ -4095,6 +4095,29 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
 /// over a runtime set that the prototype unrolls instead of lowering to a loop
 const MAX_BYTES: usize = 16 << 20;
 
+/// Generates the model and its code with leaves of many records and untyped model values,
+/// such as a variable that starts at `NULL` and later holds records, typed as variant
+/// records, which do not unroll per value. Should that generation fail, as on an operation a
+/// variant record does not take, it is made again with those leaves typed as enums, which
+/// take every operation on constants
+fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
+    ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
+    let first = generate_interned(args);
+    if first.is_ok() || ty::NULLABLE_RECORDS.get() != ty::Nullable::Used {
+        return first;
+    }
+    ty::NULLABLE_RECORDS.set(ty::Nullable::Enum);
+    let out = generate_interned(args);
+    ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
+    let (model, mut report, src) = out?;
+    if let Err(e) = first {
+        report.notes.push(format!(
+            "variables of NULL or many records are enums, as typed as variant records the model failed to generate: {e}"
+        ));
+    }
+    Ok((model, report, src))
+}
+
 /// Generates the model and its code, holding a variable as interned handles (`Ty::Dyn`)
 /// where no packed type holds its values: a set over a universe too wide for a bitset, a set
 /// Next stores values with no small listing into, or sets whose unrolled code passes
@@ -4668,7 +4691,7 @@ fn lowerings(args: &Args) -> Vec<(Target, &PathBuf)> {
 
 fn run(args: &Args) -> Result<()> {
     let lowerings = lowerings(args);
-    let (model, report, src) = generate_interned(args).map_err(|e| {
+    let (model, report, src) = generate_nullable(args).map_err(|e| {
         // TLC printed and wrote what the constants did before the ASSUME that failed
         if let Some(io) = const_eval::failed_io() {
             if !args.no_effects {

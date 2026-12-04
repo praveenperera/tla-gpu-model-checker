@@ -10047,10 +10047,14 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
 }
 
 /// A variable that is NULL or one of many records, typed as a variant record, compared with
-/// functions, joined with other model values and field sets, chosen by IF against model
-/// values and tuples, and given to DOMAIN; an EXCEPT on a value that is a tuple or a record
-/// by turns; and folds over a runtime set that write TLC's registers, skip their recursive
-/// call or never reach their base, each against TLC 2026.11.28's verdict and counts
+/// functions, tuples and sets of functions, joined with other model values and field sets,
+/// chosen by IF against model values and tuples, given to DOMAIN, an EXCEPT with a runtime
+/// key and the arena, or stored in a function variable; records whose field is an integer or
+/// a boolean by turns; an EXCEPT on a value that is a tuple or a record, or records of other
+/// fields, by turns, whose index writes a register; and folds over a runtime set that write
+/// TLC's registers, skip their recursive call, never reach their base, compare values of
+/// different kinds or call an operator the config replaces, each against TLC 2026.11.28's
+/// verdict and counts
 #[test]
 fn variant_records_and_set_folds_match_tlc() {
     let check = |spec: &str| {
@@ -10070,6 +10074,15 @@ fn variant_records_and_set_folds_match_tlc() {
         ("EnumExceptKinds", (3, 7, 2)),
         ("FoldSkippedCall", (3, 6, 1)),
         ("FoldBaseUnreached", (4, 8, 1)),
+        ("VarTupleEq", (66, 4291, 2)),
+        ("VarFunctionSet", (66, 4291, 2)),
+        ("VarMixedField", (67, 4423, 2)),
+        ("VarSelectProduct", (132, 8582, 2)),
+        ("VarExceptDynamicKey", (132, 8714, 2)),
+        ("VarRecExceptKey", (132, 8582, 2)),
+        ("VarInternEq", (132, 198, 2)),
+        ("EnumExceptDomain", (3, 7, 2)),
+        ("FoldOverrideLazy", (2, 4, 1)),
     ] {
         let v = check(spec);
         assert_eq!(v["result"], "ok", "{spec}: {v}");
@@ -10079,9 +10092,22 @@ fn variant_records_and_set_folds_match_tlc() {
     let v = check("FoldRegisterOrder");
     assert_eq!(v["result"], "violation", "{v}");
     assert_eq!(v["violation"]["property"], "Inv", "{v}");
-    // DOMAIN of NULL is TLC's error in the initial state
-    let v = check("VarNullDomain");
-    assert_eq!(v["result"], "error", "{v}");
-    assert_eq!(v["error"]["kind"], "evaluation", "{v}");
-    assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+    // a NULL stored in a function variable, an EXCEPT whose index adds to a register once,
+    // and a fold calling an operator the config replaces with one writing a register
+    for spec in [
+        "VarMapCoerce",
+        "EnumExceptIndexEffect",
+        "FoldOverrideEffects",
+    ] {
+        let v = check(spec);
+        assert_eq!(v["result"], "violation", "{spec}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{spec}: {v}");
+    }
+    // DOMAIN of NULL, and comparing `TRUE` with `{}` in a fold, are TLC's errors
+    for spec in ["VarNullDomain", "FoldMixedSet"] {
+        let v = check(spec);
+        assert_eq!(v["result"], "error", "{spec}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{spec}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
+    }
 }

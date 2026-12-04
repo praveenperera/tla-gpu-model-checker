@@ -14,8 +14,27 @@
 //! like any leaf
 
 use crate::cv::{CV, R, Sym, Univ};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
+
+/// How a generation types a leaf whose values are many records and untyped model values,
+/// such as `NULL`: as a variant record, which takes fewer of the operations an enum does but
+/// does not unroll them per value, or as that enum
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nullable {
+    /// A variant record where one fits, none typed yet
+    Variant,
+    /// A variant record, at least one leaf typed so
+    Used,
+    /// An enum, as a generation with variant records failed
+    Enum,
+}
+
+thread_local! {
+    /// How this generation types leaves of many records and untyped model values
+    pub static NULLABLE_RECORDS: Cell<Nullable> = const { Cell::new(Nullable::Variant) };
+}
 
 /// The most tuples of different lengths typed as an enum rather than packed sequences
 const MAX_SEQ_ENUM: usize = 64;
@@ -672,6 +691,15 @@ impl Ty {
         let Some(first) = vals.first() else {
             return Err(format!("{path}: Init gives it no value"));
         };
+        if matches!(first, CV::Fun(_) | CV::Tup(_))
+            && !promote.stay.contains(path)
+            && more(path).iter().any(|v| v.graph().is_none())
+        {
+            // Next stores a value that is no function, such as `NULL`, where Init gives
+            // functions: an enum of every value, which widens like any other
+            promote.made.insert(path.to_string());
+            return Ok(atoms(path, vals.to_vec()));
+        }
         Ok(match first {
             CV::Int(_) if vals.iter().all(|v| matches!(v, CV::Int(_))) => {
                 let stored = more(path);
@@ -824,7 +852,8 @@ impl Ty {
     /// of them than an enum's operations, which unroll per value, should list: its shapes are
     /// the model values and the records' field sets, and each field is typed from the values
     /// the records give it, an integer with room past them as Init's values get. None for any
-    /// other values, which stay an enum
+    /// other values, which stay an enum, as do these after a generation with variant records
+    /// failed ([`NULLABLE_RECORDS`])
     fn variant(
         path: &str,
         all: &[CV],
@@ -835,7 +864,9 @@ impl Ty {
         let untyped = |x: &CV| matches!(x, CV::Model(m) if crate::cv::model_type(m).is_none());
         if all.len() <= MAX_SEQ_ENUM
             || !all.iter().any(|x| matches!(x, CV::Rec(_)))
+            || !all.iter().any(untyped)
             || !all.iter().all(|x| matches!(x, CV::Rec(_)) || untyped(x))
+            || NULLABLE_RECORDS.get() == Nullable::Enum
         {
             return Ok(None);
         }
@@ -865,10 +896,15 @@ impl Ty {
                 })
                 .collect();
             let fpath = format!("{path}.{n}");
-            let mut t = Ty::infer(&fpath, &col, extra, slack, promote)?;
+            // a field whose values have no one type, such as integers and Booleans, leaves
+            // the records an enum
+            let Ok(mut t) = Ty::infer(&fpath, &col, extra, slack, promote) else {
+                return Ok(None);
+            };
             t.fit_init(bits, &fpath, &col, &mut Vec::new());
             fields.push((n.clone(), t));
         }
+        NULLABLE_RECORDS.set(Nullable::Used);
         Ok(Some(Ty::Var {
             shapes: Rc::new(Univ::tagged(shapes, path.to_string())),
             fields,

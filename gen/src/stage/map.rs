@@ -10,7 +10,7 @@ use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
 use crate::ty::{Lay, Ty};
 use std::collections::BTreeMap;
 use std::rc::Rc;
-use warpspec_syntax::lower::{Ast, PathEl};
+use warpspec_syntax::lower::Ast;
 
 /// A map's domain words: each word's code and the bits it may set
 pub type DomWords = Vec<(String, u64)>;
@@ -1047,7 +1047,14 @@ impl<'a> Gen<'a> {
                 }
             }
             V::Var(u, c, fs) => {
-                // a variant record: each field in the domain where its field set has it
+                // a variant record: each field in the domain where its field set has it. An
+                // untyped model value it may be instead is no function, which stops the run
+                // where it is the one held, as for an enum's members
+                if let Some(rec) = self.is_record(cx, v)
+                    && !matches!(rec, V::C(CV::Bool(true)))
+                {
+                    self.check(cx, bv(&rec)?, Kind::Overflow);
+                }
                 let shape = V::E(u.clone(), c.clone());
                 let mut bits = vec![V::C(CV::Bool(false)); keys.len()];
                 let mut vs = vec![absent(); keys.len()];
@@ -1354,7 +1361,7 @@ impl<'a> Gen<'a> {
         dom: Vec<(String, u64)>,
         mut vals: Vec<V>,
         key: &V,
-        rest: &'a [PathEl],
+        rest: &[V],
         e: &'a Ast,
     ) -> R<V> {
         // TLC looks the key up by comparing it with the domain's keys, and stops on one it
@@ -1421,11 +1428,11 @@ impl<'a> Gen<'a> {
             let old = vals[i].clone();
             vals[i] = match &hit {
                 V::C(CV::Bool(false)) => old,
-                V::C(CV::Bool(true)) => self.except(cx, env, old, rest, e)?,
+                V::C(CV::Bool(true)) => self.except_at(cx, env, old, rest, e)?,
                 _ => {
                     let cs = bv(&hit)?;
                     match Self::under(cx, &cs, true, |cx| {
-                        self.except(cx, env, old.clone(), rest, e)
+                        self.except_at(cx, env, old.clone(), rest, e)
                     }) {
                         Ok(upd) => self.select(cx, &hit, upd, old)?,
                         // TLC evaluates the replacement only where the key is in the domain
@@ -2246,6 +2253,11 @@ impl<'a> Gen<'a> {
         else {
             unreachable!()
         };
+        // a value that is no function, such as `NULL`, makes a map inferred from Init an
+        // enum of every value
+        if let Some(path) = super::map_path(keys) {
+            super::widen_leaf(path, v);
+        }
         let Some((ws, vs)) = self.as_map(cx, v, keys)? else {
             return Err(format!("expected a function, got {v:?}"));
         };
