@@ -298,6 +298,105 @@ fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
+/// The compact set and the spill tier forget which member of an orbit they hold, so a search
+/// over them checks a successor's invariants only once they have dropped the states they hold:
+/// SymWrap's last state is a SYMMETRY copy of Init's that breaks Inv, which TLC never checks.
+/// A new orbit that breaks an invariant still fails (SymAsymBad), and so does one state whose
+/// successors overflow a four-slot level table, on the ones it kept rather than on the full
+/// table (WideViol). The exact search, and the compact and spill searches on the CPU and the
+/// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict
+/// What TLC reports: a pass with (distinct, generated, depth), or a failed invariant
+#[derive(Clone, Copy, Debug)]
+enum Verdict {
+    Passes((u64, u64, u64)),
+    Fails(&'static str),
+}
+
+#[test]
+fn compact_and_spill_check_invariants_only_on_new_orbits() {
+    let dir = target().join("compact-sym-defer");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    let spill = dir.to_str().expect("utf-8");
+    let cases: [(&str, &[&str], Verdict); 3] = [
+        (
+            "cli/tests/specs/SymWrap.tla",
+            &[],
+            Verdict::Passes((41, 42, 41)),
+        ),
+        ("cli/tests/specs/SymAsymBad.tla", &[], Verdict::Fails("Inv")),
+        (
+            "cli/tests/specs/WideViol.tla",
+            &["--slots", "4"],
+            Verdict::Fails("Inv"),
+        ),
+    ];
+    let stores: [&[&str]; 2] = [
+        &["--compact", "64"],
+        &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
+    ];
+    let verdict = |what: &str, out: &Output, want: Verdict| {
+        let v = json(out);
+        match want {
+            Verdict::Passes(c) => {
+                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
+                assert_eq!(counts(&v), c, "{what}: {v}");
+            }
+            Verdict::Fails(inv) => {
+                assert_eq!(out.status.code(), Some(12), "{what}: {v}");
+                assert_eq!(v["violation"]["property"], inv, "{what}: {v}");
+            }
+        }
+        v
+    };
+
+    for (spec, slots, want) in cases {
+        let out = run(&["check", spec, "--cpu", "--json"]);
+        verdict(&format!("{spec} exact"), &out, want);
+        let mut args = vec!["check", spec, "--cpu", "--json"];
+        args.extend(slots);
+        args.extend(stores[1]);
+        verdict(&format!("{spec} {args:?}"), &run(&args), want);
+    }
+
+    // the GPU backends this machine runs: Metal, or CUDA's direct PTX and NVRTC
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    let backends: Vec<Option<&str>> = vec![None];
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    let backends: Vec<Option<&str>> = match warpspec_cuda::nvrtc::Nvrtc::load() {
+        Ok(_) => vec![Some("ptx"), Some("nvrtc")],
+        Err(e) => {
+            eprintln!("no NVRTC on this machine ({e}): only direct PTX runs");
+            vec![Some("ptx")]
+        }
+    };
+    for backend in backends {
+        for (spec, slots, want) in cases {
+            for store in stores {
+                let mut args = vec!["check", spec, "--gpu", "--no-trace", "--json"];
+                args.extend(slots);
+                args.extend(store);
+                let mut cmd = warpspec(&args);
+                if let Some(b) = backend {
+                    cmd.env("WARPSPEC_CUDA_BACKEND", b);
+                }
+                let out = cmd.output().expect("run warpspec");
+                let v = json(&out);
+                if v["error"]["kind"] == "gpu_unavailable" {
+                    eprintln!("skipped: no GPU runs the search here: {v}");
+                    return;
+                }
+                let v = verdict(&format!("{backend:?} {args:?}"), &out, want);
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                assert_eq!(v["backend"], "metal", "{v}");
+                #[cfg(not(all(target_os = "macos", feature = "metal")))]
+                assert_eq!(v["backend"], "gpu", "{v}");
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
+
 #[cfg(unix)]
 #[test]
 fn a_level_that_already_failed_writes_no_spill_file() {
@@ -1845,6 +1944,7 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     for k in [
         "ws_seed",
         "ws_expand",
+        "ws_check",
         "ws_filter",
         "ws_vinsert",
         "ws_fingerprints",
@@ -2010,6 +2110,7 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     for k in [
         "ws_seed",
         "ws_expand",
+        "ws_check",
         "ws_filter",
         "ws_vinsert",
         "ws_fingerprints",

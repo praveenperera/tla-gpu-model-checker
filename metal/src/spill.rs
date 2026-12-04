@@ -59,7 +59,7 @@ fn first_failure(a: u32, b: u32) -> u32 {
 }
 
 impl Faults {
-    fn add(&mut self, f: Faults) {
+    pub(crate) fn add(&mut self, f: Faults) {
         self.err |= f.err;
         self.inv = first_failure(self.inv, f.inv);
     }
@@ -172,8 +172,13 @@ pub(crate) trait Engine {
     fn geo(&self) -> cset::Geo;
     /// Expands the states `words` holds (Init's states, put through the emit site, with
     /// `seed`), removes duplicates within the level and appends to `out` those the hot tier
-    /// lacks, with their invariants checked
+    /// lacks, their invariants left to `check_new`. A span of one state that overflows appends
+    /// the successors it kept
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded>;
+    /// The faults of the new states `words` holds, misses no run holds. Under a SYMMETRY a miss
+    /// may share its fingerprint with a visited state in a run, and break an invariant that
+    /// state holds; TLC never checks such a state
+    fn check_new(&mut self, words: &[u64]) -> Result<Faults>;
     /// Clears the level table
     fn end_level(&mut self) -> Result<()>;
     /// Adds keys the hot tier lacks, all distinct, to it; the number that found no entry
@@ -1130,10 +1135,11 @@ impl<E: Engine> Search<'_, E> {
             self.expand(&words, seed, &mut misses, &mut acc, &mut next)?;
         }
 
-        // the verdict is settled before anything more is written, so a failing write cannot
-        // take the place of the violation or the limit that ends the search
+        // the last misses' invariants count among the level's errors, which are settled before
+        // anything more is written, so a failing write cannot take the place of the violation
+        // or the limit that ends the search
+        self.drain(&mut misses, &mut next, &mut acc)?;
         acc.expand.stop()?;
-        self.drain(&mut misses, &mut next)?;
         if let Some(l) = self.full.take() {
             return Err(Halt::Fail(l.into()));
         }
@@ -1173,13 +1179,8 @@ impl<E: Engine> Search<'_, E> {
                 Expanded::Done(c) => {
                     acc.add(c);
                     a = b;
-                    if acc.expand.err != 0 {
-                        // the level ends in this violation, so nothing more goes to the store,
-                        // where a failing write could take its place
-                        out.words.clear();
-                        out.fps.clear();
-                    } else if out.fps.len() >= self.batch {
-                        self.drain(out, next)?;
+                    if out.fps.len() >= self.batch {
+                        self.drain(out, next, acc)?;
                     }
 
                     self.streak += 1;
@@ -1206,16 +1207,12 @@ impl<E: Engine> Search<'_, E> {
         Ok(())
     }
 
-    /// Drops the misses some run or an earlier miss of the batch holds, appends the rest to
-    /// `next` in the order they were found and adds them to the hot tier
-    fn drain(&mut self, m: &mut Misses, next: &mut Frontier) -> Result<()> {
+    /// Drops the misses some run or an earlier miss of the batch holds, counts the invariants
+    /// the rest fail in `acc`, and appends them to `next` in the order they were found and adds
+    /// them to the hot tier, unless the level's errors so far end the run, when they go to the
+    /// hot tier alone
+    fn drain(&mut self, m: &mut Misses, next: &mut Frontier, acc: &mut Counts) -> Result<()> {
         let n = m.fps.len();
-        if self.full.is_some() {
-            // the search ends with this level, which only looks for violations now
-            m.words.clear();
-            m.fps.clear();
-            return Ok(());
-        }
         if n == 0 {
             return Ok(());
         }
@@ -1254,6 +1251,15 @@ impl<E: Engine> Search<'_, E> {
 
         m.words.clear();
         m.fps.clear();
+        acc.expand.add(self.eng.check_new(&words)?);
+        if acc.expand.err != 0 || self.full.is_some() {
+            // the level ends the run, so no next level needs them, but the visited set does: a
+            // later copy of one, under a SYMMETRY maybe a different state that fails another
+            // invariant, must be dropped as TLC drops it. A failed insert leaves the failure
+            // already found as the run's
+            let _ = self.insert(&fps);
+            return Ok(());
+        }
         next.push(&mut self.store, &words)?;
         self.insert(&fps)
     }
