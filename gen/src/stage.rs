@@ -2162,6 +2162,164 @@ fn stop_rows<'c>(
     rows
 }
 
+/// `x = y` where either is a described set, as TLC's `x.equals(y)` dispatches it: two sets
+/// of functions, of records or of tuples, or two powersets, compare their parts in order,
+/// stopping at the first that differs, so `[1..2 -> {TRUE, 0}] # [1..3 -> {FALSE}]` never
+/// sorts a range; any other pair compares as the listed sets TLC converts them to
+fn sym_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
+    let all = |xs: &[&CV], ys: &[&CV]| -> R<bool> {
+        for (p, q) in xs.iter().zip(ys) {
+            if !cv_tlc_eq(p, q, ord)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    };
+    // TLC's Any compares with nothing, itself included, as `set_eq` finds
+    if x.is_any() || y.is_any() {
+        return set_eq(x, y);
+    }
+    if let (CV::Sym(a), CV::Sym(b)) = (x, y) {
+        match (&**a, &**b) {
+            (Sym::FuncSet(d, r), Sym::FuncSet(e, t)) => {
+                // `[{} -> T]` is `{<<>>}` whatever T is, and `[S -> {}]` is empty
+                let (u, v) = (set_empty(d, ord)?, set_empty(e, ord)?);
+                if u || v {
+                    return Ok(u == v);
+                }
+                let (u, v) = (set_empty(r, ord)?, set_empty(t, ord)?);
+                if u || v {
+                    return Ok(u == v);
+                }
+                return all(&[d, r], &[e, t]);
+            }
+            (Sym::RecSet(fs), Sym::RecSet(gs)) => {
+                let (u, v) = (set_empty(x, ord)?, set_empty(y, ord)?);
+                if u || v {
+                    return Ok(u == v);
+                }
+                if fs.len() != gs.len() {
+                    return Ok(false);
+                }
+                return rec_sets_eq(fs, gs, ord);
+            }
+            (Sym::Product(xs), Sym::Product(ys)) => {
+                let (u, v) = (set_empty(x, ord)?, set_empty(y, ord)?);
+                if u || v {
+                    return Ok(u == v);
+                }
+                if xs.len() != ys.len() {
+                    return Ok(false);
+                }
+                let xs: Vec<&CV> = xs.iter().collect();
+                let ys: Vec<&CV> = ys.iter().collect();
+                return all(&xs, &ys);
+            }
+            (Sym::Subset(p), Sym::Subset(q)) => return cv_tlc_eq(p, q, ord),
+            _ => {}
+        }
+    }
+    match (x.elems(), y.elems()) {
+        (Ok(xs), Ok(ys)) => cv_tlc_eq(&CV::listed(xs), &CV::listed(ys), ord),
+        // Nat, Int and the like, which TLC holds as one value each
+        _ if x == y => Ok(true),
+        (Err(e), _) | (_, Err(e)) => Err(e),
+    }
+}
+
+/// Two sets of records with as many fields, compared as TLC's SetOfRcdsValue does: field by
+/// field in TLC's order of their names, each name and then its set, stopping at the first
+/// that differs. Where that order is not known, a field TLC cannot compare is an error
+/// unless another field already makes the sets unequal wherever it is
+fn rec_sets_eq(fs: &[(String, CV)], gs: &[(String, CV)], ord: &TlcOrder) -> R<bool> {
+    let names =
+        |xs: &[(String, CV)]| -> Vec<CV> { xs.iter().map(|(n, _)| CV::Str(n.clone())).collect() };
+    let (nf, ng) = (names(fs), names(gs));
+    let order = |ns: &[CV]| ord.members(&ns.iter().collect::<Vec<_>>());
+    let (Some(of), Some(og)) = (order(&nf), order(&ng)) else {
+        // names whose interning is not known: every field is compared, so a field that
+        // differs without error decides only when no other field stops TLC
+        let each: Vec<R<bool>> = fs
+            .iter()
+            .zip(gs)
+            .map(|((n, a), (m, b))| {
+                if n == m {
+                    cv_tlc_eq(a, b, ord)
+                } else {
+                    Ok(false)
+                }
+            })
+            .collect();
+        let differs = each.iter().any(|r| matches!(r, Ok(false)));
+        return match each.into_iter().find(|r| r.is_err()) {
+            Some(_) if differs => Err(
+                "comparing sets of records whose field names TLC orders in an order the generator does not know, where one field differs and another stops TLC".into(),
+            ),
+            Some(e) => e,
+            None => Ok(!differs),
+        };
+    };
+    for (i, j) in of.into_iter().zip(og) {
+        let ((n, a), (m, b)) = (&fs[i], &gs[j]);
+        if n != m || !cv_tlc_eq(a, b, ord)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+/// Whether the constant set `c` is empty, as TLC's `isEmpty` finds without listing it
+fn set_empty(c: &CV, ord: &TlcOrder) -> R<bool> {
+    Ok(match c {
+        CV::Set(xs) => xs.is_empty(),
+        CV::Sym(s) => match &**s {
+            Sym::FuncSet(d, r) => !set_empty(d, ord)? && set_empty(r, ord)?,
+            Sym::RecSet(fs) => {
+                let names: Vec<CV> = fs.iter().map(|(n, _)| CV::Str(n.clone())).collect();
+                match ord.members(&names.iter().collect::<Vec<_>>()) {
+                    Some(o) => any_empty(o.into_iter().map(|i| &fs[i].1), ord)?,
+                    None => any_empty_unordered(fs.iter().map(|(_, v)| v), ord)?,
+                }
+            }
+            Sym::Product(xs) => any_empty(xs.iter(), ord)?,
+            Sym::Subset(_) | Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) => false,
+            // TLC's Any refuses the question, with its own message
+            Sym::Any => {
+                return Err(eval_error("Shouldn't call isEmpty() on value ANY".into()));
+            }
+            // TLC lists these to find
+            Sym::Cup(_) | Sym::Diff(..) | Sym::Perms(_) => c.elems()?.is_empty(),
+        },
+        _ => return Err(format!("{c} is not a set")),
+    })
+}
+
+/// Whether one of `sets` is empty, asked in order and stopping at the first that is, as TLC's
+/// `isEmpty` of a set of records (in its order of their names) or tuples does, so a later set
+/// TLC cannot ask, such as Any, raises nothing
+fn any_empty<'c>(sets: impl IntoIterator<Item = &'c CV>, ord: &TlcOrder) -> R<bool> {
+    for v in sets {
+        if set_empty(v, ord)? {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// [`any_empty`] where TLC's order of the sets is not known: an empty one decides only when
+/// no other stops TLC, as TLC may ask that one first
+fn any_empty_unordered<'c>(sets: impl IntoIterator<Item = &'c CV>, ord: &TlcOrder) -> R<bool> {
+    let each: Vec<R<bool>> = sets.into_iter().map(|v| set_empty(v, ord)).collect();
+    let empty = each.iter().any(|r| matches!(r, Ok(true)));
+    match each.into_iter().find(|r| r.is_err()) {
+        Some(_) if empty => Err(
+            "asking whether a set of records is empty, whose field names TLC orders in an order the generator does not know, where one field is empty and another stops TLC".into(),
+        ),
+        Some(e) => e,
+        None => Ok(empty),
+    }
+}
+
 /// TLA+'s `x = y` on two constants as TLC evaluates it: kinds first, then an aggregate's
 /// members in TLC's order, stopping at the first that differs, so a member past it that TLC
 /// cannot compare raises no error. Where that order is not known, as for a function on
@@ -2179,12 +2337,7 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
         return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
     }
     if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
-        if x == y {
-            return Ok(true);
-        }
-        // TLC compares a described set's members as it lists them, so `[S -> 0..1]` against
-        // `[S -> BOOLEAN]` stops on 0 against FALSE rather than being unequal
-        return cv_tlc_eq(&CV::listed(x.elems()?), &CV::listed(y.elems()?), ord);
+        return sym_tlc_eq(x, y, ord);
     }
     let pairs = match (x, y) {
         (CV::Set(a), CV::Set(b)) if a.len() == b.len() => match (ord.sort(a), ord.sort(b)) {

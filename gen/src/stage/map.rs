@@ -5,7 +5,10 @@
 //! so every operation reads a value only under its bit, and packing writes zero bits there,
 //! which keeps equal maps equal as words
 
-use super::{Bind, Cx, Env, Gen, Kind, V, bind, bv, graph, mask, possible, rec_fields};
+use super::{
+    Bind, Cx, Env, Gen, Kind, TlcOrder, V, bind, bv, cv_tlc_eq, graph, mask, possible, rec_fields,
+};
+use crate::cv::EVAL_ERROR;
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
 use crate::ty::{Lay, Ty};
 use std::collections::BTreeMap;
@@ -116,57 +119,14 @@ pub(super) fn clashes(a: Class, b: Class) -> bool {
     }
 }
 
-/// TLC's equality of two constants, None where it stops on values it cannot compare: two
-/// functions compare their domains key by key in order and then their values in key order,
-/// and two sets their elements in order, each stopping at the first pair that differs
-pub(super) fn tlc_eq(a: &CV, b: &CV) -> Option<bool> {
-    let (ca, cb) = (cv_class(a), cv_class(b));
-    if clashes(ca, cb) {
-        return None;
-    }
-    if ca != cb {
-        // an untyped model value against another class
-        return Some(false);
-    }
-    let pairwise = |xs: &[&CV], ys: &[&CV]| -> Option<bool> {
-        for (x, y) in xs.iter().zip(ys) {
-            if !tlc_eq(x, y)? {
-                return Some(false);
-            }
-        }
-        Some(true)
-    };
-    match (a, b) {
-        _ if ca == Class::Fun => {
-            let (Some(ga), Some(gb)) = (a.graph(), b.graph()) else {
-                return Some(a == b);
-            };
-            if ga.len() != gb.len() {
-                return Some(false);
-            }
-            let (ka, va): (Vec<&CV>, Vec<&CV>) = ga.iter().map(|(k, v)| (k, v)).unzip();
-            let (kb, vb): (Vec<&CV>, Vec<&CV>) = gb.iter().map(|(k, v)| (k, v)).unzip();
-            if !pairwise(&ka, &kb)? {
-                return Some(false);
-            }
-            pairwise(&va, &vb)
-        }
-        (CV::Set(xs), CV::Set(ys)) => {
-            if xs.len() != ys.len() {
-                return Some(false);
-            }
-            let xs: Vec<&CV> = xs.iter().collect();
-            let ys: Vec<&CV> = ys.iter().collect();
-            pairwise(&xs, &ys)
-        }
-        _ if a == b => Some(true),
-        // a described set compares by its members as TLC lists them; one too large or
-        // infinite to list compares by its description
-        (CV::Sym(_), _) | (_, CV::Sym(_)) => match (a.elems(), b.elems()) {
-            (Ok(xs), Ok(ys)) => tlc_eq(&CV::listed(xs), &CV::listed(ys)),
-            _ => Some(false),
-        },
-        _ => Some(false),
+/// TLC's `a.equals(b)` of two constants, None where it stops on values it cannot compare
+/// (`stage::cv_tlc_eq`), which is directional: a record against a tuple stops TLC, while a
+/// tuple against a record is unequal
+pub(super) fn tlc_eq(a: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
+    match cv_tlc_eq(a, b, ord) {
+        Ok(e) => Ok(Some(e)),
+        Err(m) if m.starts_with(EVAL_ERROR) => Ok(None),
+        Err(m) => Err(m),
     }
 }
 
@@ -356,10 +316,13 @@ fn may_misorder(a: &Form, b: &Form) -> bool {
     }
 }
 
-/// How TLC compares two keys: testing them for equality, or ordering them as a sort does
+/// How TLC compares two keys: testing the first for equality with the second, testing the
+/// second with the first, as `f @@ g` looks each key of g up among f's, or ordering them as a
+/// sort does
 #[derive(Clone, Copy)]
 enum Cmp {
     Eq,
+    Found,
     Order,
 }
 
@@ -367,17 +330,18 @@ impl Cmp {
     /// Whether two keys of forms `a` and `b` may stop TLC
     fn forms(self, a: &Form, b: &Form) -> bool {
         match self {
-            Cmp::Eq => may_clash(a, b),
+            Cmp::Eq | Cmp::Found => may_clash(a, b),
             Cmp::Order => may_misorder(a, b),
         }
     }
 
-    /// Whether keys `a` and `b` may stop TLC
-    fn stops(self, a: &CV, b: &CV) -> bool {
-        match self {
-            Cmp::Eq => tlc_eq(a, b).is_none(),
+    /// Whether keys `a` and `b` stop TLC
+    fn stops(self, a: &CV, b: &CV, ord: &TlcOrder) -> R<bool> {
+        Ok(match self {
+            Cmp::Eq => tlc_eq(a, b, ord)?.is_none(),
+            Cmp::Found => tlc_eq(b, a, ord)?.is_none(),
             Cmp::Order => order_stops(a, b),
-        }
+        })
     }
 }
 
@@ -385,7 +349,13 @@ impl Cmp {
 /// indices `xi` as `cmp` compares them, listing only the members with one. Members are
 /// grouped by form, so only pairs of forms that may clash are compared; past a limit the
 /// generator refuses rather than leave a clash unchecked
-fn clash_pairs(u: &Univ, xi: &[usize], yi: &[usize], cmp: Cmp) -> R<Vec<(usize, Vec<usize>)>> {
+fn clash_pairs(
+    u: &Univ,
+    xi: &[usize],
+    yi: &[usize],
+    cmp: Cmp,
+    ord: &TlcOrder,
+) -> R<Vec<(usize, Vec<usize>)>> {
     /// The most pairs of members of two forms the generator compares
     const MAX_PAIRS: usize = 1 << 20;
     let group = |ix: &[usize]| -> BTreeMap<Form, Vec<usize>> {
@@ -412,11 +382,12 @@ fn clash_pairs(u: &Univ, xi: &[usize], yi: &[usize], cmp: Cmp) -> R<Vec<(usize, 
                 ));
             }
             for &i in xs {
-                let js: Vec<usize> = ys
-                    .iter()
-                    .copied()
-                    .filter(|&j| cmp.stops(&u.list[i], &u.list[j]))
-                    .collect();
+                let mut js = Vec::new();
+                for &j in ys {
+                    if cmp.stops(&u.list[i], &u.list[j], ord)? {
+                        js.push(j);
+                    }
+                }
                 if !js.is_empty() {
                     out.entry(i).or_default().extend(js);
                 }
@@ -514,7 +485,8 @@ impl<'a> Gen<'a> {
                     let held = |ws: &[(String, u64)], ix: &[usize]| -> Vec<usize> {
                         ix.iter().copied().filter(|&i| may(ws, i)).collect()
                     };
-                    let pairs = clash_pairs(keys, &held(xa, xi), &held(xb, yi), Cmp::Eq)?;
+                    let pairs =
+                        clash_pairs(keys, &held(xa, xi), &held(xb, yi), Cmp::Eq, &self.order)?;
                     for (i, js) in pairs {
                         let pa = self.dom_bit(cx, xa, i);
                         let pb = self.holds_any(cx, xb, &js);
@@ -692,7 +664,7 @@ impl<'a> Gen<'a> {
                 let mut out = Vec::new();
                 for (i, x) in xs.iter().enumerate() {
                     for (j, y) in ys.iter().enumerate() {
-                        if tlc_eq(x, y).is_none() {
+                        if tlc_eq(x, y, &self.order)?.is_none() {
                             out.push(match (at(&ca, i), at(&cb, j)) {
                                 (p, q) if p == "true" => q,
                                 (p, q) if q == "true" => p,
@@ -737,7 +709,7 @@ impl<'a> Gen<'a> {
             return Ok(no);
         }
         for ((k, _), (j, _)) in g.iter().zip(h) {
-            match tlc_eq(k, j) {
+            match tlc_eq(k, j, &self.order)? {
                 None => return Ok(reached),
                 Some(false) => return Ok(no),
                 Some(true) => {}
@@ -978,7 +950,7 @@ impl<'a> Gen<'a> {
                     || matches!(a, Class::Model(Some(_)))
                     || (a == b
                         && matches!(a, Class::Fun | Class::Set)
-                        && !clash_pairs(u, &xi, &yi, Cmp::Eq)?.is_empty());
+                        && !clash_pairs(u, &xi, &yi, Cmp::Eq, &self.order)?.is_empty());
             }
         }
         if !meet {
@@ -1467,8 +1439,10 @@ impl<'a> Gen<'a> {
     /// domain holds no key of a class clashing with another of its keys, as building it
     /// would have compared them, so a key of g clashing in class with one of f's is never in
     /// f's domain. Two functions or sets of one class that clash within meet where f lacks
-    /// g's key; where f holds it too, TLC's order of f's keys decides whether they meet,
-    /// which the run does not know, so it stops. Keys whose classes never clash raise nothing
+    /// g's key, and a key that clashes with itself, such as `{TRUE, 0}`, always meets itself;
+    /// where f holds g's key and it is another, TLC's order of f's keys decides whether they
+    /// meet, which the run does not know, so it stops. Keys whose classes never clash raise
+    /// nothing. Each test is g's key's `equals` on f's, as TLC calls it
     fn merge_clash(
         &self,
         cx: &mut Cx,
@@ -1498,11 +1472,17 @@ impl<'a> Gen<'a> {
                     let both = self.and(cx, pf, pg)?;
                     sure = self.or(cx, sure, both)?;
                 } else if x == y && matches!(x, Class::Fun | Class::Set) {
-                    for (i, js) in clash_pairs(keys, &xf, &yg, Cmp::Eq)? {
+                    for (i, js) in clash_pairs(keys, &xf, &yg, Cmp::Found, &self.order)? {
                         for j in js {
                             let pf = self.dom_bit(cx, df, i);
                             let pg = self.dom_bit(cx, dg, j);
                             let pair = self.and(cx, pf, pg)?;
+                            // g's key meets itself among f's keys: no key of f equals it
+                            // before it does, so TLC compares the two whatever its order
+                            if i == j {
+                                sure = self.or(cx, sure, pair)?;
+                                continue;
+                            }
                             let also = self.dom_bit(cx, df, j);
                             let met = self.and(cx, pair.clone(), also.clone())?;
                             unsure = self.or(cx, unsure, met)?;
@@ -2321,7 +2301,7 @@ impl<'a> Gen<'a> {
             }
             if matches!(x, Class::Fun | Class::Set) {
                 let held: Vec<usize> = xi.iter().copied().filter(|&i| may(ws, i)).collect();
-                for (i, js) in clash_pairs(keys, &held, &held, Cmp::Order)? {
+                for (i, js) in clash_pairs(keys, &held, &held, Cmp::Order, &self.order)? {
                     let a = self.dom_bit(cx, ws, i);
                     let b = self.holds_any(cx, ws, &js);
                     let both = self.and(cx, a, b)?;

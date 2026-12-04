@@ -264,3 +264,198 @@ fn runtime_merges_reach_tlcs_states() {
         assert_eq!(counts(&v), (68, 214, 6), "{b}: {v}");
     }
 }
+
+/// A spec whose only state x = 0 is checked against `inv`
+fn single_state(name: &str, inv: &str) -> String {
+    format!(
+        "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == {inv}\n====\n"
+    )
+}
+
+/// What TLC does with a spec's single state x = 0
+#[derive(Clone, Copy)]
+enum Outcome {
+    /// 1 distinct state, 2 generated, depth 1, no error
+    Passes,
+    /// its error while computing the initial states, as a constant invariant raises it
+    StopsAtStartup,
+    /// its error evaluating Inv on x = 0, with that state as the trace
+    StopsOnState,
+}
+
+/// Checks each `(name, inv, outcome)` on the single state x = 0
+fn check_single_states(cases: &[(&str, &str, Outcome)]) {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for &(name, inv, outcome) in cases {
+            let (code, v) = check(dir.path(), name, &single_state(name, inv), cfg, b);
+            match outcome {
+                Outcome::Passes => {
+                    assert_eq!(code, Some(0), "{name} {b}: {v}");
+                    assert_eq!(v["result"], "ok", "{name} {b}: {v}");
+                    assert_eq!(counts(&v), (1, 2, 1), "{name} {b}: {v}");
+                }
+                Outcome::StopsAtStartup => {
+                    assert_eq!(code, Some(75), "{name} {b}: {v}");
+                    assert_eq!(v["error"]["kind"], "init_evaluation", "{name} {b}: {v}");
+                }
+                Outcome::StopsOnState => {
+                    assert_eq!(code, Some(75), "{name} {b}: {v}");
+                    assert_eq!(v["error"]["kind"], "evaluation", "{name} {b}: {v}");
+                    assert_eq!(v["error"]["invariant"], "Inv", "{name} {b}: {v}");
+                    assert_eq!(trace(&v), [json!({"x": 0})], "{name} {b}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// TLC compares two sets of functions by their domains before their ranges, and two sets of
+/// records by their field names before their field sets, so a range it never reaches raises
+/// nothing; a set it must list compares member by member, and a set compared with itself
+/// still compares its members. These invariants are constant, so TLC stops while computing
+/// the initial states
+#[test]
+fn described_sets_compare_in_tlcs_order() {
+    check_single_states(&[
+        (
+            "SetUnusedRange",
+            r"[1..2 -> {TRUE, 0}] # [1..3 -> {FALSE}]",
+            Outcome::Passes,
+        ),
+        (
+            "RecordUnusedRange",
+            "[a: {TRUE, 0}] # [b: {0}]",
+            Outcome::Passes,
+        ),
+        (
+            "SetDomainClash",
+            "[1..2 -> {0}] # [BOOLEAN -> BOOLEAN]",
+            Outcome::StopsAtStartup,
+        ),
+        (
+            "SetSameClash",
+            "[a: {TRUE, 0}] = [a: {TRUE, 0}]",
+            Outcome::StopsAtStartup,
+        ),
+    ]);
+}
+
+/// TLC's `f @@ g` asks each key of g whether it equals a key of f, so the key's own `equals`
+/// decides: a tuple asked about a record is unequal, while a record asked about a tuple, or
+/// any function asked about a record, raises TLC's error. A key that meets itself is still
+/// compared, so a set holding values TLC cannot compare raises the error too
+#[test]
+fn merge_keys_compare_in_tlcs_direction() {
+    check_single_states(&[
+        (
+            "EagerTupleRecord",
+            "Len(<< (<<0, 0>> :> x) @@ ([a |-> 0] :> x) >>) = 1",
+            Outcome::StopsOnState,
+        ),
+        (
+            "EagerRecordTuple",
+            "Len(<< ([a |-> 0] :> x) @@ (<<0, 0>> :> x) >>) = 1",
+            Outcome::Passes,
+        ),
+        (
+            "EagerFcnRecord",
+            "Len(<< ((2 :> 0) :> x) @@ ([a |-> 0] :> x) >>) = 1",
+            Outcome::StopsOnState,
+        ),
+        (
+            "EagerRecordFcn",
+            "Len(<< ([a |-> 0] :> x) @@ ((2 :> 0) :> x) >>) = 1",
+            Outcome::StopsOnState,
+        ),
+        (
+            "KeyRecordTuple",
+            "DOMAIN (([a |-> 0] :> x) @@ (<<0, 0>> :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
+            "KeyTupleRecord",
+            "DOMAIN ((<<0, 0>> :> x) @@ ([a |-> 0] :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
+            "KeyFcnRecord",
+            "DOMAIN (((1 :> 0) :> x) @@ ([a |-> 0] :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
+            "KeyRecordFcn",
+            "DOMAIN (([a |-> 0] :> x) @@ ((1 :> 0) :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
+            "KeySetBad",
+            "DOMAIN (({TRUE, 0} :> x) @@ ({TRUE, 0} :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
+            "KeyNestedBad",
+            "DOMAIN ((<<{TRUE, 0}>> :> x) @@ (<<{TRUE, 0}>> :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
+            "KeySetRange",
+            "DOMAIN (([1..2 -> {0}] :> x) @@ ([BOOLEAN -> BOOLEAN] :> x)) # {}",
+            Outcome::StopsOnState,
+        ),
+        (
+            "EagerSetDomain",
+            "Len(<< ([1..2 -> {0}] :> x) @@ ([BOOLEAN -> BOOLEAN] :> x) >>) = 1",
+            Outcome::StopsOnState,
+        ),
+        (
+            "EagerSetSame",
+            "Len(<< ({TRUE, 0} :> x) @@ ({TRUE, 0} :> x) >>) = 1",
+            Outcome::StopsOnState,
+        ),
+    ]);
+}
+
+/// TLC asks whether a set of tuples or records is empty set by set, in its order of the field
+/// names, and stops at the first empty one, so Any after an empty set is never asked: `ASSUME`
+/// on such a set passes, and fails (exit 10) once Any comes first, by position or because its
+/// field name was interned first
+#[test]
+fn emptiness_stops_at_the_first_empty_set() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |name: &str, defs: &str, assumption: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\n{defs}\nVARIABLE x\nASSUME {assumption}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for (name, defs, assumption, exit) in [
+            ("RecAny", "", "[a: {}, b: Any] = [a: {}, b: Any]", 0),
+            ("ProdAny", "", r"({} \X Any) = ({} \X Any)", 0),
+            ("ProdAnyRev", "", r"(Any \X {}) = (Any \X {})", 10),
+            ("RecAnyRev", "", "[b: Any, a: {}] = [b: Any, a: {}]", 10),
+            (
+                "RecAnyInterned",
+                "B == [b |-> 1]",
+                "[a: {}, b: Any] = [a: {}, b: Any]",
+                10,
+            ),
+            ("RecAnyNe", "", "[a: {}, b: Any] # [a: {1}, b: Any]", 10),
+        ] {
+            let (code, v) = check(dir.path(), name, &spec(name, defs, assumption), cfg, b);
+            assert_eq!(code, Some(exit), "{name} {b}: {v}");
+            if exit == 0 {
+                assert_eq!(counts(&v), (1, 2, 1), "{name} {b}: {v}");
+            } else {
+                assert_eq!(v["error"]["kind"], "assumption", "{name} {b}: {v}");
+                let message = v["error"]["message"].as_str().expect("a message");
+                assert!(
+                    message.contains("Shouldn't call isEmpty() on value ANY"),
+                    "{name} {b}: {message}"
+                );
+            }
+        }
+    }
+}
