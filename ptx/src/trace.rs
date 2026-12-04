@@ -5,7 +5,7 @@
 //! - `ws_tr_count(cur, n, kids, generated, over, npruned)`: per state, its successors kept
 //!   (one per copy a build counts), what `successors` returns, the slot of the first build
 //!   that overflowed or whose pruned sequence was cut short (`u32::MAX` for none), and the
-//!   builds whose pruned successor failed an invariant
+//!   builds whose pruned successor failed an invariant; each count saturates at `u32::MAX`
 //! - `ws_tr_emit(cur, n, first, out, fp, code, slot, pfirst, pcode, pslot, pit)`: per state,
 //!   from index `first[i]` on, each kept successor's words, fingerprint, invariant code and
 //!   slot, and from index `pfirst[i]` on each pruned one that failed an invariant: its code,
@@ -230,6 +230,19 @@ fn split(b: &mut Body, r: Reg) -> Split {
 }
 
 /// Stores the u32 `v` at element `i` of the u32 array `base`
+/// `acc += add` on u32s, held at `u32::MAX` once the sum passes it
+fn saturating_add(b: &mut Body, acc: Reg, add: Reg) {
+    let sum = b.op2(Op2::Add, It::U32, acc, add);
+    let wrapped = b.setp(Cmp::Lt, It::U32, sum, acc);
+    b.push(Inst::Selp {
+        t: It::U32,
+        d: acc,
+        a: Src::Imm(u64::from(u32::MAX)),
+        b: Src::Reg(sum),
+        p: wrapped,
+    });
+}
+
 fn store_u32(b: &mut Body, base: Reg, i: Reg, v: impl Into<Src>) {
     let off = b.op2(Op2::Mul, It::U64, i, 4);
     let a = b.op2(Op2::Add, It::U64, base, off);
@@ -319,18 +332,12 @@ impl<'m> Kernels<'_, 'm> {
             let add = b.selp(It::U32, j, 0, enabled);
             // saturating, as `successors` counts, so builds that together count past a u32
             // never wrap to a deadlock's 0
-            let sum = b.op2(Op2::Add, It::U32, generated, add);
-            let wrapped = b.setp(Cmp::Lt, It::U32, sum, generated);
-            b.push(Inst::Selp {
-                t: It::U32,
-                d: generated,
-                a: Src::Imm(u64::from(u32::MAX)),
-                b: Src::Reg(sum),
-                p: wrapped,
-            });
+            saturating_add(b, generated, add);
             let built = b.setp(Cmp::Eq, It::U32, c, BUILT);
             let add = b.selp(It::U32, j, 0, built);
-            update(b, Op2::Add, It::U32, kids, add);
+            // saturating, so the host refuses a state whose kept copies pass a u32 rather
+            // than lay out a wrapped count the emit pass writes past
+            saturating_add(b, kids, add);
             let ovf = b.setp(Cmp::Eq, It::U32, c, OVERFLOW);
             let ovf = b.plogic(PLogic::Or, ovf, wide);
             first_of(b, over, ovf, bd.k);
@@ -342,7 +349,7 @@ impl<'m> Kernels<'_, 'm> {
                 let (truncated, inv) = codes.classify(b, code);
                 first_of(b, trunc, truncated, bd.k);
                 let add = b.selp(It::U32, 1, 0, inv);
-                update(b, Op2::Add, It::U32, npruned, add);
+                saturating_add(b, npruned, add);
                 b.place(skip);
             }
             Ok(())

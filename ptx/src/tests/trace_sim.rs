@@ -422,6 +422,36 @@ fn trace_kernels_count_a_wide_fork_once_and_overflow() {
     }
 }
 
+/// sum_count from x = 0 keeps 2^30 - 1 copies in each of four slots and 5 in a fifth, 2^32 + 1
+/// in all, which once wrapped to a count of 1 that the emit pass wrote past: the count pass
+/// holds kept successors and what `successors` returns at `u32::MAX`, which the host
+/// (`warpspec_trace::twopass::Counted::new`) refuses before it lays out the emit pass's
+/// buffers, and names no overflow, since every build fits in `build`'s packing
+///
+/// The model lives in ptx/fixtures/count_only, which the sweeps over every model skip: none
+/// could expand 2^32 successors
+#[test]
+fn trace_count_saturates_kept_successors_past_a_u32() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/count_only/sum_count.rs");
+    let src = std::fs::read_to_string(path).expect("read the model");
+    let m = crate::lower_model(&src).expect("lowers");
+    let p = ptx(&m);
+    let mut mc = Machine::new(&p);
+    // the model's one initial state, x = 0
+    let cur = mc.mem.buffer(m.meta.init.len() as u64);
+    mc.mem.write_words(cur, &m.meta.init);
+    let counts: Vec<u64> = (0..4).map(|_| mc.mem.buffer(1)).collect();
+    sim(mc.launch(
+        "ws_tr_count",
+        &[cur, 1, counts[0], counts[1], counts[2], counts[3]],
+        1,
+    ))
+    .expect("no trap");
+    let got = [0, 1, 2, 3].map(|k| u32s(&mc, counts[k], 1)[0]);
+    // kids, generated, over, npruned
+    assert_eq!(got, [u32::MAX, u32::MAX, u32::MAX, 0]);
+}
+
 // ---- the simulation kernels
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
