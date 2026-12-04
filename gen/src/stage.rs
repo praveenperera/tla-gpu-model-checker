@@ -9480,10 +9480,14 @@ impl<'a> Gen<'a> {
                 let v = self.ev(cx, env, x)?;
                 self.not(cx, v)?
             }
-            Ast::Neg(x) => {
-                let v = self.ev(cx, env, x)?;
-                self.arith(cx, "-", C(CV::Int(0)), v)?
-            }
+            // `-x` applies `-.`, which a module may define for itself
+            Ast::Neg(x) => match self.call_symbol(cx, env, "-.", &[x]) {
+                Some(r) => r?,
+                None => {
+                    let v = self.ev(cx, env, x)?;
+                    self.arith(cx, "-", C(CV::Int(0)), v)?
+                }
+            },
             Ast::And(xs) => {
                 let mut acc = C(CV::Bool(true));
                 for x in xs {
@@ -10711,6 +10715,30 @@ impl<'a> Gen<'a> {
         Ok(V::Set(u, ws))
     }
 
+    /// The application of the operator symbol `op` to `args` when a module defines `op` with
+    /// that many parameters, as `a \prec b == ...` or `-. a == ...` do; None when it names the
+    /// evaluator's own operator
+    fn call_symbol(&self, cx: &mut Cx, env: &Env<'a>, op: &str, args: &[&'a Ast]) -> Option<R<V>> {
+        let Some(Bind::Op(ps, _, body, e)) = self.op_named(env, op) else {
+            return None;
+        };
+        if ps.len() != args.len() {
+            return None;
+        }
+        let mut e2 = e;
+        for (p, a) in ps.iter().zip(args) {
+            e2 = bind(&e2, p, Bind::Lazy(a, env.clone()));
+        }
+        let d = self.depth.get();
+        if d >= MAX_CALL_DEPTH {
+            return Some(Err(format!("{op}: calls nest past {MAX_CALL_DEPTH}")));
+        }
+        self.depth.set(d + 1);
+        let r = self.scoped(cx, body, |cx| self.ev(cx, &e2, body));
+        self.depth.set(d);
+        Some(r)
+    }
+
     fn bin(&self, cx: &mut Cx, env: &Env<'a>, op: &str, a: &'a Ast, b: &'a Ast) -> R<V> {
         use V::C;
         // Bitwise's operators as TLC's Java overrides compute them, on 32-bit signed integers
@@ -10750,18 +10778,8 @@ impl<'a> Gen<'a> {
         }
         // a user-defined infix operator, such as `a \prec b == ...`
         if !BUILTIN_INFIX.contains(&op)
-            && let Some(Bind::Op(ps, _, body, e)) = self.op_named(env, op)
-            && ps.len() == 2
+            && let Some(r) = self.call_symbol(cx, env, op, &[a, b])
         {
-            let e2 = bind(&e, &ps[0], Bind::Lazy(a, env.clone()));
-            let e2 = bind(&e2, &ps[1], Bind::Lazy(b, env.clone()));
-            let d = self.depth.get();
-            if d >= MAX_CALL_DEPTH {
-                return Err(format!("{op}: calls nest past {MAX_CALL_DEPTH}"));
-            }
-            self.depth.set(d + 1);
-            let r = self.scoped(cx, body, |cx| self.ev(cx, &e2, body));
-            self.depth.set(d);
             return r;
         }
         if matches!(op, "\\in" | "\\notin")
