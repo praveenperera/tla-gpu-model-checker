@@ -383,6 +383,7 @@ pub fn child_area(top: &str, dir: &Path, name: &str, is_dir: bool) -> Area {
             !is_dir && (is_hex(&n, 64) || n.strip_suffix(".json").is_some_and(|k| is_hex(k, 64)))
         }
         DIGESTS => !is_dir && is_hex(&settled(name), 32),
+        CODE if name == crate::zero_rustc::code_cache::LOCK => return Area::Locks,
         CODE => !is_dir && crate::zero_rustc::code_cache::is_cache_file(name),
         TARGETS | RUNTIME | BUNDLED => is_dir && is_hex(name, 16),
         OXIDE_TARGETS => is_dir && name.strip_prefix("sm_").is_some_and(is_digits),

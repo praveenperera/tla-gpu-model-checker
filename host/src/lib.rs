@@ -879,7 +879,15 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    run_cli::<M>(Cli::parse_from(args))
+    match Cli::try_parse_from(args) {
+        Ok(cli) => run_cli::<M>(cli),
+        // a usage error, --help or --version prints as clap prints it and is the run's code,
+        // where `parse_from` would exit the process
+        Err(e) => {
+            let _ = e.print();
+            Ok(u8::try_from(e.exit_code()).unwrap_or(2))
+        }
+    }
 }
 
 /// Exits with `code` unless it is 0, as a runner process ends a run that did not pass

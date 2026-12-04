@@ -1677,11 +1677,20 @@ pub(crate) fn peak_rss() -> Option<u64> {
 
 struct CpuSink<'a, P: Spec> {
     table: &'a FpTable,
+    /// The table this sink doubled `table` into when it had no room, which holds every key
+    /// `table` did and replaces it once the work ends ([`CpuSink::grow`])
+    own: Option<FpTable>,
+    /// How often `own` doubled, and the seconds it took
+    grows: u32,
+    grow_s: f64,
     /// Probes after which an insert finds the table full
     probes: u32,
     /// Whether a state the table has no room for waits in `pending` for a bigger table, rather
     /// than stopping the run with `table full`
     keep: bool,
+    /// Whether the table grows here, mid-level, when it has no room, rather than the state
+    /// waiting: for a model that writes TLC's registers, alone on its worker
+    grow_here: bool,
     next: Vec<P::St>,
     pending: Vec<P::St>,
     gen_all: u64,
@@ -1694,11 +1703,15 @@ struct CpuSink<'a, P: Spec> {
 }
 
 impl<'a, P: Spec> CpuSink<'a, P> {
-    fn new(table: &'a FpTable, keep: bool) -> Self {
-        // a successor left waiting for room has its invariants checked at the level's end, so
-        // a model that writes registers probes on for room, as a fixed table does
-        let probes = if keep && !writes_registers::<P>() { AUTO_PROBES } else { MAX_PROBE };
-        Self { table, probes, keep, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
+    /// A sink inserting into `table`; `solo` says no other sink inserts into it at once
+    fn new(table: &'a FpTable, keep: bool, solo: bool) -> Self {
+        // a successor left waiting for room has its invariants checked at the level's end, after
+        // every later state's TLCSet, where TLC checks it as Next generates it with the
+        // registers as they are then; a model that writes registers runs on one worker, so its
+        // sink grows the table instead and no successor of it waits
+        let grow_here = keep && solo && writes_registers::<P>();
+        let probes = if keep { AUTO_PROBES } else { MAX_PROBE };
+        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
     }
 
     /// Adds `s` to the table and, when it is new, to the next level
@@ -1707,20 +1720,50 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         if halted::<P>() {
             return;
         }
-        match self.table.insert_within::<P>(P::fingerprint(s), self.probes).0 {
-            0 => {}
-            1 => {
-                self.added += 1;
-                let c = P::invariants_hold(s);
-                if c != 0 {
-                    self.fail(ERR_INVARIANT);
-                    self.inv = first_failure(self.inv, c);
-                }
+        let fp = P::fingerprint(s);
+        loop {
+            let table = self.own.as_ref().unwrap_or(self.table);
+            match table.insert_within::<P>(fp, self.probes).0 {
+                0 => {}
+                1 => {
+                    self.added += 1;
+                    let c = P::invariants_hold(s);
+                    if c != 0 {
+                        self.fail(ERR_INVARIANT);
+                        self.inv = first_failure(self.inv, c);
+                    }
 
-                self.next.push(*s);
+                    self.next.push(*s);
+                }
+                _ if self.grow_here => {
+                    if self.grow() {
+                        continue;
+                    }
+                    self.err |= ERR_TABLE_FULL;
+                }
+                _ => self.full(s),
             }
-            _ => self.full(s),
+            return;
         }
+    }
+
+    /// Doubles the table this sink inserts into, for a model that writes registers; no other
+    /// sink inserts into it meanwhile (`grow_here`). The memory budget is weighed only between
+    /// chunks, so this may pass it by one doubling. False once it can grow no further
+    #[cold]
+    fn grow(&mut self) -> bool {
+        let t = self.own.as_ref().unwrap_or(self.table);
+        if t.0.len() as u64 * 2 > MAX_AUTO_SLOTS {
+            return false;
+        }
+        let start = Instant::now();
+        let Ok(bigger) = doubled::<P>(t, 1) else {
+            return false;
+        };
+        self.own = Some(bigger);
+        self.grows += 1;
+        self.grow_s += start.elapsed().as_secs_f64();
+        true
     }
 
     /// Records a failure of the spec. TLC stops at the first, so a model with runtime
@@ -1821,7 +1864,7 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, keep: 
     let stop = AtomicBool::new(false);
     let workers = threads.min(chunks.len().saturating_sub(from)).max(1);
     let run = || {
-        let mut sink = CpuSink::<P>::new(table, keep);
+        let mut sink = CpuSink::<P>::new(table, keep, workers == 1);
         while !stop.load(Ordering::Relaxed) {
             let k = idx.fetch_add(1, Ordering::Relaxed);
             let Some(&(g, a)) = chunks.get(k) else { break };
@@ -2289,7 +2332,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     let cap = table.0.len() as u64;
                     eprintln!("fingerprint table grown to {} slots ({}) at depth {} with {held} states", pow2(cap), human_bytes(cap * 8), tot.depth);
                     // the states that found no room go in now, as if their inserts had waited
-                    let mut sink = CpuSink::<P>::new(&table, keep);
+                    let mut sink = CpuSink::<P>::new(&table, keep, true);
                     for s in std::mem::take(&mut part.pending) {
                         sink.admit(&s);
                     }
@@ -2318,8 +2361,20 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 })
             };
             from = at;
-            for s in sinks {
+            let mut grown = None;
+            for mut s in sinks {
+                if let Some(t) = s.own.take() {
+                    grows += s.grows;
+                    grow_s += s.grow_s;
+                    grown = Some(t);
+                }
                 part.take(s);
+            }
+            // a sink that grew the table mid-level ran alone, so its table holds every key
+            if let Some(t) = grown {
+                table = t;
+                let cap = table.0.len() as u64;
+                eprintln!("fingerprint table grown to {} slots ({}) at depth {} with {} states", pow2(cap), human_bytes(cap * 8), tot.depth, tot.distinct + part.added);
             }
         }
 

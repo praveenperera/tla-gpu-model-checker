@@ -34,6 +34,20 @@ fn spec(dir: &Path, name: &str, n: u32) -> PathBuf {
 
 /// `warpspec check` of `tla` on the CPU's Cranelift backend into the cache at `cache`
 fn check(tla: &Path, cache: &Path, budget: Option<&str>) -> Value {
+    let o: Output = check_cmd(tla, cache, budget)
+        .output()
+        .expect("run warpspec check");
+    assert_eq!(
+        o.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&o.stdout),
+        String::from_utf8_lossy(&o.stderr)
+    );
+    json(&o)
+}
+
+fn check_cmd(tla: &Path, cache: &Path, budget: Option<&str>) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
     cmd.args([
         "check",
@@ -53,24 +67,17 @@ fn check(tla: &Path, cache: &Path, budget: Option<&str>) -> Value {
         Some(b) => cmd.env("WARPSPEC_CODE_CACHE_MAX", b),
         None => cmd.env_remove("WARPSPEC_CODE_CACHE_MAX"),
     };
-    let o: Output = cmd.output().expect("run warpspec check");
-    assert_eq!(
-        o.status.code(),
-        Some(0),
-        "stdout: {}\nstderr: {}",
-        String::from_utf8_lossy(&o.stdout),
-        String::from_utf8_lossy(&o.stderr)
-    );
-    json(&o)
+    cmd
 }
 
-/// The names in `code/`, sorted
+/// The names in `code/` but its write lock, sorted
 fn names(cache: &Path) -> Vec<String> {
     let Ok(entries) = std::fs::read_dir(cache.join("code")) else {
         return Vec::new();
     };
     let mut out: Vec<String> = entries
         .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .filter(|n| n != "write.lock")
         .collect();
     out.sort();
     out
@@ -210,6 +217,32 @@ fn a_write_removes_other_builds_and_evicts_the_least_recently_used_past_the_budg
 }
 
 #[test]
+fn a_model_with_an_interned_value_arena_maps_its_file_against_a_fresh_arena() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    // its states hold handles into the arena its code reaches through the import table
+    let tla = harness::repo().join("specs/regress/InternShapes.tla");
+
+    let cold = check(&tla, &cache, None);
+    assert_eq!(cold["cpu_backend"], "jit", "{cold}");
+    assert_eq!(cold["cache"]["hit"], false, "{cold}");
+    let file = cache.join("code").join(only(&cache));
+    let written = modified(&file);
+
+    let warm = check(&tla, &cache, None);
+    assert_eq!(warm["cpu_backend"], "jit", "{warm}");
+    assert_eq!(warm["cache"]["hit"], true, "{warm}");
+    assert_eq!(counts(&warm), counts(&cold));
+    assert_eq!(counts(&warm).0, 107);
+    assert_eq!(
+        modified(&file),
+        written,
+        "the warm check rewrote {}",
+        file.display()
+    );
+}
+
+#[test]
 fn a_zero_budget_turns_the_code_cache_off_and_clean_empties_it() {
     let t = tempfile::tempdir().unwrap();
     let cache = t.path().join("cache");
@@ -245,4 +278,65 @@ fn a_zero_budget_turns_the_code_cache_off_and_clean_empties_it() {
     assert!(names(&cache).is_empty(), "{:?}", names(&cache));
     // the model's other entries stay
     assert!(cache.join("models").read_dir().unwrap().next().is_some());
+}
+
+#[test]
+fn a_file_larger_than_any_the_cache_writes_is_a_miss_and_is_replaced() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "Huge", 5);
+    check(&tla, &cache, None);
+    let file = cache.join("code").join(only(&cache));
+    let size = std::fs::metadata(&file).unwrap().len();
+
+    // a sparse terabyte under the model's own name: a hit that allocated for it would abort
+    File::options()
+        .write(true)
+        .open(&file)
+        .unwrap()
+        .set_len(1 << 40)
+        .unwrap();
+    let v = check(&tla, &cache, None);
+    assert_eq!(v["cache"]["hit"], false, "{v}");
+    assert_eq!(counts(&v).0, 5);
+    assert_eq!(std::fs::metadata(&file).unwrap().len(), size);
+    assert_eq!(check(&tla, &cache, None)["cache"]["hit"], true);
+}
+
+#[test]
+fn concurrent_writes_keep_the_newest_files_within_the_budget() {
+    let t = tempfile::tempdir().unwrap();
+    // one model's file size, from a cache of its own
+    let probe = t.path().join("probe");
+    check(&spec(t.path(), "Probe", 5), &probe, None);
+    let size = std::fs::metadata(probe.join("code").join(only(&probe)))
+        .unwrap()
+        .len();
+
+    // room for one file and a half: each write evicts every other model's file, and none of
+    // them may evict the one another wrote after it, so exactly one survives
+    let budget = (size + size / 2).to_string();
+    let cache = t.path().join("cache");
+    let specs: Vec<PathBuf> = (0..6)
+        .map(|k| spec(t.path(), &format!("Race{k}"), 5 + k))
+        .collect();
+    let children: Vec<_> = specs
+        .iter()
+        .map(|tla| {
+            check_cmd(tla, &cache, Some(&budget))
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .expect("spawn warpspec check")
+        })
+        .collect();
+    for mut c in children {
+        assert!(c.wait().unwrap().success());
+    }
+    let left = names(&cache);
+    assert_eq!(left.len(), 1, "{left:?}");
+    let len = std::fs::metadata(cache.join("code").join(&left[0]))
+        .unwrap()
+        .len();
+    assert!(len <= size + size / 2, "{len} of {budget}");
 }

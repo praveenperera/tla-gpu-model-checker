@@ -343,6 +343,9 @@ pub fn prepare(
 
 fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Result<Ready> {
     let start = Instant::now();
+    // code this process may not map executable cannot run, however it was compiled, so a check
+    // learns it here, where it can still take another backend, rather than once it runs
+    warpspec_cranelift::can_run_code().map_err(|e| eyre!("{e}"))?;
     let src = std::fs::read_to_string(model_rs)
         .wrap_err_with(|| format!("read the generated model {}", model_rs.display()))?;
     let text = std::fs::read_to_string(description)

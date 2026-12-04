@@ -64,6 +64,12 @@ mod traced;
 pub mod wscode;
 
 pub use image::target_id;
+
+/// Whether this process may map compiled code executable, as loading any model needs: an error
+/// naming why not, so a caller can choose another backend before it compiles anything
+pub fn can_run_code() -> Result<(), Error> {
+    exec::probe().map_err(|e| Error::new("module", format!("map compiled code executable: {e}")))
+}
 pub use intern::Arena;
 pub use live::{LiveImage, LiveModel, LiveStateFn, LiveStepFaultFn, LiveStepFn};
 pub use traced::TracedModel;

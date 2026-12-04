@@ -30,6 +30,13 @@ const TOUCH_AFTER: Duration = Duration::from_secs(3600);
 /// How old a partial file must be before a write takes it for one a dead process left
 const PARTIAL_AGE: Duration = Duration::from_secs(3600);
 const SUFFIX: &str = ".wscode";
+/// The lock in `code/` a write holds while it files its model and tidies, so two writers never
+/// both count the other's new file over the budget and evict it
+pub const LOCK: &str = "write.lock";
+/// The largest file the cache writes or reads, whatever the budget: a compiled model is
+/// kilobytes to a few megabytes, so a larger file is a damaged one, which a hit must not
+/// allocate for
+const MAX_FILE: u64 = 256 << 20;
 
 /// The `code/` directory of a cache and the budget it keeps to
 #[derive(Clone, Debug)]
@@ -126,19 +133,31 @@ impl CodeCache {
         self.dir.join(key.file_name())
     }
 
-    /// The compiled model filed under `key`, or None when there is none or it is unreadable,
-    /// which a write then replaces. Reads that one file only
+    /// The largest file this cache writes, and so reads: one larger than the whole budget is
+    /// never kept
+    fn file_limit(&self) -> u64 {
+        self.max.min(MAX_FILE)
+    }
+
+    /// The compiled model filed under `key`, or None when there is none or it is unreadable
+    /// or larger than any this cache writes, which it removes for a write to replace. Reads
+    /// that one file only, and at most [`MAX_FILE`] bytes of it
     pub fn get(&self, key: &Key) -> Option<Artifact> {
         if self.max == 0 {
             return None;
         }
         let path = self.path(key);
-        let mut file = std::fs::File::open(&path).ok()?;
+        let file = std::fs::File::open(&path).ok()?;
         let meta = file.metadata().ok()?;
-        let mut bytes = Vec::with_capacity(meta.len() as usize);
-        std::io::Read::read_to_end(&mut file, &mut bytes).ok()?;
-        drop(file);
-        match Artifact::decode(&bytes, key.file_name().as_bytes()) {
+        let limit = self.file_limit();
+        // one past the limit, so a file that grew since its metadata was read is caught too
+        let mut bytes = Vec::with_capacity(meta.len().min(limit) as usize);
+        std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes).ok()?;
+        let decoded = match bytes.len() as u64 > limit {
+            true => Err("a file larger than any this cache writes".to_string()),
+            false => Artifact::decode(&bytes, key.file_name().as_bytes()),
+        };
+        match decoded {
             Ok(a) => {
                 let stale = meta
                     .modified()
@@ -161,12 +180,12 @@ impl CodeCache {
         }
     }
 
-    /// Files `artifact` under `key`, then tidies the cache; a file larger than the whole
-    /// budget is not kept
+    /// Files `artifact` under `key`, then tidies the cache, holding [`LOCK`] for both; a file
+    /// larger than the whole budget is not kept
     pub fn put(&self, key: &Key, artifact: &Artifact) -> Result<Tidied, String> {
         let name = key.file_name();
         let bytes = artifact.encode(name.as_bytes());
-        if bytes.len() as u64 > self.max {
+        if bytes.len() as u64 > self.file_limit() {
             return Ok(Tidied::default());
         }
         std::fs::create_dir_all(&self.dir)
@@ -176,6 +195,17 @@ impl CodeCache {
             .dir
             .join(format!("{name}.partial-{}", std::process::id()));
         std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
+        let lock_path = self.dir.join(LOCK);
+        let lock = std::fs::File::options()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&lock_path)
+            .and_then(|f| f.lock().map(|()| f))
+            .map_err(|e| {
+                let _ = std::fs::remove_file(&tmp);
+                format!("lock {}: {e}", lock_path.display())
+            })?;
         if let Err(e) = std::fs::rename(&tmp, &path) {
             let _ = std::fs::remove_file(&tmp);
             return Err(format!(
@@ -184,7 +214,9 @@ impl CodeCache {
                 path.display()
             ));
         }
-        Ok(self.tidy(&name))
+        let tidied = self.tidy(&name);
+        drop(lock);
+        Ok(tidied)
     }
 
     /// Removes other builds' files and dead writers' partial files, then this build's least

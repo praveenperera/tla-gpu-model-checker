@@ -667,6 +667,42 @@ fn lamport_mutex_finds_its_cfg_and_matches_tlc() {
     assert_eq!(counts(&v), (724_274, 2_729_079, 61));
 }
 
+/// The drivers parse their command line in warpspec's own process as a runner process does: a
+/// usage error is the run's error, with clap's message, rather than an exit of warpspec with
+/// its output still captured
+#[test]
+fn a_runner_usage_error_reports_alike_in_process_and_isolated() {
+    let args = [
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--cpu",
+        "--json",
+        "--compact",
+        "16",
+        "--spill=-spill",
+    ];
+    let mut got = Vec::new();
+    for isolate in [false, true] {
+        let mut cmd = warpspec(&args);
+        if isolate {
+            cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
+        } else {
+            cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "stopped", "isolate {isolate}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "isolate {isolate}: {v}");
+        let message = v["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("unexpected argument '-s' found"),
+            "isolate {isolate}: {v}"
+        );
+        got.push((out.status.code(), v["error"].clone()));
+    }
+    assert_eq!(got[0], got[1]);
+}
+
 #[test]
 fn invariant_violation_exits_12_and_names_the_invariant() {
     let json_run = run(&["check", "cli/tests/specs/Jugs.tla", "--cpu", "--json"]);
@@ -8195,13 +8231,92 @@ fn a_checkpointing_spill_killed_by_a_signal_leaves_no_spill_directory() {
     }
 }
 
+/// A spilling check that runs in warpspec's own process, ended by a signal, dies of it and
+/// leaves no spill directory, as one whose runner is a child does
+#[cfg(unix)]
+#[test]
+fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+
+    let log = target().join("inproc_spill_signal.log");
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        let spill = fresh_dir(&format!("inproc-spill-sig{sig}"));
+        std::fs::create_dir_all(&spill).expect("spill dir");
+        let mut cmd = warpspec(&[
+            "check",
+            "cli/tests/specs/Slow.tla",
+            "--cpu",
+            "--threads",
+            "2",
+            "--compact",
+            "1024",
+            "--spill",
+            spill.to_str().expect("utf-8"),
+            "--spill-ram",
+            "0",
+        ]);
+        cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
+        // a shell without job control starts background commands with SIGINT ignored, which
+        // warpspec keeps, so it starts from the default; SIGQUIT's default also dumps core
+        // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).expect("create the log"))
+            .spawn()
+            .expect("spawn warpspec");
+        let pid = child.id();
+        // the spill tier names its directory by the pid of the process that searches, which
+        // here is warpspec itself
+        let ours = format!("warpspec-spill-{pid}-");
+        let start = Instant::now();
+        while !std::fs::read_dir(&spill)
+            .expect("spill dir")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&ours))
+        {
+            if start.elapsed() > std::time::Duration::from_secs(900) {
+                let _ = child.kill();
+                panic!(
+                    "no spill directory of {pid} appeared: {}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // SAFETY: kill has no memory-safety preconditions
+        assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
+        let status = child.wait().expect("wait for warpspec");
+        assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
+        let left: Vec<_> = std::fs::read_dir(&spill)
+            .expect("spill dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "signal {sig} left {left:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn killing_warpspec_kills_its_runner() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Stdio;
 
-    // SIGKILL runs no handler in warpspec: the runner's parent-death signal ends it
+    // SIGKILL runs no handler in warpspec: the runner's parent-death signal ends it. A check
+    // runs in warpspec's own process unless asked to isolate it
     let log = target().join("killing_warpspec.log");
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT, libc::SIGKILL] {
         let mut cmd = warpspec(&[
@@ -8211,6 +8326,7 @@ fn killing_warpspec_kills_its_runner() {
             "--threads",
             "2",
         ]);
+        cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
         // a shell without job control starts background commands with SIGINT ignored,
         // which warpspec keeps, so warpspec starts from the default. SIGQUIT's default
         // also dumps core, which the test has no use for
@@ -9736,6 +9852,35 @@ mod runtime_builtins {
                     .contains("the search runs on one worker"),
                 "{backend}: {v}"
             );
+        }
+    }
+
+    /// A successor is checked against the registers as Next leaves them when it generates it,
+    /// even when the auto-sized table, at 4,096 slots, has no room for it yet: Fan sets
+    /// register 0 to `x` before building `x`'s successors, and a later state's TLCSet must not
+    /// pass the violation at `x = 600, y = 1` (TLC: exit 12 there)
+    #[test]
+    fn a_successor_is_checked_with_the_registers_it_was_generated_under() {
+        let spec = "cli/tests/specs/RuntimeChunks.tla";
+        for backend in BACKENDS {
+            for sizing in [&[][..], &["--slots", "1048576"][..]] {
+                let args = [
+                    &["check", spec, "--cpu", "--json", "--cpu-backend", backend][..],
+                    sizing,
+                ]
+                .concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{backend} {sizing:?}: {v}");
+                assert_eq!(v["result"], "violation", "{backend} {sizing:?}: {v}");
+                let trace = v["trace"].as_array().expect("a trace");
+                let last = &trace.last().expect("a state")["vars"];
+                assert_eq!(
+                    (&last["x"], &last["y"]),
+                    (&serde_json::json!(600), &serde_json::json!(1)),
+                    "{backend} {sizing:?}: {v}"
+                );
+            }
         }
     }
 

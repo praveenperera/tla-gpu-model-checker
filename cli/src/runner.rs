@@ -621,10 +621,38 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
         Search::Bfs(bfs) => spill_dirs(bfs, plan.skip_liveness),
         _ => Vec::new(),
     };
-    let out = crate::zero_rustc::inproc::run(model, cache.as_deref(), args).ok()?;
+    let pid = std::process::id();
+    let run = || crate::zero_rustc::inproc::run(model, cache.as_deref(), args);
+    let out = if spills.is_empty() {
+        run()
+    } else {
+        // a signal would end this process with the spill directory the drivers remove only as
+        // they return still on disk: hold it off, and on one remove the directory and die of it
+        let deferred = crate::proc::Deferred::start();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if deferred.signalled() {
+                        remove_spill_dirs(&spills, pid);
+                        deferred.end();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+            let out = run();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            out
+        });
+        remove_spill_dirs(&spills, pid);
+        // dies of a signal that came as the run ended, now the directory is gone
+        drop(deferred);
+        out
+    }
+    .ok()?;
     // what a run that stopped on an error left behind; a run killed by a signal leaves only
     // an empty directory, as the spill tier unlinks its files once written
-    remove_spill_dirs(&spills, std::process::id());
+    remove_spill_dirs(&spills, pid);
     Some(RunOutput {
         success: out.success,
         stdout: out.stdout,
@@ -693,7 +721,16 @@ fn remove_spill_dirs(dirs: &[&Path], pid: u32) {
                 .to_str()
                 .is_some_and(|n| n.starts_with(&prefix))
             {
-                let _ = std::fs::remove_dir_all(e.path());
+                // a search still running in this process may add a file as the directory goes,
+                // which fails the removal, so it tries again
+                for _ in 0..100 {
+                    match std::fs::remove_dir_all(e.path()) {
+                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        _ => break,
+                    }
+                }
             }
         }
     }
