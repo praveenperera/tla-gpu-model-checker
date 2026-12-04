@@ -623,7 +623,7 @@ impl<'a> Gen<'a> {
     }
 
     /// Raises TLC's error where `sure` holds and stops the run where `unsure` does
-    fn raise_sure(&self, cx: &mut Cx, (sure, unsure): (V, V)) -> R<()> {
+    pub(super) fn raise_sure(&self, cx: &mut Cx, (sure, unsure): (V, V)) -> R<()> {
         for (c, kind) in [(sure, Kind::Error), (unsure, Kind::Overflow)] {
             if !matches!(c, V::C(CV::Bool(false))) {
                 let ok = self.not(cx, c)?;
@@ -798,7 +798,7 @@ impl<'a> Gen<'a> {
     /// one length compare element by element up to the first that differs, so a clash within
     /// one is reached only where every earlier element is equal; any other runtime function
     /// or set is looked into only where it is compared, so a clash inside one is unsure
-    fn clash_with(&self, cx: &mut Cx, a: &V, b: &CV) -> R<(V, V)> {
+    pub(super) fn clash_with(&self, cx: &mut Cx, a: &V, b: &CV) -> R<(V, V)> {
         let no = || V::C(CV::Bool(false));
         match (a, b) {
             (V::C(_) | V::E(..), _) => Ok((self.cmp_clash(cx, a, &V::C(b.clone()))?, no())),
@@ -1452,25 +1452,8 @@ impl<'a> Gen<'a> {
             let bit = self.dom_bit(cx, &dom, i);
             let hit = self.and(cx, hit, bit)?;
             let old = vals[i].clone();
-            vals[i] = match &hit {
-                V::C(CV::Bool(false)) => old,
-                V::C(CV::Bool(true)) => self.except_at(cx, env, old, rest, e)?,
-                _ => {
-                    let cs = bv(&hit)?;
-                    match Self::under(cx, &cs, true, |cx| {
-                        self.except_at(cx, env, old.clone(), rest, e)
-                    }) {
-                        Ok(upd) => self.select(cx, &hit, upd, old)?,
-                        // TLC evaluates the replacement only where the key is in the domain
-                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                            let ok = self.not(cx, hit)?;
-                            self.check(cx, bv(&ok)?, Kind::Error);
-                            old
-                        }
-                        Err(m) => return Err(m),
-                    }
-                }
-            };
+            // TLC evaluates the replacement only where the key is in the domain
+            vals[i] = self.except_where(cx, env, &hit, old, rest, e)?;
         }
         Ok(V::Map { keys, dom, vals })
     }

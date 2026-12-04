@@ -773,8 +773,9 @@ fn iv(v: &V) -> R<String> {
     match v {
         V::C(CV::Int(i)) => Ok(int_lit(*i)),
         V::I(c) => Ok(c.clone()),
-        // TLC stops on a constant that is no integer where it needs one, as in `TRUE + 1`
-        V::C(_) => Err(eval_error(format!("expected an integer, got {v:?}"))),
+        // TLC stops on a constant or Boolean that is no integer where it needs one, as in
+        // `TRUE + 1`
+        V::C(_) | V::B(_) => Err(eval_error(format!("expected an integer, got {v:?}"))),
         _ => Err(format!("expected an integer, got {v:?}")),
     }
 }
@@ -3681,18 +3682,26 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// TLC's `a = b` where one side is a variant record and the other a constant that is no
-    /// record, such as a tuple, taken per field set the variant may have as TLC compares a
-    /// value of that domain with the constant: FALSE or TLC's error by side and size, as
-    /// `<<1, 2>> = [f |-> 0]` is FALSE while `[f |-> 0] = <<1, 2>>` and `<<0>> = [f |-> 0]`
-    /// stop TLC. None for other sides, or where the outcome depends on the fields' values
+    /// TLC's `a = b` where one side is a variant record and the other a value that is no
+    /// record, a constant or a tuple, taken per field set the variant may have as TLC
+    /// compares a value of that domain with the other: FALSE or TLC's error by side and size,
+    /// as `<<1, 2>> = [f |-> 0]` is FALSE while `[f |-> 0] = <<1, 2>>` and `<<0>> = [f |-> 0]`
+    /// stop TLC. A runtime tuple stands as one of its length, its elements never compared,
+    /// as no record's field name is an integer. None for other sides, or where the outcome
+    /// depends on the fields' or elements' values
     fn var_const_tri(&self, cx: &mut Cx, a: &V, b: &V) -> Option<Tri> {
-        let (u, c, k, var_left) = match (a, b) {
-            (V::Var(u, c, _), V::C(k)) => (u, c, k, true),
-            (V::C(k), V::Var(u, c, _)) => (u, c, k, false),
+        let (u, c, other, var_left) = match (a, b) {
+            (V::Var(u, c, _), V::C(_) | V::Tup(_)) => (u, c, b, true),
+            (V::C(_) | V::Tup(_), V::Var(u, c, _)) => (u, c, a, false),
             _ => return None,
         };
         let outcome = |sh: &CV, filler: &CV| -> Option<bool> {
+            let k = match other {
+                V::C(k) => k.clone(),
+                V::Tup(xs) => CV::Tup(vec![filler.clone(); xs.len()]),
+                _ => unreachable!(),
+            };
+            let k = &k;
             let rep = match sh {
                 CV::Set(names) => CV::Rec(
                     names
@@ -8606,7 +8615,9 @@ impl<'a> Gen<'a> {
             let mut cond = V::C(CV::Bool(true));
             let mut a2 = args.clone();
             for (i, x) in combo {
-                let e = self.eq(cx, &args[i], &V::C(x.clone()))?;
+                // which case the arguments are picks it, a comparison TLC never makes, so
+                // it raises none of TLC's errors on comparing them
+                let e = self.same(cx, &args[i], &V::C(x.clone()))?;
                 cond = self.and(cx, cond, e)?;
                 a2[i] = V::C(x);
             }
@@ -9939,9 +9950,16 @@ impl<'a> Gen<'a> {
         let Ty::Seq { elem, .. } = &**t else {
             unreachable!()
         };
-        // a constant key that is no integer is outside every sequence's domain, which TLC's
-        // EXCEPT leaves as it is
-        if matches!(key, V::C(k) if !matches!(k, CV::Int(_))) {
+        // TLC stops on a key that is no integer, a model value included, where the sequence
+        // has elements; an empty one is taken as the function built empty, such as
+        // `[p \in {} |-> 0]`, which TLC leaves as it is, rather than the tuple <<>>, which
+        // the run does not tell apart from it (`specs/regress/EmptyExcept.tla`)
+        if matches!(top(key), Some(k) if k != Top::Int) {
+            let len = self.seq_len(cx, t, c);
+            let empty = self.eq(cx, &len, &V::C(CV::Int(0)))?;
+            if !matches!(empty, V::C(CV::Bool(true))) {
+                self.check(cx, bv(&empty)?, Kind::Error);
+            }
             return Ok(V::Seq(t.clone(), c.to_string()));
         }
         let len = self.seq_len(cx, t, c);
@@ -10660,7 +10678,8 @@ impl<'a> Gen<'a> {
                 }
             });
         }
-        acc.ok_or_else(|| "EXCEPT on an enum of no function".into())
+        // every member raised TLC's error where it is held, so no state uses the value
+        Ok(acc.unwrap_or_else(|| V::E(u.clone(), c.to_string())))
     }
 
     /// `[v EXCEPT !path = e]`. TLC evaluates every index of the path once, before it looks
@@ -10728,10 +10747,8 @@ impl<'a> Gen<'a> {
                     let hit = self.eq(cx, key, &V::C(name.clone()))?;
                     let mut path = vec![V::C(name)];
                     path.extend_from_slice(rest);
-                    let upd = Self::under(cx, &bv(&hit)?, true, |cx| {
-                        self.except_at(cx, env, v.clone(), &path, e)
-                    })?;
-                    acc = self.select(cx, &hit, upd, acc)?;
+                    // the names differ, so where this one is the key the value is as it was
+                    acc = self.except_where(cx, env, &hit, acc, &path, e)?;
                 }
                 return Ok(acc);
             };
@@ -10747,17 +10764,10 @@ impl<'a> Gen<'a> {
             };
             let old = fs[i].1.clone();
             let has = self.has_field(cx, &V::E(u.clone(), c.clone()), f)?;
-            let new = match &has {
-                V::C(CV::Bool(false)) => return Ok(v),
-                V::C(_) => self.except_at(cx, env, old, rest, e)?,
-                V::B(g) => {
-                    let upd = Self::under(cx, g, true, |cx| {
-                        self.except_at(cx, env, old.clone(), rest, e)
-                    })?;
-                    self.select(cx, &has, upd, old)?
-                }
-                _ => unreachable!(),
-            };
+            if matches!(has, V::C(CV::Bool(false))) {
+                return Ok(v);
+            }
+            let new = self.except_where(cx, env, &has, old, rest, e)?;
             let mut fs = fs.clone();
             fs[i].1 = new;
             return Ok(V::Var(u.clone(), c.clone(), fs));
@@ -10807,33 +10817,64 @@ impl<'a> Gen<'a> {
             return Err(format!("EXCEPT on a non-function {v:?}"));
         };
         // TLC looks a record up by strings alone, a tuple by integers alone, and a key of
-        // another function by comparing it with the domain's keys
+        // another function by comparing it with the domain's keys, values inside included,
+        // as `map_except` does
         match &v {
             V::Rec(_) | V::C(CV::Rec(_)) => self.key_stops(cx, key, |t| t != Top::Str)?,
+            // an empty one is taken as the function built empty, which TLC leaves as it is,
+            // as for sequences (`seq_except`)
+            V::Tup(_) | V::C(CV::Tup(_)) if g.is_empty() => {}
             V::Tup(_) | V::C(CV::Tup(_)) => self.key_stops(cx, key, |t| t != Top::Int)?,
             _ => {
-                let ds: Vec<Top> = g.iter().map(|(d, _)| top_cv(d)).collect();
-                self.key_stops(cx, key, |t| {
-                    ds.iter().any(|&d| clash(t, d) == Some(Clash::Error))
-                })?
+                let (mut sure, mut unsure) = (V::C(CV::Bool(false)), V::C(CV::Bool(false)));
+                for (d, _) in &g {
+                    let (s, u) = self.clash_with(cx, key, d)?;
+                    sure = self.or(cx, sure, s)?;
+                    unsure = self.or(cx, unsure, u)?;
+                }
+                self.raise_sure(cx, (sure, unsure))?;
             }
         }
         let mut out = Vec::new();
         for (d, old) in g {
             let hit = self.eq(cx, key, &V::C(d.clone()))?;
-            let new = match hit {
-                V::C(CV::Bool(false)) => old,
-                V::C(CV::Bool(true)) => self.except_at(cx, env, old, rest, e)?,
-                _ => {
-                    cx.conds.push(bv(&hit)?);
-                    let upd = self.except_at(cx, env, old.clone(), rest, e);
-                    cx.conds.pop();
-                    self.select(cx, &hit, upd?, old)?
-                }
-            };
+            let new = self.except_where(cx, env, &hit, old, rest, e)?;
             out.push((d, new));
         }
         Ok(regraph(&v, out))
+    }
+
+    /// The EXCEPT of `old` at the rest `keys` of a path where `hit`, its key being present,
+    /// holds, and `old` elsewhere. TLC evaluates the replacement only where the key is
+    /// present, so one that is TLC's own error, such as `@ + 1` on a Boolean, is raised only
+    /// there
+    pub(super) fn except_where(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        hit: &V,
+        old: V,
+        keys: &[V],
+        e: &'a Ast,
+    ) -> R<V> {
+        match hit {
+            V::C(CV::Bool(false)) => Ok(old),
+            V::C(CV::Bool(true)) => self.except_at(cx, env, old, keys, e),
+            _ => {
+                let cs = bv(hit)?;
+                match Self::under(cx, &cs, true, |cx| {
+                    self.except_at(cx, env, old.clone(), keys, e)
+                }) {
+                    Ok(upd) => self.select(cx, hit, upd, old),
+                    Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                        let ok = self.not(cx, hit.clone())?;
+                        self.check(cx, bv(&ok)?, Kind::Error);
+                        Ok(old)
+                    }
+                    Err(m) => Err(m),
+                }
+            }
+        }
     }
 
     /// Raises TLC's error where the EXCEPT key `key` is of a kind `stops` says TLC cannot

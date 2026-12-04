@@ -5891,6 +5891,123 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/ExceptNullableNestedKey.tla",
+      "models": [
+        {
+          "path": "specs/regress/ExceptNullableNestedKey.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ExceptNestedKeyClash.tla",
+      "models": [
+        {
+          "path": "specs/regress/ExceptNestedKeyClash.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/FoldMixedNestedUnreached.tla",
+      "models": [
+        {
+          "path": "specs/regress/FoldMixedNestedUnreached.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/FoldDisjointNested.tla",
+      "models": [
+        {
+          "path": "specs/regress/FoldDisjointNested.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ExceptAbsentReplacement.tla",
+      "models": [
+        {
+          "path": "specs/regress/ExceptAbsentReplacement.cfg",
+          "result": "success",
+          "distinctStates": 3,
+          "totalStates": 7,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ExceptOnlyBadReplacement.tla",
+      "models": [
+        {
+          "path": "specs/regress/ExceptOnlyBadReplacement.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarRuntimeTuple.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarRuntimeTuple.cfg",
+          "result": "success",
+          "distinctStates": 132,
+          "totalStates": 8582,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarRuntimeTupleRight.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarRuntimeTupleRight.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarRuntimeTupleEq.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarRuntimeTupleEq.cfg",
+          "result": "success",
+          "distinctStates": 132,
+          "totalStates": 8582,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarRuntimeTupleEqRight.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarRuntimeTupleEqRight.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarTransferShape.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarTransferShape.cfg",
+          "result": "success",
+          "distinctStates": 4289,
+          "totalStates": 8514,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }
