@@ -459,3 +459,34 @@ fn emptiness_stops_at_the_first_empty_set() {
         }
     }
 }
+
+/// TLC's `f @@ g` is a function, so merging a record with `<<>>` compares as a function, with
+/// unequal domain sizes deciding (exit 0, 1 distinct state, 2 generated), and a value that is
+/// no function stops it. A variable holding one of 101 records or a model value is past what
+/// the generator tells apart: TLC stops on the model value (exit 75), and the generator
+/// stops as unsure (exit 76) rather than pass
+#[test]
+fn an_empty_merge_is_a_function() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let rec = |name: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nr == IF x = 0 THEN [a |-> 0] ELSE [a |-> 0, b |-> 0]\nInv == {inv}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        )
+    };
+    let wide = "---- MODULE EmptyNullableWide ----\nEXTENDS Integers, Sequences, TLC\nCONSTANT Null\nVARIABLES x, r\nInv == (<<>> @@ r) = r\nInit == x = 0 /\\ r \\in ({[a |-> i] : i \\in 0..100} \\cup {Null})\nNext == UNCHANGED <<x, r>>\n====\n";
+    for b in BACKENDS {
+        for (name, inv) in [
+            ("EmptyVarRec", "(<<>> @@ r) # <<0, 0, 0>>"),
+            ("EmptyVarRecRight", "(r @@ <<>>) # <<0, 0, 0>>"),
+        ] {
+            let (code, v) = check(dir.path(), name, &rec(name, inv), cfg, b);
+            assert_eq!(code, Some(0), "{name} {b}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} {b}: {v}");
+        }
+        let cfg = format!("CONSTANT Null = Null\n{cfg}");
+        let (code, v) = check(dir.path(), "EmptyNullableWide", wide, &cfg, b);
+        assert_eq!(code, Some(76), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
+    }
+}

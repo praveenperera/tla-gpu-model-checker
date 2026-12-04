@@ -1371,12 +1371,15 @@ impl<'a> Gen<'a> {
         let (Some(kf), Some(kg)) = (self.keys_of(f), self.keys_of(g)) else {
             return Ok(None);
         };
-        // a function with no key adds none, so the other is the result as it is held, and
-        // `<<>> @@ s` stays a sequence that Len, Head and Append take
-        if kf.is_empty() {
+        // a function with no key adds none, so a sequence or map is the result as it is held,
+        // and `<<>> @@ s` stays a sequence that Len, Head and Append take. Anything else, such
+        // as a record or a value that may be a model value, goes through `as_map`, which TLC's
+        // function check and its function comparisons come from, as TLC's result is a function
+        let held = |v: &V| matches!(v, V::Seq(..) | V::Map { .. });
+        if kf.is_empty() && held(g) {
             return Ok(Some(g.clone()));
         }
-        if kg.is_empty() {
+        if kg.is_empty() && held(f) {
             return Ok(Some(f.clone()));
         }
         let Some(keys) = self.map_keys(f, g) else {
