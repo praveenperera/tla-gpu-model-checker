@@ -4,13 +4,17 @@
 //! A file holds the search's [`ModelImage`] and, for a model whose PROPERTIES need the
 //! liveness pass, its [`LiveImage`]: each the relocatable machine code, the constants it reads
 //! and the list of runtime functions its import table names (see `image.rs`). There is no
-//! debug or unwind information. The file is stamped with the key its writer filed it under,
-//! which must cover everything that decides what the code means (the format, the model ABI,
-//! the CPU target, the build and the model), and checksummed, so a file that is another
-//! key's, truncated or corrupted is refused rather than run
+//! debug or unwind information. The file is stamped with the CPU target it was compiled for
+//! ([`crate::target_id`]: the triple, the ISA's features and Cranelift's settings) and with
+//! the key its writer filed it under, which must cover everything else that decides what the
+//! code means (the format, the model ABI, the build and the model), and checksummed, so a file
+//! for another CPU, another key's, or one truncated or corrupted is refused rather than run.
+//! None of that proves the machine code is what this build compiles, which only the file's
+//! writer can vouch for, so [`Artifact::decode`] is unsafe
 //!
 //! ```text
-//! magic "WSCODE\0\n"  format u32  key (u32 length, bytes)  body length u64  checksum u64
+//! magic "WSCODE\0\n"  format u32  target (u32 length, bytes)  key (u32 length, bytes)
+//! body length u64  checksum u64
 //! body: meta JSON (u32 length, bytes, Init's states left out)  Init's states (u32 count, u64s)
 //!       arena seed JSON (u32 length, bytes; `null` without an arena)
 //!       has invariant_failed u8  model image  has liveness u8  [3 × u32 widths, live image]
@@ -23,7 +27,7 @@ use crate::{LiveImage, ModelImage};
 
 /// The version of the layout below; a change to it, or to how an image's code reaches its data
 /// and imports, takes a new one
-pub const FORMAT: u32 = 2;
+pub const FORMAT: u32 = 3;
 
 const MAGIC: &[u8; 8] = b"WSCODE\0\n";
 
@@ -36,8 +40,10 @@ pub struct Artifact {
 }
 
 impl Artifact {
-    /// The file's bytes, stamped with `key`
-    pub fn encode(&self, key: &[u8]) -> Vec<u8> {
+    /// The file's bytes, stamped with this host's CPU target and `key`; an error only when
+    /// Cranelift has no target for this host, which compiled nothing
+    pub fn encode(&self, key: &[u8]) -> Result<Vec<u8>, String> {
+        let target = crate::target_id().map_err(|e| e.to_string())?;
         let (image, meta, one_by_one, intern) = self.model.parts();
         let mut body = Vec::with_capacity(image.size() + 4096);
         let mut bare = meta.clone();
@@ -70,16 +76,25 @@ impl Artifact {
         let mut out = Vec::with_capacity(body.len() + 64 + key.len());
         out.extend_from_slice(MAGIC);
         put_u32(&mut out, FORMAT);
+        put_bytes(&mut out, target.as_bytes());
         put_bytes(&mut out, key);
         out.extend_from_slice(&(body.len() as u64).to_le_bytes());
         out.extend_from_slice(&checksum(&body).to_le_bytes());
         out.extend_from_slice(&body);
-        out
+        Ok(out)
     }
 
-    /// The artifact `encode` wrote stamped with `key`; an error for a file of another key or
-    /// format, or one cut short or corrupted
-    pub fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
+    /// The artifact `encode` wrote stamped with `key`; an error for a file of another format,
+    /// CPU target or key, or one cut short or corrupted
+    ///
+    /// # Safety
+    ///
+    /// Loading what this returns maps the file's machine code executable and runs it, and the
+    /// checks above catch a mistake, not a forgery: `bytes` must be what [`Artifact::encode`]
+    /// wrote, in a build of this crate whose compiler emits the same code, which the key must
+    /// name. Bytes from anyone the caller does not trust as it trusts its own executable may
+    /// run anything
+    pub unsafe fn decode(bytes: &[u8], key: &[u8]) -> Result<Self, String> {
         let mut r = Reader(bytes);
         if r.take(MAGIC.len())? != MAGIC {
             return Err("not a .wscode file".into());
@@ -88,6 +103,14 @@ impl Artifact {
         if format != FORMAT {
             return Err(format!(
                 "a .wscode file of format {format}, not this build's {FORMAT}"
+            ));
+        }
+        let target = crate::target_id().map_err(|e| e.to_string())?;
+        let theirs = r.bytes()?;
+        if theirs != target.as_bytes() {
+            return Err(format!(
+                "a .wscode file compiled for {}, not this host's {target}",
+                String::from_utf8_lossy(theirs)
             ));
         }
         if r.bytes()? != key {

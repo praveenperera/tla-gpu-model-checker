@@ -14,9 +14,12 @@
 //!   `WARPSPEC_ISOLATE_RUNNER=1`
 //!
 //! Capturing swaps file descriptors 1 and 2 for pipes, so nothing else in this process may
-//! print while the drivers run; `warpspec check` prints nothing until the run ends
+//! print to them while the drivers run; `warpspec check` prints nothing until the run ends, but
+//! for live progress, which the drivers hand over through a hook rather than as lines on their
+//! stderr, and which the reporter writes through [`own_stdout`] and [`own_stderr`]
 
 use std::ffi::OsString;
+use std::io::Write;
 use std::path::Path;
 
 use super::code_cache::CodeCache;
@@ -47,6 +50,8 @@ pub fn run(
     args: Vec<OsString>,
 ) -> std::io::Result<Captured> {
     let capture = capture::Capture::start()?;
+    let file_size = capture::FileSizeSignal::ignore();
+    let progress = Progress::hook();
     let (model, cache) = (model.clone(), cache.map(Path::to_path_buf));
     let ran = std::thread::Builder::new()
         .name("runner".into())
@@ -57,12 +62,44 @@ pub fn run(
             t.join()
                 .map_err(|_| std::io::Error::other("the runner thread panicked"))
         });
+    drop(progress);
+    drop(file_size);
     let (stdout, stderr) = capture.finish()?;
     Ok(Captured {
         success: ran?,
         stdout: String::from_utf8_lossy(&stdout).into_owned(),
         stderr: String::from_utf8_lossy(&stderr).into_owned(),
     })
+}
+
+/// The drivers' counts handed to the progress meter while they run, as a runner child's
+/// progress lines are when the meter is on; none of an earlier run carries over
+struct Progress;
+
+impl Progress {
+    fn hook() -> Self {
+        tla_gpu_host::progress::reset();
+        if crate::progress::active() {
+            tla_gpu_host::progress::set_hook(Some(crate::progress::from_drivers));
+        }
+        Progress
+    }
+}
+
+impl Drop for Progress {
+    fn drop(&mut self) {
+        tla_gpu_host::progress::set_hook(None);
+    }
+}
+
+/// This process's own stdout, which the drivers' capture does not take while they run
+pub fn own_stdout() -> Box<dyn Write> {
+    capture::own(1).unwrap_or_else(|| Box::new(std::io::stdout()))
+}
+
+/// This process's own stderr, which the drivers' capture does not take while they run
+pub fn own_stderr() -> Box<dyn Write> {
+    capture::own(2).unwrap_or_else(|| Box::new(std::io::stderr()))
 }
 
 /// Installs the model and runs the drivers, printing an error or a panic as the runner
@@ -100,9 +137,33 @@ fn drivers(model: &ZeroModel, cache: Option<&Path>, args: Vec<OsString>) -> bool
 
 #[cfg(unix)]
 mod capture {
-    use std::io::{self, Read, Write as _};
-    use std::os::fd::{AsRawFd, RawFd};
+    use std::io::{self, Read, Write};
+    use std::os::fd::{AsRawFd, FromRawFd, RawFd};
+    use std::sync::{Mutex, PoisonError};
     use std::thread::JoinHandle;
+
+    /// The descriptors 1 and 2 were before a capture took them, while it holds them
+    static SAVED: Mutex<Option<[RawFd; 2]>> = Mutex::new(None);
+
+    /// A writer to a copy of descriptor `fd` (1 or 2) as this process holds it apart from a
+    /// capture: the one saved while a capture runs, else `fd` itself. Writing to a copy holds
+    /// no lock, so a write that blocks on a full pipe never holds up a capture. None when no
+    /// copy can be made
+    pub(super) fn own(fd: RawFd) -> Option<Box<dyn Write>> {
+        let copy = {
+            let saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+            let from = saved.map_or(fd, |s| s[fd as usize - 1]);
+            // SAFETY: fcntl takes a descriptor only
+            unsafe { libc::fcntl(from, libc::F_DUPFD_CLOEXEC, 3) }
+        };
+        if copy < 0 {
+            return None;
+        }
+        // what this process buffered for its stdout goes first, wherever 1 points
+        let _ = io::stdout().flush();
+        // SAFETY: `copy` is a new descriptor that nothing else holds
+        Some(Box::new(unsafe { std::fs::File::from_raw_fd(copy) }))
+    }
 
     /// Descriptors 1 and 2 swapped for pipes, each drained by a thread of its own
     pub(super) struct Capture {
@@ -114,14 +175,21 @@ mod capture {
     impl Capture {
         pub(super) fn start() -> io::Result<Self> {
             io::stdout().flush()?;
+            // held across the swap, so a writer to this process's own descriptors finds either
+            // both as they were or both saved
+            let mut saved = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
             let (out_fd, out) = swap(1)?;
             let (err_fd, err) = match swap(2) {
                 Ok(x) => x,
                 Err(e) => {
+                    // restore takes the lock itself
+                    drop(saved);
                     restore(&[out_fd]);
                     return Err(e);
                 }
             };
+            *saved = Some([out_fd, err_fd]);
+            drop(saved);
             Ok(Capture {
                 saved: [out_fd, err_fd],
                 readers: Some([out, err]),
@@ -176,8 +244,39 @@ mod capture {
         Ok((saved, reader))
     }
 
-    /// Puts each saved descriptor back as 1, then 2, and closes the copy
+    /// SIGXFSZ ignored while the drivers run, so a write past the file size limit fails with
+    /// EFBIG, which the drivers report as an error, instead of killing `warpspec` before it
+    /// prints its report; a runner child, killed by it, is reported as stopped. The previous
+    /// disposition comes back on drop, so a child started later gets it
+    pub(super) struct FileSizeSignal(Option<libc::sigaction>);
+
+    impl FileSizeSignal {
+        pub(super) fn ignore() -> Self {
+            // SAFETY: sigaction is filled in before use, and SIG_IGN runs no code
+            unsafe {
+                let mut ign: libc::sigaction = std::mem::zeroed();
+                ign.sa_sigaction = libc::SIG_IGN;
+                let mut old: libc::sigaction = std::mem::zeroed();
+                let set = libc::sigaction(libc::SIGXFSZ, &ign, &mut old) == 0;
+                FileSizeSignal(set.then_some(old))
+            }
+        }
+    }
+
+    impl Drop for FileSizeSignal {
+        fn drop(&mut self) {
+            if let Some(old) = &self.0 {
+                // SAFETY: `old` is the disposition sigaction gave back
+                unsafe { libc::sigaction(libc::SIGXFSZ, old, std::ptr::null_mut()) };
+            }
+        }
+    }
+
+    /// Puts each saved descriptor back as 1, then 2, and closes the copy, once writers to this
+    /// process's own descriptors no longer take them
     fn restore(saved: &[RawFd]) {
+        let mut held = SAVED.lock().unwrap_or_else(PoisonError::into_inner);
+        *held = None;
         for (k, &s) in saved.iter().enumerate() {
             if s >= 0 {
                 // SAFETY: `s` is the copy `start` made of descriptor k + 1
@@ -206,6 +305,18 @@ mod capture {
 
         pub(super) fn finish(self) -> io::Result<(Vec<u8>, Vec<u8>)> {
             Ok((Vec::new(), Vec::new()))
+        }
+    }
+
+    pub(super) fn own(_: i32) -> Option<Box<dyn io::Write>> {
+        None
+    }
+
+    pub(super) struct FileSizeSignal;
+
+    impl FileSizeSignal {
+        pub(super) fn ignore() -> Self {
+            FileSizeSignal
         }
     }
 }

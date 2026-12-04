@@ -155,7 +155,10 @@ impl CodeCache {
         std::io::Read::read_to_end(&mut std::io::Read::take(file, limit + 1), &mut bytes).ok()?;
         let decoded = match bytes.len() as u64 > limit {
             true => Err("a file larger than any this cache writes".to_string()),
-            false => Artifact::decode(&bytes, key.file_name().as_bytes()),
+            // SAFETY: a file named for this key was written by `put` in a warpspec of this
+            // build, as `<build>` names CODE_BUILD, the format and the CPU target: the cache
+            // directory is the user's own, as trusted as the executable reading it
+            false => unsafe { Artifact::decode(&bytes, key.file_name().as_bytes()) },
         };
         match decoded {
             Ok(a) => {
@@ -184,7 +187,7 @@ impl CodeCache {
     /// larger than the whole budget is not kept
     pub fn put(&self, key: &Key, artifact: &Artifact) -> Result<Tidied, String> {
         let name = key.file_name();
-        let bytes = artifact.encode(name.as_bytes());
+        let bytes = artifact.encode(name.as_bytes())?;
         if bytes.len() as u64 > self.file_limit() {
             return Ok(Tidied::default());
         }

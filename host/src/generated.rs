@@ -1675,6 +1675,16 @@ pub(crate) fn peak_rss() -> Option<u64> {
     Some(line.split_whitespace().nth(1)?.parse::<u64>().ok()? * 1024)
 }
 
+/// What an auto-sized table may grow into while a level runs: the memory budget, and the
+/// frontier held before this expansion began
+#[derive(Clone, Copy)]
+struct Room {
+    ram: u64,
+    /// Bytes of the level being expanded and of the next level so far, which stay in memory
+    frontier: u64,
+    st_bytes: u64,
+}
+
 struct CpuSink<'a, P: Spec> {
     table: &'a FpTable,
     /// The table this sink doubled `table` into when it had no room, which holds every key
@@ -1688,9 +1698,11 @@ struct CpuSink<'a, P: Spec> {
     /// Whether a state the table has no room for waits in `pending` for a bigger table, rather
     /// than stopping the run with `table full`
     keep: bool,
-    /// Whether the table grows here, mid-level, when it has no room, rather than the state
-    /// waiting: for a model that writes TLC's registers, alone on its worker
-    grow_here: bool,
+    /// The budget the table grows within here, mid-level, when it has no room, rather than the
+    /// state waiting: for a model that writes TLC's registers, alone on its worker
+    grow_here: Option<Room>,
+    /// Why the table could not grow here, which stops the run
+    no_room: Option<&'static str>,
     next: Vec<P::St>,
     pending: Vec<P::St>,
     gen_all: u64,
@@ -1704,14 +1716,17 @@ struct CpuSink<'a, P: Spec> {
 
 impl<'a, P: Spec> CpuSink<'a, P> {
     /// A sink inserting into `table`; `solo` says no other sink inserts into it at once
-    fn new(table: &'a FpTable, keep: bool, solo: bool) -> Self {
+    /// A sink inserting into `table`, which may grow within `room` when it is auto-sized;
+    /// `solo` says no other sink inserts into it at once
+    fn new(table: &'a FpTable, room: Option<Room>, solo: bool) -> Self {
+        let keep = room.is_some();
         // a successor left waiting for room has its invariants checked at the level's end, after
         // every later state's TLCSet, where TLC checks it as Next generates it with the
         // registers as they are then; a model that writes registers runs on one worker, so its
         // sink grows the table instead and no successor of it waits
-        let grow_here = keep && solo && writes_registers::<P>();
+        let grow_here = room.filter(|_| solo && writes_registers::<P>());
         let probes = if keep { AUTO_PROBES } else { MAX_PROBE };
-        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
+        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
     }
 
     /// Adds `s` to the table and, when it is new, to the next level
@@ -1735,11 +1750,17 @@ impl<'a, P: Spec> CpuSink<'a, P> {
 
                     self.next.push(*s);
                 }
-                _ if self.grow_here => {
-                    if self.grow() {
-                        continue;
+                _ if let Some(room) = self.grow_here => {
+                    match self.grow(room) {
+                        Ok(()) => continue,
+                        Err(why) => {
+                            // the first failure is the one the run reports
+                            if !halted::<P>() {
+                                self.no_room = Some(why);
+                            }
+                            self.fail(ERR_TABLE_FULL);
+                        }
                     }
-                    self.err |= ERR_TABLE_FULL;
                 }
                 _ => self.full(s),
             }
@@ -1748,22 +1769,22 @@ impl<'a, P: Spec> CpuSink<'a, P> {
     }
 
     /// Doubles the table this sink inserts into, for a model that writes registers; no other
-    /// sink inserts into it meanwhile (`grow_here`). The memory budget is weighed only between
-    /// chunks, so this may pass it by one doubling. False once it can grow no further
+    /// sink inserts into it meanwhile (`grow_here`). It doubles only while the old and the
+    /// doubled table and the frontier fit `room`'s budget, as between chunks; else why not
     #[cold]
-    fn grow(&mut self) -> bool {
+    fn grow(&mut self, room: Room) -> Result<(), &'static str> {
         let t = self.own.as_ref().unwrap_or(self.table);
-        if t.0.len() as u64 * 2 > MAX_AUTO_SLOTS {
-            return false;
+        let cap = t.0.len() as u64;
+        let frontier = room.frontier + self.added * room.st_bytes;
+        if cap * 2 > MAX_AUTO_SLOTS || 3 * cap * 8 + frontier > room.ram {
+            return Err("the fingerprint table can grow no further within");
         }
         let start = Instant::now();
-        let Ok(bigger) = doubled::<P>(t, 1) else {
-            return false;
-        };
+        let bigger = doubled::<P>(t, 1).map_err(|_| "the fingerprint table could not be allocated within")?;
         self.own = Some(bigger);
         self.grows += 1;
         self.grow_s += start.elapsed().as_secs_f64();
-        true
+        Ok(())
     }
 
     /// Records a failure of the spec. TLC stops at the first, so a model with runtime
@@ -1857,14 +1878,14 @@ struct Level<'a, V> {
 /// `table`. Once the states they add reach `trip`, or an insert finds no room, the workers stop
 /// at the end of their chunks. Returns the workers' sinks and the first chunk left; every chunk
 /// before it ran in full
-fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, keep: bool, level: Level<'_, V>, from: usize, threads: usize, trip: u64, work: impl Fn(&mut CpuSink<'t, P>, &P::St) + Sync) -> (Vec<CpuSink<'t, P>>, usize) {
+fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: Option<Room>, level: Level<'_, V>, from: usize, threads: usize, trip: u64, work: impl Fn(&mut CpuSink<'t, P>, &P::St) + Sync) -> (Vec<CpuSink<'t, P>>, usize) {
     let Level { segs, chunks } = level;
     let idx = AtomicUsize::new(from);
     let added = AtomicU64::new(0);
     let stop = AtomicBool::new(false);
     let workers = threads.min(chunks.len().saturating_sub(from)).max(1);
     let run = || {
-        let mut sink = CpuSink::<P>::new(table, keep, workers == 1);
+        let mut sink = CpuSink::<P>::new(table, room, workers == 1);
         while !stop.load(Ordering::Relaxed) {
             let k = idx.fetch_add(1, Ordering::Relaxed);
             let Some(&(g, a)) = chunks.get(k) else { break };
@@ -2332,7 +2353,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     let cap = table.0.len() as u64;
                     eprintln!("fingerprint table grown to {} slots ({}) at depth {} with {held} states", pow2(cap), human_bytes(cap * 8), tot.depth);
                     // the states that found no room go in now, as if their inserts had waited
-                    let mut sink = CpuSink::<P>::new(&table, keep, true);
+                    let room = Room { ram: a.ram, frontier: (width + part.added) * st_bytes, st_bytes };
+                    let mut sink = CpuSink::<P>::new(&table, Some(room), true);
                     for s in std::mem::take(&mut part.pending) {
                         sink.admit(&s);
                     }
@@ -2349,12 +2371,13 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
 
             let level = Level { segs: &cur, chunks: &chunks };
+            let room = auto.map(|a| Room { ram: a.ram, frontier: (width + part.added + part.pending.len() as u64) * st_bytes, st_bytes });
             let (sinks, at) = if seed {
                 // Init's states go in on one thread, in the order Init lists them, so under a
                 // SYMMETRY the member of an orbit the search keeps is the one TLC keeps, the first
-                expand_from::<P, _>(&table, keep, level, from, 1, trip, |sink, s| sink.emit(s))
+                expand_from::<P, _>(&table, room, level, from, 1, trip, |sink, s| sink.emit(s))
             } else {
-                expand_from::<P, _>(&table, keep, level, from, threads, trip, |sink, s| {
+                expand_from::<P, _>(&table, room, level, from, threads, trip, |sink, s| {
                     if P::successors(s, inline, sink) == 0 && deadlock {
                         sink.fail(ERR_DEADLOCK);
                     }
@@ -2362,13 +2385,18 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             };
             from = at;
             let mut grown = None;
+            let mut no_room = None;
             for mut s in sinks {
                 if let Some(t) = s.own.take() {
                     grows += s.grows;
                     grow_s += s.grow_s;
                     grown = Some(t);
                 }
+                no_room = no_room.or(s.no_room);
                 part.take(s);
+            }
+            if let (Some(why), Some(a)) = (no_room, auto) {
+                bail!("checker error: {why} the {} memory budget at depth {} with {} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth, tot.distinct + part.added);
             }
             // a sink that grew the table mid-level ran alone, so its table holds every key
             if let Some(t) = grown {

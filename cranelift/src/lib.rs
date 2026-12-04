@@ -723,7 +723,8 @@ impl ModelImage {
             .transpose()?;
         let rt_start = self.meta.runtime.then(|| ptr("rt_start")).transpose()?;
         // SAFETY: check_entry_points fixed these signatures, rt_start's included, which the
-        // image compiled them with; an image read back from disk is this build's (`wscode`)
+        // image compiled them with; an image read back from disk is one whose reader vouched
+        // it is this build's (`wscode::Artifact::decode`)
         let entry = unsafe {
             EntryPoints {
                 successors: std::mem::transmute::<*const u8, SuccessorsFn>(succ),

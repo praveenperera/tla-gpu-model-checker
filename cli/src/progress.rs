@@ -204,6 +204,39 @@ pub fn gpu_hook() -> Option<fn(u64, u64, u64, u64)> {
     active().then_some(record_bfs as fn(u64, u64, u64, u64))
 }
 
+/// Takes a count from drivers running in this process (`zero_rustc::inproc`), as
+/// [`runner_line`] takes one a runner child writes
+pub fn from_drivers(s: tla_gpu_host::progress::Snapshot) {
+    use tla_gpu_host::progress::Snapshot as Host;
+    record(match s {
+        Host::Bfs {
+            depth,
+            generated,
+            distinct,
+            queue,
+            init,
+        } => Snapshot::Bfs {
+            depth,
+            generated,
+            distinct,
+            queue,
+            init,
+        },
+        Host::Dfid {
+            depth,
+            generated,
+            distinct,
+            init,
+        } => Snapshot::Dfid {
+            depth,
+            generated,
+            distinct,
+            init: Some(init),
+        },
+        Host::Simulate { generated, traces } => Snapshot::Simulate { generated, traces },
+    });
+}
+
 /// Takes a line of the runner's stderr: a progress line is recorded and consumed (true), and
 /// any other line is left for the runner's log (false)
 pub fn runner_line(line: &str) -> bool {
@@ -406,7 +439,8 @@ impl Human {
 impl Render for Human {
     fn render(&mut self, _: &Header, snap: &Snapshot, tick: &Tick) {
         let line = human_line(snap, tick);
-        let mut err = std::io::stderr().lock();
+        // drivers running in this process hold descriptor 2 meanwhile
+        let mut err = crate::zero_rustc::inproc::own_stderr();
         let _ = if self.tty {
             // \r and erase-line redraw the one line in place
             write!(err, "\r\x1b[2K{line}")
@@ -419,7 +453,7 @@ impl Render for Human {
 
     fn finish(&mut self) {
         if self.tty && self.drawn {
-            let mut err = std::io::stderr().lock();
+            let mut err = crate::zero_rustc::inproc::own_stderr();
             let _ = write!(err, "\r\x1b[2K");
             let _ = err.flush();
         }

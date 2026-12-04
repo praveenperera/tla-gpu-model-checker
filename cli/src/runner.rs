@@ -653,10 +653,18 @@ fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput>
     // what a run that stopped on an error left behind; a run killed by a signal leaves only
     // an empty directory, as the spill tier unlinks its files once written
     remove_spill_dirs(&spills, pid);
+    // the drivers hand their counts to the meter through a hook; a line they still wrote, as
+    // WARPSPEC_PROGRESS in this process's environment asks, stays out of the log as a runner
+    // child's does
+    let stderr = out
+        .stderr
+        .split_inclusive('\n')
+        .filter(|l| !crate::progress::runner_line(l))
+        .collect();
     Some(RunOutput {
         success: out.success,
         stdout: out.stdout,
-        stderr: out.stderr,
+        stderr,
         seconds: start.elapsed().as_secs_f64(),
     })
 }

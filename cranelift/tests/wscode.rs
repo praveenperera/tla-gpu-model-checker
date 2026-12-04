@@ -1,6 +1,6 @@
 //! `.wscode` files: a model's compiled code written to bytes, read back and loaded searches
-//! exactly as the code compiled in-process does, and a file of another key, a cut-short one or a
-//! corrupted one is refused rather than run
+//! exactly as the code compiled in-process does, and a file for another CPU target, of another
+//! key, a cut-short one or a corrupted one is refused rather than run
 
 use std::path::{Path, PathBuf};
 
@@ -18,6 +18,13 @@ fn module(name: &str) -> warpspec_lir::ir::Module {
     warpspec_lir::rust::lower_checking_pruned(&src).unwrap_or_else(|e| panic!("{name}: {e}"))
 }
 
+/// `bytes` read back under `key`
+fn decode(bytes: &[u8], key: &[u8]) -> Result<Artifact, String> {
+    // SAFETY: every file these tests read is one this build just wrote, or a damaged copy that
+    // the checks refuse
+    unsafe { Artifact::decode(bytes, key) }
+}
+
 /// The model compiled, written out and read back
 fn round_trip(name: &str) -> (Artifact, Artifact) {
     let m = module(name);
@@ -25,8 +32,8 @@ fn round_trip(name: &str) -> (Artifact, Artifact) {
         model: ModelImage::compile(&m, false).expect("compile"),
         live: LiveImage::compile(&m).expect("compile the liveness atoms"),
     };
-    let bytes = built.encode(b"key");
-    let read = Artifact::decode(&bytes, b"key").expect("read back");
+    let bytes = built.encode(b"key").expect("encode");
+    let read = decode(&bytes, b"key").expect("read back");
     (built, read)
 }
 
@@ -90,13 +97,36 @@ fn another_key_a_short_file_and_a_flipped_bit_are_refused() {
         model: ModelImage::compile(&m, false).expect("compile"),
         live: None,
     };
-    let bytes = a.encode(b"key");
-    assert!(Artifact::decode(&bytes, b"other").is_err());
-    assert!(Artifact::decode(&bytes[..bytes.len() - 1], b"key").is_err());
+    let bytes = a.encode(b"key").expect("encode");
+    assert!(decode(&bytes, b"other").is_err());
+    assert!(decode(&bytes[..bytes.len() - 1], b"key").is_err());
     for at in [12, bytes.len() / 2, bytes.len() - 1] {
         let mut bad = bytes.clone();
         bad[at] ^= 0x10;
-        assert!(Artifact::decode(&bad, b"key").is_err(), "a flip at {at}");
+        assert!(decode(&bad, b"key").is_err(), "a flip at {at}");
     }
-    assert_eq!(Artifact::decode(&bytes, b"key").expect("intact"), a);
+    assert_eq!(decode(&bytes, b"key").expect("intact"), a);
+}
+
+#[test]
+fn a_file_compiled_for_another_cpu_target_is_refused() {
+    let m = module("trace_diehard");
+    let a = Artifact {
+        model: ModelImage::compile(&m, false).expect("compile"),
+        live: None,
+    };
+    let ours = warpspec_cranelift::target_id().expect("a host target");
+    // another architecture's triple in this host's target's place, of the same length, where
+    // the checksum, over the body only, does not reach
+    let theirs = format!("X{}", &ours[1..]);
+    let bytes = a.encode(b"key").expect("encode");
+    let at = bytes
+        .windows(ours.len())
+        .position(|w| w == ours.as_bytes())
+        .expect("the target in the header");
+    let mut other = bytes.clone();
+    other[at..at + ours.len()].copy_from_slice(theirs.as_bytes());
+    let err = decode(&other, b"key").expect_err("another target's file");
+    assert!(err.contains("not this host's"), "{err}");
+    assert_eq!(decode(&bytes, b"key").expect("intact"), a);
 }

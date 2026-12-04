@@ -189,6 +189,36 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
 }
 
 #[test]
+fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
+    // one state's 1,024 successors overflow a 16-slot table many times over in one expansion,
+    // where the table doubles in place; a 2 KiB budget holds the old and doubled table of no
+    // more than 64 slots before it
+    let out = runner_bfs_output(
+        "cli/tests/specs/RegisterFan.tla",
+        &["--threads", "1", "--auto-start", "16", "--auto-ram", "2048"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the fingerprint table can grow no further within the 2 KiB memory budget")
+            && stderr.contains("so the search stops here"),
+        "{stderr}"
+    );
+    for line in stderr
+        .lines()
+        .filter(|l| l.starts_with("fingerprint table grown to 2^"))
+    {
+        let k: u32 = line["fingerprint table grown to 2^".len()..]
+            .split(' ')
+            .next()
+            .and_then(|k| k.parse().ok())
+            .unwrap_or_else(|| panic!("{line}"));
+        // the old table, the doubled one and its rehash all fit the budget
+        assert!(3 * (1u64 << (k - 1)) * 8 <= 2048, "{stderr}");
+    }
+}
+
+#[test]
 fn a_view_run_stops_at_the_budget_rather_than_spill() {
     // the compact set would check the invariants of states whose view it already holds
     let dir = target().join("view-spill");
@@ -699,6 +729,62 @@ fn a_runner_usage_error_reports_alike_in_process_and_isolated() {
             "isolate {isolate}: {v}"
         );
         got.push((out.status.code(), v["error"].clone()));
+    }
+    assert_eq!(got[0], got[1]);
+}
+
+/// A state dump past the file size limit stops the run with a report, in process as in a
+/// runner child: the signal the write raises must not kill `warpspec` before it prints
+#[cfg(unix)]
+#[test]
+fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_isolated() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // 10,000 states, whose dump runs to about 200 KB
+    let spec = dir.path().join("Count.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Count ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = (x + 1) % 10000\nTypeOK == x \\in 0..9999\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("Count.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .expect("write the cfg");
+    let dump = dir.path().join("states.dump");
+    let (spec, dump_arg) = (spec.to_str().expect("utf-8"), dump.to_str().expect("utf-8"));
+    // the model and its code are cached first, so the limited runs write only the dump
+    let warm = run(&["check", spec, "--cpu", "--json", "--build-only"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", stdout(&warm));
+    let args = ["check", spec, "--cpu", "--json", "--dump-states", dump_arg];
+    let mut got = Vec::new();
+    for isolate in [false, true] {
+        let _ = std::fs::remove_file(&dump);
+        let mut cmd = warpspec(&args);
+        if isolate {
+            cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
+        } else {
+            cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
+        }
+        // SAFETY: setrlimit is a plain system call, safe between fork and exec
+        unsafe {
+            cmd.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 64 << 10,
+                    rlim_max: 64 << 10,
+                };
+                libc::setrlimit(libc::RLIMIT_FSIZE, &limit);
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "stopped", "isolate {isolate}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "isolate {isolate}: {v}");
+        got.push((out.status.code(), v["result"].clone()));
     }
     assert_eq!(got[0], got[1]);
 }
