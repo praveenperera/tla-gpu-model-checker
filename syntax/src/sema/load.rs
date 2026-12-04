@@ -113,12 +113,15 @@ fn load_with(
         .unwrap_or_default();
     let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let Some(root_src) = read_source(path) else {
-        return Err(vec![Diagnostic::new(
-            Phase::Load,
-            stem,
-            None,
-            format!("cannot read {}", path.display()),
-        )]);
+        return Err(vec![
+            Diagnostic::new(
+                Phase::Load,
+                stem,
+                None,
+                format!("cannot read {}", path.display()),
+            )
+            .in_file(Some(path.to_path_buf())),
+        ]);
     };
     let mut spec = Spec {
         dirs: std::iter::once(root_dir)
@@ -294,6 +297,7 @@ impl Spec {
         };
         let importer_name = self.mods[importer].name.clone();
         let Some((src, standard, path)) = found else {
+            let importer_file = self.units[self.mods[importer].unit].file.path.clone();
             return Err(Diagnostic::new(
                 Phase::Load,
                 importer_name.to_string(),
@@ -301,7 +305,8 @@ impl Spec {
                 format!(
                     "cannot find source file for module {name} imported in module {importer_name}"
                 ),
-            ));
+            )
+            .in_file(importer_file));
         };
         self.parse_unit(name, src, standard, path)
     }
@@ -320,8 +325,10 @@ impl Spec {
         } else {
             parser::parse_tree(&src).map(|parsed| Rc::new(parsed.module))
         };
-        let module = parsed
-            .map_err(|err| Diagnostic::new(err.phase, name.to_string(), err.range, err.message))?;
+        let module = parsed.map_err(|err| {
+            Diagnostic::new(err.phase, name.to_string(), err.range, err.message)
+                .in_file(path.clone())
+        })?;
         if *module.name.name != *name {
             return Err(Diagnostic::new(
                 Phase::Load,
@@ -331,7 +338,8 @@ impl Spec {
                     "file name '{name}' does not match the name '{}' of the top level module it contains",
                     module.name.name
                 ),
-            ));
+            )
+            .in_file(path));
         }
         let unit = self.units.len();
         let root = self.mods.len();

@@ -40,9 +40,9 @@ use std::rc::Rc;
 use ty::{Edge, Layout, Promotion, Reach, Step, Ty};
 use warpspec_lir::gpu::{Blocker, Kind};
 use warpspec_lir::{Dialect, LiveOff};
+use warpspec_syntax::check_file;
 use warpspec_syntax::lower::{Assume, Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
-use warpspec_syntax::{Library, check_file};
 
 #[derive(Clone, clap::Parser)]
 #[command(version)]
@@ -375,9 +375,7 @@ struct Sources {
 fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     // the spec's directory, then each --lib directory, then the built-in modules, so a spec
     // or --lib copy wins over a built-in one
-    let library = bundled::all().fold(Library::new(args.lib.clone()), |lib, (name, src)| {
-        lib.with_module(name, src)
-    });
+    let library = warpspec_modules::library(args.lib.clone());
     let checked = check_file(&args.spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
