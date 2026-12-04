@@ -1586,8 +1586,9 @@ pub enum Sizing {
     Auto(Auto),
 }
 
-/// The slots an auto-sized table starts with: 8 MiB
-pub const AUTO_START: u64 = 1 << 20;
+/// The slots an auto-sized table starts with: 32 KiB, so a small model's run touches few pages;
+/// a large one doubles it a dozen more times, rehashing about as many keys as it ends up with
+pub const AUTO_START: u64 = 1 << 12;
 /// The memory budget of an auto-sized run when /proc/meminfo cannot give one
 const AUTO_RAM_FALLBACK: u64 = 4 << 30;
 /// Load at which an auto-sized table doubles: linear probing at half load averages under

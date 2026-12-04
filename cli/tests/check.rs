@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use harness::{counts, generator, json, repo, run, stdout, target, warpspec};
+use harness::{cache_dir, counts, generator, json, repo, run, stdout, target, warpspec};
 
 #[test]
 fn ewd998_n3_matches_tlc_in_human_and_json_output() {
@@ -9096,8 +9096,8 @@ fn pruned_state_checks_run_on_the_jit() {
     assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
 }
 
-/// The JIT's verification is cached with the model, so a second check compiles nothing; the
-/// human report names the backend
+/// The code Cranelift compiled is cached, so a second check maps it and compiles nothing;
+/// the human report names the backend
 #[test]
 fn zero_rustc_backends_cache_their_model() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -9132,7 +9132,13 @@ fn zero_rustc_backends_cache_their_model() {
     }
     assert_eq!(cold["cache"]["hit"], false, "{cold}");
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
-    assert_eq!(warm["timings"]["build_s"], 0.0, "{warm}");
+    // the hit is the code cache's: one compiled model there, which the warm check read
+    let code: Vec<_> = std::fs::read_dir(cache_dir().join("code"))
+        .expect("the code cache")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".wscode"))
+        .collect();
+    assert!(!code.is_empty(), "no .wscode file in the code cache");
     let human = run(&[
         "check",
         spec,

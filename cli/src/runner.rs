@@ -538,8 +538,11 @@ pub struct RunOutput {
 
 pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
     let mut cmd = command_for(exe, plan);
-    let runner = exe.parts().0;
     let start = Instant::now();
+    if let Some(out) = run_in_process(exe, plan, &cmd) {
+        return Ok(out);
+    }
+    let runner = exe.parts().0;
     let failed =
         |e: std::io::Error| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display()));
     let checkpointing = matches!(&plan.search, Search::Bfs(b) if b.checkpoint.is_some());
@@ -591,6 +594,41 @@ pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
         success: out.status.success(),
         stdout: String::from_utf8_lossy(&out.stdout).into_owned(),
         stderr: String::from_utf8_lossy(&out.stderr).into_owned(),
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
+/// Runs a zero-rustc runner's drivers in this process (`zero_rustc::inproc`) where they can
+/// run there: not for a search that saves checkpoints, which pauses on Ctrl-C and so keeps a
+/// process of its own. None when the run is the child's, or the output could not be captured
+fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput> {
+    let Exe::Zero { model, cache, .. } = exe else {
+        return None;
+    };
+    let checkpointing = matches!(&plan.search, Search::Bfs(b) if b.checkpoint.is_some());
+    if checkpointing || !crate::zero_rustc::inproc::available() {
+        return None;
+    }
+    let start = Instant::now();
+    // the driver's command line is the child's after its `--`
+    let args: Vec<std::ffi::OsString> = cmd
+        .get_args()
+        .skip_while(|a| *a != "--")
+        .skip(1)
+        .map(ToOwned::to_owned)
+        .collect();
+    let spills = match &plan.search {
+        Search::Bfs(bfs) => spill_dirs(bfs, plan.skip_liveness),
+        _ => Vec::new(),
+    };
+    let out = crate::zero_rustc::inproc::run(model, cache.as_deref(), args).ok()?;
+    // what a run that stopped on an error left behind; a run killed by a signal leaves only
+    // an empty directory, as the spill tier unlinks its files once written
+    remove_spill_dirs(&spills, std::process::id());
+    Some(RunOutput {
+        success: out.success,
+        stdout: out.stdout,
+        stderr: out.stderr,
         seconds: start.elapsed().as_secs_f64(),
     })
 }
@@ -662,11 +700,16 @@ fn remove_spill_dirs(dirs: &[&Path], pid: u32) {
 }
 
 /// What runs a check: a runner rustc built with the model compiled in, or `warpspec` itself
-/// running the host drivers over a model compiled without rustc (`zero_rustc`)
+/// running the host drivers over a model compiled without rustc (`zero_rustc`), in this
+/// process or a child, with the cache whose compiled code it loads
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exe {
     Built(PathBuf),
-    Zero { warpspec: PathBuf, model: ZeroModel },
+    Zero {
+        warpspec: PathBuf,
+        model: ZeroModel,
+        cache: Option<PathBuf>,
+    },
 }
 
 /// A model `warpspec __runner` runs: compiled by Cranelift in the runner process from the
@@ -684,15 +727,22 @@ impl Exe {
     fn parts(&self) -> (&Path, Vec<std::ffi::OsString>, Vec<std::ffi::OsString>) {
         match self {
             Exe::Built(p) => (p, Vec::new(), vec!["--model".into(), MODEL_NAME.into()]),
-            Exe::Zero { warpspec, model } => {
-                let lead = vec![
+            Exe::Zero {
+                warpspec,
+                model,
+                cache,
+            } => {
+                let mut lead = vec![
                     "__runner".into(),
                     "--model".into(),
                     model.model.clone().into_os_string(),
                     "--description".into(),
                     model.description.clone().into_os_string(),
-                    "--".into(),
                 ];
+                if let Some(c) = cache {
+                    lead.extend(["--code-cache".into(), c.clone().into_os_string()]);
+                }
+                lead.push("--".into());
                 (warpspec, lead, vec!["--installed".into()])
             }
         }
