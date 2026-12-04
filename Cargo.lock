@@ -1362,6 +1362,7 @@ dependencies = [
  "clap",
  "color-eyre",
  "serde_json",
+ "tempfile",
  "warpspec-intern",
  "warpspec-lir",
  "warpspec-modules",

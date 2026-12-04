@@ -58,6 +58,7 @@ pub fn decode(bytes: &[u8], op: &str, model: &dyn Fn(&str) -> bool) -> Result<CV
         model,
         pos: 0,
         owed: 0,
+        depth: 0,
     };
     let v = d.item()?;
     if d.pos != bytes.len() {
@@ -230,10 +231,29 @@ struct Decoder<'a> {
     /// The bytes that the unread items of the enclosing arrays and maps need, at one byte
     /// an item, which a nested length may not claim
     owed: i64,
+    /// How many items enclose the one being read
+    depth: usize,
 }
+
+/// The deepest nesting the decoder reads, past which the recursion over the value would
+/// overflow the stack: TLC's Java fails there too, with a StackOverflowError
+pub const MAX_DEPTH: usize = 512;
 
 impl Decoder<'_> {
     fn item(&mut self) -> Result<CV, String> {
+        if self.depth == MAX_DEPTH {
+            return Err(format!(
+                "{}: CBOR nested more than {MAX_DEPTH} items deep at byte {}, which the generator does not decode",
+                self.op, self.pos
+            ));
+        }
+        self.depth += 1;
+        let v = self.item_at_depth();
+        self.depth -= 1;
+        v
+    }
+
+    fn item_at_depth(&mut self) -> Result<CV, String> {
         let start = self.pos;
         let ib = self.initial()?;
         let major = ib >> 5;
@@ -1011,6 +1031,31 @@ mod tests {
             let e = encode(&v, "ToCBOR").unwrap_err();
             assert!(e.starts_with(&format!("{EVAL_ERROR}{msg}")), "{v}: {e}");
         }
+    }
+
+    // arrays nested past the limit fail without recursing further, where the limit itself
+    // decodes
+    #[test]
+    fn bounds_the_nesting_it_decodes() {
+        let nested = |depth: usize| {
+            let mut b = vec![0x81; depth - 1];
+            b.push(0);
+            b
+        };
+        let mut v = i(0);
+        for _ in 1..MAX_DEPTH {
+            v = CV::Tup(vec![v]);
+        }
+        assert_eq!(decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false), Ok(v));
+        let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false).unwrap_err();
+        assert_eq!(
+            e,
+            format!(
+                "FromCBOR: CBOR nested more than {MAX_DEPTH} items deep at byte {MAX_DEPTH}, which the generator does not decode"
+            )
+        );
+        // a million levels, which would overflow the stack without the bound
+        assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false).is_err());
     }
 
     // each pair is the bytes and the value TLC's FromCBOR gave for them

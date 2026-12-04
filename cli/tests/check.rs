@@ -10717,8 +10717,18 @@ fn variant_records_and_set_folds_match_tlc() {
 /// process run at startup already sees
 #[test]
 fn community_io_and_visualization_match_tlc() {
-    for spec in ["CommunityIO", "CommunityViz", "CommunityCBOR"] {
+    for spec in [
+        "CommunityIO",
+        "CommunityViz",
+        "CommunityCBOR",
+        "CommunityIOEdges",
+    ] {
         let dir = tempfile::tempdir().expect("a temporary directory");
+        if spec == "CommunityIOEdges" {
+            std::fs::create_dir(dir.path().join("adir")).expect("make adir");
+            std::fs::write(dir.path().join("bad.txt"), b"a\xff").expect("write bad.txt");
+            std::fs::write(dir.path().join("over.txt"), b"ab\xffcd").expect("write over.txt");
+        }
         for ext in ["tla", "cfg"] {
             std::fs::copy(
                 repo().join(format!("cli/tests/specs/{spec}.{ext}")),
@@ -10746,6 +10756,18 @@ fn community_io_and_visualization_match_tlc() {
                 ),
                 "{text}"
             );
+        } else if spec == "CommunityIOEdges" {
+            // the row written after the process emptied the file, and the bytes Serialize
+            // left in place, are TLC's
+            assert_eq!(read("rows.csv"), "2\n");
+            assert_eq!(
+                std::fs::read(dir.path().join("bad.txt")).expect("bad.txt"),
+                b"xy"
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("over.txt")).expect("over.txt"),
+                b"XY\xffcd"
+            );
         } else if spec == "CommunityCBOR" {
             let bytes = std::fs::read(dir.path().join("out.cbor")).expect("out.cbor");
             assert_eq!(
@@ -10762,6 +10784,26 @@ fn community_io_and_visualization_match_tlc() {
             assert!(text.contains(&format!("{svg:?}")), "{text}");
         }
     }
+
+    // TLC compares Any with nothing, itself included, which fails the ASSUME (exit 10)
+    let out = run(&["check", "specs/regress/AnyEq.tla", "--cpu"]);
+    assert_eq!(out.status.code(), Some(10), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("Attempted to compare ANY with the value"),
+        "{}",
+        stdout(&out)
+    );
+
+    // SetToSeq of strings a state holds lists them in TLC's order, not by their text
+    let out = run(&[
+        "check",
+        "specs/regress/SetToSeqStrings.tla",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (8, 13, 4), "{v}");
 
     // a process run for each state is a side effect TLC repeats per state, which the
     // generator refuses rather than run once

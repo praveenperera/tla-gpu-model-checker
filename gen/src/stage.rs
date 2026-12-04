@@ -1643,6 +1643,22 @@ impl TlcOrder {
         TlcOrder(rank)
     }
 
+    /// The positions of record field `names` in TLC's order: the names TLC interned before
+    /// its search by when it interned each, then one name the spec computed during it,
+    /// which TLC interns after them all; None for two or more computed names, which TLC
+    /// orders by when it first made each. Names TLC's Java interns itself are not in the
+    /// table, so only a record the spec built may be ordered this way
+    pub fn fields(&self, names: &[&str]) -> Option<Vec<usize>> {
+        let (mut known, late): (Vec<usize>, Vec<usize>) =
+            (0..names.len()).partition(|&i| self.0.contains_key(names[i]));
+        if late.len() > 1 {
+            return None;
+        }
+        known.sort_by_key(|&i| self.0[names[i]]);
+        known.extend(late);
+        Some(known)
+    }
+
     /// The ranked names, first ranked first, which a model's interned arena orders its
     /// strings and model values by (`warpspec_intern::NameOrder`)
     pub fn names(&self) -> Vec<&str> {
@@ -10716,7 +10732,24 @@ impl<'a> Gen<'a> {
     /// SequencesExt's SetToSeq of runtime set `s`: its members in TLC's value order, as the
     /// Java normalizes the set before it lists it
     fn set_to_seq(&self, cx: &mut Cx, s: &V) -> R<V> {
-        let dom = self.domain_vals_of(cx, s, true)?;
+        let mut dom = self.domain_vals_of(cx, s, true)?;
+        // value order puts strings and model values by their text, where TLC puts them by
+        // when it interned each
+        let keys: Option<Vec<&CV>> = dom
+            .iter()
+            .map(|(x, _)| match x {
+                V::C(c) => Some(c),
+                _ => None,
+            })
+            .collect();
+        if let Some(keys) = keys {
+            let order = self.order.members(&keys).ok_or_else(|| {
+                "SetToSeq of a set holding strings or model values whose TLC order is not known"
+                    .to_string()
+            })?;
+            let mut slots: Vec<Option<(V, V)>> = dom.into_iter().map(Some).collect();
+            dom = order.into_iter().filter_map(|i| slots[i].take()).collect();
+        }
         let mut kept = Vec::new();
         let mut fixed = true;
         for (x, g) in &dom {

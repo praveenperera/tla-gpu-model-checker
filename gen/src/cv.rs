@@ -742,6 +742,15 @@ impl PartialOrd for CV {
 
 /// Set equality where either side may be symbolic but finite
 pub fn set_eq(a: &CV, b: &CV) -> R<bool> {
+    // TLC's Any compares with nothing, itself included; Any against another value fails
+    // below, as the generator cannot list Any
+    if let (CV::Sym(x), CV::Sym(y)) = (a, b)
+        && matches!((&**x, &**y), (Sym::Any, Sym::Any))
+    {
+        return Err(eval_error(
+            "Attempted to compare ANY with the value\nANY".into(),
+        ));
+    }
     if a == b {
         return Ok(true);
     }

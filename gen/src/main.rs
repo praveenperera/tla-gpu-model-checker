@@ -112,17 +112,21 @@ struct Args {
     /// against, TLC's working directory; the generator's own by default
     #[arg(long)]
     io_dir: Option<PathBuf>,
-    /// Evaluate the constants without writing the files their CSV and Json operators write
-    /// or printing what they print, for a second run over inputs a first run already did
-    /// that for
+    /// Evaluate the constants without writing the files their IOUtils, CBOR, CSV and Json
+    /// operators write, starting the processes IOUtils starts, or printing what they print,
+    /// for a second run over inputs a first run already did that for: a process the
+    /// --io-replay record does not hold is an error rather than run
     #[arg(long)]
     no_effects: bool,
-    /// After performing the file writes, record here, as a JSON object from path to text
-    /// (null for a file that did not exist), what each written file held before
+    /// After performing the file writes, record here what a second run needs to see what
+    /// this one saw, as a JSON object of `files` (each written file's bytes before this run
+    /// wrote it, null when it did not exist), `ran` (each process's exit value and output)
+    /// and `seen` (each file read after a process, as the read found it)
     #[arg(long)]
     io_record: Option<PathBuf>,
-    /// Read the files an `--io-record` lists as they were before that run wrote them, so a
-    /// second run over the same inputs sees what the first saw
+    /// Read files and process results from an `--io-record`, as they were for that run, so a
+    /// second run over the same inputs sees what the first saw; a part the record leaves
+    /// out is empty, so `{}` replays a run that wrote, ran and read nothing
     #[arg(long)]
     io_replay: Option<PathBuf>,
     /// `KEY=VALUE`, or `KEY` alone to leave it out: what `IOEnv` reports for a variable the
@@ -2396,6 +2400,11 @@ fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
             })
             .collect(),
         models: cfg_models(cfg),
+        effects: if args.no_effects {
+            const_eval::Effects::Withhold
+        } else {
+            const_eval::Effects::Perform
+        },
     })
 }
 
