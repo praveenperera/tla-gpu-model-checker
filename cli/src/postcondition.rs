@@ -68,7 +68,8 @@ impl Checked {
     pub fn tlc_error(&self) -> Option<String> {
         let (name, at) = (&self.name, &self.location);
         match (&self.holds, self.kind) {
-            (Holds::True | Holds::Refused(_), _) => None,
+            // TLC stops its search there, before checking anything after the run
+            (Holds::True | Holds::Refused(_), _) | (Holds::Failed(_), AfterKind::Possible) => None,
             (Holds::False, AfterKind::Possible) => Some(format!(
                 "The _POSSIBLE predicate {name} at {at} was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details."
             )),
@@ -95,9 +96,23 @@ impl Checked {
 impl PostconditionReport {
     /// The POSTCONDITION that does not hold, if one does not
     pub fn failed(&self) -> Option<&Checked> {
-        self.checked
-            .iter()
-            .find(|c| matches!(c.holds, Holds::False | Holds::Failed(_)))
+        self.checked.iter().find(|c| match (&c.holds, c.kind) {
+            (Holds::Failed(_), AfterKind::Possible) => false,
+            (Holds::False | Holds::Failed(_), _) => true,
+            _ => false,
+        })
+    }
+
+    /// Why TLC would have stopped its search where a `_POSSIBLE` predicate fails to evaluate,
+    /// an error warpspec does not reproduce, so the check stops whatever it found
+    pub fn stopped_search(&self) -> Option<String> {
+        self.checked.iter().find_map(|c| match (&c.holds, c.kind) {
+            (Holds::Failed(m), AfterKind::Possible) => Some(format!(
+                "_POSSIBLE {}: {m}, which warpspec does not reproduce",
+                c.name
+            )),
+            _ => None,
+        })
     }
 
     /// Why the POSTCONDITIONs could not all be evaluated, when they could not
@@ -120,7 +135,9 @@ impl PostconditionReport {
     /// evaluated
     pub fn lines(&self) -> Vec<String> {
         let mut out = self.printed.clone();
-        if let Some(e) = self.failed().and_then(Checked::tlc_error) {
+        if let Some(s) = self.stopped_search() {
+            out.push(format!("Error: {s}."));
+        } else if let Some(e) = self.failed().and_then(Checked::tlc_error) {
             out.push(format!("Error: {e}"));
         } else if let Some(r) = self.refusal() {
             out.push(format!("Error: {r}."));
@@ -271,7 +288,13 @@ pub fn apply(check: &AfterCheck, run: &RunSettings, draft: &mut Draft, verdict: 
         },
     };
     let finished_clean = matches!(verdict, Verdict::Passed(_) | Verdict::Simulated);
-    if finished_clean {
+    if let Some(why) = report.stopped_search() {
+        // TLC would have stopped at that state, before whatever the search went on to find
+        *verdict = Verdict::Stopped(
+            Stop::new(StopKind::Generation, why)
+                .with_hint("remove the _POSSIBLE entry from the cfg to check the model without it"),
+        );
+    } else if finished_clean {
         if let Some(c) = report.failed() {
             *verdict = Verdict::PostconditionFailed {
                 kind: c.kind,

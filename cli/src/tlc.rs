@@ -235,8 +235,9 @@ pub struct Invocation {
     pub trace_output: TraceOutput,
     /// `-postCondition Mod!Op`, in order
     pub postconditions: Vec<crate::postcondition::Operator>,
-    /// `-userFile FILE`: where what Print and PrintT print goes instead of the standard output
-    pub user_file: Option<PathBuf>,
+    /// Each `-userFile FILE`, in order: TLC creates every one as it reads the command line,
+    /// and what Print and PrintT print goes to the last instead of the standard output
+    pub user_files: Vec<PathBuf>,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
     /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
@@ -325,7 +326,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         dump: None,
         trace_output: TraceOutput::default(),
         postconditions: Vec::new(),
-        user_file: None,
+        user_files: Vec::new(),
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
@@ -387,7 +388,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 let v = args.next().ok_or_else(|| {
                     ArgError::Tlc("Error: need to specify the full qualified file.".into())
                 })?;
-                inv.user_file = Some(PathBuf::from(v));
+                inv.user_files.push(PathBuf::from(v));
             }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
@@ -787,17 +788,17 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
         }
         Err(e) => return bad_command_line(args, &e),
     };
-    // TLC creates the file as it reads the command line
-    let prints = match &inv.user_file {
-        None => Prints::default(),
-        Some(path) => match std::fs::File::create(path) {
-            Ok(f) => Prints(Some(Arc::new(Mutex::new(f)))),
+    // TLC creates each file as it reads the command line, truncating it, and prints to the last
+    let mut prints = Prints::default();
+    for path in &inv.user_files {
+        match std::fs::File::create(path) {
+            Ok(f) => prints = Prints(Some(Arc::new(Mutex::new(f)))),
             Err(_) => {
                 let e = ArgError::Tlc("Error: Failed to create user output log file.".into());
                 return bad_command_line(args, &e);
             }
-        },
-    };
+        }
+    }
     let env = std::env::var(cpu_backend::ENV).ok();
     let live = Arc::new(Mutex::new(Live::default()));
     let report = match CpuBackendChoice::resolve(None, env.as_deref()) {
@@ -1497,7 +1498,14 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             Class::Info,
             report::describe(verdict),
         )),
-        v => failure(out, v, draft.trace_text.as_deref(), dfid, &draft.notes),
+        v => failure(
+            out,
+            v,
+            draft.trace_text.as_deref(),
+            draft.trace_bare_end,
+            dfid,
+            &draft.notes,
+        ),
     }
     // TLC prints its own PrintT line for each counterexample file it wrote
     for w in &draft.trace_dumps {
@@ -1729,7 +1737,7 @@ fn at_init(f: &Found) -> bool {
     matches!(f.failure, outcome::Failure::Invariant(_))
         && f.trace_text.as_deref().is_some_and(|t| {
             t.contains(" by the initial state:\n")
-                || matches!(steps(t).as_slice(), [Step::State { .. }])
+                || matches!(steps(t, false).as_slice(), [Step::State { .. }])
         })
 }
 
@@ -1739,6 +1747,8 @@ fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
         out,
         &f.failure.verdict(),
         f.trace_text.as_deref(),
+        // -view never applies: -continue is refused under a VIEW
+        false,
         dfid,
         notes,
     );
@@ -1753,8 +1763,18 @@ fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
 
 /// TLC's messages for one failure: what failed, then the counterexample in `trace_text`, the
 /// runner's TLC-format trace, when there is one
-fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, notes: &[String]) {
-    let steps = trace_text.map(steps).unwrap_or_default();
+/// with `bare_end` when its last state prints with no newline after it
+fn failure(
+    out: &mut Lines,
+    v: &Verdict,
+    trace_text: Option<&str>,
+    bare_end: bool,
+    dfid: bool,
+    notes: &[String],
+) {
+    let steps = trace_text.map(|t| steps(t, bare_end)).unwrap_or_default();
+    // the newline that ends a violating initial state's text, unless it prints bare
+    let end = if bare_end { "" } else { "\n" };
     // the state a runner prints inside its message when an initial state fails
     let initial = trace_text
         .and_then(|t| t.split_once(" by the initial state:\n"))
@@ -1769,7 +1789,7 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, n
         }) {
             Some(vars) => out.push(error(
                 2107,
-                format!("Invariant {property} is violated by the initial state:\n{vars}\n"),
+                format!("Invariant {property} is violated by the initial state:\n{vars}{end}"),
             )),
             _ => {
                 out.push(error(2110, format!("Invariant {property} is violated.")));
@@ -1788,7 +1808,7 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, n
             2108,
             match initial {
                 Some(vars) => {
-                    format!("Property {property} is violated by the initial state:\n{vars}\n")
+                    format!("Property {property} is violated by the initial state:\n{vars}{end}")
                 }
                 None => format!("Property {property} is violated by the initial state."),
             },
@@ -1978,7 +1998,7 @@ enum Step {
 }
 
 /// The steps of a TLC-format trace such as the runner prints, skipping its `Error:` lines
-fn steps(text: &str) -> Vec<Step> {
+fn steps(text: &str, bare_end: bool) -> Vec<Step> {
     let mut out = Vec::new();
     let mut lines = text.lines().peekable();
     let header = |l: &str| {
@@ -2020,15 +2040,12 @@ fn steps(text: &str) -> Vec<Step> {
             newline: lines.peek().is_none_or(|l| l.trim().is_empty()),
         });
     }
-    // the text ends after the last state's lines, which end as the states before them do
-    let ends_bare = out
-        .iter()
-        .any(|s| matches!(s, Step::State { newline: false, .. }));
-    if let Some(Step::State { newline, .. }) = out
-        .iter_mut()
-        .rev()
-        .find(|s| matches!(s, Step::State { .. }))
-        && ends_bare
+    // the text ends after the last state's lines, whose newline the trace says
+    if bare_end
+        && let Some(Step::State { newline, .. }) = out
+            .iter_mut()
+            .rev()
+            .find(|s| matches!(s, Step::State { .. }))
     {
         *newline = false;
     }
@@ -2415,7 +2432,7 @@ mod tests {
     fn reads_the_runners_trace() {
         let text = "Error: Temporal property P was violated.\n\nError: The following behavior constitutes a counter-example:\n\nState 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 1\n\nState 2: <Next>\n/\\ x = 1\n/\\ y = 1\n\nBack to state 1: <Reset>\n";
         assert_eq!(
-            steps(text),
+            steps(text, false),
             [
                 Step::State {
                     n: 1,
@@ -2436,7 +2453,10 @@ mod tests {
             ]
         );
         assert_eq!(
-            steps("State 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering\n"),
+            steps(
+                "State 1: <Initial predicate>\nx = 0\n\nState 2: Stuttering\n",
+                false
+            ),
             [
                 Step::State {
                     n: 1,
@@ -2449,7 +2469,10 @@ mod tests {
         );
         // -view prints a value that is no tuple of the variables with no blank line after it
         assert_eq!(
-            steps("State 1: <Initial predicate>\n[a |-> 0]\nState 2: <Next>\n[a |-> 1]\n"),
+            steps(
+                "State 1: <Initial predicate>\n[a |-> 0]\nState 2: <Next>\n[a |-> 1]",
+                true
+            ),
             [
                 Step::State {
                     n: 1,

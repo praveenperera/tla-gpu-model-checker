@@ -112,6 +112,9 @@ pub struct Finished {
     /// each predicate's name to its count; None when the cfg names no `_POSSIBLE`, and why
     /// they are unknown when the run did not count them as TLC does
     pub possible: Option<Result<CV, String>>,
+    /// Why the named registers the search wrote are not known, when the spec may write one
+    /// outside its ASSUMEs, which `TLCGet("all:named")` would read
+    pub named_unknown: Option<String>,
 }
 
 impl Finished {
@@ -416,6 +419,8 @@ pub struct Builtins {
     startup: Cell<bool>,
     /// Whether a builtin failed the way TLC's Java fails, since the last `take_failed`
     failed: Cell<bool>,
+    /// How many prints were evaluated where nothing is printed, such as for each state
+    skipped_prints: Cell<u64>,
     /// Memoized definitions whose value came from a draw, with the operator that drew
     drawn: RefCell<BTreeMap<String, &'static str>>,
     /// How many register reads and writes and draws there have been, which TLC performs at
@@ -775,6 +780,11 @@ impl Builtins {
         std::mem::take(&mut self.io.borrow_mut())
     }
 
+    /// Puts `io` in place of what has been printed and written, and gives that back
+    pub fn replace_io(&self, io: Io) -> Io {
+        std::mem::replace(&mut self.io.borrow_mut(), io)
+    }
+
     fn effect(&self, e: String) {
         let mut io = self.io.borrow_mut();
         if !io.effects.contains(&e) {
@@ -829,11 +839,17 @@ impl Builtins {
     /// Notes that a print outside every frame, whose value is known only for each state, is
     /// not shown
     pub fn print_skipped(&self, op: &str) {
+        self.skipped_prints.set(self.skipped_prints.get() + 1);
         if !self.in_frame() {
             self.note(format!(
                 "{op} evaluated for each state is not printed: the generator prints only what the ASSUMEs and constant definitions print"
             ));
         }
+    }
+
+    /// How many prints have been evaluated where nothing is printed
+    pub fn skipped_prints(&self) -> u64 {
+        self.skipped_prints.get()
     }
 
     /// Whether `PrintT` and `Print` should evaluate and print their argument here
@@ -1065,15 +1081,30 @@ impl Builtins {
             }
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
-            // the named registers of each of TLC's workers; warpspec counts as one worker, and
-            // the only named register it keeps is `_POSSIBLE`'s
-            "all:named" => match &run.possible {
-                None => Ok(CV::Tup(Vec::new())),
-                Some(_) => Ok(CV::fun(vec![(
-                    CV::Str(POSSIBLE_REGISTER.into()),
-                    CV::Tup(vec![run.possible_counts()?]),
-                )])),
-            },
+            // the named registers, each a tuple of its value on each of TLC's workers, which
+            // warpspec counts as one: those the ASSUMEs set, then `_POSSIBLE`'s
+            "all:named" => {
+                if let Some(why) = &run.named_unknown {
+                    return Err(format!("TLCGet(\"all:named\") in a POSTCONDITION: {why}"));
+                }
+                let mut named: Vec<(CV, CV)> = self
+                    .registers
+                    .borrow()
+                    .iter()
+                    .filter(|(k, _)| matches!(k, CV::Str(s) if s.starts_with("s:")))
+                    .map(|(k, v)| (k.clone(), CV::Tup(vec![v.clone()])))
+                    .collect();
+                if run.possible.is_some() {
+                    named.push((
+                        CV::Str(POSSIBLE_REGISTER.into()),
+                        CV::Tup(vec![run.possible_counts()?]),
+                    ));
+                }
+                Ok(match named.is_empty() {
+                    true => CV::Tup(Vec::new()),
+                    false => CV::fun(named),
+                })
+            }
             "stats" => match (&run.stats, &run.missing) {
                 (Some(v), _) => Ok(v.clone()),
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
@@ -2841,7 +2872,7 @@ pub const PER_STATE: &str = "the generated model does not track it yet";
 /// The counters of a run `TLCGet` reads by name
 /// The named register TLC's `_Possible` module counts each `_POSSIBLE` predicate's
 /// witnesses in
-const POSSIBLE_REGISTER: &str = "s:_possible";
+pub const POSSIBLE_REGISTER: &str = "s:_possible";
 
 const COUNTERS: &[&str] = &["distinct", "generated", "diameter", "queue", "duration"];
 
@@ -3021,6 +3052,20 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
             Some(sorted) => list(o, &sorted, "{", "}"),
             None => list(o, xs, "{", "}"),
         },
+        // TLC prints a function from strings as a record only when every string is a name
+        CV::Rec(fs) if !fs.iter().all(|(n, _)| is_field_name(n)) => {
+            let fs = record_in_order(v, fs, ord);
+            o.push('(');
+            for (i, (n, x)) in fs.iter().enumerate() {
+                if i > 0 {
+                    o.push_str(" @@ ");
+                }
+                write_tlc(o, &CV::Str(n.clone()), ord);
+                o.push_str(" :> ");
+                write_tlc(o, x, ord);
+            }
+            o.push(')');
+        }
         CV::Rec(fs) => {
             let fs = record_in_order(v, fs, ord);
             o.push('[');
@@ -3057,6 +3102,13 @@ fn write_tlc(o: &mut String, v: &CV, ord: Option<&Printer>) {
             Err(_) => write_sym(o, s, ord),
         },
     }
+}
+
+/// Whether `s` is a TLA+ name, which TLC prints a record's field as: letters, digits and
+/// underscores, at least one a letter
+fn is_field_name(s: &str) -> bool {
+    s.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
+        && s.chars().any(|c| c.is_ascii_alphabetic())
 }
 
 /// Record `v`'s fields `fs` in the order TLC prints them: as its Java listed them for a

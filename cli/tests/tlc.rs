@@ -991,6 +991,64 @@ fn possible_refuses_what_it_cannot_count() {
     }
 }
 
+/// `_POSSIBLE` counts what TLC evaluates it on: each copy of every initial state, those a VIEW
+/// merges and those Init repeats included, and each step between states a VIEW merges, as
+/// `java tlc2.TLC -workers 1` counts them
+#[test]
+fn possible_counts_every_state_and_step_tlc_evaluates() {
+    let run = |spec: &str| {
+        let out = tlc(&["-workers", "1", &format!("cli/tests/specs/tlc/{spec}")]);
+        (out.status.code(), stdout(&out))
+    };
+    // VIEW V == 0 merges x = 0 and x = 1, but the step between them is no stutter
+    let (code, text) = run("PossibleViewEdge");
+    assert_eq!(code, Some(10), "{text}");
+    assert_eq!(
+        verdict_text(&text),
+        "[Stay |-> 0]\n\
+         Error: The _POSSIBLE predicate Stay at line 6, col 9 to line 6, col 14 of module PossibleViewEdge was never witnessed.\n\
+         Others may be unwitnessed too; only witnessed predicates appear with a\n\
+         non-zero count in the record printed above.\n\
+         See https://explain.tlapl.us/possible-conditions for additional details.\n\
+         2 states generated, 1 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 1.\n"
+    );
+    // x = 1 is an initial state TLC evaluates One on before the VIEW merges it with x = 0
+    let (code, text) = run("PossibleViewInit");
+    assert_eq!(code, Some(0), "{text}");
+    // Init gives x = 0 twice, and TLC counts Zero on both copies and the self-loop
+    let (code, text) = run("PossibleInitCopies");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("Error: Postcondition Count at line 7, col 10 to line 7, col 28 of module PossibleInitCopies is false.\n"),
+        "{text}"
+    );
+}
+
+/// A `_POSSIBLE` predicate that fails to evaluate on a state the search meets stops TLC's
+/// search there, before that state's invariants (TLC exits 14 on PossibleBadWitness's false
+/// Assert, not 12 on its invariant), and one that prints prints as TLC explores (PossiblePrint
+/// prints `0`, `1`, `0`); warpspec reproduces neither, so it refuses both rather than report
+/// another verdict or drop the prints
+#[test]
+fn possible_refuses_what_tlc_does_as_it_explores() {
+    for (spec, why) in [
+        (
+            "PossibleBadWitness",
+            "_POSSIBLE Can: evaluating it on a state the search met fails",
+        ),
+        (
+            "PossiblePrint",
+            "_POSSIBLE PrintWitnessed: it prints or sets TLC's registers as the search evaluates it",
+        ),
+    ] {
+        let out = tlc(&["-workers", "1", &format!("cli/tests/specs/tlc/{spec}")]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(1), "{spec}: {text}");
+        assert!(text.contains(why), "{spec}: {text}");
+    }
+}
+
 /// A CONSTRAINT that keeps none of Init's states still counts their level, as TLC does
 /// (issue #35): depth 1 in the totals, the JSON report and TLCGet("diameter")
 #[test]
@@ -1094,6 +1152,54 @@ fn command_line_postconditions_read_as_tlcs() {
     );
 }
 
+/// `-postCondition MOD!OP` evaluates the body module MOD gives OP, past a cfg substitution
+/// for OP, and `TLCGet("all:named")` holds the named registers the ASSUMEs set and
+/// `_POSSIBLE`'s, as `java tlc2.TLC -workers 1` gives them
+#[test]
+fn postconditions_read_what_tlc_reads() {
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-postCondition",
+        "PostDefs!Good",
+        "cli/tests/specs/tlc/PostOverride",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(10), "{text}");
+    assert!(
+        text.contains(
+            "Error: Postcondition Good at line 2, col 9 to line 2, col 13 of module PostDefs is false.\n"
+        ),
+        "{text}"
+    );
+
+    let run = |cfg: &str| {
+        let out = tlc(&[
+            "-workers",
+            "1",
+            "-config",
+            cfg,
+            "cli/tests/specs/tlc/PostNamed",
+        ]);
+        (out.status.code(), stdout(&out))
+    };
+    let (code, text) = run("PostNamed.cfg");
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("Error: Postcondition NoRegisters at line 8, col 16 to line 8, col 46 of module PostNamed is false.\n"),
+        "{text}"
+    );
+    let (code, text) = run("PostNamedPossible.cfg");
+    assert_eq!(code, Some(0), "{text}");
+    assert!(
+        text.contains("(\"s:demo\" :> <<17>> @@ \"s:_possible\" :> <<[One |-> 1]>>)\n"),
+        "{text}"
+    );
+    // TLC gives the register Step sets as it explores, which warpspec does not keep
+    let (code, text) = run("PostNamedSearch.cfg");
+    assert_eq!(code, Some(1), "{text}");
+}
+
 /// `-userFile` writes what Print and PrintT print to the file, startup's included, and
 /// nothing of it to stdout, as TLC does
 #[test]
@@ -1126,6 +1232,27 @@ fn user_file_takes_the_prints() {
         stdout(&out).contains("Error: Error: need to specify the full qualified file.\n"),
         "{}",
         stdout(&out)
+    );
+    // TLC creates, and so truncates, every -userFile, and prints to the last
+    let (first, last) = (work.path().join("first.txt"), work.path().join("last.txt"));
+    std::fs::write(&first, "stale\n").expect("write the stale file");
+    std::fs::write(&last, "stale\n").expect("write the stale file");
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-userFile",
+        first.to_str().expect("a UTF-8 path"),
+        "-userFile",
+        last.to_str().expect("a UTF-8 path"),
+        "-postCondition",
+        "PostChecks!Says",
+        "cli/tests/specs/tlc/PostOp",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    assert_eq!(std::fs::read_to_string(&first).expect("the first file"), "");
+    assert_eq!(
+        std::fs::read_to_string(&last).expect("the last file"),
+        "\"checks\"\n\"checks\"\n\"cfg\"\n"
     );
     let missing = work.path().join("no/such/dir/user.txt");
     let out = tlc(&[
@@ -1210,6 +1337,38 @@ fn view_prints_the_states_as_tlc_does() {
             "2: <Next>\n[a |-> 1, b |-> 1]",
             "3: <Next>\n[a |-> 2, b |-> 1]",
         ]
+    );
+    // a violating initial state prints inside TLC's message, as bare as in a trace
+    let init = |args: &[&str]| {
+        let args = [
+            &["-workers", "1", "-view"][..],
+            args,
+            &[
+                "-config",
+                "ViewTraceInit.cfg",
+                "cli/tests/specs/tlc/ViewTrace",
+            ],
+        ]
+        .concat();
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(12), "{args:?}: {}", stdout(&out));
+        stdout(&out)
+    };
+    assert!(
+        init(&[]).contains(
+            "Error: Invariant Low is violated by the initial state:\n[a |-> 0, b |-> 1]\nFinished in "
+        ),
+        "{}",
+        init(&[])
+    );
+    assert!(
+        framed(&init(&["-tool"])).contains(&(
+            2107,
+            1,
+            "Invariant Low is violated by the initial state:\n[a |-> 0, b |-> 1]".to_string()
+        )),
+        "{}",
+        init(&["-tool"])
     );
     // without -view the trace prints the variables
     let out = tlc(&[
@@ -2632,4 +2791,33 @@ fn symmetry_liveness_is_tlcs_unless_asked_to_be_sound() {
         f.contains(&(2279, 3, SYMMETRY_WARNING.to_string())),
         "{f:#?}"
     );
+}
+
+/// `tla-gpu-gen --eval-alias` names the ALIAS it printed each state through in its top-level
+/// `alias` field, as the release before `-view` gave it
+#[test]
+fn eval_alias_names_the_alias() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let (input, out) = (work.path().join("in.json"), work.path().join("out.json"));
+    std::fs::write(&input, r#"{"states":[{"x":"0","y":"1"}],"steps":[[0,0]]}"#)
+        .expect("write the request");
+    let specs = repo().join("cli/tests/specs/tlc");
+    let run = Command::new(generator())
+        .arg(specs.join("ViewTrace.tla"))
+        .arg(specs.join("ViewTraceAlias.cfg"))
+        .arg(&out)
+        .arg("--eval-alias")
+        .arg(&input)
+        .current_dir(&specs)
+        .output()
+        .expect("run tla-gpu-gen --eval-alias");
+    assert!(
+        run.status.success(),
+        "{}",
+        String::from_utf8_lossy(&run.stderr)
+    );
+    let got: Value = serde_json::from_str(&std::fs::read_to_string(&out).expect("the output"))
+        .expect("JSON output");
+    assert_eq!(got["alias"], "Al", "{got}");
+    assert_eq!(got["steps"].as_array().map(Vec::len), Some(1), "{got}");
 }

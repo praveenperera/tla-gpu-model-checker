@@ -13,9 +13,16 @@
 //!
 //! The runner's labeled search writes what TLC evaluates them on, up to where one-worker TLC
 //! stops, as a witness log of JSON lines: `{"s": {var: TLA+ text}}` for each state as the search
-//! meets it, numbered from 0, `{"i": n}` for each copy of an initial state, `{"e": [from, to,
-//! copies]}` for each run of copies of a kept successor, and `{"inexact": why}` when where TLC
-//! stopped is not known. This module evaluates each predicate over that log, as TLC would
+//! meets it, numbered from 0, `{"i": n}` for each initial state it starts from, `{"e": [from,
+//! to, copies]}` for each run of copies of a kept successor, and `{"inexact": why}` when where
+//! TLC stopped is not known. This module evaluates each predicate over that log, as TLC would.
+//! The model keeps each initial state once, and under a VIEW one per view, while TLC evaluates
+//! the CONSTRAINTs, and so the state predicates, on every copy Init gives before it
+//! fingerprints it, so the initial states are counted from Init's own branches
+//!
+//! TLC evaluates the predicates as it explores, so one that fails to evaluate on a state the
+//! search met stops TLC's search there with that error, before the state's invariants, and one
+//! that prints prints there; warpspec reproduces neither, and says so
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
@@ -27,7 +34,9 @@ use warpspec_syntax::lower::{Ast, Module};
 use warpspec_syntax::resolved::Level;
 
 use crate::alias::{const_bool, parse_value};
+use crate::cfg::Base;
 use crate::cv::{CV, EVAL_ERROR};
+use crate::rt;
 use crate::stage::{Cx, Gen, V};
 
 /// One `_POSSIBLE` predicate, as the cfg names it
@@ -75,14 +84,46 @@ pub fn preds<'a>(
 /// `_Possible!_Counts` leaves out
 pub type Counts = Vec<Option<u64>>;
 
-/// Counts each of `preds` over the witness log at `log`; an error says why TLC's counts are
-/// not known, or what TLC would stop the search with evaluating a predicate
+/// Why the predicates were not counted as TLC counts them
+#[derive(Clone, Debug)]
+pub enum Uncounted {
+    /// What TLC evaluated them on, or their value, is not known
+    Inexact(String),
+    /// Predicate `name` fails to evaluate on a state the search met, where TLC stops its
+    /// search with that error, or prints there, which warpspec does not reproduce
+    Fails { name: String, why: String },
+}
+
+impl Uncounted {
+    pub fn message(&self) -> &str {
+        match self {
+            Uncounted::Inexact(m) | Uncounted::Fails { why: m, .. } => m,
+        }
+    }
+}
+
+impl From<String> for Uncounted {
+    fn from(m: String) -> Self {
+        Uncounted::Inexact(m)
+    }
+}
+
+impl From<&str> for Uncounted {
+    fn from(m: &str) -> Self {
+        Uncounted::Inexact(m.to_string())
+    }
+}
+
+/// Counts each of `preds` over Init's states and the witness log at `log`, in the order TLC
+/// evaluates them; an error says why TLC's counts are not known, or that TLC would stop its
+/// search evaluating a predicate
 pub fn count(
     g: &Gen,
+    cfg: &Base,
     preds: &[Pred],
     log: &Path,
     models: &HashSet<String>,
-) -> Result<Counts, String> {
+) -> Result<Counts, Uncounted> {
     let file = std::fs::File::open(log)
         .map_err(|e| format!("the run wrote no witness log ({}: {e})", log.display()))?;
     let mut states: Vec<State> = Vec::new();
@@ -93,22 +134,37 @@ pub fn count(
             *c += copies;
         }
     };
+    // Init's copies, counted once the log shows the search got past its initial states
+    let mut inits_counted = false;
+    let mut count_inits = |counts: &mut Counts| -> Result<(), Uncounted> {
+        if std::mem::replace(&mut inits_counted, true) {
+            return Ok(());
+        }
+        for vals in init_copies(g, cfg)? {
+            let mut s = State {
+                assigns: (*vals).clone(),
+                vals,
+                held: None,
+            };
+            for (p, h) in held_in(g, preds, &mut s)?.iter().enumerate() {
+                if let Some(h) = h {
+                    bump(counts, p, *h, 1);
+                }
+            }
+        }
+        Ok(())
+    };
     for line in std::io::BufReader::new(file).lines() {
         let line = line.map_err(|e| format!("read the witness log: {e}"))?;
         let v: Value =
             serde_json::from_str(&line).map_err(|e| format!("the witness log: {e}: {line}"))?;
         if let Some(why) = v.get("inexact").and_then(Value::as_str) {
-            return Err(why.to_string());
+            return Err(why.into());
         }
         if let Some(s) = v.get("s") {
             states.push(State::parse(g, s, models)?);
-        } else if let Some(i) = v.get("i").and_then(Value::as_u64) {
-            let held = state_holds(g, preds, &mut states, i as usize)?;
-            for (p, h) in held.iter().enumerate() {
-                if let Some(h) = h {
-                    bump(&mut counts, p, *h, 1);
-                }
-            }
+        } else if v.get("i").is_some_and(Value::is_u64) {
+            // the search starts from it; Init's copies are counted from Init itself
         } else if let Some([a, b, m]) = v
             .get("e")
             .and_then(Value::as_array)
@@ -120,6 +176,7 @@ pub fn count(
                     .ok_or("a witness log edge is not [from, to, copies]")
             };
             let (a, b, m) = (ix(a)?, ix(b)?, ix(m)? as u64);
+            count_inits(&mut counts)?;
             let held = state_holds(g, preds, &mut states, b)?;
             for (p, pred) in preds.iter().enumerate() {
                 match (pred.action, held[p]) {
@@ -133,12 +190,87 @@ pub fn count(
                 }
             }
         } else {
-            return Err(format!(
-                "the witness log has a line it does not know: {line}"
-            ));
+            return Err(format!("the witness log has a line it does not know: {line}").into());
         }
     }
+    count_inits(&mut counts)?;
     Ok(counts)
+}
+
+/// Each copy of an initial state TLC evaluates the state predicates on, in order: every state
+/// of each of Init's branches the cfg's own CONSTRAINTs keep, repeats included
+fn init_copies(g: &Gen, cfg: &Base) -> Result<Vec<Rc<BTreeMap<String, V>>>, Uncounted> {
+    let init: &Ast = match (&cfg.spec, &cfg.init) {
+        (Some(s), _) => g
+            .spec_parts(s)
+            .map_err(|m| format!("Init's states: {m}"))?
+            .0
+            .ok_or("the SPECIFICATION names no Init")?,
+        (None, Some(i)) => {
+            &g.defs
+                .get(i.as_str())
+                .ok_or_else(|| format!("INIT {i} is not defined"))?
+                .body
+        }
+        (None, None) => return Err("the cfg names no Init".into()),
+    };
+    let brs = g
+        .enumerate(
+            init,
+            &None,
+            Cx {
+                init: true,
+                when: rt::When::Init,
+                ..Default::default()
+            },
+        )
+        .map_err(|m| format!("Init's states: {m}"))?;
+    let mut out = Vec::new();
+    for b in brs {
+        if !b.checks.is_empty() || !b.pre.is_empty() || !b.post.is_empty() {
+            return Err(
+                "Init raises a check, so which of its states TLC computed is not known".into(),
+            );
+        }
+        if b.dead {
+            continue;
+        }
+        let mut vals = BTreeMap::new();
+        for v in &g.vars {
+            match b.assigns.get(v) {
+                Some(V::C(c)) => vals.insert(v.clone(), V::C(c.clone())),
+                _ => return Err(format!("Init leaves {v} unassigned or not constant").into()),
+            };
+        }
+        let vals = Rc::new(vals);
+        // TLC evaluates the CONSTRAINTs in order up to the first that is false, and the
+        // _POSSIBLE predicates, which follow them, only on a state they all keep
+        let mut kept = true;
+        for c in &cfg.constraints {
+            let mut cx = Cx {
+                over: Some(vals.clone()),
+                ..Default::default()
+            };
+            match g.ev(&mut cx, &None, &Ast::Ident(c.clone())) {
+                Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() && cx.failed.is_none() => {
+                    if !x {
+                        kept = false;
+                        break;
+                    }
+                }
+                _ => {
+                    return Err(format!(
+                        "CONSTRAINT {c} cannot be evaluated on an initial state as TLC evaluates it"
+                    )
+                    .into());
+                }
+            }
+        }
+        if kept {
+            out.push(vals);
+        }
+    }
+    Ok(out)
 }
 
 /// `_Possible!_Counts`: each predicate TLC evaluated and its count. `CV::rec` keeps a
@@ -213,10 +345,15 @@ fn state_holds(
     preds: &[Pred],
     states: &mut [State],
     i: usize,
-) -> Result<Vec<Option<bool>>, String> {
+) -> Result<Vec<Option<bool>>, Uncounted> {
     let s = states
         .get_mut(i)
         .ok_or_else(|| format!("the witness log names state {i} before it gives it"))?;
+    held_in(g, preds, s)
+}
+
+/// Whether each state predicate holds in `s`, evaluated once; None for an action
+fn held_in(g: &Gen, preds: &[Pred], s: &mut State) -> Result<Vec<Option<bool>>, Uncounted> {
     if let Some(h) = &s.held {
         return Ok(h.clone());
     }
@@ -238,37 +375,46 @@ fn holds(
     pred: &Pred,
     cur: &Rc<BTreeMap<String, V>>,
     next: &BTreeMap<String, V>,
-) -> Result<bool, String> {
-    let name = &pred.name;
-    let fails = |why: &str| {
-        format!(
-            "evaluating _POSSIBLE {name} on a state the search met fails: {why}; TLC stops its search there with that error"
-        )
+) -> Result<bool, Uncounted> {
+    let fails = |why: &str| Uncounted::Fails {
+        name: pred.name.clone(),
+        why: format!(
+            "evaluating it on a state the search met fails ({why}), where TLC stops its search with that error, before the state's invariants"
+        ),
     };
+    let unknown = |why: &str| Uncounted::Inexact(format!("it cannot be evaluated: {why}"));
     let mut cx = Cx {
         over: Some(cur.clone()),
         assigns: next.clone(),
         ..Default::default()
     };
+    let skipped = g.builtins.skipped_prints();
     let v = g
         .ev(&mut cx, &None, pred.body)
         .map_err(|m| match m.strip_prefix(EVAL_ERROR) {
             Some(m) => fails(m),
-            None => format!("_POSSIBLE {name} cannot be evaluated: {m}"),
+            None => unknown(&m),
         })?;
     if let Some(m) = cx.failed.take() {
         return Err(fails(&m));
     }
+    // TLC prints, and sets its registers, as it explores, which a count after the run cannot
+    if g.builtins.skipped_prints() > skipped
+        || !cx.effects.run().is_empty()
+        || !cx.effects.start().is_empty()
+    {
+        return Err(Uncounted::Fails {
+            name: pred.name.clone(),
+            why: "it prints or sets TLC's registers as the search evaluates it, as TLC does while it explores".into(),
+        });
+    }
+    let beyond = "its value depends on more than a state's variables and its successor's";
     // over constants each check is a constant too, and one that fails is an error TLC raises
     for (code, _) in &cx.checks {
         match const_bool(code) {
             Some(true) => {}
-            Some(false) => return Err(fails("an Assert is FALSE, or an evaluation error")),
-            None => {
-                return Err(format!(
-                    "_POSSIBLE {name} cannot be evaluated: its value depends on more than a state's variables and its successor's"
-                ));
-            }
+            Some(false) => return Err(fails("a false Assert, or an evaluation error")),
+            None => return Err(unknown(beyond)),
         }
     }
     match v {
@@ -277,8 +423,6 @@ fn holds(
             "it is {}, not a Boolean",
             crate::const_eval::to_tlc_string(&c)
         ))),
-        _ => Err(format!(
-            "_POSSIBLE {name} cannot be evaluated: its value depends on more than a state's variables and its successor's"
-        )),
+        _ => Err(unknown(beyond)),
     }
 }

@@ -31,6 +31,10 @@ pub struct View {
 }
 
 impl View {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The VIEW `name`, whose definition as its module wrote it is `def`, with SANY's
     /// parameters of its body `all_params`; `vars` are the spec's variables in order
     pub fn new(name: &str, def: Rc<Def>, all_params: &[String], vars: &[String]) -> Self {

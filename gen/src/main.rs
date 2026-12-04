@@ -161,8 +161,9 @@ struct Args {
     arena_temps: Option<String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
     /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
-    /// and writes each step's aliased state to OUT as `{"steps": [...]}`; with `"view": true`
-    /// in the file, through the cfg's VIEW, as TLC's `-view` prints them
+    /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`; with
+    /// `"view": true` in the file, through the cfg's VIEW, as TLC's `-view` prints them, as
+    /// `{"view", "steps": [...]}`
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_lir", "gpu_eligibility"])]
     eval_alias: Option<PathBuf>,
     /// Instead of generating a model, find the error TLC raises at a counterexample's last
@@ -4828,7 +4829,10 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
     }
     std::fs::write(
         &args.out,
-        serde_json::to_string(&serde_json::json!({"steps": steps}))?,
+        serde_json::to_string(&match &through {
+            Through::Alias(a) => serde_json::json!({"alias": a.name(), "steps": steps}),
+            Through::View(v) => serde_json::json!({"view": v.name(), "steps": steps}),
+        })?,
     )?;
     Ok(())
 }

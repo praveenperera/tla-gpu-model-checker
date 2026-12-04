@@ -253,6 +253,17 @@ fn every_kind_of_report_matches_the_schema() {
         unwitnessed["postcondition"]["printed"][0],
         "[AtOne |-> 1, Never |-> 0]"
     );
+    // a v1 report from before `kind` was added still validates, its checks read as
+    // POSTCONDITIONs
+    let mut earlier = unwitnessed.clone();
+    for c in earlier["postcondition"]["checked"]
+        .as_array_mut()
+        .expect("checked is an array")
+    {
+        c.as_object_mut().expect("a check").remove("kind");
+    }
+    let errors: Vec<String> = v.iter_errors(&earlier).map(|e| e.to_string()).collect();
+    assert!(errors.is_empty(), "{errors:?}");
 
     let eval = check(
         &v,

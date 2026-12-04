@@ -623,7 +623,7 @@ fn search<P: Spec>(
             w.inexact("an initial state fails a check, and which initial states TLC computed before it is not known")?;
         } else {
             for s in P::init() {
-                w.init::<P>(P::fingerprint(s), s)?;
+                w.init::<P>(s)?;
             }
         }
     }
@@ -722,7 +722,7 @@ fn search<P: Spec>(
                                 }
                             }
                             if let Some(w) = dump.witness() {
-                                w.step::<P>(e.fp, s.fp, &s.t, mult)?;
+                                w.step::<P>(from, &s.t, mult)?;
                             }
                         }
                         dump.stopped |= fails;

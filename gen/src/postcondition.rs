@@ -91,6 +91,22 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    // TLC interns `_POSSIBLE`'s register as it builds its `_Possible` module, after the spec
+    if !cfg.possible.is_empty() {
+        g.order.intern(const_eval::POSSIBLE_REGISTER);
+    }
+    // the registers the ASSUMEs set, which `TLCGet("all:named")` reads; what they print and
+    // write was printed and written as the model was generated
+    if modules
+        .iter()
+        .flat_map(|m| &m.assumes)
+        .any(|a| sets_named(&a.expr))
+    {
+        let printed = g.builtins.take_io();
+        let assumed = crate::check_assumes(&g, &modules);
+        g.builtins.replace_io(printed);
+        assumed?;
+    }
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");
     let at = |modules: &[Module], op: &str| {
@@ -101,9 +117,9 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // the run kept none it could count as TLC does
     let counts =
         (!preds.is_empty()).then(|| match (&req["possible_log"], &req["possible_missing"]) {
-            (_, Value::String(why)) => Err(why.clone()),
-            (Value::String(log), _) => possible::count(&g, &preds, Path::new(log), &models),
-            _ => Err("the run kept no witness log".to_string()),
+            (_, Value::String(why)) => Err(possible::Uncounted::Inexact(why.clone())),
+            (Value::String(log), _) => possible::count(&g, &cfg, &preds, Path::new(log), &models),
+            _ => Err("the run kept no witness log".into()),
         });
     g.builtins.set_finished(Finished {
         mode: req["mode"].as_str().unwrap_or("bfs").to_string(),
@@ -131,10 +147,13 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             })
             .collect::<Result<_>>()?,
         counter_example: counter_example(&modules, next, &req["counterexample"], &models)?,
+        named_unknown: search_sets_named(&g, &cfg).then(|| {
+            "the spec may write a named register as it explores, whose value warpspec does not keep".to_string()
+        }),
         possible: counts.as_ref().map(|c| {
             c.as_ref()
                 .map(|c| possible::record(&preds, c))
-                .map_err(Clone::clone)
+                .map_err(|u| u.message().to_string())
         }),
     });
 
@@ -144,14 +163,34 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // TLC checks the _POSSIBLE predicates before the cfg's POSTCONDITIONs, and stops at the
     // first that fails
     let mut stopped = false;
-    // TLC's command line's postconditions come first
-    for p in &args.postconditions {
-        let at = modules
+    // a predicate that fails on a state the search met stops TLC's search there, so TLC
+    // checks nothing after it
+    if let Some(Err(possible::Uncounted::Fails { name, why })) = &counts {
+        let at = preds
             .iter()
-            .filter(|m| m.name == p.module)
-            .find_map(|m| m.body_ranges.get(&p.op))
+            .find(|p| &p.name == name)
+            .map(|p| p.location.clone());
+        results.push(json!({"kind": "possible", "name": name, "location": at.unwrap_or_else(|| name.clone()), "outcome": "error", "message": why}));
+        stopped = true;
+    }
+    // TLC's command line's postconditions come first
+    for p in args.postconditions.iter().filter(|_| !stopped) {
+        let module = modules.iter().find(|m| m.name == p.module);
+        let at = module
+            .and_then(|m| m.body_ranges.get(&p.op))
             .map_or_else(|| p.op.clone(), |r| format!("{r} of module {}", p.module));
-        let outcome = eval_one(&g, &p.op);
+        // TLC evaluates the body module MOD gives OP, past the cfg's substitution for OP
+        let def = module.and_then(|m| m.defs.iter().find(|d| d.name == p.op));
+        let outcome = match def {
+            None => Outcome::Refused(format!(
+                "Could not find operator: {} in module: {}",
+                p.op, p.module
+            )),
+            Some(d) if !d.params.is_empty() => {
+                Outcome::Error(format!("The postcondition {} takes parameters", p.op))
+            }
+            Some(d) => eval_one(&g, &p.op, &d.body),
+        };
         let (kind, message) = outcome.json();
         results.push(json!({"kind": "postcondition", "name": p.op, "location": at, "outcome": kind, "message": message}));
         if !matches!(outcome, Outcome::True) {
@@ -161,7 +200,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     }
     for (i, p) in preds.iter().enumerate().filter(|_| !stopped) {
         let (outcome, message) = match counts.as_ref().expect("counted when there are predicates") {
-            Err(why) => ("refused", Some(why.clone())),
+            Err(possible::Uncounted::Inexact(why)) => ("refused", Some(why.clone())),
+            Err(possible::Uncounted::Fails { .. }) => unreachable!("stopped above"),
             Ok(c) if c[i].is_none_or(|n| n == 0) => {
                 printed_counts = Some(possible::printed(&preds, c, |n| g.order.rank(n)));
                 ("false", None)
@@ -184,7 +224,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             Some(d) if !d.params.is_empty() => {
                 Outcome::Error(format!("The postcondition {name} takes parameters"))
             }
-            _ => eval_one(&g, name),
+            _ => eval_one(&g, name, &Ast::Ident(name.to_string())),
         };
         let (kind, message) = outcome.json();
         results.push(json!({"kind": "postcondition", "name": name, "location": at, "outcome": kind, "message": message}));
@@ -205,13 +245,13 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     Ok(())
 }
 
-/// POSTCONDITION `name`, evaluated as TLC evaluates it after the run
-fn eval_one(g: &stage::Gen, name: &str) -> Outcome {
+/// POSTCONDITION `name`, whose value is `body`, evaluated as TLC evaluates it after the run
+fn eval_one(g: &stage::Gen, name: &str, body: &Ast) -> Outcome {
     let frame = format!("POSTCONDITION {name}");
     let mut cx = Cx::default();
     g.builtins.take_failed();
     g.builtins.enter(FrameKind::Postcondition, &frame);
-    let v = g.ev(&mut cx, &None, &Ast::Ident(name.to_string()));
+    let v = g.ev(&mut cx, &None, body);
     if let Err(m) = g.builtins.leave(true, &frame) {
         return Outcome::Refused(m);
     }
@@ -239,6 +279,55 @@ fn eval_one(g: &stage::Gen, name: &str) -> Outcome {
             None => Outcome::Refused(m),
         },
     }
+}
+
+/// Whether the search may write a named register, through a definition what the cfg names
+/// reaches that calls `TLCSet` with a key that is no number; only the ASSUMEs' writes are
+/// known once the run has finished
+fn search_sets_named(g: &stage::Gen, cfg: &crate::cfg::Base) -> bool {
+    let mut stack: Vec<String> = [&cfg.spec, &cfg.init, &cfg.next, &cfg.view, &cfg.alias]
+        .into_iter()
+        .flatten()
+        .chain(&cfg.invariants)
+        .chain(&cfg.properties)
+        .chain(&cfg.constraints)
+        .chain(&cfg.action_constraints)
+        .chain(&cfg.possible)
+        .cloned()
+        .collect();
+    let mut seen = HashSet::new();
+    while let Some(n) = stack.pop() {
+        let n = g.subst.get(&n).cloned().unwrap_or(n);
+        if !seen.insert(n.clone()) {
+            continue;
+        }
+        let Some(d) = g.defs.get(n.as_str()) else {
+            continue;
+        };
+        if sets_named(&d.body) {
+            return true;
+        }
+        uses(&d.body, &mut stack);
+    }
+    false
+}
+
+/// The names `a` refers to, which may be definitions
+fn uses(a: &Ast, out: &mut Vec<String>) {
+    if let Ast::Ident(n) | Ast::Apply(n, _) = a {
+        out.push(n.clone());
+    }
+    for c in warpspec_syntax::lower::children(a) {
+        uses(c, out);
+    }
+}
+
+/// Whether `a` calls `TLCSet` with a key that is no number
+fn sets_named(a: &Ast) -> bool {
+    matches!(a, Ast::Apply(op, args) if op == "TLCSet" && !matches!(args.first(), Some(Ast::Num(_))))
+        || warpspec_syntax::lower::children(a)
+            .into_iter()
+            .any(sets_named)
 }
 
 /// The operator the cfg's substitutions make of `name`

@@ -283,6 +283,10 @@ impl<'a> Alias<'a> {
         })
     }
 
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
     /// The ALIAS on the step from `cur` to `next` (the state itself for a trace's last
     /// state); an error is something the stager cannot fold, which TLC would evaluate
     pub fn eval(

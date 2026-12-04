@@ -258,11 +258,15 @@ pub fn apply_view(
             .collect();
         rewrite_masked(text, &masked)
     };
+    let mut bare_end = false;
     let mut rewrite = || -> Result<(), String> {
         let lasso = draft.lasso_trace.is_some();
         if let Some(t) = &draft.trace {
             let b = blocks(trace_steps(t).len());
             if !lasso {
+                // the last state prints through the VIEW unless -difftrace diffs it
+                let last_viewed = diff.is_none_or(|whole_last| whole_last);
+                bare_end = last_viewed && b.last().is_some_and(|s| !s.ends_with('\n'));
                 through(&mut draft.trace_text, b)?;
             }
         }
@@ -280,7 +284,8 @@ pub fn apply_view(
         }
         Ok(())
     };
-    if let Err(e) = rewrite() {
+    let rewritten = rewrite();
+    if let Err(e) = rewritten {
         (draft.trace_text, *verdict) = saved;
         draft.notes.push(format!(
             "-view could not be applied to the trace: {e}; the trace prints the states' variables"
@@ -298,6 +303,7 @@ pub fn apply_view(
             refused.len()
         ));
     }
+    draft.trace_bare_end = bare_end;
     true
 }
 

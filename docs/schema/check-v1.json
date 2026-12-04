@@ -157,17 +157,17 @@
           "description": "Each _POSSIBLE predicate checked, then each POSTCONDITION evaluated, in cfg order, up to the first that does not hold, as TLC checks them",
           "items": {
             "type": "object",
-            "required": ["kind", "name", "location", "outcome", "message"],
+            "required": ["name", "location", "outcome", "message"],
             "properties": {
               "kind": {
                 "enum": ["possible", "postcondition"],
-                "description": "possible: a _POSSIBLE predicate, whose outcome is true when the search witnessed it at least once; postcondition: a POSTCONDITION"
+                "description": "possible: a _POSSIBLE predicate, whose outcome is true when the search witnessed it at least once; postcondition: a POSTCONDITION. Reports from before warpspec checked _POSSIBLE leave it out, which means postcondition"
               },
               "name": { "type": "string" },
               "location": { "type": "string", "description": "Where its definition is, as TLC names it" },
               "outcome": {
                 "enum": ["true", "false", "failed", "refused"],
-                "description": "failed: evaluating it raised an error, as TLC's would; refused: warpspec cannot evaluate it"
+                "description": "failed: evaluating it raised an error, as TLC's would (for a _POSSIBLE predicate, on a state the search met, where TLC stops its search with that error); refused: warpspec cannot evaluate it"
               },
               "message": { "type": ["string", "null"], "description": "Why it failed or was refused" }
             }

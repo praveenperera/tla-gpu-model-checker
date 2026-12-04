@@ -117,6 +117,10 @@ pub struct Draft {
     pub lasso_trace: Option<Value>,
     /// TLC-formatted counterexample trace text for human output
     pub trace_text: Option<String>,
+    /// The last state of `trace_text` prints with no newline after it, as TLC's `-view`
+    /// prints a VIEW value that is no tuple of the variables, so TLC prints the next line, or
+    /// closes the message, right after it
+    pub trace_bare_end: bool,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
@@ -166,6 +170,7 @@ impl Draft {
             trace: None,
             lasso_trace: None,
             trace_text: None,
+            trace_bare_end: false,
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
