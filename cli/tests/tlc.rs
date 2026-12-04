@@ -1858,6 +1858,61 @@ fn dumps_are_written_among_the_postconditions() {
     }
 }
 
+/// A POSTCONDITION reads a file as the ASSUME that wrote it left it on disk, and a
+/// `_POSSIBLE` predicate reads a definition TLC computed at startup without printing again
+/// (TLC 2026.11.28)
+#[test]
+fn checks_after_the_run_read_the_disk_and_startup_as_tlc() {
+    for backend in BACKENDS {
+        let work = workdir(&["PostFresh.tla", "PostFresh.cfg"]);
+        std::fs::write(work.path().join("value.json"), "[true]\n").expect("write the value");
+        let out = tlc_on(backend, work.path(), &["-workers", "1", "PostFresh"]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Postcondition Check at line 8, col 10 to line 8, col 68 of module PostFresh is false.\n"),
+            "{backend}: {text}"
+        );
+        let args = ["-workers", "1", "cli/tests/specs/tlc/PossibleStartupPrint"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{backend}: {text}");
+        assert_eq!(text.matches("\"once\"").count(), 1, "{backend}: {text}");
+    }
+}
+
+/// A `_POSSIBLE` predicate that fails where TLC evaluates it stops TLC before what the search
+/// finds after it: on the initial state, before a PROPERTY that state breaks (TLC's exit 75);
+/// on a successor, before Next fails expanding it, which warpspec refuses rather than report
+/// Next's error (TLC 2026.11.28 stops with WITNESS ERROR, exit 14)
+#[test]
+fn possible_failures_come_before_what_the_search_finds_after() {
+    for backend in BACKENDS {
+        let run = |spec: &str| {
+            let spec = format!("cli/tests/specs/tlc/{spec}");
+            let out = tlc_on(backend, &repo(), &["-workers", "1", &spec]);
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run("BeforeProperty");
+        assert_eq!(code, Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Evaluating _POSSIBLE Witness on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("Property P is violated"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run("BeforeNext");
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("Error: _POSSIBLE Witness: evaluating it on a state the search met fails (the first argument of Assert evaluated to FALSE)"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("computing a successor"), "{backend}: {text}");
+    }
+}
+
 /// A -dumpTrace whose file Java cannot open is TLC's POSTCONDITION that writes it failing,
 /// which stops the dumps and POSTCONDITIONs after it; the json dump makes the directories
 /// its path names, the tla one does not (TLC 2026.11.28)

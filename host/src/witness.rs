@@ -9,7 +9,8 @@
 //! (the generator counts Init's copies from Init itself, as the model keeps each once), each
 //! run of copies of a kept successor as `{"e": [from, to, copies]}`, and `{"inexact": why}`
 //! when the search stopped where it cannot say what TLC had evaluated, or
-//! `{"init_violated": why}` when it stopped on an initial state that fails an invariant
+//! `{"init_violated": why}` when it stopped on an initial state that fails an invariant or
+//! a PROPERTY
 
 use std::collections::HashMap;
 use std::fs::File;

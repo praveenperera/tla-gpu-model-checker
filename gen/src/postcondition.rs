@@ -105,7 +105,13 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // definition keeps the value it had then, and `TLCGet("all:named")` reads the registers
     // the ASSUMEs set. What they printed, wrote and ran was printed, written and run as the
     // model was generated, so the replay reads the files and processes as that generation saw
-    // them and performs nothing; what is evaluated after it reads the files as they are now
+    // them and performs nothing; what is evaluated after it reads the files as they are now.
+    // The definitions TLC computed at startup are those the generation computed, whose
+    // values the replay keeps, so evaluating one later neither prints nor reads again
+    g.startup = crate::startup_defs(&modules, &g)
+        .into_iter()
+        .map(String::from)
+        .collect();
     let seen = match &req["assumed_io"] {
         Value::Null => None,
         v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
@@ -124,10 +130,23 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let workers = g.builtins.workers() as u64;
     let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
     // a run that stopped with an error after its initial states checks nothing after it, but
-    // TLC evaluated the predicates on each initial state first, and one that failed there
-    // is TLC's error, before the run's
+    // TLC evaluated the predicates on each initial state and each successor it met first, so
+    // one that failed on any of them, which the witness log holds up to the run's error,
+    // stopped TLC before that error
     if req["after_error"].as_bool() == Some(true) {
-        let results = match possible::init_failure(&g, &cfg, &preds) {
+        let log = req["possible_log"].as_str().map(Path::new);
+        let workers = g.builtins.workers() as u64;
+        let met = log.map_or_else(
+            || Err("the run kept no witness log".into()),
+            |log| possible::count(&g, &cfg, &preds, log, &models, workers),
+        );
+        // Init's copies are all computed before the search, whatever the log could tell
+        let stopped = match met {
+            Ok(_) => Ok(()),
+            Err(possible::Uncounted::Inexact(_)) => possible::init_failure(&g, &cfg, &preds),
+            Err(e) => Err(e),
+        };
+        let results = match stopped {
             Ok(()) | Err(possible::Uncounted::Inexact(_)) => Vec::new(),
             Err(possible::Uncounted::Stops(s)) => vec![possible_stop(&preds, &s)],
         };

@@ -294,9 +294,10 @@ pub fn init_failure(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<(), Uncounted
     init_held(g, cfg, preds).map(drop)
 }
 
-/// What TLC evaluated the predicates on when an initial state failed an invariant (`why`):
+/// What TLC evaluated the predicates on when an initial state failed an invariant or a
+/// PROPERTY (`why`), which TLC checks after them:
 /// each copy of Init's states the CONSTRAINTs keep, in an order warpspec does not know, up
-/// to the first that fails a predicate, where TLC stops with that error, or an invariant.
+/// to the first that fails a predicate, where TLC stops with that error, or the check.
 /// Only what holds whatever the order is given
 fn at_init_violation(
     g: &Gen,

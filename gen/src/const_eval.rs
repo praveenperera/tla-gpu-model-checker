@@ -386,6 +386,12 @@ thread_local! {
 /// rounds of one generation share
 pub fn begin_generation() {
     FAILED_IO.with(|f| f.borrow_mut().take());
+    forget_disk();
+}
+
+/// Forgets what the processes gave and what the files and lookups held so far, so what is
+/// evaluated next runs and reads them anew
+fn forget_disk() {
     RAN.with(|r| r.borrow_mut().clear());
     FLUSHED.with(|f| *f.borrow_mut() = (0, Snapshot::new()));
     SEEN.with(|s| s.borrow_mut().clear());
@@ -835,10 +841,13 @@ impl Builtins {
         )
     }
 
-    /// Ends [`Builtins::replaying`], restoring the record and effects it gave back
+    /// Ends [`Builtins::replaying`], restoring the record and effects it gave back. What is
+    /// evaluated after the replay reads the disk as the run left it, and runs its processes
+    /// again, as TLC does, rather than what the replayed run saw
     pub fn replayed(&mut self, (replay, effects): (Option<Record>, Effects)) {
         self.runs.borrow_mut().clear();
         self.last_run.set(None);
+        forget_disk();
         self.config.replay = replay;
         self.config.effects = effects;
     }

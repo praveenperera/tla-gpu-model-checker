@@ -268,9 +268,10 @@ impl Configured {
 enum Evaluation {
     /// The `_POSSIBLE` predicates and the POSTCONDITIONs, over the finished check
     Finished,
-    /// Only whether a `_POSSIBLE` predicate fails on an initial state, which TLC raises
-    /// before the error the check stopped with after them
-    InitialStates,
+    /// Only whether a `_POSSIBLE` predicate failed where TLC evaluated it before the error
+    /// the check stopped with after its initial states: on one of them, or on a successor
+    /// the search met before the error
+    BeforeError,
 }
 
 /// Evaluates the POSTCONDITIONs over the finished check, when TLC would, putting what they
@@ -302,13 +303,13 @@ pub fn apply(
             Evaluation::Finished
         }
         // TLC's breadth-first search evaluated the _POSSIBLE predicates on every initial
-        // state before the error it stopped with
+        // state, and every successor it met, before the error it stopped with
         Verdict::Error(e)
             if possible_log.is_some()
                 && draft.mode == Mode::Exhaustive
                 && e.after_initial_states() =>
         {
-            Evaluation::InitialStates
+            Evaluation::BeforeError
         }
         // the search did not finish, or TLC stopped before evaluating them
         _ => return,
@@ -317,7 +318,7 @@ pub fn apply(
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
     }
-    if evaluation == Evaluation::InitialStates {
+    if evaluation == Evaluation::BeforeError {
         req["after_error"] = true.into();
         match evaluate(check, &req) {
             Ok((report, _)) => {

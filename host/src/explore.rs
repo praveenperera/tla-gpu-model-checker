@@ -617,12 +617,14 @@ fn search<P: Spec>(
     }
 
     // TLC evaluates the _POSSIBLE state predicates on each initial state as it computes it,
-    // and stops at the first that fails a check, whose place among them is not known here
+    // before its invariants and the PROPERTIES' initial predicates, and stops at the first
+    // that fails a check, whose place among them is not known here; the liveness pass stops
+    // before any level only on an initial state that fails a PROPERTY
     if let Some(w) = dump.witness.as_mut() {
         if dump.stopped {
             w.init_violated("an initial state fails an invariant")?;
         } else if bound.levels == Some(0) {
-            w.inexact("the search stopped at its initial states, and which TLC computed is not known")?;
+            w.init_violated("an initial state fails a PROPERTY")?;
         } else {
             for s in P::init() {
                 w.init::<P>(s)?;
