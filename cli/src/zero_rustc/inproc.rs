@@ -117,7 +117,11 @@ fn drivers(model: &ZeroModel, cache: Option<&Path>, args: Vec<OsString>) -> bool
                 .map(CodeCache::new)
                 .transpose()
                 .map_err(|e| color_eyre::eyre::eyre!(e))?;
+            let installing = std::time::Instant::now();
             jit::install(&model.model, &model.description, code.as_ref())?;
+            // a runner child installs before its search too, but in the time it takes to start
+            // and before the first progress line it writes; the drivers here count from now
+            crate::progress::not_searching(installing.elapsed());
             let argv = std::iter::once(OsString::from("warpspec-runner")).chain(args);
             tla_gpu_host::embedded::<super::NoModels, _, _>(argv)
         },

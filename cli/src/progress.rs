@@ -146,6 +146,16 @@ pub fn search_starts(draft: &Draft) {
     }
 }
 
+/// Moves the search's clock on by `d`, time the check spent on something other than the
+/// search after it started the clock, such as installing the model's code for drivers running
+/// in this process, so neither the first report's delay nor a rate counts it
+pub fn not_searching(d: Duration) {
+    let mut m = meter();
+    if let Some(s) = &mut m.started {
+        *s += d;
+    }
+}
+
 fn record(mut s: Snapshot) {
     let mut m = meter();
     if !m.active {
@@ -345,13 +355,13 @@ impl Reporter {
                     let Some(started) = started else { continue };
                     let first = started + cadence.first;
                     let now = Instant::now();
-                    match due {
-                        None if now < first => {
-                            due = Some(first);
-                            continue;
-                        }
-                        Some(d) if now < d => continue,
-                        _ => {}
+                    // the clock may have moved on since a wait was set (`not_searching`)
+                    if now < first {
+                        due = Some(first);
+                        continue;
+                    }
+                    if due.is_some_and(|d| now < d) {
+                        continue;
                     }
                     let Some(snap) = latest else {
                         due = Some(now + POLL);
