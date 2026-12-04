@@ -672,6 +672,24 @@ fn load(
             }
         }
     }
+    // lowering the module alone resolved the operator symbols it binds itself; those a module
+    // it extends or instantiates binds are resolved here, in its own definitions (the WITH
+    // substitutions' included) and ASSUMEs, which an expansion has not copied from elsewhere
+    let visible = visible_names(&m, &locals, out, uses);
+    let user = |n: &str| visible.contains(n);
+    let copied = |k: usize| locals.groups.iter().any(|g| g.range.contains(&k));
+    m.defs = m
+        .defs
+        .iter()
+        .enumerate()
+        .map(|(k, d)| match copied(k) {
+            true => d.clone(),
+            false => Rc::new(warpspec_syntax::lower::resolve_def_symbols(d, &user)),
+        })
+        .collect();
+    for a in &mut m.assumes {
+        a.expr = warpspec_syntax::lower::resolve_symbols(&a.expr, &user);
+    }
     // TLA+ lets a LOCAL definition of an instantiated module share a name with a constant or
     // variable here, where the one namespace would read the definition for both, and a WITH
     // substitution for the constant would also take the definition's uses
@@ -691,6 +709,47 @@ fn load(
         .extend(m.constants.iter().chain(&m.variables).cloned());
     out.push(m);
     Ok(())
+}
+
+/// The names `m`'s own definitions can read: its definitions and constants, LOCAL or not, those
+/// its INSTANCEs bring in that the instantiated modules do not hide, and those of the modules
+/// it extends, loaded into `out`, that they do not hide. A `STANDARD` module's are not among
+/// them: the evaluator computes those itself
+fn visible_names(m: &Module, locals: &Locals, out: &[Module], uses: &Uses) -> HashSet<String> {
+    let hidden: HashSet<&String> = locals.groups.iter().flat_map(|g| &g.hidden).collect();
+    let mut names: HashSet<String> = m
+        .defs
+        .iter()
+        .map(|d| &d.name)
+        .filter(|n| !hidden.contains(n))
+        .chain(&m.constants)
+        .cloned()
+        .collect();
+    let mut todo: Vec<&str> = m.extends.iter().map(String::as_str).collect();
+    let mut seen = HashSet::new();
+    while let Some(e) = todo.pop() {
+        if !seen.insert(e) {
+            continue;
+        }
+        let Some(x) = out.iter().find(|x| x.name == e) else {
+            continue;
+        };
+        let hides: HashSet<&String> = uses
+            .locals
+            .get(e)
+            .map(|l| l.hidden().collect())
+            .unwrap_or_default();
+        names.extend(
+            x.defs
+                .iter()
+                .map(|d| &d.name)
+                .chain(&x.constants)
+                .filter(|n| !hides.contains(n))
+                .cloned(),
+        );
+        todo.extend(x.extends.iter().map(String::as_str));
+    }
+    names
 }
 
 /// The non-LOCAL definitions of the `STANDARD` modules an instance of `module` brings in,
@@ -740,8 +799,10 @@ fn standard_reached<'s>(sources: &'s Sources, module: &str) -> Vec<(&'s String, 
 }
 
 /// The definition `name` (`I!Op`) a named instance gives the natively evaluated standard
-/// operator `d`: `d` applied to its parameters as the source applies it, by its symbol for an
-/// infix operator or `-.`, so the evaluator computes it as it does an unqualified `Op`
+/// operator `d`: the evaluator's own operator applied to its parameters, `-.` and an infix
+/// operator by their symbols, which name only the evaluator's operators, and any other by its
+/// name under `stage::STANDARD`, which no definition, operator parameter or cfg substitution of
+/// the name replaces, as TLC's `I!Op` is the standard module's whatever the spec defines
 fn standard_alias(name: String, d: &Def) -> Rc<Def> {
     let params: Vec<String> = (1..=d.params.len()).map(|i| format!("${i}")).collect();
     let mut args: Vec<Ast> = params.iter().cloned().map(Ast::Ident).collect();
@@ -749,14 +810,15 @@ fn standard_alias(name: String, d: &Def) -> Rc<Def> {
         !d.name
             .starts_with(|c: char| c.is_alphanumeric() || c == '_')
     });
+    let native = format!("{}{}", stage::STANDARD, d.name);
     let body = match (symbol, args.len()) {
-        (_, 0) => Ast::Ident(d.name.clone()),
+        (_, 0) => Ast::Ident(native),
         (Some("-."), 1) => Ast::Neg(Box::new(args.remove(0))),
         (Some(op), 2) => {
             let r = args.remove(1);
             Ast::Bin(op, Box::new(args.remove(0)), Box::new(r))
         }
-        _ => Ast::Apply(d.name.clone(), args),
+        _ => Ast::Apply(native, args),
     };
     Rc::new(Def {
         name,
@@ -797,11 +859,13 @@ enum Scope {
 /// or variable of that name (an INSTANCE substitution may already have taken its uses), when
 /// a binder in the scope takes the name, when the generator computes the operator as TLC's
 /// Java does, or when INSTANCE's ENABLED bookkeeping names it in a way the rename cannot
-/// follow; check_one_definition then refuses the clash. An infix or prefix operator's
-/// applications by its symbol become calls of the new name ([`rename`]), and an operator of a
-/// standard module the spec loads, which the generator computes natively under its name,
-/// counts as another definition of it. `root` is the spec's root module, or the instantiated
-/// module when `modules` is an INSTANCE's group
+/// follow; check_one_definition then refuses the clash. An operator symbol the spec binds is
+/// applied by name, so its calls are renamed as any other's, and an operator of a standard
+/// module the spec loads, which the generator computes natively under its name, counts as
+/// another definition of it. Across a whole module, the definitions an INSTANCE expansion
+/// copied keep any other module's x: only an expansion that defines x reads the module's.
+/// `root` is the spec's root module, or the instantiated module when `modules` is an
+/// INSTANCE's group
 fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> LocalRenames {
     let Uses {
         locals,
@@ -919,9 +983,25 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
             Scope::Expansion(r) => r.clone(),
             Scope::Module => 0..m.defs.len(),
         };
+        // across the module, a definition an expansion copied reads x as the module does only
+        // where x is the expansion's own definition, which a LOCAL INSTANCE brought; any other
+        // x there is another module's, such as a standard module's operator. No implicit
+        // substitution names x: a declared name is never renamed
+        let groups = locals.get(&m.name).map_or(&[][..], |l| &l.groups[..]);
+        let reads = |k: usize| match scope {
+            Scope::Expansion(_) => true,
+            Scope::Module => groups
+                .iter()
+                .find(|g| g.range.contains(&k))
+                .is_none_or(|g| g.range.contains(&j)),
+        };
         let renamed: std::result::Result<Vec<Rc<Def>>, String> = m.defs[range.clone()]
             .iter()
-            .map(|d| {
+            .zip(range.clone())
+            .map(|(d, k)| {
+                if !reads(k) {
+                    return Ok(d.clone());
+                }
                 if d.params.iter().any(|p| *p == x || *p == y) {
                     return Err(format!("{} binds {x}", d.name));
                 }
@@ -4252,9 +4332,7 @@ fn scope_subst(modules: &mut [Module], m: &str, x: &str, y: &str) -> Result<()> 
 }
 
 /// `a` with every free use of the name x renamed y; a binder of x inside is refused, and so is
-/// one of y, which would capture the y the cfg means. When x is an operator symbol, its
-/// applications by the symbol, `a ++ b` and, for `-.`, `-a`, become calls of y, which no
-/// symbol names
+/// one of y, which would capture the y the cfg means
 fn rename(a: &Ast, x: &str, y: &str) -> std::result::Result<Ast, String> {
     let named = |n: &str| n == x || n == y;
     let shadows = match a {
@@ -4274,24 +4352,25 @@ fn rename(a: &Ast, x: &str, y: &str) -> std::result::Result<Ast, String> {
         ));
     }
     let mut err = None;
-    let mut all = |args: &[&Ast]| -> Vec<Ast> {
-        args.iter()
-            .map(|e| {
-                rename(e, x, y).unwrap_or_else(|w| {
-                    err.get_or_insert(w);
-                    (*e).clone()
-                })
-            })
-            .collect()
-    };
     let out = match a {
         Ast::Ident(n) if n == x => Ast::Ident(y.to_string()),
-        Ast::Apply(n, args) if n == x => {
-            Ast::Apply(y.to_string(), all(&args.iter().collect::<Vec<_>>()))
-        }
-        Ast::Bin(op, l, r) if *op == x => Ast::Apply(y.to_string(), all(&[l, r])),
-        Ast::Neg(e) if x == "-." => Ast::Apply(y.to_string(), all(&[e])),
-        _ => warpspec_syntax::lower::map_children(a, &mut |e| all(&[e]).remove(0)),
+        Ast::Apply(n, args) if n == x => Ast::Apply(
+            y.to_string(),
+            args.iter()
+                .map(|e| {
+                    rename(e, x, y).unwrap_or_else(|w| {
+                        err.get_or_insert(w);
+                        e.clone()
+                    })
+                })
+                .collect(),
+        ),
+        _ => warpspec_syntax::lower::map_children(a, &mut |e| {
+            rename(e, x, y).unwrap_or_else(|w| {
+                err.get_or_insert(w);
+                e.clone()
+            })
+        }),
     };
     match err {
         Some(w) => Err(w),
@@ -6937,8 +7016,8 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                     ("Inner", "LOCAL Pick == 1\nRead == Pick"),
                 ],
             ),
-            // TLC: true; Lib's LOCAL ++ and -. are applied by their symbols, which the rename
-            // turns into calls of the new names, beside Main's ++ and Integers' -.
+            // TLC: true; Lib's LOCAL ++ and -., whose applications call them by name, are
+            // renamed beside Main's ++ and Integers' -.
             (
                 "localinfix",
                 &[
@@ -6979,6 +7058,41 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                     (
                         "Child",
                         "EXTENDS Parent, Naturals\nScale(v) == v + 2\na ** b == a * b\nBoth == Value + (1 ** 3)",
+                    ),
+                ],
+            ),
+            // TLC: true; Lib, which Mid instantiates, binds a Step of its own, which the rename
+            // of Mid's LOCAL Step leaves alone, as it does every name Lib's copies read
+            (
+                "binder",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Naturals, Mid\nStep(n) == n + 1\nASSUME Bump(1) = 3 /\\ Step(1) = 2",
+                    ),
+                    (
+                        "Mid",
+                        "EXTENDS Naturals\nLOCAL Step(n) == n + 2\nINSTANCE Lib\nBump(n) == Step(n)",
+                    ),
+                    ("Lib", "Any == \\E Step \\in {1} : Step = 1"),
+                ],
+            ),
+            // TLC: true; Wrap's LOCAL + and Len reach neither the + and Len of Sequences in
+            // what its instance of Lib copies, nor Main, which defines + itself
+            (
+                "copied",
+                &[
+                    (
+                        "Main",
+                        "EXTENDS Wrap\na + b == 8\nASSUME Read = 4 /\\ 1 + 1 = 8",
+                    ),
+                    (
+                        "Wrap",
+                        "LOCAL a + b == 7\nLOCAL Len(s) == 9\nI == INSTANCE Lib\nRead == I!Read",
+                    ),
+                    (
+                        "Lib",
+                        "EXTENDS Naturals, Sequences\nRead == 1 + 2 + Len(<<1>>)",
                     ),
                 ],
             ),
@@ -7047,24 +7161,6 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
     #[test]
     fn local_clashes_that_cannot_be_renamed_are_refused() {
         let cases: &[Case] = &[
-            // TLC: true; Lib, which Mid instantiates, binds a Step of its own, so renaming
-            // Mid's LOCAL Step throughout Mid would capture it
-            (
-                "binder",
-                &[
-                    (
-                        "Main",
-                        "EXTENDS Naturals, Mid\nStep(n) == n + 1\nASSUME Bump(1) = 3 /\\ Step(1) = 2",
-                    ),
-                    (
-                        "Mid",
-                        "EXTENDS Naturals\nLOCAL Step(n) == n + 2\nINSTANCE Lib\nBump(n) == Step(n)",
-                    ),
-                    ("Lib", "Any == \\E Step \\in {1} : Step = 1"),
-                ],
-                "",
-                "Step is defined in both Mid and Main",
-            ),
             // TLC: Step is defined twice in Main, through the INSTANCE and by Main
             (
                 "twice",

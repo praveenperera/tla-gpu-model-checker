@@ -432,41 +432,10 @@ const BUILTIN_OPS: &[&str] = &[
     "SelectSeq",
 ];
 
-/// Infix operators the evaluator implements itself, which a module's definition of the same
-/// symbol does not replace
-const BUILTIN_INFIX: &[&str] = &[
-    "=",
-    "#",
-    "/=",
-    "<=>",
-    "\\equiv",
-    "\\in",
-    "\\notin",
-    "=>",
-    "+",
-    "-",
-    "*",
-    "\\div",
-    "%",
-    "^",
-    "<",
-    "<=",
-    "=<",
-    ">",
-    ">=",
-    "\\leq",
-    "\\geq",
-    "..",
-    "\\cup",
-    "\\cap",
-    "\\",
-    "\\subseteq",
-    "\\supseteq",
-    "\\subset",
-    "\\o",
-    ":>",
-    "@@",
-];
+/// The prefix of a name that calls the evaluator's own operator, which no definition, operator
+/// parameter or cfg substitution replaces: a named instance's `I!Len` of a standard module is
+/// `!standard!Len` applied to its parameters. No TLA+ name starts with `!`
+pub const STANDARD: &str = "!standard!";
 
 pub struct Gen<'a> {
     pub defs: HashMap<String, &'a Def>,
@@ -600,15 +569,13 @@ fn memo_node(e: &Ast) -> bool {
     )
 }
 
-/// Every name `e` uses, bound inside it or not, with `@` for an `Ast::At`, and each infix
-/// or prefix operator, which a LET or operator parameter may define
+/// Every name `e` uses, bound inside it or not, with `@` for an `Ast::At`. An operator symbol
+/// a LET or operator parameter binds is applied by name; `Ast::Bin` and `Ast::Neg` are the
+/// evaluator's own operators, which no binding replaces
 fn names_used(e: &Ast, out: &mut HashSet<String>) {
     match e {
         Ast::Ident(x) | Ast::Apply(x, _) => {
             out.insert(x.clone());
-        }
-        Ast::Bin(op, ..) | Ast::Prefix(op, _) => {
-            out.insert((*op).to_string());
         }
         Ast::At => {
             out.insert("@".into());
@@ -6921,6 +6888,9 @@ impl<'a> Gen<'a> {
     }
 
     fn ident(&self, cx: &mut Cx, env: &Env<'a>, n: &str) -> R<V> {
+        if let Some(n) = n.strip_prefix(STANDARD) {
+            return self.standard_ident(n);
+        }
         if let Some(f) = lookup_frame(env, n) {
             return match f.b.clone() {
                 Bind::Val(v) => Ok(v),
@@ -7005,6 +6975,12 @@ impl<'a> Gen<'a> {
         if let Some(sub) = self.positional(n) {
             return self.ev(cx, &None, sub);
         }
+        self.standard_ident(n)
+    }
+
+    /// The value of the name `n` the evaluator gives itself: `Nat`, `Int`, `STRING`, `BOOLEAN`
+    /// or one of TLC's
+    fn standard_ident(&self, n: &str) -> R<V> {
         Ok(V::C(match n {
             "Nat" => CV::Sym(Box::new(Sym::Nat)),
             "Int" => CV::Sym(Box::new(Sym::Int)),
@@ -7699,6 +7675,9 @@ impl<'a> Gen<'a> {
     }
 
     fn apply_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
+        if let Some(n) = n.strip_prefix(STANDARD) {
+            return self.apply_standard(cx, env, n, args);
+        }
         // TLC primes a substituted variable under an instance's ENABLED as a variable of its
         // own, which for a parameterized instance's `P!__sub_v(k)` is not modeled
         if cx.primed && is_fresh(&cx.fresh, n) && lookup(env, n).is_none() {
@@ -7732,6 +7711,19 @@ impl<'a> Gen<'a> {
             self.rt.leave();
             self.depth.set(d);
             return r;
+        }
+        self.apply_standard(cx, env, n, args)
+    }
+
+    /// `n` applied to `args` as the evaluator computes it itself: TLC's operators, the
+    /// standard modules' and the natively computed ones of the bundled modules
+    fn apply_standard(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
+        // a bundled module's infix operator the evaluator computes natively, Bitwise's `|`
+        if let [x, y] = args
+            && matches!(n, "^^" | "&" | "|")
+            && self.natives.contains(n)
+        {
+            return self.bin(cx, env, n, x, y);
         }
         let mut a = Vec::new();
         let ev_args = |cx: &mut Cx, a: &mut Vec<V>| -> R<()> {
@@ -9480,14 +9472,10 @@ impl<'a> Gen<'a> {
                 let v = self.ev(cx, env, x)?;
                 self.not(cx, v)?
             }
-            // `-x` applies `-.`, which a module may define for itself
-            Ast::Neg(x) => match self.call_symbol(cx, env, "-.", &[x]) {
-                Some(r) => r?,
-                None => {
-                    let v = self.ev(cx, env, x)?;
-                    self.arith(cx, "-", C(CV::Int(0)), v)?
-                }
-            },
+            Ast::Neg(x) => {
+                let v = self.ev(cx, env, x)?;
+                self.arith(cx, "-", C(CV::Int(0)), v)?
+            }
             Ast::And(xs) => {
                 let mut acc = C(CV::Bool(true));
                 for x in xs {
@@ -10428,8 +10416,15 @@ impl<'a> Gen<'a> {
             Ast::Prefix("SUBSET", _) | Ast::FuncSet(..) | Ast::RecordSet(_) | Ast::Product(_) => {
                 false
             }
-            Ast::Apply(n, _) if n == "Seq" => false,
-            Ast::Ident(n) if matches!(n.as_str(), "Nat" | "Int" | "Real" | "STRING") => false,
+            Ast::Apply(n, _) if n.strip_prefix(STANDARD).unwrap_or(n) == "Seq" => false,
+            Ast::Ident(n)
+                if matches!(
+                    n.strip_prefix(STANDARD).unwrap_or(n),
+                    "Nat" | "Int" | "Real" | "STRING"
+                ) =>
+            {
+                false
+            }
             Ast::SetFilter(b, _) => self.listed_by_tlc(env, &b.set),
             Ast::Ident(n) => match self.global_def(env, n) {
                 Some(body) => self.listed_by_tlc(&None, body),
@@ -10715,30 +10710,6 @@ impl<'a> Gen<'a> {
         Ok(V::Set(u, ws))
     }
 
-    /// The application of the operator symbol `op` to `args` when a module defines `op` with
-    /// that many parameters, as `a \prec b == ...` or `-. a == ...` do; None when it names the
-    /// evaluator's own operator
-    fn call_symbol(&self, cx: &mut Cx, env: &Env<'a>, op: &str, args: &[&'a Ast]) -> Option<R<V>> {
-        let Some(Bind::Op(ps, _, body, e)) = self.op_named(env, op) else {
-            return None;
-        };
-        if ps.len() != args.len() {
-            return None;
-        }
-        let mut e2 = e;
-        for (p, a) in ps.iter().zip(args) {
-            e2 = bind(&e2, p, Bind::Lazy(a, env.clone()));
-        }
-        let d = self.depth.get();
-        if d >= MAX_CALL_DEPTH {
-            return Some(Err(format!("{op}: calls nest past {MAX_CALL_DEPTH}")));
-        }
-        self.depth.set(d + 1);
-        let r = self.scoped(cx, body, |cx| self.ev(cx, &e2, body));
-        self.depth.set(d);
-        Some(r)
-    }
-
     fn bin(&self, cx: &mut Cx, env: &Env<'a>, op: &str, a: &'a Ast, b: &'a Ast) -> R<V> {
         use V::C;
         // Bitwise's operators as TLC's Java overrides compute them, on 32-bit signed integers
@@ -10775,12 +10746,6 @@ impl<'a> Gen<'a> {
                 _ => "|",
             };
             return Ok(self.ti(cx, format!("({xs}) {sym} ({ys})"), Some(hi)));
-        }
-        // a user-defined infix operator, such as `a \prec b == ...`
-        if !BUILTIN_INFIX.contains(&op)
-            && let Some(r) = self.call_symbol(cx, env, op, &[a, b])
-        {
-            return r;
         }
         if matches!(op, "\\in" | "\\notin")
             && let Some(r) = self.mem_syntax(cx, env, a, b)?

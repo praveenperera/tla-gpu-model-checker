@@ -9,30 +9,27 @@
 //! - a constant or variable of M not named in WITH is left as it is: the same name in the
 //!   instantiating module (TLA+'s implicit substitution)
 //! - names M binds (parameters, quantifiers, LET) shadow all of the above
-//! - in a named instance, an application `a ++ b` of an infix operator M defines calls
-//!   `I!++(a, b)`, and `-a`, where M defines the prefix `-.`, calls `I!-.(a)`, since the
-//!   symbol alone names the instantiating module's operator; a postfix application `a^+` is
-//!   already the call `^+(a)`, renamed as any other
+//!
+//! M's operator symbols are resolved already ([`resolve_symbols`](super::resolve_symbols)):
+//! an application of a symbol M defines or declares is a call of it, renamed as any other
+//! (`I!++(a, b)`, `I!-.(a)`, `I!^+(a)`), while [`Ast::Bin`] and [`Ast::Neg`] are TLA+'s and the
+//! standard modules' operators, which no expansion renames
 //!
 //! A bare `INSTANCE M` does the same with no `I!` prefix, naming its substitutions
-//! `M!__sub_x`, and its operators keep their symbols. A parameterized instance's parameters
-//! are left to the caller. An operator constant of M, `F(_, _)` or an infix, prefix or postfix
-//! one such as `_ ++ _`, that WITH substitutes by a LAMBDA, by an operator's name or by an
-//! operator symbol (which lowers to a LAMBDA) makes `I!__sub_F` an operator of the same arity
-//! ([`operator_substitute`]), which M's applications of F call, symbol or not, and its uses of
-//! F as an argument pass. Any other substitution of an operator constant cannot be expanded
-//! where M applies it or passes it on; that is an error. So is an instance brought from a LET
-//! whose implicit substitution would take a name bound around it, which module level cannot
-//! see
+//! `M!__sub_x`. A parameterized instance's parameters are left to the caller. An operator
+//! constant of M, `F(_, _)` or an infix, prefix or postfix one such as `_ ++ _`, that WITH
+//! substitutes by a LAMBDA, by an operator's name or by an operator symbol (which lowers to a
+//! LAMBDA) makes `I!__sub_F` an operator of the same arity ([`operator_substitute`]), which
+//! M's applications of F call, symbol or not, and its uses of F as an argument pass. Any other
+//! substitution of an operator constant cannot be expanded where M applies it or passes it on;
+//! that is an error. So is an instance brought from a LET whose implicit substitution would
+//! take a name bound around it, which module level cannot see
 
 use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use super::{Ast, Bound, Def, Instance, Module, PathEl};
-
-/// The prefix operator `-e` applies, in [`spelling`](super::spelling)'s spelling
-const NEG: &str = "-.";
 
 /// The definitions and assumptions an instance brings into the instantiating module
 #[derive(Debug)]
@@ -75,26 +72,6 @@ impl Rewrite {
             return Some(format!("{}{n}", self.prefix));
         }
         None
-    }
-
-    /// The name an application of the infix or prefix operator `op` calls instead of applying
-    /// the symbol: a named instance's own `I!op`, which no symbol names, or the operator
-    /// `I!__sub_op` a WITH substitution of an operator constant `op` made. None when the symbol
-    /// still names the operator: one M does not define, one a bare instance defines under its
-    /// symbol, `op <- op`, or a substitution that is no operator, which is recorded for
-    /// [`expand`] to refuse
-    fn symbol(&self, op: &str, bound: &[String]) -> Option<String> {
-        if self.subs.contains_key(op) {
-            if self.callable.contains(op) {
-                return self.name(op, bound);
-            }
-            self.operator_use(op, bound);
-            return None;
-        }
-        if self.prefix.is_empty() {
-            return None;
-        }
-        self.name(op, bound)
     }
 
     fn def(&self, d: &Def, bound: &mut Vec<String>, name: String) -> Rc<Def> {
@@ -167,22 +144,12 @@ impl Rewrite {
             Ast::Prime(x) => Ast::Prime(b(self.ast(x, bound))),
             Ast::Unchanged(x) => Ast::Unchanged(b(self.ast(x, bound))),
             Ast::Not(x) => Ast::Not(b(self.ast(x, bound))),
-            // `-x` applies the prefix operator `-.`, which M may define or declare
-            Ast::Neg(x) => {
-                let x = self.ast(x, bound);
-                match self.symbol(NEG, bound) {
-                    Some(n) => Ast::Apply(n, vec![x]),
-                    None => Ast::Neg(b(x)),
-                }
-            }
+            Ast::Neg(x) => Ast::Neg(b(self.ast(x, bound))),
             Ast::And(v) => Ast::And(self.all(v, bound)),
             Ast::Or(v) => Ast::Or(self.all(v, bound)),
             Ast::Bin(op, l, r) => {
-                let (l, r) = (self.ast(l, bound), self.ast(r, bound));
-                match self.symbol(op, bound) {
-                    Some(n) => Ast::Apply(n, vec![l, r]),
-                    None => Ast::Bin(op, b(l), b(r)),
-                }
+                let l = self.ast(l, bound);
+                Ast::Bin(op, b(l), b(self.ast(r, bound)))
             }
             Ast::Product(v) => Ast::Product(self.all(v, bound)),
             Ast::Prefix(op, x) => Ast::Prefix(op, b(self.ast(x, bound))),
@@ -304,7 +271,9 @@ pub fn operator_substitute(x: &str, arity: usize, e: &Ast) -> Option<(Vec<String
 }
 
 /// Expands `inst` over `group`: the instantiated module and the modules it extends, each with
-/// its own instances already expanded into its definitions
+/// its own instances already expanded into its definitions and the operator symbols it binds,
+/// itself or through the modules it extends and instantiates, resolved
+/// ([`resolve_symbols`](super::resolve_symbols))
 ///
 /// Fails when WITH substitutes a name that no module of the group declares as a constant or
 /// variable, when it substitutes an operator constant that the group applies or passes on,

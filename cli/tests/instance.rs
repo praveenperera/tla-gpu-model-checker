@@ -2,8 +2,10 @@
 //! `tests/specs/instance`: named, parameterized and nested instances called as `M!Op`,
 //! `P(k)!Op` and `N!O!Op`, WITH substitutions of constants, variables and infix, prefix and
 //! postfix operator constants, the standard modules through a named instance (`Q!Len`, `R!+`,
-//! `I!-.`, `T!:>`), and infix, prefix and postfix operators that LOCAL keeps apart across
-//! EXTENDS, bare INSTANCEs and an instance's own EXTENDS
+//! `I!-.`, `T!:>`) whatever the spec defines, binds or substitutes under those names, infix,
+//! prefix and postfix operators that LOCAL keeps apart across EXTENDS, bare INSTANCEs and an
+//! instance's own EXTENDS, and operator symbols a module, a parameter or WITH binds, actions
+//! among them
 //!
 //! Each model's ASSUMEs pin the values TLC computes, so a wrong reading of an operator stops
 //! the check, and its counts are TLC's (2026.12.01, rev faafd17). With TLC's jar at hand
@@ -35,6 +37,18 @@ const CASES: &[(&str, (u64, u64, u64))] = &[
     // a LOCAL H and ** of GroupA, which GroupM, extending it, defines again, under a named and a
     // bare INSTANCE of GroupM and an EXTENDS of GroupA, and GroupL's LOCAL INSTANCE's %%
     ("GroupLocal", (3, 4, 3)),
+    // N!Nat and Q!Len beside this module's Nat and a parameter Len(_), and a parameter -. _
+    // that -i applies in a quantifier's body
+    ("StdCapture", (2, 3, 2)),
+    // the cfg's Len <- Over, which Q!Len keeps out of
+    ("StdOverride", (2, 3, 2)),
+    // an instance's -2 under Integers, beside this module's LOCAL -.
+    ("NegScope", (3, 4, 3)),
+    // -x and x ++ 0 whose definitions are actions
+    ("SymbolAction", (3, 7, 3)),
+    // an extended module's LOCAL + and Len, which neither its instance's copies of 1 + 2 and
+    // Len nor this module's own + (passed on by WITH ** <- +) read
+    ("CopiedSymbols", (2, 3, 2)),
 ];
 
 #[test]

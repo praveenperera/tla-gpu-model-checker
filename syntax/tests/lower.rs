@@ -443,6 +443,64 @@ Qualified == I!Op /\ I!J!Op(1) /\ P(1)!Op(2) /\ D!2 /\ T!:
     );
 }
 
+/// `a + b` and `-a` are TLA+'s and the standard modules' operators; applying a symbol the
+/// module binds (a definition or constant, here or in an enclosing module, an operator
+/// parameter or a LET definition) calls it
+#[test]
+fn bound_operator_symbols_are_calls() {
+    let m = lower_src(
+        r#"---- MODULE Binds ----
+CONSTANT _ ** _
+a (+) b == a ** b
+Std == 1 + -2
+Own == 1 (+) 2
+Param(-. _, _ \leq _) == -(1 \leq 2)
+Let == LET a \prec b == a < b IN 1 \prec 2 /\ 1 < 2
+Arg == Param(LAMBDA a : a, **)
+---- MODULE Inner ----
+In == 1 (+) -1
+====
+===="#,
+    );
+    let neg = |x: Ast| Ast::Neg(Box::new(x));
+    assert_eq!(*body(&m, "Std"), bin("+", num(1), neg(num(2))));
+    assert_eq!(*body(&m, "Own"), apply("\\oplus", vec![num(1), num(2)]));
+    assert_eq!(*body(&m, "\\oplus"), apply("**", vec![id("a"), id("b")]));
+    // a parameter takes the symbol's one spelling, as its applications do
+    let p = def(&m, "Param");
+    assert_eq!(p.params, ["-.", "<="]);
+    assert_eq!(p.body, apply("-.", vec![apply("<=", vec![num(1), num(2)])]));
+    let Ast::Let(defs, inner) = body(&m, "Let") else {
+        panic!("a LET");
+    };
+    assert_eq!(defs[0].body, bin("<", id("a"), id("b")));
+    assert_eq!(
+        **inner,
+        Ast::And(vec![
+            apply("\\prec", vec![num(1), num(2)]),
+            bin("<", num(1), num(2))
+        ])
+    );
+    // a symbol passed as an argument is a LAMBDA, which calls it too
+    assert_eq!(
+        *body(&m, "Arg"),
+        apply(
+            "Param",
+            vec![
+                Ast::Lambda(vec!["a".into()], Box::new(id("a"))),
+                Ast::Lambda(
+                    vec!["$l".into(), "$r".into()],
+                    Box::new(apply("**", vec![id("$l"), id("$r")]))
+                ),
+            ]
+        )
+    );
+    assert_eq!(
+        *body(&m.inner[0], "In"),
+        apply("\\oplus", vec![num(1), neg(num(1))])
+    );
+}
+
 #[test]
 fn function_definitions_become_app_operators() {
     let m = lower_src(
@@ -931,13 +989,13 @@ Read == 1 (+) 2
     let x = lower::expand(&named, std::slice::from_ref(&defines)).unwrap();
     assert_eq!(x.defs[0].name, "I!\\oplus");
     assert_eq!(x.defs[1].body, apply("I!\\oplus", vec![num(1), num(2)]));
-    // a bare one keeps the symbol, which names the same definition
+    // a bare one keeps the symbol's name, which names the same definition
     let bare = Instance {
         name: String::new(),
         ..named.clone()
     };
     let x = lower::expand(&bare, std::slice::from_ref(&defines)).unwrap();
-    assert_eq!(x.defs[1].body, bin("\\oplus", num(1), num(2)));
+    assert_eq!(x.defs[1].body, apply("\\oplus", vec![num(1), num(2)]));
     // so do a prefix `-.` and a postfix operator M defines: `-a` and `a^+` call `I!-.` and
     // `I!^+`, and only where M defines them
     let prefix = lower_src(
@@ -984,7 +1042,7 @@ Read == -1 + 2^+
     .unwrap();
     assert_eq!(
         x.defs[2].body,
-        bin("+", Ast::Neg(Box::new(num(1))), apply("^+", vec![num(2)]))
+        bin("+", apply("-.", vec![num(1)]), apply("^+", vec![num(2)]))
     );
     // a LET instance whose implicit substitution would take a name bound around it
     let consts = lower_src("---- MODULE M ----\nCONSTANT C\nD == C\n====");
