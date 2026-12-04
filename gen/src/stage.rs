@@ -245,6 +245,10 @@ pub struct Cx {
     /// since substitution does not reach primes under `ENABLED`. Those of an instance M itself
     /// makes, or of the caller's, stay substituted
     pub fresh: Fresh,
+    /// The frames made before the innermost `ENABLED` began (see `frames_made`): a LET or
+    /// argument bound by one of them was written outside it, where the instance's
+    /// substitution reached its primes, so its fresh variables do not apply to it
+    pub enabled_at: u64,
     /// Staging a liveness atom, which unrolls each runtime domain into at most `LIVE_UNROLL`
     /// branches
     pub live: bool,
@@ -415,6 +419,17 @@ fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
 
 pub fn lookup<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Bind<'a>> {
     lookup_frame(env, name).map(|f| &f.b)
+}
+
+/// How many frames the run has made, which orders a frame against an `ENABLED`
+pub fn frames_made() -> u64 {
+    FRAMES.with(Cell::get)
+}
+
+/// Whether the frame binding `name` was made before the innermost `ENABLED` began, so
+/// what it binds was written outside it
+pub fn bound_before_enabled(env: &Env<'_>, name: &str, cx: &Cx) -> bool {
+    cx.fresh.is_some() && lookup_frame(env, name).is_some_and(|f| f.id <= cx.enabled_at)
 }
 
 fn lookup_frame<'e, 'a>(env: &'e Env<'a>, name: &str) -> Option<&'e Frame<'a>> {
@@ -5803,6 +5818,14 @@ impl<'a> Gen<'a> {
     }
 
     /// Whether two packed sequence types differ only in their cap
+    /// A packed sequence type's element type
+    fn seq_parts_elem(t: &Ty) -> Ty {
+        match t {
+            Ty::Seq { elem, .. } => (**elem).clone(),
+            _ => unreachable!(),
+        }
+    }
+
     fn seq_kin(a: &Ty, b: &Ty) -> bool {
         matches!((a, b), (Ty::Seq { elem: x, .. }, Ty::Seq { elem: y, .. }) if x == y)
     }
@@ -7547,6 +7570,14 @@ impl<'a> Gen<'a> {
         if let Some(f) = lookup_frame(env, n) {
             return match f.b.clone() {
                 Bind::Val(v) => Ok(v),
+                Bind::Lazy(a, e) if cx.fresh.is_some() && f.id <= cx.enabled_at => {
+                    // written outside the ENABLED, where substitution reached its primes
+                    let key = format!("L{:x}.{}.s", a as *const Ast as usize, frame_id(&e));
+                    let was = cx.fresh.take();
+                    let v = self.memo_ev(cx, key, |cx| self.ev(cx, &e, a));
+                    cx.fresh = was;
+                    v
+                }
                 Bind::Lazy(a, e) => {
                     let key = format!("L{:x}.{}", a as *const Ast as usize, frame_id(&e));
                     self.scoped(cx, a, |cx| self.memo_ev(cx, key, |cx| self.ev(cx, &e, a)))
@@ -9707,27 +9738,31 @@ impl<'a> Gen<'a> {
     /// A packed sequence of type `t` as one whose elements are `elem`, keeping its cap, when
     /// that type still packs into the word `t` takes
     fn seq_retype(&self, cx: &mut Cx, t: Rc<Ty>, c: String, elem: &Ty) -> R<(Rc<Ty>, String)> {
-        let Ty::Seq {
-            elem: e,
-            cap,
-            cap_c,
-        } = &*t
-        else {
+        let Ty::Seq { elem: e, .. } = &*t else {
             unreachable!()
         };
         if **e == *elem {
             return Ok((t, c));
         }
+        let Some(to) = Self::seq_recast_to(&t, elem) else {
+            return Ok((t, c));
+        };
+        let c = self.seq_recast(cx, &t, &c, &to)?;
+        Ok((Rc::new(to), c))
+    }
+
+    /// The packed sequence type `t` with elements of type `elem`, when its values fit the
+    /// word `t` is held in
+    fn seq_recast_to(t: &Ty, elem: &Ty) -> Option<Ty> {
+        let Ty::Seq { cap, cap_c, .. } = t else {
+            return None;
+        };
         let to = Ty::Seq {
             elem: Box::new(elem.clone()),
             cap: *cap,
             cap_c: *cap_c,
         };
-        if !(to.width().is_ok_and(|w| w <= Word::of(&t).room()) && elem_fits_word(&to)) {
-            return Ok((t, c));
-        }
-        let c = self.seq_recast(cx, &t, &c, &to)?;
-        Ok((Rc::new(to), c))
+        (to.width().is_ok_and(|w| w <= Word::of(t).room()) && elem_fits_word(&to)).then_some(to)
     }
 
     /// a \o b with a packed operand; the result has room for both while that fits a word,
@@ -9760,7 +9795,19 @@ impl<'a> Gen<'a> {
                 });
             }
         }
-        let elem = elem.expect("a packed operand");
+        let mut elem = elem.expect("a packed operand");
+        // a packed side the joined type would take past its word keeps its own element type,
+        // into which a literal other side is encoded, widening its universe for the next
+        // round; two packed sides that cannot share a type are refused below
+        let both_packed = matches!((a, b), (V::Seq(..), V::Seq(..)));
+        if !both_packed
+            && let Some(V::Seq(t, _)) = [a, b].into_iter().find(|v| {
+                matches!(v, V::Seq(t, _) if Self::seq_parts_elem(t) != elem
+                && Self::seq_recast_to(t, &elem).is_none())
+            })
+        {
+            elem = Self::seq_parts_elem(t);
+        }
         for v in [a, b] {
             if let Some(g) = seq_graph(v)
                 && g.is_empty()
@@ -9898,8 +9945,9 @@ impl<'a> Gen<'a> {
                         .collect();
                     g.mem(cx, v, &V::C(CV::set(sub)))
                 }
-                V::C(_) | V::B(_) => Ok(V::C(CV::Bool(false))),
-                _ => Err(format!("IsABag of a function holding {v:?}")),
+                V::Var(..) => Err(format!("IsABag of a function holding {v:?}")),
+                // a Boolean, a set, a record, a function or a tuple is no positive integer
+                _ => Ok(V::C(CV::Bool(false))),
             }
         };
         let mut acc = V::C(CV::Bool(true));
@@ -9936,6 +9984,25 @@ impl<'a> Gen<'a> {
                     let ok = self.or(cx, past, ok)?;
                     acc = self.and(cx, acc, ok)?;
                 }
+            }
+            // one of several constants: those that are bags
+            V::E(u, _) => {
+                let bags = u
+                    .list
+                    .iter()
+                    .filter(|x| {
+                        matches!(
+                            self.is_a_bag(cx, &V::C((*x).clone())),
+                            Ok(V::C(CV::Bool(true)))
+                        )
+                    })
+                    .cloned()
+                    .collect();
+                return self.mem(cx, b, &V::C(CV::set(bags)));
+            }
+            // an integer, a Boolean or a set is no function
+            V::I(_) | V::B(_) | V::Set(..) | V::Elems(_) | V::X(_) | V::Sparse(..) => {
+                return Ok(V::C(CV::Bool(false)));
             }
             _ => {
                 let Some(g) = graph(b) else {
@@ -11224,6 +11291,7 @@ impl<'a> Gen<'a> {
             witness: true,
             // substitution does not reach the primes of an ENABLED that M states
             fresh: self.inst_scope.get(&(a as *const Ast as usize)).cloned(),
+            enabled_at: frames_made(),
             ..Default::default()
         };
         let brs = self.enumerate(a, env, base)?;

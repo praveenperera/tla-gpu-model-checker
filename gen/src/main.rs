@@ -1260,7 +1260,7 @@ fn check_identity(modules: &[Module], identity: &[(String, String)]) -> Result<(
 
 /// Checks that the spec defines every operator the cfg names, as TLC does while it reads the
 /// cfg, before it evaluates any ASSUME
-fn check_cfg_names(defs: &HashMap<String, &Def>, cfg: &cfg::Base) -> Result<()> {
+fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     let mut named: Vec<(&str, &String)> = Vec::new();
     for (what, ns) in [
         ("SPECIFICATION", cfg.spec.as_slice()),
@@ -1275,10 +1275,7 @@ fn check_cfg_names(defs: &HashMap<String, &Def>, cfg: &cfg::Base) -> Result<()> 
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
-    match named
-        .into_iter()
-        .find(|(_, n)| !defs.contains_key(n.as_str()))
-    {
+    match named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
         Some((what, n)) => Err(config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
         ))),
@@ -1304,28 +1301,52 @@ fn checked<'a>(g: &Gen<'a>, named: &'a HashMap<String, Ast>, n: &str) -> Option<
     if g.startup.iter().any(|s| s == n) {
         return named.get(n);
     }
-    g.defs.get(n).map(|d| &d.body)
+    g.cfg_def(n).map(|d| &d.body)
 }
 
 /// Refuses a constant-level INVARIANT or PROPERTY whose value is not TRUE, as TLC does once,
 /// at startup, before it computes any state ("The invariant of Inv is equal to FALSE")
-fn check_constant_checks(g: &Gen, cfg: &cfg::Base, levels: &HashMap<String, Level>) -> Result<()> {
+fn check_constant_checks(
+    g: &Gen,
+    cfg: &cfg::Base,
+    levels: &HashMap<String, Level>,
+    constants: &HashSet<&str>,
+) -> Result<()> {
     for (what, names) in [
         ("invariant", &cfg.invariants),
         ("property", &cfg.properties),
     ] {
         for n in names {
+            // TLC checks at startup only a definition the cfg names; a constant replaced by
+            // one is checked on every state
+            if constants.contains(n.as_str()) {
+                continue;
+            }
             let r = g.subst.get(n.as_str()).map_or(n.as_str(), String::as_str);
             let Some(d) = g.defs.get(r) else { continue };
             if levels.get(r) != Some(&Level::Constant) || !d.params.is_empty() {
                 continue;
             }
             let mut cx = Cx::default();
-            if let Ok(V::C(c)) = g.ev(&mut cx, &None, &d.body)
-                && cx.checks.is_empty()
-                && c != CV::Bool(true)
-            {
-                return Err(config_error(format!("The {what} of {n} is equal to {c}")));
+            match g.ev(&mut cx, &None, &d.body) {
+                // a value that is no Boolean fails TLC's evaluation of the check instead,
+                // which the initial states' check reports as TLC does
+                Ok(V::C(c)) if cx.checks.is_empty() && c == CV::Bool(false) => {
+                    return Err(config_error(format!("The {what} of {n} is equal to {c}")));
+                }
+                // TLC raises the error evaluating it at startup, before any successor
+                Err(m) if m.starts_with(EVAL_ERROR) => {
+                    bail!("{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error: {m}");
+                }
+                Ok(_)
+                    if cx
+                        .checks
+                        .iter()
+                        .any(|(c, k)| c == "false" && *k == stage::Kind::Error) =>
+                {
+                    bail!("{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error");
+                }
+                _ => {}
             }
         }
     }
@@ -2211,16 +2232,19 @@ fn front(args: &Args) -> Result<Front> {
         }
         cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
     }
-    // a PROPERTY or INVARIANT naming a constant the cfg gives a value, rather than a
-    // definition: TLC checks it once, at startup, ignoring one equal to TRUE and refusing
-    // any other value
+    // a PROPERTY or INVARIANT naming a declared constant the cfg gives a value, rather than
+    // a definition: TLC checks it once, at startup, ignoring one equal to TRUE and refusing
+    // any other value. A `<-` for the constant wins over its value, and the name is then
+    // checked on every state like a definition; a value for a name the spec does not declare
+    // leaves the name undefined
     for (what, names) in [
         ("property", &mut cfg.properties),
         ("invariant", &mut cfg.invariants),
     ] {
         let mut refused = None;
         names.retain(|n| {
-            if modules.iter().any(|m| m.defs.iter().any(|d| d.name == *n)) {
+            let declared = modules.iter().any(|m| m.constants.iter().any(|c| c == n));
+            if !declared || cfg.substitutions.iter().any(|(x, _)| x == n) {
                 return true;
             }
             match cfg.constants.iter().find(|(c, _)| c == n) {
@@ -2447,7 +2471,7 @@ fn compile_staged(
             "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
         ));
     }
-    check_cfg_names(&g.defs, &cfg)?;
+    check_cfg_names(&g, &cfg)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -2465,7 +2489,7 @@ fn compile_staged(
         .collect();
     check_assumes(&g, &modules)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
-    check_constant_checks(&g, &cfg, &levels)?;
+    check_constant_checks(&g, &cfg, &levels, &root_constants)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
     for (i, v) in g.builtins.int_registers() {
         g.rt.seed(i, &v);
@@ -2480,6 +2504,22 @@ fn compile_staged(
         (Some(s), _, _) => {
             if !g.defs.contains_key(s.as_str()) {
                 return Err(undefined("SPECIFICATION", s));
+            }
+            // TLC computes a constant SPECIFICATION at startup and refuses it with its value
+            let r = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
+            if let Some(d) = g.defs.get(r)
+                && d.params.is_empty()
+                && levels.get(r) == Some(&Level::Constant)
+                && let Ok(V::C(v)) = g.ev(&mut Cx::default(), &None, &d.body)
+            {
+                return Err(config_error(format!("The value of {s} is equal to {v}")));
+            }
+            // with no variables TLC drops Init as a constant, so a PROPERTY, which it checks
+            // on behaviors, finds no initial predicate
+            if stateless && !cfg.properties.is_empty() {
+                return Err(config_error(
+                    "The configuration file did not specify the initial state predicate",
+                ));
             }
             let (i, n, f) = g.spec_parts(s).map_err(e)?;
             fair_src = f;
@@ -2530,10 +2570,7 @@ fn compile_staged(
         ..Default::default()
     };
     for n in &cfg.properties {
-        let d = g
-            .defs
-            .get(n.as_str())
-            .ok_or_else(|| undefined("PROPERTY", n))?;
+        let d = g.cfg_def(n).ok_or_else(|| undefined("PROPERTY", n))?;
         let mut ps = Vec::new();
         if d.params.is_empty() && g.boxed_state_preds(&d.body, &mut ps) {
             notes.push(format!(
@@ -2572,10 +2609,7 @@ fn compile_staged(
     // types from `v \in S` conjuncts of the invariants, then bounds
     let mut inv_conj = Vec::new();
     for n in &cfg.invariants {
-        let d = g
-            .defs
-            .get(n.as_str())
-            .ok_or_else(|| undefined("INVARIANT", n))?;
+        let d = g.cfg_def(n).ok_or_else(|| undefined("INVARIANT", n))?;
         g.conjuncts(&d.body, &None, &mut inv_conj).map_err(e)?;
     }
     let mut types: Vec<(String, Ty)> = Vec::new();
@@ -3407,6 +3441,14 @@ fn compile_staged(
             V::C(CV::Bool(true)) => "true".to_string(),
             V::C(CV::Bool(false)) => "false".to_string(),
             V::B(c) => c,
+            // TLC expects a Boolean and stops with an evaluation error on the first state
+            // it checks, as for an error raised evaluating it
+            V::C(_) => {
+                cx.checks.truncate(first);
+                cx.err_at.truncate(errs);
+                cx.checks.push(("false".into(), stage::Kind::Error));
+                "true".to_string()
+            }
             v => bail!("invariant {n} is not a boolean: {v:?}"),
         };
         let (mut errors, mut overflows) = (Vec::new(), Vec::new());
@@ -3775,7 +3817,14 @@ fn stage_pruned<'a>(
         }
         let first = cx.checks.len();
         cx.check_floor = first;
-        let holds = match g.ev(&mut cx, env, body) {
+        // a value that is no Boolean is an error TLC raises evaluating the invariant
+        let value = match g.ev(&mut cx, env, body) {
+            Ok(V::C(c)) if !matches!(c, CV::Bool(_)) => Err(cv::eval_error(format!(
+                "TLC expected a boolean value, but did not find one. {c}"
+            ))),
+            r => r,
+        };
+        let holds = match value {
             Ok(V::C(CV::Bool(x))) => x.to_string(),
             Ok(V::B(c)) => c,
             Ok(v) => bail!("invariant {n} is not a boolean: {v:?}"),

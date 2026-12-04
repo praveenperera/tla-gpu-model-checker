@@ -1722,7 +1722,8 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, n
                 // TLC raises both while it computes a state, as a general error
                 EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::InitView
-                | EvalError::Init(_) => {
+                | EvalError::Init(_)
+                | EvalError::InitInvariant(_) => {
                     let text = report::describe(v);
                     let text = text.strip_prefix("Error: ").unwrap_or(&text).to_string();
                     error(CODE_GENERAL, text)

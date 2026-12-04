@@ -160,7 +160,10 @@ enum Node<'e> {
     /// An operator symbol passed as an argument, which has no subexpressions
     Op,
     /// A function definition `f[x \in S] == e`, SANY's `$FcnSpec` over the bounds
-    Fcn(&'e [ast::QuantBound], &'e Expr),
+    Fcn(&'e ast::Def, &'e [ast::QuantBound], &'e Expr),
+    /// A selector `Q!1` written as an expression, the selected subexpression of another
+    /// definition, which this lowering selects no further into
+    Selector(&'e Expr),
 }
 
 impl<'e> Node<'e> {
@@ -197,12 +200,23 @@ fn shape<'e>(node: Node<'e>) -> Shape<'e> {
         Node::Lambda(l) => {
             return Shape::Binder(Vec::new(), l.params.iter().collect(), &l.body);
         }
-        Node::Fcn(bounds, body) => return binder(bounds, body),
-        Node::Field(_) | Node::Op => return Shape::Leaf,
+        Node::Fcn(_, bounds, body) => return binder(bounds, body),
+        Node::Field(_) | Node::Op | Node::Selector(_) => return Shape::Leaf,
     };
     let exprs = |es: &'e [Expr]| Shape::Operands(es.iter().map(Node::Expr).collect());
     let two = |a: &'e Expr, b: &'e Expr| Shape::Operands(vec![Node::Expr(a), Node::Expr(b)]);
     match &e.kind {
+        // SANY's node for a selector without arguments, `Q!1`, has one operand, the
+        // subexpression it selects; one with arguments, `F(1)!2`, has its arguments
+        ExprKind::Name(id)
+            if id.path.iter().all(|el| el.args.is_none())
+                && id
+                    .path
+                    .iter()
+                    .any(|el| matches!(el.kind, PathKind::Struct(_))) =>
+        {
+            Shape::Operands(vec![Node::Selector(e)])
+        }
         // an application's operands are its arguments; a plain name has none
         ExprKind::Name(id) => Shape::Operands(
             id.path
@@ -305,7 +319,7 @@ impl<'e> Target<'e> {
                     .collect(),
                 Node::Expr(body),
             ),
-            DefKind::Fcn { bounds, body } => (Vec::new(), Node::Fcn(bounds, body)),
+            DefKind::Fcn { bounds, body } => (Vec::new(), Node::Fcn(def, bounds, body)),
             DefKind::Instance { .. } => return None,
         };
         Some(Target {
@@ -515,13 +529,13 @@ fn find_label<'e>(
     }
     match owner {
         Node::Expr(e) => search(e, name, lets),
-        Node::Fcn(bounds, body) => bounds
+        Node::Fcn(_, bounds, body) => bounds
             .iter()
             .map(|b| &b.set)
             .chain([body])
             .find_map(|x| search(x, name, lets)),
         Node::Lambda(l) => search(&l.body, name, lets),
-        Node::Tuple(_) | Node::Field(_) | Node::Op => None,
+        Node::Tuple(_) | Node::Field(_) | Node::Op | Node::Selector(_) => None,
     }
 }
 
@@ -612,7 +626,13 @@ impl Lowerer<'_> {
             let Some(resolved) = resolve(target, &steps) else {
                 continue;
             };
+            let mut params = resolved.params;
             let body = match resolved.end {
+                // a LAMBDA argument selected is the operator it writes, over its parameters
+                End::Node(Node::Lambda(l)) => {
+                    params.extend(l.params.iter().map(|p| (p.name.to_string(), 0)));
+                    self.expr(&l.body)?
+                }
                 End::Node(node) => match self.node(node)? {
                     Some(body) => body,
                     // an operator argument or function definition selected as a whole has no
@@ -637,7 +657,7 @@ impl Lowerer<'_> {
             for items in resolved.lets.iter().rev() {
                 body = Ast::Let(self.let_defs(items)?, Box::new(body));
             }
-            let (params, op_arity) = resolved.params.into_iter().unzip();
+            let (params, op_arity) = params.into_iter().unzip();
             out.push(Rc::new(Def {
                 name: selection_name(&target.name, &steps),
                 params,
@@ -654,7 +674,10 @@ impl Lowerer<'_> {
             Node::Expr(e) => self.expr(e)?,
             Node::Tuple(es) => Ast::Tuple(self.all(es)?),
             Node::Field(f) => Ast::Str(f.name.to_string()),
-            Node::Lambda(_) | Node::Op | Node::Fcn(..) => return Ok(None),
+            // the function a definition `f[x \in S] == e` defines is `f` itself
+            Node::Fcn(def, ..) => Ast::Ident(name(&def.name.name)),
+            Node::Selector(e) => self.expr(e)?,
+            Node::Lambda(_) | Node::Op => return Ok(None),
         }))
     }
 }

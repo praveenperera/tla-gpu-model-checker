@@ -11,7 +11,7 @@
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
     Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level, SetX, V, bind,
-    is_fresh, lookup,
+    bound_before_enabled, is_fresh, lookup,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
@@ -787,9 +787,13 @@ impl<'a> Gen<'a> {
     fn enumerate_ident(&self, e: &'a Ast, n: &'a str, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
             let e2 = e2.clone();
-            // TLC hands an operator its argument with the instance's substitution already
-            // made, primes included, so `B(d) == ENABLED d` called as `B(A)` in an instance
-            // primes the substitutes, while `ENABLED A` stated there primes A's own variables
+            if !bound_before_enabled(env, n, &br) {
+                return self.enumerate(a, &e2, br);
+            }
+            // TLC substitutes into a LET or argument written outside the ENABLED before the
+            // ENABLED sees it, primes included, so `LET d == A IN ENABLED d` and `B(A)` with
+            // `B(d) == ENABLED d` in an instance prime the substitutes, while `ENABLED A`
+            // stated there, or a LET written inside it, primes the instance's own variables
             let mut br = br;
             let was = br.fresh.take();
             let mut out = self.enumerate(a, &e2, br)?;
@@ -1284,6 +1288,16 @@ impl<'a> Gen<'a> {
         }
         let n = self.subst.get(n).map_or(n, String::as_str);
         self.defs.get(n).copied().filter(|d| d.params.is_empty())
+    }
+
+    /// The definition an INVARIANT, PROPERTY or constraint of the cfg names: a definition of
+    /// that name, else the one a `<-` puts in place of a constant of that name, which TLC
+    /// checks under the constant's name
+    pub fn cfg_def(&self, n: &str) -> Option<&'a Def> {
+        self.defs
+            .get(n)
+            .or_else(|| self.subst.get(n).and_then(|r| self.defs.get(r.as_str())))
+            .copied()
     }
 
     /// Init and Next from the cfg's SPECIFICATION `Init /\ [][Next]_v /\ ...`, and its

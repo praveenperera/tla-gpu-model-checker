@@ -124,6 +124,10 @@ pub enum EvalError {
     Assumption(String),
     /// Evaluating the named invariant raised an error, such as a failed Assert
     Invariant(String),
+    /// Evaluating the named invariant raised an error on an initial state, which TLC raises
+    /// while it still computes the initial states (TLC's exit 75), as the one-state trace
+    /// to it shows
+    InitInvariant(String),
     /// A value fell outside the state encoding, or an action's evaluation failed before its
     /// guards were checked
     EncodingOverflow(OverflowSite),
@@ -408,7 +412,8 @@ impl Verdict {
             Self::Error(
                 EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::InitView
-                | EvalError::Init(_),
+                | EvalError::Init(_)
+                | EvalError::InitInvariant(_),
             ) => 75,
             Self::Error(EvalError::Int { at, .. }) => match at {
                 OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => 75,
@@ -860,7 +865,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
     let violation = raw.and_then(|v| v.get("violation"));
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
     match e {
-        EvalError::Invariant(n) => {
+        EvalError::Invariant(n) | EvalError::InitInvariant(n) => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
         EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {

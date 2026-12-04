@@ -365,7 +365,9 @@ fn a_level_that_already_failed_writes_no_spill_file() {
 
 /// A guard of 1500 conjuncts nests the model's IR 1500 deep, which lowering, compiling,
 /// cloning and dropping it recurse through; none of that may run on a main thread, whose
-/// stack here is 256 KiB, in the CLI or in the runner, nor may the trace's compile
+/// stack here is 1 MiB, Windows' default, in the CLI or in the runner, nor may the trace's
+/// compile. A main thread doing any of it overflows there, while the CLI's argument parsing,
+/// which a debug build gives larger frames, still fits
 #[cfg(unix)]
 #[test]
 fn a_deeply_nested_model_checks_and_traces_on_a_small_main_stack() {
@@ -407,8 +409,8 @@ fn a_deeply_nested_model_checks_and_traces_on_a_small_main_stack() {
             // the main thread's stack is RLIMIT_STACK at exec, and the CLI's children
             // inherit it
             let small = libc::rlimit {
-                rlim_cur: 256 << 10,
-                rlim_max: 256 << 10,
+                rlim_cur: 1 << 20,
+                rlim_max: 1 << 20,
             };
             libc::setrlimit(libc::RLIMIT_STACK, &small);
             Ok(())
@@ -926,7 +928,7 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
     ]);
     assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(
-        stdout(&out).contains("Error: Evaluating invariant Inv failed."),
+        stdout(&out).contains("Error: Evaluating invariant Inv failed on an initial state."),
         "{}",
         stdout(&out)
     );
@@ -985,6 +987,20 @@ fn generator_parity_fixtures_match_tlc() {
         "StatelessSpec",
         "SpecWithoutInit",
         "EmptyDomainApply",
+        "EnabledLetScope",
+        "CfgConstOverride",
+        "CfgInvUndefined",
+        "ConcatWidenWord",
+        "SelectorFn",
+        "SelectorLambda",
+        "SelectorChain",
+        "SelectorBadChain",
+        "StatelessProperty",
+        "BagNonFunction",
+        "BagValue",
+        "InvNotBoolean",
+        "ConstPropError",
+        "InitInvariantError",
     ];
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
@@ -6300,7 +6316,8 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         "{text}"
     );
 
-    // an error evaluating an invariant prints the behavior that leads to it
+    // an error evaluating an invariant prints the behavior that leads to it; on an initial
+    // state it is TLC's error computing initial states, 75 (TLC's simulator exits 255)
     let eval = run(&[
         "check",
         "specs/regress/SearchOrder.tla",
@@ -6311,7 +6328,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         "--cpu",
     ]);
     let text = stdout(&eval);
-    assert_eq!(eval.status.code(), Some(76), "{text}");
+    assert_eq!(eval.status.code(), Some(75), "{text}");
     assert_eq!(
         text.matches("Evaluating invariant InvEmptyBound failed")
             .count(),
@@ -7677,8 +7694,9 @@ fn negative_arithmetic_and_initial_states_past_bounds_match_tlc() {
     };
     let cases = [
         case("FloorDiv", "FloorDiv", "ok", 0, None, Some((90, 180, 1))),
-        // TLC's % stops on a divisor that is not positive
-        case("FloorDiv", "FloorDivModErr", "error", 76, None, None),
+        // TLC's % stops on a divisor that is not positive, here while computing the initial
+        // states
+        case("FloorDiv", "FloorDivModErr", "error", 75, None, None),
         case(
             "NegLiteral",
             "NegLiteral",
