@@ -1535,21 +1535,26 @@ const ACTS: &[&str] = &[
 
 /// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
 /// one that is not at constant level, as TLC bounds a level (`getLevelBound`): through every
-/// name its body and its calls' arguments use, whether or not the callee reads them
+/// name its body and its calls' arguments use, whether or not the callee reads them, and
+/// through a prime, UNCHANGED, `\cdot`, ENABLED or temporal form, which TLC counts above
+/// constant level even on a constant
 fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, bool) {
     if let Some(r) = seen.get(n) {
         return *r;
     }
-    let r = if ACTS.contains(&n) {
-        (true, false)
-    } else if matches!(n, "TLCGet" | "TLCSet") || g.vars.iter().any(|v| v == n) {
+    // a standard module is never lowered, so its operator is TLC's own only where no
+    // definition of that name is in scope: without EXTENDS TLC, a spec may define TLCGet
+    let tlcs = !(STANDARD_OPS.contains(&n) && g.defs.contains_key(n));
+    let r = if g.vars.iter().any(|v| v == n) || tlcs && matches!(n, "TLCGet" | "TLCSet") {
         (false, true)
+    } else if tlcs && ACTS.contains(&n) {
+        (true, false)
     } else if let Some(d) = g.defs.get(n) {
         // a recursive definition reaches what it reaches without itself
         seen.insert(n.to_string(), (false, false));
         let mut names = BTreeSet::new();
-        idents(&d.body, &mut names);
-        names.iter().fold((false, false), |(a, s), m| {
+        let raised = idents(&d.body, &mut names);
+        names.iter().fold((false, raised), |(a, s), m| {
             let (ma, ms) = reach(m, g, seen);
             (a || ma, s || ms)
         })
@@ -1560,14 +1565,22 @@ fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, b
     r
 }
 
-/// The names `a` uses, as identifiers or operators it applies
-fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) {
-    if let Ast::Ident(x) | Ast::Apply(x, _) = a {
-        out.insert(x);
-    }
+/// The names `a` uses, as identifiers or operators it applies, and whether it holds a form
+/// whose level TLC counts above constant whatever its operands are
+fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) -> bool {
+    let mut raised = match a {
+        Ast::Ident(x) | Ast::Apply(x, _) => {
+            out.insert(x);
+            false
+        }
+        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => true,
+        Ast::Bin(op, ..) => *op == act::CDOT,
+        _ => false,
+    };
     for c in warpspec_syntax::lower::children(a) {
-        idents(c, out);
+        raised |= idents(c, out);
     }
+    raised
 }
 
 /// The definitions TLC computes before the ASSUMEs that print, draw, or read or write a file

@@ -225,3 +225,65 @@ fn a_spec_s_own_community_module_is_evaluated() {
         assert_eq!(v["error"]["kind"], "config", "{backend}: {v}");
     }
 }
+
+/// TLC computes a definition once at startup only when a bound on its level that counts every
+/// name and argument is constant. A spec's own TLCGet or TLCSet, without EXTENDS TLC, is
+/// constant, so a FALSE invariant through it is TLC's startup error (exit 151) even with no
+/// initial state, while ENABLED, a temporal operator, a prime, UNCHANGED or `\cdot` in an
+/// argument Range ignores raises the bound, so the invariant is checked on x = 0 (exit 12),
+/// or on no state at all when Init has none (exit 0)
+#[test]
+fn startup_constants_follow_tlcs_level_bound() {
+    let spec = |defs: &str, inv: &str, init: &str| {
+        format!(
+            "---- MODULE Counter ----\nEXTENDS Naturals\nVARIABLE x\n{defs}\nTypeOK == x \\in 0..1\nInv == {inv}\nInit == {init}\nNext == UNCHANGED x\n====\n"
+        )
+    };
+    let typed = "INIT Init\nNEXT Next\nINVARIANT Inv\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
+    let range = "Range(s) == {0}";
+    let cases = [
+        (spec("TLCGet(s) == FALSE", "TLCGet(0)", r"x \in {}"), 151),
+        (
+            spec("TLCSet(s, t) == FALSE", "TLCSet(0, 0)", r"x \in {}"),
+            151,
+        ),
+        (spec("TLCGet(s) == FALSE", "TLCGet(0)", "x = 0"), 151),
+        (spec(range, "Range(ENABLED TRUE) # {0}", "x = 0"), 12),
+        (spec(range, "Range(<>TRUE) # {0}", "x = 0"), 12),
+        (spec(range, "Range(TRUE') # {0}", "x = 0"), 12),
+        (spec(range, "Range(UNCHANGED 1) # {0}", "x = 0"), 12),
+        (spec(range, r"Range(TRUE \cdot TRUE) # {0}", "x = 0"), 12),
+        (spec(range, "Range(ENABLED TRUE) # {0}", r"x \in {}"), 0),
+        (spec(range, "Range(1) # {0}", "x = 0"), 151),
+    ];
+    for backend in BACKENDS {
+        for (tla, exit) in &cases {
+            let dir = tempfile::tempdir().expect("a temporary directory");
+            let (p, c) = write_spec(dir.path(), "Counter", tla, typed);
+            let out = run(&[
+                "check",
+                arg(&p),
+                arg(&c),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(*exit), "{tla} on {backend}: {v}");
+            match exit {
+                151 => assert_eq!(v["error"]["kind"], "config", "{tla} on {backend}: {v}"),
+                12 => {
+                    assert_eq!(v["violation"]["property"], "Inv", "{tla} on {backend}: {v}");
+                    assert_eq!(v["trace"][0]["vars"]["x"], 0, "{tla} on {backend}: {v}");
+                    assert_eq!(
+                        v["trace"].as_array().map(Vec::len),
+                        Some(1),
+                        "{tla} on {backend}: {v}"
+                    );
+                }
+                _ => assert_eq!(counts(&v), (0, 0, 0), "{tla} on {backend}: {v}"),
+            }
+        }
+    }
+}
