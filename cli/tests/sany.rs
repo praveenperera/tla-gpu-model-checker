@@ -1,7 +1,7 @@
 //! `warpspec sany` and `warpspec java` end to end: SANY's verdicts, exit codes and error
 //! locations on the modules in `tests/specs/sany`, module lookup through the built-in
 //! CommunityModules, `--lib`, `TLA_PATH` and `-DTLA-Library`, and `java` command lines
-//! dispatched to `warpspec tlc` and `warpspec sany`
+//! dispatched to `warpspec tlc`, `warpspec sany` and `warpspec pcal`
 //!
 //! The exit codes and locations are SANY's (tla2tools.jar, `tla2sany.SANY -error-codes`): 0
 //! for an accepted spec, 4 for a semantic error and 255 for a spec that is missing or does not
@@ -277,10 +277,6 @@ fn java_runs_sany() {
 fn java_refuses_other_main_classes() {
     for (args, says) in [
         (&["-cp", "t.jar", "tlc2.REPL"][..], "not tlc2.REPL"),
-        (
-            &["-cp", "t.jar", "pcal.trans", "S.tla"],
-            "PlusCal translator",
-        ),
         (&["-cp", "t.jar"], "missing the main class"),
         (&["-jar", "other.jar", "S"], "cannot tell the main class"),
         (
@@ -293,6 +289,60 @@ fn java_refuses_other_main_classes() {
         assert!(stderr(&out).contains(says), "{args:?}: {}", stderr(&out));
         assert_eq!(stdout(&out), "", "{args:?}");
     }
+}
+
+#[test]
+fn java_runs_pcal() {
+    // the same translation into two copies, one through pcal.trans's java command line
+    let fixture = repo().join("pcal/tests/fixtures/CMultiProc.tla");
+    let [java, direct] = [(); 2].map(|()| {
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::copy(&fixture, dir.path().join("CMultiProc.tla")).unwrap();
+        dir
+    });
+    let run = |dir: &Path, cmd: &str, args: &[&str]| {
+        let out = warpspec(cmd, args)
+            .current_dir(dir)
+            .output()
+            .expect("run warpspec");
+        assert!(out.status.success(), "{cmd} {args:?}: {}", stderr(&out));
+        out
+    };
+    let via_java = run(
+        java.path(),
+        "java",
+        &[
+            "-cp",
+            "tla2tools.jar",
+            "pcal.trans",
+            "-wf",
+            "-nocfg",
+            "CMultiProc",
+        ],
+    );
+    let via_pcal = run(direct.path(), "pcal", &["-wf", "-nocfg", "CMultiProc"]);
+    assert_eq!(stdout(&via_java), stdout(&via_pcal));
+    let read = |dir: &tempfile::TempDir| {
+        std::fs::read_to_string(dir.path().join("CMultiProc.tla")).unwrap()
+    };
+    assert!(
+        read(&java).contains("\\* BEGIN TRANSLATION"),
+        "{}",
+        read(&java)
+    );
+    assert_eq!(read(&java), read(&direct));
+    assert!(!java.path().join("CMultiProc.cfg").exists());
+
+    // pcal.trans's command line is held to `warpspec pcal`'s options
+    let out = warpspec("java", &["-cp", "t.jar", "pcal.trans", "-bogus", "S"])
+        .output()
+        .expect("run warpspec java");
+    assert_eq!(out.status.code(), Some(1));
+    let err = stderr(&out);
+    assert!(
+        err.contains("unexpected argument") && err.contains("Usage: pcal.trans"),
+        "{err}"
+    );
 }
 
 /// `warpspec CMD ARGS` checking on the CPU, sharing the tests' generator and cache

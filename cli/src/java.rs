@@ -2,9 +2,10 @@
 //! TLA+ tools as `java -XX:+UseParallelGC -cp tla2tools.jar tlc2.TLC ...` or
 //! `java ... tla2sany.SANY ...`. It skips the JVM's own options, keeps the module search path
 //! the Java tools would read from the command line, and runs the main class's warpspec
-//! counterpart: `tlc2.TLC` as `warpspec tlc` and `tla2sany.SANY` as `warpspec sany`. Any other
-//! main class, and any JVM option it does not know, is refused with an error, so a script never
-//! takes a tool that did not run for one that passed
+//! counterpart: `tlc2.TLC` as `warpspec tlc`, `tla2sany.SANY` as `warpspec sany` and
+//! `pcal.trans` as `warpspec pcal`. Any other main class, and any JVM option it does not know,
+//! is refused with an error, so a script never takes a tool that did not run for one that
+//! passed
 //!
 //! The Java tools look for a module in their working directory, then (TLC only) in the root
 //! spec's directory, then in each directory of the `TLA-Library` system property, then under
@@ -16,7 +17,9 @@ use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use crate::{sany, tlc};
+use clap::Parser;
+
+use crate::{pcal, sany, tlc};
 
 /// The Java system property SANY and TLC read their module search path from
 const TLA_LIBRARY: &str = "-DTLA-Library=";
@@ -39,6 +42,7 @@ counterpart, with the same arguments and exit codes:
 
   tlc2.TLC        warpspec tlc   (also `-jar tla2tools.jar`, whose main class it is)
   tla2sany.SANY   warpspec sany
+  pcal.trans      warpspec pcal
 
 Modules are looked up as the Java tools look them up: in the working directory, then (TLC
 only) the spec's directory, then the directories of the last -DTLA-Library=DIRS, then
@@ -47,7 +51,7 @@ TLAPS modules built into warpspec, then SANY's standard modules. A spec not foun
 path points is looked up the same way.
 
 Other JVM options (-X..., -XX:..., -D..., -ea, -server, --add-opens, ...) are skipped. An
-unknown option, or any other main class, such as pcal.trans, exits 1 with an error.";
+unknown option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
 
 /// The main classes warpspec runs
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -56,6 +60,8 @@ pub enum Tool {
     Tlc,
     /// `tla2sany.SANY`, run as `warpspec sany`
     Sany,
+    /// `pcal.trans`, run as `warpspec pcal`
+    Pcal,
 }
 
 impl Tool {
@@ -63,6 +69,7 @@ impl Tool {
         match class {
             "tlc2.TLC" => Some(Self::Tlc),
             "tla2sany.SANY" => Some(Self::Sany),
+            "pcal.trans" => Some(Self::Pcal),
             _ => None,
         }
     }
@@ -136,12 +143,9 @@ impl fmt::Display for ArgError {
                 f,
                 "cannot tell the main class of {jar}: warpspec java runs -jar only for {TLA2TOOLS_JAR} (tlc2.TLC); name the main class instead"
             ),
-            Self::UnsupportedClass(class) if class == "pcal.trans" => f.write_str(
-                "pcal.trans, the PlusCal translator, has no warpspec counterpart yet; run it with Java and the TLA+ tools, then check the translated spec with warpspec",
-            ),
             Self::UnsupportedClass(class) => write!(
                 f,
-                "warpspec java runs only tlc2.TLC (warpspec tlc) and tla2sany.SANY (warpspec sany), not {class}; run {class} with Java and the TLA+ tools"
+                "warpspec java runs only tlc2.TLC (warpspec tlc), tla2sany.SANY (warpspec sany) and pcal.trans (warpspec pcal), not {class}; run {class} with Java and the TLA+ tools"
             ),
         }
     }
@@ -288,6 +292,12 @@ pub fn main(args: &[OsString]) -> ExitCode {
             path,
             args,
         }) => sany::main(&args, sany::Search::Java(path)),
+        // pcal.trans reads only the file it translates, so the search path does not matter
+        Ok(Invocation {
+            tool: Tool::Pcal,
+            args,
+            ..
+        }) => pcal_trans(args),
         Err(ArgError::Help) => {
             println!("{HELP}");
             ExitCode::SUCCESS
@@ -303,6 +313,36 @@ pub fn main(args: &[OsString]) -> ExitCode {
         Err(e) => {
             eprintln!("warpspec java: {e}\n{USAGE}");
             ExitCode::from(1)
+        }
+    }
+}
+
+/// pcal.trans's command line, read as `warpspec pcal` reads its own
+#[derive(Parser)]
+#[command(name = "pcal.trans", disable_version_flag = true)]
+struct PcalTrans {
+    #[command(flatten)]
+    args: pcal::PcalArgs,
+}
+
+fn pcal_trans(args: Vec<OsString>) -> ExitCode {
+    // the rewrite reads options after a `pcal` word that follows the program name
+    let mut argv = pcal::rewrite_java_options(
+        ["pcal.trans".into(), "pcal".into()]
+            .into_iter()
+            .chain(args)
+            .collect(),
+    );
+    argv.remove(1);
+    match PcalTrans::try_parse_from(argv) {
+        Ok(trans) => pcal::run(&trans.args),
+        Err(e) => {
+            let _ = e.print();
+            if e.use_stderr() {
+                ExitCode::from(1)
+            } else {
+                ExitCode::SUCCESS
+            }
         }
     }
 }
@@ -401,10 +441,9 @@ mod tests {
             parse(&args(&["-cp", "t.jar", "tlc2.REPL"])),
             Err(ArgError::UnsupportedClass("tlc2.REPL".into()))
         );
-        assert!(
-            ArgError::UnsupportedClass("pcal.trans".into())
-                .to_string()
-                .contains("PlusCal")
+        assert_eq!(
+            parse(&args(&["-cp", "t.jar", "pcal.trans", "-wf", "S"])).map(|i| (i.tool, i.args)),
+            Ok((Tool::Pcal, args(&["-wf", "S"])))
         );
         for jar in ["other.jar", "tla2tools-old.jar", "/x/tla2tools.jar.bak"] {
             assert_eq!(

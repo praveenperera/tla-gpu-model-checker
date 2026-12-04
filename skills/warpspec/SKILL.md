@@ -128,7 +128,7 @@ warpspec check Spec.tla [Spec.cfg] [--cpu|--gpu] [--cpu-backend auto|jit|rustc] 
               [--json] [--cache-dir DIR] [--no-cache] [--build-only]
 warpspec tlc [-option] Spec[.tla]          # TLC's command line, messages and exit codes
 warpspec sany [--lib DIR]... [--json] Spec.tla...   # parse and check only, as SANY does
-warpspec java [JVM options] MAIN_CLASS ...  # a java command line for tlc2.TLC or tla2sany.SANY
+warpspec java [JVM options] MAIN_CLASS ...  # a java command line for tlc2.TLC, tla2sany.SANY or pcal.trans
 warpspec install-nvrtc                     # download NVRTC for NVIDIA checks that need it
 warpspec gen Spec.tla Spec.cfg Out.rs      # only the generated Rust, to see how a spec was lowered
 warpspec doctor [--json]                   # what this machine can check on, and what to fix
