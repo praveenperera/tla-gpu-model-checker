@@ -130,6 +130,9 @@ pub struct Shape<'a> {
     /// decides them when it is generated, and as in TLC they still fail the run, even when
     /// every initial state is pruned
     pub init_faults: Faults,
+    /// Whether a fingerprint stands for several states, a SYMMETRY orbit or a VIEW's, so that a
+    /// state sharing a visited state's fingerprint may fail an invariant the visited one holds
+    pub orbits: bool,
 }
 
 /// The totals a search reached, as the summaries and checkpoints report them
@@ -1046,6 +1049,8 @@ struct Search<'e, E: Engine + ?Sized> {
     check: &'e dyn Fn(u64, u32) -> Result<()>,
     table_full: u64,
     init_faults: Faults,
+    /// `Shape::orbits`
+    orbits: bool,
     store: Store,
     /// Keys the hot tier may hold: an upper bound, as an insert that ran out of entries may
     /// have added part of its batch
@@ -1173,6 +1178,7 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
             check: shape.check,
             table_full: shape.table_full,
             init_faults: shape.init_faults,
+            orbits: shape.orbits,
             store,
             held: 0,
             limit: ((g.nb * g.per as u64) as f64 * FLUSH_LOAD).max(1.0) as u64,
@@ -1307,6 +1313,11 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
                     // full table, as in the plain search; this state's successors the engine
                     // did not keep as misses are dropped
                     acc.expand.add(f);
+                    if self.orbits && !*full {
+                        // a dropped successor leaves the level `settled` from here, so the
+                        // misses found so far, this state's kept ones too, are checked first
+                        self.drain(out, acc, next, *full)?;
+                    }
                     *full = true;
                     a = b;
                     self.spanned(out, acc, next, *full)?;
@@ -1355,11 +1366,15 @@ impl<'e, E: Engine + ?Sized> Search<'e, E> {
     }
 
     /// Whether the errors a level found so far are the ones the run stops with, so its misses
-    /// need no more sifting. Under `check_new` they never are: a new state's failed invariant
-    /// outranks an overflow or a full table and an earlier invariant a later one, and only
-    /// states the hot tier holds stay out of later batches, so the level drains to its end
+    /// need no more sifting. Under `check_new` they are only once the visited set lacks a state
+    /// the level found: a write failed, or, where a fingerprint stands for several states, one
+    /// state's successors overflowed and some were dropped, after which a later miss may be a
+    /// copy of a dropped one that fails an invariant TLC never checks. Otherwise a new state's
+    /// failed invariant outranks an overflow or a full table and an earlier invariant a later
+    /// one, and only states the hot tier holds stay out of later batches, so the level drains
+    /// to its end
     fn settled(&self, acc: &Counts, full: bool) -> bool {
-        self.blind.is_some() || (!self.eng.checks_new() && self.stops(acc, full))
+        self.blind.is_some() || (self.orbits && full) || (!self.eng.checks_new() && self.stops(acc, full))
     }
 
     /// Drops the misses some run or an earlier miss of the batch holds, counts the faults of the
@@ -1558,7 +1573,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default() };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
@@ -1633,7 +1648,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default() };
+        let shape = Shape { w: 1, init: &[0], init_generated: 1, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the invariant fails");
         assert_eq!(err.to_string(), "checker error: invariant 1 violated");
     }
@@ -1709,7 +1724,7 @@ mod tests {
             Ok(())
         };
         let init: Vec<u64> = (1..=40).collect();
-        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default() };
+        let shape = Shape { w: 1, init: &init, init_generated: 40, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
         let err = search(&mut eng, &shape, &cfg, 1, false, None).expect_err("the table is full");
         assert_eq!(err.to_string(), "checker error: table full");
         assert!(eng.most <= MIN_BATCH + MIN_BATCH / 4, "{} misses gathered", eng.most);
@@ -1803,7 +1818,7 @@ mod tests {
             }
             Ok(())
         };
-        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default() };
+        let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits: false };
         let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
         let mut cur = Frontier::new(1, s.chunk);
         cur.push(&mut s.store, &(1..=40).collect::<Vec<u64>>()).unwrap();
@@ -1813,6 +1828,100 @@ mod tests {
         };
         assert_eq!(err.to_string(), "checker error: invariant 2 violated");
         assert!(s.store.stats.flushes > 0, "the level's states stayed in the hot tier");
+    }
+
+    /// An engine over one-word states `s << 32 | i` whose fingerprint leaves `s` out, so states
+    /// that differ only there are SYMMETRY copies. State 1 has the successors 0 to 3, through a
+    /// candidate buffer of two; state 2 has one successor, a copy of state 1's last, that fails
+    /// an invariant (OverflowOrbit in the CLI's specs)
+    struct OrbitDrop {
+        hot: HashSet<u64>,
+        /// The states each `check_new` call took
+        checked: Vec<usize>,
+    }
+
+    impl Engine for OrbitDrop {
+        fn chunk(&self) -> usize {
+            1
+        }
+
+        fn geo(&self) -> cset::Geo {
+            cset::Geo::new(cset::MIN_NB)
+        }
+
+        fn expand(&mut self, words: &[u64], _seed: bool, out: &mut Misses) -> Result<Expanded> {
+            let x = words[0];
+            let succ: Vec<u64> = if x == 1 { (0..4).map(|i| (1 << 32) | i).collect() } else { vec![(2 << 32) | 3] };
+            for &next in succ.iter().take(2) {
+                let fp = next & 0xffff_ffff;
+                if !self.hot.contains(&fp) {
+                    out.words.push(next);
+                    out.fps.push(fp);
+                }
+            }
+            if succ.len() > 2 {
+                return Ok(Expanded::Overflow(Faults::default()));
+            }
+            Ok(Expanded::Done(Counts { gen_all: 1, gen_in: 1, ..Counts::default() }))
+        }
+
+        fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+            self.checked.push(words.len());
+            let mut f = Faults::default();
+            for &x in words.iter().filter(|&&x| x >> 32 == 2) {
+                f.add(Faults { err: 1, inv: (x >> 32) as u32 });
+            }
+            Ok(f)
+        }
+
+        fn checks_new(&self) -> bool {
+            true
+        }
+
+        fn end_level(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _words: &[u64], fps: &[u64]) -> Result<u64> {
+            self.hot.extend(fps);
+            Ok(0)
+        }
+
+        fn flush_hot(&mut self, _piece: u64, f: &mut dyn FnMut(Vec<u64>) -> Result<()>) -> Result<()> {
+            f(self.hot.drain().collect())
+        }
+    }
+
+    /// Where a fingerprint stands for an orbit, a successor the candidate buffer dropped may
+    /// share its orbit with a later state, which is then no new orbit and never checked: the
+    /// level checks what it found before the overflow, the kept successors too, and stops on
+    /// the full buffer rather than the invariant the copy breaks. Without orbits the copy is
+    /// a state of its own, which TLC checks too
+    #[test]
+    fn an_overflow_never_checks_a_copy_of_a_dropped_successor() {
+        let cfg = Config { dir: dir("orbit-drop"), ram: 0 };
+        let check = |err: u64, inv: u32| -> Result<()> {
+            if err & 1 != 0 {
+                bail!("checker error: invariant {inv} violated");
+            }
+            if err & 8 != 0 {
+                bail!("checker error: table full");
+            }
+            Ok(())
+        };
+        for (orbits, want, checked) in [(true, "checker error: table full", vec![2]), (false, "checker error: invariant 2 violated", vec![3])] {
+            let mut eng = OrbitDrop { hot: HashSet::new(), checked: Vec::new() };
+            let shape = Shape { w: 1, init: &[], init_generated: 0, check: &check, table_full: 8, init_faults: Faults::default(), orbits };
+            let mut s = Search::new(&mut eng, &shape, Store::new(&cfg, 1).unwrap(), cfg.ram, 1);
+            let mut cur = Frontier::new(1, s.chunk);
+            cur.push(&mut s.store, &[1, 2]).unwrap();
+            cur.seal(&mut s.store).unwrap();
+            let Err(err) = s.level(cur, Frontier::new(1, s.chunk), Misses::default(), Counts::default(), false, 1) else {
+                panic!("the level stops");
+            };
+            assert_eq!(err.to_string(), want);
+            assert_eq!(eng.checked, checked);
+        }
     }
 
     #[test]

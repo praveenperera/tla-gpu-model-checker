@@ -150,7 +150,8 @@ pub struct SpecMeta {
     /// Whether `fingerprint` reduces by the cfg's SYMMETRY, so that one fingerprint stands
     /// for a whole orbit. False for a model from a generator older than `SYMMETRY`
     /// ([`symmetry_of`](crate::symmetry_of)), which refused temporal PROPERTIES under
-    /// SYMMETRY, the only case this is read for
+    /// SYMMETRY. Read for those and by the spill tier, which stops checking a level's new
+    /// states once it dropped one whose orbit a later state may share
     pub symmetry: bool,
     /// Init's states as TLC counts them generated, before the CONSTRAINT
     pub init_generated: u64,

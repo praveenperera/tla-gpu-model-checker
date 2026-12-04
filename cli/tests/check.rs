@@ -312,8 +312,9 @@ enum Verdict {
 struct OrbitCase {
     spec: &'static str,
     cfg: &'static str,
-    /// Bounds the compact search's buffers, the CPU's and the GPU's
-    tight: bool,
+    /// The flags that bound the CPU's compact search, and the GPU's
+    cpu: &'static [&'static str],
+    gpu: &'static [&'static str],
     /// The verdict of the exact search, and of the compact and spill searches
     exact: Verdict,
     compact: Verdict,
@@ -327,6 +328,13 @@ const CPU_TIGHT: &[&str] = &["--slots", "4"];
 const GPU_TIGHT: &[&str] = &["--frontier", "2"];
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 const GPU_TIGHT: &[&str] = &["--slots", "4"];
+/// The flags that keep one state's three successors from fitting, with the CPU's states
+/// expanded in Init's order, as one TLC worker does
+const CPU_TIGHTER: &[&str] = &["--slots", "2", "--threads", "1"];
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const GPU_TIGHTER: &[&str] = GPU_TIGHT;
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const GPU_TIGHTER: &[&str] = &["--slots", "2"];
 
 /// The compact set and the spill tier forget which member of an orbit they hold, so a search
 /// over them checks a successor's invariants only once they have dropped the states they hold:
@@ -335,7 +343,9 @@ const GPU_TIGHT: &[&str] = &["--slots", "4"];
 /// the spill tier reads back. A new orbit that breaks an invariant still fails (SymAsymBad),
 /// and so does one state whose successors overflow the bounded buffers, on the ones it kept
 /// rather than on the full buffer (WideViol), which without the invariant the same flags fill
-/// (WideViolTypeOK). The exact search, and the compact and spill searches on the CPU and the
+/// (WideViolTypeOK). Under a SYMMETRY a full buffer that dropped a successor stops the search
+/// on the full buffer, since a later copy of it is no new orbit, never on an invariant the
+/// copy breaks (OverflowOrbit). The exact search, and the compact and spill searches on the CPU and the
 /// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict.
 /// With Metal the test is `metal::`'s, which macOS CI runs when the runner has a GPU
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
@@ -350,47 +360,58 @@ fn orbit_checks() {
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
-    let case = |spec, cfg, tight, exact, compact| OrbitCase {
+    let case = |spec, cfg, (cpu, gpu), exact, compact| OrbitCase {
         spec,
         cfg,
-        tight,
+        cpu,
+        gpu,
         exact,
         compact,
     };
+    let open: (&[&str], &[&str]) = (&[], &[]);
+    let tight = (CPU_TIGHT, GPU_TIGHT);
+    let tighter = (CPU_TIGHTER, GPU_TIGHTER);
     let cases = [
         case(
             "cli/tests/specs/SymWrap.tla",
             "cli/tests/specs/SymWrap.cfg",
-            false,
+            open,
             Verdict::Passes((41, 42, 41)),
             Verdict::Passes((41, 42, 41)),
         ),
         case(
             "cli/tests/specs/SymWrap.tla",
             "cli/tests/specs/SymWrapSpill.cfg",
-            false,
+            open,
             Verdict::Passes((501, 502, 501)),
             Verdict::Passes((501, 502, 501)),
         ),
         case(
             "cli/tests/specs/SymAsymBad.tla",
             "cli/tests/specs/SymAsymBad.cfg",
-            false,
+            open,
             Verdict::Fails("Inv"),
             Verdict::Fails("Inv"),
         ),
         case(
             "cli/tests/specs/WideViol.tla",
             "cli/tests/specs/WideViol.cfg",
-            true,
+            tight,
             Verdict::Fails("Inv"),
             Verdict::Fails("Inv"),
         ),
         case(
             "cli/tests/specs/WideViol.tla",
             "cli/tests/specs/WideViolTypeOK.cfg",
-            true,
+            tight,
             Verdict::Passes((6, 31, 2)),
+            Verdict::Overflows,
+        ),
+        case(
+            "cli/tests/specs/OverflowOrbit.tla",
+            "cli/tests/specs/OverflowOrbit.cfg",
+            tighter,
+            Verdict::Passes((5, 6, 2)),
             Verdict::Overflows,
         ),
     ];
@@ -434,9 +455,7 @@ fn orbit_checks() {
         let out = run(&["check", c.spec, c.cfg, "--cpu", "--json"]);
         verdict(&format!("{} exact", c.cfg), &out, c.exact);
         let mut args = vec!["check", c.spec, c.cfg, "--cpu", "--json"];
-        if c.tight {
-            args.extend(CPU_TIGHT);
-        }
+        args.extend(c.cpu);
         args.extend(spilled);
         let what = format!("{args:?}");
         let v = verdict(&what, &run(&args), c.compact);
@@ -458,9 +477,7 @@ fn orbit_checks() {
         for c in &cases {
             for store in [compact, spilled] {
                 let mut args = vec!["check", c.spec, c.cfg, "--gpu", "--no-trace", "--json"];
-                if c.tight {
-                    args.extend(GPU_TIGHT);
-                }
+                args.extend(c.gpu);
                 args.extend(store);
                 let mut cmd = warpspec(&args);
                 if let Some(b) = backend {

@@ -674,7 +674,7 @@ mod tests {
     /// A clear in pieces offsets each dispatch by its first block, so it zeroes the whole
     /// buffer, as a set past 64 GiB needs
     #[test]
-    fn gpu_clears_every_piece() {
+    fn metal_clears_every_piece() {
         let gpu = Gpu::new().expect("a Metal device");
         let m = model();
         let lib = gpu.compile(&m.compact_source()).expect("compile");
@@ -701,7 +701,7 @@ mod tests {
     /// The GPU's inserts decode on the host to exactly the keys that went in, in exact and
     /// non-power-of-two layouts, and a full set reports the keys it lost
     #[test]
-    fn gpu_inserts_decode_to_the_keys_inserted() {
+    fn metal_inserts_decode_to_the_keys_inserted() {
         let gpu = Gpu::new().expect("a Metal device");
         let m = model();
         let lib = gpu.compile(&m.compact_source()).expect("compile");

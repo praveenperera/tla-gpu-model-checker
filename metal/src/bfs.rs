@@ -617,7 +617,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
     /// successors, so a deadlocked state reports its deadlock, but no successor probes the
     /// table or reaches the frontier
     #[test]
-    fn a_full_table_still_reports_a_deadlock() {
+    fn a_full_metal_table_still_reports_a_deadlock() {
         let gpu = Gpu::new().expect("a Metal device");
         let lib = gpu.compile(&stepper().source()).expect("compile");
 
