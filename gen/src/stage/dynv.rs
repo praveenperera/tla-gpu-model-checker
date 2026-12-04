@@ -314,6 +314,7 @@ impl Gen<'_> {
             None => call,
             // a skipped arm's value is never read, so any value of its type stands in
             Some(g) => {
+                self.mark_guarded();
                 let unread = match ty {
                     "u32" => "gm::boolean(arena(), false)".to_string(),
                     "bool" => "false".to_string(),

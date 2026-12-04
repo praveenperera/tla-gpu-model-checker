@@ -2300,6 +2300,7 @@ fn new_gen<'a>(
         card_bounds: Default::default(),
         intervals: Default::default(),
         state_reads: Default::default(),
+        guarded_code: Default::default(),
         resolving: Default::default(),
         subst_cycle: Default::default(),
         quiet_sets: Default::default(),

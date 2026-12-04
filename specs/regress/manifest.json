@@ -4646,6 +4646,24 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternSkippedMemo.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternSkippedMemo.cfg",
+          "result": "safety failure: Bad"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternSkippedMemoNest.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternSkippedMemoNest.cfg",
+          "result": "safety failure: Bad"
+        }
+      ]
     }
   ]
 }

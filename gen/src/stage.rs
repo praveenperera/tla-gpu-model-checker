@@ -497,6 +497,11 @@ pub struct Gen<'a> {
     /// How many variable reads staging has made, so a named operator's value is memoized
     /// only when evaluating it read no state (current, primed or Init's)
     pub state_reads: Cell<u64>,
+    /// How many times staging emitted code that runs only where the current conds hold,
+    /// such as a recursion loop or an arena call in an arm TLC may skip, whose value
+    /// elsewhere is no evaluation's: a staging that emitted one, or reused such a staging,
+    /// is reused only where those conds hold (`Gen::memo_ev`)
+    pub guarded_code: Cell<u64>,
     /// The cfg-substituted names whose replacement is being evaluated
     pub resolving: RefCell<HashSet<String>>,
     /// Whether a cfg substitution's replacement referred back to the name it replaces
@@ -1998,6 +2003,11 @@ impl<'a> Gen<'a> {
             let guard = self.conds_guard(cx);
             self.add_check(cx, guard, ok, kind);
         }
+    }
+
+    /// Notes that staging emitted code that runs only where the current conds hold
+    pub fn mark_guarded(&self) {
+        self.guarded_code.set(self.guarded_code.get() + 1);
     }
 
     /// The temp holding the conjunction of the conds of the arms being evaluated, true
@@ -7258,6 +7268,11 @@ impl<'a> Gen<'a> {
                 self.state_reads.set(self.state_reads.get() + 1);
             }
             cx.used_prime |= m.used_prime;
+            // a staging in progress that reuses a value only its conds give is bound by
+            // them too
+            if m.reach {
+                self.mark_guarded();
+            }
             // the checks staging raised must hold under this use's guards, as staging again
             // would make them; under the same guards or more they hold already, but a
             // staging in progress must still log them for its own later uses
@@ -7280,7 +7295,7 @@ impl<'a> Gen<'a> {
             cx.unlogged,
             cx.used_prime,
             self.builtins.uncached(),
-            self.rec.guarded.get(),
+            self.guarded_code.get(),
         );
         cx.used_prime = false;
         cx.logs.push(Log {
@@ -7307,7 +7322,7 @@ impl<'a> Gen<'a> {
                     conds: cx.conds.clone(),
                     read_state,
                     used_prime,
-                    reach: self.rec.guarded.get() != guarded,
+                    reach: self.guarded_code.get() != guarded,
                 },
             );
         }
