@@ -1767,7 +1767,7 @@ impl WithModel for CpuBfs<'_> {
             if P::meta().runtime.is_some() {
                 bail!("{RUNTIME_OPERATORS}, which --dump-dot and --coverage do not run as TLC does; run without them");
             }
-            return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live()?), t, trace::PrunedChecks::Checked, threads);
+            return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
         }
 
         let threads = rt_begin::<P>(threads, ck.recover.is_some())?;

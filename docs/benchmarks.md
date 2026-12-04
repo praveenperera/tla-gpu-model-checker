@@ -69,6 +69,34 @@ Metal gains most on large graphs whose components are few and small; EWD998 and 
 
 Of 86 tlaplus/Examples configurations with liveness properties, 66 match TLC on both backends: Metal checks 56 itself, and 10 run on the CPU with a note (SYMMETRY, MSL the Metal compiler refuses, or 128-bit sequences). 18 stop at generation on both backends, `c1cs` finishes on neither and has no TLC result, and PrisonerLightUnknown reaches depth 10 on both, which matches its single-worker TLC log. None gives a count or verdict that differs from TLC's or the CPU's.
 
+### Liveness past memory
+
+The CPU liveness pass keeps its state graph and each check's product within a memory budget and the rest in files, with the same verdict, counts and lasso as in memory ([Spilling the liveness pass](architecture.md#spilling-the-liveness-pass)). On the 24-core machine above, EWD998 with N = 4, `--int-bits 8` and both of its temporal properties, `Liveness` and `TDSpec`, checked with `--spill DIR --spill-ram 16G` on an NVMe disk:
+
+| | |
+|---|---:|
+| Distinct states, generated, depth | 248,006,200, 2,696,907,118, 104 (TLC's) |
+| Graph | 248,006,200 states, 2,331,305,001 transitions |
+| Product nodes (the larger check) | 745,909,162 |
+| Verdict | both properties hold |
+| Peak resident memory | 15.0 GiB |
+| Written to files | 49.0 GB |
+| Search and graph | 482 s |
+| Checks | 1,764 s |
+| Total | 37 min 28 s |
+
+The in-memory pass would need about 30 GB for this graph and the larger check's product. N = 3 (1,520,618 states) with `--spill-ram 64M` peaks at 242 MB against 1.1 GB in memory, with the same counts and product.
+
+A property quantified over processes is many checks of one graph. `cli/tests/specs/ManyChecks.tla` with N = 6, M = 10 (1,000,000 states) and `PROPERTIES Back Leads` is 12 checks, each under 3 WF constraints. While the graph is in memory, the checks run on as many threads as the budget holds and reuse the arrays of those before them:
+
+| Threads | This pass, checks | Peak memory | Before, checks | Peak memory |
+|---:|---:|---:|---:|---:|
+| 1 | 26.4 s | 156 MiB | 12.6 s | 654 MiB |
+| 4 | 7.9 s | 372 MiB | 13.4 s | 654 MiB |
+| 12 | 3.8 s | 787 MiB | 14.2 s | 652 MiB |
+
+"Before" is the pass that stored each product and checked one property after another. Computing each product node's successors from the graph, instead of storing them, takes about twice as long on one thread and a quarter of the memory.
+
 ## tlaplus/Examples coverage
 
 `cargo xtask gen sweep` runs the generator on all 191 exhaustive models listed in the tlaplus/Examples manifests (commit `ca16805`), with liveness skipped. `cargo xtask verify sweep-check` then runs each generated model on the CPU and compares it with TLC. The results are in `results/gen/sweep.tsv` and `results/gen/sweep-check.tsv`.

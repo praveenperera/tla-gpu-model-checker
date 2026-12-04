@@ -52,6 +52,44 @@ impl Graph<'_> {
 /// positive`
 type TNode = (bool, &'static [u32], &'static [u32]);
 
+/// A tableau node's literals of one kind: the atoms' bits it reads and the values they need,
+/// over a state's or step's packed atom bytes when they fit a word, else the literals
+enum Lits {
+    Word { mask: u64, want: u64 },
+    Wide(Vec<u32>),
+}
+
+impl Lits {
+    fn new(lits: impl Iterator<Item = u32>, bytes: usize) -> Self {
+        let lits: Vec<u32> = lits.collect();
+        if bytes > 8 {
+            return Lits::Wide(lits);
+        }
+        let (mut mask, mut want) = (0u64, 0u64);
+        for l in lits {
+            mask |= 1 << (l >> 2);
+            want |= u64::from(l & 1) << (l >> 2);
+        }
+        Lits::Word { mask, want }
+    }
+
+    /// Whether the atom bytes at `at` in `bits` meet the literals; `bit` reads one atom
+    #[inline]
+    fn hold(&self, bits: &[u8], at: usize, bytes: usize, bit: impl Fn(u32) -> bool) -> bool {
+        match self {
+            Lits::Word { mask, want } => {
+                if *mask == 0 {
+                    return true;
+                }
+                let mut b = [0u8; 8];
+                b[..bytes].copy_from_slice(&bits[at..at + bytes]);
+                u64::from_le_bytes(b) & mask == *want
+            }
+            Lits::Wide(lits) => lits.iter().all(|&l| bit(l >> 2) == (l & 1 != 0)),
+        }
+    }
+}
+
 /// The most product nodes a check takes: Pearce's indices and component numbers share a word
 const MAX_NODES: u64 = 1 << 31;
 
@@ -60,8 +98,8 @@ struct Product<'a> {
     g: &'a Graph<'a>,
     nodes: &'static [TNode],
     /// Each tableau node's state literals and step literals
-    state_lits: Vec<Vec<u32>>,
-    step_lits: Vec<Vec<u32>>,
+    state_lits: Vec<Lits>,
+    step_lits: Vec<Lits>,
     /// Words of tableau-node bits per state
     kw: usize,
     /// The tableau nodes each state pairs with in the product
@@ -71,6 +109,9 @@ struct Product<'a> {
     /// Each node's state and tableau node
     st: Arr<u32>,
     q: Arr<u16>,
+    /// The bytes the graph, the per-state arrays and the per-node arrays take in memory
+    /// besides what a lasso's searches add
+    held: u64,
 }
 
 /// Where a search is in a node's successors: at graph edge `e`, whose step literals hold,
@@ -88,21 +129,32 @@ impl Product<'_> {
 
     #[inline]
     fn state_ok(&self, q: usize, s: u32) -> bool {
-        self.state_lits[q].iter().all(|&l| self.g.state_bit(s, l >> 2) == (l & 1 != 0))
+        let g = self.g;
+        self.state_lits[q].hold(g.sb, s as usize * g.sbw, g.sbw, |a| g.state_bit(s, a))
     }
 
     #[inline]
     fn step_ok(&self, q: usize, e: usize) -> bool {
-        self.step_lits[q].iter().all(|&l| self.g.step_bit(e, l >> 2) == (l & 1 != 0))
+        let g = self.g;
+        self.step_lits[q].hold(g.eb, e * g.ebw, g.ebw, |a| g.step_bit(e, a))
     }
 
     /// The node of the pair (t, q2), which the product holds
     #[inline]
     fn id(&self, t: u32, q2: u32) -> u32 {
+        self.held(t, q2).expect("a pair the product holds")
+    }
+
+    /// The node of the pair (t, q2), or None when the product does not hold it
+    #[inline]
+    fn held(&self, t: u32, q2: u32) -> Option<u32> {
         let w = &self.mask[t as usize * self.kw..(t as usize + 1) * self.kw];
         let (word, b) = (q2 as usize / 64, q2 % 64);
+        if w[word] >> b & 1 == 0 {
+            return None;
+        }
         let below = (w[word] & ((1u64 << b) - 1)).count_ones() + w[..word].iter().map(|x| x.count_ones()).sum::<u32>();
-        self.base[t as usize] + below
+        Some(self.base[t as usize] + below)
     }
 
     /// The first edge of state `s` whose step literals node `q` has hold
@@ -117,7 +169,9 @@ impl Product<'_> {
     }
 
     /// The next product edge out of the node (s, q) from `c`: its target, the graph edge it
-    /// follows and the target's state
+    /// follows and the target's state. (s, q) is a node, so a step to it whose step literals
+    /// hold reaches each (t, q2) whose state literals hold, and the product holds exactly
+    /// those: the mask answers for the literals
     #[inline]
     fn next(&self, s: u32, q: usize, c: &mut Cur) -> Option<(u32, usize, u32)> {
         let end = self.g.off[s as usize + 1];
@@ -128,8 +182,9 @@ impl Product<'_> {
             while (c.j as usize) < succ.len() {
                 let q2 = succ[c.j as usize];
                 c.j += 1;
-                if self.state_ok(q2 as usize, t) {
-                    return Some((self.id(t, q2), e, t));
+                if let Some(w) = self.held(t, q2) {
+                    debug_assert!(self.state_ok(q2 as usize, t));
+                    return Some((w, e, t));
                 }
             }
             c.e += 1;
@@ -179,8 +234,8 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
     if graph_ram + per_state > mem.budget {
         mem.start_spilling();
     }
-    let split = |l: bool| -> Vec<Vec<u32>> { nodes.iter().map(|node| node.1.iter().copied().filter(|x| (x & 2 != 0) == l).collect()).collect() };
-    let mut p = Product { g, nodes, state_lits: split(false), step_lits: split(true), kw, mask: mem.zeroed(n * kw)?, base: Arr::Ram(Vec::new()), st: Arr::Ram(Vec::new()), q: Arr::Ram(Vec::new()) };
+    let split = |l: bool, bytes: usize| -> Vec<Lits> { nodes.iter().map(|node| Lits::new(node.1.iter().copied().filter(|x| (x & 2 != 0) == l), bytes)).collect() };
+    let mut p = Product { g, nodes, state_lits: split(false, g.sbw), step_lits: split(true, g.ebw), kw, mask: mem.zeroed(n * kw)?, base: Arr::Ram(Vec::new()), st: Arr::Ram(Vec::new()), q: Arr::Ram(Vec::new()), held: 0 };
 
     // a breadth-first search over the pairs, each marked in its state's mask as reached
     let mut queue = SpillQueue::<u64>::new(mem);
@@ -195,7 +250,6 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
         }
     }
     while let Some(x) = queue.pop()? {
-        mem.tick();
         let (s, q) = ((x >> 16) as u32, (x & 0xffff) as usize);
         for e in g.edges(s) {
             if !p.step_ok(q, e) {
@@ -217,7 +271,6 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
     let mut base = mem.zeroed::<u32>(n + 1)?;
     let mut m = 0u64;
     for s in 0..n {
-        mem.tick();
         base[s] = m as u32;
         m += p.mask[s * kw..(s + 1) * kw].iter().map(|w| u64::from(w.count_ones())).sum::<u64>();
         if m >= MAX_NODES {
@@ -233,7 +286,6 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
     let (mut st, mut qa) = (mem.zeroed::<u32>(m as usize)?, mem.zeroed::<u16>(m as usize)?);
     let mut v = 0;
     for s in 0..n {
-        mem.tick();
         for (wi, &w) in p.mask[s * kw..(s + 1) * kw].iter().enumerate() {
             let mut w = w;
             while w != 0 {
@@ -245,6 +297,7 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
         }
     }
     (p.base, p.st, p.q) = (base, st, qa);
+    p.held = graph_ram + per_state + m * 26;
     Ok(p)
 }
 
@@ -289,7 +342,8 @@ impl Scc {
 
     /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached
     fn pass(&mut self, p: &Product, roots: &mut Roots<'_>, lbl: u32, rules: &Rules, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
-        // a frame is [node | next tableau successor << 32, graph edge]
+        // a frame is [node | next tableau successor << 32 | a step to itself seen << 63,
+        // graph edge]
         let mut frames = SpillStack::<[u64; 2]>::new(mem);
         let mut stack = SpillStack::<u32>::new(mem);
         let mut members = Column::<u32>::new();
@@ -304,23 +358,24 @@ impl Scc {
 
             self.begin(p, r, &mut index, &mut frames, mem)?;
             while let Some(top) = frames.last_mut()? {
-                mem.tick();
                 let v = top[0] as u32;
-                let mut cur = Cur { e: top[1], j: (top[0] >> 32) as u32 };
+                let mut looped = top[0] >> 63 != 0;
+                let mut cur = Cur { e: top[1], j: (top[0] >> 32) as u32 & 0x7fff_ffff };
                 let (s, q) = (p.st[v as usize], p.q[v as usize] as usize);
                 let mut next = None;
                 while let Some((w, _, _)) = p.next(s, q, &mut cur) {
                     if self.label[w as usize] == lbl {
+                        looped |= w == v;
                         next = Some(w);
                         break;
                     }
                 }
-                *top = [u64::from(v) | u64::from(cur.j) << 32, cur.e];
+                *top = [u64::from(v) | u64::from(cur.j) << 32 | u64::from(looped) << 63, cur.e];
                 match next {
                     Some(w) if self.rindex[w as usize] == 0 => self.begin(p, w, &mut index, &mut frames, mem)?,
                     Some(w) => self.finish_edge(v, w),
                     None => {
-                        frames.pop()?;
+                        let looped = frames.pop()?.is_some_and(|f| f[0] >> 63 != 0);
                         if bit(&self.root, v as usize) {
                             // v is its component's root: the component is v and the nodes
                             // above it on the stack
@@ -339,7 +394,7 @@ impl Scc {
                             }
                             self.rindex[v as usize] = comp;
                             comp -= 1;
-                            self.component(p, &members, rules, work, mem)?;
+                            self.component(p, &members, looped, rules, work, mem)?;
                         } else {
                             stack.push(v, mem)?;
                         }
@@ -370,17 +425,12 @@ impl Scc {
         }
     }
 
-    /// Judges the component `members` the pass just found
-    fn component(&mut self, p: &Product, members: &Column<u32>, rules: &Rules, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
-        let len = members.len();
-        if len == 1 {
-            // a lone node has a cycle only through a step to itself
-            let v = members.get(0)?;
-            let mut looped = false;
-            p.each(v, |w, _, _| looped |= w == v);
-            if !looped {
-                return Ok(());
-            }
+    /// Judges the component `members` the pass just found; `looped` is whether its root
+    /// steps to itself
+    fn component(&mut self, p: &Product, members: &Column<u32>, looped: bool, rules: &Rules, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
+        // a lone node has a cycle only through a step to itself
+        if members.len() == 1 && !looped {
+            return Ok(());
         }
 
         let cl = self.fresh_label()?;
@@ -390,9 +440,8 @@ impl Scc {
         })?;
         let nf = rules.fair.len();
         let mut acc = vec![false; rules.accept.len()];
-        let (mut taken, mut en_any, mut en_all) = (vec![false; nf], vec![false; nf], vec![true; nf]);
+        let (mut en_any, mut en_all) = (vec![false; nf], vec![true; nf]);
         each_member(members, &mut |u| {
-            mem.tick();
             let (s, q) = (p.st[u as usize], p.q[u as usize] as usize);
             for (a, set) in acc.iter_mut().zip(&rules.accept) {
                 *a |= set[q];
@@ -402,19 +451,34 @@ impl Scc {
                 en_any[f] |= b;
                 en_all[f] &= b;
             }
-            if nf > 0 {
-                p.each(u, |w, e, _| {
-                    if self.label[w as usize] == cl {
-                        for (f, &(_, _, step)) in rules.fair.iter().enumerate() {
-                            taken[f] |= p.g.step_bit(e, step);
-                        }
-                    }
-                });
-            }
             Ok(())
         })?;
         if !acc.iter().all(|&a| a) {
             return Ok(());
+        }
+
+        // whether the component takes an action matters only for a weak constraint enabled
+        // everywhere in it or a strong one enabled somewhere; the sweep over its edges stops
+        // once each of those is taken
+        let mut taken: Vec<bool> = rules.fair.iter().enumerate().map(|(f, &(strong, _, _))| if strong { !en_any[f] } else { !en_all[f] }).collect();
+        let mut open = taken.iter().filter(|&&t| !t).count();
+        if open > 0 {
+            each_member(members, &mut |u| {
+                if open == 0 {
+                    return Ok(());
+                }
+                p.each(u, |w, e, _| {
+                    if open > 0 && self.label[w as usize] == cl {
+                        for (f, &(_, _, step)) in rules.fair.iter().enumerate() {
+                            if !taken[f] && p.g.step_bit(e, step) {
+                                taken[f] = true;
+                                open -= 1;
+                            }
+                        }
+                    }
+                });
+                Ok(())
+            })?;
         }
 
         let mut prune = Vec::new();
@@ -481,9 +545,91 @@ enum Need<'a> {
     Edge(&'a dyn Fn(usize) -> bool),
 }
 
+/// The most memory one check can take besides the graph's, its product as large as every
+/// pair: per state a mask and first node, per node its state, tableau node, label, index and
+/// bits, a stem's distances and predecessors, and the search's stacks at their deepest, and
+/// per product edge, at most a graph edge for each tableau successor, its source in a
+/// lasso's reversed edges
+fn worst_bytes(g: &Graph, c: &LiveCheck) -> u64 {
+    let (n, k) = (g.states() as u64, c.1.len() as u64);
+    let succ: u64 = c.1.iter().map(|t| t.2.len() as u64).sum();
+    (n + 1) * (8 * k.div_ceil(64).max(1) + 4) + n * k * 64 + 4 * g.dst.len() as u64 * succ
+}
+
+/// How many checks, up to `threads`, can run at once with each one's worst case in `room`
+fn workers(g: &Graph, checks: &[LiveCheck], room: u64, threads: usize) -> usize {
+    let worst = checks.iter().map(|c| worst_bytes(g, c)).max().unwrap_or(1).max(1);
+    usize::try_from(room / worst).unwrap_or(usize::MAX).clamp(1, threads.min(checks.len()).max(1))
+}
+
+/// Runs `checks` over `g` in order, on as many workers, up to `threads`, as leave every
+/// check's worst case within the budget beside the graph's `graph_ram`: one when the pass
+/// has spilled. Returns each check's outcome up to the first that fails or errs, which
+/// later ones then stop for, so the outcomes are the ones a run of one check after another
+/// gives, and the number of workers
+pub(super) fn check_all(g: &Graph, checks: &[LiveCheck], fair: &[(bool, u32, u32)], graph_ram: u64, threads: usize, mem: &Mem) -> (Vec<Result<Outcome>>, usize) {
+    let room = mem.budget.saturating_sub(graph_ram);
+    let workers = if mem.spilling() { 1 } else { workers(g, checks, room, threads) };
+    let decided = |r: &Result<Outcome>| r.as_ref().map_or(true, |o| o.lasso.is_some());
+    if workers == 1 {
+        let mut out = Vec::new();
+        for c in checks {
+            let r = check(g, c, fair, graph_ram, mem);
+            let stop = decided(&r);
+            out.push(r);
+            if stop {
+                break;
+            }
+        }
+        return (out, 1);
+    }
+
+    use std::sync::Mutex;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let plan = mem.plan(graph_ram + room / workers as u64);
+    let (next, first_decided) = (AtomicUsize::new(0), AtomicUsize::new(usize::MAX));
+    let slots: Mutex<Vec<Option<Result<Outcome>>>> = Mutex::new((0..checks.len()).map(|_| None).collect());
+    let tallies: Vec<_> = std::thread::scope(|scope| {
+        let handles: Vec<_> = (0..workers)
+            .map(|_| {
+                scope.spawn(|| {
+                    let wmem = Mem::from_plan(&plan);
+                    loop {
+                        // checks go out in order, so every one before the first decided runs
+                        let k = next.fetch_add(1, Ordering::Relaxed);
+                        if k >= checks.len() || k > first_decided.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        let r = check(g, &checks[k], fair, graph_ram, &wmem);
+                        if decided(&r) {
+                            first_decided.fetch_min(k, Ordering::Relaxed);
+                        }
+                        slots.lock().unwrap_or_else(|e| e.into_inner())[k] = Some(r);
+                    }
+                    wmem.tally()
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().expect("a check worker panicked")).collect()
+    });
+    for t in tallies {
+        mem.absorb(t);
+    }
+    let mut out = Vec::new();
+    for r in slots.into_inner().unwrap_or_else(|e| e.into_inner()) {
+        let Some(r) = r else { break };
+        let stop = decided(&r);
+        out.push(r);
+        if stop {
+            break;
+        }
+    }
+    (out, workers)
+}
+
 /// Searches one check's product for a fair accepting cycle; returns the lasso's stem and cycle
-/// as graph states when there is one
-/// `graph_ram` the bytes of the graph in memory, not in files
+/// as graph states when there is one;
+/// `graph_ram` is the bytes of the graph in memory, not in files
 pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_ram: u64, mem: &Mem) -> Result<Outcome> {
     let (_, nodes, accept) = *c;
     let p = build(g, nodes, graph_ram, mem)?;
@@ -612,7 +758,6 @@ fn zero_one(p: &Product, sources: &[u32], found: &[u64], mem: &Mem) -> Result<(A
     }
 
     while let Some(v) = queue.pop_front()? {
-        mem.tick();
         if bit(&settled, v as usize) {
             continue;
         }
@@ -728,7 +873,6 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
     // filled, so `off[w + 1]` is their end
     let mut off = mem.zeroed::<u64>(len + 1)?;
     for &v in k.nodes {
-        mem.tick();
         p.each(v, |w, _, _| {
             if k.inside(w) {
                 off[k.at(w)] += 1;
@@ -736,12 +880,15 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
         });
     }
     for i in 1..=len {
-        mem.tick();
         off[i] += off[i - 1];
+    }
+    // the sources spill when they would pass the budget, where the resident set cannot be
+    // read to tell
+    if p.held + (len as u64 + 1) * 8 + off[len] * 4 > mem.budget {
+        mem.start_spilling();
     }
     let mut src = mem.zeroed::<u32>(off[len] as usize)?;
     for &v in k.nodes {
-        mem.tick();
         p.each(v, |w, _, _| {
             if k.inside(w) {
                 let at = k.at(w);
@@ -757,7 +904,6 @@ fn steps_to(p: &Product, k: &Comp, to: u32, mem: &Mem) -> Result<Arr<u32>> {
     let mut queue = SpillDeque::<u32>::new(mem);
     queue.push_back(to, mem)?;
     while let Some(w) = queue.pop_front()? {
-        mem.tick();
         let wl = k.at(w);
         if bit(&settled, wl) {
             continue;
@@ -797,7 +943,6 @@ fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem
     // the best end so far: its steps there and back, the node, and the edge's target past it
     let mut best: Option<(u32, u32, Option<u32>)> = None;
     while let Some(v) = queue.pop_front()? {
-        mem.tick();
         let vl = k.at(v);
         if bit(&settled, vl) {
             continue;
@@ -852,4 +997,27 @@ fn seek(p: &Product, k: &Comp, from: u32, need: &Need, back: Option<&[u32]>, mem
     path.remove(0);
     path.extend(past);
     Ok(path)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn workers_leave_room_for_a_lassos_reversed_edges() {
+        // 200 states, each with an edge to every state: 40,000 edges, so a lasso's reversed
+        // product edges take 160,000 bytes, ten times the per-node arrays
+        let n = 200u32;
+        let off: Vec<u64> = (0..=u64::from(n)).map(|s| s * u64::from(n)).collect();
+        let dst: Vec<u32> = (0..n).flat_map(|_| 0..n).collect();
+        let g = Graph { off: &off, dst: &dst, eb: &[], ebw: 0, sb: &[], sbw: 0, init: &[0] };
+        const NODES: &[TNode] = &[(true, &[], &[0])];
+        let checks: Vec<LiveCheck> = vec![("P", NODES, &[]); 4];
+        let worst = worst_bytes(&g, &checks[0]);
+        assert_eq!(worst, 201 * 12 + 200 * 64 + 4 * 40_000);
+        // room for four checks' nodes but not one more's edges runs them one at a time
+        assert_eq!(workers(&g, &checks, 4 * 20_000, 4), 1);
+        assert_eq!(workers(&g, &checks, 2 * worst, 4), 2);
+        assert_eq!(workers(&g, &checks, 10 * worst, 4), 4);
+    }
 }

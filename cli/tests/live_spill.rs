@@ -63,7 +63,13 @@ fn comparable(mut v: Value) -> (Value, Value) {
         for k in ["search_s", "check_s"] {
             l.remove(k);
         }
-        for k in ["spilled", "spill_bytes", "ram_budget"] {
+        for k in [
+            "spilled",
+            "spill_bytes",
+            "ram_budget",
+            "array_bytes",
+            "check_workers",
+        ] {
             if let Some(x) = l.remove(k) {
                 own.insert(k.to_owned(), x);
             }
@@ -248,4 +254,66 @@ fn a_spilled_lasso_without_its_trace_and_in_tlcs_output() {
     assert_ne!(bad.status.code(), Some(13));
     let all = format!("{}{}", stdout(&bad), String::from_utf8_lossy(&bad.stderr));
     assert!(all.contains("WARPSPEC_LIVE_SPILL_RAM"), "{all}");
+}
+
+#[test]
+fn checks_reuse_their_arrays_and_run_in_parallel_with_the_same_verdict() {
+    let spec = "cli/tests/specs/ManyChecks.tla";
+    let dir = fresh_dir("many");
+    let d = dir.to_str().expect("utf-8 path");
+    for (cfg, code) in [
+        ("cli/tests/specs/ManyChecks.cfg", 0),
+        ("cli/tests/specs/ManyChecksFail.cfg", 13),
+    ] {
+        let one = check(spec, cfg, &["--threads", "1"]);
+        let four = check(spec, cfg, &["--threads", "4"]);
+        let spilled = check(
+            spec,
+            cfg,
+            &["--threads", "4", "--spill", d, "--spill-ram", "0"],
+        );
+        for o in [&one, &four, &spilled] {
+            assert_eq!(o.status.code(), Some(code), "{cfg}: {}", stdout(o));
+        }
+        // the thread counts asked for differ, and nothing else may
+        let report = |o: &Output| {
+            let (mut v, own) = comparable(json(o));
+            v.as_object_mut().expect("a JSON object").remove("threads");
+            (v, own)
+        };
+        let (a, own_one) = report(&one);
+        let (b, own_four) = report(&four);
+        let (c, own_spilled) = report(&spilled);
+        // the checks run concurrently but report as one after another would
+        assert_eq!(b, a, "{cfg}");
+        assert_eq!(c, a, "{cfg}");
+        let checks = a["runner"]["extra"]["liveness"]["checks"]
+            .as_u64()
+            .expect("checks");
+        assert!(checks >= 6, "{cfg}: {a}");
+        assert_eq!(own_one["check_workers"], 1, "{cfg}");
+        assert_eq!(own_four["check_workers"], 4, "{cfg}");
+        // a spilled pass keeps one check's arrays at a time
+        assert_eq!(own_spilled["check_workers"], 1, "{cfg}");
+        assert_eq!(left_in(&dir), Vec::<String>::new(), "{cfg}");
+        if code == 13 {
+            // the first failing check in order: Settles for the first process
+            assert_eq!(a["violation"]["property"], "Settles", "{a}");
+            assert!(
+                a["lasso_trace"]["cycle"]
+                    .as_array()
+                    .is_some_and(|c| !c.is_empty()),
+                "{a}"
+            );
+        } else {
+            // one worker takes each check's arrays from the last one's rather than anew, so
+            // what it allocates stays near one check's share of what the checks ask for
+            let bytes = &own_one["array_bytes"];
+            let (asked, made) = (
+                bytes["requested"].as_u64().expect("requested"),
+                bytes["allocated"].as_u64().expect("allocated"),
+            );
+            assert!(made > 0 && made * 4 <= asked, "{bytes}");
+        }
+    }
 }

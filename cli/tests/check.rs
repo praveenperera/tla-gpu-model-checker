@@ -7167,8 +7167,9 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
 }
 
 /// A JSON report without what may differ between two runs of the same check: timings, rates,
-/// memory and the table sized from it, the cache, the CPU backend, and the name the runner
-/// gives the model
+/// memory and the table sized from it, the cache, the CPU backend, the name the runner gives
+/// the model, and the bytes the liveness checks allocated, which depend on which worker's
+/// pool each check drew from
 fn comparable(mut v: Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
@@ -7195,6 +7196,9 @@ fn comparable(mut v: Value) -> Value {
         if let Some(x) = r.get_mut("extra").and_then(Value::as_object_mut) {
             x.remove("slots");
             x.remove("auto");
+            if let Some(l) = x.get_mut("liveness").and_then(Value::as_object_mut) {
+                l.remove("array_bytes");
+            }
         }
     }
     v

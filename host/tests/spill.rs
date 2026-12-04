@@ -140,7 +140,7 @@ fn live(model: &str, spill: Option<&Path>) -> (bool, Value, Value, String) {
         l.remove(k);
     }
     let mut own = serde_json::Map::new();
-    for k in ["spilled", "spill_bytes", "ram_budget"] {
+    for k in ["spilled", "spill_bytes", "ram_budget", "array_bytes", "check_workers"] {
         if let Some(x) = l.remove(k) {
             own.insert(k.to_owned(), x);
         }
@@ -203,8 +203,13 @@ fn a_bad_liveness_budget_stops_only_the_runs_that_use_it() {
     assert_eq!(used.status.code(), Some(1));
     let stderr = String::from_utf8_lossy(&used.stderr);
     assert!(stderr.contains("WARPSPEC_LIVE_SPILL_RAM: expected a byte count such as 512M or 64G, not \"lots\""), "{stderr}");
-    // the safety search and the coloring pass record no graph to spill
-    for extra in [&["--skip-liveness"][..], &["--liveness-engine", "coloring"]] {
+    // the safety search, with or without --coverage's labeled search, and the coloring pass,
+    // its tables sized for the four states, record no graph to spill
+    for extra in [
+        &["--skip-liveness"][..],
+        &["--skip-liveness", "--coverage"],
+        &["--liveness-engine", "coloring", "--slots", "65536", "--live-states", "16", "--live-edges", "64"],
+    ] {
         let o = run(extra);
         assert!(o.status.success(), "{extra:?}: {}", String::from_utf8_lossy(&o.stderr));
         let v: Value = serde_json::from_str(String::from_utf8_lossy(&o.stdout).lines().last().unwrap()).unwrap();

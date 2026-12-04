@@ -396,10 +396,7 @@ impl Graph {
 
     /// Bytes it holds in memory, not in files
     fn ram_bytes(&self) -> usize {
-        fn ram<T: store::Pod>(a: &Arr<T>) -> usize {
-            if let Arr::Ram(v) = a { v.capacity() * size_of::<T>() } else { 0 }
-        }
-        ram(&self.states) + ram(&self.sb) + ram(&self.off) + ram(&self.dst) + ram(&self.eb)
+        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes()
     }
 }
 
@@ -889,8 +886,9 @@ fn explore<P: Spec>(
     let mut product_nodes = 0u64;
     let temporal = if checks == Checks::Safety { &[] } else { P::meta().live.checks };
     let view = g.view();
-    for (k, c) in temporal.iter().enumerate() {
-        let r = product::check(&view, c, P::meta().live.fair, g.ram_bytes() as u64, mem)?;
+    let (outcomes, workers) = product::check_all(&view, temporal, P::meta().live.fair, g.ram_bytes() as u64, threads, mem);
+    for ((k, c), r) in temporal.iter().enumerate().zip(outcomes) {
+        let r = r?;
         product_nodes = product_nodes.max(r.nodes as u64);
         if let Some((stem, cycle)) = r.lasso {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| g.state::<P>(i)).collect();
@@ -906,7 +904,7 @@ fn explore<P: Spec>(
                 counts,
                 start,
                 v.json(),
-                Some((search_s, t_live.elapsed().as_secs_f64(), product_nodes)),
+                Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
                 mem,
             );
             out["check"] = json!(k);
@@ -930,7 +928,7 @@ fn explore<P: Spec>(
         counts,
         start,
         json!({"status": "ok"}),
-        Some((search_s, t_live.elapsed().as_secs_f64(), product_nodes)),
+        Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
         mem,
     ))
 }
@@ -984,12 +982,21 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, sw: us
     Ok((err, inv, aerr))
 }
 
+/// How the checks over the graph ran
+struct Checked {
+    search_s: f64,
+    check_s: f64,
+    product_nodes: u64,
+    /// Checks run at once
+    workers: usize,
+}
+
 fn report<P: Spec>(
     tot: &Totals,
     (states, edges): (usize, usize),
     start: Instant,
     status: Value,
-    live: Option<(f64, f64, u64)>,
+    live: Option<Checked>,
     mem: &Mem,
 ) -> Value {
     let secs = start.elapsed().as_secs_f64();
@@ -998,11 +1005,15 @@ fn report<P: Spec>(
         extra["liveness"]["spill_bytes"] = json!(mem.written());
         extra["liveness"]["ram_budget"] = json!(mem.budget);
     }
-    if let Some((search_s, live_s, nodes)) = live {
-        extra["liveness"]["search_s"] = json!(search_s);
-        extra["liveness"]["check_s"] = json!(live_s);
-        extra["liveness"]["product_nodes"] = json!(nodes);
+    if let Some(c) = live {
+        extra["liveness"]["search_s"] = json!(c.search_s);
+        extra["liveness"]["check_s"] = json!(c.check_s);
+        extra["liveness"]["product_nodes"] = json!(c.product_nodes);
+        extra["liveness"]["check_workers"] = json!(c.workers);
     }
+    // the checks' arrays in memory: asked for, and allocated rather than reused
+    let (requested, allocated) = mem.array_bytes();
+    extra["liveness"]["array_bytes"] = json!({"requested": requested, "allocated": allocated});
 
     let mut out = summary::<P>("cpu-liveness", tot, secs, extra);
     for (k, v) in status.as_object().expect("an object") {

@@ -6,18 +6,21 @@
 //! The level loop appends to `Column`s, which write their tails to a file once the run
 //! spills. The checks read the finished graph and keep their own arrays in `Arr`s, a vector
 //! or a shared mapping of a file; the kernel writes a mapping's dirty pages back and reads
-//! them in again as it needs, and on Linux the pass drops its mapped pages from its resident
-//! set whenever that set passes the budget (`Mem::tick`), so they stay in the page cache,
-//! which the kernel reclaims under pressure, rather than in the process. Stacks and queues
-//! keep a window in memory and the rest in a file (`SpillStack`, `SpillQueue`)
+//! them in again as it needs, and on Linux, once the pass spills, a thread drops its mapped
+//! pages from its resident set whenever that set nears the budget (`governor`), so they stay
+//! in the page cache, which the kernel reclaims under pressure, rather than in the process.
+//! Stacks and queues keep a window in memory and the rest in a file (`SpillStack`,
+//! `SpillQueue`)
 
 use std::borrow::Cow;
-use std::cell::{Cell, OnceCell};
+use std::cell::{Cell, OnceCell, RefCell};
 use std::collections::VecDeque;
 use std::fs::{File, OpenOptions};
 use std::marker::PhantomData;
 use std::ops::{Deref, DerefMut};
 use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use color_eyre::eyre::{Result, eyre};
 
@@ -119,8 +122,10 @@ struct SpillDir {
 impl SpillDir {
     fn new(root: &Path) -> Result<Self> {
         std::fs::create_dir_all(root).map_err(|e| eyre!("liveness spill directory {}: {e}", root.display()))?;
+        // the checks' workers each make one, so the clock alone may not tell them apart
+        static MADE: AtomicU64 = AtomicU64::new(0);
         let nanos = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map_or(0, |d| d.as_nanos());
-        let path = root.join(format!("warpspec-spill-{}-{nanos}", std::process::id()));
+        let path = root.join(format!("warpspec-spill-{}-{nanos}-{}", std::process::id(), MADE.fetch_add(1, Ordering::Relaxed)));
         std::fs::create_dir(&path).map_err(|e| eyre!("liveness spill directory {}: {e}", path.display()))?;
         Ok(Self { path, seq: Cell::new(0) })
     }
@@ -141,20 +146,94 @@ impl Drop for SpillDir {
     }
 }
 
-/// The pass's memory: its budget, whether it has spilled, and the spill directory, made when
-/// it first spills
+/// A worker's budget, the process's cap and the spill root, which its memory is made from
+#[derive(Clone)]
+pub(super) struct MemPlan {
+    budget: u64,
+    cap: u64,
+    root: PathBuf,
+}
+
+/// A worker's counts: whether it spilled, the bytes it wrote to files, and the bytes of
+/// arrays it asked for and allocated
+#[derive(Clone, Copy)]
+pub(super) struct Tally {
+    spilled: bool,
+    written: u64,
+    requested: u64,
+    allocated: u64,
+}
+
+/// Vectors of finished arrays, for later arrays to take rather than allocate
+type Pool = Rc<RefCell<Vec<Vec<u64>>>>;
+
+/// The memory of the pass, or of one worker of its checks: its budget, the process's (the
+/// cap its resident set is held to), whether it has spilled, the spill directory, made when
+/// it first spills, and the vectors its finished arrays leave for the next to reuse, so
+/// checks one after another take the memory of the largest rather than more each time
 pub(super) struct Mem {
     pub budget: u64,
+    cap: u64,
     root: PathBuf,
     dir: OnceCell<SpillDir>,
     spilling: Cell<bool>,
-    ticks: Cell<u64>,
+    /// Holds the governor's thread to the cap while this memory has spilled
+    watch: OnceCell<governor::Watch>,
     written: Cell<u64>,
+    pool: Pool,
+    requested: Cell<u64>,
+    allocated: Cell<u64>,
 }
 
 impl Mem {
     pub fn new(cfg: &LiveSpill) -> Self {
-        Self { budget: cfg.ram, root: cfg.dir.clone(), dir: OnceCell::new(), spilling: Cell::new(false), ticks: Cell::new(0), written: Cell::new(0) }
+        Self::with_cap(cfg.ram, cfg.ram, cfg.dir.clone())
+    }
+
+    fn with_cap(budget: u64, cap: u64, root: PathBuf) -> Self {
+        Self {
+            budget,
+            cap,
+            root,
+            dir: OnceCell::new(),
+            spilling: Cell::new(false),
+            watch: OnceCell::new(),
+            written: Cell::new(0),
+            pool: Rc::default(),
+            requested: Cell::new(0),
+            allocated: Cell::new(0),
+        }
+    }
+
+    /// What a worker's memory is made from: `budget` of its own, the process's cap and the
+    /// same spill root
+    pub fn plan(&self, budget: u64) -> MemPlan {
+        MemPlan { budget, cap: self.cap, root: self.root.clone() }
+    }
+
+    /// A worker's memory, made on its own thread
+    pub fn from_plan(plan: &MemPlan) -> Self {
+        Self::with_cap(plan.budget, plan.cap, plan.root.clone())
+    }
+
+    /// What a worker's memory counted, to take into the pass's once it has finished
+    pub fn tally(&self) -> Tally {
+        Tally { spilled: self.spilling(), written: self.written(), requested: self.requested.get(), allocated: self.allocated.get() }
+    }
+
+    pub fn absorb(&self, t: Tally) {
+        if t.spilled {
+            self.start_spilling();
+        }
+        self.written.set(self.written.get() + t.written);
+        self.requested.set(self.requested.get() + t.requested);
+        self.allocated.set(self.allocated.get() + t.allocated);
+    }
+
+    /// Bytes of in-memory arrays asked for, and the bytes of them allocated rather than
+    /// taken from a finished array
+    pub fn array_bytes(&self) -> (u64, u64) {
+        (self.requested.get(), self.allocated.get())
     }
 
     /// Whether new arrays and stacks go to files
@@ -164,6 +243,7 @@ impl Mem {
 
     pub fn start_spilling(&self) {
         self.spilling.set(true);
+        self.watch.get_or_init(|| governor::watch(self.cap));
     }
 
     /// Bytes written to spill files so far, mapped arrays counted at their size
@@ -194,16 +274,33 @@ impl Mem {
         ((self.budget / 64) as usize).clamp(4 << 10, 64 << 20)
     }
 
-    /// `len` zeros: a vector, or a mapped file once the run spills or once the vector would
-    /// take the process's resident set past the budget
+    /// `len` zeros: a vector, the smallest a finished array left that holds them, or a mapped
+    /// file once the run spills or once a new vector would take the process's resident set
+    /// past its cap
     pub fn zeroed<T: Pod>(&self, len: usize) -> Result<Arr<T>> {
+        const { assert!(align_of::<T>() <= align_of::<u64>()) };
         let bytes = len * size_of::<T>();
-        if !self.spilling() && governor::resident().is_some_and(|r| r.saturating_add(bytes as u64) > self.budget) {
+        let words = bytes.div_ceil(8);
+        if !self.spilling() {
+            self.requested.set(self.requested.get() + bytes as u64);
+            let mut pool = self.pool.borrow_mut();
+            let fit = pool.iter().enumerate().filter(|(_, b)| b.capacity() >= words).min_by_key(|(_, b)| b.capacity()).map(|(i, _)| i);
+            if let Some(i) = fit {
+                let mut buf = pool.swap_remove(i);
+                buf.clear();
+                buf.resize(words, 0);
+                return Ok(Arr::Pool(Pooled { buf, len, pool: self.pool.clone(), _t: PhantomData }));
+            }
+            // none is large enough, so the smaller ones a later array might take go, and the
+            // memory with them
+            pool.clear();
+        }
+        if !self.spilling() && governor::resident().is_some_and(|r| r.saturating_add(bytes as u64) > self.cap) {
             self.start_spilling();
         }
         if !self.spilling() || len == 0 {
-            // SAFETY: T is Pod, so all-zero bytes are a value
-            return Ok(Arr::Ram(vec![unsafe { std::mem::zeroed() }; len]));
+            self.allocated.set(self.allocated.get() + (words * 8) as u64);
+            return Ok(Arr::Pool(Pooled { buf: vec![0; words], len, pool: self.pool.clone(), _t: PhantomData }));
         }
 
         let file = self.file()?;
@@ -212,18 +309,6 @@ impl Mem {
         Ok(Arr::Map(Mapped::new(file, len)?))
     }
 
-    /// Counts one step of a check's work; every 2^14 steps, once the run has spilled, drops
-    /// the mapped pages from the process when its resident set has passed the budget. A step
-    /// can touch a page of each of a dozen arrays, so between two reads the resident set
-    /// grows by at most about 2^14 * 12 pages, 800 MB
-    #[inline]
-    pub fn tick(&self) {
-        let t = self.ticks.get().wrapping_add(1);
-        self.ticks.set(t);
-        if t & ((1 << 14) - 1) == 0 && self.spilling() {
-            governor::trim(self.budget);
-        }
-    }
 }
 
 /// Sizes `file` to `bytes` with its blocks allocated, so a full disk is an error here rather
@@ -244,10 +329,37 @@ fn reserve(file: &File, bytes: u64) -> Result<()> {
     file.set_len(bytes).map_err(|e| eyre!("sizing a liveness spill file: {e}"))
 }
 
-/// An array a check reads and writes as a slice: a vector, or a mapped file
+/// An array a check reads and writes as a slice: a vector, one its memory takes back when
+/// dropped, or a mapped file
 pub(super) enum Arr<T: Pod> {
     Ram(Vec<T>),
+    Pool(Pooled<T>),
     Map(Mapped<T>),
+}
+
+/// `len` elements in a vector of words that goes back to its pool when dropped
+pub(super) struct Pooled<T: Pod> {
+    buf: Vec<u64>,
+    len: usize,
+    pool: Pool,
+    _t: PhantomData<T>,
+}
+
+impl<T: Pod> Arr<T> {
+    /// Bytes it holds in memory, not in a file
+    pub fn ram_bytes(&self) -> usize {
+        match self {
+            Arr::Ram(v) => v.capacity() * size_of::<T>(),
+            Arr::Pool(p) => p.buf.capacity() * size_of::<u64>(),
+            Arr::Map(_) => 0,
+        }
+    }
+}
+
+impl<T: Pod> Drop for Pooled<T> {
+    fn drop(&mut self) {
+        self.pool.borrow_mut().push(std::mem::take(&mut self.buf));
+    }
 }
 
 impl<T: Pod> Deref for Arr<T> {
@@ -257,6 +369,9 @@ impl<T: Pod> Deref for Arr<T> {
     fn deref(&self) -> &[T] {
         match self {
             Arr::Ram(v) => v,
+            // SAFETY: the words hold `len` elements, the word's alignment suffices for T (as
+            // `zeroed` asserts), and every byte pattern is a T
+            Arr::Pool(p) => unsafe { std::slice::from_raw_parts(p.buf.as_ptr().cast(), p.len) },
             Arr::Map(m) => m,
         }
     }
@@ -267,6 +382,8 @@ impl<T: Pod> DerefMut for Arr<T> {
     fn deref_mut(&mut self) -> &mut [T] {
         match self {
             Arr::Ram(v) => v,
+            // SAFETY: as in `deref`
+            Arr::Pool(p) => unsafe { std::slice::from_raw_parts_mut(p.buf.as_mut_ptr().cast(), p.len) },
             Arr::Map(m) => m,
         }
     }
@@ -578,9 +695,66 @@ impl<T: Pod> SpillDeque<T> {
 #[cfg(target_os = "linux")]
 mod governor {
     use std::sync::Mutex;
+    use std::time::Duration;
 
     /// The live mappings: (address, bytes)
     static MAPS: Mutex<Vec<(usize, usize)>> = Mutex::new(Vec::new());
+
+    /// The memories that have spilled, the least of their caps, and whether the thread that
+    /// holds the process to it runs
+    struct Watched {
+        users: usize,
+        cap: u64,
+        running: bool,
+    }
+
+    static WATCHED: Mutex<Watched> = Mutex::new(Watched { users: 0, cap: u64::MAX, running: false });
+
+    /// How often the thread reads the resident set. Faulting pages in from the page cache
+    /// takes at most a few hundred MB in that time, which the 1/16 margin below the cap
+    /// leaves room for at budgets of a few GiB and more
+    const EVERY: Duration = Duration::from_millis(10);
+
+    /// Keeps the process's resident set near `cap` while it lives: a thread, the first
+    /// starts, drops the mapped pages every time the set passes 15/16 of it, whatever the
+    /// pass is doing, and ends once no memory that has spilled is left
+    pub struct Watch;
+
+    pub fn watch(cap: u64) -> Watch {
+        let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+        w.users += 1;
+        w.cap = w.cap.min(cap);
+        if !w.running {
+            // without the thread the kernel alone decides what stays resident, as elsewhere
+            w.running = std::thread::Builder::new().name("live-rss".into()).spawn(run).is_ok();
+        }
+        Watch
+    }
+
+    impl Drop for Watch {
+        fn drop(&mut self) {
+            let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+            w.users -= 1;
+            if w.users == 0 {
+                w.cap = u64::MAX;
+            }
+        }
+    }
+
+    fn run() {
+        loop {
+            std::thread::sleep(EVERY);
+            let cap = {
+                let mut w = WATCHED.lock().unwrap_or_else(|e| e.into_inner());
+                if w.users == 0 {
+                    w.running = false;
+                    return;
+                }
+                w.cap
+            };
+            trim(cap - cap / 16);
+        }
+    }
 
     pub fn register(at: usize, len: usize) {
         MAPS.lock().unwrap_or_else(|e| e.into_inner()).push((at, len));
@@ -599,14 +773,17 @@ mod governor {
         Some(pages * u64::try_from(page).ok()?)
     }
 
-    pub fn trim(budget: u64) {
+    fn trim(budget: u64) {
         if resident().is_none_or(|r| r <= budget) {
             return;
         }
 
+        // the lock keeps each mapping alive while it is trimmed: a mapping unregisters,
+        // under the lock, before it is unmapped
         for &(at, len) in MAPS.lock().unwrap_or_else(|e| e.into_inner()).iter() {
             // SAFETY: each range is a live shared mapping of a file; MADV_DONTNEED on one
-            // only unmaps its pages, whose contents the page cache and the file keep
+            // only unmaps its pages from the process, whose contents the page cache and the
+            // file keep, so a thread reading or writing it meanwhile faults them back in
             unsafe { libc::madvise(at as *mut libc::c_void, len, libc::MADV_DONTNEED) };
         }
     }
@@ -623,7 +800,11 @@ mod governor {
         None
     }
 
-    pub fn trim(_: u64) {}
+    pub struct Watch;
+
+    pub fn watch(_: u64) -> Watch {
+        Watch
+    }
 }
 
 #[cfg(test)]
