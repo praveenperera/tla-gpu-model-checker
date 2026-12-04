@@ -18,7 +18,7 @@ use serde_json::Value;
 
 use crate::bfs::{
     Args, CTL_N, CTL_WORDS, ERR_FRONTIER_FULL, ERR_TABLE_FULL, MAX_SLOTS_LOG2, MIN_SLOTS_LOG2,
-    STATS_WORDS, Totals, bytes_of, read_stats, state_bytes,
+    STATS_WORDS, Totals, bytes_of, checks_pruned, init_pruned_stop, read_stats, state_bytes,
 };
 use crate::runtime::{Arg, Buffer, Gpu, Kernel, Library};
 use crate::spill::{
@@ -26,6 +26,7 @@ use crate::spill::{
 };
 pub use crate::spill::{Full, Limit};
 use crate::{Model, Stop, cset};
+use warpspec_lir::meta::first_failure;
 
 /// Where `--spill` keeps what the GPU cannot, and the host memory it may fill first
 #[derive(Clone, Debug)]
@@ -136,6 +137,8 @@ struct Metal<'g> {
     ordered: bool,
     /// A state with no successor is a deadlock: the model's `check_deadlock`
     deadlock: bool,
+    /// What Init's pruned states fail, which the seed's stats take on
+    init_pruned: Stop,
     /// Level-table keys added since it was last cleared
     fill: u64,
     threads: usize,
@@ -223,6 +226,7 @@ impl<'g> Metal<'g> {
             group,
             ordered: model.meta.symmetry,
             deadlock: model.meta.check_deadlock,
+            init_pruned: init_pruned_stop(&model.meta),
             fill: 0,
             threads,
             gpu_s: 0.0,
@@ -346,7 +350,12 @@ impl Engine for Metal<'_> {
         );
         self.gpu_s += b.finish()?.gpu_s;
 
-        let st = read_stats(&self.stats);
+        let mut st = read_stats(&self.stats);
+        if seed {
+            // what Init's pruned states fail, which no kernel sees, with each seed span's
+            st.err |= self.init_pruned.err;
+            st.inv = first_failure(st.inv, self.init_pruned.inv);
+        }
         // SAFETY: the command buffer finished
         let n_cand = u64::from(unsafe { self.cand_len.slice::<u32>(1)[0] });
         if n_cand > self.cands || st.err & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
@@ -458,6 +467,7 @@ impl Engine for Metal<'_> {
 
 /// Compiles `model` with the compact kernels and searches it
 pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
+    checks_pruned(&model.meta)?;
     if !(cset::MIN_NB..=1 << 32).contains(&opts.buckets) {
         bail!("--compact takes {}..=2^32 buckets", cset::MIN_NB);
     }
@@ -566,7 +576,7 @@ mod tests {
                 inv_overflow: 1 << 29,
                 liveness: None,
                 runtime: None,
-                pruned_checks: false,
+                pruned: Default::default(),
                 symmetry: false,
                 int_bits: 64,
             },

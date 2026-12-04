@@ -8,23 +8,29 @@
 //!
 //! The search reports through the runner's own formats (its JSON summary, and a
 //! `checker error:` message on a stop), so `outcome::parse_runner` ranks its result exactly
-//! as it ranks the runner's, and a violation goes to the CPU runner only for its trace.
-//! `--simulate` compiles cu/sim.cuh in place of the search's kernels and walks random behaviors
-//! on the GPU; the CPU runner walks a failing behavior again alone (`--replay`) for its trace
+//! as it ranks the runner's. A violation is traced on the GPU by the search module's trace
+//! kernels (`warpspec_cuda::trace`), down to a successor that overflowed or a state the
+//! CONSTRAINT pruned; the CPU runner traces it only when the GPU cannot.
+//! `--simulate` writes the simulation's kernels (cu/sim.cuh, or warpspec-ptx's) in place of
+//! the search's and walks random behaviors on the GPU; the CPU runner walks a failing
+//! behavior again alone (`--replay`) for its trace, as the trace kernels are the search's
 
 use std::path::Path;
 
 use serde_json::{Value, json};
 use warpspec_cuda::search::{Options, SearchError, Searched, SpillConfig};
 use warpspec_cuda::sim::{CHUNK, Options as SimOptions, Simulator};
+use warpspec_cuda::trace::Tracer;
 use warpspec_cuda::{CompileError, Model, ModelMeta, Program};
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
+use warpspec_trace::{DEFAULT_LIMIT, Failure};
 
 use crate::backend::{Backend, CudaBuild, DirectPtx, GpuToolchain, NvrtcFallback};
 use crate::cache::Cache;
 use crate::check::{CheckOptions, describe, note_to};
 use crate::eligibility::{Gpu, off_gpu};
 use crate::gpu_sim::{self, Ended, Walked};
+use crate::gpu_trace::{self, NoTrace, TraceLayout, take_layout};
 use crate::outcome::{
     EvalError, OverflowSite, RunnerOutcome, Stop, StopKind, Verdict, level_failures, parse_runner,
 };
@@ -147,9 +153,10 @@ fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
     (next(gpu) && next(cpu)) || format!("{gpu:?}") == format!("{cpu:?}")
 }
 
-/// The lowered model the generator wrote to `cu`, with its metadata beside it as .json; the
-/// generator writes them only for a model its GPU eligibility leaves on CUDA
-fn load(cu: &Path) -> Result<Model, Stop> {
+/// The lowered model the generator wrote to `cu`, with its metadata beside it as .json and
+/// how its states decode for a counterexample; the generator writes them only for a model its
+/// GPU eligibility leaves on CUDA
+fn load(cu: &Path) -> Result<(Model, TraceLayout), Stop> {
     let read = |p: &Path| {
         std::fs::read_to_string(p).map_err(|e| {
             Stop::new(
@@ -158,19 +165,25 @@ fn load(cu: &Path) -> Result<Model, Stop> {
             )
         })
     };
+    let bad_meta = |why: String| {
+        Stop::new(
+            StopKind::Generation,
+            format!("the CUDA C++ model's metadata: {why}"),
+        )
+    };
+    let mut json: Value = serde_json::from_str(&read(&cu.with_extension("json"))?)
+        .map_err(|e| bad_meta(e.to_string()))?;
+    let words = json["words"].as_u64().unwrap_or(0) as usize;
+    let layout = take_layout(&mut json, words).map_err(bad_meta)?;
     // through `parse`, which reads an older generator's metadata too
-    let meta = serde_json::from_str(&read(&cu.with_extension("json"))?)
-        .and_then(ModelMeta::parse)
-        .map_err(|e| {
-            Stop::new(
-                StopKind::Generation,
-                format!("the CUDA C++ model's metadata: {e}"),
-            )
-        })?;
-    Ok(Model {
-        meta,
-        cu: read(cu)?,
-    })
+    let meta = ModelMeta::parse(json).map_err(|e| bad_meta(e.to_string()))?;
+    Ok((
+        Model {
+            meta,
+            cu: read(cu)?,
+        },
+        layout,
+    ))
 }
 
 /// Goes on with the CPU after a blocker the auto choice falls back on
@@ -232,7 +245,8 @@ pub fn stage(
         },
         _ => return Ok(Stage::Then(backend, None)),
     };
-    let model = load(cu)?;
+    let (model, layout) = load(cu)?;
+    let traces = Traces { layout, rs };
     // the hook for GPU liveness: a model whose PROPERTIES need the liveness pass never gets
     // here (the generator's eligibility sends it to the CPU), so a GPU liveness pass would
     // lift that blocker for CUDA and run after the safety search below
@@ -249,22 +263,29 @@ pub fn stage(
                 return match why {
                     DirectPtx::Chosen => to_cpu(opts, report, vec![refused]),
                     DirectPtx::Default(fallback) => {
-                        nvrtc_instead(opts, report, &tc, fallback, &model, cache, refused)
+                        nvrtc_instead(opts, report, &tc, fallback, &model, &traces, cache, refused)
                     }
                 };
             }
         },
         CudaBuild::Oxide(_) => unreachable!("cuda-oxide builds return above"),
     };
-    match run(opts, report, &tc, &model, &compiled)? {
+    match run(opts, report, &tc, &model, &traces, &compiled)? {
         Ok(stage) => Ok(stage),
         Err(unloadable) => match &tc.build {
-            CudaBuild::Ptx(DirectPtx::Default(fallback)) => {
-                nvrtc_instead(opts, report, &tc, fallback, &model, cache, unloadable)
-            }
+            CudaBuild::Ptx(DirectPtx::Default(fallback)) => nvrtc_instead(
+                opts, report, &tc, fallback, &model, &traces, cache, unloadable,
+            ),
             _ => to_cpu(opts, report, vec![unloadable]),
         },
     }
+}
+
+/// What a counterexample trace on the GPU decodes with: the layout the generator wrote beside
+/// the model, and the generated Rust model, whose decoders give a pruned state a trace ends in
+struct Traces<'a> {
+    layout: TraceLayout,
+    rs: &'a Path,
 }
 
 /// Kernels in hand: what compiled them, and where they are cached
@@ -282,6 +303,7 @@ fn run(
     report: &mut Draft,
     tc: &GpuToolchain,
     model: &Model,
+    traces: &Traces,
     c: &Compiled,
 ) -> Result<Result<Stage, Blocker>, Stop> {
     report.cache = Some(CacheInfo {
@@ -312,19 +334,21 @@ fn run(
     if let Some(plan) = &opts.simulate {
         return simulate(opts, plan, model, &c.kernels, report).map(Ok);
     }
-    search(opts, report, tc, model, &c.kernels)
+    search(opts, report, tc, model, traces, &c.kernels)
 }
 
 /// The default backend's way past the direct PTX emitter: NVRTC compiles the model, for the
 /// reason `why` (the emitter's refusal, or the driver's of its PTX), and the check searches
 /// with that; without NVRTC, or with its kernels refused too, the check goes to the CPU with
 /// every reason, the missing NVRTC first so the hint to install it leads
+#[allow(clippy::too_many_arguments)]
 fn nvrtc_instead(
     opts: &CheckOptions,
     report: &mut Draft,
     tc: &GpuToolchain,
     fallback: &NvrtcFallback,
     model: &Model,
+    traces: &Traces,
     cache: &Cache,
     why: Blocker,
 ) -> Result<Stage, Stop> {
@@ -355,9 +379,17 @@ fn nvrtc_instead(
             why.reason
         ),
     );
-    match run(opts, report, &tc, model, &compiled)? {
+    match run(opts, report, &tc, model, traces, &compiled)? {
         Ok(stage) => Ok(stage),
         Err(b) => to_cpu(opts, report, vec![why, b]),
+    }
+}
+
+/// The kernels a check needs: the simulation's for `--simulate`, else the search's
+fn program(opts: &CheckOptions) -> Program {
+    match opts.simulate {
+        Some(_) => Program::Simulate,
+        None => Program::Search,
     }
 }
 
@@ -365,8 +397,8 @@ fn nvrtc_instead(
 const PTX_STACK: usize = 256 << 20;
 
 /// The model's kernels written as PTX by warpspec-ptx from the generator's Rust model at
-/// `rs`, cached under `ptx/`, apart from NVRTC's; or the blocker that sends the check to the
-/// CPU
+/// `rs`, the search's or with `--simulate` the simulation's, cached under `ptx/`, apart from
+/// NVRTC's; or the blocker that sends the check to the CPU
 fn compile_ptx(
     opts: &CheckOptions,
     tc: &GpuToolchain,
@@ -393,7 +425,13 @@ fn compile_ptx(
         std::thread::Builder::new()
             .stack_size(PTX_STACK)
             .spawn_scoped(s, || {
-                warpspec_cuda::compile_direct(model, &src, &tc.arch, cache_dir.as_deref())
+                warpspec_cuda::compile_direct_program(
+                    model,
+                    &src,
+                    program(opts),
+                    &tc.arch,
+                    cache_dir.as_deref(),
+                )
             })
             .map(|h| h.join())
     });
@@ -430,14 +468,10 @@ fn compile_nvrtc(
         eprintln!("warpspec: compiling the model for {} with NVRTC", tc.arch);
     }
     let library = format!("{}, {}", nvrtc.path, nvrtc.source.name());
-    let program = match opts.simulate {
-        Some(_) => Program::Simulate,
-        None => Program::Search,
-    };
     let kernels = match warpspec_cuda::compile_program(
         nvrtc,
         model,
-        program,
+        program(opts),
         &tc.arch,
         cache_dir.as_deref(),
     ) {
@@ -464,16 +498,10 @@ fn compile_nvrtc(
             return Ok(Err(b));
         }
         Err(e @ CompileError::WideInteger { bits, limit }) => {
-            // only the search has kernels the direct PTX emitter writes
-            let hint = if opts.simulate.is_some() {
-                "simulate on the CPU (--cpu), or on Linux, whose NVRTC has 128-bit integers"
-            } else {
-                "unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX, which holds 128-bit integers as pairs of 64-bit registers on sm_70 and newer"
-            };
             let b = Blocker::new(
                 Kind::WideInteger { bits, limit },
                 format!("{e} ({library})"),
-                hint,
+                "unset WARPSPEC_CUDA_BACKEND to write the kernels as PTX, which holds 128-bit integers as pairs of 64-bit registers on sm_70 and newer",
             );
             return Ok(Err(b));
         }
@@ -497,13 +525,15 @@ fn compile_nvrtc(
     }))
 }
 
-/// Searches with `kernels`, and hands a violation to the CPU runner for its trace; or the
-/// blocker of a driver that cannot load them, which the caller may answer with other kernels
+/// Searches with `kernels`, and traces a violation on the GPU with their trace kernels,
+/// handing it to the CPU runner only where the GPU cannot trace it; or the blocker of a driver
+/// that cannot load them, which the caller may answer with other kernels
 fn search(
     opts: &CheckOptions,
     report: &mut Draft,
     tc: &GpuToolchain,
     model: &Model,
+    traces: &Traces,
     kernels: &warpspec_cuda::Kernels,
 ) -> Result<Result<Stage, Blocker>, Stop> {
     let search_opts = options(opts, &model.meta)?;
@@ -545,6 +575,7 @@ fn search(
             stderr: format!("Error: {msg}"),
             seconds: 0.0,
             stopped: None,
+            stop: None,
         },
     };
     report.timings.run_s = ran.seconds;
@@ -560,18 +591,60 @@ fn search(
             | Verdict::Deadlock
             | Verdict::Error(EvalError::Invariant(_) | EvalError::EncodingOverflow(_))
     );
-    Ok(Ok(if violation && !opts.no_trace {
+    if !violation || opts.no_trace {
+        return Ok(Ok(Stage::Done(parsed.verdict)));
+    }
+    let mut verdict = parsed.verdict;
+    let to_cpu_trace = |verdict: Verdict| {
         Stage::Then(
             Backend::Cpu,
             Some(Found {
                 gpu: Gpu::Cuda,
                 level: level_failures(&ran.stderr),
-                verdict: parsed.verdict,
+                verdict,
                 replay: None,
             }),
         )
-    } else {
-        Stage::Done(parsed.verdict)
+    };
+    let failure = ran
+        .stop
+        .as_ref()
+        .and_then(|stop| gpu_trace::failure(&model.meta, &verdict, stop));
+    let Some(failure) = failure else {
+        return Ok(Ok(to_cpu_trace(verdict)));
+    };
+    // --tlc-ints tells TLC's integer overflow from the trace of a successor that overflowed,
+    // which only the CPU runner's trace does
+    if failure == Failure::Overflow && opts.generator.ints == crate::generator::Ints::Tlc {
+        return Ok(Ok(to_cpu_trace(verdict)));
+    }
+    let start = std::time::Instant::now();
+    let traced = gpu_trace::ready(&traces.layout).and_then(|layout| {
+        let mut tracer = Tracer::open(kernels, opts.device()).map_err(gpu_trace::kernels)?;
+        let limit = opts.trace_limit.unwrap_or(DEFAULT_LIMIT);
+        gpu_trace::search(&mut tracer, layout, &failure, limit, traces.rs)
+    });
+    report.timings.run_s += start.elapsed().as_secs_f64();
+    Ok(Ok(match traced {
+        Ok(r) => {
+            // the trace is extra: the search's verdict stands with or without it
+            gpu_trace::name_overflow(&mut verdict, &r);
+            report.trace = r.json.get("trace").cloned();
+            report.trace_text = Some(r.text.trim_end().to_string());
+            Stage::Done(verdict)
+        }
+        Err(NoTrace::Final(note)) => {
+            note_to(report, opts, note);
+            Stage::Done(verdict)
+        }
+        Err(NoTrace::Gpu(why)) => {
+            note_to(
+                report,
+                opts,
+                format!("the GPU could not trace the violation ({why}); the CPU runner traces it"),
+            );
+            to_cpu_trace(verdict)
+        }
     }))
 }
 
@@ -614,7 +687,7 @@ fn simulate(
         Err(e) => return sim_off_gpu(opts, report, e),
     };
     let device = format!("{} ({})", sim.device(), kernels.arch());
-    let (walked, ended, seconds, extra) = match gpu_sim::init_failure(&codes) {
+    let (walked, ended, seconds, extra) = match gpu_sim::init_failure(&codes, &model.meta) {
         Some(e) => (
             Walked::default(),
             e,
@@ -751,6 +824,8 @@ struct Ran {
     /// The report of a search that stopped, `{"extra": ...}`, so that `--json`'s `runner`
     /// keeps how far its table and frontiers grew
     stopped: Option<Value>,
+    /// Why the kernels stopped the search, when they did
+    stop: Option<warpspec_cuda::Stop>,
 }
 
 impl Ran {
@@ -773,6 +848,7 @@ impl Ran {
                 stderr: format!("Error: {}", meta.stop_message(&stop)),
                 seconds,
                 stopped: Some(json!({ "extra": extra })),
+                stop: Some(stop),
             };
         }
         let t = s.totals;
@@ -791,6 +867,7 @@ impl Ran {
             stderr: String::new(),
             seconds,
             stopped: None,
+            stop: None,
         }
     }
 }

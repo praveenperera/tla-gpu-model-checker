@@ -255,12 +255,10 @@ pub fn no_gpu_env() -> Option<Blocker> {
 }
 
 /// The compiler `WARPSPEC_CUDA_BACKEND` (`var`) picks, or why the CUDA backend it picks
-/// cannot run the check. A simulation is refused cuda-oxide and direct PTX, which write no
-/// simulation kernels, before any toolchain is looked for, as installing one would not help;
-/// unset, a simulation compiles with NVRTC for the same reason
+/// cannot run the check. A simulation is refused cuda-oxide, which writes no simulation
+/// kernels, before any toolchain is looked for, as installing one would not help
 fn compiler_choice(var: Option<&str>, simulate: bool) -> Result<Compiler, Blocker> {
     let compiler = match var {
-        None | Some("") if simulate => Compiler::Nvrtc,
         None | Some("") => Compiler::Default,
         Some("nvrtc") => Compiler::Nvrtc,
         Some("ptx") => Compiler::Ptx,
@@ -275,7 +273,6 @@ fn compiler_choice(var: Option<&str>, simulate: bool) -> Result<Compiler, Blocke
     };
     match compiler {
         Compiler::Oxide if simulate => return Err(crate::gpu_sim::oxide_blocker()),
-        Compiler::Ptx if simulate => return Err(crate::gpu_sim::ptx_blocker()),
         // cuda-oxide and its toolchain layout are built and tested on Linux only
         Compiler::Oxide if cfg!(windows) => {
             return Err(missing(
@@ -761,15 +758,9 @@ mod tests {
         );
         assert!(b.hint.contains("NVRTC"), "{b}");
         assert!(!b.hint.contains("cargo-oxide"), "{b}");
-        let b = compiler_choice(Some("ptx"), true).expect_err("direct PTX has no simulation");
-        assert_eq!(b.kind, Kind::Mode, "{b}");
-        assert_eq!(
-            b.subject.as_ref().map(|s| s.name.as_str()),
-            Some("WARPSPEC_CUDA_BACKEND")
-        );
-        assert!(b.hint.contains("NVRTC"), "{b}");
-        // unset, a simulation compiles with NVRTC rather than direct PTX
-        assert_eq!(compiler_choice(None, true), Ok(Compiler::Nvrtc));
+        // direct PTX writes the simulation's kernels too, so a simulation needs no NVRTC
+        assert_eq!(compiler_choice(None, true), Ok(Compiler::Default));
+        assert_eq!(compiler_choice(Some("ptx"), true), Ok(Compiler::Ptx));
         assert_eq!(compiler_choice(None, false), Ok(Compiler::Default));
         assert_eq!(compiler_choice(Some(""), false), Ok(Compiler::Default));
         assert_eq!(compiler_choice(Some("nvrtc"), false), Ok(Compiler::Nvrtc));

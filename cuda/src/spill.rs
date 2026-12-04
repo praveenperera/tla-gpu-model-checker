@@ -110,7 +110,13 @@ impl Engine for Cuda<'_> {
             &self.stats,
             None,
         )?;
-        let st = self.stats.download_prefix(5)?;
+        let mut st = self.stats.download_prefix(5)?;
+        if seed {
+            // what Init's pruned states fail, which no kernel sees, with each seed chunk's
+            let [err, key] = crate::search::init_pruned_stats(self.meta);
+            st[3] |= err;
+            st[4] = st[4].max(key);
+        }
         let n_cand = self.cand_len.download_prefix(1)?[0];
         if n_cand > self.cands || st[3] & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
             // the kernels added keys to the level table for candidates they could not keep
