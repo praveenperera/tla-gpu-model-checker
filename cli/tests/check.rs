@@ -298,43 +298,97 @@ fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
-/// The compact set and the spill tier forget which member of an orbit they hold, so a search
-/// over them checks a successor's invariants only once they have dropped the states they hold:
-/// SymWrap's last state is a SYMMETRY copy of Init's that breaks Inv, which TLC never checks.
-/// A new orbit that breaks an invariant still fails (SymAsymBad), and so does one state whose
-/// successors overflow a four-slot level table, on the ones it kept rather than on the full
-/// table (WideViol). The exact search, and the compact and spill searches on the CPU and the
-/// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict
-/// What TLC reports: a pass with (distinct, generated, depth), or a failed invariant
+/// What TLC reports: a pass with (distinct, generated, depth) or a failed invariant, or, for
+/// a control run, a search stopped on a full buffer
 #[derive(Clone, Copy, Debug)]
 enum Verdict {
     Passes((u64, u64, u64)),
     Fails(&'static str),
+    Overflows,
 }
 
+/// One spec of `compact_and_spill_check_invariants_only_on_new_orbits`
+#[derive(Clone, Copy)]
+struct OrbitCase {
+    spec: &'static str,
+    cfg: &'static str,
+    /// Bounds the compact search's buffers, the CPU's and the GPU's
+    tight: bool,
+    /// The verdict of the exact search, and of the compact and spill searches
+    exact: Verdict,
+    compact: Verdict,
+}
+
+/// The flags that keep one state's five successors from fitting the CPU's compact search
+const CPU_TIGHT: &[&str] = &["--slots", "4"];
+/// The same for the GPU's: Metal rounds --slots up to 2^18, so its candidate buffer, which
+/// --frontier sizes under --compact, holds two states
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const GPU_TIGHT: &[&str] = &["--frontier", "2"];
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const GPU_TIGHT: &[&str] = &["--slots", "4"];
+
+/// The compact set and the spill tier forget which member of an orbit they hold, so a search
+/// over them checks a successor's invariants only once they have dropped the states they hold:
+/// SymWrap's last state is a SYMMETRY copy of Init's that breaks Inv, which TLC never checks.
+/// Under SymWrapSpill the compact set has flushed Init's orbit to a file run by then, which
+/// the spill tier reads back. A new orbit that breaks an invariant still fails (SymAsymBad),
+/// and so does one state whose successors overflow the bounded buffers, on the ones it kept
+/// rather than on the full buffer (WideViol), which without the invariant the same flags fill
+/// (WideViolTypeOK). The exact search, and the compact and spill searches on the CPU and the
+/// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict
 #[test]
 fn compact_and_spill_check_invariants_only_on_new_orbits() {
     let dir = target().join("compact-sym-defer");
     let _ = std::fs::remove_dir_all(&dir);
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
-    let cases: [(&str, &[&str], Verdict); 3] = [
-        (
+    let case = |spec, cfg, tight, exact, compact| OrbitCase {
+        spec,
+        cfg,
+        tight,
+        exact,
+        compact,
+    };
+    let cases = [
+        case(
             "cli/tests/specs/SymWrap.tla",
-            &[],
+            "cli/tests/specs/SymWrap.cfg",
+            false,
+            Verdict::Passes((41, 42, 41)),
             Verdict::Passes((41, 42, 41)),
         ),
-        ("cli/tests/specs/SymAsymBad.tla", &[], Verdict::Fails("Inv")),
-        (
-            "cli/tests/specs/WideViol.tla",
-            &["--slots", "4"],
+        case(
+            "cli/tests/specs/SymWrap.tla",
+            "cli/tests/specs/SymWrapSpill.cfg",
+            false,
+            Verdict::Passes((501, 502, 501)),
+            Verdict::Passes((501, 502, 501)),
+        ),
+        case(
+            "cli/tests/specs/SymAsymBad.tla",
+            "cli/tests/specs/SymAsymBad.cfg",
+            false,
+            Verdict::Fails("Inv"),
             Verdict::Fails("Inv"),
         ),
+        case(
+            "cli/tests/specs/WideViol.tla",
+            "cli/tests/specs/WideViol.cfg",
+            true,
+            Verdict::Fails("Inv"),
+            Verdict::Fails("Inv"),
+        ),
+        case(
+            "cli/tests/specs/WideViol.tla",
+            "cli/tests/specs/WideViolTypeOK.cfg",
+            true,
+            Verdict::Passes((6, 31, 2)),
+            Verdict::Overflows,
+        ),
     ];
-    let stores: [&[&str]; 2] = [
-        &["--compact", "64"],
-        &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
-    ];
+    let compact: &[&str] = &["--compact", "64"];
+    let spilled: &[&str] = &["--compact", "64", "--spill", spill, "--spill-ram", "0"];
     let verdict = |what: &str, out: &Output, want: Verdict| {
         let v = json(out);
         match want {
@@ -346,17 +400,40 @@ fn compact_and_spill_check_invariants_only_on_new_orbits() {
                 assert_eq!(out.status.code(), Some(12), "{what}: {v}");
                 assert_eq!(v["violation"]["property"], inv, "{what}: {v}");
             }
+            Verdict::Overflows => {
+                assert_eq!(v["result"], "stopped", "{what}: {v}");
+                assert_eq!(v["error"]["kind"], "capacity", "{what}: {v}");
+            }
         }
         v
     };
+    // SymWrapSpill's wrapped state is dropped by a read of the file run that holds Init's
+    // orbit, not by the hot tier
+    let read_back = |what: &str, c: &OrbitCase, v: &Value| {
+        if c.cfg.ends_with("SymWrapSpill.cfg") {
+            let s = &v["runner"]["extra"]["spill"];
+            assert!(
+                s["file_runs"].as_u64().expect("file runs") > 0,
+                "{what}: {v}"
+            );
+            assert!(
+                s["found_in_runs"].as_u64().expect("found in runs") > 0,
+                "{what}: {v}"
+            );
+        }
+    };
 
-    for (spec, slots, want) in cases {
-        let out = run(&["check", spec, "--cpu", "--json"]);
-        verdict(&format!("{spec} exact"), &out, want);
-        let mut args = vec!["check", spec, "--cpu", "--json"];
-        args.extend(slots);
-        args.extend(stores[1]);
-        verdict(&format!("{spec} {args:?}"), &run(&args), want);
+    for c in &cases {
+        let out = run(&["check", c.spec, c.cfg, "--cpu", "--json"]);
+        verdict(&format!("{} exact", c.cfg), &out, c.exact);
+        let mut args = vec!["check", c.spec, c.cfg, "--cpu", "--json"];
+        if c.tight {
+            args.extend(CPU_TIGHT);
+        }
+        args.extend(spilled);
+        let what = format!("{args:?}");
+        let v = verdict(&what, &run(&args), c.compact);
+        read_back(&what, c, &v);
     }
 
     // the GPU backends this machine runs: Metal, or CUDA's direct PTX and NVRTC
@@ -371,10 +448,12 @@ fn compact_and_spill_check_invariants_only_on_new_orbits() {
         }
     };
     for backend in backends {
-        for (spec, slots, want) in cases {
-            for store in stores {
-                let mut args = vec!["check", spec, "--gpu", "--no-trace", "--json"];
-                args.extend(slots);
+        for c in &cases {
+            for store in [compact, spilled] {
+                let mut args = vec!["check", c.spec, c.cfg, "--gpu", "--no-trace", "--json"];
+                if c.tight {
+                    args.extend(GPU_TIGHT);
+                }
                 args.extend(store);
                 let mut cmd = warpspec(&args);
                 if let Some(b) = backend {
@@ -386,7 +465,11 @@ fn compact_and_spill_check_invariants_only_on_new_orbits() {
                     eprintln!("skipped: no GPU runs the search here: {v}");
                     return;
                 }
-                let v = verdict(&format!("{backend:?} {args:?}"), &out, want);
+                let what = format!("{backend:?} {args:?}");
+                let v = verdict(&what, &out, c.compact);
+                if store == spilled {
+                    read_back(&what, c, &v);
+                }
                 #[cfg(all(target_os = "macos", feature = "metal"))]
                 assert_eq!(v["backend"], "metal", "{v}");
                 #[cfg(not(all(target_os = "macos", feature = "metal")))]

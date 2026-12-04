@@ -1032,6 +1032,10 @@ struct Search<'e, E: Engine> {
     levels: Option<Vec<Value>>,
     /// Folded into the seed level's faults, so they count even when Init keeps no state
     init_faults: Faults,
+    /// The write that failed while a level whose errors already stop the run kept its new
+    /// states in the visited set, after which the level can no longer tell a new state from
+    /// a copy, so it reports the failures it found before
+    blind: Option<eyre::Report>,
 }
 
 /// Runs the search on `eng`, spilling through `cfg` when given; without it every run and
@@ -1071,6 +1075,7 @@ pub(crate) fn search<E: Engine>(
         full: None,
         levels: levels.then(Vec::new),
         init_faults: shape.init_faults,
+        blind: None,
         eng,
     };
 
@@ -1139,6 +1144,11 @@ impl<E: Engine> Search<'_, E> {
         // anything more is written, so a failing write cannot take the place of the violation
         // or the limit that ends the search
         self.drain(&mut misses, &mut next, &mut acc)?;
+        if let Some(e) = self.blind.take() {
+            eprintln!(
+                "warning: a spill write failed once the level had already failed ({e:#}), so the level's later states went unchecked and TLC may report another of its failures"
+            );
+        }
         acc.expand.stop()?;
         if let Some(l) = self.full.take() {
             return Err(Halt::Fail(l.into()));
@@ -1160,7 +1170,8 @@ impl<E: Engine> Search<'_, E> {
     /// Expands one chunk in spans of `span` states, running a span again in halves when the
     /// engine overflows; the span stays small while the model's branching needs it, as each
     /// overflow costs a wasted expansion. A batch of misses drains into `next` once it is full,
-    /// after any span, so a chunk's misses never gather past one batch and one span
+    /// after any span, a state that overflowed whole included, so a chunk's misses never gather
+    /// past one batch and one span
     fn expand(
         &mut self,
         words: &[u64],
@@ -1179,10 +1190,7 @@ impl<E: Engine> Search<'_, E> {
                 Expanded::Done(c) => {
                     acc.add(c);
                     a = b;
-                    if out.fps.len() >= self.batch {
-                        self.drain(out, next, acc)?;
-                    }
-
+                    self.spanned(out, next, acc)?;
                     self.streak += 1;
                     if self.streak >= GROW_AFTER && self.span < self.chunk {
                         self.span = (self.span * 2).min(self.chunk);
@@ -1195,6 +1203,7 @@ impl<E: Engine> Search<'_, E> {
                     acc.expand.add(f);
                     self.full.get_or_insert(Limit::Span(full));
                     a = b;
+                    self.spanned(out, next, acc)?;
                 }
                 Expanded::Overflow(..) => {
                     self.store.stats.reruns += 1;
@@ -1207,13 +1216,29 @@ impl<E: Engine> Search<'_, E> {
         Ok(())
     }
 
+    /// Drains the batch of misses `out` once a span has run and the batch is full, so a
+    /// chunk's misses never gather past one batch and one span
+    fn spanned(&mut self, out: &mut Misses, next: &mut Frontier, acc: &mut Counts) -> Result<()> {
+        if out.fps.len() >= self.batch {
+            self.drain(out, next, acc)?;
+        }
+        Ok(())
+    }
+
     /// Drops the misses some run or an earlier miss of the batch holds, counts the invariants
     /// the rest fail in `acc`, and appends them to `next` in the order they were found and adds
     /// them to the hot tier, unless the level's errors so far end the run, when they go to the
-    /// hot tier alone
+    /// hot tier alone. Once such a write failed, the misses are dropped unchecked
     fn drain(&mut self, m: &mut Misses, next: &mut Frontier, acc: &mut Counts) -> Result<()> {
         let n = m.fps.len();
         if n == 0 {
+            return Ok(());
+        }
+        if self.blind.is_some() {
+            // the visited set lacks states the level already found, so a miss may be a copy of
+            // one, under a SYMMETRY a different state that fails another invariant
+            m.words.clear();
+            m.fps.clear();
             return Ok(());
         }
 
@@ -1256,8 +1281,10 @@ impl<E: Engine> Search<'_, E> {
             // the level ends the run, so no next level needs them, but the visited set does: a
             // later copy of one, under a SYMMETRY maybe a different state that fails another
             // invariant, must be dropped as TLC drops it. A failed insert leaves the failure
-            // already found as the run's
-            let _ = self.insert(&fps);
+            // already found as the run's, and no later miss is checked
+            if let Err(e) = self.insert(&fps) {
+                self.blind = Some(e);
+            }
             return Ok(());
         }
         next.push(&mut self.store, &words)?;
@@ -1432,6 +1459,162 @@ mod tests {
 
         assert_eq!(back, words);
         assert_eq!(st.used, 0);
+    }
+
+    /// An engine of one-word states. A state `s` below `WIDE` has no successor; any other
+    /// state's successors are `per` misses, `s << 32 | i`, that overflow any span of more than
+    /// that state, and its one-state span overflows too, once `per` passes `kept`. A miss
+    /// fails the invariant its state's low 8 bits name, when nonzero
+    struct Mock {
+        per: u64,
+        kept: u64,
+        /// Inserts fail once `check_new` found a fault
+        failing_writes: bool,
+        /// The states each `check_new` call took
+        checked: Vec<usize>,
+        failed: bool,
+    }
+
+    const WIDE: u64 = 1 << 8;
+
+    impl Mock {
+        fn new(per: u64, kept: u64, failing_writes: bool) -> Self {
+            Self {
+                per,
+                kept,
+                failing_writes,
+                checked: Vec::new(),
+                failed: false,
+            }
+        }
+    }
+
+    impl Engine for Mock {
+        fn words(&self) -> usize {
+            1
+        }
+
+        fn chunk(&self) -> usize {
+            256
+        }
+
+        fn geo(&self) -> cset::Geo {
+            cset::Geo::new(1 << 24)
+        }
+
+        fn expand(&mut self, words: &[u64], _seed: bool, out: &mut Misses) -> Result<Expanded> {
+            let wide = words.iter().any(|&s| s >= WIDE);
+            if wide && (words.len() > 1 || self.per > self.kept) {
+                if words.len() == 1 {
+                    for i in 0..self.kept {
+                        out.words.push(words[0] << 32 | i);
+                        out.fps.push(words[0] << 32 | i);
+                    }
+                }
+                return Ok(Expanded::Overflow(Faults::default(), Full::Candidates));
+            }
+            for &s in words.iter().filter(|&&s| s >= WIDE) {
+                for i in 0..self.per {
+                    out.words.push(s << 32 | i);
+                    out.fps.push(s << 32 | i);
+                }
+            }
+            Ok(Expanded::Done(Counts {
+                gen_all: words.len() as u64 * self.per,
+                gen_in: words.len() as u64 * self.per,
+                expand: Faults::default(),
+            }))
+        }
+
+        fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
+            self.checked.push(words.len());
+            let mut f = Faults::default();
+            for &w in words {
+                let code = ((w >> 32) & 0xff) as u32;
+                if code != 0 {
+                    f.add(Faults {
+                        err: ERR_INVARIANT,
+                        inv: code,
+                    });
+                }
+            }
+            self.failed |= f.err != 0;
+            Ok(f)
+        }
+
+        fn end_level(&mut self) -> Result<()> {
+            Ok(())
+        }
+
+        fn insert(&mut self, _fps: &[u64]) -> Result<u64> {
+            if self.failing_writes && self.failed {
+                bail!("disk full");
+            }
+            Ok(0)
+        }
+
+        fn flush_hot(
+            &mut self,
+            _piece: u64,
+            _f: &mut dyn FnMut(Vec<u64>) -> Result<()>,
+        ) -> Result<()> {
+            Ok(())
+        }
+    }
+
+    fn shape(init: &[u64]) -> Shape<'_> {
+        Shape {
+            init,
+            init_generated: init.len() as u64,
+            init_faults: Faults::default(),
+        }
+    }
+
+    /// Every one-state span that overflows appends the successors it kept, and the batch they
+    /// make drains as a finished span's does, so no check takes more than a batch and a span
+    #[test]
+    fn repeated_overflows_drain_in_batches() {
+        let cfg = Config {
+            dir: dir("overflow-batches"),
+            ram: 0,
+        };
+        // 129 states that each overflow alone and keep 1,024 misses, against a batch of 2^16
+        let init: Vec<u64> = (0..129).map(|i| WIDE + (i << 8)).collect();
+        let mut eng = Mock::new(4096, 1024, false);
+        let err = search(&mut eng, &shape(&init), Some(&cfg), 2, false)
+            .err()
+            .expect("a full candidate buffer stops the search");
+        assert_eq!(
+            err.downcast_ref::<Limit>(),
+            Some(&Limit::Span(Full::Candidates))
+        );
+        assert_eq!(eng.checked.iter().sum::<usize>(), 129 * 1024);
+        let most = eng.checked.iter().copied().max().unwrap();
+        assert!(
+            most <= MIN_BATCH + 1024,
+            "a check took {most} misses: {:?}",
+            eng.checked
+        );
+    }
+
+    /// Once the write of a failing level's misses fails, the level checks no later miss, so
+    /// the failure it found first stays the run's rather than one a copy of a lost state fails
+    #[test]
+    fn a_failed_write_keeps_the_failure_found_first() {
+        let cfg = Config {
+            dir: dir("blind"),
+            ram: 0,
+        };
+        // the first state's misses fail invariant 5 and fill a batch; the second's would fail
+        // invariant 2, which outranks it
+        let init = [WIDE | 5, WIDE | 2];
+        let mut eng = Mock::new(MIN_BATCH as u64, MIN_BATCH as u64, true);
+        let searched = search(&mut eng, &shape(&init), Some(&cfg), 2, false).expect("search");
+        let Searched::Stopped(stop) = searched else {
+            panic!("the search should stop on the invariant");
+        };
+        assert_eq!((stop.err, stop.inv), (ERR_INVARIANT, 5));
+        assert_eq!(eng.checked, [MIN_BATCH]);
     }
 
     #[test]

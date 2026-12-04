@@ -154,9 +154,9 @@ struct DevSink {
 
     void emit(thread const State& s) {
         gen_in += 1;
-        // a full table already stopped the level, and near full each probe walks the whole
-        // window
-        if ((err & ERR_TABLE_FULL) != 0) {
+        // a full table or frontier already stopped the level, and near full each probe walks
+        // the whole window
+        if ((err & (ERR_TABLE_FULL | ERR_FRONTIER_FULL)) != 0) {
             return;
         }
         uint r = ws_insert(table, k, fingerprint(s), stats + ST_ERR);
@@ -298,10 +298,11 @@ kernel void ws_expand(
 {
     DevSink sink = ws_sink(table, next, next_len, stats, a);
     // once the table or the frontier filled, the level's counts are dropped and it runs
-    // again or the search stops, so the rest of its states need not be expanded
-    uint full = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed)
+    // again or the search stops, so the sink skips the rest of its probes; the successors
+    // still run, since a deadlock or a pruned check found here outranks the full table
+    sink.err = atomic_load_explicit(stats + ST_ERR, memory_order_relaxed)
         & (ERR_TABLE_FULL | ERR_FRONTIER_FULL);
-    if (tid < ctl[CTL_N] && full == 0) {
+    if (tid < ctl[CTL_N]) {
         State s = ws_load(cur + ulong(tid) * WS_W);
         if (successors(s, sink) == 0 && a.deadlock != 0) {
             sink.err |= ERR_DEADLOCK;
