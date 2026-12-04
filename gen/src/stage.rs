@@ -8473,6 +8473,13 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// Whether `e` is an action, TLC's level 2: it reads a primed variable and has no
+    /// temporal operator or ENABLED, which would make it a temporal formula or a state
+    /// predicate
+    pub fn is_action_level(&self, e: &'a Ast, env: &Env<'a>) -> bool {
+        !self.is_primeless(e, env) && !self.reaches(e, env, &|a| matches!(a, Ast::Temporal(..)))
+    }
+
     /// Whether `e` has no `\/`, quantifier or `=>`, so TLC's successor walk evaluates it as
     /// it evaluates a Boolean, walking no branch evaluation would skip; unknown names count
     /// as forkless

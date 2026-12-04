@@ -177,6 +177,13 @@ impl Index {
         Ok(())
     }
 
+    /// Whether a run holds `fp`, reading the one block of each run that may
+    pub fn in_runs(&self, fp: u64) -> Result<bool> {
+        let mut found = FpMap::default();
+        self.resolve(&[fp], &mut found)?;
+        Ok(!found.is_empty())
+    }
+
     /// Adds to `out` the id of each of `fps`, sorted and without repeats, that a run holds
     pub fn resolve(&self, fps: &[u64], out: &mut FpMap) -> Result<()> {
         let mut buf = Vec::new();

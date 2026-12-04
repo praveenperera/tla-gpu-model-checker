@@ -1598,6 +1598,33 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         // disjunct after the failing one never prints
         case("LiveFirst", "LiveFirst", 12, None, None),
         case("AliasLevel", "AliasLevel", 12, None, None),
+        case("AliasLevel", "AliasLevelNext", 12, None, None),
+        // the ACTION_CONSTRAINT reads the step's source level, so x = 2 is admitted from
+        // x = 0 and its step to x = 4 fails the invariant
+        case("CdotConstraint", "CdotConstraint", 12, None, None),
+        // [][A \cdot B]_x is tested on the step to the pruned state, which it holds on and
+        // [][A]_x does not
+        case("CdotPruned", "CdotPruned", 0, Some((1, 3, 1)), None),
+        case("CdotPruned", "CdotPrunedBad", 13, None, None),
+        // TLC_CANT_HANDLE_CONJUNCT, an action outside [][Next]_v
+        case(
+            "SpecAction",
+            "SpecAction",
+            151,
+            None,
+            Some("TLC cannot handle this conjunct of the spec"),
+        ),
+        // the cycle back to x = 0 meets a state that is not new, whose invariants hold only at
+        // level 1
+        case(
+            "LiveRuntimeReturn",
+            "LiveRuntimeReturn",
+            0,
+            Some((101, 102, 101)),
+            None,
+        ),
+        // the first initial state fails, and the invariant never prints the second
+        case("LiveRuntimeInit", "LiveRuntimeInit", 12, None, None),
         // TLC keeps no state the CONSTRAINT rejects, and finds no behavior failing either
         // PROPERTY in what it keeps
         case("LevelLive", "LevelLive", 0, Some((3, 4, 3)), None),
@@ -1648,6 +1675,28 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                     }
                     if c.cfg == "LiveFirst" && v["prints"] != serde_json::json!([]) {
                         why.push(format!("prints {}, TLC none", v["prints"]));
+                    }
+                    if c.cfg == "LiveRuntimeInit" && v["prints"] != serde_json::json!(["0"]) {
+                        why.push(format!("prints {}, TLC 0", v["prints"]));
+                    }
+                    if c.cfg == "AliasLevelNext" {
+                        // the primed level and x' are the next state's, and the last state's
+                        // next is itself
+                        let vars = |k: &str| -> Vec<Value> {
+                            v["trace"]
+                                .as_array()
+                                .map(|t| t.iter().map(|s| s["vars"][k].clone()).collect())
+                                .unwrap_or_default()
+                        };
+                        if vars("after") != [2, 3, 4, 4].map(Value::from)
+                            || vars("nextX") != [1, 2, 3, 3].map(Value::from)
+                        {
+                            why.push(format!(
+                                "ALIAS after {:?} nextX {:?}, TLC 2,3,4,4 and 1,2,3,3",
+                                vars("after"),
+                                vars("nextX")
+                            ));
+                        }
                     }
                     if c.cfg == "AliasLevel" {
                         // TLC prints each state's level, 1 to 4, through the ALIAS

@@ -3635,11 +3635,13 @@ fn compile_staged(
             writes.clear();
         } else {
             // an ACTION_CONSTRAINT prunes the transition as a CONSTRAINT prunes the state; its
-            // unprimed variables are the source state's, even after a composition
+            // unprimed variables and TLCGet("level") are the source state's, even after a
+            // composition
             if b.over.take().is_some() {
                 b.src = Some("s");
                 b.memo.clear();
             }
+            b.step_levels = stage::StepLevels::default();
             builds = true;
             if !rt_checks {
                 constraint = stage_constraint(&g, &mut b, &residual)
@@ -4028,7 +4030,7 @@ fn compile_staged(
                 states: std::rc::Rc::from([state]),
                 span: 0..1,
             }));
-            let tried = a.eval(&g, &s, &s);
+            let tried = a.eval(&g, &s, &s, alias::StepLevel { cur: 1, next: 1 });
             g.builtins.set_trace(None);
             tried.map_err(e)?;
         }
@@ -4273,11 +4275,14 @@ fn stage_pruned<'a>(
     let mut seen: std::collections::HashSet<String> = cx.stmts.iter().cloned().collect();
     let mut actions = Vec::new();
     for (n, k) in &live.actions {
+        // the assignments hold the pruned successor, so `A \\cdot B` is tested on the step
+        // as the unpruned check does, not walked into new successors
         let base = Cx {
             src: b.src,
             assigns: b.assigns.clone(),
             no_family: true,
             live: true,
+            step: true,
             ..Default::default()
         };
         let a = liveness::implied_step(g, &live.step[*k], base, &mut cx, &mut seen).map_err(
@@ -4821,7 +4826,13 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             span: first..cur + 1,
         }));
         // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs
-        let out = a.step(&g, &map(cur)?, &map(next)?, &states[cur]);
+        // a state's level is its place in its behavior, from the first state of its trace
+        let level = |i: usize| i.saturating_sub(first) as i64 + 1;
+        let levels = alias::StepLevel {
+            cur: level(cur),
+            next: level(next),
+        };
+        let out = a.step(&g, &map(cur)?, &map(next)?, levels, &states[cur]);
         steps.push(out);
     }
     std::fs::write(

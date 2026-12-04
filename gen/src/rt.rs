@@ -331,6 +331,15 @@ impl<'a> Gen<'a> {
     /// `None` to leave the call to the rest of the evaluator
     pub fn runtime_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> Option<R<V>> {
         if cx.when == When::Other {
+            // a state whose level is known, as a trace's state an ALIAS reads, reads it, and
+            // under a prime the level of the state it steps to
+            if let (Some(l), ("TLCGet", [k])) = (cx.level, (n, args))
+                && let Ok(Some(Key::Level)) = self.tlc_key(cx, env, k)
+            {
+                self.volatile();
+                let past = if cx.primed { cx.step_levels.next } else { 0 };
+                return Some(Ok(V::C(CV::Int(l + past))));
+            }
             return None;
         }
         match (n, args) {

@@ -1632,6 +1632,18 @@ impl<'a> Gen<'a> {
         let walk = |a: &'a Ast, env: &Env<'a>, parts: &mut SpecParts<'a>| {
             self.spec_walk(a, env, parts, depth + 1)
         };
+        // TLC conjoins a state predicate into Init and refuses an action outside [][Next]_v
+        // (SpecProcessor's TLC_CANT_HANDLE_CONJUNCT), rather than check it as Init
+        let init = |a: &'a Ast, env: &Env<'a>, parts: &mut SpecParts<'a>| {
+            if self.is_action_level(a, env) {
+                return Err(Config(
+                    "TLC cannot handle this conjunct of the spec:\nan action outside [][Next]_vars"
+                        .into(),
+                ));
+            }
+            parts.init.push((a, env.clone()));
+            Ok(())
+        };
         match a {
             Ast::And(xs) => xs.iter().try_for_each(|x| walk(x, env, parts)),
             Ast::Let(defs, body) => walk(body, &self.bind_let(env, defs), parts),
@@ -1668,10 +1680,7 @@ impl<'a> Gen<'a> {
                 Some(Bind::Val(V::C(CV::Bool(false)))) => Err(Config(format!(
                     "The spec is trivially false because {n} is false."
                 ))),
-                Some(_) => {
-                    parts.init.push((a, env.clone()));
-                    Ok(())
-                }
+                Some(_) => init(a, env, parts),
                 None if self.is_var(n) => Err(Config(format!(
                     "The operator {n}, which is a variable, cannot be used as a spec"
                 ))),
@@ -1680,25 +1689,16 @@ impl<'a> Gen<'a> {
                         walk(&d.body, &None, parts)
                     }
                     // anything else is a state predicate, which TLC conjoins into Init
-                    _ => {
-                        parts.init.push((a, env.clone()));
-                        Ok(())
-                    }
+                    _ => init(a, env, parts),
                 },
             },
             Ast::Apply(n, args) => match self.user_call(env, n, args) {
                 Ok(Some((body, e2))) if self.spec_temporal(body, &e2, depth) => {
                     walk(body, &e2, parts)
                 }
-                _ => {
-                    parts.init.push((a, env.clone()));
-                    Ok(())
-                }
+                _ => init(a, env, parts),
             },
-            _ => {
-                parts.init.push((a, env.clone()));
-                Ok(())
-            }
+            _ => init(a, env, parts),
         }
     }
 

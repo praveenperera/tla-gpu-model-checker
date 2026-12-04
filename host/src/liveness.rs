@@ -91,11 +91,13 @@ struct Expansion<St> {
     atom_err: u32,
     /// The new successors whose invariants an ordered search checked as it met them
     checked: FpSet,
+    /// The first error reading the spilled runs, which ends the search
+    io: Option<color_eyre::eyre::Report>,
 }
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, checked: FpSet::default() }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, checked: FpSet::default(), io: None }
     }
 
     fn bytes(&self) -> usize {
@@ -226,8 +228,9 @@ impl<P: Spec> EdgeSink<'_, P> {
         let at = self.out.ebits.len();
         self.out.ebits.resize(at + self.ew, 0);
         // TLC checks a new successor's invariants as it generates it, before the `[][A]_v`
-        // conjuncts on the step to it, and stops at the first that fails (Worker.addElement)
-        if real && self.ordered && fresh && self.out.checked.insert(fp) {
+        // conjuncts on the step to it, and stops at the first that fails (Worker.addElement).
+        // A state the map lacks may be one a run holds, which is not new
+        if real && self.ordered && fresh && self.unspilled(fp) && self.out.checked.insert(fp) {
             let c = P::invariants_hold(t);
             if c != 0 {
                 self.out.inv = first_failure(self.out.inv, c);
@@ -255,6 +258,23 @@ impl<P: Spec> EdgeSink<'_, P> {
             self.out.action = fail.map(|f| (f, self.cur_id, StepTo::Kept(*t)));
             if self.out.action.is_some() {
                 self.fail(0);
+            }
+        }
+    }
+
+    /// Whether no spilled run holds `fp`; an error reading them halts the search
+    fn unspilled(&mut self, fp: u64) -> bool {
+        if !self.known.has_runs() {
+            return true;
+        }
+        match self.known.in_runs(fp) {
+            Ok(held) => !held,
+            Err(e) => {
+                if self.out.io.is_none() {
+                    self.out.io = Some(e);
+                }
+                crate::rt::halt();
+                false
             }
         }
     }
@@ -752,7 +772,7 @@ fn explore<P: Spec>(
     }
     let safety = checks != Checks::Temporal;
     let ordered = safety && P::meta().runtime.is_some();
-    let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, sw)?;
+    let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, ordered, sw)?;
     // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
     // initial states CONSTRAINT prunes too
     if safety {
@@ -836,7 +856,7 @@ fn explore<P: Spec>(
         while a < hi {
             // a spilled level goes a chunk at a time, of about a fifth of the budget
             let b = if mem.spilling() { (a + (budget / 5 / per_state.max(64)).max(16)).min(hi) } else { hi };
-            let parts = {
+            let mut parts = {
                 let words = g.states.range(a * P::W, b * P::W)?;
                 let known = &index;
                 par_range(
@@ -877,6 +897,11 @@ fn explore<P: Spec>(
                 start_spilling(&mut g, &mut index, mem)?;
             }
 
+            for (_, p) in &mut parts {
+                if let Some(e) = p.io.take() {
+                    return Err(e);
+                }
+            }
             for (_, p) in &parts {
                 err |= p.err;
                 pruned = first_failure(pruned, p.inv);
@@ -951,7 +976,7 @@ fn explore<P: Spec>(
             }
 
             // an ordered search checked the new states' invariants as it met them
-            let (e, i, x) = admit::<P>(&mut g, from, threads, safety && !ordered, sw)?;
+            let (e, i, x) = admit::<P>(&mut g, from, threads, safety && !ordered, false, sw)?;
             ierr |= e;
             iinv = first_failure(iinv, i);
             if iaerr == 0 {
@@ -1120,24 +1145,30 @@ fn explore<P: Spec>(
 /// atoms; returns the error bits and the first failed invariant's code, as the safety driver's
 /// sink would, and the first state atom whose evaluation failed (1-based), which the caller
 /// reports in TLC's order
-fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, sw: usize) -> Result<(u64, u32, u32)> {
+/// Checks the invariants of the states from `from` on and evaluates their state atoms. An
+/// `ordered` search checks them one at a time in id order and halts at the first failure,
+/// as TLC stops at the first initial state that fails, evaluating none after it
+fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordered: bool, sw: usize) -> Result<(u64, u32, u32)> {
     let n = g.states();
     let parts = {
         let words = g.states.range(from * P::W, n * P::W)?;
         par_range(
             0,
             n - from,
-            threads,
+            if ordered { 1 } else { threads },
             || (Vec::<u64>::new(), 0u64, 0u32, 0u32),
             |(bits, err, inv, aerr), i| {
                 let s = P::load(&words[i * P::W..(i + 1) * P::W]);
                 // a search for the temporal checks alone evaluates no invariant, and no atom only
                 // an initial-state conjunct reads, which could fail on a state the search by
                 // orbits never kept
-                let c = if safety { P::invariants_hold(&s) } else { 0 };
+                let c = if safety && !(ordered && crate::rt::halted()) { P::invariants_hold(&s) } else { 0 };
                 if c != 0 {
                     *err |= ERR_INVARIANT;
                     *inv = first_failure(*inv, c);
+                    if ordered {
+                        crate::rt::halt();
+                    }
                 }
 
                 let at = bits.len();
