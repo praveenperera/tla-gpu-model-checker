@@ -94,6 +94,9 @@ Options:
                       what -postcondition would
 
 warpspec's own options, which TLC does not have:
+  --no-io             refuse host I/O operators (IOUtils environment/process/file ops,
+                      Json/CSV/CBOR file ops), matching plain tla2tools.jar without
+                      CommunityModules host side effects
   --sound-symmetry-liveness
                       under the cfg's SYMMETRY, check temporal PROPERTIES over every state, as
                       `warpspec check` does, instead of over the symmetry-reduced graph as TLC
@@ -236,6 +239,8 @@ pub struct Invocation {
     /// Directories searched after the spec's own, which `warpspec java` takes from the
     /// command line TLC would read them from (`-DTLA-Library`, the classpath)
     pub libs: Vec<PathBuf>,
+    /// `--no-io`, warpspec's own: refuse host I/O operators from CommunityModules
+    pub no_io: bool,
     /// `--sound-symmetry-liveness`, warpspec's own: check temporal PROPERTIES under a SYMMETRY
     /// over every state rather than over the orbits as TLC does
     pub sound_symmetry_liveness: bool,
@@ -315,6 +320,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
+        no_io: false,
         sound_symmetry_liveness: false,
     };
     let (mut simulate, mut traces, mut depth, mut seed) = (false, None, None, None);
@@ -372,6 +378,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-tool" => inv.tool = true,
             "-nowarning" => inv.no_warning = true,
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
+            "--no-io" => inv.no_io = true,
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
             "-difftrace" => inv.trace_output.diff = true,
             "-coverage" => {
@@ -689,6 +696,7 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
+                no_io: self.no_io,
                 ..GenFlags::default()
             },
             dfid: self.dfid,

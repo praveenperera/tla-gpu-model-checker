@@ -44,6 +44,11 @@ pub struct Config {
     pub models: BTreeSet<String>,
     /// Whether this run may write files and start processes
     pub effects: Effects,
+    /// Refuse host I/O operators (`--no-io`): `IOUtils` environment/process/file operators,
+    /// `Json` file operators, `CSV` file operators, and `CBOR` file operators. Matches plain
+    /// `tla2tools.jar` (without CommunityModules host I/O) while keeping pure CommunityModules
+    /// operators and `TLC!Print`/`PrintT` enabled
+    pub no_io: bool,
 }
 
 /// Whether a generator run may change what lies outside the spec
@@ -67,8 +72,36 @@ impl Default for Config {
             env: Vec::new(),
             models: BTreeSet::new(),
             effects: Effects::Perform,
+            no_io: false,
         }
     }
+}
+
+/// Whether `op` (`Module!Op`) performs host I/O (reading the process environment, starting
+/// host processes, or reading/writing files on disk) and is disabled by `--no-io`
+pub fn is_host_io_op(op: &str) -> bool {
+    matches!(
+        op,
+        "IOUtils!IOEnv"
+            | "IOUtils!IOExec"
+            | "IOUtils!IOEnvExec"
+            | "IOUtils!IOExecTemplate"
+            | "IOUtils!IOEnvExecTemplate"
+            | "IOUtils!Serialize"
+            | "IOUtils!Deserialize"
+            | "IOUtils!IOSerialize"
+            | "IOUtils!IODeserialize"
+            | "Json!JsonSerialize"
+            | "Json!ndJsonSerialize"
+            | "Json!JsonDeserialize"
+            | "Json!ndJsonDeserialize"
+            | "CSV!CSVWrite"
+            | "CSV!CSVWriteRecord"
+            | "CSV!CSVRead"
+            | "CSV!CSVRecords"
+            | "CBOR!CBORSerialize"
+            | "CBOR!CBORDeserialize"
+    )
 }
 
 /// What kind of evaluation a frame is, which decides what `TLCGet` reads there
@@ -1170,6 +1203,9 @@ impl Builtins {
     /// rather than as the tuples or records they equal; `None` when the generator does not
     /// compute it
     pub fn java(&self, op: &str, args: &[CV], fcns: &[bool]) -> Option<R<CV>> {
+        if self.config.no_io && is_host_io_op(op) {
+            return Some(Err(format!("{op} is disabled by --no-io")));
+        }
         self.java_op(op, args, fcns)
             .map(|r| r.map_err(|m| self.fail(m)))
     }
@@ -1196,7 +1232,7 @@ impl Builtins {
                     format!("SetToSeq of {s}, whose members' TLC order the generator does not know")
                 })
             }),
-            ("IOUtils!IOEnv", []) => Ok(self.env()),
+            ("IOUtils!IOEnv", []) => self.env(),
             ("IOUtils!atoi", [CV::Str(s)]) => s
                 .parse::<i32>()
                 .map(|i| CV::Int(i as i64))
@@ -1268,9 +1304,13 @@ impl Builtins {
         })
     }
 
-    fn env(&self) -> CV {
+    fn env(&self) -> R<CV> {
+        if self.config.no_io {
+            return Err("IOUtils!IOEnv is disabled by --no-io".into());
+        }
         self.effect("reads the environment (IOEnv)".into());
-        self.env
+        Ok(self
+            .env
             .borrow_mut()
             .get_or_insert_with(|| {
                 let mut vars: BTreeMap<String, String> = std::env::vars_os()
@@ -1289,7 +1329,7 @@ impl Builtins {
                 }
                 CV::rec(vars.into_iter().map(|(k, v)| (k, CV::Str(v))).collect())
             })
-            .clone()
+            .clone())
     }
 
     /// What the Java gives for an argument TLC holds as a function where it takes only a
@@ -1470,6 +1510,9 @@ impl Builtins {
     /// Records a file write, which the generator performs once the model is generated:
     /// `compile` may run several times, and a write must happen once
     fn write_file(&self, path: &str, data: &[u8], append: bool, mkdir: bool, op: &str) -> R<()> {
+        if self.config.no_io {
+            return Err(format!("{op} is disabled by --no-io"));
+        }
         self.writes_here(op)?;
         let p = self.path(path, op)?;
         // CSVWrite opens the file where it is, which fails without its directory
@@ -1556,6 +1599,9 @@ impl Builtins {
 
     /// The bytes of a file, as the writes recorded so far leave it
     fn read_bytes(&self, path: &str, op: &str) -> R<Vec<u8>> {
+        if self.config.no_io {
+            return Err(format!("{op} is disabled by --no-io"));
+        }
         let p = self.path(path, op)?;
         self.effect(format!("reads {}", p.display()));
         match self.view(&p) {
@@ -1927,6 +1973,9 @@ impl Builtins {
     /// Performs the file writes recorded so far that no process run has performed, as TLC
     /// has written them before it starts the next process
     fn flush_writes(&self) -> R<()> {
+        if self.config.no_io {
+            return Err("file writes are disabled by --no-io".into());
+        }
         if self.config.effects == Effects::Withhold {
             return Err("a file write before a process, which --no-effects forbids".into());
         }
@@ -1942,6 +1991,9 @@ impl Builtins {
     }
 
     fn run_process(&self, op: &str, argv: &[String], vars: &[(String, String)]) -> R<Ran> {
+        if self.config.no_io {
+            return Err(format!("{op} is disabled by --no-io"));
+        }
         let mut c = std::process::Command::new(&argv[0]);
         c.args(&argv[1..])
             .current_dir(&self.config.io_dir)
@@ -3612,5 +3664,75 @@ mod tests {
                 .len(),
             2
         );
+    }
+
+    #[test]
+    fn no_io_refuses_all_host_io_ops_and_keeps_pure_ops() {
+        let cfg = Config {
+            no_io: true,
+            ..Config::default()
+        };
+        let b = Builtins::new(cfg, TlcOrder::default());
+        let host_ops = [
+            "IOUtils!IOEnv",
+            "IOUtils!IOExec",
+            "IOUtils!IOEnvExec",
+            "IOUtils!IOExecTemplate",
+            "IOUtils!IOEnvExecTemplate",
+            "IOUtils!Serialize",
+            "IOUtils!Deserialize",
+            "IOUtils!IOSerialize",
+            "IOUtils!IODeserialize",
+            "Json!JsonSerialize",
+            "Json!ndJsonSerialize",
+            "Json!JsonDeserialize",
+            "Json!ndJsonDeserialize",
+            "CSV!CSVWrite",
+            "CSV!CSVWriteRecord",
+            "CSV!CSVRead",
+            "CSV!CSVRecords",
+            "CBOR!CBORSerialize",
+            "CBOR!CBORDeserialize",
+        ];
+        for op in host_ops {
+            let err = b
+                .java(op, &[CV::Int(0)], &[true])
+                .expect("recognized op")
+                .unwrap_err();
+            assert!(
+                err.contains("disabled by --no-io"),
+                "{op} expected --no-io refusal, got: {err}"
+            );
+            assert!(
+                !err.starts_with(EVAL_ERROR),
+                "{op} must be a generation refusal, not an eval error: {err}"
+            );
+            assert!(
+                !b.take_failed(),
+                "{op} refusal must not set builtins.failed"
+            );
+        }
+        // Pure CommunityModules operators remain enabled under --no-io.
+        assert_eq!(
+            b.java("IOUtils!atoi", &[CV::Str("42".into())], &[false])
+                .unwrap()
+                .unwrap(),
+            CV::Int(42)
+        );
+        assert_eq!(
+            b.java("Json!ToJson", &[CV::Int(7)], &[false])
+                .unwrap()
+                .unwrap(),
+            CV::Str("7".into())
+        );
+        let cbor = b
+            .java("CBOR!ToCBOR", &[CV::Int(7)], &[false])
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            b.java("CBOR!FromCBOR", &[cbor], &[false]).unwrap().unwrap(),
+            CV::Int(7)
+        );
+        assert!(b.take_io().effects.is_empty());
     }
 }

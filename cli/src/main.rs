@@ -300,6 +300,12 @@ struct GeneratorFlags {
     /// them on the GPU)
     #[arg(long)]
     skip_liveness: bool,
+    /// Disable host I/O operators (`IOUtils` environment/process/file ops, `Json` file ops,
+    /// `CSV` file ops, and `CBOR` file ops) so untrusted specs cannot read environment
+    /// variables, access the filesystem, or spawn processes; pure CommunityModules operators
+    /// and `TLC!Print`/`PrintT` stay enabled
+    #[arg(long)]
+    no_io: bool,
 }
 
 impl GeneratorFlags {
@@ -668,6 +674,7 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
+                no_io: args.generator.no_io,
             };
             match check::gen_only(
                 &args.spec,
@@ -964,6 +971,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
+            no_io: args.generator.no_io,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -1008,6 +1016,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
+                no_io: args.generator.no_io,
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,
