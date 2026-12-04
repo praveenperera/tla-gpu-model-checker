@@ -168,7 +168,7 @@ pub fn builtins(modules: &[Module]) -> HashSet<&'static str> {
             let last = modules
                 .iter()
                 .rev()
-                .find_map(|m| m.defs.iter().any(|d| d.name == *op).then_some(m));
+                .find(|m| m.defs.iter().any(|d| d.name == *op));
             last.is_none_or(|m| {
                 // a definition a bare INSTANCE brought in is its module of origin's
                 m.origins
