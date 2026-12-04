@@ -1449,7 +1449,7 @@ fn check_constant_checks(
 /// the generator cannot evaluate, such as one calling an operator TLC implements in Java that
 /// the generator does not reproduce, refuses the model as unsupported, since a search that ran
 /// without it could pass where TLC fails
-fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
+fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module], cfg: &cfg::Base) -> Result<()> {
     // TLC computes its constant definitions before the ASSUMEs, so what they print, draw
     // and write comes first; one it cannot compute is computed at its use instead
     g.builtins.set_startup(true);
@@ -1457,6 +1457,7 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
         let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
     }
     g.builtins.set_startup(false);
+    check_constant_cfg(g, cfg)?;
     for m in modules {
         for a in &m.assumes {
             let at = format!("{} of module {}", a.range, m.name);
@@ -1895,28 +1896,64 @@ type BoundAtom = ((String, Vec<Step>), Measure, Option<i64>, Option<i64>);
 
 impl<'a> Gen<'a> {
     /// Whether `a` is a conjunction of `[]P` with each P a state predicate, collecting the Ps
-    fn boxed_state_preds(&self, a: &'a Ast, out: &mut Vec<&'a Ast>) -> bool {
+    /// with the names TLC reports them by; `inner` is the innermost definition holding `a`
+    fn boxed_state_preds(&self, inner: &str, a: &'a Ast, out: &mut Vec<(String, &'a Ast)>) -> bool {
         match a {
-            Ast::And(xs) => xs.iter().all(|x| self.boxed_state_preds(x, out)),
+            Ast::And(xs) => xs.iter().all(|x| self.boxed_state_preds(inner, x, out)),
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
                 // [][]P is []P, which TLC checks as an invariant too, also through a name
                 // such as `Q == []P` in `[]Q`
-                let x = self.unfold(&xs[0]);
+                let (def, x) = self.unfold_named(inner, &xs[0]);
                 if matches!(x, Ast::Temporal("[]", _)) {
-                    return self.boxed_state_preds(x, out);
+                    return self.boxed_state_preds(&def, x, out);
                 }
                 if self.temporal(x) || !self.is_primeless(&xs[0], &None) {
                     return false;
                 }
-                out.push(&xs[0]);
+                out.push((self.always_name(inner, &xs[0]), &xs[0]));
                 true
             }
             Ast::Ident(_) => {
-                let x = self.unfold(a);
-                !std::ptr::eq(x, a) && self.boxed_state_preds(x, out)
+                let (def, x) = self.unfold_named(inner, a);
+                !std::ptr::eq(x, a) && self.boxed_state_preds(&def, x, out)
             }
             _ => false,
         }
+    }
+
+    /// The name TLC reports a violated `[]p` by: p's when p names a definition without
+    /// parameters, one step only, else `inner`, the innermost definition holding the `[]`
+    fn always_name(&self, inner: &str, p: &Ast) -> String {
+        match p {
+            Ast::Ident(n)
+                if !self.vars.contains(n)
+                    && self
+                        .defs
+                        .get(n.as_str())
+                        .is_some_and(|d| d.params.is_empty()) =>
+            {
+                n.clone()
+            }
+            _ => inner.to_string(),
+        }
+    }
+
+    /// [`Self::unfold`], with the name of the last definition it unfolded, else `name`
+    fn unfold_named(&self, name: &str, a: &'a Ast) -> (String, &'a Ast) {
+        let (mut name, mut a) = (name.to_string(), a);
+        for _ in 0..64 {
+            match a {
+                Ast::Ident(n) if !self.vars.contains(n) => {
+                    let n = self.subst.get(n).map_or(n.as_str(), String::as_str);
+                    match self.defs.get(n) {
+                        Some(d) if d.params.is_empty() => (name, a) = (n.to_string(), &d.body),
+                        _ => break,
+                    }
+                }
+                _ => break,
+            }
+        }
+        (name, a)
     }
 
     /// `a` with the name of an operator without parameters replaced by its definition, or by
@@ -2669,7 +2706,7 @@ fn compile_staged(
         .collect();
     // what the constants print and write from here on stands should the round fail
     let io = const_eval::KeepIo::new(&g.builtins);
-    check_assumes(&g, &modules)?;
+    check_assumes(&g, &modules, &cfg)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
     check_constant_checks(&g, &cfg, &levels, &root_constants)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
@@ -2767,17 +2804,28 @@ fn compile_staged(
     for n in &cfg.properties {
         let d = g.cfg_def(n).ok_or_else(|| undefined("PROPERTY", n))?;
         let mut ps = Vec::new();
-        if d.params.is_empty() && g.boxed_state_preds(&d.body, &mut ps) {
+        if d.params.is_empty() && g.boxed_state_preds(n, &d.body, &mut ps) {
             notes.push(format!(
                 "PROPERTY {n} is []P with P a state predicate, checked as an invariant"
             ));
-            prop_invs.extend(ps.into_iter().map(|p| (n.clone(), p, None)));
+            prop_invs.extend(ps.into_iter().map(|(by, p)| (by, p, None)));
         } else if args.skip_liveness {
+            // the []P conjuncts stay checked as invariants, as TLC checks them; the rest
+            // needs the liveness pass
+            let mut scratch = liveness::Live::default();
+            let kept = d.params.is_empty() && scratch.property(&g, n, &d.body, &None).is_ok();
+            if kept && !scratch.invs.is_empty() {
+                notes.push(format!(
+                    "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
+                ));
+                prop_invs.extend(scratch.invs);
+            }
             unchecked.push(n.clone());
         } else {
             if !d.params.is_empty() {
                 bail!("PROPERTY {n} takes parameters");
             }
+            let before = live.invs.len();
             live.property(&g, n, &d.body, &None).map_err(|m| {
                 let m = if m.starts_with("PROPERTY ") {
                     m
@@ -2786,14 +2834,14 @@ fn compile_staged(
                 };
                 eyre!("{m} (--skip-liveness checks safety only)")
             })?;
+            for _ in before..live.invs.len() {
+                notes.push(format!(
+                    "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
+                ));
+            }
         }
     }
-    for (n, p, env) in std::mem::take(&mut live.invs) {
-        notes.push(format!(
-            "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
-        ));
-        prop_invs.push((n, p, env));
-    }
+    prop_invs.append(&mut live.invs);
     if !unchecked.is_empty() {
         notes.push(format!(
             "SAFETY ONLY: PROPERTY {} not checked (--skip-liveness)",
@@ -3816,19 +3864,10 @@ fn compile_staged(
         ));
     }
 
-    // TLC counts the distinct initial states as generated (ModelChecker.java sets the count
-    // to its fingerprint set's size after Init), while Init's branches can repeat a state, as
-    // the disjuncts of a P => Q that both hold do
-    let init_generated = init_brs
-        .iter()
-        .map(|b| {
-            lay.vars
-                .iter()
-                .map(|(n, _)| format!("{:?}", b.assigns.get(n)))
-                .collect::<Vec<_>>()
-        })
-        .collect::<BTreeSet<_>>()
-        .len();
+    // TLC counts every state Init gives as generated, a repeat too, as two disjuncts that
+    // assign the same values give; `enumerate` already folds what TLC evaluates as a Boolean
+    // once every variable is assigned, so each live branch is a state TLC generates
+    let init_generated = init_brs.len();
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
@@ -5605,6 +5644,44 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
     Ok(())
 }
 
+/// TLC's refusals of a constant INIT, NEXT or FALSE INVARIANT, which it makes as it reads the
+/// cfg, after the constant definitions and before the ASSUMEs
+fn check_constant_cfg(g: &Gen, cfg: &cfg::Base) -> Result<()> {
+    let constant = |n: &str| !above_constant(g, &Ast::Ident(n.to_string()), &mut HashSet::new());
+    if !g.vars.is_empty() && cfg.spec.is_none() {
+        for (what, n) in [
+            ("initial predicate", &cfg.init),
+            ("next state action", &cfg.next),
+        ] {
+            if let Some(n) = n
+                && g.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty())
+                && constant(n)
+            {
+                return Err(config_error(format!(
+                    "The {what} {n} cannot be a constant."
+                )));
+            }
+        }
+    }
+    for n in &cfg.invariants {
+        if !g.defs.get(n.as_str()).is_some_and(|d| d.params.is_empty()) || !constant(n) {
+            continue;
+        }
+        // TLC checks the value it computed at startup, and one that fails to compute stays
+        // a predicate checked per state
+        let mut cx = Cx::default();
+        // a value that is no Boolean is TLC's evaluation error on the first state instead
+        if let Ok(V::C(CV::Bool(false))) = g.ev(&mut cx, &None, &Ast::Ident(n.to_string()))
+            && cx.checks.is_empty()
+        {
+            return Err(config_error(format!(
+                "The invariant of {n} is equal to FALSE"
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Whether `a` is above SANY's constant level, through the definitions it names: it reads a
 /// variable, or primes, `UNCHANGED`, `[A]_v`, `\cdot`, `ENABLED` or a temporal operator raise
 /// it. TLC evaluates a constant-level definition once at startup and leaves the others be
@@ -5862,7 +5939,8 @@ mod tests {
     }
 
     /// Init's overlapping disjuncts give each initial state once, in the order first reached,
-    /// so a simulation picks each as often as any other
+    /// so a simulation picks each as often as any other, and count the repeat generated, as
+    /// TLC does
     #[test]
     fn init_keeps_each_state_once() {
         let dir = std::env::temp_dir().join(format!("tla-gpu-gen-initdup-{}", std::process::id()));
@@ -5887,7 +5965,7 @@ mod tests {
         )
         .expect("InitDup generates");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((model.init.len(), model.init_generated), (3, 3));
+        assert_eq!((model.init.len(), model.init_generated), (3, 4));
         assert_eq!(
             model
                 .init

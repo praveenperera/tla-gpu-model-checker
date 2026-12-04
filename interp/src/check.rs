@@ -3,7 +3,7 @@
 //! CONSTRAINT prunes included, and a level's failures reported once the level is expanded,
 //! a deadlock before a failed invariant before an error computing a successor
 
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
@@ -46,10 +46,12 @@ pub enum Verdict {
     Violated {
         invariant: String,
     },
-    /// Evaluating an invariant raised an error TLC raises too
+    /// Evaluating an invariant raised an error TLC raises too, on an initial state or a
+    /// later one, which TLC tells apart by its exit code
     InvariantError {
         invariant: String,
         message: String,
+        initial: bool,
     },
     Deadlock,
     /// A PROPERTY's state predicate fails on an initial state, or its `[][A]_v` on a step
@@ -182,8 +184,15 @@ struct Search<'m, 'p> {
 
 /// Checks `prog`, giving up past `limits`
 pub fn run(prog: &Program, limits: Limits) -> Result<Report, Stop> {
-    let m = Machine::new(prog);
-    let (verdict, stats, trace) = run_with(&m, prog, limits)?;
+    let m = Machine::with_deadline(prog, limits.max_elapsed.map(|d| Instant::now() + d));
+    // evaluation that gives up at the deadline passed the limit, whatever it was evaluating
+    let (verdict, stats, trace) = run_with(&m, prog, limits).map_err(|e| match e {
+        Stop::Unsupported(_) if m.expired() => Stop::Limit(format!(
+            "longer than {} ms",
+            limits.max_elapsed.unwrap_or_default().as_millis()
+        )),
+        e => e,
+    })?;
     Ok(Report {
         verdict,
         stats,
@@ -211,6 +220,21 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         match m.call_global(id, &[], &None, &Ctx::CONSTANT) {
             Err(Fault::Unsupported(w)) => return Err(Stop::Unsupported(w)),
             _ => continue,
+        }
+    }
+    // TLC checks the value each constant invariant computed to as it reads the cfg, before
+    // the ASSUMEs (SpecProcessor.processConfigInvariants); one that failed to compute is
+    // checked on each state instead
+    for (n, id) in &prog.constant_invariants {
+        match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
+            Ok(Value::Bool(false)) => {
+                return Err(Stop::Config(format!(
+                    "The invariant of {n} is equal to FALSE"
+                )));
+            }
+            // a value that is no Boolean is TLC's evaluation error on the first state
+            Ok(_) | Err(Fault::Eval(_)) => continue,
+            Err(u) => return Err(stop(u)),
         }
     }
     for (at, e) in &prog.assumes {
@@ -274,7 +298,7 @@ fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
         }
         out.push(map);
     }
-    group(out)
+    group(out, &|| m.past_deadline())
 }
 
 /// The most permutations a SYMMETRY's group may have, as the generator takes
@@ -284,7 +308,10 @@ const MAX_GROUP: usize = 40_320;
 /// (`MVPerms.permutationSubgroup`), less the identity: over a group every state of an orbit
 /// has the same images, so the least of them names the orbit whatever the order, as TLC's
 /// least fingerprint does
-fn group(ps: Vec<HashMap<Atom, Value>>) -> R<Vec<HashMap<Atom, Value>>> {
+fn group(
+    ps: Vec<HashMap<Atom, Value>>,
+    past_deadline: &dyn Fn() -> bool,
+) -> R<Vec<HashMap<Atom, Value>>> {
     // a permutation as the atoms it moves, so ones written over different domains compare
     type Moves = BTreeMap<Atom, Atom>;
     let moves = |p: &HashMap<Atom, Value>| -> Moves {
@@ -308,11 +335,29 @@ fn group(ps: Vec<HashMap<Atom, Value>>) -> R<Vec<HashMap<Atom, Value>>> {
     };
     let gens: Vec<Moves> = ps.iter().map(moves).filter(|m| !m.is_empty()).collect();
     let mut seen: HashSet<Moves> = gens.iter().cloned().collect();
+    if seen.len() > MAX_GROUP {
+        return Err(Fault::unsupported(format!(
+            "a SYMMETRY whose group has more than {MAX_GROUP} permutations"
+        )));
+    }
+    let to = |m: Moves| m.into_iter().map(|(a, b)| (a, Value::Model(b))).collect();
+    // every permutation of the atoms they move, as `Permutations(S)` gives, is a group
+    // already, whose closure would compose each pair for nothing
+    let moved: BTreeSet<&Atom> = seen.iter().flat_map(|m| m.keys()).collect();
+    let whole = (1..=moved.len()).try_fold(1usize, |n, k| n.checked_mul(k));
+    if whole == Some(seen.len() + 1) {
+        return Ok(seen.into_iter().map(to).collect());
+    }
     let mut all = gens.clone();
     let mut frontier = gens.clone();
     while !frontier.is_empty() {
         let mut next = Vec::new();
         for p in &frontier {
+            if past_deadline() {
+                return Err(Fault::unsupported(
+                    "closing the SYMMETRY passed the time limit",
+                ));
+            }
             for g in &gens {
                 let pg = after(g, p);
                 if !pg.is_empty() && seen.insert(pg.clone()) {
@@ -328,10 +373,7 @@ fn group(ps: Vec<HashMap<Atom, Value>>) -> R<Vec<HashMap<Atom, Value>>> {
         }
         frontier = next;
     }
-    Ok(all
-        .into_iter()
-        .map(|m| m.into_iter().map(|(a, b)| (a, Value::Model(b))).collect())
-        .collect())
+    Ok(all.into_iter().map(to).collect())
 }
 
 /// `v` with each model value replaced as `p` maps it
@@ -485,8 +527,9 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut level: Vec<u32> = Vec::new();
 
         // Init's states, each checked as it is generated, as TLC's TLCGet and TLCSet see them;
-        // TLC counts each distinct one generated once. TLCGet("level") is 0 computing Init
-        // and 1 checking an initial state
+        // TLC counts every state Init gives as generated, a repeat too, and checks each
+        // distinct one once. TLCGet("level") is 0 computing Init and 1 checking an initial
+        // state
         let mut uniq: HashSet<Rc<[Value]>> = HashSet::new();
         let (m, prog) = (self.m, self.prog);
         let mut next = vec![None; prog.vars.len()];
@@ -496,13 +539,17 @@ impl<'m, 'p> Search<'m, 'p> {
             let (found, level) = (&mut found, &mut level);
             let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
                 let t: Rc<[Value]> = Rc::from(t);
+                this.stats.generated += 1;
                 if !uniq.insert(t.clone()) {
                     return Ok(true);
                 }
                 this.stats.init += 1;
-                this.stats.generated += 1;
                 *found = this.initial(t, level)?;
                 this.m.level.set(0);
+                // the limits hold within Init, which may give more states than they allow
+                if found.is_none() {
+                    this.within_limits()?;
+                }
                 Ok(found.is_none())
             };
             let mut sink = Sink::new(&mut emit);
@@ -539,6 +586,10 @@ impl<'m, 'p> Search<'m, 'p> {
                         count += 1;
                         *found = this.successor(i, &s, t, act, depth + 1, next_level)?;
                         m.level.set(depth);
+                        // and within one state's successors, however many it has
+                        if found.is_none() {
+                            this.within_limits()?;
+                        }
                         Ok(found.is_none())
                     };
                     let mut sink = Sink::new(&mut emit);
@@ -670,6 +721,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         Verdict::InvariantError {
                             invariant: name,
                             message: why,
+                            initial: path.len() == 1,
                         },
                         Some(t),
                     )

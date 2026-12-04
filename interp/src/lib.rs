@@ -35,10 +35,6 @@ use std::path::{Path, PathBuf};
 pub use check::{Limits, PropertyKind, Report, Stats, Stop, Trace, Verdict};
 pub use load::Options;
 
-/// The stack the interpreter's thread runs on: evaluation recurses with the spec's own
-/// recursion, as TLC's does
-const STACK: usize = 256 << 20;
-
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack
 /// deep enough for recursive definitions
 pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<Report, Stop> {
@@ -46,7 +42,7 @@ pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<
         (spec.to_path_buf(), cfg.to_path_buf(), opts.clone());
     let worker = std::thread::Builder::new()
         .name("warpspec-interp".into())
-        .stack_size(STACK)
+        .stack_size(eval::STACK)
         .spawn(move || check_here(&spec, &cfg, &opts, limits));
     match worker {
         Ok(h) => h.join().unwrap_or_else(|_| {
@@ -60,8 +56,8 @@ pub fn check(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<
     }
 }
 
-/// [`check`] on the calling thread
-pub fn check_here(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<Report, Stop> {
+/// [`check`] on the calling thread, whose stack must be [`eval::STACK`] deep
+fn check_here(spec: &Path, cfg: &Path, opts: &Options, limits: Limits) -> Result<Report, Stop> {
     let prog = load::load(spec, cfg, opts)?;
     check::run(&prog, limits)
 }

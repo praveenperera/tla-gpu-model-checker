@@ -1,0 +1,227 @@
+//! Specs on which the interpreter once departed from TLC, each with what TLC 2026.11.28
+//! reports for it: a verdict, TLC's counts, or the cfg error TLC stops with
+
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
+
+use warpspec_interp::{Limits, Options, Report, Stop, Verdict, check};
+
+fn spec(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
+}
+
+fn cfg(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.cfg"))
+}
+
+/// Checks `module` under `config` with no limits
+fn run_with(module: &str, config: &str, opts: &Options) -> Result<Report, Stop> {
+    check(&spec(module), &cfg(config), opts, Limits::default())
+}
+
+fn run(name: &str) -> Result<Report, Stop> {
+    run_with(name, name, &Options::default())
+}
+
+fn violated(r: Result<Report, Stop>) -> String {
+    match r {
+        Ok(Report {
+            verdict: Verdict::Violated { invariant },
+            ..
+        }) => invariant,
+        other => panic!("expected a violation, got {other:?}"),
+    }
+}
+
+fn config_error(r: Result<Report, Stop>) -> String {
+    match r {
+        Err(Stop::Config(m)) => m,
+        other => panic!("expected a cfg error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_cfg_replacement_outranks_a_value_in_either_order() {
+    // `N = 0` and `N <- Replacement`, written in both orders: TLC takes x = 1
+    assert_eq!(violated(run("SubstOverValue")), "Inv");
+    assert_eq!(
+        violated(run_with(
+            "SubstOverValue",
+            "SubstOverValueRev",
+            &Options::default()
+        )),
+        "Inv"
+    );
+}
+
+#[test]
+fn a_selector_of_the_whole_definition_ignores_its_replacement() {
+    // D!: is D's own body, 1, though the cfg replaces D by 2
+    assert_eq!(violated(run("SelectorReplaced")), "Inv");
+}
+
+#[test]
+fn arguments_and_function_values_are_evaluated_only_where_used() {
+    // Ignore's argument never runs its TLCSet, and F[1] builds only F's first value
+    assert_eq!(violated(run("LazyArgs")), "Inv");
+    assert_eq!(violated(run("LazyFcn")), "Inv");
+}
+
+#[test]
+fn a_boxed_property_is_named_as_tlc_names_it() {
+    // `Prop == []Safe` reports Safe, `Prop == [](x = 0)` reports Prop
+    assert_eq!(violated(run("PropBox")), "Safe");
+    assert_eq!(violated(run("PropInline")), "Prop");
+}
+
+#[test]
+fn skipping_liveness_keeps_the_boxed_conjuncts_of_a_mixed_property() {
+    // with liveness on the interpreter leaves `[]Safe /\ <>(x = 1)` to the compiled tier
+    assert!(matches!(run("MixedProp"), Err(Stop::Unsupported(_))));
+    let opts = Options {
+        skip_liveness: true,
+        ..Options::default()
+    };
+    let r = run_with("MixedProp", "MixedProp", &opts);
+    let notes = r.as_ref().map(|r| r.notes.clone()).unwrap_or_default();
+    assert_eq!(violated(r), "Safe");
+    assert!(
+        notes
+            .iter()
+            .any(|n| n.contains("PROPERTY Prop not checked")),
+        "{notes:?}"
+    );
+}
+
+#[test]
+fn assert_evaluates_its_message_on_an_initial_state() {
+    // `Assert(TRUE, 1 \div x)` at x = 0: TLC fails computing the initial states (exit 75)
+    match run("AssertMsg") {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    initial,
+                },
+            ..
+        }) => {
+            assert_eq!((invariant.as_str(), initial), ("Inv", true));
+            assert!(message.contains("\\div"), "{message}");
+        }
+        other => panic!("expected an invariant error, got {other:?}"),
+    }
+}
+
+#[test]
+fn unchanged_evaluates_its_operands_in_order() {
+    // `UNCHANGED <<x + y, x, y>>` reads x' before it is set
+    match run("UnchangedOrder") {
+        Ok(Report {
+            verdict: Verdict::NextError { message, .. },
+            ..
+        }) => assert!(message.contains("x'"), "{message}"),
+        other => panic!("expected an error in Next, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_constant_init_next_or_false_invariant_is_a_cfg_error() {
+    assert_eq!(
+        config_error(run("ConstInit")),
+        "The initial predicate Init cannot be a constant."
+    );
+    assert_eq!(
+        config_error(run("ConstNext")),
+        "The next state action Next cannot be a constant."
+    );
+    assert_eq!(
+        config_error(run("ConstInvBad")),
+        "The invariant of Inv is equal to FALSE"
+    );
+}
+
+#[test]
+fn substitution_chains_and_recursion_stop_cleanly() {
+    assert_eq!(
+        config_error(run("SubstChain")),
+        "In the configuration file, the identifier B appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one."
+    );
+    // TLC overflows its stack on `A <- B` with `B == A + 1`; the interpreter declines at its
+    // depth limit, in a debug build too, rather than overflow
+    match run("SubstRec") {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("deeper"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+#[test]
+fn real_is_declined_and_empty_products_are_finite() {
+    match run("RealSet") {
+        Err(Stop::Unsupported(m)) => assert!(m.contains("Real"), "{m}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+    // `~IsFiniteSet(Seq(1..0))` and `~IsFiniteSet({} \X Nat)` are false
+    let empty = |c: &str| violated(run_with("FiniteEmpty", c, &Options::default()));
+    assert_eq!(empty("SeqEmptyInterval"), "SeqEmpty");
+    assert_eq!(empty("ProductEmpty"), "ProductEmpty");
+}
+
+#[test]
+fn repeated_initial_states_count_as_generated() {
+    // `x \in 0..1 \/ x \in 0..2`: TLC generates 5 initial states, 3 distinct, then 3 more
+    let r = run("InitDup").expect("InitDup checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (
+            r.stats.init,
+            r.stats.generated,
+            r.stats.distinct,
+            r.stats.depth
+        ),
+        (3, 8, 3, 1)
+    );
+}
+
+#[test]
+fn a_parameter_bound_to_a_primed_variable_assigns_it() {
+    // `Set(x')` assigns x' = 1, under ENABLED too, so the invariant fails at x = 1
+    assert_eq!(violated(run("ParamPrimed")), "Inv");
+}
+
+#[test]
+fn the_limits_hold_inside_init_and_a_wide_fanout() {
+    let limits = Limits {
+        max_distinct: Some(2),
+        max_elapsed: Some(Duration::from_secs(1)),
+    };
+    for name in ["InitFan", "NextFan"] {
+        let start = Instant::now();
+        let r = check(&spec(name), &cfg(name), &Options::default(), limits);
+        assert!(matches!(r, Err(Stop::Limit(_))), "{name}: {r:?}");
+        // a debug build stops within a few seconds rather than finishing the search
+        assert!(
+            start.elapsed() < Duration::from_secs(10),
+            "{name}: {:?}",
+            start.elapsed()
+        );
+    }
+}
+
+#[test]
+fn a_symmetry_over_every_permutation_is_not_closed_again() {
+    // Permutations of eight model values is a group of 40,320 already; TLC finds 1 distinct
+    // state of 16 generated, 8 of them initial
+    let start = Instant::now();
+    let r = run("SymWide").expect("SymWide checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(
+        (r.stats.distinct, r.stats.generated, r.stats.depth),
+        (1, 16, 1)
+    );
+    assert!(
+        start.elapsed() < Duration::from_secs(30),
+        "{:?}",
+        start.elapsed()
+    );
+}

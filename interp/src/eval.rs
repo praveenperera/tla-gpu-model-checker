@@ -4,6 +4,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::rc::Rc;
+use std::time::Instant;
 
 use crate::error::{Fault, R};
 use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
@@ -24,11 +25,24 @@ pub(crate) enum Binding<'p> {
     /// An argument not yet evaluated, as an action's operator gets one: it may read primed
     /// variables that only later conjuncts assign
     Thunk(&'p Expr, Env<'p>),
+    /// An argument an expression passes to an operator, evaluated where the body first uses
+    /// it, as TLC passes a `LazyValue`, so one the body never reads never runs; its value in
+    /// the unprimed state is kept, as the state is the call's own throughout
+    Arg(&'p Expr, Env<'p>, RefCell<Option<Value>>),
     /// An operator argument
     Op(Closure<'p>),
     /// A LET definition of the group whose frame holds it; a kept value is for the primed
     /// context it was computed in
     Let(&'p LetDef, RefCell<Option<(bool, Value)>>),
+}
+
+/// When an operator's argument is evaluated
+#[derive(Clone, Copy)]
+pub(crate) enum Defer {
+    /// At each use, as an action's argument may read primed variables later conjuncts assign
+    EachUse,
+    /// At its first use, kept after
+    FirstUse,
 }
 
 /// An operator value
@@ -81,8 +95,22 @@ impl<'a> Ctx<'a> {
     }
 }
 
-/// How deep evaluation may recurse before the interpreter gives up rather than overflow
+/// How deep evaluation may recurse before the interpreter gives up
 const MAX_DEPTH: u32 = 20_000;
+
+/// The stack the interpreter's thread runs on: evaluation recurses with the spec's own
+/// recursion, as TLC's does
+pub(crate) const STACK: usize = 256 << 20;
+
+/// The stack evaluation may use before the interpreter gives up rather than overflow: a
+/// frame count alone cannot bound it, as an unoptimized build's frames are many times larger
+const STACK_BUDGET: usize = STACK / 4 * 3;
+
+/// Where the stack is now, as an address
+fn stack_here() -> usize {
+    let probe = 0u8;
+    std::ptr::addr_of!(probe) as usize
+}
 
 /// Evaluates a program's expressions
 pub(crate) struct Machine<'p> {
@@ -94,7 +122,18 @@ pub(crate) struct Machine<'p> {
     /// The depth of the state being expanded, which `TLCGet("level")` reads
     pub level: Cell<u64>,
     depth: Cell<u32>,
+    /// When evaluation gives up for the caller's time limit, checked every few thousand
+    /// steps, so no one enumeration or closure outlasts the limit by much
+    deadline: Option<Instant>,
+    ticks: Cell<u32>,
+    /// Whether evaluation gave up at the deadline
+    expired: Cell<bool>,
+    /// Where the stack was when the machine was made, which evaluation's use is measured from
+    stack_base: usize,
 }
+
+/// How many evaluation steps pass between looks at the clock
+const TICKS_PER_CLOCK: u32 = 4096;
 
 /// Looks a slot up: its binding and the frame holding it
 pub(crate) fn lookup<'e, 'p>(env: &'e Env<'p>, s: Slot) -> (&'e Binding<'p>, &'e Rc<Frame<'p>>) {
@@ -120,12 +159,42 @@ impl<'p> Machine<'p> {
             regs: RefCell::new(HashMap::new()),
             level: Cell::new(0),
             depth: Cell::new(0),
+            deadline: None,
+            ticks: Cell::new(0),
+            expired: Cell::new(false),
+            stack_base: stack_here(),
         }
     }
 
+    /// The machine, giving up once `deadline` passes
+    pub fn with_deadline(prog: &'p Program, deadline: Option<Instant>) -> Self {
+        Machine {
+            deadline,
+            ..Machine::new(prog)
+        }
+    }
+
+    /// Whether evaluation gave up at the deadline, rather than for what the spec needs
+    pub fn expired(&self) -> bool {
+        self.expired.get()
+    }
+
+    /// Whether the deadline has passed, noting that evaluation gives up
+    pub fn past_deadline(&self) -> bool {
+        if self.deadline.is_some_and(|d| Instant::now() > d) {
+            self.expired.set(true);
+        }
+        self.expired.get()
+    }
+
     pub(crate) fn enter(&self) -> R<DepthGuard<'_>> {
+        let t = self.ticks.get().wrapping_add(1);
+        self.ticks.set(t);
+        if t.is_multiple_of(TICKS_PER_CLOCK) && self.past_deadline() {
+            return Err(Fault::unsupported("evaluation passed the time limit"));
+        }
         let d = self.depth.get() + 1;
-        if d > MAX_DEPTH {
+        if d > MAX_DEPTH || self.stack_base.abs_diff(stack_here()) > STACK_BUDGET {
             return Err(Fault::unsupported(
                 "evaluation recursed deeper than the interpreter allows",
             ));
@@ -386,6 +455,9 @@ impl<'p> Machine<'p> {
                 Ok(v)
             }
             Expr::App(f, args) => {
+                if let Some(v) = self.apply_cons(f, args, env, cx)? {
+                    return Ok(v);
+                }
                 let fv = self.eval(f, env, cx)?;
                 let k = if args.len() == 1 {
                     self.eval(&args[0], env, cx)?
@@ -490,6 +562,17 @@ impl<'p> Machine<'p> {
         match b {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
+            Binding::Arg(x, tenv, memo) => {
+                if cx.primed {
+                    return self.eval(x, tenv, cx);
+                }
+                if let Some(v) = &*memo.borrow() {
+                    return Ok(v.clone());
+                }
+                let v = self.eval(x, tenv, cx)?;
+                *memo.borrow_mut() = Some(v.clone());
+                Ok(v)
+            }
             Binding::Let(d, memo) => {
                 if !d.params.is_empty() {
                     return Err(Fault::unsupported("an operator used as a value"));
@@ -516,6 +599,64 @@ impl<'p> Machine<'p> {
         }
     }
 
+    /// `f[args]` when `f` is a function constructor, written there or as the body of a
+    /// definition with no parameters: its body at the argument alone, as TLC applies a
+    /// `FcnLambdaValue` without building the rest of the function. `None` when `f` is no
+    /// constructor, or the argument is outside its domain, which building it reports
+    fn apply_cons(
+        &self,
+        f: &'p Expr,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+    ) -> R<Option<Value>> {
+        let (binds, body, fenv) = match f {
+            Expr::FuncCons(binds, body) => (binds, body, env.clone()),
+            Expr::Call(id, a) if a.is_empty() => {
+                let op = &self.prog.ops[*id as usize];
+                match &op.body {
+                    Expr::FuncCons(binds, body) if op.params.is_empty() && !op.kept => {
+                        (binds, body, None)
+                    }
+                    _ => return Ok(None),
+                }
+            }
+            Expr::Local(s) => match lookup(env, *s) {
+                (Binding::Let(d, _), frame) if d.params.is_empty() => match &d.body {
+                    Expr::FuncCons(binds, body) => (binds, body, Some(frame.clone())),
+                    _ => return Ok(None),
+                },
+                _ => return Ok(None),
+            },
+            _ => return Ok(None),
+        };
+        let key = if args.len() == 1 {
+            self.eval(&args[0], env, cx)?
+        } else {
+            Value::seq(
+                args.iter()
+                    .map(|a| self.eval(a, env, cx))
+                    .collect::<R<Vec<_>>>()?,
+            )?
+        };
+        // the key's part for each bound: the key itself for one, else its components
+        let parts: Vec<Value> = match (binds.len(), &key) {
+            (1, k) => vec![k.clone()],
+            (n, Value::Seq(xs)) if xs.len() == n => xs.to_vec(),
+            _ => return Ok(None),
+        };
+        // each bound's set is in the scope around the constructor, as building it reads them
+        let sets = self.bind_sets(binds, &fenv, cx)?;
+        let mut inner = fenv;
+        for ((b, part), set) in binds.iter().zip(&parts).zip(&sets) {
+            if !value::member(part, set)? {
+                return Ok(None);
+            }
+            inner = push(&inner, bind_slots(b, part)?);
+        }
+        self.eval(body, &inner, cx).map(Some)
+    }
+
     /// The binding an argument expression passes for a parameter of arity `arity`
     pub(crate) fn arg_binding(
         &self,
@@ -523,7 +664,7 @@ impl<'p> Machine<'p> {
         arity: u32,
         env: &Env<'p>,
         cx: &Ctx,
-        lazy: bool,
+        defer: Defer,
     ) -> R<Binding<'p>> {
         match a {
             Expr::Lambda(l) => return Ok(Binding::Op(Closure::Lambda(l, env.clone()))),
@@ -541,11 +682,11 @@ impl<'p> Machine<'p> {
         if arity > 0 {
             return Err(Fault::unsupported("an expression passed for an operator"));
         }
-        if lazy {
-            Ok(Binding::Thunk(a, env.clone()))
-        } else {
-            Ok(Binding::Val(self.eval(a, env, cx)?))
-        }
+        let _ = cx;
+        Ok(match defer {
+            Defer::EachUse => Binding::Thunk(a, env.clone()),
+            Defer::FirstUse => Binding::Arg(a, env.clone(), RefCell::new(None)),
+        })
     }
 
     pub(crate) fn call_global(
@@ -577,7 +718,7 @@ impl<'p> Machine<'p> {
         let slots = args
             .iter()
             .zip(&op.params)
-            .map(|(a, &k)| self.arg_binding(a, k, env, cx, false))
+            .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
             .collect::<R<Vec<_>>>()?;
         let fenv = push(&None, slots);
         self.eval(&op.body, &fenv, cx)
@@ -595,7 +736,7 @@ impl<'p> Machine<'p> {
             Closure::Lambda(l, lenv) => {
                 let slots = args
                     .iter()
-                    .map(|a| self.arg_binding(a, 0, env, cx, false))
+                    .map(|a| self.arg_binding(a, 0, env, cx, Defer::FirstUse))
                     .collect::<R<Vec<_>>>()?;
                 if slots.len() != l.params as usize {
                     return Err(Fault::unsupported("a LAMBDA applied to the wrong arity"));
@@ -611,7 +752,7 @@ impl<'p> Machine<'p> {
                 let slots = args
                     .iter()
                     .zip(&d.params)
-                    .map(|(a, &k)| self.arg_binding(a, k, env, cx, false))
+                    .map(|(a, &k)| self.arg_binding(a, k, env, cx, Defer::FirstUse))
                     .collect::<R<Vec<_>>>()?;
                 let fenv = push(&fenv, slots);
                 self.eval(&d.body, &fenv, cx)

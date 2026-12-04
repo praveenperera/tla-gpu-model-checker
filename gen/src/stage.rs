@@ -9297,6 +9297,9 @@ impl<'a> Gen<'a> {
             }
             "Assert" if args.len() == 2 => {
                 let c = self.ev(cx, env, &args[0])?;
+                // TLC's Assert takes both arguments as values, so the message is evaluated,
+                // and fails with its own error, even when the assertion holds
+                self.ev(cx, env, &args[1])?;
                 match c {
                     V::C(CV::Bool(true)) => {}
                     V::C(CV::Bool(false)) => self.check(cx, "false".into(), Kind::Assert),

@@ -13,7 +13,7 @@
 use std::rc::Rc;
 
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Env, Machine, St, let_frame, lookup, push};
+use crate::eval::{Binding, Closure, Ctx, Defer, Env, Machine, St, let_frame, lookup, push};
 use crate::ir::{Expr, OpId};
 use crate::value::{self, Lazy, Value};
 
@@ -78,6 +78,12 @@ impl Act {
             ..self.clone()
         }
     }
+}
+
+/// A part of an `UNCHANGED`: a variable, or another expression in its scope
+enum Same<'p> {
+    Var(u32),
+    Expr(&'p Expr, Env<'p>),
 }
 
 /// Receives each successor: the next state's values and the action's name; returns false
@@ -230,8 +236,8 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     /// The variable an assignment's left side names, when it is one this mode assigns and
     /// it is not yet assigned
-    fn target(&self, lhs: &Expr) -> Option<u32> {
-        let i = match (self.var_of(lhs, false, 0)?, self.init) {
+    fn target(&self, lhs: &'p Expr, env: &Env<'p>) -> Option<u32> {
+        let i = match (self.var_of(lhs, env, false, 0)?, self.init) {
             ((i, true), false) | ((i, false), true) => i,
             _ => return None,
         };
@@ -273,15 +279,23 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     /// The variable `e` names, and whether primed: through the definitions an INSTANCE
-    /// substitutes for its parameters, which are calls of a definition that is a variable
-    fn var_of(&self, e: &Expr, primed: bool, fuel: u32) -> Option<(u32, bool)> {
+    /// substitutes for its parameters, which are calls of a definition that is a variable,
+    /// and through an operator's parameter passed one, as `Set(x')` passes `x'` for `p` to
+    /// assign in `p = 1`
+    fn var_of(&self, e: &'p Expr, env: &Env<'p>, primed: bool, fuel: u32) -> Option<(u32, bool)> {
         match e {
             Expr::Var(i) => Some((*i, primed)),
             Expr::Primed(i) if !primed => Some((*i, true)),
-            Expr::Prime(x) if !primed => self.var_of(x, true, fuel),
+            Expr::Prime(x) if !primed => self.var_of(x, env, true, fuel),
             Expr::Call(id, args) if args.is_empty() && fuel < 8 => {
-                self.var_of(&self.m.prog.ops[*id as usize].body, primed, fuel + 1)
+                self.var_of(&self.m.prog.ops[*id as usize].body, &None, primed, fuel + 1)
             }
+            Expr::Local(s) if fuel < 8 => match lookup(env, *s) {
+                (Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _), _) => {
+                    self.var_of(x, &tenv.clone(), primed, fuel + 1)
+                }
+                _ => None,
+            },
             _ => None,
         }
     }
@@ -372,6 +386,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn step(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         let _g = self.m.enter()?;
+        // once Init has assigned every variable TLC evaluates the rest of it as a Boolean
+        // rather than walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` generates one state
+        // (with no variables TLC gives no initial state at all)
+        if self.init && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
+            return self.guard(e, env, k, act);
+        }
         match e {
             Expr::And(xs) => {
                 let act = act.fix();
@@ -404,7 +424,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Expr::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
-                    Binding::Thunk(x, tenv) => {
+                    Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
                         let tenv = tenv.clone();
                         self.go(x, &tenv, k, act)
                     }
@@ -529,7 +549,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             Expr::Eq(lhs, rhs) => {
                 let act = act.fix();
-                if let Some(i) = self.target(lhs) {
+                if let Some(i) = self.target(lhs, env) {
                     let v = {
                         let cx = self.cx();
                         self.m.eval(rhs, env, &cx)?.normalized()?
@@ -540,7 +560,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             Expr::In(lhs, set) => {
                 let act = act.fix();
-                if let Some(i) = self.target(lhs) {
+                if let Some(i) = self.target(lhs, env) {
                     let s = {
                         let cx = self.cx();
                         self.m.eval(set, env, &cx)?
@@ -566,20 +586,18 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             Expr::Unchanged(x) => {
                 let act = act.fix();
-                let mut vars = Vec::new();
-                let mut rest = Vec::new();
-                self.flatten_unchanged(x, env, &mut vars, &mut rest);
-                self.unchanged(&vars, &rest, k, &act)
+                let mut parts = Vec::new();
+                self.flatten_unchanged(x, env, &mut parts);
+                self.unchanged(&parts, k, &act)
             }
             Expr::SquareAct(a, v) => {
                 if !self.go(a, env, k, act)? {
                     return Ok(false);
                 }
                 let act = act.fix();
-                let mut vars = Vec::new();
-                let mut rest = Vec::new();
-                self.flatten_unchanged(v, env, &mut vars, &mut rest);
-                self.unchanged(&vars, &rest, k, &act)
+                let mut parts = Vec::new();
+                self.flatten_unchanged(v, env, &mut parts);
+                self.unchanged(&parts, k, &act)
             }
             Expr::AngleAct(..) => Err(Fault::unsupported("<<A>>_v as an action")),
             Expr::App(f, args) => match self.lambda_of(f, env, 0)? {
@@ -621,8 +639,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             .map(|(i, a)| {
                 let k = arities.and_then(|ar| ar.get(i).copied()).unwrap_or(0);
                 // a constant argument is evaluated once rather than at each use
-                let lazy = !self.m.prog.is_constant(a, env);
-                self.m.arg_binding(a, k, env, &cx, lazy)
+                let defer = match self.m.prog.is_constant(a, env) {
+                    true => Defer::FirstUse,
+                    false => Defer::EachUse,
+                };
+                self.m.arg_binding(a, k, env, &cx, defer)
             })
             .collect()
     }
@@ -687,53 +708,49 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         self.go(&op.body, &fenv, k, &act)
     }
 
-    /// The variables `UNCHANGED x` names, through tuples and definitions, and what else it
-    /// holds, which is compared as `e' = e`
-    fn flatten_unchanged(
-        &self,
-        x: &'p Expr,
-        env: &Env<'p>,
-        vars: &mut Vec<u32>,
-        rest: &mut Vec<(&'p Expr, Env<'p>)>,
-    ) {
+    /// The parts of `UNCHANGED x` in order, through tuples and definitions: each variable,
+    /// and each other expression, which is compared as `e' = e`
+    fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) {
         match x {
-            Expr::Var(i) => vars.push(*i),
+            Expr::Var(i) => out.push(Same::Var(*i)),
             Expr::Tuple(xs) => {
                 for y in xs {
-                    self.flatten_unchanged(y, env, vars, rest);
+                    self.flatten_unchanged(y, env, out);
                 }
             }
             Expr::Call(id, args) if args.is_empty() => {
                 let op = &self.m.prog.ops[*id as usize];
                 if op.params.is_empty() {
-                    self.flatten_unchanged(&op.body, &None, vars, rest);
+                    self.flatten_unchanged(&op.body, &None, out);
                 } else {
-                    rest.push((x, env.clone()));
+                    out.push(Same::Expr(x, env.clone()));
                 }
             }
             Expr::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Let(d, _) if d.params.is_empty() => {
-                        self.flatten_unchanged(&d.body, &Some(frame.clone()), vars, rest);
+                        self.flatten_unchanged(&d.body, &Some(frame.clone()), out);
                     }
-                    Binding::Thunk(y, tenv) => self.flatten_unchanged(y, tenv, vars, rest),
-                    _ => rest.push((x, env.clone())),
+                    Binding::Thunk(y, tenv) | Binding::Arg(y, tenv, _) => {
+                        self.flatten_unchanged(y, tenv, out)
+                    }
+                    _ => out.push(Same::Expr(x, env.clone())),
                 }
             }
-            _ => rest.push((x, env.clone())),
+            _ => out.push(Same::Expr(x, env.clone())),
         }
     }
 
-    fn unchanged(
-        &mut self,
-        vars: &[u32],
-        rest: &[(&'p Expr, Env<'p>)],
-        k: Option<&Cont<'_, 'p>>,
-        act: &Act,
-    ) -> R<bool> {
-        let Some((&i, more)) = vars.split_first() else {
-            for (x, env) in rest {
+    /// Takes each part of an `UNCHANGED` in order, as TLC does: an unassigned variable is
+    /// assigned its value, an assigned one compared, and an expression compared with its
+    /// primed value, which reads only the variables assigned before it
+    fn unchanged(&mut self, parts: &[Same<'p>], k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
+        let Some((part, more)) = parts.split_first() else {
+            return self.proceed(k, act);
+        };
+        match part {
+            Same::Expr(x, env) => {
                 let same = {
                     let cx = self.cx();
                     let now = self.m.eval(x, env, &cx)?;
@@ -745,26 +762,27 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     let then = self.m.eval(x, env, &pcx)?;
                     value::eq(&now, &then)?
                 };
-                if !same {
-                    return Ok(true);
-                }
-            }
-            return self.proceed(k, act);
-        };
-        match &self.next[i as usize] {
-            None => {
-                self.next[i as usize] = Some(self.s[i as usize].clone());
-                let r = self.unchanged(more, rest, k, act);
-                self.next[i as usize] = None;
-                r
-            }
-            Some(v) => {
-                if value::eq(v, &self.s[i as usize])? {
-                    self.unchanged(more, rest, k, act)
+                if same {
+                    self.unchanged(more, k, act)
                 } else {
                     Ok(true)
                 }
             }
+            &Same::Var(i) => match &self.next[i as usize] {
+                None => {
+                    self.next[i as usize] = Some(self.s[i as usize].clone());
+                    let r = self.unchanged(more, k, act);
+                    self.next[i as usize] = None;
+                    r
+                }
+                Some(v) => {
+                    if value::eq(v, &self.s[i as usize])? {
+                        self.unchanged(more, k, act)
+                    } else {
+                        Ok(true)
+                    }
+                }
+            },
         }
     }
 }

@@ -129,7 +129,6 @@ pub enum Lazy {
     Interval(i64, i64),
     Nat,
     Int,
-    Real,
     /// `STRING`
     Strings,
     /// `SUBSET S`
@@ -434,7 +433,6 @@ impl Value {
                 }
                 Lazy::Nat => out.push_str("Nat"),
                 Lazy::Int => out.push_str("Int"),
-                Lazy::Real => out.push_str("Real"),
                 Lazy::Strings => out.push_str("STRING"),
                 Lazy::Seq(s) => {
                     out.push_str("Seq(");
@@ -860,7 +858,6 @@ fn lazy_eq(a: &Value, b: &Value) -> R<bool> {
             match (&**x, &**y) {
                 (Lazy::Nat, Lazy::Nat)
                 | (Lazy::Int, Lazy::Int)
-                | (Lazy::Real, Lazy::Real)
                 | (Lazy::Strings, Lazy::Strings) => Ok(true),
                 (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t),
                 _ if infinite(a) && infinite(b) => Err(Fault::unsupported(format!(
@@ -878,25 +875,41 @@ fn lazy_eq(a: &Value, b: &Value) -> R<bool> {
     }
 }
 
-/// Whether a lazy set is infinite
+/// Whether a lazy set is infinite; a product, record set or `Seq` over an empty set is
+/// finite however large its other sides
 pub fn is_infinite(l: &Lazy) -> bool {
+    let inf = |v: &Value| matches!(v, Value::Lazy(l) if is_infinite(l));
     match l {
-        Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings => true,
-        Lazy::Seq(s) => !matches!(s, Value::Set(xs) if xs.is_empty()),
+        Lazy::Nat | Lazy::Int | Lazy::Strings => true,
+        Lazy::Seq(s) => !is_empty(s),
         Lazy::Interval(..) => false,
-        Lazy::Subset(s) => matches!(s, Value::Lazy(l) if is_infinite(l)),
-        Lazy::FunSet(d, r) => {
-            let inf = |v: &Value| matches!(v, Value::Lazy(l) if is_infinite(l));
-            let empty = |v: &Value| matches!(v, Value::Set(xs) if xs.is_empty());
-            (inf(d) && !empty(r)) || (inf(r) && !empty(d))
-        }
-        Lazy::RecSet(fs) => fs
-            .iter()
-            .any(|(_, s)| matches!(s, Value::Lazy(l) if is_infinite(l))),
-        Lazy::Product(ss) => ss
-            .iter()
-            .any(|s| matches!(s, Value::Lazy(l) if is_infinite(l))),
+        Lazy::Subset(s) => inf(s),
+        Lazy::FunSet(d, r) => (inf(d) && !is_empty(r)) || (inf(r) && !is_empty(d)),
+        Lazy::RecSet(fs) => fs.iter().any(|(_, s)| inf(s)) && !fs.iter().any(|(_, s)| is_empty(s)),
+        Lazy::Product(ss) => ss.iter().any(inf) && !ss.iter().any(is_empty),
         Lazy::Cup(..) | Lazy::Diff(..) => true,
+    }
+}
+
+/// Whether a set value has no members, told without listing a lazy one; a difference with
+/// an infinite side counts as holding some
+fn is_empty(v: &Value) -> bool {
+    match v {
+        Value::Set(xs) => xs.is_empty(),
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(a, b) => b < a,
+            Lazy::Product(ss) => ss.iter().any(is_empty),
+            Lazy::RecSet(fs) => fs.iter().any(|(_, s)| is_empty(s)),
+            Lazy::FunSet(d, r) => !is_empty(d) && is_empty(r),
+            Lazy::Nat
+            | Lazy::Int
+            | Lazy::Strings
+            | Lazy::Subset(_)
+            | Lazy::Seq(_)
+            | Lazy::Cup(..)
+            | Lazy::Diff(..) => false,
+        },
+        _ => false,
     }
 }
 
@@ -1031,7 +1044,7 @@ pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
     };
     Ok(match l {
         Lazy::Interval(a, b) => Some(if b < a { 0 } else { (b - a + 1) as u64 }),
-        Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => None,
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => None,
         Lazy::Seq(s) => match len(s)? {
             Some(0) => Some(1),
             _ => None,
@@ -1045,6 +1058,9 @@ pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
             (Some(n), Some(m)) => u32::try_from(n).ok().and_then(|n| m.checked_pow(n)),
             _ => None,
         },
+        // a product with an empty side is empty, though another side is infinite
+        Lazy::Product(ss) if ss.iter().any(is_empty) => Some(0),
+        Lazy::RecSet(fs) if fs.iter().any(|(_, s)| is_empty(s)) => Some(0),
         Lazy::RecSet(fs) => {
             let mut n: u64 = 1;
             for (_, s) in fs {
@@ -1220,7 +1236,7 @@ pub fn materialize(l: &Lazy) -> R<Value> {
                 }
             }
         }
-        Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => {
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => {
             unreachable!("lazy_len counts no infinite set")
         }
     }
@@ -1279,7 +1295,7 @@ fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
             Value::Int(i) => Ok(*i >= 0),
             _ => wrong(),
         },
-        Lazy::Int | Lazy::Real => match x {
+        Lazy::Int => match x {
             Value::Int(_) => Ok(true),
             _ => wrong(),
         },

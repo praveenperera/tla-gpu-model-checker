@@ -50,8 +50,11 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
 }
 
 /// The operators TLC computes in Java from I/O, randomness, the trace or its own value order,
-/// which the interpreter does not reproduce, by module
+/// or otherwise than their definition (IsABag is FALSE for a value that is no function,
+/// where its definition fails on `DOMAIN`), which the interpreter does not reproduce, by
+/// module
 const REFUSED: &[(&str, &[&str])] = &[
+    ("Bags", &["IsABag"]),
     (
         "TLCExt",
         &[

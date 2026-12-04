@@ -122,7 +122,10 @@ impl<'p> Machine<'p> {
             Bi::Neg => int(-ev(0)?.as_int()?, "-"),
             Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
             Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
-            Bi::Real => Ok(Value::Lazy(Rc::new(Lazy::Real))),
+            // TLC holds Real as a placeholder, which fails as a set in its own words
+            Bi::Real => Err(Fault::unsupported(
+                "Real, which TLC holds as a placeholder rather than a set",
+            )),
             Bi::Strings => Ok(Value::Lazy(Rc::new(Lazy::Strings))),
             Bi::Boolean => Ok(Value::set_sorted(vec![Value::FALSE, Value::TRUE])),
             Bi::Union => {
@@ -318,10 +321,11 @@ impl<'p> Machine<'p> {
                 Ok(Value::TRUE)
             }
             Bi::Assert => {
-                if ev(0)?.as_bool()? {
+                // TLC's Assert is Java's, which gets both arguments evaluated, in order
+                let (holds, msg) = (ev(0)?, ev(1)?);
+                if holds.as_bool()? {
                     return Ok(Value::TRUE);
                 }
-                let msg = ev(1)?;
                 Err(Fault::eval(format!(
                     "The first argument of Assert evaluated to FALSE; the second argument was:\n{msg}"
                 )))

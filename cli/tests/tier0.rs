@@ -105,10 +105,8 @@ fn a_violation_past_the_compiled_encoding_is_tlcs() {
 fn a_compiled_check_the_generator_refuses_or_overflows_falls_back() {
     // a limit of one state promotes every check, so the compiled model runs first
     let promote = [("WARPSPEC_TIER0_MAX_STATES", "1")];
-    // the compiled model checks the rest itself
-    let refused = PASSING
-        .iter()
-        .filter(|(n, _)| ["Unbounded", "GrowingDomains"].contains(n));
+    // the generator refuses Unbounded's Seq(Int) and Nat, so the interpreter checks it
+    let refused = PASSING.iter().filter(|(n, _)| *n == "Unbounded");
     for &(name, want) in refused {
         let v = json(&cold(name, &promote));
         assert_eq!(v["result"], "ok", "{name}: {v}");
@@ -339,4 +337,69 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         std::fs::read_to_string(&ran).unwrap_or_default()
     );
     let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The review repros in `interp/tests/specs` the generator had wrong too: each tier, forced,
+/// gives TLC's exit code and the property or error TLC names, so a promoted check agrees
+/// with a cold one
+#[test]
+fn both_tiers_agree_with_tlc_on_the_review_repros() {
+    const SPECS: &str = "interp/tests/specs";
+    // (module, cfg, extra flag, TLC's exit, the violated property or the error's text)
+    let cases: &[(&str, &str, Option<&str>, i32, &str)] = &[
+        ("SelectorReplaced", "SelectorReplaced", None, 12, "Inv"),
+        ("PropBox", "PropBox", None, 12, "Safe"),
+        ("PropInline", "PropInline", None, 12, "Prop"),
+        (
+            "MixedProp",
+            "MixedProp",
+            Some("--skip-liveness"),
+            12,
+            "Safe",
+        ),
+        ("AssertMsg", "AssertMsg", None, 75, "Inv"),
+        (
+            "ConstInit",
+            "ConstInit",
+            None,
+            151,
+            "The initial predicate Init cannot be a constant.",
+        ),
+        (
+            "ConstNext",
+            "ConstNext",
+            None,
+            151,
+            "The next state action Next cannot be a constant.",
+        ),
+        (
+            "ConstInvBad",
+            "ConstInvBad",
+            None,
+            151,
+            "The invariant of Inv is equal to FALSE",
+        ),
+        ("InitDup", "InitDup", None, 0, ""),
+    ];
+    for &(module, cfg, flag, code, what) in cases {
+        for backend in ["interp", "jit"] {
+            let (s, c) = (
+                format!("{SPECS}/{module}.tla"),
+                format!("{SPECS}/{cfg}.cfg"),
+            );
+            let mut args = vec!["check", &s, &c, "--cpu", "--no-cache", "--json"];
+            args.extend(["--cpu-backend", backend]);
+            args.extend(flag);
+            let out = tier0(&args).output().expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{cfg} under {backend}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{at}");
+            match code {
+                0 => assert_eq!(counts(&v), (3, 8, 1), "{at}"),
+                12 => assert_eq!(v["violation"]["property"], what, "{at}"),
+                75 => assert_eq!(v["error"]["invariant"], what, "{at}"),
+                _ => assert_eq!(v["error"]["message"], what, "{at}"),
+            }
+        }
+    }
 }

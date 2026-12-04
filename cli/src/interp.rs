@@ -136,12 +136,17 @@ fn warm(opts: &CheckOptions, inputs: &Inputs) -> bool {
         .is_some_and(|(k, d)| cache.recorded(&k.key(&d)).is_some())
 }
 
-/// The generator and inputs that evaluate the check's ALIAS, its POSTCONDITIONs and, under
-/// `--tlc-ints`, its integer errors once it is done, as for a compiled check; `None` when
-/// the check needs none of them, so a plain check never looks for the generator
-fn after_check(opts: &CheckOptions, inputs: &Inputs) -> Result<Option<AfterCheck>, Stop> {
+/// The generator and inputs that evaluate the check's ALIAS over the counterexample `trace`
+/// shows, its POSTCONDITIONs and, under `--tlc-ints`, its integer errors once it is done, as
+/// for a compiled check; `None` when the check needs none of them, so a plain check, or one
+/// with an ALIAS and no trace to show, never looks for the generator
+fn after_check(
+    opts: &CheckOptions,
+    inputs: &Inputs,
+    trace: bool,
+) -> Result<Option<AfterCheck>, Stop> {
     let needed = opts.generator.ints == Ints::Tlc
-        || crate::alias::configured(&inputs.cfg).is_some()
+        || (trace && crate::alias::configured(&inputs.cfg).is_some())
         || !crate::postcondition::configured(&inputs.cfg).is_empty();
     if !needed {
         return Ok(None);
@@ -367,7 +372,6 @@ fn run(
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         );
     }
-    *after = after_check(opts, inputs)?;
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
     report.backend = Some("cpu");
@@ -399,15 +403,27 @@ fn run(
         },
         None,
     ));
-    if let Some(t) = r.trace
-        && !opts.no_trace
-    {
-        report.trace = t.json.get("trace").cloned();
-        report.trace_text = Some(t.text);
+    // tier 0 keeps every state it found, so its trace needs no search of its own; it stays
+    // within --trace-limit as the compiled tier's trace search does, counting those states
+    match (r.trace, opts.trace_limit) {
+        (Some(_), Some(limit)) if !opts.no_trace && r.stats.distinct > limit => {
+            crate::check::note_to(
+                report,
+                opts,
+                format!(
+                    "no counterexample trace: the trace search passed --trace-limit ({limit} states); rerun with a higher --trace-limit, which bounds the states the trace search keeps"
+                ),
+            );
+        }
+        (Some(t), _) if !opts.no_trace => {
+            report.trace = t.json.get("trace").cloned();
+            report.trace_text = Some(t.text);
+        }
+        _ => {}
     }
+    *after = after_check(opts, inputs, report.trace.is_some())?;
     if let warpspec_interp::Verdict::InvariantError { message, .. }
-    | warpspec_interp::Verdict::NextError { message, .. }
-    | warpspec_interp::Verdict::InitError { message } = &r.verdict
+    | warpspec_interp::Verdict::NextError { message, .. } = &r.verdict
     {
         crate::check::note_to(report, opts, format!("TLC's error: {message}"));
     }
@@ -428,14 +444,20 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
             property,
             stats: Some(stats(s)),
         },
+        // TLC raises an error on an initial state while it computes them, exiting 75
+        V::InvariantError {
+            invariant,
+            initial: true,
+            ..
+        } => Verdict::Error(EvalError::InitInvariant(invariant)),
         V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
         V::NextError { action, .. } => {
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action }))
         }
-        // TLC exits 75 for an error computing the initial states, as for one in Next
-        V::InitError { .. } => Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
-            action: None,
-        })),
+        // TLC's error computing the initial states (exit 75), in its words
+        V::InitError { message } => {
+            Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
+        }
         V::Assumption { message } => Verdict::Error(EvalError::Assumption(message)),
     }
 }

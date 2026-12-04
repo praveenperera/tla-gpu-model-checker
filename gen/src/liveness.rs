@@ -822,7 +822,21 @@ impl<'a> Live<'a> {
                         self.actions.push((inner.to_string(), k));
                     }
                     p if Self::level(g, p, env) == Level::State => {
-                        self.invs.push((name.to_string(), p, env.clone()));
+                        // TLC names a violated []P by P's definition, one step only, else by
+                        // the innermost definition holding the `[]`
+                        let by = match p {
+                            Ast::Ident(n)
+                                if lookup(env, n).is_none()
+                                    && !g.vars.contains(n)
+                                    && g.defs
+                                        .get(n.as_str())
+                                        .is_some_and(|d| d.params.is_empty()) =>
+                            {
+                                n.as_str()
+                            }
+                            _ => inner,
+                        };
+                        self.invs.push((by.to_string(), p, env.clone()));
                     }
                     _ => {
                         let f = self.tr(g, name, a, env)?;

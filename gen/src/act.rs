@@ -527,12 +527,17 @@ impl<'a> Gen<'a> {
     fn enumerate_folded(&self, e: &'a Ast, env: &Env<'a>, br: &Cx) -> R<Option<Vec<Cx>>> {
         // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks; once
         // every variable is assigned a primed one is a value too, which an arena model folds
-        // as well, as its runtime sets can be too wide to fork per member
-        if !br.init
-            && (matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
-                || self.is_let_fn_app(env, e))
-            && (self.is_primeless(e, env) || (self.interned() && self.all_assigned(br)))
-        {
+        // as well, as its runtime sets can be too wide to fork per member. Once Init has
+        // assigned every variable TLC evaluates the rest as a Boolean rather than walking its
+        // branches (Tool.java getInitStates, allAssigned), so a fork there gives one state
+        let fork = matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
+            || self.is_let_fn_app(env, e);
+        let folds = if br.init {
+            self.all_assigned(br)
+        } else {
+            self.is_primeless(e, env) || (self.interned() && self.all_assigned(br))
+        };
+        if fork && folds {
             let folded = self.count_guard(br.clone(), env, e);
             // a search for a witness stops at the first disjunct or instance that holds, so
             // one that can fail is walked in order as a fork instead

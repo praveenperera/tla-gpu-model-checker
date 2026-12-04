@@ -21,7 +21,7 @@ use warpspec_syntax::{Library, SearchDir, check_file};
 use crate::bundled;
 use crate::check::Stop;
 use crate::compile::{Compiler, Globals};
-use crate::error::Fault;
+use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Env, lookup};
 use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
 use crate::value::{Interner, Value};
@@ -68,6 +68,9 @@ pub struct Program {
     pub(crate) next: Expr,
     /// The cfg's INVARIANTs, then each `[]P` of a PROPERTY, with the name a violation reports
     pub(crate) invariants: Vec<(String, Expr)>,
+    /// The cfg's INVARIANTs that are constant definitions TLC computes at startup, which
+    /// fail the cfg when the value computed is not TRUE
+    pub(crate) constant_invariants: Vec<(String, OpId)>,
     /// Each state predicate a PROPERTY conjoins outside `[]`, which TLC checks on the initial
     /// states, with the PROPERTY's name
     pub(crate) init_props: Vec<(String, Expr)>,
@@ -92,13 +95,15 @@ pub struct Program {
 /// violation under when the conjunct is that definition's whole body (else it reports the
 /// conjunct's place in the source)
 enum Part<'a> {
-    /// `[]P` for a state predicate P, which TLC checks on every state as an invariant, under
-    /// the PROPERTY's name
-    Always(&'a Ast),
+    /// `[]P` for a state predicate P, which TLC checks on every state as an invariant: under
+    /// P's name when P is a definition's, else under the innermost definition holding the `[]`
+    Always(&'a str, &'a Ast),
     /// A state predicate, which TLC checks on the initial states
     Init(&'a str, &'a Ast),
     /// `[A]_v` of a `[][A]_v`, which TLC checks on every step it generates
     Action(&'a str, &'a Ast),
+    /// A temporal conjunct beyond these, which only a liveness check decides
+    Live,
 }
 
 /// How to load and check a spec, beyond the spec and cfg themselves
@@ -155,12 +160,22 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
         return Err(Stop::Spec(errors.join("\n")));
     }
+    // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
+    // the selections every loaded module writes
+    let mut selections = lower::Selections::default();
+    for file in checked.sources() {
+        if !STANDARD.contains(&&*file.name)
+            && let Ok(s) = lower::Selections::of(&file.module)
+        {
+            selections.extend(s);
+        }
+    }
     let mut sources: HashMap<String, Result<Module, String>> = HashMap::new();
     for file in checked.sources() {
         if STANDARD.contains(&&*file.name) {
             continue;
         }
-        let lowered = lower::lower(&file.module);
+        let lowered = lower::lower_selecting(&file.module, &selections);
         // TLC reads every numeral of the modules it loads before it computes a state
         let numeral = match &lowered {
             Err(e) => lower::too_big_numeral(e).map(str::to_string),
@@ -299,7 +314,9 @@ fn load_module(
             continue;
         }
         let mut group = Vec::new();
-        if load_module(sources, &inst.module, &mut group, skipped).is_err() {
+        if load_module(sources, &inst.module, &mut group, skipped).is_err()
+            || primes_apart(&inst, &group)
+        {
             skipped.insert(key);
             continue;
         }
@@ -345,6 +362,37 @@ fn load_module(
     }
     out.push(m);
     Ok(())
+}
+
+/// Whether instance `inst` of the modules `group` evaluates an ENABLED that TLC takes over
+/// the instantiated module's own variables, which a substitution making two of them one, or
+/// one an expression, primes apart (`specs/regress/EnabledLetScope.tla`); the interpreter
+/// does not model that, so it refuses such an instance's uses
+fn primes_apart(inst: &lower::Instance, group: &[Module]) -> bool {
+    let vars: HashSet<&String> = group.iter().flat_map(|g| &g.variables).collect();
+    let mut onto = HashSet::new();
+    let mut merged = false;
+    for v in &vars {
+        let target = match inst.subs.iter().find(|(n, _)| n == *v) {
+            Some((_, Ast::Ident(x))) => x.as_str(),
+            Some(_) => {
+                merged = true;
+                continue;
+            }
+            // an implicit substitution, by the variable of the same name
+            None => v.as_str(),
+        };
+        merged |= !onto.insert(target);
+    }
+    merged
+        && group
+            .iter()
+            .flat_map(|g| &g.defs)
+            .any(|d| has_enabled(&d.body))
+}
+
+fn has_enabled(a: &Ast) -> bool {
+    matches!(a, Ast::Temporal("ENABLED", _)) || lower::children(a).into_iter().any(has_enabled)
 }
 
 /// The definitions of every loaded module in one namespace, and the cfg's bindings
@@ -446,7 +494,12 @@ impl<'a> Loader<'a> {
                     module: None,
                     by,
                 } => {
-                    if !self.index.contains_key(&by.name) && !is_standard_op(&by.name) {
+                    let declared = self.modules.iter().any(|m| m.constants.contains(&by.name));
+                    if !self.index.contains_key(&by.name)
+                        && !is_standard_op(&by.name)
+                        && !declared
+                        && literal(&by.name).is_none()
+                    {
                         return Err(config(format!(
                             "the cfg replaces {name} by {by}, which the spec does not define"
                         )));
@@ -459,6 +512,37 @@ impl<'a> Loader<'a> {
                         c.name()
                     )));
                 }
+            }
+        }
+        // a name replaced by another that is itself replaced is TLC's error
+        if let Some(by) = self
+            .replace
+            .values()
+            .find(|b| self.replace.contains_key(*b))
+        {
+            return Err(config(format!(
+                "In the configuration file, the identifier {by} appears\non the right-hand side of a <- after already appearing on the\nleft-hand side of one."
+            )));
+        }
+        // a replacement outranks a value for the same constant, in either order; a constant
+        // replaced by another constant takes that one's value
+        let replaced: Vec<(String, String)> = self
+            .replace
+            .iter()
+            .map(|(n, b)| (n.clone(), b.clone()))
+            .collect();
+        for (n, by) in replaced {
+            self.consts.remove(&n);
+            if let Some(v) = literal(&by) {
+                self.replace.remove(&n);
+                self.consts.insert(n, v.map_err(value_err)?);
+            } else if let Some(v) = self.consts.get(&by).cloned() {
+                self.replace.remove(&n);
+                self.consts.insert(n, v);
+            } else if !self.index.contains_key(&by) && !is_standard_op(&by) {
+                return Err(config(format!(
+                    "the constant {by}, which the cfg gives no value"
+                )));
             }
         }
         for m in self.modules {
@@ -512,6 +596,35 @@ impl<'a> Loader<'a> {
         let n = self.replace.get(n).map_or(n, String::as_str);
         let id = *self.index.get(n)?;
         Some((id, &self.defs[id as usize]))
+    }
+
+    /// Whether `a` is above SANY's constant level through the definitions it names: it reads
+    /// a variable, or a prime, UNCHANGED, `[A]_v`, `\cdot`, ENABLED or a temporal operator
+    /// raises it
+    fn above_constant(&self, a: &Ast, seen: &mut HashSet<usize>) -> bool {
+        match a {
+            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => {
+                return true;
+            }
+            Ast::Bin(op, ..) if *op == "\\cdot" => return true,
+            _ => {}
+        }
+        if lower::children(a)
+            .into_iter()
+            .any(|c| self.above_constant(c, seen))
+        {
+            return true;
+        }
+        let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
+            return false;
+        };
+        if self.vars.contains_key(n.as_str()) {
+            return true;
+        }
+        match self.def_named(n) {
+            Some((id, d)) if seen.insert(id as usize) => self.above_constant(&d.body, seen),
+            _ => false,
+        }
     }
 
     /// `a` with a name of a definition without parameters replaced by its body, until it is
@@ -625,10 +738,27 @@ impl<'a> Loader<'a> {
                 };
                 (init, top(next))
             }
-            (None, Some(i), Some(n)) => (
-                Expr::Call(named("INIT", i)?, Vec::new()),
-                Expr::Call(named("NEXT", n)?, Vec::new()),
-            ),
+            (None, Some(i), Some(n)) => {
+                let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
+                // TLC refuses a constant INIT or NEXT once the spec has variables, by SANY's
+                // level, which the compiled tree cannot give where it holds a refusal
+                if !self.var_names.is_empty() {
+                    let constant = |n: &cfg::Name| {
+                        !self.above_constant(&Ast::Ident(n.name.clone()), &mut HashSet::new())
+                    };
+                    if constant(i) {
+                        return Err(config(format!(
+                            "The initial predicate {i} cannot be a constant."
+                        )));
+                    }
+                    if constant(n) {
+                        return Err(config(format!(
+                            "The next state action {n} cannot be a constant."
+                        )));
+                    }
+                }
+                (Expr::Call(init, Vec::new()), Expr::Call(next, Vec::new()))
+            }
             (None, None, None) if self.var_names.is_empty() => {
                 let listed = [
                     ("INVARIANT", !cfg.invariants.is_empty()),
@@ -651,6 +781,18 @@ impl<'a> Loader<'a> {
                 ));
             }
         };
+        // TLC finds no state for a spec with no variables, whatever its Init; one that might
+        // print or set a register computing Init is left to the compiled tier
+        let (init, next) = if self.var_names.is_empty() {
+            if has_effects(&init) || ops.iter().any(|op| has_effects(&op.body)) {
+                return Err(unsupported(
+                    "an Init with effects on a spec with no variables",
+                ));
+            }
+            (Expr::Lit(Value::FALSE), Expr::Lit(Value::FALSE))
+        } else {
+            (init, next)
+        };
 
         let mut invariants = Vec::new();
         let state_level = |what: &str, n: &cfg::Name| -> L<Expr> {
@@ -662,13 +804,40 @@ impl<'a> Loader<'a> {
             }
             Ok(Expr::Call(id, Vec::new()))
         };
+        // a declared constant the cfg gives a value may name an INVARIANT or PROPERTY: TLC
+        // checks nothing for TRUE and stops on any other value as it reads the cfg
+        let valued = |what: &str, n: &cfg::Name| -> L<bool> {
+            let declared = self.modules.iter().any(|m| m.constants.contains(&n.name));
+            match self.consts.get(&n.name) {
+                Some(Value::Bool(true)) if declared => Ok(true),
+                Some(_) if declared => Err(config(format!("The {what} of {n} is equal to FALSE"))),
+                _ => Ok(false),
+            }
+        };
+        let mut constant_invariants = Vec::new();
         for n in &cfg.invariants {
-            invariants.push((n.name.clone(), state_level("INVARIANT", n)?));
+            if valued("invariant", n)? {
+                continue;
+            }
+            let e = state_level("INVARIANT", n)?;
+            // TLC computes a constant definition at startup and checks the value it got as it
+            // reads the cfg; one whose computation fails stays a predicate checked per state,
+            // as does a constant the cfg replaces by a definition
+            if let Expr::Call(id, _) = e
+                && ops[id as usize].kept
+                && !self.replace.contains_key(&n.name)
+            {
+                constant_invariants.push((n.name.clone(), id));
+            }
+            invariants.push((n.name.clone(), e));
         }
         let mut notes = Vec::new();
         let mut unchecked = Vec::new();
         let (mut init_props, mut action_props) = (Vec::new(), Vec::new());
         for n in &cfg.properties {
+            if valued("property", n)? {
+                continue;
+            }
             let (_, d) = self
                 .def_named(n.as_str())
                 .filter(|(_, d)| d.params.is_empty())
@@ -683,20 +852,27 @@ impl<'a> Loader<'a> {
                 ))
             };
             let mut parts = Vec::new();
-            if !self.safety_parts(n.as_str(), &d.body, &mut parts) {
-                if opts.skip_liveness {
+            self.safety_parts(n.as_str(), &d.body, &mut parts);
+            if opts.skip_liveness {
+                // only []P stays checked, as an invariant; initial, action and temporal
+                // conjuncts are left to a check with liveness on, as the compiled tier does
+                if parts.iter().any(|p| !matches!(p, Part::Always(..))) {
                     unchecked.push(n.name.clone());
+                }
+                parts.retain(|p| matches!(p, Part::Always(..)));
+                if parts.is_empty() {
                     continue;
                 }
+            } else if parts.iter().any(|p| matches!(p, Part::Live)) {
                 return Err(liveness());
             }
             let (mut always, mut inits, mut actions) = (Vec::new(), Vec::new(), Vec::new());
             for part in parts {
-                // a []P is checked as an invariant, which reports the PROPERTY's name
                 let (name, e, most, out) = match part {
-                    Part::Always(p) => (n.as_str(), top(p), 1, &mut always),
+                    Part::Always(name, p) => (name, top(p), 1, &mut always),
                     Part::Init(name, p) => (name, top(p), 1, &mut inits),
                     Part::Action(name, a) => (name, top(a), 2, &mut actions),
+                    Part::Live => return Err(liveness()),
                 };
                 if level(&e) > most {
                     return Err(liveness());
@@ -801,6 +977,7 @@ impl<'a> Loader<'a> {
             init,
             next,
             invariants,
+            constant_invariants,
             init_props,
             action_props,
             constraints,
@@ -900,39 +1077,43 @@ impl<'a> Loader<'a> {
         }
     }
 
-    /// Whether `a` conjoins only what TLC checks in its safety search, through definitions
-    /// without parameters: `[]P` and state predicates P, free of temporal operators and
-    /// primes, and `[][A]_v`; each goes to `out`
-    fn safety_parts<'b>(&'b self, name: &'b str, a: &'b Ast, out: &mut Vec<Part<'b>>) -> bool {
+    /// The conjuncts of `a`, through definitions without parameters, as TLC checks them: `[]P`
+    /// and state predicates P, free of temporal operators and primes, `[][A]_v`, and
+    /// [`Part::Live`] for each other conjunct, which only a liveness check decides
+    fn safety_parts<'b>(&'b self, name: &'b str, a: &'b Ast, out: &mut Vec<Part<'b>>) {
         match a {
-            Ast::And(xs) => xs.iter().all(|x| self.safety_parts(name, x, out)),
+            Ast::And(xs) => xs.iter().for_each(|x| self.safety_parts(name, x, out)),
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
                 // the name of the definition `[]` is applied to, through any others
                 let (inner, x) = self.unfold_named(name, &xs[0]);
                 match x {
                     Ast::Temporal("[]", _) => self.safety_parts(inner, x, out),
-                    Ast::BoxAction(..) => {
-                        out.push(Part::Action(inner, x));
-                        true
-                    }
+                    Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
                     _ if self.primeless(&xs[0], 0) => {
-                        out.push(Part::Always(&xs[0]));
-                        true
+                        // TLC names a violated []P by P when P is a definition's name, one step
+                        // only, and otherwise by the definition holding the `[]`
+                        let by = match &xs[0] {
+                            Ast::Ident(n) if self.is_def(n) => n.as_str(),
+                            _ => name,
+                        };
+                        out.push(Part::Always(by, &xs[0]));
                     }
-                    _ => false,
+                    _ => out.push(Part::Live),
                 }
             }
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
                 let (inner, x) = self.unfold_named(name, a);
                 self.safety_parts(inner, x, out)
             }
-            Ast::Temporal(..) | Ast::BoxAction(..) => false,
-            _ if self.primeless(a, 0) => {
-                out.push(Part::Init(name, a));
-                true
-            }
-            _ => false,
+            Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live),
+            _ if self.primeless(a, 0) => out.push(Part::Init(name, a)),
+            _ => out.push(Part::Live),
         }
+    }
+
+    /// Whether `n` names a zero-parameter definition rather than a variable
+    fn is_def(&self, n: &str) -> bool {
+        !self.vars.contains_key(n) && self.def_named(n).is_some_and(|(_, d)| d.params.is_empty())
     }
 
     /// [`Self::unfold`], with the name of the last definition it unfolded, else `name`
@@ -966,6 +1147,16 @@ impl<'a> Loader<'a> {
                 .into_iter()
                 .all(|c| self.primeless(c, depth + 1)),
         }
+    }
+}
+
+/// The value of a built-in constant a cfg may name as a replacement (`C <- FALSE`)
+fn literal(n: &str) -> Option<R<Value>> {
+    match n {
+        "TRUE" => Some(Ok(Value::Bool(true))),
+        "FALSE" => Some(Ok(Value::Bool(false))),
+        "BOOLEAN" => Some(Value::set(vec![Value::Bool(false), Value::Bool(true)])),
+        _ => None,
     }
 }
 
@@ -1116,7 +1307,7 @@ impl Program {
         let (b, frame) = lookup(env, s);
         match b {
             Binding::Val(_) | Binding::Op(_) => true,
-            Binding::Thunk(x, tenv) => self.konst(x, tenv, 0, fuel + 1),
+            Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => self.konst(x, tenv, 0, fuel + 1),
             Binding::Let(d, _) => {
                 d.params.is_empty() && self.konst(&d.body, &Some(frame.clone()), 0, fuel + 1)
                     || !d.params.is_empty()
@@ -1137,7 +1328,7 @@ impl Program {
                 let ps = u32::from(!d.params.is_empty());
                 self.konst(&d.body, &Some(frame.clone()), ps, fuel + 1)
             }
-            Binding::Val(_) | Binding::Thunk(..) => true,
+            Binding::Val(_) | Binding::Thunk(..) | Binding::Arg(..) => true,
         }
     }
 }

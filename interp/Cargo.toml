@@ -12,6 +12,3 @@ publish = false
 warpspec-syntax = { path = "../syntax" }
 # counterexample traces as the runner's JSON
 serde_json = { version = "1", features = ["preserve_order"] }
-
-[dev-dependencies]
-tempfile = "3"

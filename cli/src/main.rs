@@ -318,11 +318,11 @@ struct CheckArgs {
     /// interpreter, no generator or compiler; `jit` compiles the model in process with
     /// Cranelift, `rustc` into a cached runner; `auto` runs the interpreter first on a cold
     /// check (no cached model, or --no-cache) until it passes WARPSPEC_TIER0_MAX_STATES
-    /// distinct states or WARPSPEC_TIER0_MAX_MS milliseconds, then takes the JIT, falling
-    /// back to rustc for a model the JIT cannot run, such as one whose state is wider than
-    /// 64 words; a spec the generator refuses is checked by the interpreter
-    /// (WARPSPEC_TIER0=off turns the interpreter off) [default: $WARPSPEC_CPU_BACKEND, else
-    /// auto]
+    /// distinct states or WARPSPEC_TIER0_MAX_MS milliseconds, then takes the JIT, and never
+    /// runs cargo or rustc: a model the JIT cannot run, such as one whose state is wider
+    /// than 64 words, or a spec the generator refuses, is checked by the interpreter, and
+    /// one the interpreter refuses too stops with a hint to pass `rustc` (WARPSPEC_TIER0=off
+    /// turns the interpreter off) [default: $WARPSPEC_CPU_BACKEND, else auto]
     #[arg(long, value_name = "BACKEND", value_enum, conflicts_with = "gpu")]
     cpu_backend: Option<CpuBackendChoice>,
     /// Run on the GPU: Metal on Apple silicon Macs, else NVIDIA GPU 0; fails with a setup hint
