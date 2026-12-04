@@ -49,6 +49,14 @@ pub fn all() -> impl Iterator<Item = (&'static str, &'static str)> {
     SOURCES.iter().copied()
 }
 
+/// The bundled text of module `name`, if it is bundled
+pub fn source(name: &str) -> Option<&'static str> {
+    SOURCES
+        .iter()
+        .find(|(n, _)| *n == name)
+        .map(|&(_, src)| src)
+}
+
 /// The operators TLC computes in Java from I/O, randomness, the trace or its own value order,
 /// or otherwise than their definition (IsABag is FALSE for a value that is no function,
 /// where its definition fails on `DOMAIN`), which the interpreter does not reproduce, by

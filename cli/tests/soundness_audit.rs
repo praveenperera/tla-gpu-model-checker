@@ -1,6 +1,7 @@
 //! Adversarial soundness regressions checked against TLC 2.19's verdicts, on the Cranelift JIT
-//! and the `rustc` CPU backends: each module holds one bug class that once let a check finish
-//! with a wrong answer or a duplicated effect, so the class cannot return unnoticed
+//! and the `rustc` CPU backends, and for the local modules of `shadowing` on the default
+//! backend's tier 0 too: each module holds one bug class that once let a check finish with a
+//! wrong answer or a duplicated effect, so the class cannot return unnoticed
 
 #[path = "support/harness.rs"]
 mod harness;

@@ -320,3 +320,60 @@ fn a_symmetry_over_every_permutation_is_not_closed_again() {
         start.elapsed()
     );
 }
+
+/// The refusal the interpreter stops `name` with
+fn refused(name: &str) -> String {
+    match run(name) {
+        Err(Stop::Unsupported(m)) => m,
+        other => panic!("expected {name} refused, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_local_copy_of_a_proof_module_is_refused() {
+    // TLC loads the local TLAPS beside the spec and fails on its ASSUME (exit 10), where
+    // the interpreter would skip it as it skips the built-in TLAPS
+    let m = refused("ShadowTlaps/ShadowTlaps");
+    assert!(m.contains("standard module TLAPS"), "{m}");
+}
+
+#[test]
+fn a_local_definition_never_reaches_an_importer() {
+    // TLC reads Sequences' Len outside the helper that defines its own LOCAL Len, as the
+    // helper's own extends, instance or LOCAL INSTANCE brings it (exit 12 at x = 1)
+    for name in ["LocalLen", "LocalLenInst", "LocalInstLen"] {
+        let m = refused(name);
+        assert!(
+            m.contains("Len, which a module defines LOCALly"),
+            "{name}: {m}"
+        );
+    }
+}
+
+#[test]
+fn a_function_built_in_full_runs_no_effect() {
+    // TLC applies F only at 1 through `Id(F)[1]`, so F[2]'s TLCSet never runs: TLCGet(0)
+    // is 1, Inv fails where it asks for 2 (exit 12) and holds where it asks for 1 (exit 0)
+    for name in ["LazyFalsePass", "LazyFalseFail"] {
+        let m = refused(name);
+        assert!(
+            m.contains("TlcSet in the entries of a function built in full"),
+            "{name}: {m}"
+        );
+    }
+}
+
+#[test]
+fn an_unlisted_set_is_compared_only_as_tlc_compares_it() {
+    // TLC fails to list Nat \ Nat to compare it with {} (exit 75)
+    let m = refused("InfiniteEq");
+    assert!(m.contains("which TLC fails to compare or list"), "{m}");
+}
+
+#[test]
+fn init_without_variables_is_a_constant() {
+    assert_eq!(
+        config_error(run("NoVars")),
+        "The initial predicate Init cannot be a constant."
+    );
+}

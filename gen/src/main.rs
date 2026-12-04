@@ -5648,7 +5648,8 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
 /// cfg, after the constant definitions and before the ASSUMEs
 fn check_constant_cfg(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     let constant = |n: &str| !above_constant(g, &Ast::Ident(n.to_string()), &mut HashSet::new());
-    if !g.vars.is_empty() && cfg.spec.is_none() {
+    // without variables both always are, which TLC refuses all the same
+    if cfg.spec.is_none() {
         for (what, n) in [
             ("initial predicate", &cfg.init),
             ("next state action", &cfg.next),

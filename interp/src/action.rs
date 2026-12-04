@@ -14,7 +14,7 @@ use std::rc::Rc;
 
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Defer, Env, Machine, Members, St, let_frame, lookup, push,
+    Binding, Closure, Ctx, Defer, Effects, Env, Machine, Members, St, let_frame, lookup, push,
 };
 use crate::ir::{Expr, OpId};
 use crate::value::{self, Value};
@@ -648,13 +648,13 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// that prints, sets or draws leaves it without them rather than do so
     fn arg_values(&self, args: &'p [Expr], env: &Env<'p>) -> Option<Rc<[Value]>> {
         let cx = self.cx();
-        let was = self.m.labeling.replace(true);
+        let was = self.m.effects.replace(Effects::Label);
         let vals = args
             .iter()
             .map(|a| self.m.eval(a, env, &cx).ok())
             .collect::<Option<Vec<_>>>()
             .map(Rc::from);
-        self.m.labeling.set(was);
+        self.m.effects.set(was);
         vals
     }
 

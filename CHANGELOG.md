@@ -11,6 +11,7 @@
 - `--gpu-device N` picks the NVIDIA GPU. warpspec finds GPUs through the CUDA driver, honoring `CUDA_VISIBLE_DEVICES`, instead of running `nvidia-smi`.
 - Metal checks models with 128-bit integers, and keeps compiled kernels in the cache. On an M4 Pro with the OS shader cache cold, a later check of the 75,000-line `WideSeq` model compiles in 3.5 s instead of 134 s.
 - Models whose values no packed layout fits (sets of sets under `SYMMETRY`, sequences of unbounded sequences), which the generator used to refuse, check on the CPU with the Cranelift JIT and no Rust toolchain.
+- The default CPU backend never runs cargo or rustc. A cold check of a small model runs on tier 0, an in-process TLA+ interpreter with TLC's search order and verdicts, which also checks specs the generator refuses or whose encoding overflows; a larger search goes to the Cranelift JIT. See [docs/cli.md](docs/cli.md#tier-0-and-the-cpu-backends).
 - CPU checks cache the code Cranelift compiled in the cache's `code/` directory (512 MiB, `WARPSPEC_CODE_CACHE_MAX`) and run in-process, so a repeat check starts faster.
 - The CPU liveness pass spills to disk past its memory budget instead of stopping, and runs its checks on up to `--threads` workers. `--spill DIR` no longer needs `--compact` for it.
 - Removed the C99 CPU backend (`--cpu-backend c`, `WARPSPEC_CPU_BACKEND=c`, `tla-gpu-gen --emit-c`). Use `jit` or `rustc`; a checkpoint saved under `c` resumes under either.
@@ -48,6 +49,7 @@
 - An `INVARIANT` or `PROPERTY` that SANY finds constant only because an operator ignores its argument is checked on states, as TLC does.
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
+- A constant `INIT` or `NEXT`, as in a spec without variables, is TLC's cfg error (exit 151), `D!:` ignores a cfg replacement of D, a violated `[]P` `PROPERTY` conjunct is named as TLC names it, and repeated initial states count as generated.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
 
 ## [0.2.1] - 2026-12-03

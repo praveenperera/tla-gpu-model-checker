@@ -25,14 +25,20 @@ Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the mo
 
 | Check | Needs |
 |---|---|
-| CPU (the default without a usable GPU) | Nothing else. The model is compiled in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain or C compiler |
+| CPU (the default without a usable GPU) | Nothing else. A cold check of a small model runs in-process on the tier-0 interpreter; a larger one is compiled in-process with the Cranelift JIT, liveness `PROPERTIES` included, with no Rust toolchain or C compiler |
 | Apple silicon GPU | macOS 15 or later. The model is lowered to Metal and compiled in-process, with no Rust toolchain or Xcode |
 | NVIDIA GPU | Only the NVIDIA driver. warpspec writes the kernels as PTX itself for `sm_70` and newer, `--simulate`'s included. Older GPUs and the models the PTX emitter refuses compile with NVRTC instead, which `warpspec install-nvrtc` (or `--install-nvrtc`) downloads from NVIDIA when no CUDA toolkit has it |
-| `--cpu-backend rustc`, or a model the JIT cannot run yet | A stable Rust toolchain from [rustup.rs](https://rustup.rs). These are models with a `VIEW`, a state wider than 64 words, or liveness atoms the lowering cannot translate. On Windows the rustc runner also needs the Visual Studio C++ build tools. Without `cargo` on `PATH`, such a check stops and says why it needs Rust |
+| `--cpu-backend rustc` | A stable Rust toolchain from [rustup.rs](https://rustup.rs); on Windows also the Visual Studio C++ build tools. The default backend never compiles with rustc ([below](#tier-0-and-the-cpu-backends)) |
+
+### Tier 0 and the CPU backends
+
+A cold CPU check (no model for the spec in the cache, or `--no-cache`) first runs on tier 0, a TLA+ interpreter in `warpspec`'s own process, with no generator or compiler, as TLC does: TLC's search order, counts, verdicts and messages. A search past `WARPSPEC_TIER0_MAX_STATES` distinct states (default 50,000) or `WARPSPEC_TIER0_MAX_MS` milliseconds (default 100) is promoted to the compiled model, as is a spec the interpreter declines, such as one with liveness `PROPERTIES`; a model already in the cache skips tier 0. Tier 0 also checks, with no limit, a spec the generator refuses for a type it cannot bound (a variable over `Nat` or `Seq(S)`, records of different shapes) or whose compiled search stops with an encoding overflow.
+
+The default backend never runs cargo or rustc. A model the Cranelift JIT cannot run (a `VIEW`, a state wider than 64 words, liveness atoms the lowering cannot translate) goes to tier 0, and one tier 0 refuses too stops (exit 1) with a hint to pass `--cpu-backend rustc`. `--cpu-backend interp` runs tier 0 alone, `WARPSPEC_TIER0=off` turns it off, and `--gpu`, `--simulate`, `--dfid`, `--continue`, `--checkpoint`, `--build-only`, `--coverage` and `--dump-dot` never run it. `--json` reports it in `tier0` (`checked`, `promoted`, `declined`, `fallback` or `refused`) and `cpu_backend`, and the summary's first line names the tier. See [Tier 0](architecture.md#tier-0-the-interpreter).
 
 ### What runs where
 
-- Each variable needs a finite type, from a `TypeOK`-style `x \in S` invariant or inferred from its `Init` values and widened by `Next`. A value outside its type stops the run as an encoding overflow rather than being checked wrongly.
+- Each variable needs a finite type, from a `TypeOK`-style `x \in S` invariant or inferred from its `Init` values and widened by `Next`. A value outside its type stops the run as an encoding overflow rather than being checked wrongly; on the CPU the default backend then checks the spec on tier 0.
 - Unsupported constructs stop at generation with the construct named, and full tables stop the run. The visited set and frontier must fit in GPU memory or RAM unless `--spill` (or, on the CPU, the auto-sized table) moves them to disk.
 - Liveness runs on the CPU, on Metal and on NVIDIA GPUs. A GPU holds the state graph in its memory; the CPU moves it to disk past its memory budget. On NVIDIA it needs the default direct PTX kernels: a model NVRTC compiles, a cfg with a `SYMMETRY`, a model that checks the states a `CONSTRAINT` prunes and a graph the GPU cannot hold check liveness on the CPU. Liveness under `VIEW` is refused.
 - The GPU runs the plain breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, `VIEW` and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks. A model with `PROPERTIES` simulates on the CPU unless `--skip-liveness`.
@@ -55,7 +61,7 @@ Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, an
 | Flag | |
 |---|---|
 | `--cpu`, `--gpu` | Pick the CPU, or the GPU (Metal on macOS, otherwise NVIDIA GPU 0); `--gpu` stops with the reasons when the model cannot run there |
-| `--cpu-backend auto\|jit\|rustc` | What compiles a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` takes the Cranelift JIT and falls back, with a note, for a model it cannot run. `cranelift` is another name for `jit` |
+| `--cpu-backend auto\|jit\|interp\|rustc` | What checks a CPU check's model (`WARPSPEC_CPU_BACKEND`); `auto` runs a cold check on tier 0 and the rest on the Cranelift JIT ([Tier 0](#tier-0-and-the-cpu-backends)), `interp` runs tier 0 alone, and only `rustc` compiles with rustc. `cranelift` is another name for `jit` |
 | `--threads N\|auto` | CPU threads (default: one per core) |
 | `--simulate` | Walk random behaviors instead of every state, as TLC's `-simulate` does, with `--num-traces N` (or `--traces`, default 10000), `--depth N` (default 100) and `--seed N`; runs on the GPU when the model can, else on the CPU. `--replay N` with `--seed` walks behavior `N` alone |
 | `--dfid MAX_DEPTH` | Depth-first iterative deepening over behaviors of at most `MAX_DEPTH` states, as TLC's `-dfid` does (CPU) |

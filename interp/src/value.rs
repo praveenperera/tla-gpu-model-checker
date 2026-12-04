@@ -854,25 +854,29 @@ fn lazy_eq(a: &Value, b: &Value) -> R<bool> {
         _ => false,
     };
     match (a, b) {
-        (Value::Lazy(x), Value::Lazy(y)) if infinite(a) || infinite(b) => {
-            match (&**x, &**y) {
-                (Lazy::Nat, Lazy::Nat)
-                | (Lazy::Int, Lazy::Int)
-                | (Lazy::Strings, Lazy::Strings) => Ok(true),
-                (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t),
-                _ if infinite(a) && infinite(b) => Err(Fault::unsupported(format!(
-                    "comparing the infinite sets {a} and {b}"
-                ))),
-                // an infinite set and a finite one
-                _ => Ok(false),
+        (Value::Lazy(x), Value::Lazy(y)) if infinite(a) || infinite(b) => match (&**x, &**y) {
+            (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) | (Lazy::Strings, Lazy::Strings) => {
+                Ok(true)
             }
-        }
-        _ if infinite(a) || infinite(b) => Ok(false),
+            (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t),
+            _ => Err(unlisted_eq(a, b)),
+        },
+        _ if infinite(a) || infinite(b) => Err(unlisted_eq(a, b)),
         _ => {
             let (x, y) = (a.members()?, b.members()?);
             eq(&Value::Set(x), &Value::Set(y))
         }
     }
+}
+
+/// Comparing sets one of which is infinite or a difference or union TLC lists to compare: TLC
+/// compares `Nat`, `Int`, `STRING` and `Seq(S)` only with one another, and fails to list the
+/// rest (`Nat = {}`, `(Nat \ Nat) # {}` and `[{1} -> Nat] = {}` are TLC's errors), with
+/// messages that depend on how TLC built each set
+fn unlisted_eq(a: &Value, b: &Value) -> Fault {
+    Fault::unsupported(format!(
+        "comparing the set {a} with {b}, which TLC fails to compare or list"
+    ))
 }
 
 /// Whether a lazy set is infinite; a product, record set or `Seq` over an empty set is

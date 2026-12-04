@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::rc::Rc;
 
 use warpspec_syntax::cfg::{self, Config, Constant};
-use warpspec_syntax::lower::{self, Ast, Def, Module};
+use warpspec_syntax::lower::{self, Ast, Decl, Def, Module};
 use warpspec_syntax::{Library, SearchDir, check_file};
 
 use crate::bundled;
@@ -160,6 +160,21 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
         return Err(Stop::Spec(errors.join("\n")));
     }
+    // the interpreter evaluates a STANDARD module natively or skips it, so a local copy TLC
+    // would load in its place is refused unless it is the built-in text, as the generator
+    // refuses one (`gen/src/shadow.rs`), whose refusal or verdict then stands
+    if let Some(file) = checked.sources().iter().find(|f| {
+        STANDARD.contains(&&*f.name)
+            && !f.standard
+            && !warpspec_syntax::standard_source(&f.name)
+                .or_else(|| bundled::source(&f.name))
+                .is_some_and(|b| b.lines().eq(f.text.lines()))
+    }) {
+        return Err(unsupported(format!(
+            "the local copy of the standard module {}, which differs from the built-in one the interpreter evaluates in its place",
+            file.name
+        )));
+    }
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
     // the selections every loaded module writes
     let mut selections = lower::Selections::default();
@@ -204,11 +219,60 @@ pub fn load(spec: &Path, cfg_path: &Path, opts: &Options) -> L<Program> {
     let mut out = Vec::new();
     let mut skipped = HashSet::new();
     load_module(&sources, checked.root(), &mut out, &mut skipped)?;
+    let locals = local_names(&sources, checked.root());
 
     let interner = Interner::with_order(
         cfg_names(&cfg).chain(warpspec_syntax::tlc_interned_names(spec, &library)),
     );
-    Loader::new(&cfg, &out, skipped, interner)?.finish(&cfg, opts)
+    Loader::new(&cfg, &out, skipped, &locals, interner)?.finish(&cfg, opts)
+}
+
+/// The names a module other than the root defines LOCALly, itself or by a LOCAL INSTANCE,
+/// which its importers never see. The loaded modules share one namespace, so such a name
+/// would hide a standard operator of the same name from the modules that read that one
+fn local_names(sources: &HashMap<String, Result<Module, String>>, root: &str) -> HashSet<String> {
+    // the definitions module `name` and the modules it extends bring
+    fn defined(
+        sources: &HashMap<String, Result<Module, String>>,
+        name: &str,
+        seen: &mut HashSet<String>,
+        out: &mut HashSet<String>,
+    ) {
+        if !seen.insert(name.to_string()) {
+            return;
+        }
+        if let Some(Ok(m)) = sources.get(name) {
+            out.extend(m.defs.iter().map(|d| d.name.clone()));
+            for e in &m.extends {
+                defined(sources, e, seen, out);
+            }
+        }
+    }
+    let mut names = HashSet::new();
+    for (name, m) in sources {
+        let Ok(m) = m else { continue };
+        if name == root {
+            continue;
+        }
+        for d in &m.decls {
+            match d {
+                Decl::Sym {
+                    name, local: true, ..
+                } => {
+                    names.insert(name.clone());
+                }
+                Decl::Instance {
+                    name,
+                    module,
+                    local: true,
+                } if name.is_empty() => {
+                    defined(sources, module, &mut HashSet::new(), &mut names);
+                }
+                _ => {}
+            }
+        }
+    }
+    names
 }
 
 /// A numeral outside TLC's 32-bit integers, which TLC rejects as it reads the spec or cfg and
@@ -416,6 +480,7 @@ impl<'a> Loader<'a> {
         cfg: &Config,
         modules: &'a [Module],
         skipped: HashSet<String>,
+        locals: &HashSet<String>,
         interner: Interner,
     ) -> L<Self> {
         let mut l = Loader {
@@ -461,6 +526,14 @@ impl<'a> Loader<'a> {
                     l.var_names.push(v.clone());
                 }
             }
+        }
+        // a LOCAL definition named like a standard operator is its own module's, and the
+        // standard one everyone else's, which one namespace cannot tell apart
+        for n in locals.iter().filter(|n| is_standard_op(n)) {
+            l.ambiguous.insert(
+                n.clone(),
+                format!("{n}, which a module defines LOCALly while others read the standard {n}"),
+            );
         }
         let declared: HashSet<&str> = modules
             .iter()
@@ -743,22 +816,20 @@ impl<'a> Loader<'a> {
             }
             (None, Some(i), Some(n)) => {
                 let (init, next) = (named("INIT", i)?, named("NEXT", n)?);
-                // TLC refuses a constant INIT or NEXT once the spec has variables, by SANY's
-                // level, which the compiled tree cannot give where it holds a refusal
-                if !self.var_names.is_empty() {
-                    let constant = |n: &cfg::Name| {
-                        !self.above_constant(&Ast::Ident(n.name.clone()), &mut HashSet::new())
-                    };
-                    if constant(i) {
-                        return Err(config(format!(
-                            "The initial predicate {i} cannot be a constant."
-                        )));
-                    }
-                    if constant(n) {
-                        return Err(config(format!(
-                            "The next state action {n} cannot be a constant."
-                        )));
-                    }
+                // TLC refuses a constant INIT or NEXT, by SANY's level, which the compiled tree
+                // cannot give where it holds a refusal; without variables both always are
+                let constant = |n: &cfg::Name| {
+                    !self.above_constant(&Ast::Ident(n.name.clone()), &mut HashSet::new())
+                };
+                if constant(i) {
+                    return Err(config(format!(
+                        "The initial predicate {i} cannot be a constant."
+                    )));
+                }
+                if constant(n) {
+                    return Err(config(format!(
+                        "The next state action {n} cannot be a constant."
+                    )));
                 }
                 (Expr::Call(init, Vec::new()), Expr::Call(next, Vec::new()))
             }

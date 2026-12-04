@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Env, Machine, lookup};
+use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, lookup};
 use crate::ir::{Bi, Expr};
 use crate::value::{self, Lazy, Value, is_infinite, lazy_len};
 
@@ -60,14 +60,22 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
-        if self.labeling.get()
-            && matches!(
-                bi,
-                Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
-            )
-        {
-            // the label goes without its arguments rather than print, set or draw
-            return Err(Fault::eval("a trace label's argument with an effect"));
+        if matches!(
+            bi,
+            Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
+        ) {
+            match self.effects.get() {
+                Effects::Run => {}
+                // the label goes without its arguments rather than print, set or draw
+                Effects::Label => {
+                    return Err(Fault::eval("a trace label's argument with an effect"));
+                }
+                Effects::Deferred => {
+                    return Err(Fault::unsupported(format!(
+                        "{bi:?} in the entries of a function built in full, which TLC evaluates only at the entries it applies"
+                    )));
+                }
+            }
         }
         let ev = |i: usize| self.eval(&args[i], env, cx);
         let ints = || -> R<(i64, i64)> { Ok((ev(0)?.as_int()?, ev(1)?.as_int()?)) };

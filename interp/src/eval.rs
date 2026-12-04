@@ -130,9 +130,22 @@ pub(crate) struct Machine<'p> {
     expired: Cell<bool>,
     /// Where the stack was when the machine was made, which evaluation's use is measured from
     stack_base: usize,
-    /// While a trace label's arguments are evaluated, which TLC never evaluates for a label,
-    /// so no builtin with an effect or a varying value may run
-    pub labeling: Cell<bool>,
+    /// Whether a builtin with an effect or a varying value may run where it is evaluated
+    pub effects: Cell<Effects>,
+}
+
+/// Whether a builtin with an effect or a varying value (`Print`, `PrintT`, `TLCSet`,
+/// `TLCGet`, `RandomElement`, `JavaTime`) may run
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Effects {
+    /// It runs, as TLC runs it there
+    Run,
+    /// A trace label's arguments, which TLC never evaluates, so the label goes without them
+    Label,
+    /// The entries of a function built in full, which TLC builds lazily and evaluates only at
+    /// the entries it applies, or once it must list them, so the effect would run at another
+    /// time or for entries TLC never evaluates
+    Deferred,
 }
 
 /// How many evaluation steps pass between looks at the clock
@@ -166,7 +179,7 @@ impl<'p> Machine<'p> {
             ticks: Cell::new(0),
             expired: Cell::new(false),
             stack_base: stack_here(),
-            labeling: Cell::new(false),
+            effects: Cell::new(Effects::Run),
         }
     }
 
@@ -403,7 +416,14 @@ impl<'p> Machine<'p> {
                     } else {
                         Value::Seq(Rc::from(keys.to_vec()))
                     };
-                    kv.push((k, lazily(self.eval(body, env, cx), "[x \\in S |-> e]'s e")?));
+                    // an outer label or build keeps its own, stricter mode
+                    let was = self.effects.get();
+                    if was == Effects::Run {
+                        self.effects.set(Effects::Deferred);
+                    }
+                    let v = self.eval(body, env, cx);
+                    self.effects.set(was);
+                    kv.push((k, lazily(v, "[x \\in S |-> e]'s e")?));
                     Ok(true)
                 })?;
                 Value::fun(kv)

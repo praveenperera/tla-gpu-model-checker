@@ -430,6 +430,71 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
     assert_eq!(v["error"]["invariant"], "Inv", "{v}");
 }
 
+/// Repros where the interpreter once passed where TLC fails: the default backend, cold, gives
+/// TLC's verdict wherever the JIT does, and the interpreter forced gives it or refuses
+#[test]
+fn every_tier_gives_tlcs_verdict_or_refuses_on_the_r6_repros() {
+    const SPECS: &str = "interp/tests/specs";
+    // (module, TLC's exit, the violated property or the cfg error, whether only the
+    // interpreter refuses it, where the JIT refuses it too)
+    let cases: &[(&str, i32, &str, bool)] = &[
+        // a helper's LOCAL Len, through EXTENDS, a bare INSTANCE and a LOCAL INSTANCE
+        ("LocalLen", 12, "Inv", true),
+        ("LocalLenInst", 12, "Inv", true),
+        ("LocalInstLen", 12, "Inv", true),
+        // a function's entries TLC never applies run no TLCSet
+        ("LazyFalsePass", 12, "Inv", true),
+        ("LazyFalseFail", 0, "", true),
+        // TLC fails to list Nat \ Nat (exit 75), which the generator refuses
+        ("InfiniteEq", 75, "", false),
+        // TLC fails on a local TLAPS's ASSUME (exit 10), which the generator refuses
+        ("ShadowTlaps/ShadowTlaps", 10, "", false),
+        (
+            "NoVars",
+            151,
+            "The initial predicate Init cannot be a constant.",
+            false,
+        ),
+    ];
+    for &(module, code, what, interp_only) in cases {
+        for backend in ["auto", "interp", "jit"] {
+            let (s, c) = (
+                format!("{SPECS}/{module}.tla"),
+                format!("{SPECS}/{module}.cfg"),
+            );
+            let args = [
+                "check",
+                &s,
+                &c,
+                "--cpu",
+                "--no-cache",
+                "--json",
+                "--cpu-backend",
+                backend,
+            ];
+            let out = tier0(&args).output().expect("run warpspec");
+            let v = json(&out);
+            let at = format!("{module} under {backend}: {v}");
+            let refused = matches!(code, 10 | 75) || (backend == "interp" && interp_only);
+            if refused {
+                assert_eq!(out.status.code(), Some(1), "{at}");
+                assert_eq!(v["error"]["kind"], "generation", "{at}");
+                continue;
+            }
+            assert_eq!(out.status.code(), Some(code), "{at}");
+            match code {
+                0 => assert_eq!(counts(&v), (1, 2, 1), "{at}"),
+                12 => assert_eq!(v["violation"]["property"], what, "{at}"),
+                _ => assert_eq!(v["error"]["message"], what, "{at}"),
+            }
+            // the default backend hands what the interpreter refuses to the compiled model
+            if backend == "auto" && interp_only {
+                assert_eq!(outcome(&v), "declined", "{at}");
+            }
+        }
+    }
+}
+
 /// The options either tier would refuse are refused before tier 0 runs, and nothing is
 /// written
 #[test]
