@@ -3636,10 +3636,24 @@ impl<'a> Gen<'a> {
     /// For a side of `a = b` that is a variant record that may be an untyped model value
     /// instead: whether it is a record. None when neither side is one
     fn var_record(&self, cx: &mut Cx, a: &V, b: &V) -> Option<V> {
-        let (u, c) = [a, b].into_iter().find_map(|v| match v {
-            V::Var(u, c, _) if u.list.iter().any(crate::ty::is_atom_shape) => Some((u, c)),
-            _ => None,
-        })?;
+        let v = [a, b].into_iter().find(|v| self.holds_record(v))?;
+        self.is_record(cx, v)
+    }
+
+    /// Whether `v` is a variant record that may be an untyped model value instead
+    fn holds_record(&self, v: &V) -> bool {
+        matches!(v, V::Var(u, ..) if u.list.iter().any(crate::ty::is_atom_shape))
+    }
+
+    /// For a variant record that may be an untyped model value instead: whether it is a
+    /// record. None for any other value
+    fn is_record(&self, cx: &mut Cx, v: &V) -> Option<V> {
+        let V::Var(u, c, _) = v else {
+            return None;
+        };
+        if !self.holds_record(v) {
+            return None;
+        }
         let recs: Vec<String> = u
             .list
             .iter()
@@ -3698,8 +3712,21 @@ impl<'a> Gen<'a> {
     /// IF c THEN a ELSE b where a side is a variant record: the chosen field set, and each
     /// field from the side that has it, or from both when both may
     fn var_select(&self, cx: &mut Cx, c: &V, cs: &str, a: &V, b: &V) -> R<V> {
-        let (Some((sa, fa)), Some((sb, fb))) = (rec_parts(a), rec_parts(b)) else {
-            return Err(format!("cannot select between {a:?} and {b:?}"));
+        // one of several untyped model values is its own field set, with no fields
+        let parts = |v: &V| match v {
+            V::E(u, _)
+                if u.list
+                    .iter()
+                    .all(|x| matches!(x, CV::Model(m) if model_type(m).is_none())) =>
+            {
+                Some((v.clone(), vec![]))
+            }
+            _ => rec_parts(v),
+        };
+        let (Some((sa, fa)), Some((sb, fb))) = (parts(a), parts(b)) else {
+            // a value of another kind, such as a tuple, joins the variant record as one of
+            // the values either side may be
+            return self.enum_select(cx, cs, a, b);
         };
         let mut list = Vec::new();
         for sh in [&sa, &sb] {
@@ -3731,6 +3758,21 @@ impl<'a> Gen<'a> {
             out.push((n.clone(), v));
         }
         Ok(mk_var(u, code, out))
+    }
+
+    /// IF c THEN a ELSE b as one of the values either side may be
+    fn enum_select(&self, cx: &mut Cx, cs: &str, a: &V, b: &V) -> R<V> {
+        let fail = || format!("cannot select between {a:?} and {b:?}");
+        let mut list = possible(self, a).ok_or_else(fail)?;
+        list.extend(possible(self, b).ok_or_else(fail)?);
+        let CV::Set(list) = CV::set(list) else {
+            unreachable!()
+        };
+        let u = Rc::new(Univ::new(list));
+        let x = Self::under(cx, cs, true, |cx| self.enum_code(cx, a, &u))?;
+        let y = Self::under(cx, cs, false, |cx| self.enum_code(cx, b, &u))?;
+        let code = self.t(cx, "u64", format!("if {cs} {{ {x} }} else {{ {y} }}"));
+        Ok(V::E(u, code))
     }
 
     /// IF c THEN a ELSE b, with c a runtime boolean
@@ -6716,10 +6758,12 @@ impl<'a> Gen<'a> {
     }
 
     /// Whether the constant `x` is of the kind values of the aggregate or boolean type `t`
-    /// are, so encoding it yields its bits or a check on its shape rather than no encoding
+    /// are, so encoding it yields its bits or a check on its shape rather than no encoding;
+    /// a variant record also holds untyped model values, which file themselves as shapes
     fn holds_kind(t: &Ty, x: &CV) -> bool {
         match t {
             Ty::Bool => matches!(x, CV::Bool(_)),
+            Ty::Var { .. } => x.graph().is_some() || rec_parts(&V::C(x.clone())).is_some(),
             _ => x.graph().is_some(),
         }
     }
@@ -10401,7 +10445,8 @@ impl<'a> Gen<'a> {
     /// EXCEPT can rebuild it. The keys are those of the largest group of members sharing one
     /// domain; the value being any other member stops the run, as TLC's EXCEPT would fail.
     /// Members that are no function at all, such as the model value a PlusCal variable starts
-    /// at before it holds a record, raise TLC's error where the value is one of them
+    /// at before it holds a record, raise TLC's error where the value is one of them. An enum
+    /// that also holds functions of another kind, such as tuples, is left as it is
     fn unpack_enum(&self, cx: &mut Cx, v: V) -> R<V> {
         let V::E(u, _) = &v else { return Ok(v) };
         let u = u.clone();
@@ -10409,6 +10454,10 @@ impl<'a> Gen<'a> {
             .list
             .iter()
             .partition(|x| matches!(x, CV::Rec(_) | CV::Fun(_)));
+        // functions of another kind, such as tuples, take the EXCEPT member by member
+        if other.iter().any(|x| x.graph().is_some()) {
+            return Ok(v);
+        }
         let recs = !shaped.is_empty() && shaped.iter().all(|x| matches!(x, CV::Rec(_)));
         let funs = !shaped.is_empty() && shaped.iter().all(|x| matches!(x, CV::Fun(_)));
         if !(recs || funs) {
@@ -10453,6 +10502,42 @@ impl<'a> Gen<'a> {
         } else {
             V::Fun(fs)
         })
+    }
+
+    /// The EXCEPT of one of several constants of different kinds, such as a tuple and a
+    /// record a variable holds by turns: each member's own, where it is the one held, and
+    /// TLC's error where the one held is no function
+    fn enum_except(
+        &self,
+        cx: &mut Cx,
+        env: &Env<'a>,
+        u: &Rc<Univ>,
+        c: &str,
+        path: &'a [PathEl],
+        e: &'a Ast,
+    ) -> R<V> {
+        let mut acc: Option<V> = None;
+        for (i, x) in u.list.iter().enumerate().rev() {
+            let hit = format!("{c} == {i}");
+            let one = Self::under(cx, &hit, true, |cx| {
+                if x.graph().is_none() {
+                    self.check(cx, "false".into(), Kind::Error);
+                    return Ok(None);
+                }
+                self.except(cx, env, V::C(x.clone()), path, e).map(Some)
+            })?;
+            let Some(one) = one else {
+                continue;
+            };
+            acc = Some(match acc {
+                None => one,
+                Some(rest) => {
+                    let held = V::B(self.t(cx, "bool", hit));
+                    self.select(cx, &held, one, rest)?
+                }
+            });
+        }
+        acc.ok_or_else(|| "EXCEPT on an enum of no function".into())
     }
 
     fn except(&self, cx: &mut Cx, env: &Env<'a>, v: V, path: &'a [PathEl], e: &'a Ast) -> R<V> {
@@ -10535,6 +10620,9 @@ impl<'a> Gen<'a> {
         {
             self.check(cx, "false".into(), Kind::Error);
             return Ok(v);
+        }
+        if let V::E(u, c) = &v {
+            return self.enum_except(cx, env, u, c, path, e);
         }
         let g = graph(&v).ok_or_else(|| format!("EXCEPT on a non-function {v:?}"))?;
         let mut out = Vec::new();
@@ -10638,6 +10726,17 @@ impl<'a> Gen<'a> {
                 V::E(..) => self
                     .enum_domain(cx, &v)?
                     .ok_or("DOMAIN of a non-function")?,
+                // an untyped model value a variant record may be instead is TLC's error, and
+                // a record has its field set's names
+                V::Var(..) => {
+                    if let Some(rec) = self.is_record(cx, &v)
+                        && !matches!(rec, C(CV::Bool(true)))
+                    {
+                        self.check(cx, bv(&rec)?, Kind::Error);
+                    }
+                    self.enum_domain(cx, &v)?
+                        .ok_or("DOMAIN of a non-function")?
+                }
                 _ => C(CV::set(
                     graph(&v)
                         .ok_or("DOMAIN of a non-function")?

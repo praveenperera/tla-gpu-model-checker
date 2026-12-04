@@ -1099,6 +1099,27 @@ impl<'a> Gen<'a> {
     /// Whether two function-like values, one of them a map, are equal: the same domain, and
     /// the same value at each key in it
     pub(super) fn map_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
+        // an untyped model value a variant record may hold is unequal to any function, so
+        // the functions are compared, and their errors raised, only where both are records
+        let mut recs = V::C(CV::Bool(true));
+        for v in [a, b] {
+            if let Some(r) = self.is_record(cx, v) {
+                recs = self.and(cx, recs, r)?;
+            }
+        }
+        match recs {
+            V::C(CV::Bool(true)) => self.fns_eq(cx, a, b),
+            V::C(_) => Ok(V::C(CV::Bool(false))),
+            recs => {
+                let cs = bv(&recs)?;
+                let eq = Self::under(cx, &cs, true, |cx| self.fns_eq(cx, a, b))?;
+                self.and(cx, recs, eq)
+            }
+        }
+    }
+
+    /// [`Gen::map_eq`] where neither side is an untyped model value
+    fn fns_eq(&self, cx: &mut Cx, a: &V, b: &V) -> R<V> {
         let Some(keys) = self.map_keys(a, b) else {
             self.not_fn_error(cx, a, b);
             return Ok(V::C(CV::Bool(false)));

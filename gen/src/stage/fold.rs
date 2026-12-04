@@ -12,10 +12,13 @@
 //! on a set `{x1, ..., xn}`, listed in CHOOSE's order, are `f[{x1..xn}]`, `f[{x2..xn}]`, down
 //! to `f[{}]`, so its value is `step(x1, step(x2, ... step(xn, base)))`. That is staged once
 //! per member the set may hold, last first, each step taken where the set holds its member.
-//! The steps run innermost first, as TLC evaluates them, so an error or 32-bit overflow is
-//! met on the same partial result TLC meets it on. Only a scalar accumulator, such as an
-//! integer sum, is folded this way; the runtime recursion loops (`rec`) are tried first and
-//! take the sequences and sets that `\o`, `\cup` and `Append` build
+//! The steps run innermost first, as TLC's values come back, so an error or 32-bit overflow
+//! is met on the same partial result TLC meets it on. That order is TLC's only where every
+//! step evaluates its recursive call, whatever its member, and nothing the fold evaluates
+//! prints, asserts or reads or writes TLC's registers; any other fold recurses as before.
+//! Only a scalar accumulator, such as an integer sum, is folded this way; the runtime
+//! recursion loops (`rec`) are tried first and take the sequences and sets that `\o`,
+//! `\cup` and `Append` build
 
 use super::*;
 
@@ -27,6 +30,10 @@ const FOLD_ACC: &str = "fold!acc";
 
 /// A recursive operator's body as a fold over its set parameter
 struct Fold<'a> {
+    /// The set parameter's name in the body
+    set: &'a str,
+    /// For a recursive function, the test that its argument is in its domain
+    domain: Option<&'a Ast>,
     /// The value at the empty set
     base: &'a Ast,
     /// The name the CHOOSE's element is bound to in `step`
@@ -49,12 +56,45 @@ impl<'a> Gen<'a> {
             return Ok(None);
         }
         let (s, domain, body) = peel_function(p, body);
-        let Some(fold) = self.fold_shape(n, s, body) else {
+        let Some(mut fold) = self.fold_shape(n, s, body) else {
             return Ok(None);
         };
+        fold.domain = domain;
+        // TLC evaluates the outermost step first, so a step that may skip its recursive call
+        // or that has effects only folds innermost first where neither can show; the
+        // element is bound so that its name hides any definition it shares
+        let step_env = bind(scope, fold.elem, Bind::Val(V::C(CV::Bool(true))));
+        let mut seen = HashSet::new();
+        if !self.pure(fold.base, scope, &mut seen)
+            || !self.pure(fold.step, &step_env, &mut seen)
+            || domain.is_some_and(|d| !self.pure(d, scope, &mut seen))
+            || !self.forces(fold.step, &Strict::top(step_env), 0)
+        {
+            return Ok(None);
+        }
+        // a fold that turns out not to apply leaves no statement or check behind, as the
+        // recursion that stages the call instead may never reach what the fold staged
+        let saved = cx.clone();
+        let r = self.fold_staged(cx, &fold, p, scope, arg);
+        if matches!(r, Ok(None)) {
+            *cx = saved;
+        }
+        r
+    }
+
+    /// The staged fold of `arg` by `fold`, or None if its members or base do not fold, with
+    /// what was staged so far left in `cx`
+    fn fold_staged(
+        &self,
+        cx: &mut Cx,
+        fold: &Fold<'a>,
+        p: &str,
+        scope: &Env<'a>,
+        arg: &V,
+    ) -> R<Option<V>> {
         // a function's argument outside its domain is TLC's error; the domain is a SUBSET,
         // so the smaller sets the recursion passes on stay in it
-        if let Some(domain) = domain {
+        if let Some(domain) = fold.domain {
             let env = bind(scope, p, Bind::Val(arg.clone()));
             match self.ev(cx, &env, domain)? {
                 V::C(CV::Bool(true)) => {}
@@ -63,13 +103,13 @@ impl<'a> Gen<'a> {
             }
         }
         // the members in CHOOSE's order, each with whether the set holds it
-        let env = bind(scope, s, Bind::Val(arg.clone()));
+        let env = bind(scope, fold.set, Bind::Val(arg.clone()));
         let members = self.search_bindings(cx, &env, std::slice::from_ref(fold.bound))?;
         if members.len() > MAX_FOLD_MEMBERS {
             return Ok(None);
         }
         // the base is reached on every set, at the end of the chain of calls
-        let base_env = bind(scope, s, Bind::Val(V::C(CV::Set(vec![]))));
+        let base_env = bind(scope, fold.set, Bind::Val(V::C(CV::Set(vec![]))));
         let mut acc = self.ev(cx, &base_env, fold.base)?;
         // each partial value is chosen by whether the set holds its member, which is one
         // value for a scalar but not for a sequence or set that grows per member, whose
@@ -98,7 +138,7 @@ impl<'a> Gen<'a> {
     /// The fold `body` of operator `n` with set parameter `s` is, if it is one: `IF s = {}
     /// THEN base ELSE LET x == CHOOSE x \in s : TRUE IN step` (or the test negated, its arms
     /// swapped), where `step` names `s` and `n` only in calls `n(s \ {x})`
-    fn fold_shape(&self, n: &str, s: &str, body: &'a Ast) -> Option<Fold<'a>> {
+    fn fold_shape(&self, n: &str, s: &'a str, body: &'a Ast) -> Option<Fold<'a>> {
         let (base, elem, bound, inner) = fold_parts(n, s, body)?;
         // the step is rebuilt once per operator body, so the staged code it memoizes by
         // address is shared between calls
@@ -113,12 +153,215 @@ impl<'a> Gen<'a> {
             }
         }?;
         Some(Fold {
+            set: s,
+            domain: None,
             base,
             elem,
             bound,
             step,
         })
     }
+
+    /// Whether evaluating `e` in `env` reaches no operator in [`EFFECTS`], through the
+    /// definitions and operator arguments it names; `seen` holds the bodies already walked,
+    /// each with its scope
+    fn pure(&self, e: &'a Ast, env: &Env<'a>, seen: &mut HashSet<(usize, u64)>) -> bool {
+        if let Ast::Ident(x) | Ast::Apply(x, _) = e {
+            // a name bound inside `e` may resolve to an outer one here, which only walks more
+            let reached = match lookup(env, x) {
+                Some(Bind::Op(_, _, body, scope) | Bind::Lazy(body, scope)) => {
+                    Some((*body, scope.clone()))
+                }
+                Some(Bind::Val(_)) => None,
+                None => self.defs.get(x.as_str()).map(|d| (&d.body, None)),
+            };
+            match reached {
+                Some((body, scope)) => {
+                    let key = (body as *const Ast as usize, frame_id(&scope));
+                    if seen.insert(key) && !self.pure(body, &scope, seen) {
+                        return false;
+                    }
+                }
+                None if lookup(env, x).is_none() && is_effect(x) => return false,
+                None => {}
+            }
+        }
+        warpspec_syntax::lower::children(e)
+            .into_iter()
+            .all(|c| self.pure(c, env, seen))
+    }
+
+    /// Whether evaluating `e` surely evaluates one of `st`'s forced names, whichever values
+    /// it reads: TLC evaluates both operands of an arithmetic or comparison operator and the
+    /// arguments of a built-in operator, but only the arm of an IF it takes, a conjunction
+    /// or disjunction up to its first deciding operand, and an operator's argument where
+    /// its body evaluates the parameter
+    fn forces(&self, e: &'a Ast, st: &Strict<'a>, depth: usize) -> bool {
+        let f = |x: &'a Ast| self.forces(x, st, depth);
+        match e {
+            Ast::Ident(x) => st.forced.contains(x.as_str()),
+            Ast::Not(x) | Ast::Neg(x) | Ast::Field(x, _) | Ast::Prefix(_, x) => f(x),
+            Ast::And(xs) | Ast::Or(xs) => xs.first().is_some_and(f),
+            Ast::Bin("=>", l, _) => f(l),
+            Ast::Bin(_, l, r) => f(l) || f(r),
+            Ast::If(c, a, b) => f(c) || f(a) && f(b),
+            Ast::Case(arms, other) => {
+                arms.first().is_some_and(|(g, _)| f(g))
+                    || other.as_deref().is_some_and(f) && arms.iter().all(|(_, a)| f(a))
+            }
+            Ast::App(g, args) => f(g) || args.iter().any(f),
+            Ast::Tuple(xs) | Ast::SetEnum(xs) => xs.iter().any(f),
+            Ast::Record(fields) => fields.iter().any(|(_, x)| f(x)),
+            Ast::Let(defs, body) => {
+                let mut inner = st.clone();
+                for d in defs {
+                    inner.hide(&d.name);
+                    if d.params.is_empty() {
+                        // a definition is evaluated where it is first read
+                        if self.forces(&d.body, &inner, depth) {
+                            inner.forced.insert(d.name.as_str());
+                        }
+                    } else {
+                        inner.lets.push(&**d);
+                    }
+                }
+                self.forces(body, &inner, depth)
+            }
+            Ast::Apply(name, args) => self.forces_call(name, args, st, depth),
+            _ => false,
+        }
+    }
+
+    /// Whether the call `name(args)` surely evaluates one of `st`'s forced names
+    fn forces_call(&self, name: &str, args: &'a [Ast], st: &Strict<'a>, depth: usize) -> bool {
+        // past this many nested calls the step is taken to skip its recursive call
+        const MAX_DEPTH: usize = 16;
+        let forcing = |params: &'a [String]| -> HashSet<&'a str> {
+            args.iter()
+                .zip(params)
+                .filter(|(a, _)| self.forces(a, st, depth))
+                .map(|(_, p)| p.as_str())
+                .collect()
+        };
+        if st.opaque.contains(name) || depth >= MAX_DEPTH {
+            return false;
+        }
+        // an operator's body sees its parameters, and a LET operator's also the names it
+        // is defined among
+        if let Some(&d) = st.lets.iter().rev().find(|d| d.name == name) {
+            let mut inner = st.clone();
+            for p in &d.params {
+                inner.hide(p);
+            }
+            inner.forced.extend(forcing(&d.params));
+            inner.opaque.extend(op_params(&d.params, &d.op_arity));
+            return self.forces(&d.body, &inner, depth + 1);
+        }
+        let callee = match lookup(&st.env, name) {
+            Some(Bind::Op(params, arity, body, scope)) => {
+                let opaque = arity.map_or(vec![], |a| op_params(params, a));
+                Some((*params, *body, scope.clone(), opaque))
+            }
+            Some(_) => return false,
+            None => self.defs.get(name).map(|&d| {
+                (
+                    d.params.as_slice(),
+                    &d.body,
+                    None,
+                    op_params(&d.params, &d.op_arity),
+                )
+            }),
+        };
+        match callee {
+            Some((params, body, env, opaque)) => {
+                let inner = Strict {
+                    forced: forcing(params),
+                    opaque: opaque.into_iter().collect(),
+                    lets: vec![],
+                    env,
+                };
+                self.forces(body, &inner, depth + 1)
+            }
+            // a built-in operator evaluates its arguments, bar the effects the fold refuses
+            None => args.iter().any(|a| self.forces(a, st, depth)),
+        }
+    }
+}
+
+/// What [`Gen::forces`] knows of a scope
+#[derive(Clone)]
+struct Strict<'a> {
+    /// The names whose evaluation evaluates the recursive call
+    forced: HashSet<&'a str>,
+    /// Operator parameters, whose operator is not known here
+    opaque: HashSet<&'a str>,
+    /// The LET operators with parameters defined around the expression
+    lets: Vec<&'a Def>,
+    /// The scope the expression's other names resolve in
+    env: Env<'a>,
+}
+
+impl<'a> Strict<'a> {
+    /// The scope of a fold's step, where only [`FOLD_ACC`] is forced
+    fn top(env: Env<'a>) -> Self {
+        Strict {
+            forced: HashSet::from([FOLD_ACC]),
+            opaque: HashSet::new(),
+            lets: vec![],
+            env,
+        }
+    }
+
+    /// Hides the outer meaning of `name`, which a definition or parameter binds again
+    fn hide(&mut self, name: &str) {
+        self.forced.remove(name);
+        self.opaque.remove(name);
+        self.lets.retain(|d| d.name != name);
+    }
+}
+
+/// The operator parameters among `params`, by their arities
+fn op_params<'a>(params: &'a [String], arity: &[usize]) -> Vec<&'a str> {
+    params
+        .iter()
+        .zip(arity)
+        .filter(|(_, a)| **a > 0)
+        .map(|(p, _)| p.as_str())
+        .collect()
+}
+
+/// The operators whose value depends on what TLC evaluated before them or that act on the
+/// world: TLC's registers, printing, assertions, random choice, the clock and its file and
+/// process I/O
+const EFFECTS: &[&str] = &[
+    "TLCSet",
+    "TLCGet",
+    "Print",
+    "PrintT",
+    "Assert",
+    "RandomElement",
+    "JavaTime",
+    "JsonSerialize",
+    "ndJsonSerialize",
+    "JsonDeserialize",
+    "ndJsonDeserialize",
+    "CSVWrite",
+    "CSVRead",
+    "CSVRecords",
+    "IOSerialize",
+    "IODeserialize",
+    "Serialize",
+    "Deserialize",
+    "IOExec",
+    "IOEnvExec",
+    "IOExecTemplate",
+    "IOEnvExecTemplate",
+];
+
+/// Whether `name`, possibly qualified, is one of [`EFFECTS`]
+fn is_effect(name: &str) -> bool {
+    let bare = name.rsplit('!').next().unwrap_or(name);
+    EFFECTS.contains(&bare)
 }
 
 /// A recursive function `f[s \in SUBSET S] == e` lowers to `f!app($arg) == CASE $arg \in

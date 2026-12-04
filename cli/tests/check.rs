@@ -10045,3 +10045,43 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     assert!(v["trace"].is_null(), "{v}");
     assert_eq!(p[0], "<<[x |-> 0], [x |-> 1], [x |-> 2]>>", "{v}");
 }
+
+/// A variable that is NULL or one of many records, typed as a variant record, compared with
+/// functions, joined with other model values and field sets, chosen by IF against model
+/// values and tuples, and given to DOMAIN; an EXCEPT on a value that is a tuple or a record
+/// by turns; and folds over a runtime set that write TLC's registers, skip their recursive
+/// call or never reach their base, each against TLC 2026.11.28's verdict and counts
+#[test]
+fn variant_records_and_set_folds_match_tlc() {
+    let check = |spec: &str| {
+        let out = run(&[
+            "check",
+            &format!("specs/regress/{spec}.tla"),
+            &format!("specs/regress/{spec}.cfg"),
+            "--cpu",
+            "--json",
+        ]);
+        json(&out)
+    };
+    for (spec, want) in [
+        ("VarNullFunEq", (132, 8582, 2)),
+        ("VarModelJoin", (268, 17960, 2)),
+        ("VarModelSelect", (264, 17164, 2)),
+        ("EnumExceptKinds", (3, 7, 2)),
+        ("FoldSkippedCall", (3, 6, 1)),
+        ("FoldBaseUnreached", (4, 8, 1)),
+    ] {
+        let v = check(spec);
+        assert_eq!(v["result"], "ok", "{spec}: {v}");
+        assert_eq!(counts(&v), want, "{spec}: {v}");
+    }
+    // TLC runs the outermost step first, so its register holds the first member last
+    let v = check("FoldRegisterOrder");
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    // DOMAIN of NULL is TLC's error in the initial state
+    let v = check("VarNullDomain");
+    assert_eq!(v["result"], "error", "{v}");
+    assert_eq!(v["error"]["kind"], "evaluation", "{v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+}
