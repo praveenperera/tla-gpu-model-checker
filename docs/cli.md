@@ -37,6 +37,8 @@ Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the mo
 - Liveness runs on the CPU, on Metal and on NVIDIA GPUs. A GPU holds the state graph in its memory; the CPU moves it to disk past its memory budget. On NVIDIA it needs the default direct PTX kernels: a model NVRTC compiles, a cfg with a `SYMMETRY`, a model that checks the states a `CONSTRAINT` prunes and a graph the GPU cannot hold check liveness on the CPU. Liveness under `VIEW` is refused.
 - The GPU runs the plain breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, `VIEW` and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks. A model with `PROPERTIES` simulates on the CPU unless `--skip-liveness`.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused. A `POSTCONDITION` reads the finished run's counters.
+- `_POSSIBLE` is counted only by the CPU's breadth-first search, so `--gpu`, `--simulate`, `--continue`, `--dfid`, `--compact`, `--spill` and checkpoints are refused with it. What depends on TLC's exploration order, worker timing or prints as it explores is refused rather than guessed (see [architecture.md](architecture.md#_possible)).
+- `TLCGet("config")` reports polynomial 0 without `-fp` and seed 0 for a search without `-seed`, where TLC picks both at random.
 
 ### Output
 
@@ -47,6 +49,8 @@ A search that runs longer than 2 seconds shows its progress on stderr: the depth
 ### Counterexamples, VIEW and SYMMETRY
 
 Invariant, deadlock and `[][A]_v` violations print a shortest counterexample, and liveness violations print the lasso's stem and cycle. Each state prints through the cfg's `ALIAS` when it names one, as TLC prints it.
+
+The cfg's `POSTCONDITION`s are checked once the search is done. Its `_POSSIBLE` predicates, state predicates and actions the search must witness at least once, are counted as TLC counts them, with TLC's error and exit code 10 for one never witnessed.
 
 `VIEW` (fingerprints taken over the view, safety only) and `SYMMETRY` are supported. Liveness under `SYMMETRY` is checked over every state, so its verdict is that of the spec without the symmetry, with a note saying so. `--unsafe-symmetry-liveness` checks it over the symmetry-reduced graph as TLC does instead: up to N! fewer states, but like TLC it can miss a violation or report one no behavior has. A `PROPERTY` that needs a tableau, such as `P ~> Q`, is still checked over every state.
 
@@ -90,6 +94,8 @@ warpspec tlc -help
 ```
 
 It always uses TLC's 32-bit integers (`--tlc-ints`). It runs `-coverage`, `-dump`, `-dump dot`, `-dumpTrace json|tla` and `-difftrace`; [architecture.md](architecture.md#exit-codes-and-tlcs-command-line) lists where its output differs from TLC's.
+
+`-postCondition MOD!OP` checks an operator of another module once the check is done, before the cfg's `_POSSIBLE` predicates and `POSTCONDITION`s. `-userFile FILE` sends what `Print` and `PrintT` print to `FILE`, `-view` prints each counterexample state as the cfg's `VIEW` of it, and `-fp N` and `-seed N` are what `TLCGet("config")` reports, all as TLC does.
 
 Under `SYMMETRY`, `warpspec tlc` checks temporal `PROPERTIES` over the reduced graph as TLC does, with TLC's warning that this can miss violations. Its one option of its own, `--sound-symmetry-liveness`, checks them over every state as `warpspec check` does.
 
