@@ -787,7 +787,16 @@ impl<'a> Gen<'a> {
     fn enumerate_ident(&self, e: &'a Ast, n: &'a str, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
             let e2 = e2.clone();
-            return self.enumerate_in(a, &e2, br);
+            // TLC hands an operator its argument with the instance's substitution already
+            // made, primes included, so `B(d) == ENABLED d` called as `B(A)` in an instance
+            // primes the substitutes, while `ENABLED A` stated there primes A's own variables
+            let mut br = br;
+            let was = br.fresh.take();
+            let mut out = self.enumerate(a, &e2, br)?;
+            for b in &mut out {
+                b.fresh = was.clone();
+            }
+            return Ok(out);
         }
         if lookup(env, n).is_none() && !self.is_var(n) && !self.consts.contains_key(n) {
             let n2 = self.subst.get(n).map(|s| s.as_str()).unwrap_or(n);
@@ -1278,8 +1287,9 @@ impl<'a> Gen<'a> {
     }
 
     /// Init and Next from the cfg's SPECIFICATION `Init /\ [][Next]_v /\ ...`, and its
-    /// fairness conjuncts; several state predicates are conjoined into one Init
-    pub fn spec_parts(&self, spec: &str) -> R<(&'a Ast, &'a Ast, Vec<&'a Ast>)> {
+    /// fairness conjuncts; several state predicates are conjoined into one Init, and none
+    /// leaves Init out, which TLC refuses only when the spec has variables
+    pub fn spec_parts(&self, spec: &str) -> R<(Option<&'a Ast>, &'a Ast, Vec<&'a Ast>)> {
         let d = self
             .spec_def(spec)
             .ok_or_else(|| format!("no definition {spec} without parameters"))?;
@@ -1349,11 +1359,13 @@ impl<'a> Gen<'a> {
             }
         }
         walk(self, &d.body, &mut inits, &mut next, &mut fair)?;
-        let init: &'a Ast = match inits.len() {
-            0 => return Err("SPECIFICATION has no Init".into()),
-            1 => inits[0],
+        let init: Option<&'a Ast> = match inits.len() {
+            0 => None,
+            1 => Some(inits[0]),
             // the generator runs once per model, so leaking the joined Init is free
-            _ => Box::leak(Box::new(Ast::And(inits.into_iter().cloned().collect()))),
+            _ => Some(Box::leak(Box::new(Ast::And(
+                inits.into_iter().cloned().collect(),
+            )))),
         };
         Ok((
             init,

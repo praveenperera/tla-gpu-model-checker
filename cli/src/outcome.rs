@@ -129,6 +129,9 @@ pub enum EvalError {
     EncodingOverflow(OverflowSite),
     /// Evaluating the cfg's VIEW on an initial state failed (TLC's exit 75)
     InitView,
+    /// Computing the initial states raised an error TLC raises there too, such as
+    /// `Tail(<<>>)`, before any initial state (TLC's exit 75)
+    Init(String),
     /// `--tlc-ints`: an error of TLC's 32-bit integer arithmetic, such as an overflow
     Int { at: OverflowAt, error: IntError },
     /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, which TLC fails on before it
@@ -403,7 +406,9 @@ impl Verdict {
             ) => 76,
             // TLC's exit for an error raised while computing a successor or its fingerprint
             Self::Error(
-                EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::InitView,
+                EvalError::EncodingOverflow(OverflowSite::Next { .. })
+                | EvalError::InitView
+                | EvalError::Init(_),
             ) => 75,
             Self::Error(EvalError::Int { at, .. }) => match at {
                 OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => 75,
@@ -583,6 +588,10 @@ pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
     // `ASSUME at <where>: why` when TLC requires every ASSUME to evaluate
     if msg.starts_with("Assumption ") || msg.starts_with("ASSUME ") {
         return Verdict::Error(EvalError::Assumption(msg));
+    }
+    // compile_staged in gen/src/main.rs (`INIT_EVAL_ERROR`)
+    if msg.starts_with("Evaluating the initial states failed") {
+        return Verdict::Error(EvalError::Init(msg));
     }
 
     let hint = if msg.contains("not found") && msg.contains("module") {
@@ -863,6 +872,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         }
         EvalError::Assumption(_)
         | EvalError::InitView
+        | EvalError::Init(_)
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,
     }

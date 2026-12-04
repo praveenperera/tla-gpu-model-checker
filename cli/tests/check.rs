@@ -932,6 +932,113 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
     );
 }
 
+/// Generator gaps found against TLC, each now checked as TLC checks it: IF over a singleton
+/// literal set, unions of runtime records, Init values of differing shapes, Init's evaluation
+/// errors, `[j \in 1..n |-> e]` past a word, `<-` with a built-in constant, a PROPERTY or
+/// INVARIANT that is a constant, EXCEPT and SelectSeq over empty or enum-typed functions,
+/// `:>` and `@@` with runtime keys, set operations mixing model values with integers, Bags'
+/// IsABag as TLC's Java computes it, ENABLED of an operator argument in an instance, sequences
+/// of tuples checked by index, and a SPECIFICATION over no variables or without Init. The
+/// verdict and a pass's counts are TLC's, read from specs/regress/manifest.json, whose TLC
+/// logs are under results/tlc/regress
+#[test]
+fn generator_parity_fixtures_match_tlc() {
+    const MODULES: &[&str] = &[
+        "IfRecordSingleton",
+        "IfIntSingleton",
+        "GrowFixpoint",
+        "SetMapImages",
+        "UnionOverflow",
+        "ShapeTupLonger",
+        "ShapeTupShorter",
+        "ShapeTupBool",
+        "ShapeTupEmpty",
+        "ShapeRecFields",
+        "ShapeTupAppend",
+        "InitTailEmpty",
+        "InitAssertFails",
+        "HeadTailUnreached",
+        "FuncLitWide",
+        "FuncLitRuntimeN",
+        "FuncLitRuntimeTyped",
+        "SubstFalse",
+        "SubstFalseUnused",
+        "SubstBuiltin",
+        "PropConst",
+        "PropConstFalse",
+        "InvConstFalse",
+        "EmptyExcept",
+        "EmptySelect",
+        "SelectSeqTuple",
+        "EmptyEnumOps",
+        "EnumSelect",
+        "FunMerge",
+        "FunMergeOver",
+        "SetMinusModel",
+        "ConcatEnum",
+        "BagsOverride",
+        "EnabledInstanceArg",
+        "EnabledInstanceTlc",
+        "SeqTupleInv",
+        "StatelessInit",
+        "StatelessSpec",
+        "SpecWithoutInit",
+    ];
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
+    )
+    .expect("manifest json");
+    let mut models = Vec::new();
+    for m in MODULES {
+        let path = format!("specs/regress/{m}.tla");
+        let entry = manifest["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .find(|e| e["path"] == path.as_str())
+            .unwrap_or_else(|| panic!("{path} is in the manifest"));
+        for model in entry["models"].as_array().expect("models") {
+            models.push((path.clone(), model.clone()));
+        }
+    }
+    // each check spends most of its time starting up, so they run side by side
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = models
+            .iter()
+            .map(|(spec, model)| {
+                scope.spawn(move || {
+                    let cfg = model["path"].as_str().expect("cfg");
+                    let out = run(&["check", spec, cfg, "--cpu", "--json"]);
+                    let v = json(&out);
+                    let result = model["result"].as_str().expect("result");
+                    let code = out.status.code();
+                    let fine = match result {
+                        "success" => {
+                            let want = (
+                                model["distinctStates"].as_u64().expect("distinct"),
+                                model["totalStates"].as_u64().expect("total"),
+                                model["stateDepth"].as_u64().expect("depth"),
+                            );
+                            code == Some(0) && counts(&v) == want
+                        }
+                        "evaluation error" => code == Some(75) && v["result"] == "error",
+                        "config error" => code == Some(151),
+                        r => {
+                            let inv = r.strip_prefix("safety failure: ").expect("a verdict");
+                            code == Some(12) && v["violation"]["property"] == inv
+                        }
+                    };
+                    (!fine).then(|| format!("{cfg}: TLC {result}, warpspec {code:?} {v}"))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|r| r.join().expect("a check"))
+            .collect()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
 /// Subexpression selectors evaluate as TLC evaluates them: Selectors holds with TLC's counts,
 /// and SelectorsViolated breaks `Q!(3)` on TLC's trace, x = 0, 2, 4
 #[test]
