@@ -159,7 +159,14 @@ pub(super) fn tlc_eq(a: &CV, b: &CV) -> Option<bool> {
             let ys: Vec<&CV> = ys.iter().collect();
             pairwise(&xs, &ys)
         }
-        _ => Some(a == b),
+        _ if a == b => Some(true),
+        // a described set compares by its members as TLC lists them; one too large or
+        // infinite to list compares by its description
+        (CV::Sym(_), _) | (_, CV::Sym(_)) => match (a.elems(), b.elems()) {
+            (Ok(xs), Ok(ys)) => tlc_eq(&CV::listed(xs), &CV::listed(ys)),
+            _ => Some(false),
+        },
+        _ => Some(false),
     }
 }
 

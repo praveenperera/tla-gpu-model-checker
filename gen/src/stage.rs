@@ -2179,7 +2179,12 @@ fn cv_tlc_eq(x: &CV, y: &CV, ord: &TlcOrder) -> R<bool> {
         return Err(clash_error(&V::C(x.clone()), &V::C(y.clone())));
     }
     if matches!(x, CV::Sym(_)) || matches!(y, CV::Sym(_)) {
-        return set_eq(x, y);
+        if x == y {
+            return Ok(true);
+        }
+        // TLC compares a described set's members as it lists them, so `[S -> 0..1]` against
+        // `[S -> BOOLEAN]` stops on 0 against FALSE rather than being unequal
+        return cv_tlc_eq(&CV::listed(x.elems()?), &CV::listed(y.elems()?), ord);
     }
     let pairs = match (x, y) {
         (CV::Set(a), CV::Set(b)) if a.len() == b.len() => match (ord.sort(a), ord.sort(b)) {

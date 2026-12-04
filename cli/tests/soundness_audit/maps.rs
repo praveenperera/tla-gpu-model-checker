@@ -1,7 +1,8 @@
 //! Runtime `k :> v` and `f @@ g`: a key that may be one of values of several kinds is placed
 //! without comparing it with the others, `@@` raises TLC's error where it compares two keys
 //! TLC cannot compare and nowhere else, a function with no key leaves the other operand as it
-//! is held, and a key in neither operand's domain converts no value
+//! is held, a key in neither operand's domain converts no value, and a described set compares
+//! by its members
 
 use std::path::Path;
 
@@ -110,6 +111,53 @@ fn merging_keys_tlc_cannot_compare_is_its_error() {
         let (code, v) = check(dir.path(), "ClashUnused", &tla, cfg, b);
         assert_eq!(code, Some(0), "{b}: {v}");
         assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
+    }
+}
+
+/// TLC compares a described set such as `[1..1 -> 0..1]` by its members, so against
+/// `[1..1 -> BOOLEAN]` it stops on 0 against FALSE, as a merge's keys or with `#`: each spec
+/// stops on its initial state x = 0 (exit 75), an ASSUME on such sets fails (exit 10), and sets
+/// that are equal, or unequal before a pair TLC cannot compare, raise nothing (exit 0)
+#[test]
+fn described_sets_tlc_cannot_compare_are_its_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |name: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLE x\nA == [1..1 -> 0..1]\nB == [1..1 -> BOOLEAN]\nK == IF x = 0 THEN A ELSE B\nInit == x = 0\nNext == x < 1 /\\ x' = x + 1\nInv == {inv}\n====\n"
+        )
+    };
+    let assume = |name: &str, assumption: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLE x\nASSUME {assumption}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let bare = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for (name, inv) in [
+            ("SetKeyRuntime", r"DOMAIN ((K :> x) @@ (B :> x)) # {}"),
+            ("SetKeyConst", r"DOMAIN ((A :> x) @@ (B :> x)) # {}"),
+            ("SetEqRuntime", "K # B"),
+        ] {
+            let (code, v) = check(dir.path(), name, &spec(name, inv), cfg, b);
+            assert_eq!(code, Some(75), "{name} {b}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{name} {b}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{name} {b}: {v}");
+            assert_eq!(trace(&v), [json!({"x": 0})], "{name} {b}: {v}");
+        }
+        for (name, assumption, exit) in [
+            ("FcnSets", r"[1..1 -> 0..1] # [1..1 -> BOOLEAN]", 10),
+            ("RcdSets", r"[a: 0..1] # [a: BOOLEAN]", 10),
+            ("SameFcnSets", r"[1..2 -> {0}] = [{1, 2} -> {0}]", 0),
+            (
+                "FirstUnequal",
+                r"[a: {1}, b: 0..1] # [a: {2}, b: BOOLEAN]",
+                0,
+            ),
+        ] {
+            let (code, v) = check(dir.path(), name, &assume(name, assumption), bare, b);
+            assert_eq!(code, Some(exit), "{name} {b}: {v}");
+        }
     }
 }
 
