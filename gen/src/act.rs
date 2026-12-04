@@ -58,6 +58,15 @@ pub type Rest<'a> = Option<(&'a [Ast], Env<'a>)>;
 /// A `Rest` entry without its lifetime, as `Gen::rest` holds it
 pub type RestErased = (&'static [Ast], Env<'static>);
 
+/// How a conjunction is reached in TLC's successor walk
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Entered {
+    /// as an action of its own, whose first conjunct TLC walks directly
+    Directly,
+    /// from the list of conjuncts still to come, as each of its conjuncts is
+    AsContinuation,
+}
+
 /// Why the SPECIFICATION was not split
 #[derive(Debug)]
 pub enum SpecRefusal {
@@ -527,7 +536,7 @@ impl<'a> Gen<'a> {
             return Ok(brs);
         }
         match e {
-            Ast::And(xs) => self.enumerate_and(xs, env, br),
+            Ast::And(xs) => self.enumerate_and(xs, env, br, Entered::Directly),
             // on a step whose successor is known, the composition is a Boolean
             Ast::Bin(op, ..) if *op == CDOT && self.cdot && br.step => {
                 self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
@@ -615,8 +624,12 @@ impl<'a> Gen<'a> {
         Ok(None)
     }
 
-    /// Each conjunct of `xs` in turn on every branch the ones before it leave
-    fn enumerate_and(&self, xs: &'a [Ast], env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+    /// Each conjunct of `xs` in turn on every branch the ones before it leave. TLC's successor
+    /// walk takes every conjunct after the first, and each of a continuation's, from its list
+    /// of conjuncts still to come, where once the successor has every variable assigned it
+    /// evaluates the rest as Booleans, forking no `\/` or `\E` and composing no `\cdot`
+    /// (Tool.java getNextStates0 and getNextStatesAllAssigned, with warnings on, as by default)
+    fn enumerate_and(&self, xs: &'a [Ast], env: &Env<'a>, br: Cx, entered: Entered) -> R<Vec<Cx>> {
         let outer = self.cont.get();
         let mut br = br;
         br.act.fixed |= xs.len() > 1;
@@ -624,9 +637,14 @@ impl<'a> Gen<'a> {
         for (i, x) in xs.iter().enumerate() {
             let mut next = Vec::new();
             let more = i + 1 < xs.len();
+            let listed = i > 0 || entered == Entered::AsContinuation;
             for b in brs {
                 if b.failed.is_some() || b.dead || b.rest_done {
                     next.push(b);
+                    continue;
+                }
+                if listed && self.walks_assigned(&b) {
+                    next.extend(self.guard_expr(b, env, x)?);
                     continue;
                 }
                 self.cont.set(outer || more);
@@ -646,6 +664,17 @@ impl<'a> Gen<'a> {
             }
         }
         Ok(brs)
+    }
+
+    /// Whether TLC's successor walk evaluates the conjuncts it takes from its list as Booleans
+    /// on branch `b`: Next's walk once every variable is assigned. ENABLED, a property's step
+    /// and Init are evaluated otherwise
+    fn walks_assigned(&self, b: &Cx) -> bool {
+        !b.witness
+            && !b.step
+            && !b.live
+            && !b.init
+            && self.vars.iter().all(|v| b.assigns.contains_key(v))
     }
 
     // TLC (with tlc2.tool.impl.Tool.cdot) collects A's successors, each A followed by the
@@ -763,7 +792,7 @@ impl<'a> Gen<'a> {
                     next.push(b);
                     continue;
                 }
-                match self.enumerate_and(xs, &env, b) {
+                match self.enumerate_and(xs, &env, b, Entered::AsContinuation) {
                     Ok(bs) => next.extend(bs),
                     Err(m) => {
                         r = Err(m);
@@ -1708,10 +1737,10 @@ impl<'a> Gen<'a> {
                     _ => init(a, env, parts),
                 },
             },
+            // TLC inlines a call of an operator with arguments and splits its body, so a
+            // FALSE or action conjunct an argument carries is found
             Ast::Apply(n, args) => match self.user_call(env, n, args) {
-                Ok(Some((body, e2))) if self.spec_temporal(body, &e2, depth) => {
-                    walk(body, &e2, parts)
-                }
+                Ok(Some((body, e2))) => walk(body, &e2, parts),
                 _ => init(a, env, parts),
             },
             _ => init(a, env, parts),

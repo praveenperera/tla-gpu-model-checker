@@ -18,6 +18,7 @@ use std::time::Instant;
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
+use crate::liveness::InitFailure;
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
     Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
@@ -529,17 +530,25 @@ pub fn run<P: Spec, D: Dev>(
     check_room(c[ctl::ERR], caps, slots)?;
     tot.gen_in = init.len() as u64;
     tot.gen_all = P::meta().init_generated;
-    // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
-    // initial states CONSTRAINT prunes too
-    let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
-    let err = if pruned != 0 { c[ctl::ERR] | crate::fairstep::ERR_INVARIANT } else { c[ctl::ERR] };
-    check::<P>(mask_deadlock(err, deadlock), first_failure(inv_code(c[ctl::INV]), pruned))?;
-    let (pred_err, atom_err) = match c[ctl::STATE_ERR] {
-        ctl::NONE => (0, 0),
-        _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),
-    };
-    atom_error::<P>(0, pred_err, true)?;
-    tot.distinct = c[ctl::STATES];
+    // TLC checks each initial state's invariants and then each property's initial predicate
+    // in turn, and stops at the first that fails before it checks the next state; the host
+    // has the initial states, so it finds that one here, in their order
+    let mut first = None;
+    let mut seen = HashSet::new();
+    let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
+    for s in init {
+        if !seen.insert(P::fingerprint(s)) {
+            continue;
+        }
+        bits.fill(0);
+        let e = P::live_state(s, true, &mut bits);
+        let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
+        if let Some(f) = InitFailure::of::<P>(P::invariants_hold(s), e, bit) {
+            first = Some(f);
+            break;
+        }
+    }
+    let err = mask_deadlock(c[ctl::ERR], deadlock);
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {
         let mut extra = json!({"device": device, "liveness": {"engine": "coloring", "states": tot.distinct, "edges": edges, "checks": P::meta().live.checks.len(), "fairness": P::meta().live.fair.len()}});
         if let Some((search_s, check_s, nodes, steps)) = live {
@@ -554,30 +563,39 @@ pub fn run<P: Spec, D: Dev>(
         }
         out
     };
-
-    // TLC checks a property's state-predicate conjuncts on the initial states, in their
-    // order, before it explores any; the host has them, so it checks them here
-    let mut seen = HashSet::new();
-    let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
-    for s in init {
-        if !seen.insert(P::fingerprint(s)) {
-            continue;
+    if let Some(p) = crate::liveness::pruned_init_property::<P>(init_pruned) {
+        check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
+        if p.error.is_some() {
+            atom_error::<P>(0, u64::from(P::meta().live.init[p.k].1) + 1, true)?;
         }
-        bits.fill(0);
-        P::live_state(s, true, &mut bits);
-        if let Some(&(name, _)) = P::meta().live.init
-            .iter()
-            .find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0)
-        {
-            return Ok(report(&tot, violation("initial", name), 0, None));
-        }
+        tot.distinct = c[ctl::STATES];
+        return Ok(report(&tot, violation("initial", P::meta().live.init[p.k].0), 0, None));
     }
-    for &code in init_pruned {
-        if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(code) {
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
+    // a pruned state's failed invariant is weighed with the kept states' as the safety search
+    // weighs them; the generator lists none where TLC meets a kept state's failed PROPERTY
+    // first
+    let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
+    if pruned != 0 {
+        check::<P>(err | crate::fairstep::ERR_INVARIANT, first_failure(inv_code(c[ctl::INV]), pruned))?;
+    }
+    match first {
+        None => check::<P>(err, inv_code(c[ctl::INV]))?,
+        Some(InitFailure::Invariant(code)) => check::<P>(err | crate::fairstep::ERR_INVARIANT, code)?,
+        Some(InitFailure::PropertyError(a)) => {
+            check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
+            atom_error::<P>(0, u64::from(a), true)?;
+        }
+        Some(InitFailure::Property(k)) => {
+            check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
+            tot.distinct = c[ctl::STATES];
             return Ok(report(&tot, violation("initial", P::meta().live.init[k].0), 0, None));
         }
     }
+    let atom_err = match c[ctl::STATE_ERR] {
+        ctl::NONE => 0,
+        _ => firsts::<P>(0, checks).state,
+    };
+    tot.distinct = c[ctl::STATES];
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     crate::generated::init_error::<P>()?;

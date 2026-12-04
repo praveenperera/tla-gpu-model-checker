@@ -1887,6 +1887,123 @@ pub enum InitFail {
     Property { at: usize, error: bool },
 }
 
+/// An initial state TLC checks, as Init finds it
+enum Found {
+    /// One the CONSTRAINT keeps, from this Init branch
+    Kept { branch: usize, fx: usize },
+    /// The next of `init_pruned`
+    Pruned { fx: usize },
+}
+
+/// Settles what follows from the first initial state that fails a check. TLC checks each
+/// initial state as Init finds it, the pruned ones too, and stops at the first that fails an
+/// invariant or a PROPERTY's initial predicate (ModelChecker.java `DoInitFunctor`); the
+/// effects of the Init branches after that state never run. The states the CONSTRAINT keeps
+/// are judged here, in order, where needed and possible: their checks are constant, as Init
+/// is, but the search makes them
+///
+/// A pruned state's PROPERTY failure stays in `init_pruned` only where it is TLC's first, as
+/// the liveness pass reports it before it checks any kept state. A pruned state's invariant
+/// failure stays listed for the searches that weigh it with the kept states', unless a kept
+/// state's PROPERTY failure comes first, after which TLC checks nothing. Where the first failure
+/// is a PROPERTY's, which stops TLC even under -continue, the prints of the Init branches after
+/// it are dropped from `start`
+fn order_init_checks(
+    g: &Gen,
+    inv_list: &[(String, &Ast, Env)],
+    live: &liveness::Live,
+    init_brs: &[Cx],
+    found: &[Found],
+    init_pruned: &mut Vec<(InitFail, Vec<CV>)>,
+    start: &mut Vec<rt::Start>,
+) -> Result<()> {
+    let prints = start
+        .iter()
+        .any(|x| matches!(x.what, rt::StartKind::Print(_)));
+    if live.inits.is_empty() || (init_pruned.is_empty() && !prints) {
+        return Ok(());
+    }
+    // whether the check fails on the kept state of Init branch `i`, false or raising
+    let fails = |i: usize, what: &str, env: &Env, p: &Ast| -> Result<bool> {
+        let mut cx = Cx {
+            init: true,
+            when: rt::When::InitState,
+            assigns: init_brs[i].assigns.clone(),
+            ..Default::default()
+        };
+        // the search makes this check again, with its effects, so it is judged here only where
+        // it has none and reads no register
+        let (held, runs) = g.rt.probe(|| g.ev(&mut cx, env, p));
+        let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
+        let before = "on an initial state the CONSTRAINT keeps, which TLC checks before a later one it prunes that fails";
+        match held {
+            _ if runs => bail!("{what} {before}, runs TLC's TLCGet, TLCSet, Print or PrintT"),
+            _ if raised => Ok(true),
+            Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok(!x),
+            Ok(V::C(_)) if cx.checks.is_empty() => Ok(true),
+            Err(m) if m.starts_with(EVAL_ERROR) => Ok(true),
+            Ok(v) => bail!("{what} {before}, is not a constant boolean: {v:?}"),
+            Err(m) => bail!("{what} {before}: {m}"),
+        }
+    };
+    // the first failure that kept state fails, a PROPERTY's or an invariant's
+    let judge = |i: usize| -> Result<Option<bool>> {
+        for (n, p, env) in inv_list {
+            if fails(i, &format!("invariant {n}"), env, p)? {
+                return Ok(Some(false));
+            }
+        }
+        for (n, a) in &live.inits {
+            let at = &live.state[*a];
+            if fails(i, &format!("PROPERTY {n}"), &at.env, at.ast)? {
+                return Ok(Some(true));
+            }
+        }
+        Ok(None)
+    };
+    let property = |f: &InitFail| matches!(f, InitFail::Property { .. });
+    // the first failure: whether it is a PROPERTY's, and the length of `start` there
+    let mut first = None;
+    for f in found {
+        match *f {
+            Found::Kept { branch, fx } => match judge(branch) {
+                Ok(None) => {}
+                Ok(Some(p)) => {
+                    first = Some((p, fx));
+                    // TLC stops at a failed PROPERTY even under -continue, so it checks no
+                    // pruned state after it; under -continue it goes on past a failed
+                    // invariant to the pruned states' invariants
+                    if p {
+                        init_pruned.clear();
+                    } else {
+                        init_pruned.retain(|(f, _)| !property(f));
+                    }
+                    break;
+                }
+                // a pruned state that fails comes later, so TLC's order needs this state's
+                // checks
+                Err(e) if !init_pruned.is_empty() => return Err(e),
+                // only the prints after the first failure are left to settle
+                Err(_) => break,
+            },
+            Found::Pruned { fx } => {
+                first = Some((property(&init_pruned[0].0), fx));
+                let mut head = true;
+                init_pruned.retain(|(f, _)| std::mem::take(&mut head) || !property(f));
+                break;
+            }
+        }
+    }
+    if let Some((true, fx)) = first {
+        let mut at = 0;
+        start.retain(|x| {
+            at += 1;
+            at <= fx || !matches!(x.what, rt::StartKind::Print(_))
+        });
+    }
+    Ok(())
+}
+
 pub struct Model {
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
@@ -3238,6 +3355,9 @@ fn compile_staged(
     let mut started = BTreeSet::new();
     let mut init = Vec::new();
     let mut init_pruned = Vec::new();
+    // the initial states TLC checks, in the order Init finds them: each the CONSTRAINT keeps
+    // and each it prunes that fails a check, with the length of `start` once its effects ran
+    let mut found = Vec::new();
     // Init's branches can repeat a state, and Init is a set of states: kept once, in the
     // order first reached, so the search finds the same levels and a simulation picks each
     // initial state as often as any other
@@ -3387,6 +3507,7 @@ fn compile_staged(
                     })
                     .collect();
                 init_pruned.push((f, vals));
+                found.push(Found::Pruned { fx: start.len() });
             }
             continue;
         }
@@ -3437,8 +3558,21 @@ fn compile_staged(
         }
         if seen.insert(words.clone()) {
             init.push(words);
+            found.push(Found::Kept {
+                branch: i,
+                fx: start.len(),
+            });
         }
     }
+    order_init_checks(
+        &g,
+        &inv_list,
+        &live,
+        &init_brs,
+        &found,
+        &mut init_pruned,
+        &mut start,
+    )?;
     // TLC never evaluates the branches from the one that raised its error
     let mut init_brs = init_brs;
     if let Some(i) = cut {

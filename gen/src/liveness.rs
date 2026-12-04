@@ -562,17 +562,10 @@ fn action<'a>(
         let mut changed = None;
         if !error_only && !step {
             let (n, ne) = (b.checks.len(), b.err_at.len());
-            // v is compared with the current state, not the one a composition's first
-            // action built
-            let over = b.over.take();
-            let src = b.src;
-            if over.is_some() {
-                b.src = Some("s");
-                b.memo.clear();
-            }
+            // ENABLED hands the subscript's change to the second action of a composition, so
+            // v is compared with the state the first action built, not the current one
+            // (Tool.java enabled, OPCODE_aa and OPCODE_cdot)
             let same = g.ev(&mut b, &at.env, unch);
-            b.over = over;
-            b.src = src;
             match same {
                 Ok(same) => changed = Some(g.not(&mut b, same)?),
                 // a branch that raises an error wherever its guards hold, such as a CASE with

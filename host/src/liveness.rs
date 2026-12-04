@@ -395,6 +395,11 @@ struct Violation {
 }
 
 impl Violation {
+    /// PROPERTY `property`'s initial predicate is false on an initial state
+    fn initial(property: &'static str) -> Self {
+        Self { status: "property_violated", kind: "initial", property, lasso: None }
+    }
+
     fn json(&self) -> Value {
         let mut v = json!({"status": self.status, "kind": self.kind, "property": self.property});
         if let Some((stem, cycle)) = self.lasso {
@@ -452,10 +457,6 @@ impl Rec {
         self.off.flush_if_full(mem)?;
         self.dst.flush_if_full(mem)?;
         self.eb.flush_if_full(mem)
-    }
-
-    fn state_bit(&self, s: u32, atom: u32) -> Result<bool> {
-        Ok(self.sb.get(s as usize * self.sbw + atom as usize / 8)? >> (atom % 8) & 1 != 0)
     }
 
     fn finish(self, mem: &Mem) -> Result<Graph> {
@@ -547,15 +548,58 @@ fn step_path<P: Spec>(g: &Graph, property: &'static str, from: u32, to: StepTo<P
     }
 }
 
-/// Splits the state atom error `code` the initial states raised into one in a PROPERTY's
-/// initial predicate, which TLC raises while it computes the initial states, and one in any
-/// other atom, which it raises only once they are all computed
-pub(crate) fn init_atom_errors<P: Spec>(code: u64) -> (u64, u64) {
-    if P::meta().live.init.iter().any(|&(_, a)| u64::from(a) + 1 == code) {
-        (code, 0)
-    } else {
-        (0, code)
+/// The first check an initial state fails, as TLC's `DoInitFunctor` (ModelChecker.java) makes
+/// them: its invariants, then each PROPERTY's initial predicate in turn, stopping at the first
+/// that is false or raises
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitFailure {
+    /// The invariants fail, with this `invariants_hold` code
+    Invariant(u32),
+    /// The initial predicate whose state atom has this 1-based code raised an error
+    PropertyError(u32),
+    /// The initial predicate of `live.init[k]` is false
+    Property(usize),
+}
+
+impl InitFailure {
+    /// The first failure of an initial state whose invariants gave `inv` (0 where they hold or
+    /// were not checked) and whose `live_state(_, true, _)` gave `atom`, with `bit` reading the
+    /// atoms it set. The model evaluates the initial predicates first, in order, so each one
+    /// before a predicate that raised has its bit
+    pub(crate) fn of<P: Spec>(inv: u32, atom: u32, bit: impl Fn(u32) -> bool) -> Option<Self> {
+        if inv != 0 {
+            return Some(Self::Invariant(inv));
+        }
+        for (k, &(_, a)) in P::meta().live.init.iter().enumerate() {
+            if atom == a + 1 {
+                return Some(Self::PropertyError(atom));
+            }
+            if !bit(a) {
+                return Some(Self::Property(k));
+            }
+        }
+        None
     }
+}
+
+/// A PROPERTY's initial predicate that fails on a state of Init the CONSTRAINT prunes
+pub(crate) struct PrunedInitProperty {
+    /// The state's index in `SpecMeta::init_pruned`
+    pub j: usize,
+    /// The predicate's index in `live.init`
+    pub k: usize,
+    /// The error evaluating it raised, where it raised one rather than being false
+    pub error: Option<Fault>,
+}
+
+/// The PROPERTY failure on a state of Init the CONSTRAINT prunes. The generator lists one only
+/// where it is the first failure TLC meets among all the initial states, so it comes before
+/// any check of the states the CONSTRAINT keeps
+pub(crate) fn pruned_init_property<P: Spec>(pruned: &[u32]) -> Option<PrunedInitProperty> {
+    pruned.iter().enumerate().find_map(|(j, &c)| match PrunedFail::parse::<P>(c) {
+        PrunedFail::Property { k, error } => Some(PrunedInitProperty { j, k, error }),
+        PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
+    })
 }
 
 /// Stops the run where evaluating the liveness atom `code` names failed, `initial` where an
@@ -781,64 +825,45 @@ fn explore<P: Spec>(
     }
     let safety = checks != Checks::Temporal;
     let ordered = safety && P::meta().runtime.is_some();
-    let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, ordered, sw)?;
-    // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
-    // initial states CONSTRAINT prunes too
+    let got = admit::<P>(&mut g, 0, threads, safety, ordered, sw)?;
+    // the initial states count as distinct once their checks pass or a PROPERTY fails on one;
+    // a failed invariant or an error stops the run before
+    let distinct = g.states() as u64;
     if safety {
-        let pruned = init_pruned_inv::<P>();
-        let err = if pruned != 0 {
-            err | ERR_INVARIANT
-        } else {
-            err
-        };
-        check::<P>(err, first_failure(inv, pruned))?;
-    }
-    let (pred_err, atom_err) = init_atom_errors::<P>(u64::from(aerr));
-    atom_error::<P>(0, pred_err as u32, true)?;
-    tot.distinct = g.states() as u64;
-    // TLC checks a property's state-predicate conjuncts on the initial states before it
-    // explores any
-    for &s in g.init.iter().filter(|_| safety) {
-        for &(name, a) in P::meta().live.init {
-            if !g.state_bit(s, a)? {
-                let v = Violation {
-                    status: "property_violated",
-                    kind: "initial",
-                    property: name,
-                    lasso: None,
-                };
-                let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
-                // the failing state is the trace, as TLC prints it and dumps it
-                if let Some(text) = text {
-                    let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
-                    match render_initial_property::<P>(name, &P::load(&words)) {
-                        Ok(r) => {
-                            *text = Some(r.text);
-                            out["trace"] = r.json;
-                        }
-                        Err(e) => eprintln!("no counterexample trace: {e}"),
-                    }
-                }
-                return Ok(out);
+        if let Some(p) = pruned_init_property::<P>(P::meta().init_pruned) {
+            if p.error.is_some() {
+                atom_error::<P>(0, P::meta().live.init[p.k].1 + 1, true)?;
             }
+            tot.distinct = distinct;
+            let name = P::meta().live.init[p.k].0;
+            let out = report::<P>(tot, (g.states(), g.edges()), start, Violation::initial(name).json(), None, mem);
+            return Ok(with_initial_trace::<P>(out, name, trace::Initial::Pruned(p.j), text));
         }
-    }
-    for &c in P::meta().init_pruned.iter().filter(|_| safety) {
-        if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(c) {
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-            let v = Violation {
-                status: "property_violated",
-                kind: "initial",
-                property: P::meta().live.init[k].0,
-                lasso: None,
-            };
-            return Ok(report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem));
+        // a pruned state's failed invariant is weighed with the kept states' as the safety
+        // search weighs them; the generator lists none where TLC meets a kept state's failed
+        // PROPERTY first
+        let pruned = init_pruned_inv::<P>();
+        if pruned != 0 {
+            check::<P>(got.err | ERR_INVARIANT, first_failure(got.inv, pruned))?;
+        }
+        match got.first {
+            None => {}
+            Some((_, InitFailure::Invariant(c))) => check::<P>(ERR_INVARIANT, c)?,
+            Some((_, InitFailure::PropertyError(a))) => atom_error::<P>(0, a, true)?,
+            Some((s, InitFailure::Property(k))) => {
+                tot.distinct = distinct;
+                let name = P::meta().live.init[k].0;
+                let out = report::<P>(tot, (g.states(), g.edges()), start, Violation::initial(name).json(), None, mem);
+                let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
+                return Ok(with_initial_trace::<P>(out, name, trace::Initial::Kept(&P::load(&words)), text));
+            }
         }
     }
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
+    tot.distinct = distinct;
     init_error::<P>()?;
-    atom_error::<P>(0, atom_err as u32, true)?;
+    atom_error::<P>(0, got.atom, true)?;
 
     // the last chunk's bytes per state, which sizes the next level's and, once spilled, its
     // chunks
@@ -988,11 +1013,11 @@ fn explore<P: Spec>(
             }
 
             // an ordered search checked the new states' invariants as it met them
-            let (e, i, x) = admit::<P>(&mut g, from, threads, safety && !ordered, false, sw)?;
-            ierr |= e;
-            iinv = first_failure(iinv, i);
+            let got = admit::<P>(&mut g, from, threads, safety && !ordered, false, sw)?;
+            ierr |= got.err;
+            iinv = first_failure(iinv, got.inv);
             if iaerr == 0 {
-                iaerr = x;
+                iaerr = got.atom;
             }
             if mem.spilling() {
                 g.flush_if_full(mem)?;
@@ -1153,23 +1178,39 @@ fn explore<P: Spec>(
     ))
 }
 
-/// Checks the invariants of states `from..`, unless `safety` is unset, and records their state
-/// atoms; returns the error bits and the first failed invariant's code, as the safety driver's
-/// sink would, and the first state atom whose evaluation failed (1-based), which the caller
-/// reports in TLC's order
-/// Checks the invariants of the states from `from` on and evaluates their state atoms. An
-/// `ordered` search checks them one at a time in id order and halts at the first failure,
-/// as TLC stops at the first initial state that fails, evaluating none after it
-fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordered: bool, sw: usize) -> Result<(u64, u32, u32)> {
+/// `out`, the report of a run stopped where PROPERTY `name`'s initial predicate is false on
+/// `state`, with that state as its trace, as TLC prints it and dumps it
+fn with_initial_trace<P: Spec>(mut out: Value, name: &str, state: trace::Initial<'_, P::St>, text: Option<&mut Option<String>>) -> Value {
+    if let Some(text) = text {
+        match render_initial_property::<P>(name, state) {
+            Ok(r) => {
+                *text = Some(r.text);
+                out["trace"] = r.json;
+            }
+            Err(e) => eprintln!("no counterexample trace: {e}"),
+        }
+    }
+
+    out
+}
+
+/// Checks the invariants of the states from `from` on, unless `safety` is unset, and evaluates
+/// their state atoms. Returns the error bits and the lowest failed invariant's code, as the
+/// safety driver's sink would, the first state atom whose evaluation failed (1-based), and,
+/// for the initial states, the first that fails a check and how, in TLC's order. An `ordered`
+/// search checks them one at a time in id order and halts at the first failure, as TLC stops
+/// at the first initial state that fails, evaluating none after it
+fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordered: bool, sw: usize) -> Result<Admitted> {
     let n = g.states();
+    let initial = from == 0 && safety;
     let parts = {
         let words = g.states.range(from * P::W, n * P::W)?;
         par_range(
             0,
             n - from,
             if ordered { 1 } else { threads },
-            || (Vec::<u64>::new(), 0u64, 0u32, 0u32),
-            |(bits, err, inv, aerr), i| {
+            || (Vec::<u64>::new(), 0u64, 0u32, 0u32, None),
+            |(bits, err, inv, aerr, first), i| {
                 let s = P::load(&words[i * P::W..(i + 1) * P::W]);
                 // a search for the temporal checks alone evaluates no invariant, and no atom only
                 // an initial-state conjunct reads, which could fail on a state the search by
@@ -1186,32 +1227,52 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
                 let at = bits.len();
                 bits.resize(at + sw, 0);
                 // only the first call admits the initial states
-                let e = P::live_state(&s, from == 0 && safety, &mut bits[at..]);
+                let e = P::live_state(&s, initial, &mut bits[at..]);
                 if e != 0 && *aerr == 0 {
                     *aerr = e;
                 }
                 // TLC checks an initial state's properties right after its invariants, and
                 // stops at the first that fails before it checks the next state
-                let bit = |a: u32| bits[at + a as usize / 64] >> (a % 64) & 1 == 1;
-                if ordered && !crate::rt::halted() && P::meta().live.init.iter().any(|&(_, a)| !bit(a)) {
-                    crate::rt::halt();
+                if initial && first.is_none() {
+                    let bit = |a: u32| bits[at + a as usize / 64] >> (a % 64) & 1 == 1;
+                    if let Some(f) = InitFailure::of::<P>(c, e, bit) {
+                        *first = Some(((from + i) as u32, f));
+                        if ordered {
+                            crate::rt::halt();
+                        }
+                    }
                 }
             },
         )
     };
-    let (mut err, mut inv, mut aerr) = (0, 0, 0);
-    for (_, (bits, e, i, a)) in parts {
+    let mut out = Admitted { err: 0, inv: 0, atom: 0, first: None };
+    for (_, (bits, e, i, a, f)) in parts {
         for s in bits.chunks_exact(sw) {
             pack(s, g.sbw, &mut g.sb);
         }
-        err |= e;
-        inv = first_failure(inv, i);
-        if aerr == 0 {
-            aerr = a;
+        out.err |= e;
+        out.inv = first_failure(out.inv, i);
+        if out.atom == 0 {
+            out.atom = a;
+        }
+        if out.first.is_none() {
+            out.first = f;
         }
     }
 
-    Ok((err, inv, aerr))
+    Ok(out)
+}
+
+/// What [`admit`] found on the states it admitted
+struct Admitted {
+    /// The safety driver's error bits
+    err: u64,
+    /// The lowest failed invariant's code, or 0
+    inv: u32,
+    /// The first state atom whose evaluation failed (1-based), or 0
+    atom: u32,
+    /// For the initial states, the first that fails a check, by id, and its first failure
+    first: Option<(u32, InitFailure)>,
 }
 
 /// How the checks over the graph ran

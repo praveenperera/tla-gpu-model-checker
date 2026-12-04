@@ -1410,7 +1410,8 @@ pub mod live {{
         o,
         "    /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
     /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set
+    /// read are evaluated where `init` is set, and there the PROPERTIES' initial predicates
+    /// come first, in their order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {{"
     )
@@ -1423,17 +1424,12 @@ pub mod live {{
     for st in needed(&l.state_stmts, &roots) {
         writeln!(o, "        {st}").unwrap();
     }
-    for (k, (h, oks)) in l.state.iter().enumerate() {
-        // TLC evaluates an initial-state conjunct on the initial states alone
-        let only = if l.init_only.get(k).copied().unwrap_or(false) {
-            "init && "
-        } else {
-            ""
-        };
+    let atom = |o: &mut String, k: usize, only: &str, pad: &str| {
+        let (h, oks) = &l.state[k];
         if !oks.is_empty() {
             writeln!(
                 o,
-                "        if {only}!({}) {{\n            return {};\n        }}",
+                "{pad}if {only}!({}) {{\n{pad}    return {};\n{pad}}}",
                 conj(oks),
                 k + 1
             )
@@ -1441,11 +1437,40 @@ pub mod live {{
         }
         writeln!(
             o,
-            "        if {only}{h} {{\n            out[{}] |= 1 << {};\n        }}",
+            "{pad}if {only}{h} {{\n{pad}    out[{}] |= 1 << {};\n{pad}}}",
             k / 64,
             k % 64
         )
         .unwrap();
+    };
+    // TLC checks each PROPERTY's initial predicate on an initial state in turn and stops at
+    // the first that raises, so on an initial state those atoms come first, in that order,
+    // and every predicate before one that raised has its bit
+    let mut first: Vec<usize> = Vec::new();
+    for &(_, k) in &l.inits {
+        if !first.contains(&k) {
+            first.push(k);
+        }
+    }
+    if !first.is_empty() {
+        writeln!(o, "        if init {{").unwrap();
+        for &k in &first {
+            atom(o, k, "", "            ");
+        }
+        writeln!(o, "        }}").unwrap();
+    }
+    for k in 0..l.state.len() {
+        // TLC evaluates an initial-state conjunct on the initial states alone
+        let only = match (
+            first.contains(&k),
+            l.init_only.get(k).copied().unwrap_or(false),
+        ) {
+            (true, true) => continue,
+            (true, false) => "!init && ",
+            (false, true) => "init && ",
+            (false, false) => "",
+        };
+        atom(o, k, only, "        ");
     }
     writeln!(o, "        0\n    }}\n").unwrap();
 

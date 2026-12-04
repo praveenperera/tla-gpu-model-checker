@@ -1680,6 +1680,65 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
             None,
             Some("Attempted to apply Tail to the empty sequence"),
         ),
+        // with x assigned, A \cdot B is a Boolean, false where B leaves x at 1, so Next's step
+        // to x = 1 holds
+        case("CdotAssigned", "CdotAssigned", 12, None, None),
+        // a disjunction after every variable is assigned is a Boolean and forks no successor
+        case("CdotAssigned", "CdotAssignedFork", 0, Some((2, 3, 2)), None),
+        case("CdotAssigned", "CdotAssignedOr", 0, Some((2, 3, 2)), None),
+        case(
+            "SpecCall",
+            "SpecCall",
+            151,
+            None,
+            Some("The spec is trivially false because FALSE is false."),
+        ),
+        case(
+            "SpecCall",
+            "SpecCallDef",
+            151,
+            None,
+            Some("The spec is trivially false because F is false."),
+        ),
+        case("SpecCall", "SpecCallState", 0, Some((2, 3, 2)), None),
+        // WF over A \cdot B: enabled where B's x differs from A's, which x = 1 never is
+        case("LiveCdotFair", "LiveCdotFair", 13, Some((2, 3, 2)), None),
+        case("LiveCdotFair", "LiveCdotFairOn", 0, Some((3, 3, 3)), None),
+        case(
+            "LiveCdotFair",
+            "LiveCdotFairOnBad",
+            13,
+            Some((3, 3, 3)),
+            None,
+        ),
+        // each initial state's invariants, then its PROPERTIES' initial predicates in turn,
+        // the states the CONSTRAINT prunes in their place among them
+        case("LiveInitOrder", "LiveInitOrder", 13, None, None),
+        case(
+            "LiveInitOrder",
+            "LiveInitOrderError",
+            75,
+            None,
+            Some("FailsOnZero"),
+        ),
+        case("LiveInitOrder", "LiveInitOrderFalse", 13, None, None),
+        case("LiveInitOrder", "LiveInitOrderKeptInv", 12, None, None),
+        case("LiveInitOrder", "LiveInitOrderPruned", 13, None, None),
+        case("LiveInitOrder", "LiveInitOrderPrunedInv", 13, None, None),
+        case("LiveInitPropOrder", "LiveInitPropOrder", 13, None, None),
+        case("LivePrunedOrder", "LivePrunedOrder", 13, None, None),
+        case("LiveInitPrint", "LiveInitPrint", 13, None, None),
+    ];
+    // the initial state TLC reports failing, as x, and the PROPERTY or invariant it fails
+    let initial: &[(&str, &str, i64)] = &[
+        ("LiveInitOrder", "NotZero", 0),
+        ("LiveInitOrderFalse", "NotZero", 0),
+        ("LiveInitOrderKeptInv", "NotZero", 0),
+        ("LiveInitOrderPruned", "NotOne", 1),
+        ("LiveInitOrderPrunedInv", "NotZero", 0),
+        ("LiveInitPropOrder", "First", 0),
+        ("LivePrunedOrder", "Initially", 0),
+        ("LiveInitPrint", "Initially", 0),
     ];
     // each check spends most of its time starting up or compiling, so they run side by side
     let failures: Vec<String> = std::thread::scope(|scope| {
@@ -1720,7 +1779,19 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                     if c.cfg == "LiveFirst" && v["prints"] != serde_json::json!([]) {
                         why.push(format!("prints {}, TLC none", v["prints"]));
                     }
-                    if matches!(c.cfg, "LiveRuntimeInit" | "LiveInitProp")
+                    if let Some(&(_, name, x)) = initial.iter().find(|i| i.0 == c.cfg) {
+                        let failed = v["violation"]["property"].as_str();
+                        let trace: Vec<Value> = v["trace"]
+                            .as_array()
+                            .map(|t| t.iter().map(|s| s["vars"]["x"].clone()).collect())
+                            .unwrap_or_default();
+                        if failed != Some(name) || trace != [Value::from(x)] {
+                            why.push(format!(
+                                "failed {failed:?} on {trace:?}, TLC {name} on x = {x}"
+                            ));
+                        }
+                    }
+                    if matches!(c.cfg, "LiveRuntimeInit" | "LiveInitProp" | "LiveInitPrint")
                         && v["prints"] != serde_json::json!(["0"])
                     {
                         why.push(format!("prints {}, TLC 0", v["prints"]));
