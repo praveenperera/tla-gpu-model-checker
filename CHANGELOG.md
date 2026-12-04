@@ -43,7 +43,7 @@
 
 - GPU `--compact` and `--spill` checks under `SYMMETRY` no longer report a false invariant violation (thanks to Pablo Opazo).
 - A CUDA check whose fingerprint table fills stops promptly instead of spinning, and Metal still reports a deadlock on a level whose table filled (thanks to Pablo Opazo).
-- An action that forks one successor `2^30` times or more, and a model that calls `TLCSet` while the CPU table grows, no longer miss an invariant violation.
+- An action that forks one successor `2^30` times or more no longer drops the transition and misses its invariant violation.
 - A spec's own `Range`, `FoldSet`, `Len` and similar definitions are evaluated instead of warpspec's, and a modified local copy of a standard module is refused.
 - An `INVARIANT` or `PROPERTY` that SANY finds constant only because an operator ignores its argument is checked on states, as TLC does.
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
