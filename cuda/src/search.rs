@@ -6,11 +6,24 @@
 //! Three searches share the kernels: the plain one keeps every fingerprint in one table;
 //! `--compact` keeps the visited set in the compact set (model/cset.rs) and uses the table
 //! only within a level; `--spill` adds the spill tier (model/spill.rs) behind the compact set
+//!
+//! The plain search queues [`Options::batch`] levels at a time with no round trip between
+//! them: each level's expand reads its size from the control words that `ws_step` writes
+//! after the level before ([`warpspec_ptx::abi`]). Between batches the host grows what fills,
+//! as the Metal search does: a table past half full, or one that filled mid-level, which
+//! then runs again, moves to a larger one through `ws_rehash`; frontiers a level reaches a
+//! quarter of grow in place; and a frontier that overflowed restarts the search with larger
+//! ones
 
 use std::path::PathBuf;
 use std::time::Instant;
 
 use serde_json::{Value, json};
+
+use warpspec_ptx::abi::{
+    CTL_DEPTH, CTL_N, CTL_SNAP, CTL_STOPPED, CTL_WIDEST, CTL_WORDS, FLAG_DEADLOCK, STOP_DONE,
+    STOP_PAUSE,
+};
 
 use crate::compile::Kernels;
 use crate::cset;
@@ -19,6 +32,12 @@ use crate::{Model, Stop};
 
 /// Threads a block
 const BLOCK: u32 = 256;
+/// Blocks a multiprocessor gets in a launch whose size the host does not know, which its
+/// threads cover grid-stride: twice what a multiprocessor holds at once at 256 threads, so a
+/// block that finishes early makes room for another
+const BLOCKS_PER_SM: u32 = 16;
+/// Levels the plain search queues between two reads of its control words by default
+pub const BATCH: u32 = 16;
 
 /// The error bits the kernels set, as kernels/src/lib.rs numbers them
 pub const ERR_INVARIANT: u64 = 1;
@@ -31,10 +50,24 @@ pub const ERR_SET_FULL: u64 = 32;
 /// How to search, from the check's flags
 #[derive(Clone, Debug)]
 pub struct Options {
-    /// Fingerprint table slots: the visited set, or with `compact` the level's table
+    /// The CUDA device to search on, numbered as the driver numbers them after
+    /// CUDA_VISIBLE_DEVICES
+    pub device: usize,
+    /// Fingerprint table slots: the visited set, or with `compact` the level's table. The
+    /// plain search's first table when `max_slots` is larger
     pub slots: u64,
-    /// States a frontier buffer holds
+    /// The most slots the plain search's table grows to; equal to `slots`, a fixed table
+    pub max_slots: u64,
+    /// States a frontier buffer holds, the plain search's first when `max_frontier` is
+    /// larger
     pub frontier: u64,
+    /// The most states the plain search's frontiers grow to; equal to `frontier`, fixed
+    pub max_frontier: u64,
+    /// Levels the plain search queues between reads of its control words
+    pub batch: u32,
+    /// Report a state with no successor as a deadlock: the cfg's CHECK_DEADLOCK, unless
+    /// `--no-deadlock` turns it off
+    pub deadlock: bool,
     /// Buckets of the compact visited set
     pub compact: Option<u64>,
     /// The spill tier behind the compact set
@@ -44,7 +77,8 @@ pub struct Options {
     /// Per-level timings on stderr and in the report
     pub levels: bool,
     /// Called as each level starts with the depth, the states generated and distinct so far,
-    /// and the states the level expands, for the live progress a long run shows
+    /// and the states the level expands, for the live progress a long run shows; the plain
+    /// search calls it once a batch, for the level the next batch starts with
     pub progress: Option<Progress>,
 }
 
@@ -126,6 +160,8 @@ pub(crate) type R<T> = Result<T, SearchError>;
 struct Fns {
     seed: Function,
     expand: Function,
+    step: Function,
+    rehash: Function,
     filter: Function,
     vinsert: Function,
     fingerprints: Function,
@@ -137,6 +173,10 @@ pub(crate) struct Gpu {
     fns: Fns,
     /// Words a state
     w: usize,
+    /// The level kernels' flags ([`FLAG_DEADLOCK`])
+    flags: u64,
+    /// Blocks of a grid-stride launch that fill the device
+    wide: u32,
 }
 
 /// Refuses a launch through a buffer smaller than the kernel reads or writes, which
@@ -159,10 +199,10 @@ fn grid(n: u64) -> u32 {
 }
 
 impl Gpu {
-    fn open(kernels: &Kernels) -> R<Self> {
+    fn open(kernels: &Kernels, opts: &Options) -> R<Self> {
         let drv = Driver::load().map_err(|e| SearchError::Device(e.to_string()))?;
         let dev = drv
-            .device(0)
+            .device(opts.device)
             .map_err(|e| SearchError::Device(e.to_string()))?;
         let image = match (kernels.cubin(), kernels.ptx()) {
             (Some(c), _) => Image::cubin(c),
@@ -182,15 +222,20 @@ impl Gpu {
         let fns = Fns {
             seed: f("ws_seed")?,
             expand: f("ws_expand")?,
+            step: f("ws_step")?,
+            rehash: f("ws_rehash")?,
             filter: f("ws_filter")?,
             vinsert: f("ws_vinsert")?,
             fingerprints: f("ws_fingerprints")?,
         };
+        let sms = u32::try_from(dev.multiprocessors()).unwrap_or(1).max(1);
         // the functions keep the module loaded
         Ok(Self {
             dev,
             fns,
             w: kernels.model().meta.words,
+            flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
+            wide: sms.saturating_mul(BLOCKS_PER_SM),
         })
     }
 
@@ -207,7 +252,9 @@ impl Gpu {
         Ok(self.dev.alloc(len)?)
     }
 
-    /// Launches a seed or expand kernel: `cur`'s `n` states into `next` through `table`
+    /// Launches a seed or expand kernel: `cur`'s `n` states into `next` through `table`. With
+    /// control words `ctl` the level's size is theirs, at most `n`, and the launch is the
+    /// device-filling grid-stride one, as its host does not know the size
     // one argument per kernel parameter, so a call reads as the kernel's signature
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn expand(
@@ -221,6 +268,7 @@ impl Gpu {
         table: &Buffer,
         slots: u64,
         stats: &Buffer,
+        ctl: Option<&Buffer>,
     ) -> R<()> {
         let f = if seed {
             &self.fns.seed
@@ -238,12 +286,20 @@ impl Gpu {
                 (stats, 5, 1),
             ],
         )?;
+        if let Some(c) = ctl {
+            fits(f.name(), &[(c, CTL_WORDS as u64, 1)])?;
+        }
+        let blocks = match ctl {
+            Some(_) => grid(n).min(self.wide),
+            None => grid(n),
+        };
         // SAFETY: the arguments follow the kernel's parameters in cu/bfs.cuh, all 8 bytes, and
-        // fits checked every buffer against the counts the kernel indexes it by
+        // fits checked every buffer against the counts the kernel indexes it by; the control
+        // words, which the step keeps at or below the frontier's capacity `n`, or 0 for none
         Ok(unsafe {
             self.dev.launch(
                 f,
-                grid(n),
+                blocks,
                 BLOCK,
                 &[
                     Arg::Buf(cur),
@@ -253,6 +309,70 @@ impl Gpu {
                     Arg::U64(next_cap),
                     Arg::Buf(table),
                     Arg::U64(slots),
+                    Arg::Buf(stats),
+                    ctl.map_or(Arg::U64(0), Arg::Buf),
+                    Arg::U64(self.flags),
+                ],
+            )
+        }?)
+    }
+
+    /// Launches `ws_step` between two levels, which pauses the search once the table holds
+    /// `grow_at` states or a level `front_at`
+    fn step(
+        &self,
+        next_len: &Buffer,
+        stats: &Buffer,
+        ctl: &Buffer,
+        grow_at: u64,
+        front_at: u64,
+    ) -> R<()> {
+        fits(
+            "ws_step",
+            &[(next_len, 1, 1), (stats, 5, 1), (ctl, CTL_WORDS as u64, 1)],
+        )?;
+        // SAFETY: as in expand; the step reads and writes only the words checked
+        Ok(unsafe {
+            self.dev.launch(
+                &self.fns.step,
+                1,
+                1,
+                &[
+                    Arg::Buf(next_len),
+                    Arg::Buf(stats),
+                    Arg::Buf(ctl),
+                    Arg::U64(grow_at),
+                    Arg::U64(front_at),
+                ],
+            )
+        }?)
+    }
+
+    /// Launches `ws_rehash`: every fingerprint of the `old_cap`-slot table `old` into the
+    /// `cap`-slot `table`, counted in `stats`
+    fn rehash(
+        &self,
+        old: &Buffer,
+        old_cap: u64,
+        table: &Buffer,
+        cap: u64,
+        stats: &Buffer,
+    ) -> R<()> {
+        fits(
+            "ws_rehash",
+            &[(old, old_cap, 1), (table, cap, 1), (stats, 4, 1)],
+        )?;
+        // SAFETY: as in expand
+        Ok(unsafe {
+            self.dev.launch(
+                &self.fns.rehash,
+                grid(old_cap).min(self.wide),
+                BLOCK,
+                &[
+                    Arg::Buf(old),
+                    Arg::U64(old_cap),
+                    Arg::Buf(table),
+                    Arg::U64(cap),
                     Arg::Buf(stats),
                 ],
             )
@@ -362,7 +482,7 @@ fn stopped(err: u64, inv: u64) -> Option<Stop> {
     })
 }
 
-/// Searches the model `kernels` were compiled from with them, on CUDA device 0
+/// Searches the model `kernels` were compiled from with them, on CUDA device `opts.device`
 pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     let model = kernels.model();
     if let Some(nb) = opts.compact
@@ -373,9 +493,14 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
             cset::MIN_NB
         )));
     }
-    if opts.slots == 0 || opts.slots > 1 << 32 {
+    if opts.slots == 0 || opts.max_slots < opts.slots || opts.max_slots > MAX_SLOTS {
         return Err(SearchError::Stopped(
             "--slots takes 1..=2^32 slots".to_string(),
+        ));
+    }
+    if opts.frontier == 0 || opts.max_frontier < opts.frontier {
+        return Err(SearchError::Stopped(
+            "the frontier holds at least one state".to_string(),
         ));
     }
     if kernels.program() != crate::Program::Search {
@@ -384,7 +509,7 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
         ));
     }
     let t_setup = Instant::now();
-    let gpu = Gpu::open(kernels)?;
+    let gpu = Gpu::open(kernels, opts)?;
     let device = gpu.dev.name().to_string();
     match (opts.compact, &opts.spill) {
         (None, None) => plain(model, &gpu, opts, t_setup, device),
@@ -397,8 +522,210 @@ pub fn run(kernels: &Kernels, opts: &Options) -> R<Searched> {
     }
 }
 
-/// The plain search: one table holds every fingerprint, and each level expands `cur` into
-/// `next` through it
+/// Most slots a table holds: the slot of a key is `((fp >> 32) * slots) >> 32`
+pub const MAX_SLOTS: u64 = 1 << 32;
+
+/// The slots a growing table of `slots` moves to: fourfold while it is small, since each
+/// growth pauses the search, then twofold from 2^26 slots (512 MiB), past which a fourfold
+/// table may be far more than the model needs; never past `max`
+pub fn grown_slots(slots: u64, max: u64) -> u64 {
+    let by = if slots < 1 << 26 { 4 } else { 2 };
+    slots.saturating_mul(by).min(max)
+}
+
+/// The states a table of `slots` holds before the search pauses to grow it, half its slots,
+/// as the Metal search's; none for a table that cannot grow
+pub fn grow_at(slots: u64, max: u64) -> u64 {
+    if slots < max { slots / 2 } else { u64::MAX }
+}
+
+/// The states a frontier of `frontier` takes a level to before the search pauses to grow
+/// it, a quarter, so that a level up to four times wider than the last still fits; none
+/// for a frontier that cannot grow
+pub fn front_at(frontier: u64, max: u64) -> u64 {
+    if frontier < max {
+        (frontier / 4).max(1)
+    } else {
+        u64::MAX
+    }
+}
+
+/// The frontier a growing frontier of `frontier` moves to, fourfold, never past `max`
+pub fn grown_frontier(frontier: u64, max: u64) -> u64 {
+    frontier.saturating_mul(4).min(max)
+}
+
+/// What the plain search does once its control words say it stopped
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Next {
+    /// The search is over, with or without an error
+    Done,
+    /// The step paused before a level: grow the table, the frontiers or both, then go on
+    Grow { table: bool, frontier: bool },
+    /// The table filled mid-level: grow it and run the level again
+    Refill,
+    /// A frontier overflowed, losing states the table holds: start over with larger ones
+    Restart,
+}
+
+/// What the plain search does after stopping with control words `ctl` and stats `st`, its
+/// table of `slots` and frontiers of `frontier` able to grow to `max_slots` and
+/// `max_frontier`
+pub fn next(
+    ctl: &[u64],
+    st: &[u64],
+    (slots, max_slots): (u64, u64),
+    (frontier, max_frontier): (u64, u64),
+) -> Next {
+    let err = st[3];
+    if ctl[CTL_STOPPED] == STOP_PAUSE {
+        return Next::Grow {
+            table: st[2] >= grow_at(slots, max_slots),
+            frontier: ctl[CTL_N] >= front_at(frontier, max_frontier),
+        };
+    }
+    let fills = ERR_TABLE_FULL | ERR_FRONTIER_FULL;
+    if err & ERR_FRONTIER_FULL != 0 && err & !fills == 0 && frontier < max_frontier {
+        Next::Restart
+    } else if err & ERR_TABLE_FULL != 0 && err & ERR_FRONTIER_FULL == 0 && slots < max_slots {
+        Next::Refill
+    } else {
+        Next::Done
+    }
+}
+
+/// The plain search's buffers: two frontiers, level L expanding `front[L % 2]` into
+/// `front[(L + 1) % 2]`, the table and the counters
+struct Plain<'g> {
+    gpu: &'g Gpu,
+    front: [Buffer; 2],
+    table: Buffer,
+    next_len: Buffer,
+    /// [generated, generated in model, added, error bits, first failed invariant]
+    stats: Buffer,
+    ctl: Buffer,
+    slots: u64,
+    frontier: u64,
+    /// How far the table and frontiers may still grow; lowered when the GPU runs out of
+    /// memory for a larger one
+    max_slots: u64,
+    max_frontier: u64,
+}
+
+/// A buffer, or None when the GPU has no memory left for it
+fn try_alloc(gpu: &Gpu, n: u64, words: usize) -> R<Option<Buffer>> {
+    match gpu.alloc(n, words) {
+        Ok(b) => Ok(Some(b)),
+        Err(SearchError::Capacity(_)) => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+impl<'g> Plain<'g> {
+    fn new(gpu: &'g Gpu, opts: &Options, slots: u64, frontier: u64, init: &[u64]) -> R<Self> {
+        let w = gpu.w;
+        let mut p = Self {
+            gpu,
+            front: [gpu.alloc(frontier, w)?, gpu.alloc(frontier, w)?],
+            table: gpu.alloc(slots, 1)?,
+            next_len: gpu.alloc(1, 1)?,
+            stats: gpu.alloc(5, 1)?,
+            ctl: gpu.alloc(CTL_WORDS as u64, 1)?,
+            slots,
+            frontier,
+            max_slots: opts.max_slots,
+            max_frontier: opts.max_frontier,
+        };
+        for b in [&mut p.table, &mut p.next_len, &mut p.stats, &mut p.ctl] {
+            b.zero()?;
+        }
+        p.front[0].upload(init)?;
+        Ok(p)
+    }
+
+    /// Queues level `level` and the step after it: the seed's for level 0, of `n_init`
+    /// states, and an expand of the size the control words give otherwise
+    fn queue(&self, level: u64, n_init: u64) -> R<()> {
+        let cur = &self.front[(level % 2) as usize];
+        let next = &self.front[((level + 1) % 2) as usize];
+        let (seed, n, ctl) = if level == 0 {
+            (true, n_init, None)
+        } else {
+            (false, self.frontier, Some(&self.ctl))
+        };
+        self.gpu.expand(
+            seed,
+            cur,
+            n,
+            next,
+            &self.next_len,
+            self.frontier,
+            &self.table,
+            self.slots,
+            &self.stats,
+            ctl,
+        )?;
+        self.gpu.step(
+            &self.next_len,
+            &self.stats,
+            &self.ctl,
+            grow_at(self.slots, self.max_slots),
+            front_at(self.frontier, self.max_frontier),
+        )
+    }
+
+    /// Moves the table to one of `to` slots; false when the GPU has no memory for it, which
+    /// stops the table growing
+    fn grow_table(&mut self, to: u64, added: u64) -> R<bool> {
+        let Some(mut grown) = try_alloc(self.gpu, to, 1)? else {
+            self.max_slots = self.slots;
+            return Ok(false);
+        };
+        grown.zero()?;
+        let mut moved = self.gpu.alloc(4, 1)?;
+        moved.zero()?;
+        self.gpu
+            .rehash(&self.table, self.slots, &grown, to, &moved)?;
+        let m = moved.download_prefix(4)?;
+        if m != [added, 0, 0, 0] {
+            return Err(SearchError::Stopped(format!(
+                "checker error: growing the visited set from {} to {to} slots moved {} of {added} fingerprints ({} already there, error bits {})",
+                self.slots, m[0], m[1], m[3]
+            )));
+        }
+        self.table = grown;
+        self.slots = to;
+        Ok(true)
+    }
+
+    /// Moves the frontiers to ones of `to` states, the level about to run, `n` states in
+    /// `front[cur]`, with them; false when the GPU has no memory for them, which stops the
+    /// frontiers growing
+    fn grow_frontier(&mut self, to: u64, cur: usize, n: u64) -> R<bool> {
+        let w = self.gpu.w;
+        let (Some(a), Some(b)) = (try_alloc(self.gpu, to, w)?, try_alloc(self.gpu, to, w)?) else {
+            self.max_frontier = self.frontier;
+            return Ok(false);
+        };
+        let mut front = [a, b];
+        let words = usize::try_from(n)
+            .ok()
+            .and_then(|n| n.checked_mul(w))
+            .ok_or_else(|| SearchError::Stopped(format!("a level of {n} states")))?;
+        front[cur].copy_from(&self.front[cur], words)?;
+        self.front = front;
+        self.frontier = to;
+        Ok(true)
+    }
+
+    /// Clears the step's stop, so that the next batch goes on
+    fn resume(&mut self) -> R<()> {
+        Ok(self.ctl.upload_at(CTL_STOPPED, &[0])?)
+    }
+}
+
+/// The plain search: one table holds every fingerprint, and the levels run in batches with
+/// the table and frontiers growing between them as [`next`] decides
 fn plain(
     model: &Model,
     gpu: &Gpu,
@@ -406,85 +733,177 @@ fn plain(
     t_setup: Instant,
     device: String,
 ) -> R<Searched> {
-    let (w, m) = (model.meta.words, &model.meta);
-    let (slots, frontier) = (opts.slots, opts.frontier);
+    let m = &model.meta;
     let n_init = m.init_states() as u64;
-    if n_init > frontier {
+    if n_init > opts.max_frontier {
         return Err(SearchError::Stopped("frontier smaller than Init".into()));
     }
-    let mut table = gpu.alloc(slots, 1)?;
-    let mut cur = gpu.alloc(frontier, w)?;
-    let mut next = gpu.alloc(frontier, w)?;
-    let mut next_len = gpu.alloc(1, 1)?;
-    // [generated, generated in model, added, error bits, first failed invariant]
-    let mut stats = gpu.alloc(5, 1)?;
-    for b in [&mut table, &mut cur, &mut next, &mut next_len, &mut stats] {
-        b.zero()?;
-    }
-    gpu.dev.synchronize()?;
-    let setup_s = t_setup.elapsed().as_secs_f64();
-
-    // Init's states go up as one buffer and through the same emit path as successors
-    let start = Instant::now();
-    cur.upload(&m.init)?;
-    gpu.expand(
-        true, &cur, n_init, &next, &next_len, frontier, &table, slots, &stats,
-    )?;
-    let mut tot = Totals::default();
+    let per_batch = if opts.levels {
+        1
+    } else {
+        u64::from(opts.batch.max(1))
+    };
+    let (mut slots, mut frontier) = (opts.slots, opts.frontier.max(n_init));
+    let (mut table_grows, mut frontier_grows, mut restarts) = (Vec::new(), Vec::new(), Vec::new());
     let mut per_level = Vec::new();
-    loop {
-        let n = next_len.download_prefix(1)?[0];
-        let st = stats.download_prefix(5)?;
-        // the seed kernel counts no generated states; Init's count comes from the model
-        tot.gen_all = st[0] + m.init_generated;
-        tot.gen_in = st[1];
-        tot.distinct = st[2];
-        if let Some(stop) = stopped(st[3], st[4]) {
-            return Ok(finish(
-                tot,
-                Some(stop),
-                device,
-                setup_s,
-                start,
-                per_level,
-                json!({}),
-            ));
-        }
-        if n > frontier {
-            return Err(SearchError::Stopped(format!(
-                "frontier overflow: {n} > {frontier}"
-            )));
-        }
-        if n == 0 {
-            break;
-        }
-        tot.depth += 1;
-        tot.widest = tot.widest.max(n);
-        if let Some(p) = opts.progress {
-            p(tot.depth, tot.gen_all, tot.distinct, n);
-        }
-        std::mem::swap(&mut cur, &mut next);
-        next_len.zero()?;
-        let t_level = Instant::now();
-        gpu.expand(
-            false, &cur, n, &next, &next_len, frontier, &table, slots, &stats,
-        )?;
-        if opts.levels {
+    let mut setup_s = None;
+    let mut start = Instant::now();
+    'search: loop {
+        let mut p = Plain::new(gpu, opts, slots, frontier, &m.init)?;
+        if setup_s.is_none() {
             gpu.dev.synchronize()?;
-            let ms = t_level.elapsed().as_secs_f64() * 1e3;
-            eprintln!("level {} states {n} ms {ms:.3}", tot.depth);
-            per_level.push(json!([tot.depth, n, ms]));
+            setup_s = Some(t_setup.elapsed().as_secs_f64());
+            start = Instant::now();
+        }
+        // the level the next batch starts with
+        let mut level = 0u64;
+        loop {
+            let t_batch = Instant::now();
+            for l in level..level + per_batch {
+                p.queue(l, n_init)?;
+            }
+            level += per_batch;
+            // the copy waits for the batch, the one sync a batch costs
+            let c = p.ctl.download_prefix(CTL_WORDS)?;
+            if opts.levels {
+                let ms = t_batch.elapsed().as_secs_f64() * 1e3;
+                eprintln!("level {} states {} ms {ms:.3}", c[CTL_DEPTH], c[CTL_N]);
+                per_level.push(json!([c[CTL_DEPTH], c[CTL_N], ms]));
+            }
+            // the level the next batch starts with, and the counts before it; the batch's
+            // one extra copy, only for a run that shows progress
+            if let Some(hook) = opts.progress
+                && c[CTL_STOPPED] != STOP_DONE
+            {
+                let distinct = p.stats.download_prefix(3)?[2];
+                hook(
+                    c[CTL_DEPTH],
+                    c[CTL_SNAP] + m.init_generated,
+                    distinct,
+                    c[CTL_N],
+                );
+            }
+            if c[CTL_STOPPED] == 0 {
+                continue;
+            }
+            let st = p.stats.download_prefix(5)?;
+            let t_grow = Instant::now();
+            let was = (p.slots, p.frontier);
+            match next(
+                &c,
+                &st,
+                (p.slots, p.max_slots),
+                (p.frontier, p.max_frontier),
+            ) {
+                Next::Grow { table, frontier } => {
+                    if table {
+                        p.grow_table(grown_slots(p.slots, p.max_slots), st[2])?;
+                    }
+                    if frontier {
+                        let cur = (c[CTL_DEPTH] % 2) as usize;
+                        p.grow_frontier(grown_frontier(p.frontier, p.max_frontier), cur, c[CTL_N])?;
+                    }
+                }
+                Next::Refill => {
+                    if !p.grow_table(grown_slots(p.slots, p.max_slots), st[2])? {
+                        return Ok(stopped_at(
+                            m,
+                            &c,
+                            &st,
+                            device,
+                            setup_s,
+                            start,
+                            per_level,
+                            &p,
+                            table_grows,
+                            frontier_grows,
+                            restarts,
+                        ));
+                    }
+                    // the level runs again from the counters it started with; the states it
+                    // added stay added, in the table and in the next frontier
+                    p.stats.upload_at(0, &c[CTL_SNAP..CTL_SNAP + 2])?;
+                    p.stats.upload_at(3, &[st[3] & !ERR_TABLE_FULL])?;
+                }
+                Next::Restart => {
+                    let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+                    restarts.push(json!([
+                        p.frontier,
+                        grown_frontier(p.frontier, p.max_frontier),
+                        ms
+                    ]));
+                    (slots, frontier) = (p.slots, grown_frontier(p.frontier, p.max_frontier));
+                    // the old buffers go before the new ones are allocated
+                    drop(p);
+                    continue 'search;
+                }
+                Next::Done => {
+                    return Ok(stopped_at(
+                        m,
+                        &c,
+                        &st,
+                        device,
+                        setup_s,
+                        start,
+                        per_level,
+                        &p,
+                        table_grows,
+                        frontier_grows,
+                        restarts,
+                    ));
+                }
+            }
+            let ms = t_grow.elapsed().as_secs_f64() * 1e3;
+            if p.slots != was.0 {
+                table_grows.push(json!([was.0, p.slots, ms, c[CTL_STOPPED] != STOP_PAUSE]));
+            }
+            if p.frontier != was.1 {
+                frontier_grows.push(json!([was.1, p.frontier, ms]));
+            }
+            p.resume()?;
+            // a paused step already took the next level; a refilled level is the depth's own
+            level = c[CTL_DEPTH];
         }
     }
-    Ok(finish(
+}
+
+/// The plain search's result once it stopped with control words `c` and stats `st`: its
+/// counts, the stop its error bits make, and its growth in the report
+#[allow(clippy::too_many_arguments)]
+fn stopped_at(
+    m: &crate::ModelMeta,
+    c: &[u64],
+    st: &[u64],
+    device: String,
+    setup_s: Option<f64>,
+    start: Instant,
+    per_level: Vec<Value>,
+    p: &Plain,
+    table_grows: Vec<Value>,
+    frontier_grows: Vec<Value>,
+    restarts: Vec<Value>,
+) -> Searched {
+    let tot = Totals {
+        // the seed kernel counts no generated states; Init's count comes from the model
+        gen_all: st[0] + m.init_generated,
+        gen_in: st[1],
+        distinct: st[2],
+        depth: c[CTL_DEPTH],
+        widest: c[CTL_WIDEST],
+    };
+    let extra = json!({
+        "slots": p.slots, "frontier": p.frontier, "table_grows": table_grows,
+        "frontier_grows": frontier_grows, "frontier_restarts": restarts,
+    });
+    finish(
         tot,
-        None,
+        stopped(st[3], st[4]),
         device,
-        setup_s,
+        setup_s.unwrap_or_default(),
         start,
         per_level,
-        json!({}),
-    ))
+        extra,
+    )
 }
 
 /// The three-phase search over the compact set: per level, expand `cur` into `cand` through
@@ -538,7 +957,7 @@ fn compact(
     let start = Instant::now();
     cur.upload(&m.init)?;
     gpu.expand(
-        true, &cur, n_init, &cand, &cand_len, cands, &table, slots, &stats,
+        true, &cur, n_init, &cand, &cand_len, cands, &table, slots, &stats, None,
     )?;
     let mut tot = Totals::default();
     let mut per_level = Vec::new();
@@ -639,7 +1058,7 @@ fn compact(
         std::mem::swap(&mut cur, &mut next);
         cand_len.zero()?;
         gpu.expand(
-            false, &cur, n_next, &cand, &cand_len, cands, &table, slots, &stats,
+            false, &cur, n_next, &cand, &cand_len, cands, &table, slots, &stats, None,
         )?;
     }
     let r = report(&tot);
@@ -665,5 +1084,151 @@ pub(crate) fn finish(
         setup_s,
         seconds,
         extra,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use warpspec_ptx::abi::{CTL_WORDS, STOP_DONE};
+
+    use super::*;
+
+    const ERR: usize = 3;
+
+    fn ctl(stopped: u64, n: u64) -> [u64; CTL_WORDS] {
+        let mut c = [0; CTL_WORDS];
+        c[CTL_STOPPED] = stopped;
+        c[CTL_N] = n;
+        c
+    }
+
+    fn stats(added: u64, err: u64) -> [u64; 5] {
+        let mut st = [0; 5];
+        st[2] = added;
+        st[ERR] = err;
+        st
+    }
+
+    #[test]
+    fn tables_grow_fourfold_then_twofold_up_to_their_limit() {
+        assert_eq!(grown_slots(1 << 22, MAX_SLOTS), 1 << 24);
+        assert_eq!(grown_slots(1 << 25, MAX_SLOTS), 1 << 27);
+        assert_eq!(grown_slots(1 << 26, MAX_SLOTS), 1 << 27);
+        assert_eq!(grown_slots(1 << 31, MAX_SLOTS), MAX_SLOTS);
+        assert_eq!(grown_slots(MAX_SLOTS, MAX_SLOTS), MAX_SLOTS);
+        assert_eq!(grown_slots(1 << 22, 3 << 22), 3 << 22);
+        // a count that is no power of two grows too, as the slot of a key is a product
+        assert_eq!(grown_slots(1000, MAX_SLOTS), 4000);
+
+        assert_eq!(grow_at(1 << 22, MAX_SLOTS), 1 << 21);
+        assert_eq!(
+            grow_at(1 << 22, 1 << 22),
+            u64::MAX,
+            "a fixed table never pauses"
+        );
+        assert_eq!(grow_at(1, 4), 0);
+    }
+
+    #[test]
+    fn frontiers_grow_fourfold_once_a_level_reaches_a_quarter() {
+        assert_eq!(front_at(1 << 20, 1 << 30), 1 << 18);
+        assert_eq!(
+            front_at(1 << 20, 1 << 20),
+            u64::MAX,
+            "a fixed frontier never pauses"
+        );
+        assert_eq!(front_at(2, 8), 1);
+        assert_eq!(grown_frontier(1 << 20, 1 << 30), 1 << 22);
+        assert_eq!(grown_frontier(1 << 29, 1 << 30), 1 << 30);
+    }
+
+    #[test]
+    fn a_stopped_search_grows_refills_restarts_or_ends() {
+        let free = |slots, frontier| ((slots, MAX_SLOTS), (frontier, 1u64 << 30));
+        let (t, f) = free(1 << 22, 1 << 20);
+        // a pause grows what crossed its threshold
+        assert_eq!(
+            next(&ctl(STOP_PAUSE, 10), &stats(1 << 21, 0), t, f),
+            Next::Grow {
+                table: true,
+                frontier: false
+            }
+        );
+        assert_eq!(
+            next(&ctl(STOP_PAUSE, 1 << 18), &stats(5, 0), t, f),
+            Next::Grow {
+                table: false,
+                frontier: true
+            }
+        );
+        assert_eq!(
+            next(&ctl(STOP_PAUSE, 1 << 19), &stats(1 << 22, 0), t, f),
+            Next::Grow {
+                table: true,
+                frontier: true
+            }
+        );
+        // a table full mid-level runs the level again in a larger one, unless it is the
+        // largest, whose stop stands
+        let full = stats(100, ERR_TABLE_FULL);
+        assert_eq!(next(&ctl(STOP_DONE, 0), &full, t, f), Next::Refill);
+        let fixed = ((1 << 22, 1 << 22), f);
+        assert_eq!(
+            next(&ctl(STOP_DONE, 0), &full, fixed.0, fixed.1),
+            Next::Done
+        );
+        let with_inv = stats(100, ERR_TABLE_FULL | ERR_INVARIANT);
+        assert_eq!(next(&ctl(STOP_DONE, 0), &with_inv, t, f), Next::Refill);
+        // a frontier that overflowed lost states, so only a restart redoes them
+        for err in [ERR_FRONTIER_FULL, ERR_FRONTIER_FULL | ERR_TABLE_FULL] {
+            assert_eq!(
+                next(&ctl(STOP_DONE, 0), &stats(9, err), t, f),
+                Next::Restart
+            );
+            let at_max = (t, (1u64 << 30, 1u64 << 30));
+            assert_eq!(
+                next(&ctl(STOP_DONE, 0), &stats(9, err), at_max.0, at_max.1),
+                Next::Done
+            );
+        }
+        // a violation or an empty level ends it
+        for err in [
+            0,
+            ERR_INVARIANT,
+            ERR_DEADLOCK,
+            ERR_FRONTIER_FULL | ERR_INVARIANT,
+        ] {
+            assert_eq!(next(&ctl(STOP_DONE, 0), &stats(9, err), t, f), Next::Done);
+        }
+    }
+
+    /// bfs.cuh and warpspec-ptx's kernels share the control words' layout and flags
+    #[test]
+    fn the_nvrtc_kernels_share_the_control_words() {
+        for (name, v) in [
+            ("WS_CTL_N", CTL_N as u64),
+            ("WS_CTL_STOPPED", CTL_STOPPED as u64),
+            ("WS_CTL_DEPTH", CTL_DEPTH as u64),
+            ("WS_CTL_WIDEST", CTL_WIDEST as u64),
+            ("WS_CTL_SNAP", CTL_SNAP as u64),
+        ] {
+            assert!(
+                crate::KERNELS.contains(&format!("#define {name} {v}\n")),
+                "{name}"
+            );
+        }
+        for (name, v) in [
+            ("WS_STOP_DONE", STOP_DONE),
+            ("WS_STOP_PAUSE", STOP_PAUSE),
+            ("WS_FLAG_DEADLOCK", FLAG_DEADLOCK),
+        ] {
+            assert!(
+                crate::KERNELS.contains(&format!("#define {name} {v}ull\n")),
+                "{name}"
+            );
+        }
+        // deadlock is the flag's, never the cfg constant's
+        assert!(!crate::KERNELS.contains("&& CHECK_DEADLOCK"));
+        assert_eq!(CTL_WORDS, CTL_SNAP + 2);
     }
 }

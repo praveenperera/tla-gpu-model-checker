@@ -31,10 +31,20 @@ use crate::outcome::{
 use crate::report::{CacheInfo, Draft};
 use crate::runner::Simulate;
 
-/// The table a search uses when `--slots` leaves it out, as the runner's default
+/// The level table a `--compact` search uses when `--slots` leaves it out, as the runner's
+/// default
 const DEFAULT_SLOTS: u64 = 1 << 27;
-/// The frontier a search uses when `--frontier` leaves it out, as the runner's default
+/// The frontier and candidate buffers a `--compact` search uses when `--frontier` leaves
+/// them out, as the runner's default
 const DEFAULT_FRONTIER: u64 = 1 << 24;
+/// The table the plain search starts with when `--slots` leaves it out, 32 MiB, which grows
+/// whenever it is half full, so a small model never allocates or clears more than it needs
+const START_SLOTS: u64 = 1 << 22;
+/// The frontiers the plain search starts with when `--frontier` leaves them out, which grow
+/// once a level fills a quarter of one
+const START_FRONTIER: u64 = 1 << 20;
+/// The most states a growing frontier holds; device memory usually stops it first
+const MAX_FRONTIER: u64 = 1 << 32;
 
 /// What the NVRTC search leaves for the rest of a check
 pub enum Stage {
@@ -494,7 +504,7 @@ fn search(
     model: &Model,
     kernels: &warpspec_cuda::Kernels,
 ) -> Result<Result<Stage, Blocker>, Stop> {
-    let search_opts = options(opts)?;
+    let search_opts = options(opts, &model.meta)?;
     crate::progress::search_starts(report);
     let ran = match warpspec_cuda::search::run(kernels, &search_opts) {
         Ok(s) => Ran::of(&model.meta, tc, &search_opts, s),
@@ -575,7 +585,7 @@ fn simulate(
     if let Some(stop) = gpu_sim::liveness(opts, &model.meta) {
         return Err(stop);
     }
-    let sim = match Simulator::open(kernels) {
+    let sim = match Simulator::open(kernels, opts.gpu_device) {
         Ok(s) => s,
         Err(e) => return sim_off_gpu(opts, report, e),
     };
@@ -665,8 +675,10 @@ fn simulate(
     )
 }
 
-/// The search's options from the check's flags, with the runner's defaults
-fn options(opts: &CheckOptions) -> Result<Options, Stop> {
+/// The search's options from the check's flags and the model's cfg. Without `--slots` or
+/// `--frontier` the plain search starts small and grows them; `--compact` and `--spill`
+/// keep the runner's fixed defaults
+fn options(opts: &CheckOptions, meta: &ModelMeta) -> Result<Options, Stop> {
     let spill = match &opts.spill {
         None => None,
         Some(s) => Some(SpillConfig {
@@ -685,9 +697,25 @@ fn options(opts: &CheckOptions) -> Result<Options, Stop> {
             },
         }),
     };
+    let grows = opts.compact.is_none();
+    let (slots, max_slots) = match opts.slots {
+        Some(s) => (s, s),
+        None if grows => (START_SLOTS, warpspec_cuda::search::MAX_SLOTS),
+        None => (DEFAULT_SLOTS, DEFAULT_SLOTS),
+    };
+    let (frontier, max_frontier) = match opts.frontier {
+        Some(f) => (f, f),
+        None if grows => (START_FRONTIER, MAX_FRONTIER),
+        None => (DEFAULT_FRONTIER, DEFAULT_FRONTIER),
+    };
     Ok(Options {
-        slots: opts.slots.unwrap_or(DEFAULT_SLOTS),
-        frontier: opts.frontier.unwrap_or(DEFAULT_FRONTIER),
+        device: opts.gpu_device,
+        slots,
+        max_slots,
+        frontier,
+        max_frontier,
+        batch: warpspec_cuda::search::BATCH,
+        deadlock: gpu_sim::deadlock(opts, meta),
         compact: opts.compact,
         spill,
         threads: opts.threads.count(),
@@ -730,8 +758,13 @@ impl Ran {
         let secs = s.seconds.max(1e-9);
         let mut extra = s.extra;
         extra["device"] = json!(format!("{} ({})", s.device, tc.arch));
-        extra["slots"] = json!(o.slots);
-        extra["frontier"] = json!(o.frontier);
+        // the plain search reports the sizes its table and frontiers grew to
+        if extra.get("slots").is_none() {
+            extra["slots"] = json!(o.slots);
+        }
+        if extra.get("frontier").is_none() {
+            extra["frontier"] = json!(o.frontier);
+        }
         extra["setup_s"] = json!(s.setup_s);
         let summary = json!({
             "spec": meta.name, "mode": "gpu", "generated_model": true,
@@ -776,6 +809,54 @@ mod tests {
             panic!("a check")
         };
         crate::check_options(*args, crate::cpu_backend::CpuBackendChoice::Auto)
+    }
+
+    fn meta(check_deadlock: bool) -> ModelMeta {
+        ModelMeta::parse(json!({
+            "name": "M", "words": 1, "init": [0], "init_generated": 1,
+            "check_deadlock": check_deadlock, "invariant_names": [],
+            "inv_eval_error": 1u32 << 31, "inv_overflow": 1u32 << 30, "liveness": null,
+            "symmetry": false,
+        }))
+        .expect("metadata")
+    }
+
+    /// `--no-deadlock` reaches the GPU kernels as their runtime flag, the cfg's
+    /// CHECK_DEADLOCK otherwise, and `--gpu-device` picks the device
+    #[test]
+    fn search_options_carry_deadlock_and_the_device() {
+        let o = options(&check(&[]), &meta(true)).expect("options");
+        assert!(o.deadlock);
+        assert_eq!(o.device, 0);
+        let o = options(&check(&["--no-deadlock"]), &meta(true)).expect("options");
+        assert!(!o.deadlock);
+        let o = options(&check(&[]), &meta(false)).expect("options");
+        assert!(!o.deadlock);
+        let o = options(&check(&["--gpu-device", "3"]), &meta(true)).expect("options");
+        assert_eq!(o.device, 3);
+    }
+
+    /// Unsized, the plain search starts small and may grow to the largest table and
+    /// frontier; `--slots` and `--frontier` fix theirs, and `--compact` keeps the runner's
+    /// fixed sizes
+    #[test]
+    fn unsized_searches_grow_and_sized_ones_stay() {
+        let o = options(&check(&[]), &meta(true)).expect("options");
+        assert_eq!((o.slots, o.max_slots), (START_SLOTS, 1 << 32));
+        assert_eq!((o.frontier, o.max_frontier), (START_FRONTIER, MAX_FRONTIER));
+        let o = options(
+            &check(&["--slots", "2^20", "--frontier", "1000"]),
+            &meta(true),
+        )
+        .expect("options");
+        assert_eq!((o.slots, o.max_slots), (1 << 20, 1 << 20));
+        assert_eq!((o.frontier, o.max_frontier), (1000, 1000));
+        let o = options(&check(&["--compact", "2^20"]), &meta(true)).expect("options");
+        assert_eq!((o.slots, o.max_slots), (DEFAULT_SLOTS, DEFAULT_SLOTS));
+        assert_eq!(
+            (o.frontier, o.max_frontier),
+            (DEFAULT_FRONTIER, DEFAULT_FRONTIER)
+        );
     }
 
     /// Walks whose buffers do not fit on the GPU go to the CPU with a capacity blocker under

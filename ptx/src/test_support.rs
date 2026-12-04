@@ -150,6 +150,8 @@ pub(crate) struct Machine<'m, 'h> {
     pub fuel: u64,
     /// The thread's block index while a kernel runs
     ctaid: u32,
+    /// Blocks of the launch running, each of one thread
+    nctaid: u32,
 }
 
 fn width(t: It) -> u32 {
@@ -220,6 +222,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             hooks: HashMap::new(),
             fuel: 1 << 34,
             ctaid: 0,
+            nctaid: 1,
         }
     }
 
@@ -278,6 +281,7 @@ impl<'m, 'h> Machine<'m, 'h> {
             .map(String::as_str)
             .zip(params.iter().copied())
             .collect();
+        self.nctaid = threads as u32;
         for t in 0..threads {
             self.ctaid = t as u32;
             let mut regs = Regs::new(f);
@@ -496,6 +500,7 @@ impl<'m, 'h> Machine<'m, 'h> {
                         Sreg::TidX => 0,
                         Sreg::NtidX => 1,
                         Sreg::CtaidX => self.ctaid,
+                        Sreg::NctaidX => self.nctaid,
                     };
                     regs.set(*d, u64::from(v));
                 }

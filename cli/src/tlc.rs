@@ -639,6 +639,7 @@ impl Invocation {
             slots: None,
             compact: None,
             frontier: None,
+            gpu_device: 0,
             spill: None,
             checkpoint,
             generator: GenFlags {
