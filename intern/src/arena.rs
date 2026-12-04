@@ -1,7 +1,7 @@
 //! The intern arena: canonical construction, resolution and content hashes
 
-use std::cmp::Ordering;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU32, Ordering};
 
 use crate::error::{Rt, RtError};
 use crate::table::{Full, Table};
@@ -32,9 +32,9 @@ impl Default for ArenaConfig {
 pub(crate) const STR_SHARD_BITS: u32 = 4;
 
 /// TLC's order on strings and model values, which also orders record fields: by when TLC
-/// first interned each name (`UniqueString`), which a generated model knows from its spec
-/// and cfg. A name it does not rank comes after every ranked one, and two such names
-/// compare by content
+/// first interned each name (`UniqueString`). A generated model knows the names its spec
+/// and cfg intern before checking starts; any other name is ranked after all of them, by
+/// when the arena first interns it, as TLC ranks a string it builds while checking
 #[derive(Clone, Debug, Default)]
 pub struct NameOrder(HashMap<Box<str>, u32>);
 
@@ -49,17 +49,21 @@ impl NameOrder {
         NameOrder(rank)
     }
 
-    pub(crate) fn cmp(&self, a: &str, b: &str) -> Ordering {
-        if a == b {
-            return Ordering::Equal;
-        }
-        match (self.0.get(a), self.0.get(b)) {
-            (Some(x), Some(y)) => x.cmp(y),
-            (Some(_), None) => Ordering::Less,
-            (None, Some(_)) => Ordering::Greater,
-            (None, None) => a.cmp(b),
-        }
+    /// The rank of a name known before checking starts
+    pub(crate) fn rank(&self, name: &str) -> Option<u32> {
+        self.0.get(name).copied()
     }
+
+    /// The first rank of a name the order does not know
+    pub(crate) fn first_new(&self) -> u32 {
+        self.0.len() as u32
+    }
+}
+
+/// A string or model value name with its place in TLC's order
+pub(crate) struct Named {
+    pub(crate) text: Box<str>,
+    pub(crate) rank: u32,
 }
 
 /// A stored value with what is known about it without walking it
@@ -86,10 +90,13 @@ pub(crate) struct Consts {
 /// exactly. Every method takes `&self` and may be called from any number of threads
 pub struct InternArena {
     pub(crate) vals: Table<Node>,
-    pub(crate) strs: Table<Box<str>>,
-    pub(crate) models: Table<Box<str>>,
+    pub(crate) strs: Table<Named>,
+    pub(crate) models: Table<Named>,
     pub(crate) consts: Consts,
     pub(crate) order: NameOrder,
+    /// The rank the next name the order does not know gets; strings and model values share
+    /// it, as they share TLC's table of names
+    pub(crate) next_rank: AtomicU32,
 }
 
 const K: u64 = 0x517c_c1b7_2722_0a95;
@@ -179,6 +186,7 @@ impl InternArena {
             self.str_count() == 0 && self.model_count() == 0,
             "an arena's order is set before it holds strings or model values"
         );
+        self.next_rank = AtomicU32::new(order.first_new());
         self.order = order;
         self
     }
@@ -205,6 +213,7 @@ impl InternArena {
             strs: Table::new(STR_SHARD_BITS, u32::MAX),
             models: Table::new(0, u32::MAX),
             order: NameOrder::default(),
+            next_rank: AtomicU32::new(0),
             consts: Consts {
                 fls: Handle(0),
                 tru: Handle(0),
@@ -274,21 +283,44 @@ impl InternArena {
 
     /// The string an id names
     pub fn str(&self, s: StrId) -> &str {
-        &self.strs.get(s.0).value
+        &self.strs.get(s.0).value.text
+    }
+
+    /// The place of a name in TLC's order: its known rank, or else the next free one,
+    /// taken only when the name is first interned
+    fn named(&self, text: &str) -> Named {
+        let rank = self
+            .order
+            .rank(text)
+            .unwrap_or_else(|| self.next_rank.fetch_add(1, Ordering::Relaxed));
+        Named {
+            text: text.into(),
+            rank,
+        }
+    }
+
+    /// The rank of a string in TLC's order
+    pub(crate) fn str_rank(&self, s: StrId) -> u32 {
+        self.strs.get(s.0).value.rank
+    }
+
+    /// The rank of a model value's name in TLC's order
+    pub(crate) fn model_rank(&self, m: ModelId) -> u32 {
+        self.models.get(m.0).value.rank
     }
 
     /// The id of a string, interning it
     pub fn str_id(&self, s: &str) -> Rt<StrId> {
         let (id, _) = self
             .strs
-            .intern(hash_str(s), s, |a, b| &**a == b, || s.into())
+            .intern(hash_str(s), s, |a, b| &*a.text == b, || self.named(s))
             .map_err(full("string"))?;
         Ok(StrId(id))
     }
 
     /// The name of a model value
     pub fn model_name(&self, m: ModelId) -> &str {
-        &self.models.get(m.0).value
+        &self.models.get(m.0).value.text
     }
 
     /// The id of the model value named `name`, numbering it when it is new. Numbering a
@@ -296,14 +328,19 @@ impl InternArena {
     pub fn model_id(&self, name: &str) -> Rt<ModelId> {
         let (id, _) = self
             .models
-            .intern(hash_str(name), name, |a, b| &**a == b, || name.into())
+            .intern(
+                hash_str(name),
+                name,
+                |a, b| &*a.text == b,
+                || self.named(name),
+            )
             .map_err(full("model value"))?;
         Ok(ModelId(id))
     }
 
     /// The model value with id `m`, or none when it was never numbered
     pub fn try_model(&self, m: ModelId) -> Option<&str> {
-        self.models.try_get(m.0).map(|e| &*e.value)
+        self.models.try_get(m.0).map(|e| &*e.value.text)
     }
 
     pub(crate) fn intern_key(&self, key: Key<'_>) -> Rt<Handle> {

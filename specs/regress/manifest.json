@@ -4553,6 +4553,60 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/InternNewNames.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternNewNames.cfg",
+          "result": "safety failure: Bad"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternLazyKind.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternLazyKind.cfg",
+          "result": "evaluation error"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternModelNat.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternModelNat.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternFunDomain.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternFunDomain.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/InternProdStop.tla",
+      "models": [
+        {
+          "path": "specs/regress/InternProdStop.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 1,
+          "stateDepth": 1
+        }
+      ]
     }
   ]
 }

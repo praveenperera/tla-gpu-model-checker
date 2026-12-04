@@ -924,9 +924,13 @@ impl Gen<'_> {
                 format!("acc = acc.saturating_add({});", self.loop_int(&r)?),
                 "",
             ),
+            // an instance with no branch ends the action, as TLC stops evaluating `\A` there
             Fold::Prod => (
                 "1i64",
-                format!("acc = acc.saturating_mul({});", self.loop_int(&r)?),
+                format!(
+                    "acc = acc.saturating_mul({}); if acc == 0 {{ break; }}",
+                    self.loop_int(&r)?
+                ),
                 "",
             ),
         };

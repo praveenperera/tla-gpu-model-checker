@@ -4569,16 +4569,28 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
 /// Each spec's counts or verdict are TLC's (`specs/regress/manifest.json`)
 #[test]
 fn interned_loops_follow_tlc() {
-    // each spec with TLC's distinct, generated and depth, or None for its evaluation error
-    type Counts = Option<(u64, u64, u64)>;
-    let cases: [(&str, Counts); 7] = [
-        ("InternLoopEffects", Some((4, 4, 4))),
-        ("InternChooseStrings", Some((2, 2, 2))),
-        ("InternLoopBool", None),
-        ("InternTupleBind", None),
-        ("InternLoopOrder", Some((3, 3, 3))),
-        ("InternLazyProduct", Some((2, 2, 2))),
-        ("InternLazyDomain", Some((2, 2, 2))),
+    // each spec with what TLC reports for it
+    enum Tlc {
+        /// Distinct states, states generated and depth
+        Pass(u64, u64, u64),
+        /// An error evaluating invariant `Bad`
+        EvalError,
+        /// Invariant `Bad` violated
+        Violation,
+    }
+    let cases = [
+        ("InternLoopEffects", Tlc::Pass(4, 4, 4)),
+        ("InternChooseStrings", Tlc::Pass(2, 2, 2)),
+        ("InternLoopBool", Tlc::EvalError),
+        ("InternTupleBind", Tlc::EvalError),
+        ("InternLoopOrder", Tlc::Pass(3, 3, 3)),
+        ("InternLazyProduct", Tlc::Pass(2, 2, 2)),
+        ("InternLazyDomain", Tlc::Pass(2, 2, 2)),
+        ("InternNewNames", Tlc::Violation),
+        ("InternLazyKind", Tlc::EvalError),
+        ("InternModelNat", Tlc::Pass(2, 2, 2)),
+        ("InternFunDomain", Tlc::Pass(2, 2, 2)),
+        ("InternProdStop", Tlc::Pass(1, 1, 1)),
     ];
     for (name, want) in cases {
         let spec = format!("specs/regress/{name}.tla");
@@ -4590,11 +4602,11 @@ fn interned_loops_follow_tlc() {
             "{name}: {v}"
         );
         match want {
-            Some(c) => {
+            Tlc::Pass(d, g, depth) => {
                 assert_eq!(out.status.code(), Some(0), "{name}: {v}");
-                assert_eq!(counts(&v), c, "{name}: {v}");
+                assert_eq!(counts(&v), (d, g, depth), "{name}: {v}");
             }
-            None => {
+            Tlc::EvalError => {
                 // TLC's exit for an invariant it fails to evaluate
                 assert_eq!(out.status.code(), Some(76), "{name}: {v}");
                 assert_eq!(v["error"]["kind"], "evaluation", "{name}: {v}");
@@ -4602,6 +4614,10 @@ fn interned_loops_follow_tlc() {
                     v["error"]["message"], "Error: Evaluating invariant Bad failed.",
                     "{name}: {v}"
                 );
+            }
+            Tlc::Violation => {
+                assert_eq!(out.status.code(), Some(12), "{name}: {v}");
+                assert_eq!(v["violation"]["property"], "Bad", "{name}: {v}");
             }
         }
     }

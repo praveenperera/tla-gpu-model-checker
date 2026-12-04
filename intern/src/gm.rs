@@ -483,62 +483,71 @@ pub enum Lazy {
 }
 
 impl Lazy {
-    /// Whether `x` is a member, failing where TLC fails to decide it
+    /// Whether `x` is a member, failing where TLC fails to decide it: a value of a kind the
+    /// set cannot hold is an error, except an untyped model value, which is in no such set
     pub fn holds(&self, a: &InternArena, x: Handle) -> Rt<bool> {
-        let mismatch = |what: &'static str| RtError::TypeMismatch {
-            op: "\\in",
-            expected: what,
-            got: a.rt_fmt_tlc(x),
+        let other_kind = |what: &'static str| match a.get(x) {
+            ArenaVal::Model(m) if a.model_type(*m).is_none() => Ok(false),
+            _ => Err(RtError::TypeMismatch {
+                op: "\\in",
+                expected: what,
+                got: a.rt_fmt_tlc(x),
+            }),
         };
-        Ok(match self {
-            Lazy::Fin(s) => a.rt_mem(x, h(*s))?,
+        let all = |s: &Lazy, xs: &[Handle]| -> Rt<bool> {
+            for &m in xs {
+                if !s.holds(a, m)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        };
+        match self {
+            Lazy::Fin(s) => a.rt_mem(x, h(*s)),
             Lazy::Int => match a.get(x) {
-                ArenaVal::Int(_) => true,
-                _ => return Err(mismatch("an integer")),
+                ArenaVal::Int(_) => Ok(true),
+                _ => other_kind("an integer"),
             },
             Lazy::Nat => match a.get(x) {
-                ArenaVal::Int(i) => *i >= 0,
-                _ => return Err(mismatch("an integer")),
+                ArenaVal::Int(i) => Ok(*i >= 0),
+                _ => other_kind("an integer"),
             },
-            Lazy::Str => matches!(a.get(x), ArenaVal::Str(_)),
+            Lazy::Str => match a.get(x) {
+                ArenaVal::Str(_) => Ok(true),
+                _ => other_kind("a string"),
+            },
+            // TLC tests `SUBSET S` by enumerating `x`, so even an untyped model value fails
             Lazy::Subset(s) => match a.get(x) {
-                ArenaVal::Set(xs) => {
-                    for &m in xs.iter() {
-                        if !s.holds(a, m)? {
-                            return Ok(false);
-                        }
-                    }
-                    true
-                }
-                _ => false,
+                ArenaVal::Set(xs) => all(s, xs),
+                _ => Err(RtError::TypeMismatch {
+                    op: "\\in",
+                    expected: "a set",
+                    got: a.rt_fmt_tlc(x),
+                }),
             },
+            // a function over `1..n` is held as a sequence, so any other function is no tuple
             Lazy::Seq(s) => match a.get(x) {
-                ArenaVal::Seq(xs) => {
-                    for &m in xs.iter() {
-                        if !s.holds(a, m)? {
-                            return Ok(false);
-                        }
-                    }
-                    true
-                }
-                _ => false,
+                ArenaVal::Seq(xs) => all(s, xs),
+                _ => other_kind("a sequence"),
             },
             Lazy::FuncSet(d, r) => {
-                let Ok(dom) = a.rt_domain(x) else {
-                    return Ok(false);
-                };
-                let ArenaVal::Set(ks) = a.get(dom) else {
-                    return Ok(false);
-                };
+                if !matches!(
+                    a.get(x),
+                    ArenaVal::Seq(_) | ArenaVal::Record(_) | ArenaVal::Func(_)
+                ) {
+                    return other_kind("a function");
+                }
+                let dom = a.rt_domain(x)?;
+                let ks = a.set_members(dom, "\\in")?;
                 if !d.same_as(a, ks)? {
                     return Ok(false);
                 }
-                for &k in ks.iter() {
+                for &k in ks {
                     if !r.holds(a, a.rt_apply(x, k)?)? {
                         return Ok(false);
                     }
                 }
-                true
+                Ok(true)
             }
             Lazy::RecSet(fs) => match a.get(x) {
                 ArenaVal::Record(have) => {
@@ -554,23 +563,36 @@ impl Lazy {
                             return Ok(false);
                         }
                     }
-                    true
+                    Ok(true)
                 }
-                _ => false,
+                // `<<>>` is also the record with no fields
+                ArenaVal::Seq(xs) if xs.is_empty() => Ok(fs.is_empty()),
+                _ => other_kind("a record"),
             },
             Lazy::Product(ss) => match a.get(x) {
-                ArenaVal::Seq(xs) if xs.len() == ss.len() => {
+                ArenaVal::Seq(xs) => {
+                    if xs.len() != ss.len() {
+                        return Ok(false);
+                    }
                     for (s, &m) in ss.iter().zip(xs.iter()) {
                         if !s.holds(a, m)? {
                             return Ok(false);
                         }
                     }
-                    true
+                    Ok(true)
                 }
-                _ => false,
+                // TLC finds no tuple in a function over integers and fails on any other
+                ArenaVal::Func(kv)
+                    if kv
+                        .iter()
+                        .all(|&(k, _)| matches!(a.get(k), ArenaVal::Int(_))) =>
+                {
+                    Ok(false)
+                }
+                _ => other_kind("a tuple"),
             },
-            Lazy::Cup(l, r) => l.holds(a, x)? || r.holds(a, x)?,
-        })
+            Lazy::Cup(l, r) => Ok(l.holds(a, x)? || r.holds(a, x)?),
+        }
     }
 
     /// Whether this set is exactly the members `ks`, for a function set's domain: a finite
@@ -593,9 +615,8 @@ impl Lazy {
                 true => Listed::Over,
                 false => Listed::Set(h(*s)),
             },
-            Lazy::Int | Lazy::Nat | Lazy::Str | Lazy::Seq(_) | Lazy::FuncSet(..) => {
-                Listed::Unlisted
-            }
+            Lazy::Int | Lazy::Nat | Lazy::Str | Lazy::Seq(_) => Listed::Unlisted,
+            Lazy::FuncSet(d, r) => func_set(a, cap, d, r)?,
             // `2^n` subsets of `n` members, so at most `log2(cap)` members are listed
             Lazy::Subset(s) => match s.list(a, cap.max(1).ilog2() as usize)? {
                 Listed::Set(b) => Listed::Set(a.rt_subset(b)?),
@@ -634,7 +655,52 @@ impl Lazy {
     }
 }
 
+/// Most domain members listed for `[D -> R]` with one member in `R`, which holds a single
+/// function however large `D` is
+const ONE_RANGE_DOMAIN: usize = 1 << 16;
+
+/// `[D -> R]` listed: `|R|^|D|` functions, so at most `log_|R|(cap)` members of `D`
+fn func_set(a: &InternArena, cap: usize, d: &Lazy, r: &Lazy) -> Rt<Listed> {
+    let rl = r.list(a, cap)?;
+    // past a range that is empty or not listed, only an empty domain still leaves a listing
+    let dcap = match &rl {
+        Listed::Set(s) => match a.set_members(*s, "a function set")?.len() {
+            0 => 0,
+            1 => ONE_RANGE_DOMAIN,
+            m => cap.checked_ilog(m).unwrap_or(0) as usize,
+        },
+        _ => 0,
+    };
+    Ok(match (d.list(a, dcap)?, rl) {
+        (Listed::Set(ds), rl) => {
+            let ds = a.set_members(ds, "a function set")?;
+            if ds.is_empty() {
+                // the one function on `{}` lies in every function set
+                product(a, cap, &[], |_| a.intern_func(Vec::new()))?
+            } else {
+                match rl {
+                    Listed::Set(_) => product(a, cap, &vec![rl; ds.len()], |xs| {
+                        a.intern_func(ds.iter().copied().zip(xs.iter().copied()).collect())
+                    })?,
+                    other => other,
+                }
+            }
+        }
+        // a nonempty domain has no function into `{}`
+        (_, Listed::Set(rs)) if a.set_members(rs, "a function set")?.is_empty() => {
+            Listed::Set(a.intern_set(Vec::new())?)
+        }
+        // one function on a domain too large to list could still be what is asked for
+        (Listed::Over, Listed::Set(rs)) if a.set_members(rs, "a function set")?.len() == 1 => {
+            Listed::Unlisted
+        }
+        (Listed::Unlisted, _) | (_, Listed::Unlisted) => Listed::Unlisted,
+        _ => Listed::Over,
+    })
+}
+
 /// What listing a set no model lists comes to
+#[derive(Clone)]
 enum Listed {
     /// Its members, interned as a set
     Set(Handle),

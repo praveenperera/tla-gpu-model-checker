@@ -1,8 +1,8 @@
 //! TLC's equality and total order on values
 //!
 //! As TLC's `compareTo`: Booleans FALSE before TRUE, integers by value, strings and model
-//! values by the arena's `NameOrder`, sets by size then member by member, and sequences, records and
-//! functions against one another as functions, by domain size, then the domains key by
+//! values by the arena's `NameOrder`, sets by size then member by member, and sequences,
+//! records and functions against one another as functions, by domain size, then the domains key by
 //! key, then the values. An untyped model value comes before any other value; a typed one
 //! (a name like `a_1`, typed by its first letter) compares only with model values of its
 //! type or untyped ones. Any other pair of kinds, such as an integer and a string, is an
@@ -10,8 +10,8 @@
 //! by part, so `{1} = {"a"}` is an error while `{1} = {"a", "b"}` is FALSE by size
 //!
 //! TLC orders strings and model values by when it first interned each name. An arena
-//! follows the order a generated model gives it (`NameOrder`), and orders names it was not
-//! given after those, by content
+//! follows the order a generated model gives it (`NameOrder`), and ranks names it was not
+//! given after those, by when it first interns each
 
 use std::borrow::Cow;
 use std::cmp::Ordering;
@@ -154,7 +154,7 @@ impl InternArena {
         if a == b {
             Ordering::Equal
         } else {
-            self.order.cmp(self.str(a), self.str(b))
+            self.str_rank(a).cmp(&self.str_rank(b))
         }
     }
 
@@ -171,7 +171,7 @@ impl InternArena {
         match (a, b) {
             (V::Model(x), V::Model(y)) => match (self.model_type(*x), self.model_type(*y)) {
                 (Some(p), Some(q)) if p != q => Err(self.incomparable("compare", a, b)),
-                _ => Ok(self.order.cmp(self.model_name(*x), self.model_name(*y))),
+                _ => Ok(self.model_rank(*x).cmp(&self.model_rank(*y))),
             },
             (V::Model(x), _) => match self.model_type(*x) {
                 Some(_) => Err(self.incomparable("compare", a, b)),
