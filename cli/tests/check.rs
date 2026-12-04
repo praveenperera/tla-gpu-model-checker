@@ -10831,3 +10831,91 @@ fn community_io_and_visualization_match_tlc() {
         stdout(&out)
     );
 }
+
+/// Each fixture in `specs/review` exits as TLC 1.8.0 with CommunityModules does: 0 when its
+/// ASSUMEs or invariant hold, 10 when an ASSUME fails; `SetToSeqSparse`, which TLC passes, is
+/// refused (1) rather than listed in an order that is not TLC's
+#[test]
+fn review_fixtures_exit_as_tlc_does() {
+    for (spec, code) in [
+        // Any prints as "ANY"
+        ("AnyPrints", 10),
+        // CBOR nested 512 deep decodes, as in TLC
+        ("CborDeep", 0),
+        // a CBOR set compares its records by TLC's field order, which here meets an int
+        // against a string in one and two ints in the other
+        ("CborSetUnordered", 10),
+        ("CborSetOrdered", 0),
+        // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
+        ("ChiSquareZero", 10),
+        // records Java builds print in its order, records the spec writes in TLC's
+        ("ExecShapeBuilt", 0),
+        ("ExecShapeLiteral", 10),
+        ("CounterExampleLiteral", 10),
+        // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
+        // order TLC interns them
+        ("SetToSeqMixed", 10),
+        ("SetToSeqInterned", 0),
+        ("SetToSeqSparse", 1),
+        // two computed attribute names
+        ("SvgComputedNames", 0),
+        // malformed UTF-8 lengths and a read-only file, which the test makes
+        ("TextErrors", 0),
+    ] {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        if spec == "TextErrors" {
+            for (f, b) in [
+                ("f1", &b"a\xe2A"[..]),
+                ("f2", b"a\xf0\x9f\x98Az"),
+                ("f3", b"a\xf0\x9f"),
+                ("f4", b"a\xf5A"),
+                ("f5", b"a\xc3A"),
+                ("f6", b"a\xed\xa0\x80z"),
+                ("f7", b"a\xe0\x80\x80z"),
+                ("f8", b"a\xf0\x9fA"),
+                ("f9", b"a\xe0\x80"),
+                ("f10", b"a\xf4\x90\x80\x80z"),
+                ("f11", b"a\xc0\x80"),
+                ("f12", b"a\xf0\x80"),
+                ("trunc", b"a\xe2\x82"),
+                ("mid", b"ab\xe2\x82cd"),
+            ] {
+                std::fs::write(dir.path().join(format!("{f}.txt")), b).expect("write a file");
+            }
+            let ro = dir.path().join("ro.txt");
+            std::fs::write(&ro, "old").expect("write ro.txt");
+            let mut perm = std::fs::metadata(&ro).expect("ro.txt").permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(&ro, perm).expect("make ro.txt read-only");
+            // root writes a read-only file, so TLC too would write it there
+            if std::fs::OpenOptions::new().write(true).open(&ro).is_ok() {
+                continue;
+            }
+        }
+        for ext in ["tla", "cfg"] {
+            std::fs::copy(
+                repo().join(format!("cli/tests/specs/review/{spec}.{ext}")),
+                dir.path().join(format!("{spec}.{ext}")),
+            )
+            .expect("copy the fixture");
+        }
+        let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(out.status.code(), Some(code), "{spec}: {}", stdout(&out));
+        if spec == "SetToSeqSparse" {
+            assert!(
+                stdout(&out).contains("SetToSeq of a sparse set"),
+                "{}",
+                stdout(&out)
+            );
+        }
+        if spec == "TextErrors" {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("ro.txt")).expect("ro.txt"),
+                "old"
+            );
+        }
+    }
+}

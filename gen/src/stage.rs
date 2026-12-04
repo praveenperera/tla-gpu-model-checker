@@ -1628,19 +1628,47 @@ fn clash_error(a: &V, b: &V) -> String {
 /// The order TLC sorts values in (`compareTo`), which is the order it compares a set's
 /// elements and a record's or function's members in. TLC orders strings and model values,
 /// and so field names, by when it first interned each: a cfg's string and model values,
-/// then the names `warpspec_syntax::tlc_interned_names` lists for the spec
+/// then the names `warpspec_syntax::tlc_interned_names` lists for the spec, then the
+/// strings the constants make, as TLC interns each string value it makes
 #[derive(Clone, Debug, Default)]
-pub struct TlcOrder(HashMap<String, usize>);
+pub struct TlcOrder {
+    /// The names TLC reads before evaluating anything, by when it read each
+    read: HashMap<String, usize>,
+    /// The strings evaluating the constants made that TLC had not read, by when each was
+    /// made; shared by every clone, as the generator and its builtins evaluate together
+    made: Rc<RefCell<HashMap<String, usize>>>,
+}
 
 impl TlcOrder {
     /// The order of `names`, each ranked by its first occurrence
     pub fn new(names: impl IntoIterator<Item = String>) -> Self {
-        let mut rank = HashMap::new();
+        let mut read = HashMap::new();
         for n in names {
-            let next = rank.len();
-            rank.entry(n).or_insert(next);
+            let next = read.len();
+            read.entry(n).or_insert(next);
         }
-        TlcOrder(rank)
+        TlcOrder {
+            read,
+            made: Rc::default(),
+        }
+    }
+
+    /// When TLC interned `name`: among the names it read, or after them all among the
+    /// strings the constants made, if either
+    pub fn rank(&self, name: &str) -> Option<usize> {
+        self.read.get(name).copied().or_else(|| {
+            let made = self.made.borrow();
+            made.get(name).map(|m| self.read.len() + m)
+        })
+    }
+
+    /// Notes string `s`, which evaluating the constants made, as TLC interns it then
+    pub fn intern(&self, s: &str) {
+        if !self.read.contains_key(s) {
+            let mut made = self.made.borrow_mut();
+            let next = made.len();
+            made.entry(s.to_string()).or_insert(next);
+        }
     }
 
     /// The positions of record field `names` in TLC's order: the names TLC interned before
@@ -1650,11 +1678,11 @@ impl TlcOrder {
     /// table, so only a record the spec built may be ordered this way
     pub fn fields(&self, names: &[&str]) -> Option<Vec<usize>> {
         let (mut known, late): (Vec<usize>, Vec<usize>) =
-            (0..names.len()).partition(|&i| self.0.contains_key(names[i]));
+            (0..names.len()).partition(|&i| self.rank(names[i]).is_some());
         if late.len() > 1 {
             return None;
         }
-        known.sort_by_key(|&i| self.0[names[i]]);
+        known.sort_by_key(|&i| self.rank(names[i]));
         known.extend(late);
         Some(known)
     }
@@ -1662,7 +1690,7 @@ impl TlcOrder {
     /// The ranked names, first ranked first, which a model's interned arena orders its
     /// strings and model values by (`warpspec_intern::NameOrder`)
     pub fn names(&self) -> Vec<&str> {
-        let mut ns: Vec<(&str, usize)> = self.0.iter().map(|(n, &r)| (n.as_str(), r)).collect();
+        let mut ns: Vec<(&str, usize)> = self.read.iter().map(|(n, &r)| (n.as_str(), r)).collect();
         ns.sort_by_key(|&(_, r)| r);
         ns.into_iter().map(|(n, _)| n).collect()
     }
@@ -1671,7 +1699,7 @@ impl TlcOrder {
     /// ordering values TLC cannot compare by their kinds; None where it reaches a string or
     /// model value whose interning is not known
     fn cmp(&self, x: &CV, y: &CV) -> Option<Ordering> {
-        let rank = |s: &String| self.0.get(s).copied();
+        let rank = |s: &String| self.rank(s);
         Some(match (x, y) {
             (CV::Int(a), CV::Int(b)) => a.cmp(b),
             (CV::Bool(a), CV::Bool(b)) => a.cmp(b),
@@ -1966,11 +1994,35 @@ fn unsortable(xs: &[Sig], ord: &TlcOrder) -> Stops {
 
 /// Whether TLC stops sorting the set `xs`, which it does before comparing it with anything:
 /// whether two of its elements are ones it cannot compare (see `unsortable`)
-fn sort_stops(xs: &[CV], ord: &TlcOrder) -> bool {
+pub(crate) fn sort_stops(xs: &[CV], ord: &TlcOrder) -> bool {
     let all = || xs.iter().enumerate();
     stop_rows(all(), all(), xs, xs, ord)
         .iter()
         .any(|(is, js)| is.iter().any(|i| js.iter().any(|j| i != j)))
+}
+
+/// Whether the values of packed type `t`, listed in value order as a sparse set lists them,
+/// are in TLC's order: every string, model value, field name and key in TLC's order of their
+/// text. Shapes whose order is not checked here answer false
+fn packs_in_tlc_order(t: &Ty, ord: &TlcOrder) -> bool {
+    let listed = |xs: Vec<CV>| {
+        ord.members(&xs.iter().collect::<Vec<_>>())
+            .is_some_and(|ix| ix.iter().enumerate().all(|(i, &j)| i == j))
+    };
+    match t {
+        Ty::Int { .. } | Ty::Bool => true,
+        Ty::Enum(u) => listed(u.list.clone()),
+        Ty::Rec(fs) => {
+            listed(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect())
+                && fs.iter().all(|(_, t)| packs_in_tlc_order(t, ord))
+        }
+        Ty::Fun(kv) => {
+            listed(kv.iter().map(|(k, _)| k.clone()).collect())
+                && kv.iter().all(|(_, t)| packs_in_tlc_order(t, ord))
+        }
+        Ty::Seq { elem, .. } => packs_in_tlc_order(elem, ord),
+        Ty::Set(_) | Ty::Sparse { .. } | Ty::Var { .. } | Ty::Map { .. } | Ty::Dyn => false,
+    }
 }
 
 /// `sig_stops` for members TLC compares in order, stopping at the first that differs
@@ -10743,6 +10795,14 @@ impl<'a> Gen<'a> {
             })
             .collect();
         if let Some(keys) = keys {
+            // TLC normalizes the set first, which stops on members it cannot compare; which
+            // members the set holds is known only at run time
+            let cands: Vec<CV> = keys.iter().map(|&k| k.clone()).collect();
+            if sort_stops(&cands, &self.order) {
+                return Err(
+                    "SetToSeq of a set that may hold members TLC cannot compare".to_string()
+                );
+            }
             let order = self.order.members(&keys).ok_or_else(|| {
                 "SetToSeq of a set holding strings or model values whose TLC order is not known"
                     .to_string()
@@ -10776,6 +10836,15 @@ impl<'a> Gen<'a> {
         let Some(elem) = elem else {
             unreachable!("a set with a runtime member has a candidate")
         };
+        // a sparse set lists its members in value order, which is TLC's only when its
+        // strings and field names are in TLC's order
+        if !dom.iter().all(|(x, _)| matches!(x, V::C(_))) && !packs_in_tlc_order(&elem, &self.order)
+        {
+            return Err(
+                "SetToSeq of a sparse set whose members' strings or field names TLC orders otherwise than by their text"
+                    .to_string(),
+            );
+        }
         let all = V::Tup(dom.iter().map(|(x, _)| x.clone()).collect());
         let (t, c) = self.as_packed(cx, &all, &elem)?;
         self.compact_seq(cx, &t, &c, &mut |_, k, _| Ok(dom[k - 1].1.clone()))
@@ -12750,9 +12819,13 @@ impl<'a> Gen<'a> {
         if matches!(x, V::Seq(..)) || matches!(y, V::Seq(..)) {
             return self.seq_concat(cx, &x, &y);
         }
-        // TLC joins two strings too
+        // TLC joins two strings too, and interns the string it makes
         if let (V::C(CV::Str(a)), V::C(CV::Str(b))) = (&x, &y) {
-            return Ok(V::C(CV::Str(format!("{a}{b}"))));
+            let s = format!("{a}{b}");
+            if self.builtins.evaluates_once() {
+                self.order.intern(&s);
+            }
+            return Ok(V::C(CV::Str(s)));
         }
         // a record or a function on another domain is no sequence: TLC's error
         let (Some(g), Some(h)) = (seq_graph(&x), seq_graph(&y)) else {

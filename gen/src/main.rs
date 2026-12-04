@@ -4234,6 +4234,7 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
     /// The most variables typed as interned handles one after another
     const MAX_DYN: usize = 64;
     let mut args = args.clone();
+    const_eval::begin_generation();
     // the failure that made the sparse variables interned, reported if the model still fails
     let mut sparse_err: Option<(Vec<String>, color_eyre::eyre::Report)> = None;
     loop {
@@ -4644,7 +4645,7 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
 /// The generator thread's stack. Staging recurses through several frames per nested operator
 /// call, so a RECURSIVE operator `stage::MAX_CALL_DEPTH` levels deep needs far more than the
 /// main thread's 8 MiB; the pages are only reserved until touched
-const GEN_STACK: usize = 1 << 30;
+pub(crate) const GEN_STACK: usize = 1 << 30;
 
 /// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG or each
 /// other
@@ -6604,7 +6605,10 @@ mod tests {
         // nothing is written until the generator applies the final round's writes
         assert!(!out.exists() && !csv.exists());
         let before = report.io.apply().unwrap();
-        assert_eq!(before.files.get(&out), Some(&Ok(None)));
+        assert_eq!(
+            before.files.get(&out),
+            Some(&crate::const_eval::FileWas::Missing)
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
         assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
         assert!(report.io.effects.iter().any(|e| e.starts_with("reads ")));
@@ -6881,7 +6885,10 @@ mod tests {
         )
         .expect("generates");
         let before = report.io.apply().expect("the write goes ahead");
-        assert_eq!(before.files.get(&bin), Some(&Ok(Some(vec![0xff, 0xfe]))));
+        assert_eq!(
+            before.files.get(&bin),
+            Some(&crate::const_eval::FileWas::Bytes(vec![0xff, 0xfe]))
+        );
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), "[1]");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6914,6 +6921,7 @@ mod tests {
             ];
             argv.extend(extra.iter().map(|s| s.to_string()));
             let args = Args::parse_from(argv);
+            crate::const_eval::begin_generation();
             compile(
                 &args,
                 &BTreeMap::new(),

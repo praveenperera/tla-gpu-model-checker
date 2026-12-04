@@ -16,6 +16,8 @@
 use std::cmp::Ordering;
 
 use crate::cv::{CV, Sym, eval_error, model_type};
+use crate::stage::TlcOrder;
+use std::collections::HashMap;
 
 // major types, RFC 8949 section 3.1
 const UNSIGNED: u8 = 0;
@@ -50,12 +52,23 @@ pub fn encode(v: &CV, op: &str) -> Result<Vec<u8>, String> {
 /// The value of the one CBOR data item in `bytes`, as `FromCBOR` gives it; `op` starts every
 /// error message, such as `FromCBOR` or `CBORDeserialize could not read FILE`, and
 /// `model(name)` says whether the model defines a model value of that name, as the Java
-/// reuses model values but never creates them
-pub fn decode(bytes: &[u8], op: &str, model: &dyn Fn(&str) -> bool) -> Result<CV, String> {
+/// reuses model values but never creates them. Strings and names compare in `order`, TLC's
+/// order of the names it read, then in the order the decoder reads new ones, as the Java
+/// interns each as it decodes it
+pub fn decode(
+    bytes: &[u8],
+    op: &str,
+    model: &dyn Fn(&str) -> bool,
+    order: &TlcOrder,
+) -> Result<CV, String> {
     let mut d = Decoder {
         input: bytes,
         op,
         model,
+        ranks: Ranks {
+            order,
+            made: HashMap::new(),
+        },
         pos: 0,
         owed: 0,
         depth: 0,
@@ -223,10 +236,40 @@ fn is_empty(s: &CV) -> bool {
     s.count() == Some(0)
 }
 
+/// When TLC interned each string a decoded value holds, which orders strings, record names
+/// and model values in its comparisons
+struct Ranks<'a> {
+    /// The names TLC read before evaluating anything
+    order: &'a TlcOrder,
+    /// The strings decoding met that `order` lacks, by when it first met each
+    made: HashMap<String, usize>,
+}
+
+impl Ranks<'_> {
+    fn meet(&mut self, s: &str) {
+        if self.order.rank(s).is_none() && !self.made.contains_key(s) {
+            let next = self.made.len();
+            self.made.insert(s.to_string(), next);
+        }
+    }
+
+    /// `x` against `y` as TLC's `UniqueString.compareTo`, by when each was interned; a string
+    /// neither names, such as one evaluation made before the decoding, comes after both and
+    /// then by its text
+    fn cmp(&self, x: &str, y: &str) -> Ordering {
+        let rank = |s: &str| match self.order.rank(s) {
+            Some(r) => (0, r),
+            None => self.made.get(s).map_or((2, 0), |&m| (1, m)),
+        };
+        rank(x).cmp(&rank(y)).then_with(|| x.cmp(y))
+    }
+}
+
 struct Decoder<'a> {
     input: &'a [u8],
     op: &'a str,
     model: &'a dyn Fn(&str) -> bool,
+    ranks: Ranks<'a>,
     pos: usize,
     /// The bytes that the unread items of the enclosing arrays and maps need, at one byte
     /// an item, which a nested length may not claim
@@ -235,9 +278,10 @@ struct Decoder<'a> {
     depth: usize,
 }
 
-/// The deepest nesting the decoder reads, past which the recursion over the value would
-/// overflow the stack: TLC's Java fails there too, with a StackOverflowError
-pub const MAX_DEPTH: usize = 512;
+/// The deepest nesting the decoder reads. TLC's recursive Java decoder overflows its stack
+/// somewhere past this (between 4500 and 5000 items on a default JVM stack), which depends
+/// on the JVM, so a deeper input is refused rather than decoded where TLC may fail
+pub const MAX_DEPTH: usize = 4096;
 
 impl Decoder<'_> {
     fn item(&mut self) -> Result<CV, String> {
@@ -369,7 +413,7 @@ impl Decoder<'_> {
     fn distinct(&self, start: usize, items: &[CV], what: &str) -> Result<(), String> {
         let mut order: Vec<usize> = (0..items.len()).collect();
         java_sort(&mut order, &mut |i, j| {
-            tlc_cmp(&items[i], &items[j]).map_err(|_| {
+            tlc_cmp(&self.ranks, &items[i], &items[j]).map_err(|_| {
                 let (lo, hi) = (i.min(j), i.max(j));
                 self.error(
                     start,
@@ -382,7 +426,7 @@ impl Decoder<'_> {
         })?;
         for k in 1..order.len() {
             let (a, b) = (&items[order[k - 1]], &items[order[k]]);
-            if tlc_cmp(a, b).map_err(eval_error)? == Ordering::Equal {
+            if tlc_cmp(&self.ranks, a, b).map_err(eval_error)? == Ordering::Equal {
                 return Err(self.error(start, &format!("the {what} {b} occurs twice")));
             }
         }
@@ -412,6 +456,7 @@ impl Decoder<'_> {
             .map_err(|_| self.error(start, "a text string is not valid UTF-8"))?
             .to_string();
         self.pos += n;
+        self.ranks.meet(&s);
         Ok(s)
     }
 
@@ -563,34 +608,47 @@ struct Fcn<'a> {
     vals: Vec<&'a CV>,
 }
 
-fn to_fcn(v: &CV) -> Option<Fcn<'_>> {
-    match v {
-        CV::Tup(xs) => Some(Fcn {
-            dom: None,
-            vals: xs.iter().collect(),
-        }),
-        CV::Rec(fs) => Some(Fcn {
-            dom: Some(fs.iter().map(|(k, _)| CV::Str(k.clone())).collect()),
-            vals: fs.iter().map(|(_, v)| v).collect(),
-        }),
-        CV::Fun(kv) => Some(Fcn {
-            dom: Some(kv.iter().map(|(k, _)| k.clone()).collect()),
-            vals: kv.iter().map(|(_, v)| v).collect(),
-        }),
-        _ => None,
+fn to_fcn<'v>(r: &Ranks, v: &'v CV) -> Option<Fcn<'v>> {
+    let graph: Vec<(CV, &CV)> = match v {
+        CV::Tup(xs) => {
+            return Some(Fcn {
+                dom: None,
+                vals: xs.iter().collect(),
+            });
+        }
+        CV::Rec(fs) => fs.iter().map(|(k, v)| (CV::Str(k.clone()), v)).collect(),
+        CV::Fun(kv) => kv.iter().map(|(k, v)| (k.clone(), v)).collect(),
+        _ => return None,
+    };
+    // TLC normalizes the domain by its own comparison, which differs from value order only
+    // on strings and model values
+    let mut graph = graph;
+    if graph
+        .iter()
+        .all(|(k, _)| matches!(k, CV::Str(_) | CV::Model(_)))
+    {
+        graph.sort_by(|(a, _), (b, _)| match (a, b) {
+            (CV::Str(x), CV::Str(y)) | (CV::Model(x), CV::Model(y)) => r.cmp(x, y),
+            _ => a.cmp(b),
+        });
     }
+    let (dom, vals) = graph.into_iter().unzip();
+    Some(Fcn {
+        dom: Some(dom),
+        vals,
+    })
 }
 
 /// `a.compareTo(b)` as TLC's value classes run it, failing where TLC fails, which is not
 /// always symmetric: a record compares only with records (and `<<>>`), while a tuple or
-/// function compares with any function. Strings, record names and model values compare
-/// lexicographically where TLC uses the order it first saw them in, which can change only
-/// which of two incomparable positions is reached first
-fn tlc_cmp(a: &CV, b: &CV) -> Result<Ordering, String> {
+/// function compares with any function. Strings, record names and model values compare by
+/// when TLC interned each (`r`), which decides which of two incomparable positions is
+/// reached first
+fn tlc_cmp(r: &Ranks, a: &CV, b: &CV) -> Result<Ordering, String> {
     match (a, b) {
-        (CV::Model(x), _) => model_cmp(x, b),
+        (CV::Model(x), _) => model_cmp(r, x, b),
         (CV::Int(x), CV::Int(y)) => Ok(x.cmp(y)),
-        (CV::Str(x), CV::Str(y)) => Ok(x.cmp(y)),
+        (CV::Str(x), CV::Str(y)) => Ok(r.cmp(x, y)),
         (CV::Bool(x), CV::Bool(y)) => Ok(x.cmp(y)),
         (CV::Int(_) | CV::Str(_) | CV::Bool(_), CV::Model(m)) => model_vs_other(m, a),
         (CV::Int(_), _) => Err(format!(
@@ -602,9 +660,9 @@ fn tlc_cmp(a: &CV, b: &CV) -> Result<Ordering, String> {
         (CV::Bool(_), _) => Err(format!(
             "Attempted to compare boolean {a} with non-boolean:\n{b}"
         )),
-        (CV::Tup(xs), CV::Tup(ys)) => xs.len().cmp(&ys.len()).then_try(|| lex(xs, ys)),
+        (CV::Tup(xs), CV::Tup(ys)) => xs.len().cmp(&ys.len()).then_try(|| lex(r, xs, ys)),
         // TLC compares a tuple with a value that is no tuple as the function it is
-        (CV::Tup(_), _) => fcn_cmp(a, b),
+        (CV::Tup(_), _) => fcn_cmp(r, a, b),
         (CV::Rec(fs), _) => {
             let gs: &[(String, CV)] = match b {
                 CV::Rec(gs) => gs,
@@ -616,17 +674,23 @@ fn tlc_cmp(a: &CV, b: &CV) -> Result<Ordering, String> {
                     ));
                 }
             };
-            // the names, then the values, as a record's domain is its names
+            // the names, then the values, each record's fields in TLC's order of their names
+            fn sorted<'f>(r: &Ranks, fs: &'f [(String, CV)]) -> Vec<&'f (String, CV)> {
+                let mut fs: Vec<&(String, CV)> = fs.iter().collect();
+                fs.sort_by(|a, b| r.cmp(&a.0, &b.0));
+                fs
+            }
+            let (fs, gs) = (sorted(r, fs), sorted(r, gs));
             let names = fs.len().cmp(&gs.len()).then_with(|| {
                 fs.iter()
-                    .zip(gs)
-                    .map(|((x, _), (y, _))| x.cmp(y))
+                    .zip(&gs)
+                    .map(|(x, y)| r.cmp(&x.0, &y.0))
                     .find(|o| o.is_ne())
                     .unwrap_or(Ordering::Equal)
             });
-            names.then_try(|| lex(fs.iter().map(|(_, v)| v), gs.iter().map(|(_, v)| v)))
+            names.then_try(|| lex(r, fs.iter().map(|f| &f.1), gs.iter().map(|g| &g.1)))
         }
-        (CV::Fun(_), _) => fcn_cmp(a, b),
+        (CV::Fun(_), _) => fcn_cmp(r, a, b),
         (CV::Set(_) | CV::Sym(_), _) => {
             let other = match b {
                 CV::Set(_) | CV::Sym(_) => b.elems()?,
@@ -638,16 +702,18 @@ fn tlc_cmp(a: &CV, b: &CV) -> Result<Ordering, String> {
                 }
             };
             let this = a.elems()?;
-            this.len().cmp(&other.len()).then_try(|| lex(&this, &other))
+            this.len()
+                .cmp(&other.len())
+                .then_try(|| lex(r, &this, &other))
         }
     }
 }
 
 /// TLC's `FcnRcdValue.compareTo`, for a tuple or function `a`: by size, then the domains,
 /// where a tuple's 1..n compares only with integers, then the values
-fn fcn_cmp(a: &CV, b: &CV) -> Result<Ordering, String> {
-    let this = to_fcn(a).expect("a tuple or function");
-    let Some(that) = to_fcn(b) else {
+fn fcn_cmp(r: &Ranks, a: &CV, b: &CV) -> Result<Ordering, String> {
+    let this = to_fcn(r, a).expect("a tuple or function");
+    let Some(that) = to_fcn(r, b) else {
         if let CV::Model(m) = b {
             return model_vs_other(m, a);
         }
@@ -679,22 +745,22 @@ fn fcn_cmp(a: &CV, b: &CV) -> Result<Ordering, String> {
         (None, None) => Ordering::Equal,
         (None, Some(d)) => interval(d, false)?,
         (Some(d), None) => interval(d, true)?,
-        (Some(x), Some(y)) => lex(x, y)?,
+        (Some(x), Some(y)) => lex(r, x, y)?,
     };
-    dom.then_try(|| lex(this.vals, that.vals))
+    dom.then_try(|| lex(r, this.vals, that.vals))
 }
 
 /// TLC's `ModelValue.compareTo`: an untyped model value comes before any other value, and
 /// a typed one compares only with model values of its type or untyped ones
-fn model_cmp(x: &str, b: &CV) -> Result<Ordering, String> {
+fn model_cmp(r: &Ranks, x: &str, b: &CV) -> Result<Ordering, String> {
     let Some(t) = model_type(x) else {
         return Ok(match b {
-            CV::Model(y) => x.cmp(y.as_str()),
+            CV::Model(y) => r.cmp(x, y),
             _ => Ordering::Less,
         });
     };
     match b {
-        CV::Model(y) if model_type(y).is_none_or(|u| u == t) => Ok(x.cmp(y.as_str())),
+        CV::Model(y) if model_type(y).is_none_or(|u| u == t) => Ok(r.cmp(x, y)),
         CV::Model(y) => Err(format!(
             "Attempted to compare the differently-typed model values {x} and {y}"
         )),
@@ -718,11 +784,12 @@ fn model_vs_other(m: &str, other: &CV) -> Result<Ordering, String> {
 /// Two sequences of one length compared element by element, stopping at the first that
 /// differs, as TLC stops before reaching a later pair it cannot compare
 fn lex<'a, 'b>(
+    r: &Ranks,
     xs: impl IntoIterator<Item = &'a CV>,
     ys: impl IntoIterator<Item = &'b CV>,
 ) -> Result<Ordering, String> {
     for (x, y) in xs.into_iter().zip(ys) {
-        let o = tlc_cmp(x, y)?;
+        let o = tlc_cmp(r, x, y)?;
         if o.is_ne() {
             return Ok(o);
         }
@@ -783,7 +850,7 @@ mod tests {
     }
 
     fn dec(b: &[u8]) -> Result<CV, String> {
-        decode(b, "FromCBOR", &known)
+        decode(b, "FromCBOR", &known, &TlcOrder::default())
     }
 
     // each pair is a value and the bytes TLC's ToCBOR gave for it
@@ -1037,25 +1104,38 @@ mod tests {
     // decodes
     #[test]
     fn bounds_the_nesting_it_decodes() {
-        let nested = |depth: usize| {
-            let mut b = vec![0x81; depth - 1];
-            b.push(0);
-            b
-        };
-        let mut v = i(0);
-        for _ in 1..MAX_DEPTH {
-            v = CV::Tup(vec![v]);
-        }
-        assert_eq!(decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false), Ok(v));
-        let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false).unwrap_err();
-        assert_eq!(
-            e,
-            format!(
-                "FromCBOR: CBOR nested more than {MAX_DEPTH} items deep at byte {MAX_DEPTH}, which the generator does not decode"
-            )
-        );
-        // a million levels, which would overflow the stack without the bound
-        assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false).is_err());
+        // on a stack like the generator thread's, which this depth needs in a debug build
+        std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(|| {
+                let nested = |depth: usize| {
+                    let mut b = vec![0x81; depth - 1];
+                    b.push(0);
+                    b
+                };
+                let order = TlcOrder::default();
+                let mut v = i(0);
+                for _ in 1..MAX_DEPTH {
+                    v = CV::Tup(vec![v]);
+                }
+                assert_eq!(
+                    decode(&nested(MAX_DEPTH), "FromCBOR", &|_| false, &order),
+                    Ok(v)
+                );
+                let e = decode(&nested(MAX_DEPTH + 1), "FromCBOR", &|_| false, &order)
+                    .unwrap_err();
+                assert_eq!(
+                    e,
+                    format!(
+                        "FromCBOR: CBOR nested more than {MAX_DEPTH} items deep at byte {MAX_DEPTH}, which the generator does not decode"
+                    )
+                );
+                // a million levels, which would overflow the stack without the bound
+                assert!(decode(&vec![0x81; 1_000_000], "FromCBOR", &|_| false, &order).is_err());
+            })
+            .expect("spawn the decoding thread")
+            .join()
+            .expect("decode without overflowing");
     }
 
     // each pair is the bytes and the value TLC's FromCBOR gave for them
@@ -1368,7 +1448,12 @@ mod tests {
 
     #[test]
     fn names_the_operator_in_errors() {
-        let e = decode(&[246], "CBORDeserialize could not read /tmp/x.cbor", &known);
+        let e = decode(
+            &[246],
+            "CBORDeserialize could not read /tmp/x.cbor",
+            &known,
+            &TlcOrder::default(),
+        );
         assert_eq!(
             e,
             Err(format!(
