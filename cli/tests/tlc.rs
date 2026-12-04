@@ -1274,7 +1274,7 @@ fn dumps_states_traces_and_coverage_as_tlc_does() {
 
 #[test]
 fn malformed_cfgs_get_tlcs_codes() {
-    let cases: [(&str, u16); 4] = [
+    let cases: [(&str, u16); 6] = [
         // a keyword at the end of the file
         ("CONSTANT Limit = 3\nINIT", 5003),
         (
@@ -1284,6 +1284,10 @@ fn malformed_cfgs_get_tlcs_codes() {
         ("CONSTANT Limit 3\nINIT Init\nNEXT Next\n", 5006),
         // a string the line ends inside
         ("CONSTANT Limit = \"abc\nINIT Init\nNEXT Next\n", 5007),
+        // TLC lexes as it parses, so the repeated section before the bad string is the error
+        ("INIT Init\nINIT Init\nCONSTANT Limit = \"abc\n", 5004),
+        // and reads a repeated section's value before it finds the section repeated
+        ("CONSTANT Limit = 3\nINIT Init\nNEXT Next\nINIT", 5003),
     ];
     let work = tempfile::tempdir().expect("a temporary directory");
     let spec = repo().join(DIR).join("Counter");
@@ -1312,4 +1316,221 @@ fn malformed_cfgs_get_tlcs_codes() {
             assert_eq!(t[t.len() - 2..], [code, 2186], "TLC on {text:?}");
         }
     }
+}
+
+/// The runs of `closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does`, each
+/// in a working directory of its own
+fn more_dump_runs(repo: &Path) -> [Vec<String>; 5] {
+    let spec = |p: &str| repo.join(p).to_string_lossy().into_owned();
+    let v = |args: &[&str]| args.iter().map(|a| a.to_string()).collect::<Vec<_>>();
+    [
+        // a liveness counterexample that stutters on its initial state
+        [
+            v(&[
+                "-config",
+                "CounterLiveness.cfg",
+                "-dumpTrace",
+                "json",
+                "s.json",
+                "-dumpTrace",
+                "tla",
+                "s.tla",
+            ]),
+            vec![spec("cli/tests/specs/tlc/Counter")],
+        ]
+        .concat(),
+        // a PROPERTY an initial state fails
+        [
+            v(&["-tool", "-dumpTrace", "json", "i.json"]),
+            vec![spec("cli/tests/specs/InitProp")],
+        ]
+        .concat(),
+        // an ALIAS that formats each field
+        [
+            v(&[
+                "-tool",
+                "-difftrace",
+                "-config",
+                "AliasTraceFormatted.cfg",
+                "-dumpTrace",
+                "json",
+                "a.json",
+            ]),
+            vec![spec("cli/tests/specs/AliasTrace")],
+        ]
+        .concat(),
+        [
+            v(&["-tool", "-coverage", "1", "-config", "ParamsAll.cfg"]),
+            vec![spec("cli/tests/specs/tlc/Params")],
+        ]
+        .concat(),
+        [
+            v(&["-dumpTrace", "json", "p.json", "-dumpTrace", "tla", "p.tla"]),
+            vec![spec("cli/tests/specs/tlc/Params")],
+        ]
+        .concat(),
+    ]
+}
+
+#[test]
+fn closing_steps_initial_states_aliases_and_parameters_dump_as_tlc_does() {
+    let runs = more_dump_runs(&repo());
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let dirs = |side: &str| -> Vec<PathBuf> {
+        (0..runs.len())
+            .map(|i| {
+                let dir = work.path().join(format!("{side}{i}"));
+                std::fs::create_dir(&dir).expect("a run directory");
+                dir
+            })
+            .collect()
+    };
+    let ours = dirs("w");
+    let outs: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = runs
+            .iter()
+            .zip(&ours)
+            .map(|(args, dir)| {
+                s.spawn(move || {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    stdout(&tlc_in(dir, &args))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("the run finished"))
+            .collect()
+    });
+    let read = |dir: &Path, file: &str| {
+        std::fs::read_to_string(dir.join(file)).unwrap_or_else(|e| panic!("{file}: {e}"))
+    };
+
+    // a lasso that stutters on its initial state closes with TLC's unnamed step
+    assert_eq!(
+        read(&ours[0], "s.json"),
+        r#"{"counterexample":{"action":[[[1,{"x":0}],{"name":"UnnamedAction","location":{"beginLine":0,"beginColumn":0,"endLine":0,"endColumn":0,"module":"--TLA+ BUILTINS--"}},[1,{"x":0}]]],"state":[[1,{"x":0}]]},"vars":["x"]}"#
+    );
+    // the initial state a PROPERTY fails is in the message and the dump
+    let init = framed(&outs[1]);
+    assert!(
+        init.iter().any(|(c, class, t)| (*c, *class) == (2108, 1)
+            && t == "Property NoZero is violated by the initial state:\nx = 0\n"),
+        "{init:#?}"
+    );
+    assert_eq!(
+        read(&ours[1], "i.json"),
+        r#"{"counterexample":{"action":[],"state":[[1,{"x":0}]]},"vars":["x"]}"#
+    );
+    // each line a `_format` writes is diffed apart, and the dump keeps the `_format` field
+    let alias = framed(&outs[2]);
+    assert_eq!(steps(&alias)[2], "3: <Bump>\n2 <- count\n", "{alias:#?}");
+    let a: Value = serde_json::from_str(&read(&ours[2], "a.json")).expect("json");
+    assert_eq!(a["vars"], serde_json::json!(["pc", "count", "_format"]));
+    assert_eq!(
+        a["counterexample"]["state"][0],
+        serde_json::json!([1, {"_format": "%2$s <- %1$s%n", "count": 0, "pc": "start"}])
+    );
+    // an action with parameters is placed by its name and parameter list, and its steps
+    // record the values it was called with
+    assert_eq!(
+        coverage(&framed(&outs[3]))[2],
+        (
+            2772,
+            "<Step line 6, col 1 to line 6, col 7 of module Params>: 5:8".to_string()
+        )
+    );
+    assert_eq!(
+        read(&ours[4], "p.json"),
+        r#"{"counterexample":{"action":[[[1,{"x":0}],{"name":"Step","location":{"beginLine":6,"beginColumn":12,"endLine":6,"endColumn":30,"module":"Params"},"context":{"i":1},"parameters":["i"]},[2,{"x":1}]],[[2,{"x":1}],{"name":"Step","location":{"beginLine":6,"beginColumn":12,"endLine":6,"endColumn":30,"module":"Params"},"context":{"i":2},"parameters":["i"]},[3,{"x":3}]]],"state":[[1,{"x":0}],[2,{"x":1}],[3,{"x":3}]]},"vars":["x"]}"#
+    );
+    assert!(
+        read(&ours[4], "p.tla").contains(", context |-> [i |-> 2], parameters |-> <<\"i\">>]"),
+        "{}",
+        read(&ours[4], "p.tla")
+    );
+
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!(
+            "skipped TLC's side: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/), no CommunityModules-deps.jar beside it, or no java"
+        );
+        return;
+    };
+    let theirs = dirs("t");
+    let touts: Vec<String> = std::thread::scope(|s| {
+        let handles: Vec<_> = runs
+            .iter()
+            .zip(&theirs)
+            .map(|(args, dir)| {
+                let (cp, meta) = (&cp, dir.with_extension("meta"));
+                s.spawn(move || {
+                    let args: Vec<&str> = args.iter().map(String::as_str).collect();
+                    stdout(&tlc_from(cp, dir, &meta, &args))
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().expect("TLC finished"))
+            .collect()
+    });
+    for (i, file) in [(0, "s.json"), (1, "i.json"), (2, "a.json"), (4, "p.json")] {
+        assert_eq!(read(&ours[i], file), read(&theirs[i], file), "{file}");
+    }
+    // the module is named by the path as given, so only the files' names differ
+    assert_eq!(read(&ours[0], "s.tla"), read(&theirs[0], "s.tla"));
+    assert_eq!(read(&ours[4], "p.tla"), read(&theirs[4], "p.tla"));
+    assert_eq!(steps(&alias), steps(&framed(&touts[2])), "{}", touts[2]);
+    let tinit = framed(&touts[1]);
+    let message = |f: &[(u16, u8, String)]| f.iter().find(|(c, ..)| *c == 2108).cloned();
+    assert_eq!(message(&init), message(&tinit), "{}", touts[1]);
+    // TLC counts the states of an action behind `\E` its own way, so only the places compare
+    let places = |out: &str| -> Vec<String> {
+        coverage(&framed(out))
+            .into_iter()
+            .map(|(_, t)| t.split(">: ").next().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(places(&outs[3]), places(&touts[3]), "{}", touts[3]);
+}
+
+#[test]
+fn refuses_two_dumps_into_one_file() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let spec = repo().join(DIR).join("Counter");
+    let spec = spec.to_str().expect("a UTF-8 path");
+    // TLC writes both and keeps the last, saying it wrote each
+    for args in [
+        &[
+            "-tool",
+            "-dumpTrace",
+            "json",
+            "both",
+            "-dumpTrace",
+            "tla",
+            "both",
+            spec,
+        ][..],
+        &[
+            "-tool",
+            "-dump",
+            "s.dump",
+            "-dumpTrace",
+            "json",
+            "s.dump",
+            spec,
+        ],
+    ] {
+        let out = tlc_in(work.path(), args);
+        assert_eq!(out.status.code(), Some(1), "{args:?}");
+        let f = frames(&stdout(&out));
+        assert_eq!(f[1].0, 1102, "{f:#?}");
+        assert!(f[1].2.contains("would both be written to"), "{f:#?}");
+    }
+    assert_eq!(
+        std::fs::read_dir(work.path())
+            .expect("the directory")
+            .count(),
+        0
+    );
 }

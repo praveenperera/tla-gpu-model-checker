@@ -397,6 +397,10 @@ pub(crate) fn prepare(
 
     report.continue_search = opts.continue_search;
     diagnostics_conflict(opts)?;
+    let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
+    if let Some(why) = opts.trace_output.clone().collision(state_dump) {
+        return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
+    }
     let plan = GenPlan {
         gen_bin,
         inputs: inputs.clone(),

@@ -469,6 +469,18 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "TLC writes no counterexample file under -continue or -dfid",
         ));
     }
+    let state_dump = inv.dump.as_ref().map(|d| d.path.as_path());
+    if let Some(why) = inv.trace_output.collision(state_dump) {
+        return Err(ArgError::BadValue {
+            flag: "-dumpTrace".into(),
+            value: inv
+                .trace_output
+                .dumps
+                .last()
+                .map_or_else(String::new, |d| d.path.display().to_string()),
+            why: format!("{why}; TLC would overwrite one with the other"),
+        });
+    }
     conflicts(&inv)?;
     Ok(inv)
 }
@@ -1186,12 +1198,19 @@ fn finish(out: &mut Lines, clock: &Clock) {
 /// runner's TLC-format trace, when there is one
 fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool) {
     let steps = trace_text.map(steps).unwrap_or_default();
+    // the state a runner prints inside its message when an initial state fails
+    let initial = trace_text
+        .and_then(|t| t.split_once(" by the initial state:\n"))
+        .map(|(_, vars)| vars.trim_end());
     let error = |code: u16, text: String| Msg::new(code, Class::Error, text);
     let behavior = || error(2121, "The behavior up to this point is:".into());
     match v {
         // TLC prints a violating initial state inside the message
-        Verdict::Violated { property } => match steps.as_slice() {
-            [Step::State { vars, .. }] => out.push(error(
+        Verdict::Violated { property } => match initial.or(match steps.as_slice() {
+            [Step::State { vars, .. }] => Some(vars.as_str()),
+            _ => None,
+        }) {
+            Some(vars) => out.push(error(
                 2107,
                 format!("Invariant {property} is violated by the initial state:\n{vars}\n"),
             )),
@@ -1210,7 +1229,12 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool) {
         }
         Verdict::PropertyViolated { kind, property, .. } if kind == "initial" => out.push(error(
             2108,
-            format!("Property {property} is violated by the initial state."),
+            match initial {
+                Some(vars) => {
+                    format!("Property {property} is violated by the initial state:\n{vars}\n")
+                }
+                None => format!("Property {property} is violated by the initial state."),
+            },
         )),
         Verdict::PropertyViolated { property, .. } => {
             out.push(error(

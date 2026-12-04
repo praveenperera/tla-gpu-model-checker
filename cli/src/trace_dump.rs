@@ -3,8 +3,9 @@
 //!
 //! Both dumps hold the trace's states, each numbered and given as a record of its variables,
 //! and its steps, each a state, the action taken with where the spec defines it, and the next
-//! state. A lasso's closing step back to an earlier state is a step too; one that closes by
-//! stuttering is not, as in TLC. The JSON file is `{"counterexample": {"action": [...],
+//! state. A lasso's closing step is a step too, back to an earlier state or, when it
+//! stutters, from its last state to itself, as in TLC. A step of an action with parameters
+//! records the values it was called with. The JSON file is `{"counterexample": {"action": [...],
 //! "state": [...]}, "vars": [...]}`, with each value converted as TLC's `Json` module converts
 //! it: sets and sequences as arrays, records as objects, other functions as objects keyed by
 //! their arguments as TLC prints them. The TLA+ file is a module named after the file that
@@ -47,6 +48,24 @@ impl TraceFormat {
     }
 }
 
+/// A path for a TLA+ counterexample named after its file, which must name a module SANY
+/// reads: letters, digits and underscores, with a letter among them, before `.tla`
+pub fn module_path(s: &str) -> Result<PathBuf, String> {
+    let path = PathBuf::from(s);
+    let stem = path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or_default();
+    let named = stem.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+        && stem.bytes().any(|b| b.is_ascii_alphabetic());
+    match named {
+        true => Ok(path),
+        false => Err(format!(
+            "{stem:?} is no TLA+ module name; name the file with letters, digits and underscores, such as Trace.tla"
+        )),
+    }
+}
+
 /// How a TLA+ counterexample file names its module
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ModuleName {
@@ -84,6 +103,50 @@ pub struct TraceOutput {
 }
 
 impl TraceOutput {
+    /// Why two of these files, or one of them and the state dump at `state_dump`, would be
+    /// one file the last writer overwrites, as TLC overwrites it without a word; a dump given
+    /// twice alike is written once
+    pub fn collision(&mut self, state_dump: Option<&Path>) -> Option<String> {
+        let resolved = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
+        let mut kept: Vec<TraceDump> = Vec::new();
+        for d in self.dumps.drain(..) {
+            if !kept
+                .iter()
+                .any(|k| k.format == d.format && resolved(&k.path) == resolved(&d.path))
+            {
+                kept.push(d);
+            }
+        }
+        self.dumps = kept;
+        let mut paths: Vec<(PathBuf, String)> = self
+            .dumps
+            .iter()
+            .map(|d| {
+                (
+                    resolved(&d.path),
+                    format!(
+                        "the {} counterexample",
+                        json!(d.format).as_str().unwrap_or_default()
+                    ),
+                )
+            })
+            .collect();
+        if let Some(p) = state_dump {
+            paths.push((resolved(p), "the state dump".into()));
+        }
+        paths.iter().enumerate().find_map(|(i, (p, what))| {
+            paths[i + 1..]
+                .iter()
+                .find(|(q, _)| q == p)
+                .map(|(_, other)| {
+                    format!(
+                        "{what} and {other} would both be written to {}",
+                        p.display()
+                    )
+                })
+        })
+    }
+
     /// Applies these to a finished check: writes the dumps of its counterexample, reading
     /// the spec's modules from `libs`, and diffs the traces it prints; a `simulated` trace
     /// diffs its last state too, as TLC's simulator prints it
@@ -143,8 +206,107 @@ struct State {
 #[derive(Clone, Debug, PartialEq)]
 struct Step {
     from: usize,
-    action: String,
+    action: StepAction,
     to: usize,
+}
+
+/// The action a step records
+#[derive(Clone, Debug, PartialEq)]
+enum StepAction {
+    /// An action of the spec, by name, with the arguments it was called with as TLC prints
+    /// them
+    Named { name: String, args: Vec<String> },
+    /// A lasso's stuttering close on an initial state, which no action reached, so TLC
+    /// records it as `UnnamedAction` at no place
+    Unnamed,
+}
+
+/// How a dump records a step's action: its name, where it is defined, and, for an action
+/// with parameters, each parameter with the value it was called with
+struct Label {
+    name: String,
+    at: Option<Location>,
+    context: Vec<(String, String)>,
+}
+
+impl StepAction {
+    /// The action `call` names, as the report gives it (`Send(p1, 0)`), by its name `name`
+    fn named(name: &str, call: Option<&str>) -> Self {
+        Self::Named {
+            name: name.to_string(),
+            args: call.map(call_args).unwrap_or_default(),
+        }
+    }
+
+    /// The step's action as TLC records it
+    fn label(&self, info: &SpecInfo) -> Label {
+        match self {
+            Self::Named { name, args } => {
+                let params = info.params.get(name).map_or(&[][..], Vec::as_slice);
+                let context = match params.len() == args.len() {
+                    true => params.iter().cloned().zip(args.iter().cloned()).collect(),
+                    false => Vec::new(),
+                };
+                Label {
+                    name: name.clone(),
+                    at: info.definition(name).map(|(_, body)| body.clone()),
+                    context,
+                }
+            }
+            Self::Unnamed => Label {
+                name: "UnnamedAction".into(),
+                context: Vec::new(),
+                at: Some(Location {
+                    range: Range {
+                        begin_line: 0,
+                        begin_col: 0,
+                        end_line: 0,
+                        end_col: 0,
+                    },
+                    module: "--TLA+ BUILTINS--".into(),
+                }),
+            },
+        }
+    }
+}
+
+/// The arguments of the call `call` (`Send(p1, <<0, 1>>)`), each as written, split at the
+/// commas outside any brackets or string
+fn call_args(call: &str) -> Vec<String> {
+    let Some(inner) = call
+        .split_once('(')
+        .and_then(|(_, rest)| rest.strip_suffix(')'))
+    else {
+        return Vec::new();
+    };
+    let (mut out, mut depth, mut start, mut quoted) = (Vec::new(), 0i32, 0, false);
+    let b = inner.as_bytes();
+    let mut i = 0;
+    while i < b.len() {
+        match b[i] {
+            b'\\' if quoted => i += 1,
+            b'"' => quoted = !quoted,
+            _ if quoted => {}
+            b'<' if b.get(i + 1) == Some(&b'<') => {
+                depth += 1;
+                i += 1;
+            }
+            b'>' if b.get(i + 1) == Some(&b'>') => {
+                depth -= 1;
+                i += 1;
+            }
+            b'(' | b'[' | b'{' => depth += 1,
+            b')' | b']' | b'}' => depth -= 1,
+            b',' if depth == 0 => {
+                out.push(inner[start..i].trim().to_string());
+                start = i + 1;
+            }
+            _ => {}
+        }
+        i += 1;
+    }
+    out.push(inner[start..].trim().to_string());
+    out
 }
 
 /// A counterexample's states and steps
@@ -158,7 +320,7 @@ impl Trace {
     /// A safety counterexample from the report's `trace`: its states, each stepped to from
     /// the one before by its `action`
     pub fn safety(v: &Value) -> Option<Self> {
-        let states: Vec<(State, String)> =
+        let states: Vec<(State, StepAction)> =
             v.as_array()?.iter().map(state).collect::<Option<_>>()?;
         let steps = (1..states.len())
             .map(|i| Step {
@@ -174,28 +336,40 @@ impl Trace {
     }
 
     /// A liveness counterexample from the report's `lasso_trace`: its stem and cycle, and the
-    /// step back into the cycle unless it closes by stuttering
+    /// step that closes it, back into the cycle or, when it stutters, from its last state to
+    /// itself, recorded as TLC records it with the action that reached that state
     pub fn lasso(v: &Value) -> Option<Self> {
         let list = |k: &str| v.get(k)?.as_array().cloned();
         let all: Vec<Value> = list("stem")?.into_iter().chain(list("cycle")?).collect();
         let mut trace = Self::safety(&Value::Array(all))?;
         let back = v.get("back_to")?;
         let action = back.get("action")?.as_str()?;
-        if action != "Stuttering" {
-            let n = back.get("state")?.as_u64()?;
-            let to = trace.states.iter().position(|s| s.n == n)?;
-            trace.steps.push(Step {
-                from: trace.states.len() - 1,
-                action: action.to_string(),
-                to,
-            });
-        }
+        let last = trace.states.len().checked_sub(1)?;
+        let step = match action {
+            "Stuttering" => Step {
+                from: last,
+                action: match last {
+                    0 => StepAction::Unnamed,
+                    _ => trace.steps[last - 1].action.clone(),
+                },
+                to: last,
+            },
+            _ => {
+                let n = back.get("state")?.as_u64()?;
+                Step {
+                    from: last,
+                    action: StepAction::named(action, back.get("call").and_then(Value::as_str)),
+                    to: trace.states.iter().position(|s| s.n == n)?,
+                }
+            }
+        };
+        trace.steps.push(step);
         Some(trace)
     }
 }
 
 /// A trace state's number, variables and the action that reached it
-fn state(v: &Value) -> Option<(State, String)> {
+fn state(v: &Value) -> Option<(State, StepAction)> {
     let vars = v
         .get("tla")?
         .as_object()?
@@ -207,7 +381,8 @@ fn state(v: &Value) -> Option<(State, String)> {
         vars,
     };
     let action = v.get("action").and_then(Value::as_str).unwrap_or_default();
-    Some((s, action.to_string()))
+    let call = v.get("call").and_then(Value::as_str);
+    Some((s, StepAction::named(action, call)))
 }
 
 /// Where the spec defines an action: its body, as TLC locates a step's action
@@ -226,6 +401,11 @@ pub struct SpecInfo {
     /// Each top-level definition's first conjunct that is a bare name, which for a
     /// specification `Init /\ [][Next]_v` names its initial predicate
     first_names: HashMap<String, String>,
+    /// Each name in the root module by the order it first appears, outside comments and
+    /// strings, which approximates the order TLC interns names and so orders a set of them
+    seen_order: HashMap<String, usize>,
+    /// Each top-level operator's parameters by name
+    params: HashMap<String, Vec<String>>,
 }
 
 impl SpecInfo {
@@ -236,12 +416,15 @@ impl SpecInfo {
         let dir = spec.parent().unwrap_or(Path::new("."));
         let mut queue = vec![spec.to_path_buf()];
         let mut seen = Vec::new();
+        if let Ok(src) = std::fs::read_to_string(spec) {
+            info.seen_order = names_in_order(&src);
+        }
         while let Some(path) = queue.pop() {
             if seen.contains(&path) {
                 continue;
             }
             seen.push(path.clone());
-            let Some(module) = parse_module(&path) else {
+            let Some((module, src)) = parse_module(&path) else {
                 continue;
             };
             for e in &module.extends {
@@ -254,32 +437,42 @@ impl SpecInfo {
                     queue.insert(0, found);
                 }
             }
-            info.add(&module);
+            info.add(&module, &src);
         }
         info
     }
 
-    /// The definitions of `module`, behind those already found
-    fn add(&mut self, module: &Module) {
+    /// The definitions of `module`, read from `src`, behind those already found
+    fn add(&mut self, module: &Module, src: &str) {
         for unit in &module.units {
             let Unit::Def(def) = unit else { continue };
-            let body = match &def.kind {
-                DefKind::Op { body, .. } | DefKind::Fcn { body, .. } => body,
+            let (body, params) = match &def.kind {
+                DefKind::Op { body, params } => (body, params.as_slice()),
+                DefKind::Fcn { body, .. } => (body, &[][..]),
                 DefKind::Instance { .. } => continue,
+            };
+            // TLC places a definition by its name and parameter list, `Step(i)`
+            let head = match params.last() {
+                Some(last) => closing_paren(src, last.range).map_or(def.name.range, |end| Range {
+                    end_line: end.0,
+                    end_col: end.1,
+                    ..def.name.range
+                }),
+                None => def.name.range,
             };
             let at = |range| Location {
                 range,
                 module: module.name.name.to_string(),
             };
             let name = def.name.name.to_string();
-            if !self.defs.contains_key(&name)
-                && let Some(first) = first_name(body)
-            {
-                self.first_names.insert(name.clone(), first);
+            if !self.defs.contains_key(&name) {
+                if let Some(first) = first_name(body) {
+                    self.first_names.insert(name.clone(), first);
+                }
+                let names = params.iter().map(|p| p.name.name.to_string()).collect();
+                self.params.insert(name.clone(), names);
             }
-            self.defs
-                .entry(name)
-                .or_insert((at(def.name.range), at(body.range)));
+            self.defs.entry(name).or_insert((at(head), at(body.range)));
         }
     }
 
@@ -295,6 +488,49 @@ impl SpecInfo {
     }
 }
 
+/// Each identifier of the TLA+ source `src`, numbered by its first appearance outside
+/// comments and strings
+fn names_in_order(src: &str) -> HashMap<String, usize> {
+    let b = src.as_bytes();
+    let mut order = HashMap::new();
+    let (mut i, mut depth) = (0, 0usize);
+    while i < b.len() {
+        let at = |k: usize, t: &str| b[k..].starts_with(t.as_bytes());
+        if at(i, "(*") {
+            depth += 1;
+            i += 2;
+        } else if depth > 0 && at(i, "*)") {
+            depth -= 1;
+            i += 2;
+        } else if depth > 0 {
+            i += 1;
+        } else if at(i, "\\*") {
+            while i < b.len() && b[i] != b'\n' {
+                i += 1;
+            }
+        } else if b[i] == b'"' {
+            i += 1;
+            while i < b.len() && b[i] != b'"' {
+                i += if b[i] == b'\\' { 2 } else { 1 };
+            }
+            i += 1;
+        } else if b[i].is_ascii_alphanumeric() || b[i] == b'_' {
+            let start = i;
+            while i < b.len() && (b[i].is_ascii_alphanumeric() || b[i] == b'_') {
+                i += 1;
+            }
+            let word = &src[start..i];
+            if word.bytes().any(|c| c.is_ascii_alphabetic()) {
+                let n = order.len();
+                order.entry(word.to_string()).or_insert(n);
+            }
+        } else {
+            i += 1;
+        }
+    }
+    order
+}
+
 /// The first conjunct of `e` that is a bare name
 fn first_name(e: &Expr) -> Option<String> {
     match &e.kind {
@@ -306,11 +542,32 @@ fn first_name(e: &Expr) -> Option<String> {
     }
 }
 
-/// The module in the file at `path`, when it reads and parses
-fn parse_module(path: &Path) -> Option<Module> {
+/// The module in the file at `path`, when it reads and parses, and its source
+fn parse_module(path: &Path) -> Option<(Module, String)> {
     let src = std::fs::read_to_string(path).ok()?;
     let stem = path.file_stem()?.to_string_lossy();
-    warpspec_syntax::parse(&stem, &src).ok()
+    let module = warpspec_syntax::parse(&stem, &src).ok()?;
+    Some((module, src))
+}
+
+/// The line and column of the first `)` in `src` after `after`, the last parameter of a
+/// definition's head
+fn closing_paren(src: &str, after: Range) -> Option<(u32, u32)> {
+    let mut skip = after.end_col as usize;
+    let lines = src.lines().skip(after.end_line as usize - 1);
+    for (line, text) in (after.end_line..).zip(lines) {
+        let at = text
+            .chars()
+            .enumerate()
+            .skip(skip)
+            .find(|&(_, c)| c == ')')
+            .map(|(i, _)| i as u32 + 1);
+        if let Some(col) = at {
+            return Some((line, col));
+        }
+        skip = 0;
+    }
+    None
 }
 
 /// `trace` in `format`, as TLC writes the file at `path`
@@ -377,23 +634,36 @@ fn to_json(trace: &Trace, info: &SpecInfo) -> Result<Value, String> {
         .steps
         .iter()
         .map(|st| {
+            let label = st.action.label(info);
             let mut a = Map::new();
-            a.insert("name".into(), json!(st.action));
-            if let Some((_, loc)) = info.definition(&st.action) {
+            a.insert("name".into(), json!(label.name));
+            if let Some(loc) = &label.at {
                 let r = &loc.range;
                 a.insert(
                     "location".into(),
                     json!({"beginLine": r.begin_line, "beginColumn": r.begin_col, "endLine": r.end_line, "endColumn": r.end_col, "module": loc.module}),
                 );
             }
+            // an action with parameters records the values it was called with
+            if !label.context.is_empty() {
+                let mut context = Map::new();
+                for (param, arg) in &label.context {
+                    context.insert(param.clone(), tlc_json(&parse_value(arg)?));
+                }
+                let params: Vec<&String> = label.context.iter().map(|(p, _)| p).collect();
+                a.insert("context".into(), Value::Object(context));
+                a.insert("parameters".into(), json!(params));
+            }
             Ok(json!([numbered(st.from)?, a, numbered(st.to)?]))
         })
         .collect::<Result<Vec<_>, String>>()?;
-    let vars: Vec<&str> = trace
+    // TLC writes the names as a set of strings, which it orders as it interned them
+    let mut vars: Vec<&str> = trace
         .states
         .first()
         .map(|s| s.vars.iter().map(|(n, _)| n.as_str()).collect())
         .unwrap_or_default();
+    vars.sort_by_key(|v| info.seen_order.get(*v).copied().unwrap_or(usize::MAX));
     Ok(json!({"counterexample": {"action": actions, "state": states}, "vars": vars}))
 }
 
@@ -411,8 +681,9 @@ fn to_tla(trace: &Trace, info: &SpecInfo) -> String {
         .steps
         .iter()
         .map(|st| {
-            let mut a = format!("[name |-> {}", tla_string(&st.action));
-            if let Some((_, loc)) = info.definition(&st.action) {
+            let label = st.action.label(info);
+            let mut a = format!("[name |-> {}", tla_string(&label.name));
+            if let Some(loc) = &label.at {
                 let r = &loc.range;
                 let _ = write!(
                     a,
@@ -422,6 +693,20 @@ fn to_tla(trace: &Trace, info: &SpecInfo) -> String {
                     r.end_line,
                     r.end_col,
                     tla_string(&loc.module)
+                );
+            }
+            if !label.context.is_empty() {
+                let fields: Vec<String> = label
+                    .context
+                    .iter()
+                    .map(|(p, arg)| format!("{p} |-> {}", one_line(arg)))
+                    .collect();
+                let params: Vec<String> = label.context.iter().map(|(p, _)| tla_string(p)).collect();
+                let _ = write!(
+                    a,
+                    ", context |-> [{}], parameters |-> <<{}>>",
+                    fields.join(", "),
+                    params.join(", ")
                 );
             }
             a.push(']');
@@ -705,9 +990,14 @@ pub fn diff_trace(text: &str, whole_last: bool) -> String {
         let mut chunks: Vec<(String, String)> = Vec::new();
         while i < lines.len() && !lines[i].trim().is_empty() {
             let line = lines[i];
+            // a value runs on over indented lines, while an ALIAS's `_format` writes each
+            // variable on lines of its own, which TLC diffs one by one
+            let continues = line.starts_with(char::is_whitespace);
             match line.strip_prefix("/\\ ") {
                 Some(rest) => chunks.push((var_name(rest), line.to_string())),
-                None if chunks.is_empty() => chunks.push((var_name(line), line.to_string())),
+                None if chunks.is_empty() || !continues => {
+                    chunks.push((var_name(line), line.to_string()))
+                }
                 None => {
                     let last = chunks.last_mut().expect("a chunk");
                     last.1.push('\n');
@@ -802,6 +1092,12 @@ mod tests {
             diff_trace(safety, true),
             "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ a = 0\n/\\ b = {M}\n\nState 2: <Step>\n/\\ a = 1\n\nState 3: <Step>\n/\\ a = 2\n/\\ b = {M}"
         );
+        // each line an ALIAS's `_format` writes is diffed apart
+        let formatted = "State 1: <Initial predicate>\n0 <- count\n\"start\" <- pc\n\nState 2: <Bump>\n1 <- count\n\"busy\" <- pc\n\nState 3: <Bump>\n2 <- count\n\"busy\" <- pc\n\nState 4: <Bump>\n3 <- count\n\"busy\" <- pc";
+        assert_eq!(
+            diff_trace(formatted, true),
+            "State 1: <Initial predicate>\n0 <- count\n\"start\" <- pc\n\nState 2: <Bump>\n1 <- count\n\"busy\" <- pc\n\nState 3: <Bump>\n2 <- count\n\nState 4: <Bump>\n3 <- count\n\"busy\" <- pc"
+        );
         // TLC's simulator diffs the failing state too
         assert!(diff_trace(safety, false).ends_with("State 3: <Step>\n/\\ a = 2"));
         // a lasso diffs its last state too, and a value across lines is one variable
@@ -828,7 +1124,7 @@ mod tests {
             t.steps.last(),
             Some(&Step {
                 from: 2,
-                action: "Back".into(),
+                action: StepAction::named("Back", None),
                 to: 1
             })
         );
@@ -837,7 +1133,36 @@ mod tests {
             to_tla(&t, &info),
             "[action |-> {<<<<1, [a |-> 0]>>, [name |-> \"Step\"], <<2, [a |-> 1]>>>>, <<<<2, [a |-> 1]>>, [name |-> \"Step\"], <<3, [a |-> 2]>>>>, <<<<3, [a |-> 2]>>, [name |-> \"Back\"], <<2, [a |-> 1]>>>>}, state |-> {<<1, [a |-> 0]>>, <<2, [a |-> 1]>>, <<3, [a |-> 2]>>}]"
         );
+        // a lasso that stutters closes with a step from its last state to itself, by the
+        // action that reached it, or by no action on an initial state
         let stutter = json!({"stem": [], "cycle": [{"state": 1, "tla": {"a": "0"}, "action": "Initial predicate"}], "back_to": {"state": 1, "action": "Stuttering"}});
-        assert!(Trace::lasso(&stutter).expect("a lasso").steps.is_empty());
+        assert_eq!(
+            to_tla(&Trace::lasso(&stutter).expect("a lasso"), &info),
+            "[action |-> {<<<<1, [a |-> 0]>>, [name |-> \"UnnamedAction\", location |-> [beginLine |-> 0, beginColumn |-> 0, endLine |-> 0, endColumn |-> 0, module |-> \"--TLA+ BUILTINS--\"]], <<1, [a |-> 0]>>>>}, state |-> {<<1, [a |-> 0]>>}]"
+        );
+        let later = json!({"stem": [{"state": 1, "tla": {"a": "0"}, "action": "Initial predicate"}], "cycle": [{"state": 2, "tla": {"a": "1"}, "action": "Step", "call": "Step(1)"}], "back_to": {"state": 2, "action": "Stuttering"}});
+        let t = Trace::lasso(&later).expect("a lasso");
+        assert_eq!(
+            t.steps.last(),
+            Some(&Step {
+                from: 1,
+                action: StepAction::named("Step", Some("Step(1)")),
+                to: 1
+            })
+        );
+    }
+
+    #[test]
+    fn splits_a_calls_arguments_as_tlc_prints_them() {
+        assert_eq!(
+            call_args("Send(p1, <<0, \"a,b\">>, [k |-> {1, 2}], (1 :> 2 @@ 3 :> 4))"),
+            [
+                "p1",
+                "<<0, \"a,b\">>",
+                "[k |-> {1, 2}]",
+                "(1 :> 2 @@ 3 :> 4)"
+            ]
+        );
+        assert!(call_args("Next").is_empty());
     }
 }

@@ -3181,6 +3181,8 @@ fn usage_error_with_json_prints_one_object() {
         &["--dump-dot", "g.dot", "--slots", "2^20"],
         &["--dump-states", "s.dump", "--continue"],
         &["--dump-states", "s.dump", "--dump-dot", "g.dot"],
+        // a TLA+ file whose name is no module name, which SANY would not read back
+        &["--dump-trace-tla", "broken-name.tla"],
         // TLC writes no counterexample file under -continue or -dfid
         &["--dump-trace-json", "t.json", "--continue"],
         &["--dump-trace-tla", "t.tla", "--dfid", "3"],
@@ -3193,6 +3195,26 @@ fn usage_error_with_json_prints_one_object() {
         let other = flags.iter().rfind(|f| f.starts_with("--")).expect("a flag");
         assert!(message.contains(other), "{flags:?}: {message}");
     }
+    // two dumps into one file, which TLC writes one over the other
+    let both = run(&[
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--json",
+        "--dump-trace-json",
+        "both",
+        "--dump-trace-tla",
+        "both",
+    ]);
+    assert_eq!(both.status.code(), Some(1));
+    let v = json(&both);
+    assert_eq!(v["error"]["kind"], "usage", "{v}");
+    let message = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.starts_with(
+            "the json counterexample and the tla counterexample would both be written to "
+        ),
+        "{message}"
+    );
 }
 
 #[test]

@@ -303,14 +303,21 @@ pub fn parse(file: &str, src: &str) -> Result<Config, Error> {
         kind: e.kind,
         diagnostic: Diagnostic::new(Phase::Config, file.to_owned(), Some(e.range), e.message),
     };
-    let tokens = lex(src).map_err(at)?;
-    Parser {
+    let (tokens, lexical) = lex(src);
+    let parsed = Parser {
         tokens,
         pos: 0,
         config: Config::default(),
     }
-    .config()
-    .map_err(at)
+    .config();
+    // TLC lexes as it parses, so an error before the one the lexer meets is the one it
+    // reports, and the parser's reaching the lexical error is the lexical error
+    match (parsed, lexical) {
+        (Ok(config), None) => Ok(config),
+        (Err(e), Some(l)) if e.range != l.range => Err(at(e)),
+        (Ok(_) | Err(_), Some(l)) => Err(at(l)),
+        (Err(e), None) => Err(at(e)),
+    }
 }
 
 /// Reads and parses the config in `path`, named in errors by its file name
@@ -377,9 +384,25 @@ fn fault(range: Range, message: impl Into<String>, kind: ErrorKind) -> Fault {
     }
 }
 
-fn lex(src: &str) -> Result<Vec<Token>, Fault> {
-    let chars: Vec<char> = src.chars().collect();
+/// The tokens of `src`, ending at the end of the file or where a lexical error, also given,
+/// stops it
+fn lex(src: &str) -> (Vec<Token>, Option<Fault>) {
     let mut out = Vec::new();
+    let (end, fault) = match lex_into(src, &mut out) {
+        Ok(end) => (end, None),
+        Err(f) => (f.range, Some(f)),
+    };
+    out.push(Token {
+        tok: Tok::Eof,
+        range: end,
+    });
+    (out, fault)
+}
+
+/// Pushes the tokens of `src` onto `out` up to its end, whose place it gives, or up to a
+/// lexical error
+fn lex_into(src: &str, out: &mut Vec<Token>) -> Result<Range, Fault> {
+    let chars: Vec<char> = src.chars().collect();
     let (mut i, mut line, mut col) = (0usize, 1u32, 1u32);
     let at = |line: u32, col: u32, end: u32| Range {
         begin_line: line,
@@ -517,11 +540,7 @@ fn lex(src: &str) -> Result<Vec<Token>, Fault> {
             ));
         }
     }
-    out.push(Token {
-        tok: Tok::Eof,
-        range: at(line, col, col),
-    });
-    Ok(out)
+    Ok(at(line, col, col))
 }
 
 fn starts_with(chars: &[char], i: usize, s: &str) -> bool {

@@ -360,6 +360,13 @@ fn malformed_configs_get_tlcs_message_codes() {
         ("NEXT Next\nINIT\n", ErrorKind::MissingName, 5003),
         ("VIEW\n", ErrorKind::MissingName, 5003),
         ("INIT Init\nINIT Init\n", ErrorKind::Twice, 5004),
+        // TLC lexes as it parses, so an error before a lexical one is the error
+        (
+            "INIT Init\nINIT Init\nCONSTANT N = \"abc\n",
+            ErrorKind::Twice,
+            5004,
+        ),
+        ("INIT Init\nCONSTANT N = \"abc\n", ErrorKind::Lexical, 5007),
         // TLC reads a repeated section's value before it finds the section repeated
         ("INIT Init\nINIT", ErrorKind::MissingName, 5003),
         (

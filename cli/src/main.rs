@@ -305,8 +305,8 @@ struct CheckArgs {
     dump_trace_json: Option<PathBuf>,
     /// Write the counterexample to PATH as a TLA+ module defining `CounterExample`, as TLC's
     /// `-dumpTrace tla` does, when an invariant or property is violated or the spec deadlocks;
-    /// the module is named after the file, so it parses wherever it is written
-    #[arg(long, value_name = "PATH", conflicts_with_all = ["continue_search", "dfid"])]
+    /// the module is named after the file, so the file's name must be a TLA+ module name
+    #[arg(long, value_name = "PATH", value_parser = trace_dump::module_path, conflicts_with_all = ["continue_search", "dfid"])]
     dump_trace_tla: Option<PathBuf>,
     /// Print one JSON object on stdout instead of the human-readable summary
     #[arg(long)]

@@ -819,6 +819,7 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
             || l.starts_with("Error: The behavior up to this point is:")
             || l.starts_with("Error: Temporal property ")
             || l.starts_with("Error: Action property ")
+            || (l.starts_with("Error: Property ") && l.ends_with(" by the initial state:"))
     });
     match start {
         Some(idx) => {
