@@ -10710,3 +10710,82 @@ fn variant_records_and_set_folds_match_tlc() {
         assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
     }
 }
+
+/// IOUtils, CSV, Randomization, TLCExt, SVG, Statistics and CBOR at startup, in a directory of their
+/// own: every value the fixtures assume is TLC's, records print in TLC's field order (the
+/// order names first appear), and the files they leave are the bytes TLC writes, which a
+/// process run at startup already sees
+#[test]
+fn community_io_and_visualization_match_tlc() {
+    for spec in ["CommunityIO", "CommunityViz", "CommunityCBOR"] {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        for ext in ["tla", "cfg"] {
+            std::fs::copy(
+                repo().join(format!("cli/tests/specs/{spec}.{ext}")),
+                dir.path().join(format!("{spec}.{ext}")),
+            )
+            .expect("copy the fixture");
+        }
+        let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{spec}: {text}");
+        assert!(
+            text.contains("2 states generated, 1 distinct states found, 0 states left on queue."),
+            "{spec}: {text}"
+        );
+        let read = |f: &str| std::fs::read_to_string(dir.path().join(f)).expect("a written file");
+        if spec == "CommunityIO" {
+            assert_eq!(read("out.csv"), "1#\"x\"\nb#a\n{1, 2}#7\n");
+            assert_eq!(read("note.txt"), "hello\nmore");
+            assert!(
+                text.contains(
+                    "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
+                ),
+                "{text}"
+            );
+        } else if spec == "CommunityCBOR" {
+            let bytes = std::fs::read(dir.path().join("out.cbor")).expect("out.cbor");
+            assert_eq!(
+                bytes,
+                [
+                    163, 97, 97, 131, 1, 98, 195, 169, 217, 1, 2, 130, 216, 39, 97, 109, 216, 39,
+                    97, 110, 97, 98, 217, 128, 232, 130, 130, 2, 245, 130, 5, 217, 1, 2, 128, 97,
+                    99, 57, 1, 43
+                ]
+            );
+        } else {
+            let svg = "<svg style='x' xmlns:xlink='http://www.w3.org/1999/xlink' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 50'><g id='g'><circle fill='red' stroke-width='2' cx='10' cy='20' r='3'></circle><text x='5' y='6'>&lt;&lt;a&gt;&gt;</text></g></svg>";
+            assert_eq!(read("frame_007.svg"), svg);
+            assert!(text.contains(&format!("{svg:?}")), "{text}");
+        }
+    }
+
+    // a process run for each state is a side effect TLC repeats per state, which the
+    // generator refuses rather than run once
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        dir.path().join("R.tla"),
+        "---- MODULE R ----\nEXTENDS Naturals, TLC, IOUtils\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == IOExec(<<\"echo\", ToString(x)>>).exitValue = 0\n====\n",
+    )
+    .expect("write R.tla");
+    std::fs::write(
+        dir.path().join("R.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("write R.cfg");
+    let out = warpspec(&["check", "R.tla", "--cpu"])
+        .current_dir(dir.path())
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains(
+            "IOUtils!IOExec is implemented by TLC in Java, and runs a process, which the generator does only in an ASSUME, on constant arguments"
+        ),
+        "{}",
+        stdout(&out)
+    );
+}

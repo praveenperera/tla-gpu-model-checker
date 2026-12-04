@@ -53,6 +53,8 @@ pub enum Sym {
     /// `Permutations(b)` of a listed set too large to list its bijections, which is only
     /// tested for membership and counted
     Perms(CV),
+    /// TLC's `Any`, which every value is a member of and which is never enumerated
+    Any,
 }
 
 pub type R<T> = Result<T, String>;
@@ -421,9 +423,13 @@ impl CV {
                     "Permutations of {} elements is too large to list",
                     b.elems()?.len()
                 )),
-                Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Cup(_) | Sym::Diff(..) => {
-                    Err(format!("cannot enumerate the infinite set {self}"))
-                }
+                Sym::Nat
+                | Sym::Int
+                | Sym::Str
+                | Sym::Seq(_)
+                | Sym::Cup(_)
+                | Sym::Diff(..)
+                | Sym::Any => Err(format!("cannot enumerate the infinite set {self}")),
             },
             _ => Err(format!("expected a set, got {self}")),
         }
@@ -434,7 +440,7 @@ impl CV {
         Ok(match self {
             CV::Set(_) => true,
             CV::Sym(sym) => match &**sym {
-                Sym::Nat | Sym::Int | Sym::Str => false,
+                Sym::Nat | Sym::Int | Sym::Str | Sym::Any => false,
                 // only <<>> is a sequence over the empty set
                 Sym::Seq(e) => e.elems().is_ok_and(|x| x.is_empty()),
                 Sym::FuncSet(d, c) => {
@@ -482,6 +488,7 @@ impl CV {
         match s {
             CV::Set(xs) => Ok(xs.binary_search(self).is_ok()),
             CV::Sym(sym) => match &**sym {
+                Sym::Any => Ok(true),
                 // TLC compares a model value with anything, and stops on any other value of
                 // the wrong kind
                 Sym::Nat | Sym::Int | Sym::Str => match (&**sym, self) {
