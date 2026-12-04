@@ -273,6 +273,9 @@ pub struct Cx {
     /// stops at the first branch that yields a successor, so a branch that fails even with no
     /// guard fails only where no earlier branch witnessed the action
     pub witness: bool,
+    /// Which of TLC's procedures walks the branch's action, which decides how it takes the
+    /// conjuncts left once every variable is assigned
+    pub walk: Walk,
     /// Inside an `ENABLED` that an instantiated module states (`I!Spec`'s fairness, or an
     /// invariant `I!CanGo`): the substituted variables of the instances that enclose the
     /// statement, each primed as a variable of its own, unbound until the action assigns it,
@@ -298,6 +301,18 @@ pub struct Cx {
     /// Inside a runtime loop: the code of a number for the iteration, which each effect's
     /// number is mixed with so every iteration's effect is its own (`rt::fx_at`)
     pub fx_salt: Option<String>,
+}
+
+/// The procedure of TLC's that walks an action
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Walk {
+    /// The successor walk (Tool.java getNextStates): Next, and the first action of a
+    /// composition wherever it is, which once every variable is assigned tests the conjuncts
+    /// still to come as Booleans (getNextStatesAllAssigned)
+    #[default]
+    Successors,
+    /// The search ENABLED makes (Tool.java enabled), which walks every conjunct as it comes
+    Enabled,
 }
 
 /// The levels of the current and next state an action reads in Next, past the level of the
@@ -8940,7 +8955,7 @@ impl<'a> Gen<'a> {
     }
 
     /// The operator `n` names in scope
-    fn op_named(&self, env: &Env<'a>, n: &str) -> Option<Bind<'a>> {
+    pub(crate) fn op_named(&self, env: &Env<'a>, n: &str) -> Option<Bind<'a>> {
         match lookup(env, n) {
             Some(b @ Bind::Op(..)) => return Some(b.clone()),
             Some(_) => return None,
@@ -12634,6 +12649,7 @@ impl<'a> Gen<'a> {
             conds: cx.conds.clone(),
             no_family: true,
             witness: true,
+            walk: Walk::Enabled,
             // substitution does not reach the primes of an ENABLED that M states
             fresh: self.inst_scope.get(&(a as *const Ast as usize)).cloned(),
             enabled_at: frames_made(),

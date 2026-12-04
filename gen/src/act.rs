@@ -10,8 +10,8 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level, SetX, V, bind,
-    bound_before_enabled, is_fresh, lookup,
+    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level, SetX, V, Walk,
+    bind, bound_before_enabled, is_fresh, lookup,
 };
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
@@ -667,10 +667,10 @@ impl<'a> Gen<'a> {
     }
 
     /// Whether TLC's successor walk evaluates the conjuncts it takes from its list as Booleans
-    /// on branch `b`: Next's walk once every variable is assigned. ENABLED, a property's step
-    /// and Init are evaluated otherwise
+    /// on branch `b`: once every variable is assigned, in Next and in the first action of any
+    /// composition. ENABLED's search, a property's step and Init are evaluated otherwise
     fn walks_assigned(&self, b: &Cx) -> bool {
-        !b.witness
+        b.walk == Walk::Successors
             && !b.step
             && !b.live
             && !b.init
@@ -709,6 +709,10 @@ impl<'a> Gen<'a> {
         br.memo.retain(|_, m| !m.used_prime());
         let levels = br.step_levels;
         br.step_levels = levels.first();
+        // TLC builds A's successors with its successor walk, under ENABLED too, and searches
+        // B as the composition's caller does (Tool.java enabled, OPCODE_cdot)
+        let walk = br.walk;
+        br.walk = Walk::Successors;
         let mut firsts = Vec::new();
         let mut mids = Vec::new();
         for ab in self.isolated(|| self.enumerate(a, env, br))? {
@@ -758,6 +762,7 @@ impl<'a> Gen<'a> {
             let mid = std::mem::replace(&mut b0.assigns, before.clone());
             b0.over = Some(Rc::new(mid));
             b0.cdot_second = true;
+            b0.walk = walk;
             b0.step_levels = levels.second();
             b0.src = None;
             b0.memo.clear();
@@ -1054,7 +1059,10 @@ impl<'a> Gen<'a> {
 
     /// The function `f` names when its body is an action, `f[x \in S] == A`, by LET or
     /// at the top level: its bound variable, domain, body and scope. TLC never builds such a
-    /// function, as its body reads primes, so it walks the body as an action where it is applied
+    /// function, as its body reads primes, so it walks the body as an action where it is applied.
+    /// A definition `f[x \in S] == A` is lowered to `[x \in S |-> f!app(x)]`, whose operator
+    /// checks the domain again (`warpspec_syntax::lower`), so its body is the arm of that check,
+    /// over the operator's parameter
     #[allow(clippy::type_complexity)]
     fn action_fn(&self, env: &Env<'a>, f: &'a Ast) -> Option<(&'a str, &'a Ast, &'a Ast, Env<'a>)> {
         let Ast::Ident(n) = f else { return None };
@@ -1078,6 +1086,17 @@ impl<'a> Gen<'a> {
                     && !bs[0].tuple
                     && !self.is_primeless(body, &e2) =>
             {
+                if let Ast::Apply(app, args) = &**body
+                    && *app == format!("{n}!app")
+                    && matches!(args.as_slice(), [Ast::Ident(a)] if *a == bs[0].names[0])
+                {
+                    return match self.op_named(&e2, app)? {
+                        Bind::Op([param], _, Ast::Case(arms, None), op_env) if arms.len() == 1 => {
+                            Some((param.as_str(), &bs[0].set, &arms[0].1, op_env))
+                        }
+                        _ => None,
+                    };
+                }
                 Some((bs[0].names[0].as_str(), &bs[0].set, &**body, e2))
             }
             _ => None,
@@ -1091,10 +1110,11 @@ impl<'a> Gen<'a> {
         let (x, dom, body, e2) = self.action_fn(env, f).expect("an action function");
         let mut b = br;
         let mark = (b.checks.len(), b.err_at.len());
-        let Some(k) = self.ev_branch(&mut b, env, arg)? else {
+        // TLC evaluates the function, and so its domain, before the argument
+        let Some(d) = self.ev_branch(&mut b, &e2, dom)? else {
             return Ok(vec![b]);
         };
-        let Some(d) = self.ev_branch(&mut b, &e2, dom)? else {
+        let Some(k) = self.ev_branch(&mut b, env, arg)? else {
             return Ok(vec![b]);
         };
         match (&k, &d) {

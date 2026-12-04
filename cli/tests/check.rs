@@ -1728,28 +1728,50 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
         case("LiveInitPropOrder", "LiveInitPropOrder", 13, None, None),
         case("LivePrunedOrder", "LivePrunedOrder", 13, None, None),
         case("LiveInitPrint", "LiveInitPrint", 13, None, None),
+        // a composition in the first action of a Boolean composition is a Boolean
+        case("CdotNested", "CdotNested", 13, None, None),
+        case("CdotNested", "CdotNestedConstraint", 12, None, None),
+        // the domain once, before the argument
+        case("ActionFnOrder", "ActionFnOrder", 0, Some((2, 3, 2)), None),
     ];
-    // the initial state TLC reports failing, as x, and the PROPERTY or invariant it fails
-    let initial: &[(&str, &str, i64)] = &[
-        ("LiveInitOrder", "NotZero", 0),
-        ("LiveInitOrderFalse", "NotZero", 0),
-        ("LiveInitOrderKeptInv", "NotZero", 0),
-        ("LiveInitOrderPruned", "NotOne", 1),
-        ("LiveInitOrderPrunedInv", "NotZero", 0),
-        ("LiveInitPropOrder", "First", 0),
-        ("LivePrunedOrder", "Initially", 0),
-        ("LiveInitPrint", "Initially", 0),
+    // the trace TLC reports, as x in each state, and the PROPERTY or invariant that fails
+    let traced: &[(&str, &str, &[i64])] = &[
+        ("LiveInitOrder", "NotZero", &[0]),
+        ("LiveInitOrderFalse", "NotZero", &[0]),
+        ("LiveInitOrderKeptInv", "NotZero", &[0]),
+        ("LiveInitOrderPruned", "NotOne", &[1]),
+        ("LiveInitOrderPrunedInv", "NotZero", &[0]),
+        ("LiveInitPropOrder", "First", &[0]),
+        ("LivePrunedOrder", "Initially", &[0]),
+        ("LiveInitPrint", "Initially", &[0]),
+        ("CdotNested", "Prop", &[0, 1]),
+        ("CdotNestedConstraint", "Inv", &[0, 1, 2]),
     ];
+    // TLC's distinct and generated states at a violation; its depth there is the trace's
+    let stopped: &[(&str, u64, u64)] = &[("LiveActionStops", 2, 2), ("CdotNested", 2, 2)];
+    // cfgs checked under --compact and --spill too, which store the states another way
+    let stored = ["CdotNestedConstraint"];
+    let spill = tempfile::tempdir().expect("a temporary directory");
+    let spill = spill.path().to_str().expect("utf-8 path");
     // each check spends most of its time starting up or compiling, so they run side by side
     let failures: Vec<String> = std::thread::scope(|scope| {
         let runs: Vec<_> = cases
             .iter()
             .flat_map(|c| ["jit", "rustc"].map(move |b| (c, b)))
-            .map(|(c, backend)| {
+            .flat_map(|(c, b)| {
+                let modes: &[&str] = if stored.contains(&c.cfg) {
+                    &["exact", "compact", "spill"]
+                } else {
+                    &["exact"]
+                };
+                modes.iter().map(move |m| (c, b, *m))
+            })
+            .map(|(c, backend, mode)| {
                 scope.spawn(move || {
                     let spec = format!("specs/regress/{}.tla", c.spec);
                     let cfg = format!("specs/regress/{}.cfg", c.cfg);
-                    let out = run(&[
+                    let dir = format!("{spill}/{}-{backend}", c.cfg);
+                    let mut args = vec![
                         "check",
                         &spec,
                         &cfg,
@@ -1757,7 +1779,15 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                         "--cpu-backend",
                         backend,
                         "--json",
-                    ]);
+                    ];
+                    match mode {
+                        "compact" => args.extend(["--compact", "64"]),
+                        "spill" => {
+                            args.extend(["--compact", "64", "--spill", &dir, "--spill-ram", "0"])
+                        }
+                        _ => {}
+                    }
+                    let out = run(&args);
                     let v = json(&out);
                     let mut why = Vec::new();
                     if out.status.code() != Some(c.code) {
@@ -1779,17 +1809,27 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                     if c.cfg == "LiveFirst" && v["prints"] != serde_json::json!([]) {
                         why.push(format!("prints {}, TLC none", v["prints"]));
                     }
-                    if let Some(&(_, name, x)) = initial.iter().find(|i| i.0 == c.cfg) {
+                    if let Some(&(_, name, xs)) = traced.iter().find(|t| t.0 == c.cfg) {
                         let failed = v["violation"]["property"].as_str();
                         let trace: Vec<Value> = v["trace"]
                             .as_array()
                             .map(|t| t.iter().map(|s| s["vars"]["x"].clone()).collect())
                             .unwrap_or_default();
-                        if failed != Some(name) || trace != [Value::from(x)] {
+                        let want: Vec<Value> = xs.iter().map(|&x| Value::from(x)).collect();
+                        if failed != Some(name) || trace != want {
                             why.push(format!(
-                                "failed {failed:?} on {trace:?}, TLC {name} on x = {x}"
+                                "failed {failed:?} on {trace:?}, TLC {name} on x = {xs:?}"
                             ));
                         }
+                    }
+                    if let Some(&(_, distinct, generated)) = stopped.iter().find(|t| t.0 == c.cfg)
+                        && (v["stats"]["distinct"] != distinct
+                            || v["stats"]["generated"] != generated)
+                    {
+                        why.push(format!(
+                            "stats {}, TLC {distinct} distinct of {generated} generated",
+                            v["stats"]
+                        ));
                     }
                     if matches!(c.cfg, "LiveRuntimeInit" | "LiveInitProp" | "LiveInitPrint")
                         && v["prints"] != serde_json::json!(["0"])
@@ -1800,15 +1840,6 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                         && v["prints"] != serde_json::json!(["\"check 257\""])
                     {
                         why.push(format!("prints {}, TLC \"check 257\" once", v["prints"]));
-                    }
-                    // TLC's depth at a violation is the trace's, so only its other counts
-                    if c.cfg == "LiveActionStops"
-                        && (v["stats"]["distinct"] != 2 || v["stats"]["generated"] != 2)
-                    {
-                        why.push(format!(
-                            "stats {}, TLC 2 distinct of 2 generated",
-                            v["stats"]
-                        ));
                     }
                     if c.cfg == "AliasLevelNext" {
                         // the primed level and x' are the next state's, and the last state's
@@ -1840,7 +1871,7 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                         }
                     }
                     (!why.is_empty())
-                        .then(|| format!("{} {backend}: {}: {v}", c.cfg, why.join("; ")))
+                        .then(|| format!("{} {backend} {mode}: {}: {v}", c.cfg, why.join("; ")))
                 })
             })
             .collect();
