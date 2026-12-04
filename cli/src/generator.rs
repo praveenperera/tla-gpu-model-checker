@@ -123,11 +123,22 @@ impl std::fmt::Display for Effect {
 /// generator's order, whether the run performed the prints and writes or skipped them
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(from = "Vec<String>", into = "Vec<String>")]
-pub struct Effects(Vec<Effect>);
+pub enum Effects {
+    /// Every one, as the generator said it named them all (`effects reported`); a recorded
+    /// generation is one of these, with none
+    Reported(Vec<Effect>),
+    /// Not known: the generator stopped before it said it named them all, or predates
+    /// saying so, which a generator that fails without naming them did
+    #[default]
+    Unknown,
+}
 
 impl Effects {
     fn parse(text: &str) -> Self {
-        Effects(
+        if !text.lines().any(|l| l == EFFECTS_REPORTED) {
+            return Effects::Unknown;
+        }
+        Effects::Reported(
             text.lines()
                 .filter_map(|l| l.strip_prefix(EFFECTS))
                 .map(Effect::parse)
@@ -137,30 +148,40 @@ impl Effects {
 
     /// No effect at all, so another run over the same inputs sees and does the same
     pub fn is_empty(&self) -> bool {
-        self.0.is_empty()
+        matches!(self, Effects::Reported(es) if es.is_empty())
     }
 
-    /// Whether a run with [`EffectMode::Skip`] left out something a run that performs the
-    /// effects does, so its outcome cannot stand for that run's
+    /// Whether a run with [`EffectMode::Skip`] may have left out something a run that
+    /// performs the effects does, so its outcome cannot stand for that run's
     pub fn any_skipped(&self) -> bool {
-        self.0.iter().any(Effect::skipped)
+        match self {
+            Effects::Reported(es) => es.iter().any(Effect::skipped),
+            Effects::Unknown => true,
+        }
     }
 }
 
 impl From<Vec<String>> for Effects {
     fn from(lines: Vec<String>) -> Self {
-        Effects(lines.iter().map(|l| Effect::parse(l)).collect())
+        Effects::Reported(lines.iter().map(|l| Effect::parse(l)).collect())
     }
 }
 
 impl From<Effects> for Vec<String> {
     fn from(e: Effects) -> Self {
-        e.0.iter().map(Effect::to_string).collect()
+        match e {
+            Effects::Reported(es) => es.iter().map(Effect::to_string).collect(),
+            // never recorded, as it is not empty
+            Effects::Unknown => Vec::new(),
+        }
     }
 }
 
 /// The prefix of the generator's lines naming an effect
 const EFFECTS: &str = "effects: ";
+
+/// The generator's line after its `effects:` lines, once it has named every effect
+const EFFECTS_REPORTED: &str = "effects reported";
 
 /// A model the generator wrote, recorded in the cache under its inputs' key so that a check
 /// whose inputs are unchanged skips the generator

@@ -3,9 +3,9 @@
 //! check, TLC's prints and writes happen once
 
 use std::path::Path;
-use std::process::{Output, Stdio};
+use std::process::{Command, Output, Stdio};
 
-use crate::harness::{json, stdout, warpspec};
+use crate::harness::{generator, json, stdout, warpspec};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// A constant definition's print, which TLC computes at startup, and ASSUMEs that print,
@@ -35,6 +35,19 @@ ASSUME PrintT(\"before\")
 ASSUME CSVWrite(\"%1$s\", <<\"row\">>, \"rows.csv\")
 ASSUME FALSE
 Init == x = 0
+Next == x' = x
+Shallow == TLCGet(\"level\") < 3
+====
+";
+
+/// Init's error after a print and a CSV row: TLC (2026.11.28, `-workers 1`) prints
+/// `"before"`, appends the row once and stops with exit 75, as it computed the ASSUMEs first
+const INIT_FAILS: &str = "---- MODULE InitFails ----
+EXTENDS Naturals, TLC, CSV
+VARIABLE x
+ASSUME PrintT(\"before\")
+ASSUME CSVWrite(\"%1$s\", <<\"row\">>, \"rows.csv\")
+Init == x = 1 \\div 0
 Next == x' = x
 Shallow == TLCGet(\"level\") < 3
 ====
@@ -140,6 +153,13 @@ impl SlowOxide {
 /// `warpspec check` of `spec` under the default backend in `dir`, where the spec's file names
 /// resolve, as in TLC's working directory
 fn check(dir: &Path, spec: &Path, route: Route, backend: &str, json_out: bool) -> Output {
+    command(dir, spec, route, backend, json_out)
+        .output()
+        .expect("run warpspec")
+}
+
+/// The command [`check`] runs
+fn command(dir: &Path, spec: &Path, route: Route, backend: &str, json_out: bool) -> Command {
     let mut argv = vec!["check", arg(spec), "--cpu-backend", backend, "--no-trace"];
     if json_out {
         argv.push("--json");
@@ -162,7 +182,7 @@ fn check(dir: &Path, spec: &Path, route: Route, backend: &str, json_out: bool) -
             .env("PATH", &oxide.path)
             .env("CUDA_HOME", &oxide.cuda),
     };
-    cmd.output().expect("run warpspec")
+    cmd
 }
 
 /// Runs `spec` on every route, CPU backend and output mode from files the spec has not yet
@@ -238,4 +258,50 @@ fn constant_prints_and_writes_happen_once() {
 #[test]
 fn a_false_assume_keeps_one_print_and_one_write() {
     effects_happen_once(FAILS, "Fails", 10, &["\"before\""]);
+}
+
+#[test]
+fn an_init_error_after_the_assumes_keeps_their_print_and_write() {
+    effects_happen_once(INIT_FAILS, "InitFails", 75, &["\"before\""]);
+}
+
+/// A generator older than its `effects reported` line names no effect when an ASSUME fails,
+/// so the CPU's generation beside the probe, which skipped the print, cannot stand for the
+/// check: it generates again and prints `"before"` once, as TLC does
+#[cfg(unix)]
+#[test]
+fn a_generator_that_does_not_say_it_named_its_effects_runs_again() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().expect("temp dir");
+    let old = dir.path().join("old-gen");
+    std::fs::write(
+        &old,
+        format!(
+            "#!/usr/bin/env bash\nset -o pipefail\n{{ '{}' \"$@\" 2>&1 1>&3 3>&- | sed '/^effects reported$/d' >&2; }} 3>&1\n",
+            generator().display()
+        ),
+    )
+    .expect("write the stand-in generator");
+    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755)).expect("chmod");
+    let (spec, _) = write_spec(dir.path(), "Fails", FAILS, CFG);
+    let rows = dir.path().join("rows.csv");
+    for backend in BACKENDS {
+        let _ = std::fs::remove_file(&rows);
+        let out = command(dir.path(), &spec, Route::NoGpu, backend, true)
+            .env("WARPSPEC_GEN", &old)
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {v}");
+        assert_eq!(
+            v["prints"],
+            serde_json::json!(["\"before\""]),
+            "{backend}: {v}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&rows).expect("rows.csv"),
+            "\"row\"\n",
+            "{backend}"
+        );
+    }
 }

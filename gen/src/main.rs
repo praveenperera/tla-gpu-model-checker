@@ -1462,22 +1462,18 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
             // simply false, such as `Assert(FALSE, msg)`'s, is one TLC raises evaluating it,
             // whatever the staging met after it
             if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
-                // TLC printed and wrote what came before, and stops here
-                g.builtins.stash_io();
                 bail!("ASSUME at {at}: evaluating it fails (a false Assert or an evaluation error)")
             }
             let why = match v {
                 // a check raised while staging is an error TLC would report if it were reached
                 Ok(_) if !cx.checks.is_empty() => "it raises runtime checks".to_string(),
                 Ok(V::C(CV::Bool(true))) => continue,
-                // TLC's words; TLC printed and wrote what came before, and stops here
+                // TLC's words
                 Ok(V::C(CV::Bool(false))) => {
-                    g.builtins.stash_io();
                     bail!("Assumption {at} is false")
                 }
                 // a constant TLC evaluates and finds no Boolean
                 Ok(V::C(c)) => {
-                    g.builtins.stash_io();
                     bail!("ASSUME at {at}: its value {c} is not a Boolean")
                 }
                 Ok(v) => format!("it is not a constant boolean: {v:?}"),
@@ -1487,7 +1483,6 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
             // TLC's does; one calling Java the generator does not reproduce is TLC's to decide,
             // so it is refused below rather than reported as TLC's failure
             if why.starts_with(EVAL_ERROR) || g.builtins.take_failed() {
-                g.builtins.stash_io();
                 bail!("ASSUME at {at}: {why}");
             }
             // not TLC's error, so the message must not start as `Assumption` or `ASSUME`,
@@ -1601,11 +1596,14 @@ fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
 
 /// Names what evaluating the constants read, printed or wrote (`effects:` lines), with
 /// `--no-effects` too, which skips the prints and writes: a caller that ran this generation
-/// to see the model learns it cannot stand for one that performs them
-fn report_effects(io: &const_eval::Io) {
-    for e in &io.effects {
+/// to see the model learns it cannot stand for one that performs them. The last line says
+/// they are all named, so a caller reads a run that stops before it, or a generator that
+/// never says so, as one whose effects are unknown
+fn report_effects(io: Option<&const_eval::Io>) {
+    for e in io.iter().flat_map(|io| &io.effects) {
         eprintln!("effects: {e}");
     }
+    eprintln!("effects reported");
 }
 
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
@@ -2640,6 +2638,8 @@ fn compile_staged(
         .into_iter()
         .map(String::from)
         .collect();
+    // what the constants print and write from here on stands should the round fail
+    let io = const_eval::KeepIo::new(&g.builtins);
     check_assumes(&g, &modules)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
     check_constant_checks(&g, &cfg, &levels, &root_constants)?;
@@ -3907,7 +3907,7 @@ fn compile_staged(
         cfg: args.cfg.display().to_string(),
         notes,
         types: type_lines,
-        io: g.builtins.take_io(),
+        io: io.done(),
         // TLC lists an action that names a successor, or one a guard proves false; an operator
         // that only wraps others, Next among them, names neither
         actions: actions
@@ -4867,17 +4867,18 @@ fn run(args: &Args) -> Result<()> {
     let lowerings = lowerings(args);
     let (model, report, src) = generate_nullable(args).map_err(|e| {
         // TLC printed and wrote what the constants did before the ASSUME that failed
-        if let Some(io) = const_eval::failed_io() {
+        let io = const_eval::failed_io();
+        if let Some(io) = &io {
             if !args.no_effects {
                 for line in &io.printed {
                     eprintln!("print: {line}");
                 }
             }
-            report_effects(&io);
-            if let Err(w) = perform_effects(args, &io) {
+            if let Err(w) = perform_effects(args, io) {
                 eprintln!("note: {w}");
             }
         }
+        report_effects(io.as_ref());
         // a refusal of an operator TLC evaluates for each state says where the spec calls it
         let msg = format!("{e}");
         if let Some(at) =
@@ -4894,7 +4895,7 @@ fn run(args: &Args) -> Result<()> {
         }
     })?;
     // before the writes and the size check, either of which may fail the run
-    report_effects(&report.io);
+    report_effects(Some(&report.io));
     // TLC prints and writes these before its search, once, so only the final round of
     // `generate` does
     perform_effects(args, &report.io)?;
