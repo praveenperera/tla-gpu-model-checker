@@ -1928,6 +1928,58 @@ fn pruned_state_checks_run_on_the_gpu() {
     );
 }
 
+/// Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it, so every
+/// CUDA search and the simulation must too, though the GPU has no initial state to expand.
+/// Skipped where no CUDA device runs the search
+#[test]
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+fn an_initial_state_the_constraint_prunes_fails_on_cuda() {
+    let cache = tempfile::tempdir().expect("a temporary directory");
+    let spill = tempfile::tempdir().expect("a spill directory");
+    let spill = spill.path().to_str().expect("utf-8 path");
+    let cpu = json(&run(&[
+        "check",
+        "specs/regress/SpillAllPruned.tla",
+        "--cpu",
+        "--json",
+    ]));
+    assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
+    for extra in [
+        &[][..],
+        &["--compact", "1024"][..],
+        &["--compact", "1024", "--spill", spill][..],
+        &["--simulate"][..],
+    ] {
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                "specs/regress/SpillAllPruned.tla",
+                "--gpu",
+                "--json",
+            ])
+            .args(extra)
+            .arg("--cache-dir")
+            .arg(cache.path())
+            .env("WARPSPEC_GEN", generator())
+            .env_remove("WARPSPEC_CUDA_BACKEND")
+            .env_remove("WARPSPEC_NO_GPU")
+            .env_remove("WARPSPEC_ARCH")
+            .stdin(std::process::Stdio::null())
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        if v["error"]["kind"] == "gpu_unavailable" {
+            eprintln!("skipped: no CUDA device runs the search here: {v}");
+            return;
+        }
+        assert_eq!(out.status.code(), Some(12), "{extra:?}: {v}");
+        assert_eq!(v["backend"], "gpu", "{extra:?}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
+        assert_eq!(v["trace"], cpu["trace"], "{extra:?}: {v}");
+    }
+}
+
 /// The generator's `--gpu-eligibility`: what keeps a model off the GPU, named and placed in
 /// the spec, with how to make it GPU-eligible
 #[test]
@@ -2191,8 +2243,7 @@ mod metal {
     use super::*;
 
     /// PaxosCommit with RM = 2 and 3 acceptors: TLC finds 1,321,761 distinct states,
-    /// 16,959,159 generated, depth 28. It has no CONSTRAINT, whose pruned-state checks keep
-    /// a model off the GPU
+    /// 16,959,159 generated, depth 28
     const PAXOS_COMMIT: [&str; 2] = [
         "specs/paxos_commit/PaxosCommit.tla",
         "specs/paxos_commit/PaxosCommit.cfg",
@@ -2228,6 +2279,31 @@ mod metal {
         assert_eq!(v["backend"], "metal", "{v}");
         assert!(v["gpu_ineligible"].is_null(), "{v}");
         assert_eq!(counts(&v), (1_520_618, 11_238_019, 59));
+    }
+
+    #[test]
+    fn an_initial_state_the_constraint_prunes_fails_on_metal() {
+        // Init's only state is one the CONSTRAINT prunes, and it fails Inv: TLC reports it, so
+        // every Metal search and the simulation must too, with no initial state to expand
+        let spec = "specs/regress/SpillAllPruned.tla";
+        let cpu = json(&run(&["check", spec, "--cpu", "--json"]));
+        assert_eq!(cpu["violation"]["property"], "Inv", "{cpu}");
+        let spill = tempfile::tempdir().expect("a spill directory");
+        let spill = spill.path().to_str().expect("utf-8 path");
+        for extra in [
+            &[][..],
+            &["--compact", "1024"][..],
+            &["--compact", "1024", "--spill", spill][..],
+            &["--simulate"][..],
+        ] {
+            let args = [&["check", spec, "--gpu", "--json"][..], extra].concat();
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{extra:?}: {v}");
+            assert_eq!(v["backend"], "metal", "{extra:?}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
+            assert_eq!(v["trace"], cpu["trace"], "{extra:?}: {v}");
+        }
     }
 
     #[test]

@@ -48,21 +48,22 @@ pub struct Emitted {
 }
 
 impl Counted {
-    /// The offsets of the longest prefix of the run whose successors fit in `budget` bytes at
-    /// `kid_bytes` each, and at least its first state
-    pub fn offsets(&self, kid_bytes: u64, budget: u64) -> Offsets {
+    /// The offsets of the longest prefix of the run whose successors and pruned records fit
+    /// in `budget` bytes, at `kid_bytes` a successor and `pruned_bytes` a pruned record, and
+    /// at least its first state
+    pub fn offsets(&self, kid_bytes: u64, pruned_bytes: u64, budget: u64) -> Offsets {
         let mut kids = Vec::with_capacity(self.kids.len());
         let mut pruned = Vec::with_capacity(self.kids.len());
         let (mut total, mut ptotal) = (0u64, 0u64);
         for (&c, &p) in self.kids.iter().zip(&self.pruned) {
-            let more = total + u64::from(c);
-            if !kids.is_empty() && more * kid_bytes > budget {
+            let (more, pmore) = (total + u64::from(c), ptotal + u64::from(p));
+            if !kids.is_empty() && more * kid_bytes + pmore * pruned_bytes > budget {
                 break;
             }
             kids.push(total);
             pruned.push(ptotal);
             total = more;
-            ptotal += u64::from(p);
+            ptotal = pmore;
         }
         Offsets {
             done: kids.len(),
@@ -137,7 +138,7 @@ mod tests {
         };
         // two kids fit at 8 bytes each in 20 bytes; the second state adds none, the third
         // would pass the budget
-        let o = c.offsets(8, 20);
+        let o = c.offsets(8, 0, 20);
         assert_eq!(
             o,
             Offsets {
@@ -149,8 +150,10 @@ mod tests {
             }
         );
         // the first state always goes, however many kids it has
-        assert_eq!(c.offsets(8, 0).done, 1);
-        let all = c.offsets(8, 1 << 20);
+        assert_eq!(c.offsets(8, 0, 0).done, 1);
+        // the third state's pruned records pass a budget its successors alone fit in
+        assert_eq!(c.offsets(1, 8, 20).done, 2);
+        let all = c.offsets(8, 8, 1 << 20);
         assert_eq!((all.done, all.total_kids, all.total_pruned), (3, 5, 3));
         let e = Emitted {
             kids: States {

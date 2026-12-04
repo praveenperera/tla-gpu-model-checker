@@ -34,6 +34,9 @@ inline bool ws_tr_pruned_inv(uint code) {
 struct TrCount {
     uint kids;
     uint over;
+    // the first pruned sequence cut short, which names the overflow only where no build
+    // overflows, as the CPU runner names it
+    uint trunc;
     uint pruned_n;
 
     void emit(uint k, thread const State& t) {
@@ -48,7 +51,9 @@ struct TrCount {
 
     template <size_t N> void pruned(uint k, uint code, thread const array<ulong, N>& from) {
         if (ws_tr_truncated(code)) {
-            overflow(k);
+            if (trunc == WS_NO_SLOT) {
+                trunc = k;
+            }
         } else if (ws_tr_pruned_inv(code)) {
             pruned_n += 1;
         }
@@ -110,10 +115,11 @@ kernel void ws_tr_count(
     TrCount c;
     c.kids = 0;
     c.over = WS_NO_SLOT;
+    c.trunc = WS_NO_SLOT;
     c.pruned_n = 0;
     generated[tid] = traced_successors(s, c);
     kids[tid] = c.kids;
-    over[tid] = c.over;
+    over[tid] = c.over != WS_NO_SLOT ? c.over : c.trunc;
     npruned[tid] = c.pruned_n;
 }
 

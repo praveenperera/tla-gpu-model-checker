@@ -225,6 +225,21 @@ fn sim_off_gpu(opts: &CheckOptions, report: &mut Draft, e: SearchError) -> Resul
     to_cpu(opts, report, vec![blocker])
 }
 
+/// The blocker for kernels the CUDA driver could not load, which the default backend retries
+/// with NVRTC
+fn unloadable(e: &str, kernels: &warpspec_cuda::Kernels) -> Blocker {
+    Blocker::new(
+        Kind::KernelCompile,
+        format!("the CUDA driver could not load the model's kernels: {e}"),
+        format!(
+            "set WARPSPEC_ARCH to this GPU's architecture if it is not {}, or update the NVIDIA driver to one that supports {}'s PTX",
+            kernels.arch(),
+            kernels.compiler()
+        ),
+    )
+    .about(SubjectKind::Env, "WARPSPEC_ARCH")
+}
+
 /// Runs the CUDA search of a check on `backend`, from the generator's lowering at `cu` and,
 /// for the direct PTX emitter, its Rust model at `rs`, which the check's GPU eligibility
 /// already cleared. Kernels the compiler refuses, a machine whose driver or device the search
@@ -332,7 +347,17 @@ fn run(
         return Ok(Ok(Stage::Done(Verdict::Built)));
     }
     if let Some(plan) = &opts.simulate {
-        return simulate(opts, plan, model, &c.kernels, report).map(Ok);
+        // the CPU runner checks the PROPERTIES on each behavior, the kernels do not
+        let props = gpu_sim::property_blockers(opts, &model.meta);
+        if !props.is_empty() {
+            return to_cpu(opts, report, props).map(Ok);
+        }
+        let sim = match Simulator::open(&c.kernels, opts.device()) {
+            Ok(s) => s,
+            Err(SearchError::Load(e)) => return Ok(Err(unloadable(&e, &c.kernels))),
+            Err(e) => return sim_off_gpu(opts, report, e).map(Ok),
+        };
+        return simulate(opts, plan, model, &c.kernels, &sim, report).map(Ok);
     }
     search(opts, report, tc, model, traces, &c.kernels)
 }
@@ -548,19 +573,7 @@ fn search(
             );
             return to_cpu(opts, report, vec![b]).map(Ok);
         }
-        Err(SearchError::Load(e)) => {
-            let b = Blocker::new(
-                Kind::KernelCompile,
-                format!("the CUDA driver could not load the model's kernels: {e}"),
-                format!(
-                    "set WARPSPEC_ARCH to this GPU's architecture if it is not {}, or update the NVIDIA driver to one that supports {}'s PTX",
-                    tc.arch,
-                    kernels.compiler()
-                ),
-            )
-            .about(SubjectKind::Env, "WARPSPEC_ARCH");
-            return Ok(Err(b));
-        }
+        Err(SearchError::Load(e)) => return Ok(Err(unloadable(&e, kernels))),
         Err(SearchError::Capacity(e)) => {
             let b = Blocker::new(
                 Kind::Capacity,
@@ -648,31 +661,19 @@ fn search(
     }))
 }
 
-/// A `--simulate` check on CUDA: the random walks of cu/sim.cuh, whose verdict and counts the
-/// check reports; a failing behavior goes to the CPU runner, which walks it again alone for its
-/// counterexample. A device or driver the walks cannot use goes to the CPU under the auto
-/// choice, as for the search
+/// A `--simulate` check on CUDA: the random walks of cu/sim.cuh or warpspec-ptx's, whose
+/// verdict and counts the check reports; a failing behavior goes to the CPU runner, which
+/// walks it again alone for its counterexample. A device or driver the walks cannot use goes
+/// to the CPU under the auto choice, as for the search; `sim` holds the loaded kernels, which
+/// `run` opens so that kernels the driver cannot load are retried with NVRTC
 fn simulate(
     opts: &CheckOptions,
     plan: &Simulate,
     model: &Model,
     kernels: &warpspec_cuda::Kernels,
+    sim: &Simulator,
     report: &mut Draft,
 ) -> Result<Stage, Stop> {
-    // the CPU runner checks the PROPERTIES on each behavior, the kernels do not
-    let props = gpu_sim::property_blockers(opts, &model.meta);
-    if !props.is_empty() {
-        return to_cpu(opts, report, props);
-    }
-    let sim = match Simulator::open(kernels, opts.device()) {
-        Ok(s) => s,
-        Err(e) => return sim_off_gpu(opts, report, e),
-    };
-    // the runner's own words, which parse to the same stop
-    if model.meta.init_states() == 0 {
-        let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
-        return Ok(Stage::Done(parse_runner(false, "", msg).verdict));
-    }
     let start = std::time::Instant::now();
     let o = SimOptions {
         traces: plan.traces,
@@ -681,13 +682,23 @@ fn simulate(
         deadlock: gpu_sim::deadlock(opts, &model.meta),
         chunk: CHUNK,
     };
-    // TLC checks every initial state before it walks from any
-    let codes = match sim.init_codes() {
-        Ok(c) => c,
-        Err(e) => return sim_off_gpu(opts, report, e),
+    // TLC checks every initial state before it walks from any, the CONSTRAINT's pruned ones
+    // included, so one that fails stops the run even when Init keeps no state
+    let codes = match model.meta.init_states() {
+        0 => Vec::new(),
+        _ => match sim.init_codes() {
+            Ok(c) => c,
+            Err(e) => return sim_off_gpu(opts, report, e),
+        },
     };
+    let init_failure = gpu_sim::init_failure(&codes, &model.meta);
+    // the runner's own words, which parse to the same stop
+    if init_failure.is_none() && model.meta.init_states() == 0 {
+        let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
+        return Ok(Stage::Done(parse_runner(false, "", msg).verdict));
+    }
     let device = format!("{} ({})", sim.device(), kernels.arch());
-    let (walked, ended, seconds, extra) = match gpu_sim::init_failure(&codes, &model.meta) {
+    let (walked, ended, seconds, extra) = match init_failure {
         Some(e) => (
             Walked::default(),
             e,

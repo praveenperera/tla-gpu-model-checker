@@ -285,17 +285,20 @@ impl<'m> Kernels<'_, 'm> {
         let kids = b.imm(Class::B32, 0);
         let generated = b.imm(Class::B32, 0);
         let over = b.imm(Class::B32, u64::from(u32::MAX));
+        // the first pruned sequence cut short, which names the overflow only where no build
+        // overflows, as the CPU runner names it
+        let trunc = b.imm(Class::B32, u64::from(u32::MAX));
         let npruned = b.imm(Class::B32, 0);
         let codes = self.pruned;
-        // the first slot to report takes `over`
-        let first_over = |b: &mut Body, p: Reg, k: Reg| {
-            let unset = b.setp(Cmp::Eq, It::U32, over, u64::from(u32::MAX));
+        // the first slot to report takes `d`
+        let first_of = |b: &mut Body, d: Reg, p: Reg, k: Reg| {
+            let unset = b.setp(Cmp::Eq, It::U32, d, u64::from(u32::MAX));
             let take = b.plogic(PLogic::And, p, unset);
             b.push(Inst::Selp {
                 t: It::U32,
-                d: over,
+                d,
                 a: Src::Reg(k),
-                b: Src::Reg(over),
+                b: Src::Reg(d),
                 p: take,
             });
         };
@@ -311,14 +314,14 @@ impl<'m> Kernels<'_, 'm> {
             let ovf = b.setp(Cmp::Eq, It::U32, c, OVERFLOW);
             let some = b.setp(Cmp::Ne, It::U32, j, 0);
             let ovf = b.plogic(PLogic::And, ovf, some);
-            first_over(b, ovf, bd.k);
+            first_of(b, over, ovf, bd.k);
             if let Some(pruned) = slots.pruned {
                 let skip = b.label();
                 let checked = pruned_build(b, c, j);
                 b.branch(checked, false, skip);
                 let code = pruned_code(cx, data, b, pruned, &s, bd)?;
                 let (truncated, inv) = codes.classify(b, code);
-                first_over(b, truncated, bd.k);
+                first_of(b, trunc, truncated, bd.k);
                 let add = b.selp(It::U32, 1, 0, inv);
                 update(b, Op2::Add, It::U32, npruned, add);
                 b.place(skip);
@@ -326,6 +329,14 @@ impl<'m> Kernels<'_, 'm> {
             Ok(())
         };
         traced(cx, slots, data, &mut b, &s, &mut on_build)?;
+        let none = b.setp(Cmp::Eq, It::U32, over, u64::from(u32::MAX));
+        b.push(Inst::Selp {
+            t: It::U32,
+            d: over,
+            a: Src::Reg(trunc),
+            b: Src::Reg(over),
+            p: none,
+        });
         for (base, v) in [
             (p[2], kids),
             (p[3], generated),

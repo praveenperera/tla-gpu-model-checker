@@ -544,6 +544,9 @@ WS_FN bool ws_tr_pruned_inv(ws_u32 code) { return !ws_tr_truncated(code) && (cod
 struct WsTrCount {
     ws_u32 kids;
     ws_u32 over;
+    // the first pruned sequence cut short, which names the overflow only where no build
+    // overflows, as the CPU runner names it
+    ws_u32 trunc;
     ws_u32 pruned_n;
 
     WS_FN void emit(ws_u32 k, const State& t) { kids += 1; }
@@ -556,7 +559,9 @@ struct WsTrCount {
 
     template <unsigned long long N> WS_FN void pruned(ws_u32 k, ws_u32 code, const ws_array<ws_u64, N>& from) {
         if (ws_tr_truncated(code)) {
-            overflow(k);
+            if (trunc == WS_TR_NO_SLOT) {
+                trunc = k;
+            }
         } else if (ws_tr_pruned_inv(code)) {
             pruned_n += 1;
         }
@@ -619,10 +624,11 @@ WS_KERNEL ws_tr_count(const ws_u64* cur, ws_u64 n, ws_u32* kids, ws_u32* generat
         WsTrCount c;
         c.kids = 0;
         c.over = WS_TR_NO_SLOT;
+        c.trunc = WS_TR_NO_SLOT;
         c.pruned_n = 0;
         generated[tid] = traced_successors(s, c);
         kids[tid] = c.kids;
-        over[tid] = c.over;
+        over[tid] = c.over != WS_TR_NO_SLOT ? c.over : c.trunc;
         npruned[tid] = c.pruned_n;
     }
 }

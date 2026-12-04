@@ -23,8 +23,8 @@ use crate::{Model, Program};
 
 /// The most states one expansion takes
 pub const MAX_RUN: usize = 1 << 18;
-/// The most bytes of successors one expansion holds; a run whose successors need more is
-/// expanded in parts
+/// The most bytes of successors and pruned records one expansion holds; a run that needs
+/// more is expanded in parts
 const KIDS_BYTES: u64 = 256 << 20;
 /// Threads a block
 const BLOCK: u32 = 256;
@@ -225,8 +225,10 @@ impl Expand for Tracer {
             over: read_u32s(&over, n)?,
             pruned: read_u32s(&npruned, n)?,
         };
-        let o = counted.offsets((w as u64) * 8 + 16, KIDS_BYTES);
         let cw = self.cursor_words;
+        // a successor's words, fingerprint, code and slot; a pruned record's code, slot and
+        // cursor
+        let o = counted.offsets((w as u64) * 8 + 16, (cw as u64) * 8 + 8, KIDS_BYTES);
         let mut e = Emitted::default();
         if o.total_kids + o.total_pruned > 0 {
             let (k, p) = (o.total_kids, o.total_pruned);

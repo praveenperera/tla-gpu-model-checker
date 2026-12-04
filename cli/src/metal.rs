@@ -1271,11 +1271,6 @@ fn simulate(
         note_to(report, opts, note.to_string());
         return Ok(Stage::Done(Verdict::Built));
     }
-    // the runner's own words, which parse to the same stop
-    if model.init_states() == 0 {
-        let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
-        return Ok(Stage::Done(parse_runner(false, "", msg).verdict));
-    }
 
     let start = std::time::Instant::now();
     let o = SimOptions {
@@ -1286,12 +1281,22 @@ fn simulate(
         chunk: CHUNK,
         group: GROUP,
     };
-    // TLC checks every initial state before it walks from any
-    let codes = match sim.init_codes() {
-        Ok(c) => c,
-        Err(e) => return sim_off_gpu(opts, report, e),
+    // TLC checks every initial state before it walks from any, the CONSTRAINT's pruned ones
+    // included, so one that fails stops the run even when Init keeps no state
+    let codes = match model.init_states() {
+        0 => Vec::new(),
+        _ => match sim.init_codes() {
+            Ok(c) => c,
+            Err(e) => return sim_off_gpu(opts, report, e),
+        },
     };
-    let (walked, ended, seconds, extra) = match gpu_sim::init_failure(&codes, &model.meta) {
+    let init_failure = gpu_sim::init_failure(&codes, &model.meta);
+    // the runner's own words, which parse to the same stop
+    if init_failure.is_none() && model.init_states() == 0 {
+        let msg = "Error: no initial state satisfies Init and the CONSTRAINT, so --simulate has no behavior to walk";
+        return Ok(Stage::Done(parse_runner(false, "", msg).verdict));
+    }
+    let (walked, ended, seconds, extra) = match init_failure {
         Some(e) => (
             Walked::default(),
             e,

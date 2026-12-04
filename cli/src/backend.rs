@@ -745,18 +745,18 @@ mod tests {
         );
     }
 
-    /// A simulation under WARPSPEC_CUDA_BACKEND=oxide or ptx is a mode blocker that points at
-    /// NVRTC, found before any cuda-oxide toolchain is looked for, so it never asks for an
-    /// install that could not run it
+    /// A simulation under WARPSPEC_CUDA_BACKEND=oxide is a mode blocker that points at the
+    /// default compiler, found before any cuda-oxide toolchain is looked for, so it never asks
+    /// for an install that could not run it; direct PTX and NVRTC simulate
     #[test]
-    fn oxide_and_ptx_refuse_a_simulation_before_any_toolchain() {
+    fn oxide_refuses_a_simulation_before_any_toolchain() {
         let b = compiler_choice(Some("oxide"), true).expect_err("cuda-oxide has no simulation");
         assert_eq!(b.kind, Kind::Mode, "{b}");
         assert_eq!(
             b.subject.as_ref().map(|s| s.name.as_str()),
             Some("WARPSPEC_CUDA_BACKEND")
         );
-        assert!(b.hint.contains("NVRTC"), "{b}");
+        assert!(b.hint.contains("unset WARPSPEC_CUDA_BACKEND"), "{b}");
         assert!(!b.hint.contains("cargo-oxide"), "{b}");
         // direct PTX writes the simulation's kernels too, so a simulation needs no NVRTC
         assert_eq!(compiler_choice(None, true), Ok(Compiler::Default));

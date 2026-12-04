@@ -146,6 +146,9 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
     let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
     // (r, successor, cursor before the build) of each build
     let mut builds: Vec<(u32, u32, Vec<u64>, Vec<u64>)> = Vec::new();
+    // a pruned sequence cut short names the overflow only where no build overflows, as
+    // host/src/generated.rs's `overflow_action` names it
+    let mut cut = u32::MAX;
     let mask = call("enabled", &mut [words(s)])?;
     for (w, word) in words_of(&mask).into_iter().enumerate() {
         let mut bits = word;
@@ -190,8 +193,8 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
             let kv = Value::Int(Int::U32, i128::from(k));
             let code = scalar(&call("pruned", &mut [words(s), kv, words(&from)])?) as u32;
             if trunc != 0 && code == trunc {
-                if out.over == u32::MAX {
-                    out.over = k;
+                if cut == u32::MAX {
+                    cut = k;
                 }
             } else if code != 0 && code & prop == 0 {
                 out.pruned.push(PrunedRec {
@@ -201,6 +204,9 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
                 });
             }
         }
+    }
+    if out.over == u32::MAX {
+        out.over = cut;
     }
     Some(out)
 }

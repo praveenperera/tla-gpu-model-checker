@@ -110,13 +110,7 @@ impl Engine for Cuda<'_> {
             &self.stats,
             None,
         )?;
-        let mut st = self.stats.download_prefix(5)?;
-        if seed {
-            // what Init's pruned states fail, which no kernel sees, with each seed chunk's
-            let [err, key] = crate::search::init_pruned_stats(self.meta);
-            st[3] |= err;
-            st[4] = st[4].max(key);
-        }
+        let st = self.stats.download_prefix(5)?;
         let n_cand = self.cand_len.download_prefix(1)?[0];
         if n_cand > self.cands || st[3] & (ERR_FRONTIER_FULL | ERR_TABLE_FULL) != 0 {
             // the kernels added keys to the level table for candidates they could not keep
@@ -287,8 +281,15 @@ pub(crate) fn run(
         init_generated: m.init_generated,
         check: &check,
         table_full: ERR_TABLE_FULL,
-        // NVRTC kernels check no pruned state, and a model with such checks never reaches them
-        init_faults: Faults::default(),
+        // what Init's pruned states fail, which no kernel sees, folded into the seed level so
+        // they count even when the CONSTRAINT keeps no initial state
+        init_faults: {
+            let [err, key] = crate::search::init_pruned_stats(m);
+            Faults {
+                err,
+                inv: inv_code(key),
+            }
+        },
     };
     let config = Config {
         dir: cfg.dir.clone(),
