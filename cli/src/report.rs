@@ -244,6 +244,7 @@ impl Report {
                         ..
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
+                    EvalError::InitPossible { .. } => ("possible_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::Int { at, error } => (
@@ -911,6 +912,9 @@ pub fn describe(v: &Verdict) -> String {
             Raised::Error => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::InitPossible { predicate, message }) => {
+            format!("Error: Evaluating _POSSIBLE {predicate} on an initial state failed: {message}.")
+        }
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a) })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
         Verdict::Error(EvalError::Int { error, .. }) => format!("Error: {}", error.message()),
@@ -935,6 +939,9 @@ pub fn eval_hint(e: &EvalError, notes: &[String]) -> Option<String> {
         ),
         EvalError::Init(_) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),
+        ),
+        EvalError::InitPossible { .. } => Some(
+            "TLC evaluates the _POSSIBLE predicates on each initial state and stops computing them with this error too, before anything its search would find; fix the predicate".to_string(),
         ),
         EvalError::Next {
             raised: Raised::Error,

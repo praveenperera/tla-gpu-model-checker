@@ -11,7 +11,7 @@
 use std::ffi::OsString;
 use std::fmt;
 use std::io::Write;
-use std::num::NonZeroU32;
+use std::num::{NonZeroU32, NonZeroUsize};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::{Arc, Mutex, PoisonError};
@@ -20,7 +20,7 @@ use std::time::{Duration, SystemTime};
 use crate::backend::BackendChoice;
 use crate::check::{self, CheckOptions, Threads};
 use crate::cpu_backend::{self, CpuBackendChoice};
-use crate::generator::{FpIndex, GenFlags, Ints};
+use crate::generator::{FpIndex, GenFlags, Ints, TlcWorkers};
 use crate::java::ModulePath;
 use crate::outcome::{
     self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
@@ -30,7 +30,7 @@ use crate::progress;
 use crate::report::{self, Draft, Mode, Report};
 use crate::runner::{self, DumpFormat, StateDump};
 use crate::symmetry_liveness::SymmetryRequest;
-use crate::trace_dump::{ModuleName, TraceDump, TraceFormat, TraceOutput};
+use crate::trace_dump::{ModuleName, TraceFormat, TraceOutput};
 
 /// TLC's message code for a command line it cannot run
 const CODE_BAD_COMMAND_LINE: u16 = 1102;
@@ -230,7 +230,9 @@ pub struct Invocation {
     pub config: Option<PathBuf>,
     /// `-deadlock`: do not check for deadlock
     pub no_deadlock: bool,
-    pub workers: Threads,
+    /// `-workers N|auto`; none when not given, where TLC runs one worker and warpspec as many
+    /// threads as `auto` gives
+    pub workers: Option<Threads>,
     pub continue_search: bool,
     pub dfid: Option<NonZeroU32>,
     pub simulate: Option<runner::Simulate>,
@@ -333,7 +335,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         spec: PathBuf::new(),
         config: None,
         no_deadlock: false,
-        workers: Threads::Auto,
+        workers: None,
         continue_search: false,
         dfid: None,
         simulate: None,
@@ -376,7 +378,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "-deadlock" => inv.no_deadlock = true,
             "-workers" => {
                 let v = value("-workers")?;
-                inv.workers = check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?;
+                inv.workers =
+                    Some(check::parse_threads(&v).map_err(|why| bad("-workers", &v, why))?);
             }
             "-continue" => inv.continue_search = true,
             "-dfid" => {
@@ -484,12 +487,12 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                         why: "warpspec writes the trace as json or tla",
                     });
                 };
-                inv.trace_output.dumps.push(TraceDump {
+                inv.trace_output.add(
                     format,
-                    path: PathBuf::from(file),
-                    module: ModuleName::AsTlc,
-                    after_postconditions: inv.postconditions.len(),
-                });
+                    PathBuf::from(file),
+                    ModuleName::AsTlc,
+                    inv.postconditions.len(),
+                );
             }
             flag if flag.starts_with('-') && flag.len() > 1 => {
                 if let Some(&(name, takes, why)) = IGNORED.iter().find(|(name, ..)| *name == flag) {
@@ -571,8 +574,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         inv.seed = seed;
     }
     // TLC writes no counterexample file under either
-    if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.dumps.is_empty() {
-        inv.trace_output.dumps.clear();
+    if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.no_dumps() {
+        inv.trace_output.clear_dumps();
         inv.ignored.push((
             "-dumpTrace".into(),
             "TLC writes no counterexample file under -continue or -dfid",
@@ -582,11 +585,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     if let Some(why) = inv.trace_output.collision(state_dump) {
         return Err(ArgError::BadValue {
             flag: "-dumpTrace".into(),
-            value: inv
-                .trace_output
-                .dumps
-                .last()
-                .map_or_else(String::new, |d| d.path.display().to_string()),
+            value: (inv.trace_output.last_path())
+                .map_or_else(String::new, |p| p.display().to_string()),
             why: format!("{why}; TLC would overwrite one with the other"),
         });
     }
@@ -743,7 +743,7 @@ impl Invocation {
             simulate: self.simulate,
             replay: None,
             seed: self.seed,
-            threads: self.workers,
+            threads: self.workers.unwrap_or(Threads::Auto),
             slots: None,
             compact: None,
             frontier: None,
@@ -757,6 +757,12 @@ impl Invocation {
                 lib_first: self.lib_first.clone(),
                 postconditions: self.postconditions.clone(),
                 fp: self.fp,
+                // TLC's workers, one unless -workers says otherwise, whatever threads warpspec
+                // runs
+                workers: TlcWorkers(
+                    self.workers
+                        .map_or(NonZeroUsize::MIN, Threads::count_nonzero),
+                ),
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -1679,8 +1685,11 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
 /// its counts as the failing level started
 fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBfs> {
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
-    // so it prints neither Init's total nor the search's
-    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
+    // so it prints neither Init's total nor the search's; on a _POSSIBLE predicate that fails
+    // there too, after however many initial states it computed first, which is not known
+    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial")
+        || matches!(verdict, Verdict::Error(EvalError::InitPossible { .. }))
+    {
         return None;
     }
     match verdict.stats() {
@@ -1968,6 +1977,7 @@ fn failure(
                 EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
+                | EvalError::InitPossible { .. }
                 | EvalError::InitInvariant(_)
                 | EvalError::InitView => {
                     let text = report::describe(v);
@@ -2171,6 +2181,7 @@ mod tests {
     use std::time::Duration;
 
     use super::*;
+    use crate::trace_dump::TraceDump;
 
     fn args(argv: &[&str]) -> Vec<OsString> {
         argv.iter().map(OsString::from).collect()
@@ -2200,7 +2211,10 @@ mod tests {
         assert_eq!(inv.spec, PathBuf::from("Spec.tla"));
         assert_eq!(inv.config, Some(PathBuf::from("M.cfg")));
         assert!(inv.no_deadlock && inv.continue_search && inv.tool && inv.no_warning);
-        assert_eq!(inv.workers, Threads::Fixed(NonZeroUsize::new(4).unwrap()));
+        assert_eq!(
+            inv.workers,
+            Some(Threads::Fixed(NonZeroUsize::new(4).unwrap()))
+        );
         let ignored: Vec<&str> = inv.ignored.iter().map(|(f, _)| f.as_str()).collect();
         assert_eq!(ignored, ["-cleanup", "-fpmem"]);
         assert!(!inv.coverage && inv.dump.is_none());
@@ -2258,7 +2272,7 @@ mod tests {
         // TLC writes no counterexample file under -continue
         let cont = parsed(&["-continue", "-dumpTrace", "json", "t.json", "S"])
             .expect("-continue with -dumpTrace parses");
-        assert!(cont.trace_output.dumps.is_empty());
+        assert!(cont.trace_output.no_dumps());
         assert_eq!(cont.ignored[0].0, "-dumpTrace");
         let traces = parsed(&[
             "-difftrace",
@@ -2274,7 +2288,7 @@ mod tests {
         .trace_output;
         assert!(traces.diff);
         assert_eq!(
-            traces.dumps,
+            traces.dumps(),
             [
                 TraceDump {
                     format: TraceFormat::Json,

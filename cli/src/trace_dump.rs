@@ -77,7 +77,7 @@ pub enum ModuleName {
     Stem,
 }
 
-/// A counterexample file to write
+/// A counterexample file to write, at one of the places TLC writes it
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct TraceDump {
     pub format: TraceFormat,
@@ -109,6 +109,14 @@ pub struct Written {
     pub announced: bool,
 }
 
+/// The file one format's counterexample is written to
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Target {
+    format: TraceFormat,
+    path: PathBuf,
+    module: ModuleName,
+}
+
 /// How a check prints and saves its counterexample: TLC's `-difftrace` and `-dumpTrace`
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct TraceOutput {
@@ -116,34 +124,83 @@ pub struct TraceOutput {
     pub diff: bool,
     /// Print each state as the cfg's VIEW of it, TLC's `-view`
     pub view: bool,
-    pub dumps: Vec<TraceDump>,
+    /// Each format's file, at most one per format: TLC holds it in one CONSTANT, which the
+    /// last `-dumpTrace` of that format sets
+    targets: Vec<Target>,
+    /// Where TLC writes them, once for each `-dumpTrace`: the format and how many of the
+    /// command line's `-postCondition`s precede it
+    slots: Vec<(TraceFormat, usize)>,
 }
 
 impl TraceOutput {
+    /// A `-dumpTrace format path` after `after_postconditions` of the command line's
+    /// `-postCondition`s: the format's file from now on, at every place it is written
+    pub fn add(
+        &mut self,
+        format: TraceFormat,
+        path: PathBuf,
+        module: ModuleName,
+        after_postconditions: usize,
+    ) {
+        self.targets.retain(|t| t.format != format);
+        self.targets.push(Target {
+            format,
+            path,
+            module,
+        });
+        self.slots.push((format, after_postconditions));
+    }
+
+    /// Whether no counterexample file is written
+    pub fn no_dumps(&self) -> bool {
+        self.slots.is_empty()
+    }
+
+    /// Writes no counterexample file
+    pub fn clear_dumps(&mut self) {
+        self.targets.clear();
+        self.slots.clear();
+    }
+
+    /// The file the last `-dumpTrace` named
+    pub fn last_path(&self) -> Option<&Path> {
+        let (format, _) = self.slots.last()?;
+        self.target(*format).map(|t| t.path.as_path())
+    }
+
+    fn target(&self, format: TraceFormat) -> Option<&Target> {
+        self.targets.iter().find(|t| t.format == format)
+    }
+
+    /// Each counterexample file written, in the order TLC writes them: once for each
+    /// `-dumpTrace`, to its format's file
+    pub fn dumps(&self) -> Vec<TraceDump> {
+        (self.slots.iter())
+            .filter_map(|&(format, after_postconditions)| {
+                let t = self.target(format)?;
+                Some(TraceDump {
+                    format,
+                    path: t.path.clone(),
+                    module: t.module,
+                    after_postconditions,
+                })
+            })
+            .collect()
+    }
+
     /// Why two of these files, or one of them and the state dump at `state_dump`, would be
-    /// one file the last writer overwrites, as TLC overwrites it without a word; a dump given
-    /// twice alike is written once
-    pub fn collision(&mut self, state_dump: Option<&Path>) -> Option<String> {
+    /// one file the last writer overwrites, as TLC overwrites it without a word
+    pub fn collision(&self, state_dump: Option<&Path>) -> Option<String> {
         let resolved = |p: &Path| std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf());
-        let mut kept: Vec<TraceDump> = Vec::new();
-        for d in self.dumps.drain(..) {
-            if !kept
-                .iter()
-                .any(|k| k.format == d.format && resolved(&k.path) == resolved(&d.path))
-            {
-                kept.push(d);
-            }
-        }
-        self.dumps = kept;
         let mut paths: Vec<(PathBuf, String)> = self
-            .dumps
+            .targets
             .iter()
-            .map(|d| {
+            .map(|t| {
                 (
-                    resolved(&d.path),
+                    resolved(&t.path),
                     format!(
                         "the {} counterexample",
-                        json!(d.format).as_str().unwrap_or_default()
+                        json!(t.format).as_str().unwrap_or_default()
                     ),
                 )
             })
@@ -167,17 +224,17 @@ impl TraceOutput {
     /// The dumps of the finished check's counterexample, rendered from the spec's modules,
     /// read from `libs`; none when it has no counterexample TLC dumps
     pub fn render(&self, libs: &[PathBuf], draft: &Draft, verdict: &Verdict) -> Vec<Rendered> {
-        if self.dumps.is_empty() {
+        if self.no_dumps() {
             return Vec::new();
         }
         let (Some(trace), Some(spec)) = (counterexample(draft, verdict), &draft.spec) else {
             return Vec::new();
         };
         let info = SpecInfo::load(spec, libs);
-        (self.dumps.iter())
+        (self.dumps().into_iter())
             .map(|d| Rendered {
-                dump: d.clone(),
-                text: render(&trace, &info, d),
+                text: render(&trace, &info, &d),
+                dump: d,
             })
             .collect()
     }

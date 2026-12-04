@@ -23,9 +23,11 @@
 //! `_Counts`, the sum over the workers, counts each initial state N times; the successors are
 //! split among the workers, which leaves their sum one worker's
 //!
-//! TLC evaluates the predicates as it explores, so one that fails to evaluate on a state the
-//! search met stops TLC's search there with that error, before the state's invariants, and one
-//! that prints prints there; warpspec reproduces neither, and says so
+//! TLC evaluates the predicates as it explores, so one that fails to evaluate stops TLC there
+//! with that error, before the state's invariants. On an initial state that is TLC's error
+//! computing the initial states (exit 75), before anything the search finds after them, which
+//! warpspec reports as TLC does; on a state the search met, and for one that prints as TLC
+//! explores, warpspec does not reproduce it, and says so
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::BufRead;
@@ -40,7 +42,7 @@ use crate::alias::{const_bool, parse_value};
 use crate::cfg::Base;
 use crate::cv::{CV, EVAL_ERROR};
 use crate::rt;
-use crate::stage::{Cx, Gen, V};
+use crate::stage::{Cx, Gen, Kind, V};
 
 /// One `_POSSIBLE` predicate, as the cfg names it
 pub struct Pred<'a> {
@@ -92,15 +94,63 @@ pub type Counts = Vec<Option<u64>>;
 pub enum Uncounted {
     /// What TLC evaluated them on, or their value, is not known
     Inexact(String),
-    /// Predicate `name` fails to evaluate on a state the search met, where TLC stops its
-    /// search with that error, or prints there, which warpspec does not reproduce
-    Fails { name: String, why: String },
+    /// A predicate stops TLC where TLC evaluates it
+    Stops(Stop),
+}
+
+/// A predicate that stops TLC where TLC evaluates it
+#[derive(Clone, Debug)]
+pub struct Stop {
+    pub name: String,
+    pub cause: Cause,
+}
+
+/// Why a predicate stops TLC
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// It prints or sets TLC's registers, as TLC does while it explores, which warpspec does
+    /// not reproduce
+    Effects,
+    /// It fails to evaluate, with this error, on a state the search met, where TLC stops its
+    /// search, which warpspec does not reproduce
+    Fails(String),
+    /// It fails to evaluate, with this error, on an initial state, where TLC stops computing
+    /// them (exit 75) before anything its search would find, which warpspec reports as TLC
+    /// does
+    InitFails(String),
+}
+
+impl Stop {
+    pub fn message(&self) -> String {
+        match &self.cause {
+            Cause::Effects => "it prints or sets TLC's registers as the search evaluates it, as TLC does while it explores".into(),
+            Cause::InitFails(error) => error.clone(),
+            Cause::Fails(error) => format!(
+                "evaluating it on a state the search met fails ({error}), where TLC stops its search with that error, before the state's invariants"
+            ),
+        }
+    }
 }
 
 impl Uncounted {
-    pub fn message(&self) -> &str {
+    pub fn message(&self) -> String {
         match self {
-            Uncounted::Inexact(m) | Uncounted::Fails { why: m, .. } => m,
+            Uncounted::Inexact(m) => m.clone(),
+            Uncounted::Stops(s) => s.message(),
+        }
+    }
+
+    /// The same failure, met on an initial state
+    fn at_init(self) -> Self {
+        match self {
+            Uncounted::Stops(Stop {
+                name,
+                cause: Cause::Fails(error),
+            }) => Uncounted::Stops(Stop {
+                name,
+                cause: Cause::InitFails(error),
+            }),
+            other => other,
         }
     }
 }
@@ -144,13 +194,8 @@ pub fn count(
         if std::mem::replace(&mut inits_counted, true) {
             return Ok(());
         }
-        for vals in init_copies(g, cfg)?.kept {
-            let mut s = State {
-                assigns: (*vals).clone(),
-                vals,
-                held: None,
-            };
-            for (p, h) in held_in(g, preds, &mut s)?.iter().enumerate() {
+        for h in init_held(g, cfg, preds)? {
+            for (p, h) in h.iter().enumerate() {
                 if let Some(h) = h {
                     bump(counts, p, *h, workers);
                 }
@@ -204,6 +249,51 @@ pub fn count(
     Ok(counts)
 }
 
+/// Whether each predicate holds on each copy of Init's states TLC evaluates it on, all of
+/// which TLC computes before its search. One that fails to evaluate on any of them is TLC's
+/// error there, given when every copy that fails gives the same error, as which copy TLC
+/// computes first is not known
+fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>>>, Uncounted> {
+    let mut held = Vec::new();
+    let mut failed: Option<Stop> = None;
+    for vals in init_copies(g, cfg)?.kept {
+        let mut s = State {
+            assigns: (*vals).clone(),
+            vals,
+            held: None,
+        };
+        match held_in(g, preds, &mut s).map_err(Uncounted::at_init) {
+            Ok(h) => held.push(h),
+            Err(Uncounted::Stops(
+                e @ Stop {
+                    cause: Cause::InitFails(_),
+                    ..
+                },
+            )) => match &failed {
+                None => failed = Some(e),
+                Some(f) if f.cause == e.cause => {}
+                Some(_) => {
+                    return Err(Uncounted::Inexact(
+                        "the _POSSIBLE predicates fail to evaluate on initial states with different errors, and which of them TLC computes first is not known".into(),
+                    ));
+                }
+            },
+            Err(e) => return Err(e),
+        }
+    }
+    match failed {
+        Some(e) => Err(Uncounted::Stops(e)),
+        None => Ok(held),
+    }
+}
+
+/// Whether a predicate fails to evaluate on an initial state TLC computes, which stops TLC
+/// there (exit 75) before anything its search would find: the `_POSSIBLE` check of a run
+/// that stopped with an error after its initial states. Ok when none does
+pub fn init_failure(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<(), Uncounted> {
+    init_held(g, cfg, preds).map(drop)
+}
+
 /// What TLC evaluated the predicates on when an initial state failed an invariant (`why`):
 /// each copy of Init's states the CONSTRAINTs keep, in an order warpspec does not know, up
 /// to the first that fails a predicate, where TLC stops with that error, or an invariant.
@@ -233,9 +323,14 @@ fn at_init_violation(
             vals: vals.clone(),
             held: None,
         };
-        match held_in(g, preds, &mut s) {
+        match held_in(g, preds, &mut s).map_err(Uncounted::at_init) {
             Ok(h) => held.push(h),
-            Err(e @ Uncounted::Fails { .. }) => {
+            Err(
+                e @ Uncounted::Stops(Stop {
+                    cause: Cause::InitFails(_),
+                    ..
+                }),
+            ) => {
                 failed.get_or_insert(e);
             }
             Err(e) => return Err(e),
@@ -465,11 +560,11 @@ fn holds(
     cur: &Rc<BTreeMap<String, V>>,
     next: &BTreeMap<String, V>,
 ) -> Result<bool, Uncounted> {
-    let fails = |why: &str| Uncounted::Fails {
-        name: pred.name.clone(),
-        why: format!(
-            "evaluating it on a state the search met fails ({why}), where TLC stops its search with that error, before the state's invariants"
-        ),
+    let fails = |why: &str| {
+        Uncounted::Stops(Stop {
+            name: pred.name.clone(),
+            cause: Cause::Fails(why.to_string()),
+        })
     };
     let unknown = |why: &str| Uncounted::Inexact(format!("it cannot be evaluated: {why}"));
     let mut cx = Cx {
@@ -492,18 +587,25 @@ fn holds(
         || !cx.effects.run().is_empty()
         || !cx.effects.start().is_empty()
     {
-        return Err(Uncounted::Fails {
+        return Err(Uncounted::Stops(Stop {
             name: pred.name.clone(),
-            why: "it prints or sets TLC's registers as the search evaluates it, as TLC does while it explores".into(),
-        });
+            cause: Cause::Effects,
+        }));
     }
     let beyond = "its value depends on more than a state's variables and its successor's";
     // over constants each check is a constant too, and one that fails is an error TLC raises
-    for (code, _) in &cx.checks {
-        match const_bool(code) {
-            Some(true) => {}
-            Some(false) => return Err(fails("a false Assert, or an evaluation error")),
-            None => return Err(unknown(beyond)),
+    for (code, kind) in &cx.checks {
+        match (const_bool(code), kind) {
+            (Some(true), _) => {}
+            (Some(false), Kind::Assert) => {
+                return Err(fails("the first argument of Assert evaluated to FALSE"));
+            }
+            (Some(false), Kind::Error) => {
+                return Err(fails(
+                    "an evaluation error, such as a function applied outside its domain",
+                ));
+            }
+            _ => return Err(unknown(beyond)),
         }
     }
     match v {

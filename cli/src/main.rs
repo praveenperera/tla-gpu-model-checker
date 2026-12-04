@@ -894,20 +894,16 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         coverage: args.coverage,
         possible_log: None,
     };
-    let dumps = [
+    let mut trace_output = trace_dump::TraceOutput::default();
+    trace_output.diff = args.diff_trace;
+    for (format, path) in [
         (trace_dump::TraceFormat::Json, args.dump_trace_json),
         (trace_dump::TraceFormat::Tla, args.dump_trace_tla),
-    ]
-    .into_iter()
-    .filter_map(|(format, path)| {
-        Some(trace_dump::TraceDump {
-            format,
-            path: path?,
-            module: trace_dump::ModuleName::Stem,
-            after_postconditions: 0,
-        })
-    })
-    .collect();
+    ] {
+        if let Some(path) = path {
+            trace_output.add(format, path, trace_dump::ModuleName::Stem, 0);
+        }
+    }
     CheckOptions {
         spec: args.spec,
         cfg: args.cfg,
@@ -948,6 +944,8 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
             postconditions: Vec::new(),
+            // `TLCGet("config").worker` is the threads the check asks for
+            workers: generator::TlcWorkers(args.threads.count_nonzero()),
             ..Default::default()
         },
         dfid: args.dfid,
@@ -961,11 +959,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         install_nvrtc: args.install_nvrtc,
         progress: !args.json && !args.quiet,
         diagnostics,
-        trace_output: trace_dump::TraceOutput {
-            diff: args.diff_trace,
-            view: false,
-            dumps,
-        },
+        trace_output,
         symmetry_liveness: Some(SymmetryRequest::check(args.unsafe_symmetry_liveness)),
     }
 }

@@ -173,12 +173,40 @@ pub enum EvalError {
     /// Computing the initial states raised an error TLC raises there too, such as
     /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
     Init(String),
+    /// Evaluating the cfg's `_POSSIBLE` predicate on an initial state failed with `message`,
+    /// which TLC raises while it still computes the initial states, before its invariants
+    /// and anything its search would find (TLC's exit 75)
+    InitPossible { predicate: String, message: String },
     /// `--tlc-ints`: an error of TLC's 32-bit integer arithmetic, such as an overflow
     Int { at: OverflowAt, error: IntError },
     /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, which TLC fails on before it
     /// computes a state, `TLC can't handle a number this big`; TLC reads the cfg's numbers
     /// first, so `in_cfg` is TLC's general error rather than its message for a spec's
     NumberTooBig { numeral: String, in_cfg: bool },
+}
+
+impl EvalError {
+    /// Whether TLC raises it after it computed every initial state, on a state or step its
+    /// search reached
+    pub fn after_initial_states(&self) -> bool {
+        match self {
+            Self::Next { .. }
+            | Self::ActionProperty { .. }
+            | Self::Invariant(_)
+            | Self::EncodingOverflow(OverflowSite::Next { .. }) => true,
+            Self::Int { at, .. } => matches!(
+                at,
+                OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. }
+            ),
+            Self::Assumption(_)
+            | Self::InitInvariant(_)
+            | Self::EncodingOverflow(OverflowSite::Invariant(_))
+            | Self::InitView
+            | Self::Init(_)
+            | Self::InitPossible { .. }
+            | Self::NumberTooBig { .. } => false,
+        }
+    }
 }
 
 /// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
@@ -581,6 +609,7 @@ impl Verdict {
                     ..
                 }
                 | EvalError::Init(_)
+                | EvalError::InitPossible { .. }
                 | EvalError::InitInvariant(_)
                 | EvalError::InitView,
             ) => 75,
@@ -1134,6 +1163,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         }
         EvalError::Assumption(_)
         | EvalError::Init(_)
+        | EvalError::InitPossible { .. }
         | EvalError::InitView
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,

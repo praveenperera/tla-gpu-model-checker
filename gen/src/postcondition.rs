@@ -121,8 +121,22 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let at = |modules: &[Module], op: &str| {
         location(modules, op).map(|(m, r)| format!("{r} of module {m}"))
     };
-    let workers = req["config"]["worker"].as_u64().unwrap_or(1).max(1);
+    let workers = g.builtins.workers() as u64;
     let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
+    // a run that stopped with an error after its initial states checks nothing after it, but
+    // TLC evaluated the predicates on each initial state first, and one that failed there
+    // is TLC's error, before the run's
+    if req["after_error"].as_bool() == Some(true) {
+        let results = match possible::init_failure(&g, &cfg, &preds) {
+            Ok(()) | Err(possible::Uncounted::Inexact(_)) => Vec::new(),
+            Err(possible::Uncounted::Stops(s)) => vec![possible_stop(&preds, &s)],
+        };
+        std::fs::write(
+            &args.out,
+            serde_json::to_string(&json!({"results": results, "printed": [], "dumps": []}))?,
+        )?;
+        return Ok(());
+    }
     // `_Track` counts on from what the register holds, and TLC's `_Counts` sums a worker's
     // value only while it is a function, not a record, a kind warpspec's values do not keep;
     // so the counts are `_POSSIBLE`'s alone only when nothing else writes its register
@@ -170,7 +184,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         possible: counts.as_ref().map(|c| {
             c.as_ref()
                 .map(|c| possible::record(&preds, c))
-                .map_err(|u| u.message().to_string())
+                .map_err(|u| u.message())
         }),
     });
 
@@ -180,14 +194,10 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // TLC checks the _POSSIBLE predicates before the cfg's POSTCONDITIONs, and stops at the
     // first that fails
     let mut stopped = false;
-    // a predicate that fails on a state the search met stops TLC's search there, so TLC
-    // checks nothing after it
-    if let Some(Err(possible::Uncounted::Fails { name, why })) = &counts {
-        let at = preds
-            .iter()
-            .find(|p| &p.name == name)
-            .map(|p| p.location.clone());
-        results.push(json!({"kind": "possible", "name": name, "location": at.unwrap_or_else(|| name.clone()), "outcome": "error", "message": why}));
+    // a predicate that fails where TLC evaluates it, or prints there, stops TLC there, so
+    // TLC checks nothing after it
+    if let Some(Err(possible::Uncounted::Stops(s))) = &counts {
+        results.push(possible_stop(&preds, s));
         stopped = true;
     }
     // TLC's command line's postconditions come first, its -dumpTrace files written among
@@ -201,7 +211,11 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         .enumerate()
         .filter(|_| !stopped)
     {
-        dump_upto(&g, &dumps, i, &mut dumped);
+        if let Some(failed) = dump_upto(&g, &dumps, i, &mut dumped) {
+            results.push(failed);
+            stopped = true;
+            break;
+        }
         let found = crate::postcondition_def(&modules, &p.module, &p.op);
         // TLC names the module that writes OP, which MOD may inherit it from
         let at = found
@@ -234,13 +248,15 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             break;
         }
     }
-    if !stopped {
-        dump_upto(&g, &dumps, args.postconditions.len(), &mut dumped);
+    if !stopped && let Some(failed) = dump_upto(&g, &dumps, args.postconditions.len(), &mut dumped)
+    {
+        results.push(failed);
+        stopped = true;
     }
     for (i, p) in preds.iter().enumerate().filter(|_| !stopped) {
         let (outcome, message) = match counts.as_ref().expect("counted when there are predicates") {
             Err(possible::Uncounted::Inexact(why)) => ("refused", Some(why.clone())),
-            Err(possible::Uncounted::Fails { .. }) => unreachable!("stopped above"),
+            Err(possible::Uncounted::Stops(_)) => unreachable!("stopped above"),
             Ok(c) if c[i].is_none_or(|n| n == 0) => {
                 printed_counts = Some(possible::printed(&preds, c, |n| g.order.rank(n)));
                 ("false", None)
@@ -286,8 +302,73 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     Ok(())
 }
 
+/// The result of a `_POSSIBLE` predicate that stops TLC where it evaluates it: `init_error`
+/// for TLC's error computing the initial states, which the CLI reports as TLC does, and
+/// `error` for one warpspec does not reproduce
+fn possible_stop(preds: &[possible::Pred], s: &possible::Stop) -> Value {
+    let outcome = match s.cause {
+        possible::Cause::InitFails(_) => "init_error",
+        possible::Cause::Fails(_) | possible::Cause::Effects => "error",
+    };
+    let at = preds
+        .iter()
+        .find(|p| p.name == s.name)
+        .map_or_else(|| s.name.clone(), |p| p.location.clone());
+    json!({"kind": "possible", "name": s.name, "location": at, "outcome": outcome, "message": s.message()})
+}
+
+/// A `-dumpTrace` format, which TLC writes with a POSTCONDITION of its own
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum DumpFormat {
+    Json,
+    Tla,
+}
+
+impl DumpFormat {
+    fn parse(v: &Value) -> Result<Self> {
+        match v.as_str() {
+            Some("json") => Ok(Self::Json),
+            Some("tla") => Ok(Self::Tla),
+            _ => bail!("a dump has no format json or tla: {v}"),
+        }
+    }
+
+    /// TLC's POSTCONDITION that writes it, and where its module defines it
+    fn postcondition(self) -> (&'static str, &'static str) {
+        match self {
+            Self::Json => (
+                "_JsonTrace",
+                "line 11, col 5 to line 15, col 63 of module _JsonTrace",
+            ),
+            Self::Tla => (
+                "_TLAPlusCounterExample",
+                "line 19, col 5 to line 28, col 75 of module _TLAPlusCounterExample",
+            ),
+        }
+    }
+
+    /// Whether TLC makes the directories its path names: `Json.serialize` does, and
+    /// `IOUtils.Serialize` does not
+    fn mkdirs(self) -> bool {
+        self == Self::Json
+    }
+
+    /// What TLC's POSTCONDITION comes to when Java cannot open the file it names `shown`:
+    /// `JsonSerialize`'s Java error, and FALSE for `Serialize`'s exit value 1
+    fn unwritten(self, shown: &str, why: const_eval::Unwritable) -> Outcome {
+        match self {
+            Self::Json => Outcome::Error(format!(
+                "Attempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException,\nbut it produced the following error:\n{shown} ({})",
+                why.reason()
+            )),
+            Self::Tla => Outcome::False,
+        }
+    }
+}
+
 /// A `-dumpTrace` file the CLI rendered, which TLC writes as a POSTCONDITION of its own
 struct Dump {
+    format: DumpFormat,
     /// How many of the command line's `-postCondition`s come before it
     after: usize,
     /// Where it is written
@@ -299,7 +380,7 @@ struct Dump {
 }
 
 impl Dump {
-    /// The request's `dumps`: `[{after, path, shown, text}]`, with `error` in place of a
+    /// The request's `dumps`: `[{format, after, path, shown, text}]`, with `error` in place of a
     /// `text` the CLI could not render
     fn parse(v: &Value) -> Result<Vec<Self>> {
         let field = |d: &Value, k: &str| {
@@ -312,6 +393,7 @@ impl Dump {
             .flatten()
             .map(|d| {
                 Ok(Self {
+                    format: DumpFormat::parse(&d["format"])?,
                     after: d["after"]
                         .as_u64()
                         .ok_or_else(|| eyre!("a dump has no after: {d}"))?
@@ -328,9 +410,15 @@ impl Dump {
     }
 }
 
-/// Writes the dumps not yet written that follow at most `upto` of the command line's
-/// postconditions, in order, noting in `dumped` what became of each
-fn dump_upto(g: &stage::Gen, dumps: &[Dump], upto: usize, dumped: &mut Vec<Value>) {
+/// Writes the dumps due once `upto` of the command line's postconditions are evaluated, in
+/// order, each as TLC's POSTCONDITION that writes it; the result of the first whose file
+/// Java cannot open, which TLC stops at
+fn dump_upto(
+    g: &stage::Gen,
+    dumps: &[Dump],
+    upto: usize,
+    dumped: &mut Vec<Value>,
+) -> Option<Value> {
     for (i, d) in dumps
         .iter()
         .enumerate()
@@ -338,18 +426,29 @@ fn dump_upto(g: &stage::Gen, dumps: &[Dump], upto: usize, dumped: &mut Vec<Value
         .take_while(|(_, d)| d.after <= upto)
     {
         let error = match &d.text {
-            Ok(text) => g
+            Ok(text) => match g
                 .builtins
-                .dump_trace(&d.path, &d.shown, text)
-                .err()
-                .map(|m| {
+                .dump_trace(&d.path, &d.shown, text, d.format.mkdirs())
+            {
+                Ok(Ok(())) => None,
+                Ok(Err(why)) => {
+                    let (name, at) = d.format.postcondition();
+                    let outcome = d.format.unwritten(&d.shown, why);
+                    let (kind, message) = outcome.json();
+                    return Some(
+                        json!({"kind": "postcondition", "name": name, "location": at, "outcome": kind, "message": message}),
+                    );
+                }
+                Err(m) => Some(
                     m.strip_prefix(EVAL_ERROR)
-                        .map_or_else(|| m.clone(), str::to_string)
-                }),
+                        .map_or_else(|| m.clone(), str::to_string),
+                ),
+            },
             Err(m) => Some(m.clone()),
         };
         dumped.push(json!({"index": i, "error": error}));
     }
+    None
 }
 
 /// What a name begins with that stands for a parameter TLC leaves unbound, which no TLA+

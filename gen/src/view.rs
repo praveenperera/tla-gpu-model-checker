@@ -93,7 +93,7 @@ impl View {
                 .zip(xs)
                 .enumerate()
                 .map(|(i, (name, x))| {
-                    let x = match element(g, body, i) {
+                    let x = match p.element(body, i) {
                         Some((e, scope)) => p.printed(&e, &scope, x, 0),
                         None => to_tlc_string(x),
                     };
@@ -155,21 +155,6 @@ fn def_body<'a>(g: &Gen<'a>, name: &str) -> Option<&'a Ast> {
         .map(|d| &d.body)
 }
 
-/// The expression of element `i` of the tuple `body` builds, when it builds one, and the
-/// definitions it sees
-fn element(g: &Gen, body: &Ast, i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
-    let (mut body, mut scope) = (body.clone(), Vec::new());
-    for _ in 0..PRINT_DEPTH {
-        (body, scope) = match &body {
-            Ast::Tuple(es) => return Some((es.get(i)?.clone(), scope)),
-            Ast::Ident(n) => (def_body(g, n)?.clone(), Vec::new()),
-            Ast::Apply(n, args) => applied(g, &scope, n, args)?,
-            _ => return None,
-        };
-    }
-    None
-}
-
 /// The body of operator `n`, which `scope` or the module defines, applied to `args` written
 /// in `scope`, and the definitions it sees: its parameters stand for the arguments. None for
 /// one that takes an operator, or where binding a parameter would capture a name the
@@ -212,6 +197,45 @@ struct Printer<'g, 'a> {
 }
 
 impl Printer<'_, '_> {
+    /// The expression of element `i` of the tuple `body` builds, when it builds one, through
+    /// the definitions, LETs and branches TLC evaluated, and the definitions it sees
+    fn element(&self, body: &Ast, i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
+        let (mut body, mut scope) = (body.clone(), Vec::new());
+        for _ in 0..PRINT_DEPTH {
+            (body, scope) = match &body {
+                Ast::Tuple(es) => return Some((es.get(i)?.clone(), scope)),
+                // a LET's own definitions shadow the module's
+                Ast::Ident(n) => match scope.iter().rev().find(|d| d.name == *n) {
+                    Some(d) if d.params.is_empty() => (d.body.clone(), scope),
+                    Some(_) => return None,
+                    None => (def_body(self.g, n)?.clone(), Vec::new()),
+                },
+                Ast::Apply(n, args) => applied(self.g, &scope, n, args)?,
+                Ast::Let(defs, b) => {
+                    let inner = scope.iter().chain(defs).cloned().collect();
+                    ((**b).clone(), inner)
+                }
+                Ast::If(c, t, e) => match self.holds(&scope, c)? {
+                    true => ((**t).clone(), scope),
+                    false => ((**e).clone(), scope),
+                },
+                // TLC takes the first arm whose guard holds, else OTHER
+                Ast::Case(arms, other) => {
+                    let mut taken = None;
+                    for (guard, arm) in arms {
+                        if self.holds(&scope, guard)? {
+                            taken = Some(arm.clone());
+                            break;
+                        }
+                    }
+                    (taken.or_else(|| other.as_deref().cloned())?, scope)
+                }
+                _ => return None,
+            };
+        }
+        None
+    }
+
     /// `v`, the value of `body`, as TLC prints it without normalizing it: a record `body`
     /// builds lists its fields in the order `body` does, through the definitions, LETs and
     /// branches TLC evaluated, and anything else prints normalized. `scope` holds the LET

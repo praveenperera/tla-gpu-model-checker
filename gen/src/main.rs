@@ -42,6 +42,7 @@ use shadow::Loaded;
 use stage::{Cx, Env, Gen, V};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use ty::{Edge, Layout, Promotion, Reach, Step, Ty};
@@ -122,6 +123,14 @@ struct Args {
     /// reports
     #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]
     fp: u8,
+    /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
+    /// register
+    #[arg(long, default_value_t = NonZeroUsize::MIN)]
+    workers: NonZeroUsize,
+    /// TLC's `-deadlock`: `TLCGet("config").deadlock` is FALSE whatever the cfg's
+    /// CHECK_DEADLOCK; the model's own deadlock check is the runner's to skip
+    #[arg(long)]
+    no_deadlock: bool,
     /// The directory relative file names given to IOUtils, Json and CSV operators resolve
     /// against, TLC's working directory; the generator's own by default
     #[arg(long)]
@@ -2677,7 +2686,8 @@ fn builtins_config(
     Ok(const_eval::Config {
         seed: args.seed,
         fingerprint: fp64::POLYS[usize::from(args.fp)],
-        deadlock: cfg.check_deadlock,
+        workers: args.workers,
+        deadlock: cfg.check_deadlock && !args.no_deadlock,
         io_dir: args.io_dir.clone().unwrap_or_else(|| PathBuf::from(".")),
         replay: args.io_replay.as_deref().map(read_io_record).transpose()?,
         env: args

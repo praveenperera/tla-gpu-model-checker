@@ -1251,14 +1251,32 @@ fn possible_reads_what_the_run_evaluated() {
         text.contains("Error: Invariant Inv is violated by the initial state:\nx = 0\n\n[One |-> 0]\nError: The _POSSIBLE predicate One at line 8, col 8 to line 8, col 12 of module PossibleInitInv was never witnessed.\n"),
         "{text}"
     );
-    // TLC stops with Fails's error before the invariant, which warpspec does not reproduce
+    // TLC stops computing the initial states with Fails's error, before the invariant
     let (code, text) = run(&["-config", "PossibleInitInvFails.cfg"], "PossibleInitInv");
-    assert_eq!(code, Some(1), "{text}");
+    assert_eq!(code, Some(75), "{text}");
     assert!(
-        text.contains("Error: _POSSIBLE Fails: evaluating it on a state the search met fails"),
+        text.contains("Error: Evaluating _POSSIBLE Fails on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
         "{text}"
     );
     assert!(!text.contains("Invariant Inv is violated"), "{text}");
+}
+
+/// A `_POSSIBLE` predicate that fails on an initial state is TLC's error computing them
+/// (exit 75), before the Assert a later successor fails (TLC 2026.11.28)
+#[test]
+fn possible_fails_on_an_initial_state_before_the_search_errs() {
+    for backend in BACKENDS {
+        let args = ["-workers", "1", "cli/tests/specs/tlc/CompetingFaults"];
+        let out = tlc_on(backend, &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Computing initial states...\nError: Evaluating _POSSIBLE Witness on an initial state failed: the first argument of Assert evaluated to FALSE.\n"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("NEXT ERROR"), "{backend}: {text}");
+        assert!(!text.contains("State 1:"), "{backend}: {text}");
+    }
 }
 
 /// A CONSTRAINT that keeps none of Init's states still counts their level, as TLC does
@@ -1704,6 +1722,25 @@ fn the_config_record_is_the_runs() {
             text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 6, col 6 to line 6, col 48 of module Fingerprint was never witnessed.\n"),
             "{backend}: {text}"
         );
+        // Init reads -workers 2, so x = 2 and P is never witnessed
+        let (code, text) = run(&["-workers", "2", &spec("WorkerInit")]);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 10 of module WorkerInit was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&[&spec("WorkerInit")]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        // without -workers TLC runs one worker, whatever threads warpspec runs
+        let out = tlc_on(backend, &repo(), &[&spec("WorkerDefault")]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("[P |-> 0]\nError: The _POSSIBLE predicate P at line 8, col 6 to line 8, col 41 of module WorkerDefault was never witnessed.\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&["-workers", "2", &spec("WorkerDefault")]);
+        assert_eq!(code, Some(0), "{backend}: {text}");
         for (fp, poly) in [
             ("1", "-2699332217222594175"),
             ("130", "-7929249073132661339"),
@@ -1821,6 +1858,158 @@ fn dumps_are_written_among_the_postconditions() {
     }
 }
 
+/// A -dumpTrace whose file Java cannot open is TLC's POSTCONDITION that writes it failing,
+/// which stops the dumps and POSTCONDITIONs after it; the json dump makes the directories
+/// its path names, the tla one does not (TLC 2026.11.28)
+#[test]
+fn a_dump_that_cannot_be_written_stops_the_rest() {
+    let json_failed = "\n\nError: Evaluating postcondition _JsonTrace at line 11, col 5 to line 15, col 63 of module _JsonTrace failed.\nAttempted to apply the operator overridden by the Java method\npublic static synchronized tlc2.value.impl.BoolValue tlc2.overrides.Json.serialize(tlc2.value.impl.StringValue,tlc2.value.impl.Value) throws java.io.IOException,\nbut it produced the following error:\n";
+    let tla_false = "\n\nError: Postcondition _TLAPlusCounterExample at line 19, col 5 to line 28, col 75 of module _TLAPlusCounterExample is false.\n";
+    for backend in BACKENDS {
+        // the dumps, TLC's error for the first, and what is left unwritten
+        let cases: [(&[&str], String, &[&str]); 4] = [
+            (
+                &["json", "blocked/trace.json", "tla", "next.tla"],
+                format!("{json_failed}blocked/trace.json (Not a directory)\n"),
+                &["next.tla"],
+            ),
+            (
+                &["tla", "blocked/trace.tla", "json", "next.json"],
+                tla_false.to_string(),
+                &["next.json"],
+            ),
+            (
+                &["json", "adir"],
+                format!("{json_failed}adir (Is a directory)\n"),
+                &[],
+            ),
+            (
+                &["tla", "missing/trace.tla"],
+                tla_false.to_string(),
+                &["missing"],
+            ),
+        ];
+        for (dumps, error, unwritten) in cases {
+            let work = workdir(&["DumpStops.tla", "DumpStops.cfg", "DumpStopsOps.tla"]);
+            std::fs::write(work.path().join("blocked"), "").expect("write a file");
+            std::fs::create_dir(work.path().join("adir")).expect("make a directory");
+            let mut args = vec!["-workers", "1"];
+            for d in dumps.chunks(2) {
+                args.extend(["-dumpTrace", d[0], d[1]]);
+            }
+            args.extend(["-postCondition", "DumpStopsOps!Later", "DumpStops"]);
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {dumps:?}: {text}");
+            assert!(
+                text.contains(&format!("x = 1{error}")),
+                "{backend} {dumps:?}: {text}"
+            );
+            assert!(
+                !text.contains("LATER POSTCONDITION"),
+                "{backend} {dumps:?}: {text}"
+            );
+            assert!(
+                !text.contains("CounterExample written"),
+                "{backend} {dumps:?}: {text}"
+            );
+            for f in unwritten {
+                assert!(!work.path().join(f).exists(), "{backend} {dumps:?}: {f}");
+            }
+        }
+        // the json dump makes its directory
+        let work = workdir(&["DumpStops.tla", "DumpStops.cfg", "DumpStopsOps.tla"]);
+        let args = [
+            "-workers",
+            "1",
+            "-dumpTrace",
+            "json",
+            "missing/trace.json",
+            "-postCondition",
+            "DumpStopsOps!Later",
+            "DumpStops",
+        ];
+        let out = tlc_on(backend, work.path(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {text}");
+        assert!(
+            text.contains(
+                "x = 1\n\n\"CounterExample written: missing/trace.json\"\n\"LATER POSTCONDITION\"\n"
+            ),
+            "{backend}: {text}"
+        );
+        assert!(
+            work.path().join("missing/trace.json").is_file(),
+            "{backend}"
+        );
+    }
+}
+
+/// TLC holds each format's file in one CONSTANT, so a format given twice writes its last
+/// file at each place, and announces it each time (TLC 2026.11.28)
+#[test]
+fn a_format_dumped_twice_writes_its_last_file_at_each_place() {
+    for backend in BACKENDS {
+        // the arguments, the lines announcing the files, and the files written and not
+        type Case<'a> = (&'a [&'a str], &'a str, &'a [&'a str], &'a [&'a str]);
+        let cases: [Case; 2] = [
+            (
+                &[
+                    "-dumpTrace",
+                    "json",
+                    "first.json",
+                    "-postCondition",
+                    "DumpStopsOps!Later",
+                    "-dumpTrace",
+                    "json",
+                    "last.json",
+                ],
+                "\"CounterExample written: last.json\"\n\"LATER POSTCONDITION\"\n\"CounterExample written: last.json\"\n",
+                &["last.json"],
+                &["first.json"],
+            ),
+            (
+                &[
+                    "-dumpTrace",
+                    "json",
+                    "a.json",
+                    "-dumpTrace",
+                    "tla",
+                    "b.tla",
+                    "-dumpTrace",
+                    "json",
+                    "c.json",
+                ],
+                "\"CounterExample written: c.json\"\n\"CounterExample written: b.tla\"\n\"CounterExample written: c.json\"\n",
+                &["c.json", "b.tla"],
+                &["a.json"],
+            ),
+        ];
+        for (dumps, lines, written, unwritten) in cases {
+            let work = workdir(&["DumpStops.tla", "DumpStops.cfg", "DumpStopsOps.tla"]);
+            let args = [&["-workers", "1"][..], dumps, &["DumpStops"]].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend} {dumps:?}: {text}");
+            assert!(
+                text.contains(&format!("x = 1\n\n{lines}")),
+                "{backend} {dumps:?}: {text}"
+            );
+            assert_eq!(
+                text.matches("CounterExample written").count(),
+                lines.matches("CounterExample written").count(),
+                "{backend} {dumps:?}: {text}"
+            );
+            for f in written {
+                assert!(work.path().join(f).is_file(), "{backend} {dumps:?}: {f}");
+            }
+            for f in unwritten {
+                assert!(!work.path().join(f).exists(), "{backend} {dumps:?}: {f}");
+            }
+        }
+    }
+}
+
 /// After a breadth-first search whose liveness check failed, the POSTCONDITIONs read the
 /// finished search's counts (TLC 2026.11.28)
 #[test]
@@ -1860,6 +2049,55 @@ fn view_prints_through_operators_with_parameters() {
         text.contains("the cfg's VIEW V is checked by the rustc CPU runner and cuda-oxide only"),
         "{text}"
     );
+}
+
+/// `-view` prints each element of a VIEW's tuple as the IF, CASE or LET branch TLC evaluated
+/// builds it, a record's fields in the order it lists them (TLC 2026.11.28)
+#[test]
+fn view_prints_the_branch_the_view_took() {
+    for (cfg, states) in [
+        (
+            "ViewBranchesByIf.cfg",
+            [
+                "[z |-> 0, a |-> 0]",
+                "[z |-> 1, a |-> 1]",
+                "[z |-> 1, a |-> 2]",
+            ],
+        ),
+        (
+            "ViewBranchesByCase.cfg",
+            [
+                "[z |-> 0, a |-> 0]",
+                "[y |-> 1, b |-> 1]",
+                "[y |-> 2, b |-> 1]",
+            ],
+        ),
+        (
+            "ViewBranchesByLet.cfg",
+            [
+                "[q |-> 0, c |-> [z |-> 0, a |-> 0]]",
+                "[z |-> 1, a |-> 1]",
+                "[z |-> 2, a |-> 2]",
+            ],
+        ),
+    ] {
+        let args = [
+            "-workers",
+            "1",
+            "-view",
+            "-config",
+            cfg,
+            "cli/tests/specs/tlc/ViewBranches",
+        ];
+        let out = tlc_on("rustc", &repo(), &args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{cfg}: {text}");
+        let expected = format!(
+            "State 1: <Initial predicate>\n/\\ x = {}\n\nState 2: <Next>\n/\\ x = {}\n\nState 3: <Next>\n/\\ x = {}\n\n",
+            states[0], states[1], states[2]
+        );
+        assert!(text.contains(&expected), "{cfg}: {text}");
+    }
 }
 
 /// TLC evaluates a -postCondition operator with its parameters unbound, which fails only

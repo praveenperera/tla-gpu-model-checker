@@ -1,5 +1,6 @@
 //! Running `tla-gpu-gen`, the spec-to-Rust generator
 
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::Instant;
@@ -55,6 +56,23 @@ pub struct GenFlags {
     pub seed: u64,
     /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports
     pub fp: FpIndex,
+    /// TLC's workers (`--workers`), which `TLCGet("config").worker` reports and `_POSSIBLE`'s
+    /// and the named registers' copies follow; `check` sets it
+    pub workers: TlcWorkers,
+    /// TLC's `-deadlock` (`--no-deadlock`): `TLCGet("config").deadlock` is FALSE whatever the
+    /// cfg's CHECK_DEADLOCK; `check` sets it
+    pub no_deadlock: bool,
+}
+
+/// How many workers TLC runs, as `TLCGet("config").worker` reports them: 1 unless given, as
+/// TLC's default
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct TlcWorkers(pub NonZeroUsize);
+
+impl Default for TlcWorkers {
+    fn default() -> Self {
+        Self(NonZeroUsize::MIN)
+    }
 }
 
 /// TLC's `-fp N`: which of its 131 irreducible polynomials fingerprints the states, 0 unless
@@ -82,7 +100,12 @@ fn run_settings(cmd: &mut Command, flags: &GenFlags) {
     cmd.arg("--seed")
         .arg(flags.seed.to_string())
         .arg("--fp")
-        .arg(flags.fp.get().to_string());
+        .arg(flags.fp.get().to_string())
+        .arg("--workers")
+        .arg(flags.workers.0.to_string());
+    if flags.no_deadlock {
+        cmd.arg("--no-deadlock");
+    }
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -760,13 +783,15 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {} {:?} {} {}",
+            "{:?} {} {} {:?} {} {} {} {}",
             flags.ints,
             flags.skip_liveness,
             flags.all_init,
             flags.postconditions,
             flags.seed,
-            flags.fp.get()
+            flags.fp.get(),
+            flags.workers.0,
+            flags.no_deadlock
         )
         .as_bytes(),
     );

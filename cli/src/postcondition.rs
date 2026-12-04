@@ -24,7 +24,7 @@
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck};
-use crate::outcome::{AfterContinue, AfterKind, Stats, Stop, StopKind, Verdict};
+use crate::outcome::{AfterContinue, AfterKind, EvalError, Stats, Stop, StopKind, Verdict};
 use crate::report::{Draft, Mode};
 use crate::trace_dump::{Rendered, Written};
 
@@ -58,6 +58,9 @@ pub enum Holds {
     False,
     /// TLC's evaluation fails too, with this message
     Failed(String),
+    /// For a `_POSSIBLE` predicate, TLC's evaluation fails on an initial state with this
+    /// message, which stops TLC computing them
+    FailedAtInit(String),
     /// The generator cannot evaluate it, for this reason, where TLC would
     Refused(String),
 }
@@ -70,7 +73,8 @@ impl Checked {
         let (name, at) = (&self.name, &self.location);
         match (&self.holds, self.kind) {
             // TLC stops its search there, before checking anything after the run
-            (Holds::True | Holds::Refused(_), _) | (Holds::Failed(_), AfterKind::Possible) => None,
+            (Holds::True | Holds::Refused(_) | Holds::FailedAtInit(_), _)
+            | (Holds::Failed(_), AfterKind::Possible) => None,
             (Holds::False, AfterKind::Possible) => Some(format!(
                 "The _POSSIBLE predicate {name} at {at} was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details."
             )),
@@ -101,6 +105,18 @@ impl PostconditionReport {
             (Holds::Failed(_), AfterKind::Possible) => false,
             (Holds::False | Holds::Failed(_), _) => true,
             _ => false,
+        })
+    }
+
+    /// TLC's error evaluating a `_POSSIBLE` predicate on an initial state, which stops TLC
+    /// computing them before anything its search would find
+    pub fn init_failure(&self) -> Option<EvalError> {
+        self.checked.iter().find_map(|c| match &c.holds {
+            Holds::FailedAtInit(m) => Some(EvalError::InitPossible {
+                predicate: c.name.clone(),
+                message: m.clone(),
+            }),
+            _ => None,
         })
     }
 
@@ -155,6 +171,7 @@ impl PostconditionReport {
                     Holds::True => ("true", None),
                     Holds::False => ("false", None),
                     Holds::Failed(m) => ("failed", Some(m)),
+                    Holds::FailedAtInit(m) => ("failed_at_init", Some(m)),
                     Holds::Refused(m) => ("refused", Some(m)),
                 };
                 json!({ "kind": c.kind.name(), "name": c.name, "location": c.location, "outcome": outcome, "message": message })
@@ -162,19 +179,6 @@ impl PostconditionReport {
             .collect();
         json!({ "checked": checked, "printed": self.printed, "error": self.error })
     }
-}
-
-/// What `TLCGet("config")` says of the run, beside its mode, its seed and fingerprint, which
-/// the generator is given with every run (`GenFlags`), and, for a simulation, its plan; and
-/// where the run wrote what the `_POSSIBLE` predicates are counted over
-pub struct RunSettings<'a> {
-    /// The workers the check ran on, TLC's `-workers`
-    pub workers: usize,
-    /// Whether it checked deadlock: the cfg's CHECK_DEADLOCK, unless `--no-deadlock`
-    pub deadlock: bool,
-    /// The witness log the runner wrote for the cfg's `_POSSIBLE` predicates, when it names
-    /// any (`tla-gpu-host --possible-log`)
-    pub possible_log: Option<&'a std::path::Path>,
 }
 
 /// An operator TLC's command line names as `-postCondition Mod!Op`: the root module extends
@@ -259,46 +263,86 @@ impl Configured {
     }
 }
 
+/// What the generator evaluates once the check is done
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Evaluation {
+    /// The `_POSSIBLE` predicates and the POSTCONDITIONs, over the finished check
+    Finished,
+    /// Only whether a `_POSSIBLE` predicate fails on an initial state, which TLC raises
+    /// before the error the check stopped with after them
+    InitialStates,
+}
+
 /// Evaluates the POSTCONDITIONs over the finished check, when TLC would, putting what they
 /// came to into `draft` and, when the check found nothing else, `verdict`. The rendered
 /// `dumps` are written among the command line's POSTCONDITIONs, as TLC writes them, and
-/// taken from `dumps` once the evaluation has written those it reached
+/// taken from `dumps` once the evaluation has written those it reached. `possible_log` is
+/// where the run wrote what the cfg's `_POSSIBLE` predicates are counted over, when it
+/// names any; a `_POSSIBLE` predicate that fails on an initial state is TLC's error before
+/// whatever the check found after them
 pub fn apply(
     check: &AfterCheck,
-    run: &RunSettings,
+    possible_log: Option<&std::path::Path>,
     dumps: &mut Vec<Rendered>,
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) {
-    let evaluated = match &*verdict {
+    let evaluation = match &*verdict {
         Verdict::Passed(_)
         | Verdict::Simulated
         | Verdict::Violated { .. }
         | Verdict::PropertyViolated { .. }
         | Verdict::Deadlock
-        | Verdict::Violations { .. } => true,
+        | Verdict::Violations { .. } => Evaluation::Finished,
         // the simulator checks them after each behavior's liveness, and the breadth-first
         // search once its liveness check fails; TLC's depth-first one is not known to
-        Verdict::LivenessViolated { .. } => matches!(draft.mode, Mode::Simulate | Mode::Exhaustive),
+        Verdict::LivenessViolated { .. }
+            if matches!(draft.mode, Mode::Simulate | Mode::Exhaustive) =>
+        {
+            Evaluation::Finished
+        }
+        // TLC's breadth-first search evaluated the _POSSIBLE predicates on every initial
+        // state before the error it stopped with
+        Verdict::Error(e)
+            if possible_log.is_some()
+                && draft.mode == Mode::Exhaustive
+                && e.after_initial_states() =>
+        {
+            Evaluation::InitialStates
+        }
         // the search did not finish, or TLC stopped before evaluating them
-        Verdict::Error(_)
-        | Verdict::Stopped(_)
-        | Verdict::Built
-        | Verdict::Paused { .. }
-        | Verdict::PostconditionFailed { .. } => false,
+        _ => return,
     };
-    if !evaluated {
-        return;
-    }
-    let mut req = request(run, draft, verdict);
+    let mut req = request(possible_log, draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
+    }
+    if evaluation == Evaluation::InitialStates {
+        req["after_error"] = true.into();
+        match evaluate(check, &req) {
+            Ok((report, _)) => {
+                if let Some(e) = report.init_failure() {
+                    fail_at_init(e, dumps, draft, verdict);
+                    draft.postcondition = Some(report);
+                } else if let Some(why) = report.stopped_search() {
+                    *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why).with_hint(
+                        "remove the _POSSIBLE entry from the cfg to check the model without it",
+                    ));
+                    draft.postcondition = Some(report);
+                }
+            }
+            Err(e) => draft.notes.push(format!(
+                "the _POSSIBLE predicates were not checked on the initial states: {e}"
+            )),
+        }
+        return;
     }
     req["dumps"] = dumps
         .iter()
         .map(|r| {
             let path = &r.dump.path;
             json!({
+                "format": r.dump.format,
                 "after": r.dump.after_postconditions,
                 "path": std::path::absolute(path).unwrap_or_else(|_| path.clone()),
                 "shown": path.display().to_string(),
@@ -326,13 +370,29 @@ pub fn apply(
             dumps.clear();
             r
         }
-        Err(e) => PostconditionReport {
-            error: Some(e),
-            ..PostconditionReport::default()
-        },
+        Err(e) => {
+            // the evaluation writes them among the POSTCONDITIONs, and checks each can be
+            // written as TLC's would, so none is written when it could not run
+            draft.trace_dumps = (dumps.drain(..))
+                .map(|r| Written {
+                    format: r.dump.format,
+                    path: r.dump.path,
+                    error: Some(format!(
+                        "the POSTCONDITIONs that write it could not be evaluated: {e}"
+                    )),
+                    announced: false,
+                })
+                .collect();
+            PostconditionReport {
+                error: Some(e),
+                ..PostconditionReport::default()
+            }
+        }
     };
     let finished_clean = matches!(verdict, Verdict::Passed(_) | Verdict::Simulated);
-    if let Some(why) = report.stopped_search() {
+    if let Some(e) = report.init_failure() {
+        fail_at_init(e, dumps, draft, verdict);
+    } else if let Some(why) = report.stopped_search() {
         // TLC would have stopped at that state, before whatever the search went on to find
         *verdict = Verdict::Stopped(
             Stop::new(StopKind::Generation, why)
@@ -367,10 +427,21 @@ pub fn apply(
     draft.postcondition = Some(report);
 }
 
+/// TLC stops computing the initial states with error `e`, before anything the check found
+/// after them: no counterexample is printed or dumped
+fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
+    *verdict = Verdict::Error(e);
+    draft.trace = None;
+    draft.lasso_trace = None;
+    draft.trace_text = None;
+    draft.trace_dumps.clear();
+    dumps.clear();
+}
+
 /// What the generator reads: `{"mode", "config", "counters", "stats", "missing",
 /// "counterexample", "possible_log"}`, to which `apply` adds the generation's I/O record as
 /// `assumed_io`
-fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
+fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verdict) -> Value {
     let (mode, counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
             Some(r) => {
@@ -416,10 +487,9 @@ fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
             ),
         ),
     };
-    let mut config = json!({
-        "worker": run.workers,
-        "deadlock": run.deadlock,
-    });
+    // TLC's seed, fingerprint, workers and deadlock check are the generator's own
+    // (`GenFlags`), as each generator run is given them
+    let mut config = json!({});
     if let Some(sim) = &draft.simulation {
         let p = &sim.plan;
         config["traces"] = p.traces.into();
@@ -434,7 +504,7 @@ fn request(run: &RunSettings, draft: &Draft, verdict: &Verdict) -> Value {
         "stats": stats,
         "missing": missing,
         "counterexample": counter_example(draft, verdict),
-        "possible_log": run.possible_log.map(|p| p.display().to_string()),
+        "possible_log": possible_log.map(|p| p.display().to_string()),
     })
 }
 
@@ -556,6 +626,7 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
                 Some("true") => Holds::True,
                 Some("false") => Holds::False,
                 Some("error") => Holds::Failed(text(r, "message")),
+                Some("init_error") => Holds::FailedAtInit(text(r, "message")),
                 Some("refused") => Holds::Refused(text(r, "message")),
                 o => return Err(format!("POSTCONDITION: unknown outcome {o:?}")),
             };

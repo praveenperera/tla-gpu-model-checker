@@ -20,6 +20,7 @@ use crate::stage::TlcOrder;
 use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
+use std::num::NonZeroUsize;
 use std::path::{Path, PathBuf};
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
@@ -30,6 +31,9 @@ pub struct Config {
     /// The polynomial TLC fingerprints states with, which `TLCGet("config").fingerprint`
     /// reports
     pub fingerprint: i64,
+    /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
+    /// register
+    pub workers: NonZeroUsize,
     /// The cfg's CHECK_DEADLOCK
     pub deadlock: bool,
     /// The directory relative file names are resolved against, TLC's working directory
@@ -47,8 +51,8 @@ pub struct Config {
     pub models: BTreeSet<String>,
     /// Whether this run may write files and start processes
     pub effects: Effects,
-    /// `TLCGet("config")`'s fields a finished run set, such as its workers and deadlock
-    /// check, over the generator's own: every evaluation after the run, its `_POSSIBLE`
+    /// `TLCGet("config")`'s fields a finished simulation set, such as its trace count and
+    /// depth, over the generator's own: every evaluation after the run, its `_POSSIBLE`
     /// predicates' included, reads the settings the run had
     pub run: Vec<(String, CV)>,
 }
@@ -69,6 +73,7 @@ impl Default for Config {
         Self {
             seed: 0,
             fingerprint: crate::fp64::POLYS[0],
+            workers: NonZeroUsize::MIN,
             deadlock: true,
             io_dir: PathBuf::from("."),
             replay: None,
@@ -190,6 +195,28 @@ pub enum FileWas {
     Bytes(Vec<u8>),
     /// A file reading gave this error for
     Unreadable(String),
+}
+
+/// Why Java cannot open a file to write, as `FileOutputStream` says it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unwritable {
+    /// A file where the path needs a directory
+    FileOnPath,
+    /// A directory where the file is
+    DirAtPath,
+    /// No directory where the file is, which nothing makes
+    MissingParent,
+}
+
+impl Unwritable {
+    /// The reason Java's exception gives, after the path
+    pub fn reason(self) -> &'static str {
+        match self {
+            Self::FileOnPath => "Not a directory",
+            Self::DirAtPath => "Is a directory",
+            Self::MissingParent => "No such file or directory",
+        }
+    }
 }
 
 /// What each file a run wrote held before it
@@ -863,17 +890,63 @@ impl Builtins {
     }
 
     /// TLC's `-dumpTrace`, a POSTCONDITION of its own: writes `text` to `path`, creating the
-    /// directories it names, and prints that it wrote the file it names `shown`
-    pub fn dump_trace(&self, path: &str, shown: &str, text: &str) -> R<()> {
-        let name = format!("-dumpTrace {shown}");
+    /// directories it names when `mkdirs`, and prints that it wrote the file it names
+    /// `shown`. `Ok(Err(why))` when Java cannot open the file, with its reason, where TLC's
+    /// POSTCONDITION fails and nothing is written
+    pub fn dump_trace(
+        &self,
+        path: &str,
+        shown: &str,
+        text: &str,
+        mkdirs: bool,
+    ) -> R<Result<(), Unwritable>> {
+        const OP: &str = "-dumpTrace";
+        if let Some(why) = self.unwritable(path, mkdirs, OP)? {
+            return Ok(Err(why));
+        }
+        let name = format!("{OP} {shown}");
         self.enter(FrameKind::Postcondition, &name);
-        let written = self.write_file(path, text.as_bytes(), false, true, "-dumpTrace");
+        let written = self.write_file(path, text.as_bytes(), false, mkdirs, OP);
         if written.is_ok() {
             let line = CV::Str(format!("CounterExample written: {shown}"));
-            self.print(self.tlc_string(&line), "-dumpTrace");
+            self.print(self.tlc_string(&line), OP);
         }
         self.leave(true, &name)?;
-        written
+        written.map(Ok)
+    }
+
+    /// Why Java cannot open file `path` to write, once the directories it makes when
+    /// `mkdirs` are made, as the disk and this round's writes leave them: a file where a
+    /// directory must be, a directory where the file is, or for one it does not make, no
+    /// directory
+    fn unwritable(&self, path: &str, mkdirs: bool, op: &str) -> R<Option<Unwritable>> {
+        let p = self.path(path, op)?;
+        // what a directory the path names is, once this round's earlier writes are made
+        #[derive(PartialEq)]
+        enum At {
+            Dir,
+            Nothing,
+            File,
+        }
+        let at = |a: &Path| match self.view(a) {
+            FileWas::Dir => At::Dir,
+            FileWas::Missing if self.made_dir(a) => At::Dir,
+            FileWas::Missing => At::Nothing,
+            FileWas::Bytes(_) | FileWas::Unreadable(_) => At::File,
+        };
+        let mut ancestors = p.ancestors().skip(1).filter(|a| !a.as_os_str().is_empty());
+        let parent = ancestors.next();
+        for a in parent.into_iter().chain(ancestors) {
+            match at(a) {
+                At::Dir => break,
+                At::Nothing => {}
+                At::File => return Ok(Some(Unwritable::FileOnPath)),
+            }
+        }
+        if !mkdirs && parent.is_some_and(|d| at(d) == At::Nothing) {
+            return Ok(Some(Unwritable::MissingParent));
+        }
+        Ok((self.view(&p) == FileWas::Dir).then_some(Unwritable::DirAtPath))
     }
 
     /// `PrintT(v)`, TRUE
@@ -1293,17 +1366,8 @@ impl Builtins {
     }
 
     /// The workers the run had, which TLC keeps a copy of each register for
-    fn workers(&self) -> usize {
-        self.config
-            .run
-            .iter()
-            .find(|(k, _)| k == "worker")
-            .and_then(|(_, v)| match v {
-                CV::Int(n) => usize::try_from(*n).ok(),
-                _ => None,
-            })
-            .unwrap_or(1)
-            .max(1)
+    pub fn workers(&self) -> usize {
+        self.config.workers.get()
     }
 
     /// The fields of `TLCGet("config")` in TLC's `mode`; the simulator's has no fingerprint
@@ -1311,7 +1375,7 @@ impl Builtins {
         let mut f = vec![
             ("mode".into(), CV::Str(mode.into())),
             ("deadlock".into(), CV::Bool(self.config.deadlock)),
-            ("worker".into(), CV::Int(1)),
+            ("worker".into(), CV::Int(self.workers() as i64)),
             // TLC reports its seed and polynomial as the Java longs they are
             (
                 "seed".into(),

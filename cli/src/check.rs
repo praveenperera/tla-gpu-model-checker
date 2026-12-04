@@ -30,9 +30,13 @@ pub enum Threads {
 
 impl Threads {
     pub fn count(self) -> usize {
+        self.count_nonzero().get()
+    }
+
+    pub fn count_nonzero(self) -> NonZeroUsize {
         match self {
-            Self::Fixed(n) => n.get(),
-            Self::Auto => std::thread::available_parallelism().map_or(1, NonZeroUsize::get),
+            Self::Fixed(n) => n,
+            Self::Auto => std::thread::available_parallelism().unwrap_or(NonZeroUsize::MIN),
         }
     }
 }
@@ -280,7 +284,10 @@ pub fn run(mut opts: CheckOptions) -> Report {
         .as_deref()
         .map(crate::postcondition::Configured::read)
         .unwrap_or_default();
-    let postconditions = configured.any() || !opts.generator.postconditions.is_empty();
+    // TLC's -dumpTrace is a POSTCONDITION of its own, so the evaluation writes those files
+    let postconditions = configured.any()
+        || !opts.generator.postconditions.is_empty()
+        || !opts.trace_output.no_dumps();
     // TLC counts the _POSSIBLE predicates as its search meets each state and step, which the
     // CPU's labeled search writes to a witness log here for the generator to count them over;
     // the scratch space holds it until they are checked
@@ -335,14 +342,8 @@ pub fn run(mut opts: CheckOptions) -> Report {
         let dumps = pending.insert(trace_output.render(&opts.generator.libs, &draft, &verdict));
         // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
         if postconditions {
-            let settings = crate::postcondition::RunSettings {
-                workers: draft.threads.unwrap_or(1),
-                deadlock: !opts.no_deadlock
-                    && warpspec_syntax::cfg::parse_file(&check.cfg)
-                        .is_ok_and(|c| c.check_deadlock()),
-                possible_log: opts.diagnostics.possible_log.as_deref(),
-            };
-            crate::postcondition::apply(&check, &settings, dumps, &mut draft, &mut verdict);
+            let log = opts.diagnostics.possible_log.as_deref();
+            crate::postcondition::apply(&check, log, dumps, &mut draft, &mut verdict);
         }
     }
     drop(possible);
@@ -538,6 +539,7 @@ pub(crate) fn prepare(
     // every generator run evaluates `TLCGet("config")` as the run reports it
     let flags = GenFlags {
         seed: opts.simulate.map_or(opts.seed.unwrap_or(0), |s| s.seed),
+        no_deadlock: opts.no_deadlock,
         ..opts.generator.clone()
     };
     *after = Some(AfterCheck {
@@ -553,7 +555,7 @@ pub(crate) fn prepare(
     report.continue_search = opts.continue_search;
     diagnostics_conflict(opts)?;
     let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
-    if let Some(why) = opts.trace_output.clone().collision(state_dump) {
+    if let Some(why) = opts.trace_output.collision(state_dump) {
         return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
     }
     let plan = GenPlan {
