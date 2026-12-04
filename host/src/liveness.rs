@@ -37,7 +37,7 @@ use crate::generated::{
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
-use index::{FpMap, Index};
+use index::{FpMap, FpSet, Index};
 use store::{Arr, Column, Mem};
 pub use store::LiveSpill;
 
@@ -89,11 +89,13 @@ struct Expansion<St> {
     action: Option<(ActionFail, u32, StepTo<St>)>,
     /// a step atom whose evaluation raised an error (1-based)
     atom_err: u32,
+    /// The new successors whose invariants an ordered search checked as it met them
+    checked: FpSet,
 }
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0 }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, checked: FpSet::default() }
     }
 
     fn bytes(&self) -> usize {
@@ -192,6 +194,10 @@ struct EdgeSink<'a, P: Spec> {
     nodes: Nodes,
     /// Whether the step atoms only `[][A]_v` conjuncts read are evaluated
     safety: bool,
+    /// Whether the search keeps TLC's order, as a model with runtime operators does: each new
+    /// successor's invariants are checked as it is generated, and the search halts at its
+    /// first failure, so nothing after it prints, fails or is recorded (`ordered`)
+    ordered: bool,
     cur: P::St,
     cur_id: u32,
     known: &'a Index,
@@ -203,18 +209,32 @@ impl<P: Spec> EdgeSink<'_, P> {
     /// Records the step to `t`; `real` for a transition Next generated, not the stuttering
     /// step every behavior may take
     fn push(&mut self, t: &P::St, real: bool) {
+        if self.ordered && crate::rt::halted() {
+            return;
+        }
         let fp = self.nodes.fp::<P>(t);
         self.out.fps.push(fp);
         // a spilled map holds only its newest entries, so a state it lacks may be one a run
         // holds; the merge tells them apart
-        if self.known.contains_ram(fp) {
-            self.out.fresh_ix.push(u32::MAX);
-        } else {
+        let fresh = !self.known.contains_ram(fp);
+        if fresh {
             self.out.fresh_ix.push(self.out.fresh.len() as u32);
             self.out.fresh.push(*t);
+        } else {
+            self.out.fresh_ix.push(u32::MAX);
         }
         let at = self.out.ebits.len();
         self.out.ebits.resize(at + self.ew, 0);
+        // TLC checks a new successor's invariants as it generates it, before the `[][A]_v`
+        // conjuncts on the step to it, and stops at the first that fails (Worker.addElement)
+        if real && self.ordered && fresh && self.out.checked.insert(fp) {
+            let c = P::invariants_hold(t);
+            if c != 0 {
+                self.out.inv = first_failure(self.out.inv, c);
+                self.fail(ERR_INVARIANT);
+                return;
+            }
+        }
         let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
         if e != 0 && self.out.atom_err == 0 {
             self.out.atom_err = e;
@@ -233,7 +253,22 @@ impl<P: Spec> EdgeSink<'_, P> {
                 }
             });
             self.out.action = fail.map(|f| (f, self.cur_id, StepTo::Kept(*t)));
+            if self.out.action.is_some() {
+                self.fail(0);
+            }
         }
+    }
+
+    /// Records a failure of the spec, error bits `bit`; an ordered search halts at it, as TLC
+    /// stops at its first failure
+    fn fail(&mut self, bit: u64) {
+        if self.ordered {
+            if crate::rt::halted() {
+                return;
+            }
+            crate::rt::halt();
+        }
+        self.out.err |= bit;
     }
 }
 
@@ -248,12 +283,12 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
     }
 
     fn overflow(&mut self) {
-        self.out.err |= ERR_ENCODING;
+        self.fail(ERR_ENCODING);
     }
 
     fn pruned(&mut self, code: u32) {
         // the search by states makes no safety check, which the search by orbits made
-        if !self.safety {
+        if !self.safety || (self.ordered && crate::rt::halted()) {
             return;
         }
         // TLC checks a pruned successor's invariants and the [][A]_v conjuncts on the step to
@@ -271,6 +306,8 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
             }
             f => f.fold_safety(&mut self.out.err, &mut self.out.inv),
         }
+        // each code is a failure
+        self.fail(0);
     }
 }
 
@@ -714,6 +751,7 @@ fn explore<P: Spec>(
         start_spilling(&mut g, &mut index, mem)?;
     }
     let safety = checks != Checks::Temporal;
+    let ordered = safety && P::meta().runtime.is_some();
     let (err, inv, aerr) = admit::<P>(&mut g, 0, threads, safety, sw)?;
     // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
     // initial states CONSTRAINT prunes too
@@ -813,6 +851,7 @@ fn explore<P: Spec>(
                         let mut sink = EdgeSink::<P> {
                             nodes,
                             safety,
+                            ordered,
                             cur: s,
                             cur_id: id,
                             known,
@@ -822,7 +861,7 @@ fn explore<P: Spec>(
                         // the stuttering step, which every behavior may take
                         sink.push(&s, false);
                         if P::successors(&s, inline, &mut sink) == 0 && deadlock {
-                            sink.out.err |= ERR_DEADLOCK;
+                            sink.fail(ERR_DEADLOCK);
                         }
 
                         let n = out.fps.len() - first;
@@ -911,7 +950,8 @@ fn explore<P: Spec>(
                 }
             }
 
-            let (e, i, x) = admit::<P>(&mut g, from, threads, safety, sw)?;
+            // an ordered search checked the new states' invariants as it met them
+            let (e, i, x) = admit::<P>(&mut g, from, threads, safety && !ordered, sw)?;
             ierr |= e;
             iinv = first_failure(iinv, i);
             if iaerr == 0 {

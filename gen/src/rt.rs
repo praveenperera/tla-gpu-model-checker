@@ -416,25 +416,29 @@ impl<'a> Gen<'a> {
         let max = i64::from(i32::MAX);
         // a state whose level is known reads it as a constant: Next's state and an
         // invariant's are both at it, and a successor is one level past it
+        // past the level of the state Next expands: its successor's under a prime, and an
+        // action composition's states inside one
+        let past = match cx.when {
+            When::Next if cx.primed => Some(cx.step_levels.next),
+            When::Next => Some(cx.step_levels.now),
+            _ => None,
+        };
         if let Some(l) = cx.level {
-            return Ok(V::C(CV::Int(match cx.when {
-                When::Next if cx.primed => l + 1,
-                _ => l,
-            })));
+            return Ok(V::C(CV::Int(l + past.unwrap_or(0))));
         }
         Ok(match cx.when {
             When::Init => V::C(CV::Int(0)),
             When::InitState => V::C(CV::Int(1)),
             // `TLCGet("level")'` is the level of the successor, as TLC evaluates it there
-            When::Next if cx.primed => {
-                self.rt.note("TLCGet(\"level\")");
-                let l = self.ti(cx, "rt::level()".into(), Some((1, max - 1)));
-                let V::I(l) = l else { unreachable!() };
-                self.ti(cx, format!("{l} + 1"), Some((2, max)))
-            }
             When::Next => {
                 self.rt.note("TLCGet(\"level\")");
-                self.ti(cx, "rt::level()".into(), Some((1, max)))
+                let past = past.unwrap_or(0);
+                let l = self.ti(cx, "rt::level()".into(), Some((1, max - past.max(0))));
+                if past == 0 {
+                    return Ok(l);
+                }
+                let V::I(l) = l else { unreachable!() };
+                self.ti(cx, format!("{l} + {past}"), Some((1 + past, max)))
             }
             When::Successor => {
                 self.rt.note("TLCGet(\"level\")");

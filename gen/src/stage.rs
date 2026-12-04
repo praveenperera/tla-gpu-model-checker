@@ -241,6 +241,9 @@ pub struct Cx {
     /// the level of the state being evaluated, when it is known while staging
     /// (`--explain-error`), which `TLCGet("level")` then reads as a constant
     pub level: Option<i64>,
+    /// The levels of the states an action composition's actions read, past the level of the
+    /// state being expanded
+    pub step_levels: StepLevels,
     /// a successor of the first action of `A \\cdot B`, which TLC counts as generated, and
     /// so against a deadlock, but does not explore
     pub ghost: bool,
@@ -291,6 +294,43 @@ pub struct Cx {
     /// Inside a runtime loop: the code of a number for the iteration, which each effect's
     /// number is mixed with so every iteration's effect is its own (`rt::fx_at`)
     pub fx_salt: Option<String>,
+}
+
+/// The levels of the current and next state an action reads in Next, past the level of the
+/// state being expanded: 0 and 1, except inside an action composition. TLC takes the first
+/// action of `A \cdot B` into a state that keeps the current state's level, and the second
+/// from A's successor, one level deeper, into the state Next was building (Tool.java
+/// getNextStates, OPCODE_cdot), so `TLCGet("level")` reads these there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StepLevels {
+    pub now: i64,
+    pub next: i64,
+}
+
+impl Default for StepLevels {
+    fn default() -> Self {
+        Self { now: 0, next: 1 }
+    }
+}
+
+impl StepLevels {
+    /// The levels in the first action of a composition: its successor keeps the current
+    /// state's level (`s0.copyWith(s1)`)
+    pub fn first(self) -> Self {
+        Self {
+            now: self.now,
+            next: self.now,
+        }
+    }
+
+    /// The levels in the second action of a composition and the conjuncts after it: its
+    /// current state is a successor of this one, and its next state the one Next was building
+    pub fn second(self) -> Self {
+        Self {
+            now: self.now + 1,
+            next: self.next,
+        }
+    }
 }
 
 /// The name TLC gives an action: the cfg's NEXT, or the last operator Next reaches through
@@ -389,6 +429,13 @@ pub struct Memo {
     reach: bool,
 }
 
+impl Memo {
+    /// Whether staging the value read a primed variable
+    pub fn used_prime(&self) -> bool {
+        self.used_prime
+    }
+}
+
 #[derive(Clone)]
 pub enum Bind<'a> {
     Val(V),
@@ -473,9 +520,7 @@ pub fn action_sugar(e: &Ast) -> Option<&'static Ast> {
 /// it; elsewhere the read is outside what the generator stages
 fn unassigned_prime(cx: &Cx, v: &str) -> String {
     if cx.when == crate::rt::When::Next && !cx.live && !cx.init {
-        eval_error(format!(
-            "In evaluation, the identifier {v} is either undefined or not an operator."
-        ))
+        eval_error(format!("{UNDEFINED_IDENT}{v}{UNDEFINED_IDENT_END}"))
     } else {
         format!("{v}' read before it is assigned")
     }
@@ -638,6 +683,19 @@ pub const NEG_EXPONENT: &str =
 
 /// Whether `m` is one of TLC's errors in its 32-bit integer arithmetic, which `--tlc-ints`
 /// checks as the model runs and the CLI reports with TLC's code
+/// TLC's error for a primed variable Next reads before it assigns it, around the name
+const UNDEFINED_IDENT: &str = "In evaluation, the identifier ";
+const UNDEFINED_IDENT_END: &str = " is either undefined or not an operator.";
+
+/// Whether `m` is TLC's error for a primed variable Next reads before it assigns it, which
+/// the spec raises wherever the read is reached, so it fails the branch with no guard too
+pub fn is_unassigned_prime(m: &str) -> bool {
+    m.strip_prefix(crate::cv::EVAL_ERROR)
+        .and_then(|m| m.strip_prefix(UNDEFINED_IDENT))
+        .and_then(|m| m.strip_suffix(UNDEFINED_IDENT_END))
+        .is_some_and(|v| !v.is_empty() && !v.contains(char::is_whitespace))
+}
+
 pub fn is_int_error(m: &str) -> bool {
     m.starts_with(OVERFLOW_PREFIX) || m == ZERO_POW || m.starts_with(NEG_EXPONENT)
 }
@@ -12632,7 +12690,9 @@ impl<'a> Gen<'a> {
         for c in cx.conds.clone() {
             reach = self.and(cx, reach, V::B(format!("({c})")))?;
         }
-        let mut acc = V::C(CV::Bool(false));
+        // TLC collects all of A's successors before it evaluates B on any, so each of A's
+        // errors is raised wherever the composition is reached, whatever B gives
+        let mut held = Vec::new();
         for br in brs {
             if br.ghost {
                 return Err("\\cdot inside the first action of \\cdot".into());
@@ -12646,25 +12706,32 @@ impl<'a> Gen<'a> {
             for c in br.pre.iter().chain(&br.post) {
                 g = self.and(cx, g, V::B(c.clone()))?;
             }
-            let open = self.not(cx, acc.clone())?;
-            let open = self.and(cx, reach.clone(), open)?;
-            for (c, k) in self.witness_checks(cx, &br, &g, &open)? {
+            for (c, k) in self.witness_checks(cx, &br, &g, &reach)? {
                 self.push_check(cx, c, k);
             }
             if br.dead || br.failed.is_some() {
                 continue;
             }
+            held.push((br, g));
+        }
+        // then B as a Boolean from each of A's successors in turn, until one holds
+        let mut acc = V::C(CV::Bool(false));
+        for (br, g) in held {
+            let open = self.not(cx, acc.clone())?;
+            let open = self.and(cx, reach.clone(), open)?;
             let at = self.and(cx, g, open)?;
             let held = match &at {
                 V::C(CV::Bool(false)) => continue,
                 V::C(CV::Bool(true)) => None,
                 v => Some(bv(v)?),
             };
-            // B reads the state A built as its unprimed variables, and nothing staged over
-            // the current state
+            // B reads the state A built as its unprimed variables, one level deeper, and
+            // nothing staged over the current state
             let over = cx.over.replace(Rc::new(br.assigns.clone()));
             let src = cx.src.take();
             let memo = std::mem::take(&mut cx.memo);
+            let levels = cx.step_levels;
+            cx.step_levels = levels.second();
             let r = match &held {
                 Some(cs) => Self::under(cx, cs, true, |cx| self.ev(cx, env, b)),
                 None => self.ev(cx, env, b),
@@ -12672,6 +12739,7 @@ impl<'a> Gen<'a> {
             cx.over = over;
             cx.src = src;
             cx.memo = memo;
+            cx.step_levels = levels;
             let v = r?;
             let v = self.and(cx, at, v)?;
             acc = self.or(cx, acc, v)?;

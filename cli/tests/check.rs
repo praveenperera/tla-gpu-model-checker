@@ -1493,10 +1493,12 @@ fn subexpression_selectors_match_tlc() {
 }
 
 /// What TLC 2026.12.01 (faafd17, one worker, `-Dtlc2.tool.impl.Tool.cdot=true`) gives for a
-/// SPECIFICATION it splits without a top-level `[][Next]_v`, an action-level PROPERTY, a
-/// `\cdot` followed by more conjuncts, a primed variable read before Next assigns it, an
-/// ALIAS and a CONSTRAINT reading `TLCGet("level")`, and `Tail(<<>>)` in Init, on both CPU
-/// backends
+/// SPECIFICATION it splits without a top-level `[][Next]_v`, with or without checks that need
+/// one, an action-level PROPERTY, a `\cdot` followed by more conjuncts, the states and levels
+/// its actions read, an error in its first action after a branch that composes, a primed
+/// variable read before Next assigns it, with or without a guard before it, an ALIAS and a
+/// CONSTRAINT reading `TLCGet("level")`, a liveness search that prints stopping at its first
+/// failure, and `Tail(<<>>)` in Init, on both CPU backends
 #[test]
 fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
     /// What TLC reported: its exit code, and its counts on a pass
@@ -1517,6 +1519,23 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
     let cases = [
         // TLC_STATES_AND_NO_NEXT_ACTION, on the first state it would expand
         case("SpecParts", "SpecPartsInitOnly", 75, None, None),
+        // an initial predicate PROPERTY needs no Next
+        case("SpecParts", "SpecPartsInitOnlyStarts", 75, None, None),
+        // TLC_CONFIG_MISSING_NEXT, before any state is computed
+        case(
+            "SpecParts",
+            "SpecPartsInitOnlyInv",
+            151,
+            None,
+            Some("did not specify the next state predicate"),
+        ),
+        case(
+            "SpecParts",
+            "SpecPartsInitOnlyProp",
+            151,
+            None,
+            Some("did not specify the next state predicate"),
+        ),
         case("SpecParts", "SpecPartsLetBoxed", 0, Some((2, 3, 2)), None),
         case(
             "SpecParts",
@@ -1540,6 +1559,20 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
             Some("The formula Grows is an action-level formula"),
         ),
         case("CdotRest", "CdotRest", 0, Some((2, 4, 2)), None),
+        // the first action reads x' as x's current value, so x' = x holds there
+        case("CdotState", "CdotStatePrior", 12, None, None),
+        case("CdotState", "CdotStateEnabled", 0, Some((2, 5, 2)), None),
+        // each step holds only where each action and conjunct reads TLC's level
+        case("CdotState", "CdotStateLevel", 0, Some((3, 5, 3)), None),
+        // TLC exits 255 for an error evaluating a [][A]_v property
+        case("CdotAFail", "CdotAFailProp", 255, None, None),
+        case(
+            "CdotAFail",
+            "CdotAFailEnabled",
+            75,
+            None,
+            Some("Evaluating invariant CanCompose failed"),
+        ),
         case(
             "PrimeOrder",
             "PrimeOrderReached",
@@ -1554,6 +1587,16 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
             Some((1, 2, 1)),
             None,
         ),
+        case(
+            "PrimeUnguarded",
+            "PrimeUnguarded",
+            75,
+            None,
+            Some("computing a successor with action Next"),
+        ),
+        // the invariant x = 0's successor fails, not the deadlock of x = 1 after it, and the
+        // disjunct after the failing one never prints
+        case("LiveFirst", "LiveFirst", 12, None, None),
         case("AliasLevel", "AliasLevel", 12, None, None),
         // TLC keeps no state the CONSTRAINT rejects, and finds no behavior failing either
         // PROPERTY in what it keeps
@@ -1602,6 +1645,9 @@ fn spec_parts_action_properties_cdot_and_primes_match_tlc() {
                             .contains(m)
                     {
                         why.push(format!("message {}, TLC {m}", v["error"]["message"]));
+                    }
+                    if c.cfg == "LiveFirst" && v["prints"] != serde_json::json!([]) {
+                        why.push(format!("prints {}, TLC none", v["prints"]));
                     }
                     if c.cfg == "AliasLevel" {
                         // TLC prints each state's level, 1 to 4, through the ALIAS

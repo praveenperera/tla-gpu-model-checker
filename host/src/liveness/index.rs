@@ -34,6 +34,9 @@ impl Hasher for FpHasher {
 
 pub(super) type FpMap = HashMap<u64, u32, BuildHasherDefault<FpHasher>>;
 
+/// A set of fingerprints, hashed as they are
+pub(super) type FpSet = std::collections::HashSet<u64, BuildHasherDefault<FpHasher>>;
+
 /// Records a block of a run holds: (fingerprint, id) pairs, 64 KiB
 const BLOCK: usize = 4096;
 

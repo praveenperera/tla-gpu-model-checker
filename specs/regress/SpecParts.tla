@@ -9,4 +9,7 @@ InitOnly == Init
 LetBoxed == LET N == Next IN Init /\ [][N]_x
 FalseConjunct == Init /\ [][Next]_x /\ Sane
 VarSpec == Init /\ x
+Small == x < 2
+Flips == <>(x = 1)
+Starts == x = 0
 ====

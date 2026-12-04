@@ -13,7 +13,7 @@ use crate::stage::{
     Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level, SetX, V, bind,
     bound_before_enabled, is_fresh, lookup,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 
@@ -197,7 +197,8 @@ impl<'a> Gen<'a> {
     /// Evaluates `e` in branch `br`, or ends the branch at a TLA+ evaluation error, which TLC
     /// raises only when the branch's guards so far hold. A branch with no guard would raise it
     /// in every state, more likely a gap in the staging than in the spec, so it stays fatal,
-    /// unless a search for a witness may stop at an earlier branch first
+    /// unless a search for a witness may stop at an earlier branch first, or the error is a
+    /// primed variable read before Next assigns it
     fn ev_branch(&self, br: &mut Cx, env: &Env<'a>, e: &'a Ast) -> R<Option<V>> {
         let mark = (br.checks.len(), br.err_at.len());
         match self.ev(br, env, e) {
@@ -217,8 +218,13 @@ impl<'a> Gen<'a> {
                 .is_some_and(crate::stage::is_int_error);
         // an Init branch that raises ends there, as TLC finds the states before it first
         let in_init = br.when == crate::rt::When::Init;
-        let guarded =
-            br.witness || overflow || in_init || !(br.pre.is_empty() && br.post.is_empty());
+        // a primed variable read before Next assigns it is the spec's error wherever the read
+        // is reached, as TLC finds it on the first state it expands
+        let guarded = br.witness
+            || overflow
+            || in_init
+            || crate::stage::is_unassigned_prime(&m)
+            || !(br.pre.is_empty() && br.post.is_empty());
         if !(m.starts_with(EVAL_ERROR) && guarded) {
             return Err(m);
         }
@@ -645,8 +651,11 @@ impl<'a> Gen<'a> {
     // TLC (with tlc2.tool.impl.Tool.cdot) collects A's successors, each A followed by the
     // conjuncts after the composition, counting each as generated, then takes B from each as
     // the current state, starting again from the assignments made before the composition,
-    // and followed by those conjuncts again (Tool.java getNextStatesApplSwitch). ENABLED
-    // searches A alone and B with the conjuncts after it, and builds no successor of A
+    // and followed by those conjuncts again (Tool.java getNextStatesApplSwitch). A starts
+    // from a state in which each variable assigned before the composition holds its current
+    // value (`s0.copyWith(s1)`), and all of A is searched before any B, so A's errors come
+    // first and no B hides one. ENABLED searches A alone and B with the conjuncts after it,
+    // and builds no successor of A
     fn enumerate_cdot(&self, a: &'a Ast, b: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         if br.cdot_second || br.init {
             return Err("\\cdot inside the second action of \\cdot, or in Init".into());
@@ -659,15 +668,26 @@ impl<'a> Gen<'a> {
         let mut br = br;
         br.no_family = true;
         br.act.fixed = true;
-        let before = br.assigns.clone();
-        let mut out = Vec::new();
+        let before = std::mem::take(&mut br.assigns);
+        let mut pinned = BTreeMap::new();
+        for v in before.keys() {
+            pinned.insert(v.clone(), self.read_var(&mut br, v)?);
+        }
+        br.assigns = pinned;
+        // a value staged reading the primed variables read the assignments before the
+        // composition, which A does not see
+        br.memo.retain(|_, m| !m.used_prime());
+        let levels = br.step_levels;
+        br.step_levels = levels.first();
+        let mut firsts = Vec::new();
+        let mut mids = Vec::new();
         for ab in self.isolated(|| self.enumerate(a, env, br))? {
             // TLC's count for a composition inside A differs from one per branch
             if ab.ghost {
                 return Err("\\cdot inside the first action of \\cdot".into());
             }
             if ab.failed.is_some() || ab.dead {
-                out.push(ab);
+                firsts.push(ab);
                 continue;
             }
             let ts = if walk_rest {
@@ -679,25 +699,38 @@ impl<'a> Gen<'a> {
                 if t.failed.is_some() || t.dead {
                     let mut t = t;
                     t.rest_done = walk_rest;
-                    out.push(t);
+                    firsts.push(t);
                     continue;
                 }
-                if !t.witness {
+                if t.witness {
+                    // the errors A raised on the way to t, which the search meets before any
+                    // B, wherever no branch before the composition witnessed the action
+                    if !t.err_at.is_empty() || t.checks.iter().any(|(_, k)| *k == Kind::Overflow) {
+                        let mut carrier = t.clone();
+                        carrier.dead = true;
+                        firsts.push(carrier);
+                    }
+                } else {
                     let mut ghost = t.clone();
                     ghost.ghost = true;
                     ghost.rest_done = walk_rest;
                     ghost.label.push("(first of \\cdot)".into());
-                    out.push(ghost);
+                    firsts.push(ghost);
                 }
-                let mut b0 = t;
-                let mid = std::mem::replace(&mut b0.assigns, before.clone());
-                b0.over = Some(Rc::new(mid));
-                b0.cdot_second = true;
-                b0.src = None;
-                b0.memo.clear();
-                b0.used_prime = false;
-                out.extend(self.enumerate(b, env, b0)?);
+                mids.push(t);
             }
+        }
+        let mut out = firsts;
+        for t in mids {
+            let mut b0 = t;
+            let mid = std::mem::replace(&mut b0.assigns, before.clone());
+            b0.over = Some(Rc::new(mid));
+            b0.cdot_second = true;
+            b0.step_levels = levels.second();
+            b0.src = None;
+            b0.memo.clear();
+            b0.used_prime = false;
+            out.extend(self.enumerate(b, env, b0)?);
         }
         Ok(out)
     }

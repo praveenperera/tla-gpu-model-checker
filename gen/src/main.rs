@@ -2855,9 +2855,24 @@ fn compile_staged(
         fair_src,
         ..Default::default()
     };
+    // whether a check TLC runs on steps or behaviors, which a SPECIFICATION without
+    // [][Next]_v cannot give, was named: an INVARIANT that is not TRUE at startup, or a
+    // PROPERTY beyond initial predicates
+    let mut on_steps = cfg.invariants.iter().any(|n| {
+        constant_check(&g, &levels, &root_constants, n)
+            .is_none_or(|b| !matches!(startup_value(&g, b), Startup::Value(CV::Bool(true))))
+    });
     for n in &cfg.properties {
         let d = g.cfg_def(n).ok_or_else(|| undefined("PROPERTY", n))?;
         let mut ps = Vec::new();
+        if no_next && !on_steps && d.params.is_empty() {
+            let mut probe = liveness::Live::default();
+            // an error reading the property is raised by the loop below, as before
+            on_steps = probe.property(&g, n, &d.body, &None).is_ok()
+                && !(probe.invs.is_empty()
+                    && probe.actions.is_empty()
+                    && probe.temporal.is_empty());
+        }
         if d.params.is_empty() && g.boxed_state_preds(&d.body, &mut ps) {
             notes.push(format!(
                 "PROPERTY {n} is []P with P a state predicate, checked as an invariant"
@@ -2889,6 +2904,13 @@ fn compile_staged(
                 eyre!("{m} (--skip-liveness checks safety only)")
             })?;
         }
+    }
+    // TLC's TLC_CONFIG_MISSING_NEXT, raised after reading every check and before computing
+    // a state (SpecProcessor.processSpec)
+    if no_next && on_steps {
+        return Err(config_error(
+            "The configuration file did not specify the next state predicate.",
+        ));
     }
     for (n, p, env) in std::mem::take(&mut live.invs) {
         notes.push(format!(
