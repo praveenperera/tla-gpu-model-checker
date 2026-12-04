@@ -1,1 +1,218 @@
-//! Placeholder, filled in by its fix
+//! Runtime `k :> v` and `f @@ g`: a key that may be one of values of several kinds is placed
+//! without comparing it with the others, `@@` raises TLC's error where it compares two keys
+//! TLC cannot compare and nowhere else, a function with no key leaves the other operand as it
+//! is held, and a key in neither operand's domain converts no value
+
+use std::path::Path;
+
+use serde_json::{Value, json};
+
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// The exit code and report of checking `tla` (module `name`) with `cfg` on `backend`
+fn check(dir: &Path, name: &str, tla: &str, cfg: &str, backend: &str) -> (Option<i32>, Value) {
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ]);
+    (out.status.code(), json(&out))
+}
+
+/// The variables of each state of the report's trace
+fn trace(v: &Value) -> Vec<Value> {
+    v["trace"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a trace: {v}"))
+        .iter()
+        .map(|s| s["vars"].clone())
+        .collect()
+}
+
+const MIXED: &str = r"---- MODULE MixedKey ----
+EXTENDS Integers, TLC
+VARIABLE b
+Init == b \in BOOLEAN
+Next == b' \in BOOLEAN
+K == IF b THEN TRUE ELSE 1
+Inv == /\ (K :> 4)[K] = 4
+       /\ DOMAIN (K :> 4) = {K}
+       /\ ~b => ((K :> 4) @@ (1 :> 5))[1] = 4
+====
+";
+
+/// TLC: 2 distinct states, 6 generated, depth 1, no error
+#[test]
+fn a_key_of_mixed_kinds_raises_no_comparison_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let (code, v) = check(
+            dir.path(),
+            "MixedKey",
+            MIXED,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            b,
+        );
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["result"], "ok", "{b}: {v}");
+        assert_eq!(counts(&v), (2, 6, 1), "{b}: {v}");
+    }
+}
+
+/// TLC builds `f @@ g` by comparing each key of g with f's keys, so a Boolean key meeting
+/// an integer one stops it (exit 75) on the first state that builds it, whether or not the
+/// result is applied, while a merge it never evaluates raises nothing
+#[test]
+fn merging_keys_tlc_cannot_compare_is_its_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |name: &str, var: &str, init: &str, next: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE {var}\nInit == {init}\nNext == {next}\nK == IF b THEN TRUE ELSE 1\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let flip = |name, inv| spec(name, "b", "b = FALSE", "b' = ~b", inv);
+    let both = |name, inv| spec(name, "b", r"b \in BOOLEAN", r"b' \in BOOLEAN", inv);
+    for b in BACKENDS {
+        // constant keys: TLC's error computing the initial states
+        let tla = flip("ClashConst", "((TRUE :> 1) @@ (7 :> 2))[7] = 2");
+        let (code, v) = check(dir.path(), "ClashConst", &tla, cfg, b);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["result"], "error", "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "{b}: {v}");
+
+        // a runtime Boolean key: every state builds the clash, the first one stops
+        let tla = flip("ClashRuntime", "((b :> 1) @@ (7 :> 2))[7] = 2");
+        let (code, v) = check(dir.path(), "ClashRuntime", &tla, cfg, b);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{b}: {v}");
+        assert_eq!(trace(&v), [json!({"b": false})], "{b}: {v}");
+
+        // a key that is TRUE or 1: only the state where it is TRUE meets 1
+        let tla = both("ClashMixed", r"((K :> 4) @@ (1 :> 5))[1] \in {4, 5}");
+        let (code, v) = check(dir.path(), "ClashMixed", &tla, cfg, b);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{b}: {v}");
+        assert_eq!(trace(&v), [json!({"b": true})], "{b}: {v}");
+
+        // a LET TLC never evaluates builds nothing
+        let tla = flip(
+            "ClashUnused",
+            r"LET h == (TRUE :> 1) @@ (7 :> 2) IN b \/ ~b",
+        );
+        let (code, v) = check(dir.path(), "ClashUnused", &tla, cfg, b);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "{b}: {v}");
+    }
+}
+
+const EMPTY: &str = r"---- MODULE EmptyMerge ----
+EXTENDS Integers, Sequences, TLC
+VARIABLE s
+Init == s = <<>>
+Next == s' = IF Len(s) < 3 THEN Append(<<>> @@ s, Len(s)) ELSE <<>>
+Inv == /\ Len(<<>> @@ s) = Len(s)
+       /\ Len(s @@ <<>>) = Len(s)
+       /\ (Len(s) > 0 => Head(s @@ <<>>) = 0 /\ Head(<<>> @@ s) = 0)
+       /\ Append(s @@ <<>>, 9) = Append(s, 9)
+       /\ (<<>> @@ s) = s
+Short == Len(<<>> @@ s) < 3
+====
+";
+
+/// TLC: 4 distinct states, 5 generated, depth 4; with Short, its violation at
+/// `<<0, 1, 2>>` (exit 12)
+#[test]
+fn merging_with_an_empty_function_keeps_a_sequence() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let (code, v) = check(
+            dir.path(),
+            "EmptyMerge",
+            EMPTY,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            b,
+        );
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["result"], "ok", "{b}: {v}");
+        assert_eq!(counts(&v), (4, 5, 4), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv Short\n";
+        let (code, v) = check(dir.path(), "EmptyMerge", EMPTY, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Short", "{b}: {v}");
+        let want = [json!([]), json!([0]), json!([0, 1]), json!([0, 1, 2])];
+        let got: Vec<Value> = trace(&v).iter().map(|s| s["s"].clone()).collect();
+        assert_eq!(got, want, "{b}: {v}");
+    }
+}
+
+const ABSENT: &str = r"---- MODULE AbsentKey ----
+EXTENDS Naturals, Sequences, TLC
+VARIABLES k, q
+TypeOK == q \in Seq({1}) /\ Len(q) <= 1
+Init == k \in 0..1 /\ q = <<>>
+Next == k' \in 0..1 /\ q' = IF Len(q) < 1 THEN Append(q, 1) ELSE <<>>
+Inv == /\ TypeOK
+       /\ ((k :> q) @@ (k :> [a |-> 0]))[k] = q
+       /\ ((k :> q) @@ ((IF k = 0 THEN 0 ELSE 1) :> [a |-> 0]))[k] = q
+====
+";
+
+/// The record a key of g maps to fits no sequence, so converting it where the key is in
+/// neither domain would stop the run as an overflow; TLC: 4 distinct states, 10
+/// generated, depth 2, no error
+#[test]
+fn a_key_in_neither_domain_converts_no_value() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let (code, v) = check(
+            dir.path(),
+            "AbsentKey",
+            ABSENT,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+            b,
+        );
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["result"], "ok", "{b}: {v}");
+        assert_eq!(counts(&v), (4, 10, 2), "{b}: {v}");
+    }
+}
+
+const COMBINE: &str = r"---- MODULE MapCombine ----
+EXTENDS Naturals, Sequences, TLC
+CONSTANT P
+VARIABLES s, m, k
+Init == s = <<>> /\ m = <<>> /\ k \in P
+Next ==
+  \/ /\ Len(s) < 2
+     /\ s' = Append(s, 1)
+     /\ m' = (k :> 2) @@ m
+     /\ k' \in P
+  \/ /\ s' = <<>>
+     /\ m' = <<>> @@ (s @@ (k :> 3))
+     /\ k' \in P
+Inv == (<<>> @@ m) = m /\ (m @@ <<>>) = m
+====
+";
+
+/// Maps grown by runtime keys, merged with sequences and the empty function; TLC: 68
+/// distinct states, 214 generated, depth 6
+#[test]
+fn runtime_merges_reach_tlcs_states() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "CONSTANT P = {p1, p2}\nINIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "MapCombine", COMBINE, cfg, b);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["result"], "ok", "{b}: {v}");
+        assert_eq!(counts(&v), (68, 214, 6), "{b}: {v}");
+    }
+}

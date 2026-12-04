@@ -21,6 +21,13 @@ pub type MapParts = (DomWords, Vec<V>);
 /// A sequence's length and its elements, each with whether it lies within that length
 type SeqItems = (V, Vec<(V, V)>);
 
+/// A runtime key as its index among the sorted values it may take
+struct IndexedKey {
+    keys: Rc<Univ>,
+    /// The index, as a `u64` temp
+    idx: String,
+}
+
 /// What a value whose key is never in the domain holds; operations never read it
 fn absent() -> V {
     V::C(CV::Bool(false))
@@ -29,6 +36,12 @@ fn absent() -> V {
 /// The may-mask bit of key index `i`
 fn may(dom: &[(String, u64)], i: usize) -> bool {
     dom[i / 64].1 >> (i % 64) & 1 == 1
+}
+
+/// The value of a domain word whose code is a constant, as `const_words` writes it
+fn const_word(code: &str) -> Option<u64> {
+    let hex = code.strip_prefix("0x")?.strip_suffix("u64")?;
+    u64::from_str_radix(hex, 16).ok()
 }
 
 /// The words of a constant domain over `keys`
@@ -973,11 +986,7 @@ impl<'a> Gen<'a> {
         if m >> (i % 64) & 1 == 0 {
             return V::C(CV::Bool(false));
         }
-        if let Some(w) = code
-            .strip_suffix("u64")
-            .and_then(|h| u64::from_str_radix(h.trim_start_matches("0x"), 16).ok())
-            .filter(|_| code.starts_with("0x"))
-        {
+        if let Some(w) = const_word(code) {
             return V::C(CV::Bool(w >> (i % 64) & 1 == 1));
         }
         self.bit(cx, code, (i % 64) as u32)
@@ -1312,19 +1321,85 @@ impl<'a> Gen<'a> {
     /// `k :> v` for a runtime key: a map over every key `k` may be, holding `v` at the one
     /// it is. None when what `k` may be is unknown or too many to list
     pub(super) fn map_single(&self, cx: &mut Cx, k: &V, v: V) -> R<Option<V>> {
-        let Some(ps) = possible(self, k) else {
-            return Ok(None);
+        let (keys, dom) = match self.indexed_key(cx, k) {
+            // a key that is an index into its sorted values sets its one bit directly, with
+            // no comparison against the values of other kinds it might have been
+            Some(IndexedKey { keys, idx }) => {
+                let dom = self.dom_one_hot(cx, &idx, keys.len());
+                (keys, dom)
+            }
+            None => {
+                let Some(ps) = possible(self, k) else {
+                    return Ok(None);
+                };
+                let keys = union(ps, vec![]);
+                let dom = self.to_mask(cx, &V::Elems(vec![k.clone()]), &keys)?;
+                (keys, dom)
+            }
         };
-        let keys = union(ps, vec![]);
-        let dom = self.to_mask(cx, &V::Elems(vec![k.clone()]), &keys)?;
         let vals = vec![v; keys.len()];
         Ok(Some(V::Map { keys, dom, vals }))
+    }
+
+    /// A runtime key held as its index among the sorted values it may take: an enum's
+    /// member, a Boolean or an integer of a small known range
+    fn indexed_key(&self, cx: &mut Cx, k: &V) -> Option<IndexedKey> {
+        let (list, idx) = match k {
+            V::E(u, c) => (u.list.clone(), format!("({c}) as u64")),
+            V::B(c) => (
+                vec![CV::Bool(false), CV::Bool(true)],
+                format!("({c}) as u64"),
+            ),
+            V::I(c) => {
+                let (lo, hi) = self.irange(k)?;
+                if hi.checked_sub(lo)? >= super::MAX_POSSIBLE as i64 {
+                    return None;
+                }
+                (
+                    (lo..=hi).map(CV::Int).collect(),
+                    format!("(({c}) - ({lo}i64)) as u64"),
+                )
+            }
+            _ => return None,
+        };
+        let keys = Rc::new(Univ::new(list));
+        (keys.len() > 0).then(|| IndexedKey {
+            idx: self.t(cx, "u64", idx),
+            keys,
+        })
+    }
+
+    /// The domain words over `len` keys holding the one key at index `idx`
+    fn dom_one_hot(&self, cx: &mut Cx, idx: &str, len: usize) -> DomWords {
+        let nw = len.div_ceil(64);
+        (0..nw)
+            .map(|w| {
+                let m = mask((len - 64 * w).min(64) as u32);
+                let code = if nw == 1 {
+                    format!("1u64 << {idx}")
+                } else {
+                    format!("if ({idx} >> 6) == {w} {{ 1u64 << ({idx} & 63) }} else {{ 0u64 }}")
+                };
+                (self.t(cx, "u64", code), m)
+            })
+            .collect()
     }
 
     /// `f @@ g` for function-like values, one of them held at runtime: the union of their
     /// domains, holding f's value where f has the key and g's elsewhere. None when either is
     /// no function
     pub(super) fn map_merge(&self, cx: &mut Cx, f: &V, g: &V) -> R<Option<V>> {
+        let (Some(kf), Some(kg)) = (self.keys_of(f), self.keys_of(g)) else {
+            return Ok(None);
+        };
+        // a function with no key adds none, so the other is the result as it is held, and
+        // `<<>> @@ s` stays a sequence that Len, Head and Append take
+        if kf.is_empty() {
+            return Ok(Some(g.clone()));
+        }
+        if kg.is_empty() {
+            return Ok(Some(f.clone()));
+        }
         let Some(keys) = self.map_keys(f, g) else {
             return Ok(None);
         };
@@ -1333,28 +1408,119 @@ impl<'a> Gen<'a> {
         else {
             return Ok(None);
         };
+        self.merge_clash(cx, &keys, &df, &dg)?;
         let mut dom = Vec::new();
         for ((p, m), (q, n)) in df.iter().zip(&dg) {
             dom.push(match (p.as_str(), q.as_str()) {
                 _ if m | n == 0 => ("0x0u64".to_string(), 0),
                 (_, "0x0u64") => (p.clone(), *m),
                 ("0x0u64", _) => (q.clone(), *n),
+                _ if p == q => (p.clone(), m | n),
                 _ => (self.t(cx, "u64", format!("{p} | {q}")), m | n),
             });
         }
         let mut vals = Vec::new();
         for (i, (x, y)) in vf.into_iter().zip(vg).enumerate() {
             vals.push(match (may(&df, i), may(&dg, i)) {
-                (true, true) => {
-                    let has = self.dom_bit(cx, &df, i);
-                    self.select(cx, &has, x, y)?
-                }
+                // one word for both: g holds the key exactly where f does, so f's value is
+                // the one taken
+                (true, true) if df[i / 64].0 == dg[i / 64].0 => x,
+                (true, true) => match self.dom_bit(cx, &df, i) {
+                    // converting g's value is reached only where the key is in the result,
+                    // which it lacks where neither holds it
+                    has @ V::B(_) => match self.dom_bit(cx, &dom, i) {
+                        V::B(inside) => {
+                            Self::under(cx, &inside, true, |cx| self.select(cx, &has, x, y))?
+                        }
+                        _ => self.select(cx, &has, x, y)?,
+                    },
+                    has => self.select(cx, &has, x, y)?,
+                },
                 (true, false) => x,
                 (false, true) => y,
                 (false, false) => absent(),
             });
         }
         Ok(Some(V::Map { keys, dom, vals }))
+    }
+
+    /// `f @@ g` for two functions of constant domains, which TLC builds key by key as
+    /// `merge_clash` says; its error is raised here, as the result holds no runtime domain
+    pub(super) fn graph_merge_clash(&self, cx: &mut Cx, f: &[CV], g: &[CV]) -> R<()> {
+        // listed as they are, where `union` may hold many sets of keys as a SUBSET
+        let keys = Univ::new([f, g].concat());
+        let ix = |ks: &[CV]| ks.iter().map(|k| keys.idx[k]).collect::<Vec<_>>();
+        let (df, dg) = (const_words(&keys, ix(f)), const_words(&keys, ix(g)));
+        self.merge_clash(cx, &keys, &df, &dg)
+    }
+
+    /// TLC's error building `f @@ g`, whose domains are bitsets `df` and `dg` over `keys`: it
+    /// compares each key of g with f's keys in turn until one is equal, so a key of g meets
+    /// every key of f where f lacks it, and a pair TLC cannot compare stops it. A key of f's
+    /// domain holds no key of a class clashing with another of its keys, as building it
+    /// would have compared them, so a key of g clashing in class with one of f's is never in
+    /// f's domain. Two functions or sets of one class that clash within meet where f lacks
+    /// g's key; where f holds it too, TLC's order of f's keys decides whether they meet,
+    /// which the run does not know, so it stops. Keys whose classes never clash raise nothing
+    fn merge_clash(
+        &self,
+        cx: &mut Cx,
+        keys: &Univ,
+        df: &[(String, u64)],
+        dg: &[(String, u64)],
+    ) -> R<()> {
+        let no = || V::C(CV::Bool(false));
+        let held = |ws: &[(String, u64)], ix: &[usize]| -> Vec<usize> {
+            ix.iter().copied().filter(|&i| may(ws, i)).collect()
+        };
+        let by = key_classes(keys);
+        let (mut sure, mut unsure) = (no(), no());
+        for (x, xi) in &by {
+            let xf = held(df, xi);
+            if xf.is_empty() {
+                continue;
+            }
+            for (y, yi) in &by {
+                let yg = held(dg, yi);
+                if yg.is_empty() {
+                    continue;
+                }
+                if clashes(*x, *y) {
+                    let pf = self.any_bit(cx, df, &xf);
+                    let pg = self.any_bit(cx, dg, &yg);
+                    let both = self.and(cx, pf, pg)?;
+                    sure = self.or(cx, sure, both)?;
+                } else if x == y && matches!(x, Class::Fun | Class::Set) {
+                    for (i, js) in clash_pairs(keys, &xf, &yg, Cmp::Eq)? {
+                        for j in js {
+                            let pf = self.dom_bit(cx, df, i);
+                            let pg = self.dom_bit(cx, dg, j);
+                            let pair = self.and(cx, pf, pg)?;
+                            let also = self.dom_bit(cx, df, j);
+                            let met = self.and(cx, pair.clone(), also.clone())?;
+                            unsure = self.or(cx, unsure, met)?;
+                            let lacks = self.not(cx, also)?;
+                            let met = self.and(cx, pair, lacks)?;
+                            sure = self.or(cx, sure, met)?;
+                        }
+                    }
+                }
+            }
+        }
+        self.raise_sure(cx, (sure, unsure))
+    }
+
+    /// Whether a bitset holds any of the members at indices `ix`, decided when generating
+    /// where each of their words is a constant
+    fn any_bit(&self, cx: &mut Cx, ws: &[(String, u64)], ix: &[usize]) -> V {
+        let mut acc = false;
+        for &i in ix {
+            match const_word(&ws[i / 64].0) {
+                Some(w) => acc |= w >> (i % 64) & 1 == 1,
+                None => return self.holds_any(cx, ws, ix),
+            }
+        }
+        V::C(CV::Bool(acc))
     }
 
     /// IF c THEN a ELSE b for function-like values, one of them a map

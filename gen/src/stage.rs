@@ -12940,6 +12940,8 @@ impl<'a> Gen<'a> {
                         .map_merge(cx, &x, &y)?
                         .ok_or_else(|| "@@ of non-functions".into());
                 };
+                let keys = |kv: &[(CV, V)]| kv.iter().map(|(k, _)| k.clone()).collect::<Vec<_>>();
+                self.graph_merge_clash(cx, &keys(&g), &keys(&h))?;
                 let mut kv = g;
                 for (k, v) in h {
                     if !kv.iter().any(|(d, _)| *d == k) {
