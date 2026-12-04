@@ -376,14 +376,17 @@ fn run_into(
     }
     // a CUDA check reran the CPU runner for the trace, and keeps the GPU search's log
     let settled = cuda_found.map(|f| f.settle(&parsed)).transpose()?;
-    report.trace = parsed.trace;
-    report.lasso_trace = parsed.lasso_trace;
-    report.trace_text = parsed.trace_text;
-    if let Some((verdict, notes)) = settled {
-        for n in notes {
+    // a rerun that kept another state for a view traced another failure, if any
+    if settled.as_ref().is_none_or(|s| s.traced) {
+        report.trace = parsed.trace;
+        report.lasso_trace = parsed.lasso_trace;
+        report.trace_text = parsed.trace_text;
+    }
+    if let Some(s) = settled {
+        for n in s.notes {
             note_to(report, opts, n);
         }
-        return Ok(verdict);
+        return Ok(s.verdict);
     }
     report.timings.run_s = output.seconds;
     if let Some(stats) = parsed.verdict.stats() {
@@ -1271,7 +1274,7 @@ fn backend_choice(opts: &CheckOptions, report: &mut Draft) -> Result<BackendChoi
     if opts.compact.is_some() {
         return usage(
             "--continue keeps the visited set in the fingerprint table, not the compact set",
-            "drop --compact and size the table with --slots",
+            "drop --compact; the table grows and spills to disk as it needs",
         );
     }
     Ok(BackendChoice::Cpu)
@@ -1283,7 +1286,7 @@ fn continued(report: &mut Draft, opts: &CheckOptions, verdict: &mut Verdict) {
     match verdict {
         Verdict::Stopped(s) if s.kind == StopKind::Capacity => {
             s.hint = Some(
-                "raise --slots; --continue keeps every state in the fingerprint table".to_string(),
+                "raise --slots, or drop it so the fingerprint table grows and spills to disk as it needs".to_string(),
             );
         }
         Verdict::Violations { found, .. }
@@ -1518,6 +1521,7 @@ mod tests {
             },
             level: Vec::new(),
             replay: Some(0),
+            view: false,
         };
         let mut report = Draft::new(None);
         let v =

@@ -506,6 +506,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         "SpillFullPruned.cfg",
         &[],
     ),
+    m(
+        "view_init_error",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInit.cfg",
+        &[],
+    ),
+    m(
+        "view_init_inv",
+        "regress",
+        "ViewEvalError.tla",
+        "ViewEvalErrorInitInv.cfg",
+        &[],
+    ),
 ];
 
 /// Builds tla-gpu-gen from `root/gen` into `target` and returns the binary

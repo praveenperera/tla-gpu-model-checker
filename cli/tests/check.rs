@@ -221,6 +221,29 @@ fn a_view_run_stops_at_the_budget_rather_than_spill() {
 }
 
 #[test]
+fn a_full_table_checks_a_register_writers_successor_as_next_generates_it() {
+    // Init's state and successors 1 to 15 fill 16 slots, so x = 16 finds no room, and x = 17
+    // sets the register Inv reads on x = 16: TLC finds Inv false there, as a checked run must,
+    // plain, continued or checkpointed
+    let spec = "cli/tests/specs/RegisterRoom.tla";
+    let dir = target().join("register-room");
+    let _ = std::fs::remove_dir_all(&dir);
+    let ck = dir.join("ck");
+    let ck = ck.to_str().expect("utf-8");
+    for mode in [&[][..], &["--continue"], &["--checkpoint", ck]] {
+        let mut args = vec!["--threads", "1", "--auto-start", "16"];
+        args.extend_from_slice(mode);
+        let out = runner_bfs_output(spec, &args);
+        let all = format!("{}{}", stdout(&out), String::from_utf8_lossy(&out.stderr));
+        assert!(!out.status.success(), "{mode:?}: {all}");
+        assert!(
+            all.contains("invariant violated: Inv") || all.contains("\"Inv\""),
+            "{mode:?}: {all}"
+        );
+    }
+}
+
+#[test]
 fn symmetry_keeps_inits_first_state_of_an_orbit_on_any_thread_count() {
     // Init lists x = a first in each orbit, and only x = b has a second successor
     let spec = "cli/tests/specs/SymInitWide.tla";
@@ -919,6 +942,166 @@ fn unsupported_construct_exits_1_with_the_generators_reason() {
 
 /// TLC keeps the first state found with each view: x = 1 repeats x = 3's parity, so the
 /// countdown stops there with TLC's counts and never deadlocks
+/// The backends that check a VIEW on this machine: each CPU backend, single-threaded so the
+/// state kept for each view is the first in Next's order, and Metal where it is built
+fn view_backends() -> Vec<(&'static str, Vec<&'static str>)> {
+    let mut b: Vec<(&str, Vec<&str>)> = ["jit", "rustc"]
+        .into_iter()
+        .map(|c| (c, vec!["--cpu", "--cpu-backend", c, "--threads", "1"]))
+        .collect();
+    if cfg!(all(target_os = "macos", feature = "metal")) {
+        b.push(("metal", vec!["--gpu"]));
+    }
+    b
+}
+
+/// Every successor of x = 0 shares one view and all but x = 1 violate Inv
+/// (cli/tests/specs/ViewShared.tla): TLC with one worker keeps x = 1 and passes with 2
+/// distinct states of 17 generated, as the CPU does in Next's order. The GPU's racing
+/// inserts may keep another, which fails Inv in a real behavior: that violation is kept,
+/// whether or not the trace search, in Next's order, reaches it, and is never an error
+#[test]
+fn a_view_shared_by_a_violating_state_passes_as_tlc_or_keeps_the_violation() {
+    let tla = "cli/tests/specs/ViewShared.tla";
+    let cfg = "cli/tests/specs/ViewShared.cfg";
+    for (backend, flags) in view_backends() {
+        let runs = if backend == "metal" { 8 } else { 1 };
+        for _ in 0..runs {
+            let out = run(&[&["check", tla, cfg, "--json"][..], &flags].concat());
+            let v = json(&out);
+            match out.status.code() {
+                Some(0) => assert_eq!(counts(&v), (2, 17, 2), "{backend}: {v}"),
+                Some(12) if backend == "metal" => {
+                    assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+                    match v["trace"].as_array() {
+                        Some(t) => {
+                            let x = t.last().expect("a step")["vars"]["x"].as_u64();
+                            assert!(x.is_some_and(|x| x > 1), "{backend}: {v}");
+                        }
+                        None => assert!(
+                            v["notes"].as_array().expect("notes").iter().any(|n| n
+                                .as_str()
+                                .is_some_and(
+                                    |n| n.contains("kept another state for one of the cfg's views")
+                                )),
+                            "{backend}: {v}"
+                        ),
+                    }
+                }
+                code => panic!("{backend}: exit {code:?}: {v}"),
+            }
+        }
+    }
+}
+
+/// The cfg's VIEW checks to TLC's verdict, counts and trace on every backend: TLC's counts
+/// from specs/regress/manifest.json, and ViewViolation's trace from
+/// results/tlc/regress/view_violation-w1.log, which dedupes by the view (hist differs)
+#[test]
+fn view_specs_match_tlc_on_every_backend() {
+    let ok = [
+        ("ViewHistory", (4, 7, 4)),
+        ("ViewTuple", (12, 25, 7)),
+        ("ViewRecord", (27, 106, 7)),
+        ("ViewInitCollapse", (4, 12, 2)),
+    ];
+    for (backend, flags) in view_backends() {
+        for (name, tlc) in ok {
+            let tla = format!("specs/regress/{name}.tla");
+            let cfg = format!("specs/regress/{name}.cfg");
+            let out = run(&[&["check", &tla, &cfg, "--json"][..], &flags].concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{backend} {name}: {v}");
+            assert_eq!(counts(&v), tlc, "{backend} {name}: {v}");
+        }
+
+        let out = run(&[
+            &[
+                "check",
+                "specs/regress/ViewViolation.tla",
+                "specs/regress/ViewViolation.cfg",
+                "--json",
+            ][..],
+            &flags,
+        ]
+        .concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        let steps: Vec<(String, String, String, String)> = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{backend}: a trace in {v}"))
+            .iter()
+            .map(|s| {
+                let t = &s["tla"];
+                let f = |k: &str| t[k].as_str().expect("a TLA+ value").to_string();
+                (
+                    s["action"].as_str().expect("an action").to_string(),
+                    f("x"),
+                    f("y"),
+                    f("hist"),
+                )
+            })
+            .collect();
+        let want = [
+            ("Initial predicate", "0", "0", "<<>>"),
+            ("IncX", "1", "0", "<<\"x\">>"),
+            ("IncX", "2", "0", "<<\"x\", \"x\">>"),
+            ("IncY", "2", "1", "<<\"x\", \"x\", \"y\">>"),
+        ]
+        .map(|(a, x, y, h)| (a.into(), x.into(), y.into(), h.into()));
+        assert_eq!(steps, want, "{backend}: {v}");
+
+        // an error evaluating the view stops where TLC does: after Init, or on a successor;
+        // an invariant an initial state before the failing view violates comes first
+        for (cfg, code, kind) in [
+            ("ViewEvalErrorInit", 75, Some("view_evaluation")),
+            ("ViewEvalErrorNat", 75, Some("view_evaluation")),
+            ("ViewEvalError", 75, Some("encoding_overflow")),
+            ("ViewEvalErrorInitInv", 12, None),
+        ] {
+            let cfg_path = format!("specs/regress/{cfg}.cfg");
+            let out = run(&[
+                &[
+                    "check",
+                    "specs/regress/ViewEvalError.tla",
+                    &cfg_path,
+                    "--json",
+                ][..],
+                &flags,
+            ]
+            .concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(code), "{backend} {cfg}: {v}");
+            if let Some(kind) = kind {
+                assert_eq!(v["error"]["kind"], kind, "{backend} {cfg}: {v}");
+            }
+            // a successor's failing view names its action and the trace to the state it
+            // builds from, x = 3, on the GPU as on the CPU
+            if cfg == "ViewEvalError" {
+                assert_eq!(v["error"]["action"], "Next", "{backend}: {v}");
+                let xs: Vec<&str> = v["trace"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("{backend}: a trace in {v}"))
+                    .iter()
+                    .map(|s| s["tla"]["x"].as_str().expect("a TLA+ value"))
+                    .collect();
+                assert_eq!(xs, ["0", "1", "2", "3"], "{backend}: {v}");
+            }
+        }
+
+        // Init's 41 states with a view stop the run before Next, which would break Inv
+        let out = run(&[
+            &["check", "cli/tests/specs/ViewInitGrow.tla", "--json"][..],
+            &flags,
+        ]
+        .concat());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+        assert_eq!(v["error"]["kind"], "view_evaluation", "{backend}: {v}");
+    }
+}
+
 #[test]
 fn view_collapses_states_with_one_view() {
     let out = run(&[
@@ -940,31 +1123,9 @@ fn view_collapses_states_with_one_view() {
             &serde_json::json!(2)
         )
     );
-    // the CPU lowering leaves the VIEW to the rustc runner, and says so
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
+    // every CPU backend checks the VIEW, the default JIT included
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
     assert!(v["notes"].to_string().contains("VIEW"), "{v}");
-    let backend = "jit";
-    let out = run(&[
-        "check",
-        "cli/tests/specs/Countdown.tla",
-        "cli/tests/specs/CountdownView.cfg",
-        "--cpu",
-        "--json",
-        "--cpu-backend",
-        backend,
-    ]);
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{backend}: {v}");
-    assert!(
-        v["error"]["message"].to_string().contains("VIEW"),
-        "{backend}: {v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .to_string()
-            .contains("--cpu-backend rustc"),
-        "{backend}: {v}"
-    );
 
     // a compact run checks invariants before it drops views it has seen, so it is refused
     let out = run(&[
@@ -2266,6 +2427,34 @@ mod metal {
         assert_eq!(counts(&v), PAXOS_COMMIT_COUNTS);
         // no runner was built or cached
         assert!(v["cache"].is_null(), "{v}");
+    }
+
+    #[test]
+    fn metal_refuses_the_modes_a_view_breaks() {
+        // the compact set checks invariants before it drops views it holds, and the generated
+        // Init keeps one state per view, so neither runs, on Metal as on the CPU
+        for (mode, why) in [
+            (&["--compact", "4096"][..], "--compact under the cfg's VIEW"),
+            (&["--simulate"][..], "--simulate under the cfg's VIEW"),
+        ] {
+            let out = run(&[
+                &[
+                    "check",
+                    "cli/tests/specs/Countdown.tla",
+                    "cli/tests/specs/CountdownView.cfg",
+                    "--gpu",
+                    "--json",
+                ][..],
+                mode,
+            ]
+            .concat());
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{mode:?}: {v}");
+            assert!(
+                v["error"]["message"].to_string().contains(why),
+                "{mode:?}: {v}"
+            );
+        }
     }
 
     #[test]
@@ -6872,7 +7061,7 @@ fn killing_warpspec_kills_its_runner() {
     }
 }
 
-/// A check of a model whose state, at `--int-bits 32`, is wider than the 64 words the model
+/// A check of a model whose state, at `--int-bits 32`, is wider than the 512 words the model
 /// ABI's drivers take, so only the rustc runner runs it
 const WIDTH: [&str; 7] = [
     "check",
@@ -7476,7 +7665,7 @@ fn checks_run_without_cargo_on_path() {
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(msg.contains("cargo is not on PATH"), "{v}");
     assert!(
-        msg.contains("past the 64"),
+        msg.contains("past the 512"),
         "says why rustc was needed: {v}"
     );
     assert!(
@@ -7862,7 +8051,69 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
     );
 }
 
-/// A model wider than the 64 words the model ABI's drivers take goes to the rustc runner
+/// Models of 70 words, past the 64 the model ABI's drivers and the GPU lowerings once took,
+/// and of 512, the most they take, whose last word decides the violation, check on every CPU
+/// backend and on Metal to TLC's verdict, counts and trace: the violation with its trace, and
+/// the pass
+#[test]
+fn a_model_past_64_words_runs_on_every_backend_as_tlc() {
+    // TLC: Inv violated with x[1] = 2 and x[last] = 1; and with no invariant 13 generated, 9
+    // distinct, depth 5
+    let cases = [
+        ("WideTrace", "WideTrace", "violation", 12, None, 139),
+        ("WideTrace", "WideTraceOk", "ok", 0, Some((9, 13, 5)), 139),
+        ("WideMax", "WideMax", "violation", 12, None, 1023),
+        ("WideMax", "WideMaxOk", "ok", 0, Some((9, 13, 5)), 1023),
+    ];
+    for (spec, cfg, result, code, want, last) in cases {
+        let spec = format!("cli/tests/specs/{spec}.tla");
+        let spec = spec.as_str();
+        let cfg = format!("cli/tests/specs/{cfg}.cfg");
+        let mut seen: Vec<(&str, Value)> = Vec::new();
+        let mut backends: Vec<(&str, Vec<&str>)> = ["jit", "rustc"]
+            .into_iter()
+            .map(|b| (b, vec!["--cpu", "--cpu-backend", b, "--threads", "2"]))
+            .collect();
+        if cfg!(all(target_os = "macos", feature = "metal")) {
+            backends.insert(0, ("metal", vec!["--gpu"]));
+        }
+        for (backend, flags) in backends {
+            let out = run(&[
+                &["check", spec, &cfg, "--int-bits", "32", "--json"][..],
+                &flags,
+            ]
+            .concat());
+            let v = json(&out);
+            if backend == "metal" {
+                assert_eq!(v["backend"], "metal", "{cfg}: {v}");
+            } else {
+                assert_eq!(v["cpu_backend"], backend, "{cfg} {backend}: {v}");
+            }
+            assert_eq!(v["result"], result, "{cfg} {backend}: {v}");
+            assert_eq!(out.status.code(), Some(code), "{cfg} {backend}: {v}");
+            // a run stopped by a violation reports no totals, as TLC's counts there follow its order
+            if let Some(want) = want {
+                assert_eq!(counts(&v), want, "{cfg} {backend}: TLC's counts: {v}");
+            }
+            seen.push((backend, verdict(&v)));
+        }
+        let (_, rustc) = seen.last().expect("every backend");
+        for (backend, v) in &seen {
+            assert_eq!(v, rustc, "{cfg}: {backend} and rustc disagree");
+        }
+        if result == "violation" {
+            let trace = rustc["trace"].as_array().expect("a trace");
+            let ends: Vec<(Value, Value)> = trace
+                .iter()
+                .map(|s| (s["vars"]["x"][0].clone(), s["vars"]["x"][last].clone()))
+                .collect();
+            let n = |a: i64, b: i64| (serde_json::json!(a), serde_json::json!(b));
+            assert_eq!(ends, vec![n(0, 0), n(1, 0), n(2, 0), n(2, 1)], "{rustc}");
+        }
+    }
+}
+
+/// A model wider than the 512 words the model ABI's drivers take goes to the rustc runner
 /// under `auto`, and an explicit `--cpu-backend jit` refuses it before compiling anything
 #[test]
 fn a_model_past_the_abi_width_goes_to_rustc() {
@@ -7878,7 +8129,7 @@ fn a_model_past_the_abi_width_goes_to_rustc() {
     assert!(
         v["error"]["message"]
             .as_str()
-            .is_some_and(|m| m.contains("past the 64")),
+            .is_some_and(|m| m.contains("past the 512")),
         "{v}"
     );
 }

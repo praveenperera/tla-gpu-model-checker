@@ -4502,12 +4502,6 @@ fn run(args: &Args) -> Result<()> {
             continue;
         }
         let described = described.as_ref().expect("described for every lowering");
-        // only the Rust model stops at `INIT_ERROR` and refuses the modes a VIEW breaks
-        if let Some(b) = gpu::view(&model, spec_src.as_ref(), *target) {
-            stale()?;
-            refused.push((*target, vec![b]));
-            continue;
-        }
         let blockers = match target {
             Target::Gpu(dialect) => lower_gpu(
                 &src,
@@ -5298,7 +5292,6 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
-    use warpspec_lir::Dialect;
 
     /// --emit-lir takes only a .lir path, where the JIT looks for the IR beside the .json
     #[test]
@@ -5609,7 +5602,6 @@ mod tests {
         let main = "EXTENDS Naturals, Sequences\nVARIABLES x, tag, hist\nInit == x \\in 0..2 /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>\nNext == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)\nW == [i \\in 0..2 |-> i * 10]\nPlain == x\nPicky == W[x]\nPair == <<x, {x, 3 - x}, [k |-> tag]>>";
         let cfg = |view: &str| format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{view}");
         let (base, _) = compile_model("view-none", &[("Main", main)], &cfg("")).unwrap();
-        assert!(crate::gpu::view(&base, None, crate::Target::Cpu).is_none());
         for v in ["Plain", "Picky", "Pair"] {
             let (m, r) =
                 compile_model("view", &[("Main", main)], &cfg(&format!("VIEW {v}\n"))).unwrap();
@@ -5619,15 +5611,6 @@ mod tests {
             );
             let vc = m.view.as_ref().expect("a VIEW model has view code");
             assert!(!vc.writes.is_empty(), "{v}: the view packs some bits");
-            // every lowering leaves the VIEW to the Rust model, naming it
-            for t in [
-                crate::Target::Gpu(Dialect::Msl),
-                crate::Target::Gpu(Dialect::Cuda),
-                crate::Target::Cpu,
-            ] {
-                let b = crate::gpu::view(&m, None, t).expect("a lowering refuses a VIEW model");
-                assert_eq!(b.subject.map(|s| s.name), Some(v.to_string()));
-            }
             assert!(
                 r.notes.iter().any(|n| n.contains("exploration order")),
                 "{v}"

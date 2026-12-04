@@ -274,6 +274,11 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
         Some((live, tables)) => (Some(live), leak_liveness(&tables)),
         None => (None, std::ptr::null()),
     };
+    // the code's own VIEW flags, which its description must not drop
+    let (view, init_error) = (module.meta.view, module.meta.init_error);
+    if (view, init_error) != (meta.view, meta.init_error) {
+        return Err(eyre!("the model's VIEW and its description's disagree"));
+    }
     if compiled.words() != meta.words {
         return Err(eyre!(
             "the model has {}-word states and its description {}",
@@ -290,7 +295,7 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
         name: leak_str(&meta.name),
         check_deadlock: meta.check_deadlock,
         has_symmetry: meta.symmetry,
-        has_view: false,
+        has_view: view,
         init_generated: meta.init_generated,
         var_names,
         n_vars,
@@ -359,7 +364,8 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
     let code = ModelCode::Generated(String::leak(src).as_bytes());
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
-    unsafe { model_abi::install(vt, None, code) }
+    let extra = model_abi::Extra { init_error };
+    unsafe { model_abi::install_with(vt, None, code, extra) }
 }
 
 /// The runner's runtime functions, which the compiled code calls by address

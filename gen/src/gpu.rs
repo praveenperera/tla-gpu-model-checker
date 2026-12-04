@@ -5,8 +5,8 @@
 use warpspec_lir::LiveOff;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
+use crate::Model;
 use crate::locate::Source;
-use crate::{Model, Target};
 
 /// The backend that runs no liveness pass for the cfg's PROPERTIES
 #[derive(Clone, Copy, Debug)]
@@ -112,26 +112,6 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
             .at(src.and_then(|s| s.variable(name)))
         });
     vars.chain(temps).collect()
-}
-
-/// The blocker for `target` under the cfg's VIEW: a lowered model neither stops at
-/// `INIT_ERROR` nor tells the runner to refuse the modes that need one state per fingerprint,
-/// so the Rust model checks the VIEW, on the CPU or through cuda-oxide
-pub(crate) fn view(model: &Model, src: Option<&Source>, target: Target) -> Option<Blocker> {
-    let n = &model.view.as_ref()?.name;
-    let hint = match target {
-        Target::Cpu => "--cpu-backend rustc checks it",
-        Target::Gpu(_) => "WARPSPEC_CUDA_BACKEND=oxide checks it on a CUDA GPU",
-    };
-    Some(
-        Blocker::new(
-            Kind::UnsupportedConstruct,
-            format!("the cfg's VIEW {n} is checked by the rustc CPU runner and cuda-oxide only"),
-            hint,
-        )
-        .about(SubjectKind::Operator, n.as_str())
-        .at(src.and_then(|s| s.definition(n))),
-    )
 }
 
 /// The blockers for `backend` behind the lowering's blocker `b`: the checks on pruned states,

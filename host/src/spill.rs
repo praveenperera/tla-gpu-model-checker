@@ -112,8 +112,9 @@ pub(crate) struct Handed<P: Spec> {
 }
 
 /// Carries on the search `r` hands over on `eng`, whose `store` holds every state visited so
-/// far in its runs while the hot tier is empty; the totals and the tier's report
-pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>) -> Result<(Totals, Value)> {
+/// far in its runs while the hot tier is empty, checkpointing through `ck`; the totals, the
+/// tier's report and whether the run paused at a checkpoint
+pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, threads: usize, r: Handed<P>, ck: Option<&mut Session>) -> Result<(Totals, Value, bool)> {
     // the waiting successors are misses of the empty hot tier, whose invariants the tier checks
     // once the runs show which are new
     let mut pending = Misses::default();
@@ -149,8 +150,8 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
     let check = |err: u64, inv: u32| check::<P>(mask_deadlock(err, deadlock), inv);
     // Init's pruned failures, when this is Init's level, are among the handed-over counts
     let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default() };
-    let (t, report) = tier::resume(eng, &shape, store, ram, threads, h)?;
-    Ok((totals(&t), report))
+    let (t, report, paused) = tier::resume(eng, &shape, store, ram, threads, h, ck.map(|c| c as &mut dyn Checkpoints))?;
+    Ok((totals(&t), report, paused))
 }
 
 /// Puts `states` packed 2^16 at a time
