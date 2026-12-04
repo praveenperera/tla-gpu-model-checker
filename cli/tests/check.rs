@@ -938,7 +938,8 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
 /// INVARIANT that is a constant, EXCEPT and SelectSeq over empty or enum-typed functions,
 /// `:>` and `@@` with runtime keys, set operations mixing model values with integers, Bags'
 /// IsABag as TLC's Java computes it, ENABLED of an operator argument in an instance, sequences
-/// of tuples checked by index, and a SPECIFICATION over no variables or without Init. The
+/// of tuples checked by index, a SPECIFICATION over no variables or without Init, and a
+/// function over a domain Next has not widened yet applied to a runtime value. The
 /// verdict and a pass's counts are TLC's, read from specs/regress/manifest.json, whose TLC
 /// logs are under results/tlc/regress
 #[test]
@@ -983,6 +984,7 @@ fn generator_parity_fixtures_match_tlc() {
         "StatelessInit",
         "StatelessSpec",
         "SpecWithoutInit",
+        "EmptyDomainApply",
     ];
     let manifest: Value = serde_json::from_str(
         &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),

@@ -56,6 +56,7 @@
   - `[j \in 1..n |-> e]` with more than six elements, a runtime `n`, or a function wider than one word generates. A sequence's capacity is cut at the widest encoding rather than refused.
   - A cfg substitution by `TRUE`, `FALSE`, `BOOLEAN` or `STRING` (`C <- FALSE`) works. A PROPERTY or INVARIANT that names a cfg constant, or whose body is a constant, is dropped when it is TRUE and otherwise refused with TLC's "The invariant of Inv is equal to FALSE" (exit 151).
   - EXCEPT, `\in` and SelectSeq over functions whose model-value domain is empty, SelectSeq over sequences of tuples, `\o` of a packed sequence with a literal, `:>` and `@@` with runtime keys, and `\`, `\cup` and `\cap` of sets mixing model values with integers (`Nodes \ DOMAIN q`) compute TLC's values.
+  - A function whose domain is a set of values Next has not inferred yet, such as `\E keep \in [vals -> S] : x' = keep[v]` with `vals` read from records, no longer stops generation with `application of an empty function`.
   - Bags' `IsABag` is computed as TLC's Java computes it, so it is FALSE for `<<"a", "b">>` instead of an evaluation error.
   - `ENABLED d` in an instantiated module, with `d` an operator argument such as `B(A)`, primes the instance's substitutes, as TLC does (TLC's test57).
   - A SPECIFICATION over no variables checks the ASSUMEs and finds no state, as TLC does, and a SPECIFICATION with variables but no Init is TLC's config error 151 ("The configuration file did not specify the initial state predicate") instead of exit 1.

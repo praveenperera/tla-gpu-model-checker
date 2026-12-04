@@ -5230,6 +5230,18 @@
           "result": "config error"
         }
       ]
+    },
+    {
+      "path": "specs/regress/EmptyDomainApply.tla",
+      "models": [
+        {
+          "path": "specs/regress/EmptyDomainApply.cfg",
+          "result": "success",
+          "distinctStates": 7,
+          "totalStates": 15,
+          "stateDepth": 3
+        }
+      ]
     }
   ]
 }

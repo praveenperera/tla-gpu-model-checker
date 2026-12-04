@@ -6711,6 +6711,9 @@ impl<'a> Gen<'a> {
                         self.check(cx, "false".into(), Kind::Overflow);
                         "0u64".into()
                     }
+                    // an inferred universe Next has not widened yet holds no value, as for
+                    // the aggregates above
+                    V::E(u, _) if u.list.is_empty() => "0u64".into(),
                     _ => return Err(format!("expected an integer for {t:?}, got {v:?}")),
                 }
             }
@@ -9389,7 +9392,9 @@ impl<'a> Gen<'a> {
                 }
             });
         }
-        acc.ok_or("application of an empty function".into())
+        // the domain check above fails for every value of the argument, so the result is
+        // never read; a domain Next has not widened yet is empty like an inferred universe
+        Ok(acc.unwrap_or_else(|| V::E(Rc::new(Univ::new(vec![])), "0u64".into())))
     }
 
     /// `{E \in SUBSET Y : \A e \in E : P}`, where P does not name E, as `SUBSET {e \in Y : P}`:
