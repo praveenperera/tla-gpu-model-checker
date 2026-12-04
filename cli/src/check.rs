@@ -336,6 +336,22 @@ fn run_into(
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Verdict, Stop> {
+    // a cold check, or `--cpu-backend interp`, runs the tier-0 interpreter first, and a spec
+    // the compiled pipeline refuses or overflows on is handed to it
+    if let Some(v) = crate::interp::before(opts, report, after)? {
+        return Ok(v);
+    }
+    // a stop is a verdict to the caller, and the refusals among them go to the interpreter
+    let v = run_compiled(opts, report, after).unwrap_or_else(Verdict::Stopped);
+    Ok(crate::interp::fallback(opts, report, after, v))
+}
+
+/// [`run_into`] through the generator and a compiled runner
+fn run_compiled(
+    opts: &CheckOptions,
+    report: &mut Draft,
+    after: &mut Option<AfterCheck>,
+) -> Result<Verdict, Stop> {
     // `ready` keeps the scratch space the runner reads until this function returns
     let mut ready = match prepare(opts, report, after)? {
         Prep::Ready(r) => r,
@@ -697,7 +713,7 @@ pub(crate) fn prepare(
     // cuda-oxide's refusal of the kernels is the GPU's limit, so the CPU runner builds instead
     let mut backend = backend;
     // why a CPU check builds the rustc runner, for the error when there is no cargo
-    let mut why_rustc = match opts.cpu_backend {
+    let why_rustc = match opts.cpu_backend {
         CpuBackendChoice::Rustc => {
             format!(
                 "--cpu-backend rustc or {}=rustc asks for it",
@@ -721,30 +737,27 @@ pub(crate) fn prepare(
         }
 
         // a CUDA violation's trace, from the search's rerun or a simulation's replay, comes
-        // from the zero-rustc runner like any CPU check's, so it needs no cargo either
+        // from the zero-rustc runner like any CPU check's, so it needs no cargo either; only
+        // --cpu-backend rustc builds the rustc runner for the CPU
         if matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering() {
             let stage = if zero {
-                zero_rustc_stage(opts, report, &generated, &files.cpu, &model_dir, &cache)
+                zero_rustc_stage(opts, &generated, &files.cpu, &model_dir, &cache)
             } else {
                 // a GPU check handed the model to the CPU, so its generation lowered it for
                 // the GPU only: lower it for the zero-rustc backend now
                 let dir = files.scratch.path().join("zero");
                 let zfiles = zero_rustc::ModelFiles::in_dir(&dir);
                 match lower_for_cpu(&plan, &zfiles, &generated) {
-                    Ok(g) => zero_rustc_stage(opts, report, &g, &zfiles, &model_dir, &cache),
-                    Err(why) => zero_unavailable(opts, report, why),
+                    Ok(g) => zero_rustc_stage(opts, &g, &zfiles, &model_dir, &cache),
+                    Err(why) => Err(zero_unavailable(opts, why)),
                 }
             };
-            let stage = match stage {
-                Ok(s) => s,
+            match stage {
+                Ok(p) => break (p, key, model_dir),
                 Err(stop) => {
                     return without_trace(opts, report, cuda_found.as_ref(), stop, "")
                         .map(Prep::Done);
                 }
-            };
-            match stage {
-                ZeroStage::Run(p) => break (p, key, model_dir),
-                ZeroStage::Rustc(why) => why_rustc = why,
             }
         }
 
@@ -1024,13 +1037,6 @@ struct Prepared {
     cpu: Option<CpuBackend>,
 }
 
-/// Where a CPU check that lowered its model for the zero-rustc backend goes
-enum ZeroStage {
-    Run(Prepared),
-    /// To the rustc runner, for this reason
-    Rustc(String),
-}
-
 /// The error for a rustc runner that cannot be built for want of cargo, saying why the
 /// zero-rustc backend did not run the model
 fn no_cargo(why: &str) -> Stop {
@@ -1086,39 +1092,32 @@ fn lower_for_cpu(
     Ok(g)
 }
 
-/// A CPU check the zero-rustc backend cannot take for reason `why`: an explicit
-/// `--cpu-backend jit` stops, `auto` goes to the rustc runner with a note
-fn zero_unavailable(
-    opts: &CheckOptions,
-    report: &mut Draft,
-    why: String,
-) -> Result<ZeroStage, Stop> {
-    match opts.cpu_backend {
-        CpuBackendChoice::Jit => Err(Stop::new(StopKind::Build, why)
-            .with_hint("--cpu-backend rustc checks it with the rustc runner")),
-        _ => {
-            note_to(
-                report,
-                opts,
-                format!("{why}; checking it with the rustc runner"),
-            );
-            Ok(ZeroStage::Rustc(why))
-        }
-    }
+/// A CPU check the zero-rustc backend cannot take for reason `why`. An explicit
+/// `--cpu-backend jit` stops with a build error; `auto` never compiles with rustc, so it
+/// stops with a refusal, which hands the spec to the tier-0 interpreter
+fn zero_unavailable(opts: &CheckOptions, why: String) -> Stop {
+    let kind = match opts.cpu_backend {
+        CpuBackendChoice::Jit => StopKind::Build,
+        _ => StopKind::Generation,
+    };
+    Stop::new(kind, why).with_hint(RUSTC_OPT_IN)
 }
+
+/// How to check a model the zero-rustc backend cannot run, which only an explicit choice of
+/// the rustc runner compiles
+const RUSTC_OPT_IN: &str = "--cpu-backend rustc (or WARPSPEC_CPU_BACKEND=rustc) checks it with the rustc runner, which needs a Rust toolchain";
 
 /// The zero-rustc runner for a CPU check whose model the generator lowered for the CPU: the
 /// code Cranelift compiles, or the code cache holds, run by the host drivers in this process
-/// (or a child). A model it cannot run goes to the rustc runner under `auto`, and stops the
-/// check under an explicit `--cpu-backend jit`
+/// (or a child). A model it cannot run stops the check, under `auto` with a refusal the
+/// tier-0 interpreter takes up, and under an explicit `--cpu-backend jit` with the reason
 fn zero_rustc_stage(
     opts: &CheckOptions,
-    report: &mut Draft,
     generated: &Generated,
     lowered: &zero_rustc::ModelFiles,
     model_dir: &Path,
     cache: &Cache,
-) -> Result<ZeroStage, Stop> {
+) -> Result<Prepared, Stop> {
     let explicit = opts.cpu_backend == CpuBackendChoice::Jit;
     let flag = if explicit {
         "--cpu-backend jit"
@@ -1142,31 +1141,24 @@ fn zero_rustc_stage(
             "the zero-rustc CPU backend cannot lower this model: {}",
             reasons.join("; ")
         );
-        if explicit {
-            return Err(
-                Stop::new(StopKind::Usage, format!("{flag}: {why}")).with_hint(format!(
-                    "{}; or drop {flag} to check it with the rustc runner",
-                    hints.join("; "),
-                )),
-            );
+        let kind = if explicit {
+            StopKind::Usage
+        } else {
+            StopKind::Generation
+        };
+        // a blocker's own hint may already name the rustc runner
+        if !hints.iter().any(|h| h.contains("--cpu-backend rustc")) {
+            hints.push(RUSTC_OPT_IN);
         }
-        note_to(
-            report,
-            opts,
-            format!(
-                "{why}; checking it with the rustc runner (--cpu-backend rustc skips this note)"
-            ),
-        );
-        return Ok(ZeroStage::Rustc(format!("{why} ({})", hints.join("; "))));
+        return Err(Stop::new(kind, format!("{flag}: {why}")).with_hint(hints.join("; ")));
     }
 
     let build = |what: String| Stop::new(StopKind::Build, what);
     let Some(hash) = generated.lowered.as_deref() else {
-        return zero_unavailable(
+        return Err(zero_unavailable(
             opts,
-            report,
             "the generator reported no blockers but wrote no CPU lowering".to_string(),
-        );
+        ));
     };
     let files = zero_rustc::ModelFiles::cached(model_dir, hash);
     // a lowering this run wrote goes under its hash, beside the model, in place of any there
@@ -1190,19 +1182,8 @@ fn zero_rustc_stage(
         cache::copy_atomic(&lowered.description, &files.description)
             .map_err(|e| build(format!("{e:#}")))?;
     }
-    let warpspec = match std::env::current_exe() {
-        Ok(p) => p,
-        Err(e) if !explicit => {
-            let why = format!("warpspec cannot find its own executable to run the model in: {e}");
-            note_to(
-                report,
-                opts,
-                format!("{why}; checking it with the rustc runner"),
-            );
-            return Ok(ZeroStage::Rustc(why));
-        }
-        Err(e) => return Err(build(format!("find the warpspec executable: {e}"))),
-    };
+    let warpspec =
+        std::env::current_exe().map_err(|e| build(format!("find the warpspec executable: {e}")))?;
 
     // --no-cache compiles the model afresh and keeps nothing; a budget that does not parse
     // stops the check, as a bad flag would
@@ -1214,7 +1195,7 @@ fn zero_rustc_stage(
         Some(c)
     };
     match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref()) {
-        Ok((cached, seconds)) => Ok(ZeroStage::Run(Prepared {
+        Ok((cached, seconds)) => Ok(Prepared {
             exe: Exe::Zero {
                 warpspec,
                 model: runner::ZeroModel {
@@ -1226,20 +1207,11 @@ fn zero_rustc_stage(
             cached,
             build_seconds: seconds,
             cpu: Some(CpuBackend::Jit),
-        })),
-        Err(e) if explicit => Err(
-            build(format!("Cranelift could not compile the model: {e:#}"))
-                .with_hint("--cpu-backend rustc compiles it with rustc"),
-        ),
-        Err(e) => {
-            let why = format!("Cranelift could not compile the model: {e:#}");
-            note_to(
-                report,
-                opts,
-                format!("{why}; checking it with the rustc runner"),
-            );
-            Ok(ZeroStage::Rustc(why))
-        }
+        }),
+        Err(e) => Err(zero_unavailable(
+            opts,
+            format!("Cranelift could not compile the model: {e:#}"),
+        )),
     }
 }
 

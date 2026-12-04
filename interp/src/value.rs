@@ -1,0 +1,1450 @@
+//! Values in one canonical form, with TLC's equality, order and printing
+//!
+//! A set is sorted in TLC's order and holds no duplicates; a function on `1..n` (or on the
+//! empty set) is a [`Value::Seq`], one on a nonempty set of strings a [`Value::Rec`], and any
+//! other a [`Value::Fun`] sorted by key. So two equal TLA+ values are equal Rust values, and
+//! a state hashes and compares structurally. Strings and model values are [`Atom`]s ranked by
+//! when TLC interns them, which is the order TLC sorts them in
+//!
+//! Sets too large or infinite to list, such as `Nat`, `SUBSET S` or `[S -> T]`, are
+//! [`Value::Lazy`] until something needs their members. A lazy value is never a member of
+//! another value or part of a state: building a set, function or state lists it first
+
+use std::cell::RefCell;
+use std::cmp::Ordering;
+use std::collections::HashMap;
+use std::fmt::{self, Write as _};
+use std::hash::{Hash, Hasher};
+use std::rc::Rc;
+
+use serde_json::{Value as Json, json};
+
+use crate::error::{Fault, R};
+
+/// The most members a lazy set may list
+pub const LIST_LIMIT: u64 = 1 << 22;
+
+/// A string or model value's name, ranked by when TLC first interned it
+#[derive(Clone)]
+pub struct Atom(Rc<AtomData>);
+
+struct AtomData {
+    rank: u32,
+    text: Box<str>,
+}
+
+impl Atom {
+    /// The text
+    pub fn as_str(&self) -> &str {
+        &self.0.text
+    }
+}
+
+impl PartialEq for Atom {
+    fn eq(&self, other: &Self) -> bool {
+        self.0.rank == other.0.rank
+    }
+}
+
+impl Eq for Atom {}
+
+impl Hash for Atom {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.rank.hash(state);
+    }
+}
+
+impl PartialOrd for Atom {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Atom {
+    fn cmp(&self, other: &Self) -> Ordering {
+        self.0.rank.cmp(&other.0.rank)
+    }
+}
+
+impl fmt::Debug for Atom {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "{:?}", self.as_str())
+    }
+}
+
+/// Interns strings into atoms, ranked in the order first seen
+#[derive(Default)]
+pub struct Interner {
+    map: RefCell<HashMap<Box<str>, Atom>>,
+}
+
+impl Interner {
+    /// An interner that ranks `names` first, each by its first occurrence
+    pub fn with_order(names: impl IntoIterator<Item = String>) -> Self {
+        let i = Self::default();
+        for n in names {
+            i.atom(&n);
+        }
+        i
+    }
+
+    /// The atom of `s`, ranked after every atom before it when new
+    pub fn atom(&self, s: &str) -> Atom {
+        let mut map = self.map.borrow_mut();
+        if let Some(a) = map.get(s) {
+            return a.clone();
+        }
+        let a = Atom(Rc::new(AtomData {
+            rank: map.len() as u32,
+            text: s.into(),
+        }));
+        map.insert(s.into(), a.clone());
+        a
+    }
+}
+
+/// A TLA+ value
+#[derive(Clone)]
+pub enum Value {
+    Bool(bool),
+    Int(i64),
+    Str(Atom),
+    Model(Atom),
+    /// Members sorted in TLC's order, without duplicates
+    Set(Rc<[Value]>),
+    /// A tuple, a sequence, or any function on `1..n`
+    Seq(Rc<[Value]>),
+    /// A function on a nonempty set of strings, sorted by field
+    Rec(Rc<[(Atom, Value)]>),
+    /// Any other function, sorted by key
+    Fun(Rc<[(Value, Value)]>),
+    /// A set not listed
+    Lazy(Rc<Lazy>),
+}
+
+/// A set kept unlisted
+#[derive(Clone, PartialEq, Eq, Hash)]
+pub enum Lazy {
+    /// `a..b`
+    Interval(i64, i64),
+    Nat,
+    Int,
+    Real,
+    /// `STRING`
+    Strings,
+    /// `SUBSET S`
+    Subset(Value),
+    /// `[S -> T]`
+    FunSet(Value, Value),
+    /// `[a : S, ...]`, sorted by field
+    RecSet(Vec<(Atom, Value)>),
+    /// `S \X T \X ...`
+    Product(Vec<Value>),
+    /// `Seq(S)`
+    Seq(Value),
+    /// `S \cup T` with an infinite side, which TLC keeps unlisted to test membership in
+    Cup(Value, Value),
+    /// `S \ T` with `S` infinite, which TLC keeps unlisted to test membership in
+    Diff(Value, Value),
+}
+
+/// The kinds of value TLC tells apart
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Kind {
+    Bool,
+    Int,
+    Str,
+    Model,
+    Set,
+    Fcn,
+}
+
+impl Value {
+    pub const TRUE: Value = Value::Bool(true);
+    pub const FALSE: Value = Value::Bool(false);
+
+    /// The empty set
+    pub fn empty_set() -> Value {
+        Value::Set(Rc::from(Vec::new()))
+    }
+
+    /// The empty sequence
+    pub fn empty_seq() -> Value {
+        Value::Seq(Rc::from(Vec::new()))
+    }
+
+    pub fn kind(&self) -> Kind {
+        match self {
+            Value::Bool(_) => Kind::Bool,
+            Value::Int(_) => Kind::Int,
+            Value::Str(_) => Kind::Str,
+            Value::Model(_) => Kind::Model,
+            Value::Set(_) | Value::Lazy(_) => Kind::Set,
+            Value::Seq(_) | Value::Rec(_) | Value::Fun(_) => Kind::Fcn,
+        }
+    }
+
+    /// What TLC calls the value in an error
+    pub fn describe(&self) -> &'static str {
+        match self {
+            Value::Bool(_) => "boolean",
+            Value::Int(_) => "integer",
+            Value::Str(_) => "string",
+            Value::Model(_) => "model value",
+            Value::Set(_) | Value::Lazy(_) => "set",
+            Value::Seq(_) => "tuple",
+            Value::Rec(_) => "record",
+            Value::Fun(_) => "function",
+        }
+    }
+
+    pub fn as_bool(&self) -> R<bool> {
+        match self {
+            Value::Bool(b) => Ok(*b),
+            v => Err(Fault::eval(format!(
+                "A non-boolean expression ({} {}) was used as a formula",
+                v.describe(),
+                v
+            ))),
+        }
+    }
+
+    pub fn as_int(&self) -> R<i64> {
+        match self {
+            Value::Int(i) => Ok(*i),
+            v => Err(Fault::eval(format!(
+                "Attempted to use {} {} as an integer",
+                v.describe(),
+                v
+            ))),
+        }
+    }
+
+    /// A set from members in any order, sorted and deduplicated in TLC's order
+    pub fn set(mut xs: Vec<Value>) -> R<Value> {
+        for x in &mut xs {
+            normalize_in_place(x)?;
+        }
+        unsorted(sort_dedup(&mut xs), "a set")?;
+        Ok(Value::Set(Rc::from(xs)))
+    }
+
+    /// A set from members already sorted and deduplicated
+    pub(crate) fn set_sorted(xs: Vec<Value>) -> Value {
+        Value::Set(Rc::from(xs))
+    }
+
+    /// A sequence or tuple
+    pub fn seq(mut xs: Vec<Value>) -> R<Value> {
+        for x in &mut xs {
+            normalize_in_place(x)?;
+        }
+        Ok(Value::Seq(Rc::from(xs)))
+    }
+
+    /// A function from its graph, keys in any order and distinct, in its canonical form
+    pub fn fun(mut kv: Vec<(Value, Value)>) -> R<Value> {
+        for (k, v) in &mut kv {
+            normalize_in_place(k)?;
+            normalize_in_place(v)?;
+        }
+        unsorted(
+            try_sort_by(&mut kv, |a, b| cmp(&a.0, &b.0)),
+            "a function's keys",
+        )?;
+        Ok(fun_sorted(kv))
+    }
+
+    /// A record from its fields, in any order and distinct
+    pub fn rec(mut fs: Vec<(Atom, Value)>) -> R<Value> {
+        for (_, v) in &mut fs {
+            normalize_in_place(v)?;
+        }
+        if fs.is_empty() {
+            return Ok(Value::empty_seq());
+        }
+        fs.sort_by(|a, b| a.0.cmp(&b.0));
+        Ok(Value::Rec(Rc::from(fs)))
+    }
+
+    /// The members of a set, listed
+    pub fn members(&self) -> R<Rc<[Value]>> {
+        match self {
+            Value::Set(xs) => Ok(xs.clone()),
+            Value::Lazy(l) => match materialize(l)? {
+                Value::Set(xs) => Ok(xs),
+                _ => unreachable!("a lazy set lists to a set"),
+            },
+            v => Err(Fault::eval(format!(
+                "Attempted to enumerate {} {}, which is not a set",
+                v.describe(),
+                v
+            ))),
+        }
+    }
+
+    /// Whether a value is a set, listed or not
+    pub fn is_set(&self) -> bool {
+        matches!(self, Value::Set(_) | Value::Lazy(_))
+    }
+
+    /// Whether a value is a function, a record or a sequence
+    pub fn is_fcn(&self) -> bool {
+        matches!(self, Value::Seq(_) | Value::Rec(_) | Value::Fun(_))
+    }
+
+    /// The value listed when it is a lazy set
+    pub fn normalized(self) -> R<Value> {
+        match self {
+            Value::Lazy(l) => materialize(&l),
+            v => Ok(v),
+        }
+    }
+
+    /// The domain of a function
+    pub fn domain(&self) -> R<Value> {
+        match self {
+            Value::Seq(xs) => Ok(Value::Lazy(Rc::new(Lazy::Interval(1, xs.len() as i64)))),
+            Value::Rec(fs) => Ok(Value::set_sorted(
+                fs.iter().map(|(a, _)| Value::Str(a.clone())).collect(),
+            )),
+            Value::Fun(kv) => Ok(Value::set_sorted(
+                kv.iter().map(|(k, _)| k.clone()).collect(),
+            )),
+            v => Err(Fault::eval(format!(
+                "Attempted to compute the domain of {} {}, which is not a function",
+                v.describe(),
+                v
+            ))),
+        }
+    }
+
+    /// The function's graph, in key order
+    pub fn graph(&self) -> Option<Vec<(Value, Value)>> {
+        Some(match self {
+            Value::Seq(xs) => xs
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (Value::Int(i as i64 + 1), x.clone()))
+                .collect(),
+            Value::Rec(fs) => fs
+                .iter()
+                .map(|(a, v)| (Value::Str(a.clone()), v.clone()))
+                .collect(),
+            Value::Fun(kv) => kv.to_vec(),
+            _ => return None,
+        })
+    }
+
+    /// `f[k]`, or None when `k` is not in the domain; an error where TLC cannot compare `k`
+    /// with the domain's members
+    pub fn apply(&self, k: &Value) -> R<Option<Value>> {
+        match self {
+            Value::Seq(xs) => match k {
+                Value::Int(i) if *i >= 1 && (*i as usize) <= xs.len() => {
+                    Ok(Some(xs[*i as usize - 1].clone()))
+                }
+                Value::Int(_) => Ok(None),
+                _ if xs.is_empty() => Ok(None),
+                Value::Model(m) if model_type(m).is_none() => Ok(None),
+                _ => Err(Fault::eval(format!(
+                    "Attempted to apply tuple {self} to {} {k}, which is not an integer",
+                    k.describe()
+                ))),
+            },
+            Value::Rec(fs) => match k {
+                Value::Str(a) => Ok(fs
+                    .binary_search_by(|(f, _)| f.cmp(a))
+                    .ok()
+                    .map(|i| fs[i].1.clone())),
+                Value::Model(m) if model_type(m).is_none() => Ok(None),
+                _ => Err(Fault::eval(format!(
+                    "Attempted to apply record {self} to {} {k}, which is not a string",
+                    k.describe()
+                ))),
+            },
+            Value::Fun(kv) => {
+                let mut lo = 0;
+                let mut hi = kv.len();
+                while lo < hi {
+                    let mid = (lo + hi) / 2;
+                    match cmp(&kv[mid].0, k)? {
+                        Ordering::Less => lo = mid + 1,
+                        Ordering::Greater => hi = mid,
+                        Ordering::Equal => return Ok(Some(kv[mid].1.clone())),
+                    }
+                }
+                Ok(None)
+            }
+            v => Err(Fault::eval(format!(
+                "Attempted to apply {} {v} to an argument, which is not a function",
+                v.describe()
+            ))),
+        }
+    }
+
+    /// The value as TLC prints it
+    pub fn write_tla(&self, out: &mut String) {
+        let list = |out: &mut String, open: &str, xs: &[Value], close: &str| {
+            out.push_str(open);
+            for (i, x) in xs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                x.write_tla(out);
+            }
+            out.push_str(close);
+        };
+        match self {
+            Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
+            Value::Int(i) => {
+                let _ = write!(out, "{i}");
+            }
+            Value::Str(s) => write_str_lit(out, s.as_str()),
+            Value::Model(m) => out.push_str(m.as_str()),
+            Value::Set(xs) => list(out, "{", xs, "}"),
+            Value::Seq(xs) => list(out, "<<", xs, ">>"),
+            Value::Rec(fs) => {
+                out.push('[');
+                for (i, (n, v)) in fs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(n.as_str());
+                    out.push_str(" |-> ");
+                    v.write_tla(out);
+                }
+                out.push(']');
+            }
+            Value::Fun(kv) => {
+                out.push('(');
+                for (i, (k, v)) in kv.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(" @@ ");
+                    }
+                    k.write_tla(out);
+                    out.push_str(" :> ");
+                    v.write_tla(out);
+                }
+                out.push(')');
+            }
+            Value::Lazy(l) => match &**l {
+                Lazy::Interval(a, b) => {
+                    let _ = write!(out, "{a}..{b}");
+                }
+                Lazy::Nat => out.push_str("Nat"),
+                Lazy::Int => out.push_str("Int"),
+                Lazy::Real => out.push_str("Real"),
+                Lazy::Strings => out.push_str("STRING"),
+                Lazy::Seq(s) => {
+                    out.push_str("Seq(");
+                    s.write_tla(out);
+                    out.push(')');
+                }
+                // an infinite set prints as written, since listing it fails and its failure
+                // prints the set
+                l if is_infinite(l) => l.write_unlisted(out),
+                l => match materialize(l) {
+                    Ok(v) => v.write_tla(out),
+                    Err(_) => l.write_unlisted(out),
+                },
+            },
+        }
+    }
+
+    /// The value as the runner's JSON: sets and sequences as arrays, records as objects, a
+    /// function as an object when its keys are all numbers, all strings, all model values or
+    /// all Booleans, and as `[key, value]` pairs otherwise
+    pub fn to_json(&self) -> Json {
+        match self {
+            Value::Bool(b) => json!(b),
+            Value::Int(i) => json!(i),
+            Value::Str(s) | Value::Model(s) => json!(s.as_str()),
+            Value::Set(xs) | Value::Seq(xs) => Json::Array(xs.iter().map(Value::to_json).collect()),
+            Value::Rec(fs) => Json::Object(
+                fs.iter()
+                    .map(|(n, v)| (n.as_str().to_string(), v.to_json()))
+                    .collect(),
+            ),
+            Value::Fun(kv) => {
+                let key = |k: &Value| match k {
+                    Value::Int(i) => Some((0, i.to_string())),
+                    Value::Bool(b) => Some((1, if *b { "TRUE" } else { "FALSE" }.to_string())),
+                    Value::Str(s) => Some((2, s.as_str().to_string())),
+                    Value::Model(s) => Some((3, s.as_str().to_string())),
+                    _ => None,
+                };
+                let keyed: Option<Vec<(u8, String)>> = kv.iter().map(|(k, _)| key(k)).collect();
+                let keys = keyed
+                    .filter(|ks| ks.iter().all(|(c, _)| *c == ks[0].0))
+                    .map(|ks| ks.into_iter().map(|(_, k)| k).collect::<Vec<_>>());
+                match keys {
+                    Some(keys) => Json::Object(
+                        keys.into_iter()
+                            .zip(kv.iter())
+                            .map(|(k, (_, v))| (k, v.to_json()))
+                            .collect(),
+                    ),
+                    None => Json::Array(
+                        kv.iter()
+                            .map(|(k, v)| json!([k.to_json(), v.to_json()]))
+                            .collect(),
+                    ),
+                }
+            }
+            Value::Lazy(l) => match materialize(l) {
+                Ok(v) => v.to_json(),
+                Err(_) => {
+                    let mut s = String::new();
+                    self.write_tla(&mut s);
+                    json!(s)
+                }
+            },
+        }
+    }
+}
+
+/// Writes `s` as a TLA+ string literal, escaped as TLC prints it
+pub fn write_str_lit(out: &mut String, s: &str) {
+    out.push('"');
+    for c in s.chars() {
+        match c {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            '\x0c' => out.push_str("\\f"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+impl fmt::Display for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut s = String::new();
+        self.write_tla(&mut s);
+        f.write_str(&s)
+    }
+}
+
+impl fmt::Debug for Value {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(self, f)
+    }
+}
+
+// Structural equality and hashing, which on canonical (listed) values is TLA+ equality
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Value::Bool(a), Value::Bool(b)) => a == b,
+            (Value::Int(a), Value::Int(b)) => a == b,
+            (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
+            (Value::Set(a), Value::Set(b)) | (Value::Seq(a), Value::Seq(b)) => {
+                Rc::ptr_eq(a, b) || a[..] == b[..]
+            }
+            (Value::Rec(a), Value::Rec(b)) => Rc::ptr_eq(a, b) || a[..] == b[..],
+            (Value::Fun(a), Value::Fun(b)) => Rc::ptr_eq(a, b) || a[..] == b[..],
+            (Value::Lazy(a), Value::Lazy(b)) => a == b,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+impl Hash for Value {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Value::Bool(b) => {
+                state.write_u8(0);
+                b.hash(state);
+            }
+            Value::Int(i) => {
+                state.write_u8(1);
+                i.hash(state);
+            }
+            Value::Str(a) => {
+                state.write_u8(2);
+                a.hash(state);
+            }
+            Value::Model(a) => {
+                state.write_u8(3);
+                a.hash(state);
+            }
+            Value::Set(xs) => {
+                state.write_u8(4);
+                state.write_usize(xs.len());
+                for x in xs.iter() {
+                    x.hash(state);
+                }
+            }
+            Value::Seq(xs) => {
+                state.write_u8(5);
+                state.write_usize(xs.len());
+                for x in xs.iter() {
+                    x.hash(state);
+                }
+            }
+            Value::Rec(fs) => {
+                state.write_u8(6);
+                state.write_usize(fs.len());
+                for (a, v) in fs.iter() {
+                    a.hash(state);
+                    v.hash(state);
+                }
+            }
+            Value::Fun(kv) => {
+                state.write_u8(7);
+                state.write_usize(kv.len());
+                for (k, v) in kv.iter() {
+                    k.hash(state);
+                    v.hash(state);
+                }
+            }
+            Value::Lazy(l) => {
+                state.write_u8(8);
+                l.hash(state);
+            }
+        }
+    }
+}
+
+impl PartialOrd for Value {
+    fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// A total order that is TLC's where TLC can compare, and by kind where it cannot
+impl Ord for Value {
+    fn cmp(&self, other: &Self) -> Ordering {
+        cmp(self, other).unwrap_or_else(|_| {
+            self.kind()
+                .cmp(&other.kind())
+                .then_with(|| format!("{self}").cmp(&format!("{other}")))
+        })
+    }
+}
+
+/// The type TLC gives a model value named like `a_1`: its first letter
+pub fn model_type(m: &Atom) -> Option<char> {
+    let mut cs = m.as_str().chars();
+    match (cs.next(), cs.next(), cs.next()) {
+        (Some(c), Some('_'), Some(_)) => Some(c),
+        _ => None,
+    }
+}
+
+fn clash(op: &str, a: &Value, b: &Value) -> Fault {
+    Fault::eval(format!(
+        "Attempted to {op} {} {a} with {} {b}",
+        a.describe(),
+        b.describe()
+    ))
+}
+
+/// TLC's `compareTo`: the order it sorts sets in, an error where it cannot compare
+pub fn cmp(a: &Value, b: &Value) -> R<Ordering> {
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => Ok(x.cmp(y)),
+        (Value::Int(x), Value::Int(y)) => Ok(x.cmp(y)),
+        (Value::Str(x), Value::Str(y)) => Ok(x.cmp(y)),
+        (Value::Model(x), Value::Model(y)) => {
+            if x == y {
+                return Ok(Ordering::Equal);
+            }
+            match (model_type(x), model_type(y)) {
+                (Some(s), Some(t)) if s != t => Err(clash("compare", a, b)),
+                _ => Ok(x.cmp(y)),
+            }
+        }
+        (Value::Model(m), _) if model_type(m).is_none() => Ok(Ordering::Less),
+        (_, Value::Model(m)) if model_type(m).is_none() => Ok(Ordering::Greater),
+        (Value::Set(x), Value::Set(y)) => match x.len().cmp(&y.len()) {
+            Ordering::Equal => cmp_list(x, y),
+            o => Ok(o),
+        },
+        (Value::Lazy(_), _) | (_, Value::Lazy(_)) if a.is_set() && b.is_set() => {
+            let (x, y) = (a.members()?, b.members()?);
+            match x.len().cmp(&y.len()) {
+                Ordering::Equal => cmp_list(&x, &y),
+                o => Ok(o),
+            }
+        }
+        (Value::Seq(x), Value::Seq(y)) => match x.len().cmp(&y.len()) {
+            Ordering::Equal => cmp_list(x, y),
+            o => Ok(o),
+        },
+        (Value::Rec(x), Value::Rec(y)) => {
+            match x.len().cmp(&y.len()) {
+                Ordering::Equal => {}
+                o => return Ok(o),
+            }
+            for ((p, _), (q, _)) in x.iter().zip(y.iter()) {
+                match p.cmp(q) {
+                    Ordering::Equal => {}
+                    o => return Ok(o),
+                }
+            }
+            for ((_, p), (_, q)) in x.iter().zip(y.iter()) {
+                match cmp(p, q)? {
+                    Ordering::Equal => {}
+                    o => return Ok(o),
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        _ if a.is_fcn() && b.is_fcn() => {
+            mixed(a, b)?;
+            let (g, h) = (a.graph().unwrap_or_default(), b.graph().unwrap_or_default());
+            match g.len().cmp(&h.len()) {
+                Ordering::Equal => {}
+                o => return Ok(o),
+            }
+            for ((p, _), (q, _)) in g.iter().zip(&h) {
+                match cmp(p, q)? {
+                    Ordering::Equal => {}
+                    o => return Ok(o),
+                }
+            }
+            for ((_, p), (_, q)) in g.iter().zip(&h) {
+                match cmp(p, q)? {
+                    Ordering::Equal => {}
+                    o => return Ok(o),
+                }
+            }
+            Ok(Ordering::Equal)
+        }
+        _ => Err(clash("compare", a, b)),
+    }
+}
+
+/// Refuses to compare a tuple, a record and a function with each other: TLC compares them
+/// through the form its representation of each has, a tuple's indices tested against keys
+/// that may be no integer, so the answer, an error or not, depends on how TLC built them
+fn mixed(a: &Value, b: &Value) -> R<()> {
+    // TLC finds <<>> unequal to, and before, any other function, whatever it is built as
+    let empty = |v: &Value| matches!(v, Value::Seq(xs) if xs.is_empty());
+    if empty(a) || empty(b) {
+        return Ok(());
+    }
+    if let (Value::Fun(f), Value::Fun(g)) = (a, b) {
+        // a function on consecutive integers may be one TLC built on an interval, which
+        // tests each key of the other an integer, where one built on a set of them does not
+        let interval = |kv: &[(Value, Value)]| {
+            kv.iter()
+                .enumerate()
+                .all(|(i, (k, _))| matches!((k, &kv[0].0), (Value::Int(n), Value::Int(lo)) if *n == lo + i as i64))
+        };
+        let ints = |kv: &[(Value, Value)]| kv.iter().all(|(k, _)| matches!(k, Value::Int(_)));
+        if (interval(f) && !ints(g)) || (interval(g) && !ints(f)) {
+            return Err(Fault::unsupported(format!(
+                "comparing function {a} with function {b}, which TLC decides by how it built them"
+            )));
+        }
+        return Ok(());
+    }
+    if std::mem::discriminant(a) == std::mem::discriminant(b) {
+        return Ok(());
+    }
+    Err(Fault::unsupported(format!(
+        "comparing {} {a} with {} {b}, which TLC decides by how it built them",
+        a.describe(),
+        b.describe()
+    )))
+}
+
+fn cmp_list(a: &[Value], b: &[Value]) -> R<Ordering> {
+    for (x, y) in a.iter().zip(b) {
+        match cmp(x, y)? {
+            Ordering::Equal => {}
+            o => return Ok(o),
+        }
+    }
+    Ok(a.len().cmp(&b.len()))
+}
+
+/// TLC's `equals`: values of one kind compared part by part, an untyped model value unequal
+/// to anything else, and an error for any other pair of kinds
+pub fn eq(a: &Value, b: &Value) -> R<bool> {
+    match (a, b) {
+        (Value::Bool(x), Value::Bool(y)) => Ok(x == y),
+        (Value::Int(x), Value::Int(y)) => Ok(x == y),
+        (Value::Str(x), Value::Str(y)) => Ok(x == y),
+        (Value::Model(x), Value::Model(y)) => {
+            if x == y {
+                return Ok(true);
+            }
+            match (model_type(x), model_type(y)) {
+                (Some(s), Some(t)) if s != t => Err(clash("check equality of", a, b)),
+                _ => Ok(false),
+            }
+        }
+        (Value::Model(m), _) | (_, Value::Model(m)) => {
+            if model_type(m).is_none() {
+                Ok(false)
+            } else {
+                Err(clash("check equality of", a, b))
+            }
+        }
+        (Value::Set(x), Value::Set(y)) => {
+            if Rc::ptr_eq(x, y) {
+                return Ok(true);
+            }
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (p, q) in x.iter().zip(y.iter()) {
+                if !eq(p, q)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ if a.is_set() && b.is_set() => lazy_eq(a, b),
+        (Value::Seq(x), Value::Seq(y)) => {
+            if x.len() != y.len() {
+                return Ok(false);
+            }
+            for (p, q) in x.iter().zip(y.iter()) {
+                if !eq(p, q)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        (Value::Rec(x), Value::Rec(y)) => {
+            if x.len() != y.len() || x.iter().zip(y.iter()).any(|(p, q)| p.0 != q.0) {
+                return Ok(false);
+            }
+            for ((_, p), (_, q)) in x.iter().zip(y.iter()) {
+                if !eq(p, q)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ if a.is_fcn() && b.is_fcn() => {
+            mixed(a, b)?;
+            let (g, h) = (a.graph().unwrap_or_default(), b.graph().unwrap_or_default());
+            if g.len() != h.len() {
+                return Ok(false);
+            }
+            for ((p, _), (q, _)) in g.iter().zip(&h) {
+                if !eq(p, q)? {
+                    return Ok(false);
+                }
+            }
+            for ((_, p), (_, q)) in g.iter().zip(&h) {
+                if !eq(p, q)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        _ => Err(clash("check equality of", a, b)),
+    }
+}
+
+/// Equality of two sets, one of them lazy
+fn lazy_eq(a: &Value, b: &Value) -> R<bool> {
+    let infinite = |v: &Value| match v {
+        Value::Lazy(l) => is_infinite(l),
+        _ => false,
+    };
+    match (a, b) {
+        (Value::Lazy(x), Value::Lazy(y)) if infinite(a) || infinite(b) => {
+            match (&**x, &**y) {
+                (Lazy::Nat, Lazy::Nat)
+                | (Lazy::Int, Lazy::Int)
+                | (Lazy::Real, Lazy::Real)
+                | (Lazy::Strings, Lazy::Strings) => Ok(true),
+                (Lazy::Seq(s), Lazy::Seq(t)) => eq(s, t),
+                _ if infinite(a) && infinite(b) => Err(Fault::unsupported(format!(
+                    "comparing the infinite sets {a} and {b}"
+                ))),
+                // an infinite set and a finite one
+                _ => Ok(false),
+            }
+        }
+        _ if infinite(a) || infinite(b) => Ok(false),
+        _ => {
+            let (x, y) = (a.members()?, b.members()?);
+            eq(&Value::Set(x), &Value::Set(y))
+        }
+    }
+}
+
+/// Whether a lazy set is infinite
+pub fn is_infinite(l: &Lazy) -> bool {
+    match l {
+        Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings => true,
+        Lazy::Seq(s) => !matches!(s, Value::Set(xs) if xs.is_empty()),
+        Lazy::Interval(..) => false,
+        Lazy::Subset(s) => matches!(s, Value::Lazy(l) if is_infinite(l)),
+        Lazy::FunSet(d, r) => {
+            let inf = |v: &Value| matches!(v, Value::Lazy(l) if is_infinite(l));
+            let empty = |v: &Value| matches!(v, Value::Set(xs) if xs.is_empty());
+            (inf(d) && !empty(r)) || (inf(r) && !empty(d))
+        }
+        Lazy::RecSet(fs) => fs
+            .iter()
+            .any(|(_, s)| matches!(s, Value::Lazy(l) if is_infinite(l))),
+        Lazy::Product(ss) => ss
+            .iter()
+            .any(|s| matches!(s, Value::Lazy(l) if is_infinite(l))),
+        Lazy::Cup(..) | Lazy::Diff(..) => true,
+    }
+}
+
+impl Lazy {
+    /// The set as an expression, without listing it
+    fn write_unlisted(&self, out: &mut String) {
+        let infix = |out: &mut String, xs: &[&Value], op: &str| {
+            for (i, x) in xs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(op);
+                }
+                x.write_tla(out);
+            }
+        };
+        match self {
+            Lazy::Subset(s) => {
+                out.push_str("SUBSET ");
+                s.write_tla(out);
+            }
+            Lazy::FunSet(d, r) => {
+                out.push('[');
+                infix(out, &[d, r], " -> ");
+                out.push(']');
+            }
+            Lazy::RecSet(fs) => {
+                out.push('[');
+                for (i, (n, s)) in fs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    out.push_str(n.as_str());
+                    out.push_str(" : ");
+                    s.write_tla(out);
+                }
+                out.push(']');
+            }
+            Lazy::Product(ss) => infix(out, &ss.iter().collect::<Vec<_>>(), " \\X "),
+            Lazy::Cup(a, b) => infix(out, &[a, b], " \\cup "),
+            Lazy::Diff(a, b) => infix(out, &[a, b], " \\ "),
+            l => Value::Lazy(Rc::new(l.clone())).write_tla(out),
+        }
+    }
+}
+
+/// Sorts and deduplicates `xs` in TLC's order, failing where TLC cannot compare two
+pub fn sort_dedup(xs: &mut Vec<Value>) -> R<()> {
+    try_sort_by(xs, cmp)?;
+    let mut err = None;
+    xs.dedup_by(|b, a| match eq(a, b) {
+        Ok(e) => e,
+        Err(f) => {
+            err.get_or_insert(f);
+            false
+        }
+    });
+    match err {
+        Some(f) => Err(f),
+        None => Ok(()),
+    }
+}
+
+/// A stable sort by a fallible comparison, stopping at the first that fails
+pub fn try_sort_by<T>(v: &mut [T], mut f: impl FnMut(&T, &T) -> R<Ordering>) -> R<()> {
+    // most sets are built in order already
+    let mut sorted = true;
+    for w in v.windows(2) {
+        if f(&w[0], &w[1])? == Ordering::Greater {
+            sorted = false;
+            break;
+        }
+    }
+    if sorted {
+        return Ok(());
+    }
+    let mut err = None;
+    v.sort_by(|a, b| match f(a, b) {
+        Ok(o) => o,
+        Err(e) => {
+            err.get_or_insert(e);
+            Ordering::Equal
+        }
+    });
+    match err {
+        Some(e) => Err(e),
+        None => Ok(()),
+    }
+}
+
+/// A function's canonical form from its graph sorted by key, keys distinct
+pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>) -> Value {
+    if kv.is_empty() {
+        return Value::empty_seq();
+    }
+    let is_seq = kv
+        .iter()
+        .enumerate()
+        .all(|(i, (k, _))| matches!(k, Value::Int(n) if *n == i as i64 + 1));
+    if is_seq {
+        return Value::Seq(kv.into_iter().map(|(_, v)| v).collect());
+    }
+    if kv.iter().all(|(k, _)| matches!(k, Value::Str(_))) {
+        return Value::Rec(
+            kv.into_iter()
+                .map(|(k, v)| match k {
+                    Value::Str(a) => (a, v),
+                    _ => unreachable!("every key is a string"),
+                })
+                .collect(),
+        );
+    }
+    Value::Fun(Rc::from(kv))
+}
+
+fn normalize_in_place(v: &mut Value) -> R<()> {
+    if let Value::Lazy(l) = v {
+        *v = materialize(l)?;
+    }
+    Ok(())
+}
+
+/// How many members a lazy set has, or None when infinite or too many to count
+pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
+    let len = |v: &Value| -> R<Option<u64>> {
+        match v {
+            Value::Set(xs) => Ok(Some(xs.len() as u64)),
+            Value::Lazy(l) => lazy_len(l),
+            v => Err(Fault::eval(format!(
+                "Attempted to enumerate {} {v}, which is not a set",
+                v.describe()
+            ))),
+        }
+    };
+    Ok(match l {
+        Lazy::Interval(a, b) => Some(if b < a { 0 } else { (b - a + 1) as u64 }),
+        Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => None,
+        Lazy::Seq(s) => match len(s)? {
+            Some(0) => Some(1),
+            _ => None,
+        },
+        Lazy::Subset(s) => match len(s)? {
+            Some(n) if n < 63 => Some(1u64 << n),
+            _ => None,
+        },
+        Lazy::FunSet(d, r) => match (len(d)?, len(r)?) {
+            (Some(0), _) => Some(1),
+            (Some(n), Some(m)) => u32::try_from(n).ok().and_then(|n| m.checked_pow(n)),
+            _ => None,
+        },
+        Lazy::RecSet(fs) => {
+            let mut n: u64 = 1;
+            for (_, s) in fs {
+                match len(s)? {
+                    Some(k) => match n.checked_mul(k) {
+                        Some(x) => n = x,
+                        None => return Ok(None),
+                    },
+                    None => return Ok(None),
+                }
+            }
+            Some(n)
+        }
+        Lazy::Product(ss) => {
+            let mut n: u64 = 1;
+            for s in ss {
+                match len(s)? {
+                    Some(k) => match n.checked_mul(k) {
+                        Some(x) => n = x,
+                        None => return Ok(None),
+                    },
+                    None => return Ok(None),
+                }
+            }
+            Some(n)
+        }
+    })
+}
+
+/// `r`, sorting `what`, which TLC sorts only when it must, searching a set it built in the
+/// order written until then: a comparison that fails sorting may be one TLC never makes
+fn unsorted(r: R<()>, what: &str) -> R<()> {
+    r.map_err(|f| match f {
+        Fault::Eval(why) => Fault::unsupported(format!(
+            "sorting {what}, which TLC sorts only when it must: {why}"
+        )),
+        u => u,
+    })
+}
+
+/// A lazy set listed, or Unsupported when it is infinite or too large
+pub fn materialize(l: &Lazy) -> R<Value> {
+    match lazy_len(l)? {
+        Some(n) if n <= LIST_LIMIT => {}
+        Some(n) => {
+            return Err(Fault::unsupported(format!(
+                "listing a set of {n} members, more than the interpreter lists"
+            )));
+        }
+        None => {
+            let mut s = String::new();
+            Value::Lazy(Rc::new(l.clone())).write_tla(&mut s);
+            return Err(Fault::unsupported(format!(
+                "listing the infinite or very large set {s}"
+            )));
+        }
+    }
+    match l {
+        Lazy::Interval(a, b) => Ok(Value::set_sorted((*a..=*b).map(Value::Int).collect())),
+        Lazy::Seq(_) => Ok(Value::set_sorted(vec![Value::empty_seq()])),
+        Lazy::Subset(s) => {
+            let base = s.members()?;
+            let n = base.len();
+            let mut out = Vec::with_capacity(1 << n);
+            // by size, then members in order: TLC's order on sets
+            for k in 0..=n {
+                let mut idx: Vec<usize> = (0..k).collect();
+                loop {
+                    out.push(Value::set_sorted(
+                        idx.iter().map(|&i| base[i].clone()).collect(),
+                    ));
+                    // the next k-combination in lexicographic order
+                    let mut i = k;
+                    let mut advanced = false;
+                    while i > 0 {
+                        i -= 1;
+                        if idx[i] < n - k + i {
+                            idx[i] += 1;
+                            for j in i + 1..k {
+                                idx[j] = idx[j - 1] + 1;
+                            }
+                            advanced = true;
+                            break;
+                        }
+                    }
+                    if !advanced {
+                        break;
+                    }
+                }
+            }
+            Ok(Value::set_sorted(out))
+        }
+        Lazy::FunSet(d, r) => {
+            let (dom, rng) = (d.members()?, r.members()?);
+            let mut out = Vec::new();
+            let mut idx = vec![0usize; dom.len()];
+            if !dom.is_empty() && rng.is_empty() {
+                return Ok(Value::empty_set());
+            }
+            loop {
+                let kv: Vec<(Value, Value)> = dom
+                    .iter()
+                    .zip(&idx)
+                    .map(|(k, &i)| (k.clone(), rng[i].clone()))
+                    .collect();
+                out.push(fun_sorted(kv));
+                // the last key changes fastest
+                let mut j = dom.len();
+                loop {
+                    if j == 0 {
+                        return Value::set(out);
+                    }
+                    j -= 1;
+                    idx[j] += 1;
+                    if idx[j] < rng.len() {
+                        break;
+                    }
+                    idx[j] = 0;
+                }
+            }
+        }
+        Lazy::RecSet(fs) => {
+            let sets: Vec<Rc<[Value]>> = fs.iter().map(|(_, s)| s.members()).collect::<R<_>>()?;
+            if sets.iter().any(|s| s.is_empty()) {
+                return Ok(Value::empty_set());
+            }
+            let mut out = Vec::new();
+            let mut idx = vec![0usize; fs.len()];
+            loop {
+                let rec: Vec<(Atom, Value)> = fs
+                    .iter()
+                    .zip(&idx)
+                    .zip(&sets)
+                    .map(|(((a, _), &i), s)| (a.clone(), s[i].clone()))
+                    .collect();
+                out.push(Value::Rec(Rc::from(rec)));
+                let mut j = fs.len();
+                loop {
+                    if j == 0 {
+                        return Value::set(out);
+                    }
+                    j -= 1;
+                    idx[j] += 1;
+                    if idx[j] < sets[j].len() {
+                        break;
+                    }
+                    idx[j] = 0;
+                }
+            }
+        }
+        Lazy::Product(ss) => {
+            let sets: Vec<Rc<[Value]>> = ss.iter().map(Value::members).collect::<R<_>>()?;
+            if sets.iter().any(|s| s.is_empty()) {
+                return Ok(Value::empty_set());
+            }
+            let mut out = Vec::new();
+            let mut idx = vec![0usize; ss.len()];
+            loop {
+                out.push(Value::Seq(
+                    idx.iter().zip(&sets).map(|(&i, s)| s[i].clone()).collect(),
+                ));
+                let mut j = ss.len();
+                loop {
+                    if j == 0 {
+                        return Value::set(out);
+                    }
+                    j -= 1;
+                    idx[j] += 1;
+                    if idx[j] < sets[j].len() {
+                        break;
+                    }
+                    idx[j] = 0;
+                }
+            }
+        }
+        Lazy::Nat | Lazy::Int | Lazy::Real | Lazy::Strings | Lazy::Cup(..) | Lazy::Diff(..) => {
+            unreachable!("lazy_len counts no infinite set")
+        }
+    }
+}
+
+/// `x \in s`, as TLC decides it
+pub fn member(x: &Value, s: &Value) -> R<bool> {
+    match s {
+        Value::Set(xs) => {
+            let mut lo = 0;
+            let mut hi = xs.len();
+            while lo < hi {
+                let mid = (lo + hi) / 2;
+                match cmp(&xs[mid], x)? {
+                    Ordering::Less => lo = mid + 1,
+                    Ordering::Greater => hi = mid,
+                    Ordering::Equal => return Ok(true),
+                }
+            }
+            Ok(false)
+        }
+        Value::Lazy(l) => lazy_member(x, l, s),
+        v => Err(Fault::eval(format!(
+            "Attempted to check if {} {x} is in {} {v}, which is not a set",
+            x.describe(),
+            v.describe()
+        ))),
+    }
+}
+
+fn untyped(x: &Value) -> bool {
+    matches!(x, Value::Model(m) if model_type(m).is_none())
+}
+
+fn lazy_member(x: &Value, l: &Lazy, s: &Value) -> R<bool> {
+    let wrong = || -> R<bool> {
+        if untyped(x) {
+            Ok(false)
+        } else {
+            Err(Fault::eval(format!(
+                "Attempted to check if the value {x} is in {s}, which TLC cannot decide"
+            )))
+        }
+    };
+    match l {
+        Lazy::Interval(a, b) => match x {
+            Value::Int(i) => Ok(a <= i && i <= b),
+            // the domain of an empty function, which is 1..0 to TLC only when it holds it as
+            // the tuple <<>>
+            _ if b < a && !untyped(x) => Err(Fault::unsupported(format!(
+                "testing {x} against the empty domain {s}, which TLC decides by how it built it"
+            ))),
+            _ => wrong(),
+        },
+        Lazy::Nat => match x {
+            Value::Int(i) => Ok(*i >= 0),
+            _ => wrong(),
+        },
+        Lazy::Int | Lazy::Real => match x {
+            Value::Int(_) => Ok(true),
+            _ => wrong(),
+        },
+        Lazy::Strings => match x {
+            Value::Str(_) => Ok(true),
+            _ => wrong(),
+        },
+        Lazy::Subset(base) => {
+            if !x.is_set() {
+                return wrong();
+            }
+            for m in x.members()?.iter() {
+                if !member(m, base)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Lazy::FunSet(d, r) => {
+            if !x.is_fcn() {
+                return wrong();
+            }
+            if !eq(&x.domain()?, d)? {
+                return Ok(false);
+            }
+            for (_, v) in x.graph().unwrap_or_default() {
+                if !member(&v, r)? {
+                    return Ok(false);
+                }
+            }
+            Ok(true)
+        }
+        Lazy::RecSet(fs) => match x {
+            Value::Rec(xs) => {
+                if xs.len() != fs.len() || xs.iter().zip(fs).any(|(p, q)| p.0 != q.0) {
+                    return Ok(false);
+                }
+                for ((_, v), (_, s)) in xs.iter().zip(fs) {
+                    if !member(v, s)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // TLC asks a function or tuple for its record form, which it has only on strings
+            Value::Seq(xs) if xs.is_empty() => Ok(false),
+            _ if x.is_fcn() => Err(Fault::eval(format!(
+                "Attempted to check if non-record\n{x}\nis in the set of records:\n{s}"
+            ))),
+            _ => wrong(),
+        },
+        Lazy::Cup(a, b) => Ok(member(x, a)? || member(x, b)?),
+        Lazy::Diff(a, b) => Ok(member(x, a)? && !member(x, b)?),
+        Lazy::Product(ss) => match x {
+            Value::Seq(xs) => {
+                if xs.len() != ss.len() {
+                    return Ok(false);
+                }
+                for (v, s) in xs.iter().zip(ss) {
+                    if !member(v, s)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // TLC asks a function for its tuple form, and stops on a key that is no integer
+            Value::Fun(kv) if kv.iter().all(|(k, _)| matches!(k, Value::Int(_))) => Ok(false),
+            _ if x.is_fcn() => Err(Fault::eval(format!(
+                "Attempted to check if non-tuple\n{x}\nis in the set of tuples:\n{s}"
+            ))),
+            _ => wrong(),
+        },
+        Lazy::Seq(s) => match x {
+            Value::Seq(xs) => {
+                for v in xs.iter() {
+                    if !member(v, s)? {
+                        return Ok(false);
+                    }
+                }
+                Ok(true)
+            }
+            // a function or record here has no tuple form, as Seq only holds its sequences
+            // as tuples: TLC stops
+            _ if x.is_fcn() => Err(Fault::eval(format!(
+                "Attempted to check if the value:\n{x}\nis an element of {s}."
+            ))),
+            _ => wrong(),
+        },
+    }
+}
+
+/// `a \subseteq b`
+pub fn subseteq(a: &Value, b: &Value) -> R<bool> {
+    if let (Value::Lazy(x), Value::Lazy(y)) = (a, b) {
+        match (&**x, &**y) {
+            (Lazy::Interval(p, q), Lazy::Interval(r, s)) => return Ok(q < p || (r <= p && q <= s)),
+            (Lazy::Interval(p, q), Lazy::Nat) => return Ok(q < p || *p >= 0),
+            (Lazy::Interval(..) | Lazy::Nat, Lazy::Int) => return Ok(true),
+            (Lazy::Nat, Lazy::Nat) | (Lazy::Int, Lazy::Int) => return Ok(true),
+            _ => {}
+        }
+    }
+    if !b.is_set() {
+        return Err(Fault::eval(format!(
+            "Attempted to check if {a} is a subset of {} {b}, which is not a set",
+            b.describe()
+        )));
+    }
+    for x in a.members()?.iter() {
+        if !member(x, b)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn functions_take_their_canonical_form() {
+        let i = Interner::default();
+        let a = i.atom("a");
+        let seq = Value::fun(vec![
+            (Value::Int(2), Value::Int(20)),
+            (Value::Int(1), Value::Int(10)),
+        ])
+        .unwrap();
+        assert!(matches!(seq, Value::Seq(_)));
+        assert_eq!(seq.to_string(), "<<10, 20>>");
+        let rec = Value::fun(vec![(Value::Str(a.clone()), Value::Int(1))]).unwrap();
+        assert_eq!(rec, Value::rec(vec![(a, Value::Int(1))]).unwrap());
+        assert_eq!(rec.to_string(), "[a |-> 1]");
+        let empty = Value::fun(vec![]).unwrap();
+        assert_eq!(empty, Value::empty_seq());
+    }
+
+    #[test]
+    fn strings_sort_by_interning_and_clashes_are_errors() {
+        let i = Interner::with_order(["b".to_string(), "a".to_string()]);
+        let (a, b) = (Value::Str(i.atom("a")), Value::Str(i.atom("b")));
+        let s = Value::set(vec![a.clone(), b.clone(), a.clone()]).unwrap();
+        assert_eq!(s.to_string(), "{\"b\", \"a\"}");
+        assert!(eq(&Value::Int(1), &a).is_err());
+        let nil = Value::Model(i.atom("Nil"));
+        assert!(!eq(&nil, &Value::Int(1)).unwrap());
+        let mixed = Value::set(vec![Value::Int(2), nil.clone(), Value::Int(1)]).unwrap();
+        assert_eq!(mixed.to_string(), "{Nil, 1, 2}");
+    }
+
+    #[test]
+    fn lazy_sets_list_in_tlc_order() {
+        let base = Value::set(vec![Value::Int(1), Value::Int(2)]).unwrap();
+        let subsets = materialize(&Lazy::Subset(base.clone())).unwrap();
+        assert_eq!(subsets.to_string(), "{{}, {1}, {2}, {1, 2}}");
+        let fs = materialize(&Lazy::FunSet(base.clone(), base.clone())).unwrap();
+        assert_eq!(fs.to_string(), "{<<1, 1>>, <<1, 2>>, <<2, 1>>, <<2, 2>>}");
+        let f = Value::seq(vec![Value::Int(2), Value::Int(1)]).unwrap();
+        assert!(member(&f, &Value::Lazy(Rc::new(Lazy::FunSet(base.clone(), base)))).unwrap());
+        let nat = Value::Lazy(Rc::new(Lazy::Nat));
+        assert!(member(&Value::Int(3), &nat).unwrap());
+        assert!(matches!(
+            materialize(&Lazy::Nat),
+            Err(Fault::Unsupported(_))
+        ));
+    }
+}

@@ -1,0 +1,342 @@
+//! The tier-0 interpreter end to end: a cold check runs in process with no generator, a
+//! search past the interpreter's limits goes to the compiled model, a compiled check that
+//! the generator refuses or whose encoding overflows falls back to the interpreter, and
+//! `--cpu-backend interp` forces it
+//!
+//! The models in `tests/specs/tier0` use what the compiled model cannot hold (LAMBDA,
+//! `Seq(Int)`, `SUBSET` of a variable, records of different shapes, domains that grow per
+//! key, a counter with no bound) and carry TLC's counts (2026.12.01, rev faafd17)
+
+#[path = "support/harness.rs"]
+mod harness;
+
+use std::process::{Command, Output};
+
+use serde_json::Value;
+
+use harness::{counts, json, tier0, warpspec};
+
+const DIR: &str = "cli/tests/specs/tier0";
+
+fn spec(name: &str) -> String {
+    format!("{DIR}/{name}.tla")
+}
+
+/// A cold `--cpu --json` check of `name` with tier 0 on and the environment `env`
+fn cold(name: &str, env: &[(&str, &str)]) -> Output {
+    let s = spec(name);
+    let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
+    cmd.envs(env.iter().copied());
+    cmd.output().expect("run warpspec")
+}
+
+fn outcome(v: &Value) -> &str {
+    v["tier0"]["outcome"].as_str().unwrap_or("none")
+}
+
+/// Models the interpreter checks and the compiled model refuses or cannot hold, with TLC's
+/// distinct and generated states and depth
+const PASSING: &[(&str, (u64, u64, u64))] = &[
+    // LAMBDA arguments, operator parameters, recursion over one, SelectSeq
+    ("Lambda", (3, 3, 3)),
+    // Seq(Int), Nat, SUBSET of a variable, Nat \ seen
+    ("Unbounded", (6, 7, 6)),
+    // acc[g][n] with inner domains 1..g
+    ("Ledger", (64, 193, 7)),
+    // acc[g][n] with inner domains that grow from {}
+    ("GrowingDomains", (28, 58, 4)),
+    // a variable holding records of different shapes
+    ("Messages", (4, 13, 2)),
+    // SYMMETRY over a union of Permutations sets, which TLC closes into a group
+    ("SymUnion", (4, 7, 3)),
+];
+
+#[test]
+fn a_cold_check_runs_in_process_without_the_generator() {
+    // a generator that does not exist proves the check spawns none
+    let out = cold("Lambda", &[("WARPSPEC_GEN", "/nonexistent/tla-gpu-gen")]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(outcome(&v), "checked", "{v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(counts(&v), (3, 3, 3));
+}
+
+#[test]
+fn the_interpreter_reaches_tlcs_counts_where_the_compiled_model_cannot() {
+    for &(name, want) in PASSING {
+        let v = json(&cold(name, &[]));
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+        assert_eq!(outcome(&v), "checked", "{name}: {v}");
+        assert_eq!(counts(&v), want, "{name}");
+    }
+}
+
+#[test]
+fn a_violation_past_the_compiled_encoding_is_tlcs() {
+    // without tier 0 the compiled model stops at x = 32 with an encoding overflow
+    let s = spec("Runaway");
+    let out = warpspec(&["check", &s, "--cpu", "--no-cache", "--json"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+
+    // cold, the interpreter finds TLC's violation; promoted at once, the compiled check
+    // overflows and falls back to it
+    for (env, how) in [
+        (None, "checked"),
+        (Some(("WARPSPEC_TIER0_MAX_STATES", "1")), "fallback"),
+    ] {
+        let out = cold("Runaway", &env.into_iter().collect::<Vec<_>>());
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(outcome(&v), how, "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 41, "TLC's trace has 41 states");
+        assert_eq!(trace[40]["vars"]["x"], 40);
+        assert_eq!(trace[40]["vars"]["log"].as_array().map(Vec::len), Some(40));
+    }
+}
+
+#[test]
+fn a_compiled_check_the_generator_refuses_or_overflows_falls_back() {
+    // a limit of one state promotes every check, so the compiled model runs first
+    let promote = [("WARPSPEC_TIER0_MAX_STATES", "1")];
+    // the compiled model checks the rest itself
+    let refused = PASSING
+        .iter()
+        .filter(|(n, _)| ["Unbounded", "GrowingDomains"].contains(n));
+    for &(name, want) in refused {
+        let v = json(&cold(name, &promote));
+        assert_eq!(v["result"], "ok", "{name}: {v}");
+        assert_eq!(outcome(&v), "fallback", "{name}: {v}");
+        assert_eq!(counts(&v), want, "{name}");
+        let notes = v["notes"].to_string();
+        assert!(
+            notes.contains("the tier-0 interpreter checked it instead"),
+            "{name}: {notes}"
+        );
+    }
+}
+
+/// A PROPERTY's state predicate fails on an initial state and its `[][A]_v` on a step, as
+/// TLC reports them: exit 13, named for the definition the conjunct is the body of
+#[test]
+fn property_conjuncts_are_checked_as_tlc_checks_them() {
+    let p = spec("Properties");
+    for (cfg, kind, name, last) in [
+        ("PropertiesAction", "action", "Small", (3, 0)),
+        ("PropertiesInitial", "initial", "YZero", (0, 1)),
+    ] {
+        let cfg = format!("{DIR}/{cfg}.cfg");
+        let out = tier0(&["check", &p, &cfg, "--cpu", "--no-cache", "--json"])
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(13), "{cfg}: {v}");
+        assert_eq!(outcome(&v), "checked", "{cfg}: {v}");
+        assert_eq!(v["violation"]["kind"], kind, "{cfg}: {v}");
+        assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        let end = &trace[trace.len() - 1]["vars"];
+        assert_eq!(
+            (&end["x"], &end["y"]),
+            (&last.0.into(), &last.1.into()),
+            "{cfg}: {v}"
+        );
+    }
+}
+
+#[test]
+fn a_search_past_the_limit_is_promoted_to_the_compiled_model() {
+    let v = json(&cold("Ledger", &[("WARPSPEC_TIER0_MAX_STATES", "5")]));
+    assert_eq!(outcome(&v), "promoted", "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    assert_eq!(counts(&v), (64, 193, 7));
+}
+
+#[test]
+fn forcing_the_interpreter_stops_on_what_it_does_not_evaluate() {
+    let s = spec("Eventually");
+    // auto leaves the liveness property to the compiled model
+    let v = json(&cold("Eventually", &[]));
+    assert_eq!(outcome(&v), "declined", "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (3, 3, 3));
+
+    let out = tier0(&["check", &s, "--cpu-backend", "interp", "--json"])
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        msg.starts_with("unsupported by the tier-0 interpreter"),
+        "{msg}"
+    );
+
+    // forced, it checks with no limit
+    let out = tier0(&[
+        "check",
+        &spec("Ledger"),
+        "--cpu-backend",
+        "interp",
+        "--json",
+    ])
+    .env("WARPSPEC_TIER0_MAX_STATES", "5")
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(outcome(&v), "checked", "{v}");
+    assert_eq!(counts(&v), (64, 193, 7));
+}
+
+#[test]
+fn a_warm_cache_runs_the_compiled_model() {
+    let dir = harness::target().join("cli-test-tier0-cache");
+    let _ = std::fs::remove_dir_all(&dir);
+    let s = spec("Ledger");
+    let run = |tier0_on: &str| {
+        // a cache of its own, which the first run fills
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["check", &s, "--cpu", "--json", "--cache-dir"])
+            .arg(&dir)
+            .env("WARPSPEC_GEN", harness::generator())
+            .env("WARPSPEC_TIER0", tier0_on)
+            .current_dir(harness::repo())
+            .output()
+            .expect("run warpspec");
+        json(&out)
+    };
+    run("off");
+    let v = run("on");
+    assert_eq!(v["cache"]["hit"], true, "{v}");
+    assert_eq!(outcome(&v), "none", "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+/// The default backend never runs cargo or rustc: with `CARGO` and `RUSTC` pointing nowhere,
+/// no toolchain on `PATH`, and a `cargo` and `rustc` there that record being run, a model the
+/// JIT runs, one it cannot (a VIEW), one whose encoding overflows and one both tiers refuse
+/// all finish without either
+#[cfg(unix)]
+#[test]
+fn the_default_backend_never_runs_cargo_or_rustc() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let dir = harness::target().join("cli-test-no-rust");
+    let _ = std::fs::remove_dir_all(&dir);
+    let bin = dir.join("bin");
+    std::fs::create_dir_all(&bin).expect("create the fake toolchain's directory");
+    let ran = dir.join("ran");
+    for tool in ["cargo", "rustc"] {
+        let p = bin.join(tool);
+        let script = format!("#!/bin/sh\necho {tool} >> '{}'\nexit 1\n", ran.display());
+        std::fs::write(&p, script).expect("write a fake tool");
+        std::fs::set_permissions(&p, std::fs::Permissions::from_mode(0o755))
+            .expect("make the fake tool executable");
+    }
+    // the PATH without any directory that holds a real cargo or rustc
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let kept = std::env::split_paths(&path)
+        .filter(|d| !d.join("cargo").exists() && !d.join("rustc").exists());
+    let path = std::env::join_paths(std::iter::once(bin.clone()).chain(kept)).expect("a PATH");
+
+    let check = |args: &[&str], env: &[(&str, &str)]| {
+        let mut cmd = tier0(args);
+        cmd.env("PATH", &path)
+            .env("CARGO", "/nonexistent/cargo")
+            .env("RUSTC", "/nonexistent/rustc")
+            .env_remove("WARPSPEC_CPU_BACKEND")
+            .envs(env.iter().copied());
+        let out = cmd.output().expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    let promote = [("WARPSPEC_TIER0_MAX_STATES", "1")];
+    let countdown = "cli/tests/specs/Countdown.tla";
+
+    // the JIT, past tier 0's limit
+    let ledger = spec("Ledger");
+    let (code, v) = check(
+        &["check", &ledger, "--cpu", "--no-cache", "--json"],
+        &promote,
+    );
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(
+        (outcome(&v), &v["cpu_backend"]),
+        ("promoted", &"jit".into()),
+        "{v}"
+    );
+    assert_eq!(counts(&v), (64, 193, 7));
+
+    // a VIEW, cold and past the limit, where the JIT refuses it: TLC's counts either way
+    let view = "cli/tests/specs/CountdownView.cfg";
+    for (env, how) in [(&[][..], "checked"), (&promote[..], "fallback")] {
+        let (code, v) = check(
+            &["check", countdown, view, "--cpu", "--no-cache", "--json"],
+            env,
+        );
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(
+            (outcome(&v), &v["cpu_backend"]),
+            (how, &"interp".into()),
+            "{v}"
+        );
+        assert_eq!(counts(&v), (2, 3, 2));
+    }
+
+    // an encoding overflow: TLC's violation
+    let runaway = spec("Runaway");
+    let (code, v) = check(
+        &["check", &runaway, "--cpu", "--no-cache", "--json"],
+        &promote,
+    );
+    assert_eq!(code, Some(12), "{v}");
+    assert_eq!(outcome(&v), "fallback", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(41), "{v}");
+
+    // a variable held as handles into the interned arena, which the JIT runs, cold on tier 0
+    // and promoted to the JIT: TLC's counts either way
+    for (env, how, backend) in [
+        (&[][..], "checked", "interp"),
+        (&promote[..], "promoted", "jit"),
+    ] {
+        let (code, v) = check(
+            &[
+                "check",
+                "specs/regress/InternSym.tla",
+                "--cpu",
+                "--no-cache",
+                "--json",
+            ],
+            env,
+        );
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(outcome(&v), how, "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        assert_eq!(counts(&v), (31, 86, 3), "{v}");
+    }
+
+    // liveness under a VIEW, which the generator and the interpreter both refuse, stops with
+    // the generator's reason rather than reaching for rustc
+    let live = "cli/tests/specs/CountdownViewLive.cfg";
+    let (code, v) = check(
+        &["check", countdown, live, "--cpu", "--no-cache", "--json"],
+        &[],
+    );
+    assert_eq!(code, Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    assert_eq!(outcome(&v), "refused", "{v}");
+
+    assert!(
+        !ran.exists(),
+        "the default backend ran {}",
+        std::fs::read_to_string(&ran).unwrap_or_default()
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}

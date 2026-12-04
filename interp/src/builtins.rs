@@ -1,0 +1,463 @@
+//! The standard modules' operators, evaluated natively as TLC's Java does
+
+use std::rc::Rc;
+
+use crate::error::{Fault, R};
+use crate::eval::{Binding, Closure, Ctx, Env, Machine, lookup};
+use crate::ir::{Bi, Expr};
+use crate::value::{self, Lazy, Value, is_infinite, lazy_len};
+
+/// TLC's integers are 32-bit, and leaving that range is its error
+fn int(n: i64, what: &str) -> R<Value> {
+    if n < i64::from(i32::MIN) || n > i64::from(i32::MAX) {
+        return Err(Fault::eval(format!(
+            "Overflow when computing the value of {what}: TLC's integers are 32-bit"
+        )));
+    }
+    Ok(Value::Int(n))
+}
+
+/// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
+enum Chars {
+    Str(Vec<u16>),
+    Seq(Rc<[Value]>),
+}
+
+impl Machine<'_> {
+    /// The string of the UTF-16 units `units`, interned when first built, as TLC interns
+    /// the strings its operators build, which orders them
+    fn string(&self, units: &[u16]) -> Value {
+        Value::Str(self.prog.interner.atom(&String::from_utf16_lossy(units)))
+    }
+}
+
+fn seq_of(v: &Value, op: &str) -> R<Rc<[Value]>> {
+    match v {
+        Value::Seq(xs) => Ok(xs.clone()),
+        v => Err(Fault::eval(format!(
+            "Attempted to apply {op} to {} {v}, which is not a sequence",
+            v.describe()
+        ))),
+    }
+}
+
+impl<'p> Machine<'p> {
+    /// The operator an argument expression passes
+    pub(crate) fn closure_of(&self, a: &'p Expr, env: &Env<'p>) -> R<Closure<'p>> {
+        match a {
+            Expr::Lambda(l) => Ok(Closure::Lambda(l, env.clone())),
+            Expr::OpRef(id) => Ok(Closure::Global(*id)),
+            Expr::Local(s) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Op(c) => Ok(c.clone()),
+                    Binding::Let(d, _) => Ok(Closure::Let(d, frame.clone())),
+                    _ => Err(Fault::unsupported("a value passed for an operator")),
+                }
+            }
+            _ => Err(Fault::unsupported("an expression passed for an operator")),
+        }
+    }
+
+    pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let ev = |i: usize| self.eval(&args[i], env, cx);
+        let ints = || -> R<(i64, i64)> { Ok((ev(0)?.as_int()?, ev(1)?.as_int()?)) };
+        match bi {
+            Bi::Plus => {
+                let (a, b) = ints()?;
+                int(a + b, "+")
+            }
+            Bi::Minus => {
+                let (a, b) = ints()?;
+                int(a - b, "-")
+            }
+            Bi::Times => {
+                let (a, b) = ints()?;
+                int(a * b, "*")
+            }
+            Bi::Div => {
+                let (a, b) = ints()?;
+                if b == 0 {
+                    return Err(Fault::eval("The second argument of \\div is 0."));
+                }
+                int(floor_div(a, b), "\\div")
+            }
+            Bi::Mod => {
+                let (a, b) = ints()?;
+                if b <= 0 {
+                    return Err(Fault::eval(format!(
+                        "The second argument of % should be a positive number, but instead it is: {b}"
+                    )));
+                }
+                int(a.rem_euclid(b), "%")
+            }
+            Bi::Pow => {
+                let (a, b) = ints()?;
+                if b < 0 {
+                    return Err(Fault::eval(format!(
+                        "Trying to raise a number to the negative power {b}"
+                    )));
+                }
+                if a == 0 && b == 0 {
+                    return Err(Fault::eval("0 ^ 0 is undefined."));
+                }
+                let r = u32::try_from(b)
+                    .ok()
+                    .and_then(|b| a.checked_pow(b))
+                    .ok_or_else(|| {
+                        Fault::eval(
+                            "Overflow when computing the value of ^: TLC's integers are 32-bit",
+                        )
+                    })?;
+                int(r, "^")
+            }
+            Bi::Lt => ints().map(|(a, b)| Value::Bool(a < b)),
+            Bi::Gt => ints().map(|(a, b)| Value::Bool(a > b)),
+            Bi::Le => ints().map(|(a, b)| Value::Bool(a <= b)),
+            Bi::Ge => ints().map(|(a, b)| Value::Bool(a >= b)),
+            Bi::Range => {
+                let (a, b) = ints()?;
+                Ok(Value::Lazy(Rc::new(Lazy::Interval(a, b))))
+            }
+            Bi::Neg => int(-ev(0)?.as_int()?, "-"),
+            Bi::Nat => Ok(Value::Lazy(Rc::new(Lazy::Nat))),
+            Bi::IntSet => Ok(Value::Lazy(Rc::new(Lazy::Int))),
+            Bi::Real => Ok(Value::Lazy(Rc::new(Lazy::Real))),
+            Bi::Strings => Ok(Value::Lazy(Rc::new(Lazy::Strings))),
+            Bi::Boolean => Ok(Value::set_sorted(vec![Value::FALSE, Value::TRUE])),
+            Bi::Union => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                let infinite = |v: &Value| matches!(v, Value::Lazy(l) if is_infinite(l));
+                if (infinite(&a) && b.is_set()) || (infinite(&b) && a.is_set()) {
+                    return Ok(Value::Lazy(Rc::new(Lazy::Cup(a, b))));
+                }
+                let mut xs = a.members()?.to_vec();
+                xs.extend(b.members()?.iter().cloned());
+                Value::set(xs)
+            }
+            Bi::Intersect => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                let (small, other) = match (&a, &b) {
+                    (Value::Lazy(l), _) if is_infinite(l) => (b.clone(), a.clone()),
+                    _ => (a.clone(), b.clone()),
+                };
+                let mut out = Vec::new();
+                for x in small.members()?.iter() {
+                    if value::member(x, &other)? {
+                        out.push(x.clone());
+                    }
+                }
+                Ok(Value::set_sorted(out))
+            }
+            Bi::SetMinus => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                if !b.is_set() {
+                    return Err(Fault::eval(format!("Attempted to use {b} as a set")));
+                }
+                if matches!(&a, Value::Lazy(l) if is_infinite(l)) {
+                    return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
+                }
+                let mut out = Vec::new();
+                for x in a.members()?.iter() {
+                    if !value::member(x, &b)? {
+                        out.push(x.clone());
+                    }
+                }
+                Ok(Value::set_sorted(out))
+            }
+            Bi::Subseteq => Ok(Value::Bool(value::subseteq(&ev(0)?, &ev(1)?)?)),
+            Bi::Subset => {
+                let s = ev(0)?;
+                if !s.is_set() {
+                    return Err(Fault::eval(format!(
+                        "Attempted to compute SUBSET of {} {s}, which is not a set",
+                        s.describe()
+                    )));
+                }
+                Ok(Value::Lazy(Rc::new(Lazy::Subset(s))))
+            }
+            Bi::BigUnion => {
+                let s = ev(0)?;
+                let mut xs = Vec::new();
+                for m in s.members()?.iter() {
+                    xs.extend(m.members()?.iter().cloned());
+                }
+                Value::set(xs)
+            }
+            Bi::Domain => ev(0)?.domain(),
+            Bi::Seq => {
+                let s = ev(0)?;
+                if !s.is_set() {
+                    return Err(Fault::eval(format!("Attempted to use {s} as a set")));
+                }
+                Ok(Value::Lazy(Rc::new(Lazy::Seq(s))))
+            }
+            // TLC's Len, Tail and SubSeq take a string as the sequence of its characters, in
+            // Java's UTF-16 units, and the others refuse one
+            Bi::Len => match ev(0)? {
+                Value::Str(a) => Ok(Value::Int(a.as_str().encode_utf16().count() as i64)),
+                v => Ok(Value::Int(seq_of(&v, "Len")?.len() as i64)),
+            },
+            Bi::Concat => match (ev(0)?, ev(1)?) {
+                (Value::Str(a), Value::Str(b)) => {
+                    let s = format!("{}{}", a.as_str(), b.as_str());
+                    Ok(Value::Str(self.prog.interner.atom(&s)))
+                }
+                (a, b) => {
+                    let mut xs = seq_of(&a, "\\o")?.to_vec();
+                    xs.extend(seq_of(&b, "\\o")?.iter().cloned());
+                    Ok(Value::Seq(Rc::from(xs)))
+                }
+            },
+            Bi::Append => {
+                let mut xs = seq_of(&ev(0)?, "Append")?.to_vec();
+                xs.push(ev(1)?.normalized()?);
+                Ok(Value::Seq(Rc::from(xs)))
+            }
+            Bi::Head => {
+                let xs = seq_of(&ev(0)?, "Head")?;
+                xs.first()
+                    .cloned()
+                    .ok_or_else(|| Fault::eval("Attempted to apply Head to the empty sequence."))
+            }
+            Bi::Tail => {
+                let v = ev(0)?;
+                if let Value::Str(a) = &v {
+                    let units: Vec<u16> = a.as_str().encode_utf16().collect();
+                    if units.is_empty() {
+                        return Err(Fault::eval(
+                            "Attempted to apply Tail to the empty sequence.",
+                        ));
+                    }
+                    return Ok(self.string(&units[1..]));
+                }
+                let xs = seq_of(&v, "Tail")?;
+                if xs.is_empty() {
+                    return Err(Fault::eval(
+                        "Attempted to apply Tail to the empty sequence.",
+                    ));
+                }
+                Ok(Value::Seq(Rc::from(&xs[1..])))
+            }
+            Bi::SubSeq => {
+                let v = ev(0)?;
+                let (m, n) = (ev(1)?.as_int()?, ev(2)?.as_int()?);
+                let whole = match &v {
+                    Value::Str(a) => Chars::Str(a.as_str().encode_utf16().collect()),
+                    v => Chars::Seq(seq_of(v, "SubSeq")?),
+                };
+                let len = match &whole {
+                    Chars::Str(u) => u.len(),
+                    Chars::Seq(xs) => xs.len(),
+                };
+                let out_of = |which: &str, k: i64| {
+                    Fault::eval(format!(
+                        "The {which} argument of SubSeq must be in the domain of its first argument:\n{v}\n, but instead it is\n{k}"
+                    ))
+                };
+                let range = if m > n {
+                    0..0
+                } else if m < 1 {
+                    return Err(out_of("second", m));
+                } else if n > len as i64 {
+                    return Err(out_of("third", n));
+                } else {
+                    m as usize - 1..n as usize
+                };
+                Ok(match whole {
+                    Chars::Str(u) => self.string(&u[range]),
+                    Chars::Seq(xs) => Value::Seq(Rc::from(&xs[range])),
+                })
+            }
+            Bi::SelectSeq => {
+                let xs = seq_of(&ev(0)?, "SelectSeq")?;
+                let test = self.closure_of(&args[1], env)?;
+                let mut out = Vec::new();
+                for x in xs.iter() {
+                    if self.apply_closure(&test, vec![x.clone()], cx)?.as_bool()? {
+                        out.push(x.clone());
+                    }
+                }
+                Ok(Value::Seq(Rc::from(out)))
+            }
+            Bi::IsFiniteSet => match ev(0)? {
+                Value::Lazy(l) => Ok(Value::Bool(!is_infinite(&l))),
+                Value::Set(_) => Ok(Value::TRUE),
+                v => Err(Fault::eval(format!(
+                    "Attempted to apply IsFiniteSet to {} {v}, which is not a set",
+                    v.describe()
+                ))),
+            },
+            Bi::Cardinality => match ev(0)? {
+                Value::Set(xs) => Ok(Value::Int(xs.len() as i64)),
+                Value::Lazy(l) => match lazy_len(&l)? {
+                    Some(n) => int(n as i64, "Cardinality"),
+                    None if is_infinite(&l) => Err(Fault::eval(format!(
+                        "Attempted to compute the cardinality of the infinite set {}",
+                        Value::Lazy(l.clone())
+                    ))),
+                    None => Err(Fault::eval(
+                        "Overflow when computing Cardinality: TLC's integers are 32-bit",
+                    )),
+                },
+                v => Err(Fault::eval(format!(
+                    "Attempted to compute the cardinality of {} {v}, which is not a set",
+                    v.describe()
+                ))),
+            },
+            Bi::Print => {
+                let (out, v) = (ev(0)?, ev(1)?);
+                self.prints
+                    .borrow_mut()
+                    .push(vec![out.to_string(), v.to_string()]);
+                Ok(v)
+            }
+            Bi::PrintT => {
+                let out = ev(0)?;
+                self.prints.borrow_mut().push(vec![out.to_string()]);
+                Ok(Value::TRUE)
+            }
+            Bi::Assert => {
+                if ev(0)?.as_bool()? {
+                    return Ok(Value::TRUE);
+                }
+                let msg = ev(1)?;
+                Err(Fault::eval(format!(
+                    "The first argument of Assert evaluated to FALSE; the second argument was:\n{msg}"
+                )))
+            }
+            Bi::TlcGet => match ev(0)? {
+                Value::Int(i) => self.regs.borrow().get(&i).cloned().ok_or_else(|| {
+                    Fault::eval(format!("TLCGet({i}) reads a register TLCSet never set"))
+                }),
+                // primed, it is the level of the successor, one more than the state's
+                Value::Str(s) if s.as_str() == "level" => int(
+                    (self.level.get() + u64::from(cx.primed)) as i64,
+                    "TLCGet(\"level\")",
+                ),
+                v => Err(Fault::unsupported(format!("TLCGet({v})"))),
+            },
+            Bi::TlcSet => match ev(0)? {
+                Value::Int(i) if i < 0 => Err(Fault::eval(format!(
+                    "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
+                ))),
+                Value::Int(i) => {
+                    let v = ev(1)?.normalized()?;
+                    self.regs.borrow_mut().insert(i, v);
+                    Ok(Value::TRUE)
+                }
+                v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
+            },
+            Bi::ColonGt => Value::fun(vec![(ev(0)?, ev(1)?)]),
+            Bi::AtAt => {
+                let (f, g) = (ev(0)?, ev(1)?);
+                let (Some(mut kv), Some(gv)) = (f.graph(), g.graph()) else {
+                    return Err(Fault::eval(format!(
+                        "Attempted to apply @@ to {f} and {g}, which are not both functions"
+                    )));
+                };
+                for (k, v) in gv {
+                    if f.apply(&k)?.is_none() {
+                        kv.push((k, v));
+                    }
+                }
+                Value::fun(kv)
+            }
+            Bi::Permutations => {
+                let s = ev(0)?.members()?;
+                let n = s.len();
+                if n > 9 {
+                    return Err(Fault::unsupported(format!(
+                        "Permutations of a set of {n} members"
+                    )));
+                }
+                let mut out = Vec::new();
+                let mut idx: Vec<usize> = (0..n).collect();
+                permute(&mut idx, 0, &mut |p| {
+                    out.push(value::fun_sorted(
+                        s.iter()
+                            .zip(p)
+                            .map(|(k, &j)| (k.clone(), s[j].clone()))
+                            .collect(),
+                    ));
+                });
+                Value::set(out)
+            }
+            Bi::SortSeq => {
+                let xs = seq_of(&ev(0)?, "SortSeq")?;
+                let lt = self.closure_of(&args[1], env)?;
+                let mut v = xs.to_vec();
+                // an insertion sort: stable, and asks the order only of neighbours
+                for i in 1..v.len() {
+                    let mut j = i;
+                    while j > 0
+                        && self
+                            .apply_closure(&lt, vec![v[j].clone(), v[j - 1].clone()], cx)?
+                            .as_bool()?
+                    {
+                        v.swap(j, j - 1);
+                        j -= 1;
+                    }
+                }
+                Ok(Value::Seq(Rc::from(v)))
+            }
+            Bi::ToString => {
+                let v = ev(0)?;
+                Ok(Value::Str(self.prog.interner.atom(&v.to_string())))
+            }
+            Bi::TlcEval => ev(0),
+            Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
+                "{bi:?}, which TLC computes from the clock or randomness"
+            ))),
+            Bi::MapThenFoldSet => {
+                let op = self.closure_of(&args[0], env)?;
+                let base = ev(1)?;
+                let f = self.closure_of(&args[2], env)?;
+                let choose = self.closure_of(&args[3], env)?;
+                let mut rest = ev(4)?.members()?.to_vec();
+                let mut order = Vec::with_capacity(rest.len());
+                while !rest.is_empty() {
+                    let s = Value::set_sorted(rest.clone());
+                    let x = self.apply_closure(&choose, vec![s], cx)?;
+                    let at = rest
+                        .iter()
+                        .position(|y| value::eq(y, &x).unwrap_or(false))
+                        .ok_or_else(|| {
+                            Fault::eval(format!(
+                                "MapThenFoldSet's choose picked {x}, which is not in the set"
+                            ))
+                        })?;
+                    order.push(rest.remove(at));
+                }
+                let mut acc = base;
+                for x in order.into_iter().rev() {
+                    let fx = self.apply_closure(&f, vec![x], cx)?;
+                    acc = self.apply_closure(&op, vec![fx, acc], cx)?;
+                }
+                Ok(acc)
+            }
+        }
+    }
+}
+
+/// `a \div b`, rounding toward negative infinity
+fn floor_div(a: i64, b: i64) -> i64 {
+    let q = a / b;
+    if (a % b != 0) && ((a < 0) != (b < 0)) {
+        q - 1
+    } else {
+        q
+    }
+}
+
+fn permute(idx: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize])) {
+    if k == idx.len() {
+        f(idx);
+        return;
+    }
+    for i in k..idx.len() {
+        idx.swap(k, i);
+        permute(idx, k + 1, f);
+        idx.swap(k, i);
+    }
+}

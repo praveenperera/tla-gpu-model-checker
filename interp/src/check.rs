@@ -1,0 +1,882 @@
+//! The breadth-first search, as warpspec's CPU runner makes it: level by level, each level's
+//! states expanded in order, every successor counted as generated, duplicates and the ones a
+//! CONSTRAINT prunes included, and a level's failures reported once the level is expanded,
+//! a deadlock before a failed invariant before an error computing a successor
+
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::rc::Rc;
+use std::time::{Duration, Instant};
+
+use serde_json::{Map, Value as Json, json};
+
+use crate::action::{Label, Sink, enumerate_init, enumerate_named};
+use crate::error::{Fault, R};
+use crate::eval::{Ctx, Machine};
+use crate::ir::Expr;
+use crate::load::Program;
+use crate::value::{Atom, Value};
+
+/// When the interpreter gives a search up for the compiled pipeline
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Limits {
+    /// The most distinct states it keeps
+    pub max_distinct: Option<u64>,
+    /// The longest it searches
+    pub max_elapsed: Option<Duration>,
+}
+
+/// What a finished search counted, as the runner's summary counts it
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Stats {
+    /// Initial states, before the CONSTRAINT
+    pub init: u64,
+    pub distinct: u64,
+    pub generated: u64,
+    /// The levels expanded
+    pub depth: u64,
+    pub widest_level: u64,
+    pub seconds: f64,
+}
+
+/// How a search ended
+#[derive(Clone, Debug, PartialEq)]
+pub enum Verdict {
+    Passed,
+    /// A state falsifies an invariant, or a PROPERTY's `[]P`
+    Violated {
+        invariant: String,
+    },
+    /// Evaluating an invariant raised an error TLC raises too
+    InvariantError {
+        invariant: String,
+        message: String,
+    },
+    Deadlock,
+    /// A PROPERTY's state predicate fails on an initial state, or its `[][A]_v` on a step
+    PropertyViolated {
+        kind: PropertyKind,
+        property: String,
+    },
+    /// Computing a successor raised an error TLC raises too, in the named action
+    NextError {
+        action: Option<String>,
+        message: String,
+    },
+    /// Computing the initial states raised an error TLC raises too
+    InitError {
+        message: String,
+    },
+    /// An ASSUME is false or fails to evaluate, in TLC's words
+    Assumption {
+        message: String,
+    },
+}
+
+/// What part of a PROPERTY a [`Verdict::PropertyViolated`] names
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PropertyKind {
+    /// A state predicate the PROPERTY conjoins, false on an initial state
+    Initial,
+    /// A `[][A]_v` the PROPERTY conjoins, false on a step
+    Action,
+}
+
+impl PropertyKind {
+    /// The kind as the runner's JSON names it
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Initial => "initial",
+            Self::Action => "action",
+        }
+    }
+}
+
+/// A counterexample: TLC's text, and the runner's JSON (`violation` and `trace`)
+#[derive(Clone, Debug, PartialEq)]
+pub struct Trace {
+    pub text: String,
+    pub json: Json,
+}
+
+/// A finished check
+#[derive(Clone, Debug, PartialEq)]
+pub struct Report {
+    pub verdict: Verdict,
+    /// What the search counted; for a failure, up to where it stopped
+    pub stats: Stats,
+    pub trace: Option<Trace>,
+    /// What Print and PrintT printed, in order: each print's values as TLC writes them on one
+    /// line, `Print(out, val)`'s two and `PrintT(out)`'s one, which TLC prints joined by two
+    /// spaces after it pretty-prints each
+    pub prints: Vec<Vec<String>>,
+    /// How the cfg's checks were read, as the generator notes them
+    pub notes: Vec<String>,
+}
+
+/// Why a check did not finish here
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// The search passed a limit
+    Limit(String),
+    /// The spec needs what the interpreter does not evaluate
+    Unsupported(String),
+    /// SANY rejects the spec, with its messages
+    Spec(String),
+    /// The cfg does not parse, or names what the spec does not define
+    Config(String),
+}
+
+impl Stop {
+    /// What it says
+    pub fn message(&self) -> &str {
+        match self {
+            Stop::Limit(m) | Stop::Unsupported(m) | Stop::Spec(m) | Stop::Config(m) => m,
+        }
+    }
+}
+
+/// A state of a trace, the action into it, and whether the constraints pruned it
+type Step = (Rc<[Value]>, Option<Label>, bool);
+
+/// A kept state, with how the search reached it
+struct Node {
+    state: Rc<[Value]>,
+    /// The state it was generated from, none for an initial state
+    parent: Option<u32>,
+    action: Option<Label>,
+}
+
+/// A failed invariant: its code (index + 1, `EVAL` set for an evaluation error) and the state
+const EVAL: u32 = 1 << 30;
+
+/// Where a failure was met: a kept state, or a pruned one after its parent
+#[derive(Clone)]
+enum At {
+    Kept(u32),
+    Pruned {
+        parent: Option<u32>,
+        state: Rc<[Value]>,
+        action: Option<Label>,
+    },
+    /// A step from kept state `parent` to a state found before, which a `[][A]_v` is checked
+    /// on all the same
+    Seen {
+        parent: u32,
+        state: Rc<[Value]>,
+        action: Label,
+    },
+}
+
+struct Search<'m, 'p> {
+    m: &'m Machine<'p>,
+    prog: &'p Program,
+    nodes: Vec<Node>,
+    seen: HashSet<Value>,
+    perms: Vec<HashMap<Atom, Value>>,
+    stats: Stats,
+    limits: Limits,
+    start: Instant,
+    /// The limit the search passed
+    limit: Option<String>,
+}
+
+/// Checks `prog`, giving up past `limits`
+pub fn run(prog: &Program, limits: Limits) -> Result<Report, Stop> {
+    let m = Machine::new(prog);
+    let (verdict, stats, trace) = run_with(&m, prog, limits)?;
+    Ok(Report {
+        verdict,
+        stats,
+        trace,
+        prints: m.prints.take(),
+        notes: prog.notes.clone(),
+    })
+}
+
+type Found = (Verdict, Stats, Option<Trace>);
+
+/// An error outside the search's own handling: one the interpreter cannot rank as TLC does
+fn stop(f: Fault) -> Stop {
+    match f {
+        Fault::Unsupported(w) => Stop::Unsupported(w),
+        Fault::Eval(w) => Stop::Unsupported(format!("an evaluation error outside a state: {w}")),
+    }
+}
+
+fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, Stop> {
+    let start = Instant::now();
+    // TLC evaluates the constant definitions before the ASSUMEs, so what they print comes
+    // first; one it cannot evaluate is evaluated at its use instead
+    for &id in &prog.startup {
+        match m.call_global(id, &[], &None, &Ctx::CONSTANT) {
+            Err(Fault::Unsupported(w)) => return Err(Stop::Unsupported(w)),
+            _ => continue,
+        }
+    }
+    for (at, e) in &prog.assumes {
+        let message = match m.eval(e, &None, &Ctx::CONSTANT) {
+            Ok(Value::Bool(true)) => continue,
+            Ok(Value::Bool(false)) => format!("Assumption {at} is false"),
+            Ok(v) => {
+                let mut s = String::new();
+                v.write_tla(&mut s);
+                format!("ASSUME at {at}: its value {s} is not a Boolean")
+            }
+            Err(Fault::Eval(why)) => format!("ASSUME at {at}: {why}"),
+            Err(u) => return Err(stop(u)),
+        };
+        return Ok((Verdict::Assumption { message }, Stats::default(), None));
+    }
+    let perms = match &prog.symmetry {
+        Some(e) => permutations(m, e).map_err(stop)?,
+        None => Vec::new(),
+    };
+    let mut s = Search {
+        m,
+        prog,
+        nodes: Vec::new(),
+        seen: HashSet::new(),
+        perms,
+        stats: Stats::default(),
+        limits,
+        start,
+        limit: None,
+    };
+    let r = s.search();
+    s.stats.seconds = start.elapsed().as_secs_f64();
+    if let Some(why) = s.limit.take() {
+        return Err(Stop::Limit(why));
+    }
+    let (verdict, trace) = r.map_err(stop)?;
+    Ok((verdict, s.stats, trace))
+}
+
+/// The SYMMETRY's permutations, each a map of model values
+fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
+    let set = m.eval(e, &None, &Ctx::CONSTANT)?;
+    let mut out = Vec::new();
+    for p in set.members()?.iter() {
+        let mut map = HashMap::new();
+        let graph = p
+            .graph()
+            .ok_or_else(|| Fault::unsupported("a SYMMETRY whose members are not functions"))?;
+        for (k, v) in graph.iter() {
+            match (k, v) {
+                (Value::Model(a), Value::Model(_)) => {
+                    map.insert(a.clone(), v.clone());
+                }
+                _ => {
+                    return Err(Fault::unsupported(
+                        "a SYMMETRY that permutes values other than model values",
+                    ));
+                }
+            }
+        }
+        out.push(map);
+    }
+    group(out)
+}
+
+/// The most permutations a SYMMETRY's group may have, as the generator takes
+const MAX_GROUP: usize = 40_320;
+
+/// The group the permutations `ps` generate, as TLC closes a SYMMETRY set
+/// (`MVPerms.permutationSubgroup`), less the identity: over a group every state of an orbit
+/// has the same images, so the least of them names the orbit whatever the order, as TLC's
+/// least fingerprint does
+fn group(ps: Vec<HashMap<Atom, Value>>) -> R<Vec<HashMap<Atom, Value>>> {
+    // a permutation as the atoms it moves, so ones written over different domains compare
+    type Moves = BTreeMap<Atom, Atom>;
+    let moves = |p: &HashMap<Atom, Value>| -> Moves {
+        p.iter()
+            .filter_map(|(a, v)| match v {
+                Value::Model(b) if b != a => Some((a.clone(), b.clone())),
+                _ => None,
+            })
+            .collect()
+    };
+    // p after q, over every atom either moves
+    let after = |p: &Moves, q: &Moves| -> Moves {
+        q.keys()
+            .chain(p.keys())
+            .filter_map(|a| {
+                let b = q.get(a).unwrap_or(a);
+                let c = p.get(b).unwrap_or(b);
+                (c != a).then(|| (a.clone(), c.clone()))
+            })
+            .collect()
+    };
+    let gens: Vec<Moves> = ps.iter().map(moves).filter(|m| !m.is_empty()).collect();
+    let mut seen: HashSet<Moves> = gens.iter().cloned().collect();
+    let mut all = gens.clone();
+    let mut frontier = gens.clone();
+    while !frontier.is_empty() {
+        let mut next = Vec::new();
+        for p in &frontier {
+            for g in &gens {
+                let pg = after(g, p);
+                if !pg.is_empty() && seen.insert(pg.clone()) {
+                    if seen.len() > MAX_GROUP {
+                        return Err(Fault::unsupported(format!(
+                            "a SYMMETRY whose group has more than {MAX_GROUP} permutations"
+                        )));
+                    }
+                    all.push(pg.clone());
+                    next.push(pg);
+                }
+            }
+        }
+        frontier = next;
+    }
+    Ok(all
+        .into_iter()
+        .map(|m| m.into_iter().map(|(a, b)| (a, Value::Model(b))).collect())
+        .collect())
+}
+
+/// `v` with each model value replaced as `p` maps it
+fn permute(v: &Value, p: &HashMap<Atom, Value>) -> R<Value> {
+    Ok(match v {
+        Value::Model(a) => p.get(a).cloned().unwrap_or_else(|| v.clone()),
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
+        Value::Set(xs) => Value::set(xs.iter().map(|x| permute(x, p)).collect::<R<_>>()?)?,
+        Value::Seq(xs) => Value::seq(xs.iter().map(|x| permute(x, p)).collect::<R<_>>()?)?,
+        Value::Rec(fs) => Value::rec(
+            fs.iter()
+                .map(|(n, x)| Ok((n.clone(), permute(x, p)?)))
+                .collect::<R<_>>()?,
+        )?,
+        Value::Fun(kv) => Value::fun(
+            kv.iter()
+                .map(|(k, x)| Ok((permute(k, p)?, permute(x, p)?)))
+                .collect::<R<_>>()?,
+        )?,
+        Value::Lazy(_) => permute(&v.clone().normalized()?, p)?,
+    })
+}
+
+/// The failure that stops the search, met in TLC's order: a single worker's, which expands
+/// the states in the order it found them and checks each successor as it generates it
+enum Failure {
+    Deadlock(u32),
+    /// An invariant's code (index + 1, `EVAL` set for an evaluation error), where, and why
+    Invariant(u32, At, String),
+    /// A kept state whose successors failed to compute, in the action named
+    Next(u32, Option<Rc<str>>, String),
+    /// The index of the PROPERTY part that fails, into the program's list of its kind
+    Property(PropertyKind, usize, At),
+}
+
+impl<'m, 'p> Search<'m, 'p> {
+    /// The key a state is told apart by: its VIEW, or under SYMMETRY the least of its
+    /// permutations
+    fn key(&self, t: &Rc<[Value]>) -> R<Value> {
+        if let Some(v) = &self.prog.view {
+            if !self.perms.is_empty() {
+                return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
+            }
+            return self.m.eval(v, &None, &Ctx::state(t))?.normalized();
+        }
+        let plain = Value::Seq(t.clone());
+        if self.perms.is_empty() {
+            return Ok(plain);
+        }
+        let mut best = plain.clone();
+        for p in &self.perms {
+            let q = permute(&plain, p)?;
+            if q < best {
+                best = q;
+            }
+        }
+        Ok(best)
+    }
+
+    /// The first invariant `t`, a state at TLC level `level`, fails, as a code, with why when
+    /// it fails to evaluate
+    fn invariants(&self, t: &[Value], level: u64) -> R<Option<(u32, String)>> {
+        self.m.level.set(level);
+        for (k, (_, e)) in self.prog.invariants.iter().enumerate() {
+            let code = k as u32 + 1;
+            match self.m.eval(e, &None, &Ctx::state(t)) {
+                Ok(Value::Bool(true)) => {}
+                Ok(Value::Bool(false)) => return Ok(Some((code, String::new()))),
+                Ok(v) => {
+                    return Ok(Some((
+                        code | EVAL,
+                        format!(
+                            "The invariant {} is not a Boolean: it is a {}",
+                            self.prog.invariants[k].0,
+                            v.describe()
+                        ),
+                    )));
+                }
+                Err(Fault::Eval(why)) => return Ok(Some((code | EVAL, why))),
+                Err(u) => return Err(u),
+            }
+        }
+        Ok(None)
+    }
+
+    /// The first PROPERTY part of `kind` that fails on the step from `s` to `t` (only `t`
+    /// for an initial state's), at TLC level `level`. An error evaluating one is TLC's,
+    /// which it words its own way, so the interpreter declines rather than word it
+    fn properties(
+        &self,
+        kind: PropertyKind,
+        s: Option<&[Value]>,
+        t: &[Value],
+        level: u64,
+    ) -> R<Option<usize>> {
+        let (parts, cx) = match (kind, s) {
+            (PropertyKind::Initial, _) => (&self.prog.init_props, Ctx::state(t)),
+            (PropertyKind::Action, Some(s)) => (&self.prog.action_props, Ctx::step(s, t)),
+            (PropertyKind::Action, None) => return Ok(None),
+        };
+        self.m.level.set(level);
+        for (k, (name, e)) in parts.iter().enumerate() {
+            match self.m.eval(e, &None, &cx) {
+                Ok(Value::Bool(true)) => {}
+                Ok(Value::Bool(false)) => return Ok(Some(k)),
+                Ok(_) | Err(Fault::Eval(_)) => {
+                    return Err(Fault::unsupported(format!(
+                        "an error evaluating the PROPERTY {name}, which TLC words its own way"
+                    )));
+                }
+                Err(u) => return Err(u),
+            }
+        }
+        Ok(None)
+    }
+
+    /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
+    /// ACTION_CONSTRAINTs
+    fn in_model(&self, s: Option<&[Value]>, t: &[Value], level: u64) -> R<bool> {
+        self.m.level.set(level);
+        for c in &self.prog.constraints {
+            if !self.m.bool(c, &None, &Ctx::state(t))? {
+                return Ok(false);
+            }
+        }
+        if let Some(s) = s {
+            for c in &self.prog.action_constraints {
+                if !self.m.bool(c, &None, &Ctx::step(s, t))? {
+                    return Ok(false);
+                }
+            }
+        }
+        Ok(true)
+    }
+
+    /// Stops the search past its limits
+    fn within_limits(&mut self) -> R<()> {
+        let why = match (self.limits.max_distinct, self.limits.max_elapsed) {
+            (Some(n), _) if self.nodes.len() as u64 > n => format!("more than {n} distinct states"),
+            (_, Some(d)) if self.start.elapsed() > d => {
+                format!("longer than {} ms", d.as_millis())
+            }
+            _ => return Ok(()),
+        };
+        self.limit = Some(why.clone());
+        Err(Fault::Unsupported(why))
+    }
+
+    fn search(&mut self) -> R<(Verdict, Option<Trace>)> {
+        let mut found: Option<Failure> = None;
+        let mut level: Vec<u32> = Vec::new();
+
+        // Init's states, each checked as it is generated, as TLC's TLCGet and TLCSet see them;
+        // TLC counts each distinct one generated once. TLCGet("level") is 0 computing Init
+        // and 1 checking an initial state
+        let mut uniq: HashSet<Rc<[Value]>> = HashSet::new();
+        let (m, prog) = (self.m, self.prog);
+        let mut next = vec![None; prog.vars.len()];
+        m.level.set(0);
+        let res = {
+            let this = &mut *self;
+            let (found, level) = (&mut found, &mut level);
+            let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
+                let t: Rc<[Value]> = Rc::from(t);
+                if !uniq.insert(t.clone()) {
+                    return Ok(true);
+                }
+                this.stats.init += 1;
+                this.stats.generated += 1;
+                *found = this.initial(t, level)?;
+                this.m.level.set(0);
+                Ok(found.is_none())
+            };
+            let mut sink = Sink::new(&mut emit);
+            enumerate_init(m, &prog.init, &mut next, &mut sink)
+        };
+        self.stats.distinct = self.nodes.len() as u64;
+        match res {
+            Ok(()) => {}
+            Err(Fault::Eval(message)) => return Ok((Verdict::InitError { message }, None)),
+            Err(u) => return Err(u),
+        }
+        if let Some(f) = found {
+            return self.failed(f);
+        }
+        self.within_limits()?;
+
+        let start: Rc<str> = Rc::from("Next");
+        let mut buf = vec![None; self.prog.vars.len()];
+        while !level.is_empty() {
+            self.stats.depth += 1;
+            self.stats.widest_level = self.stats.widest_level.max(level.len() as u64);
+            let mut next_level = Vec::new();
+            for &i in &level {
+                let s = self.nodes[i as usize].state.clone();
+                let mut count = 0u64;
+                let (m, prog) = (self.m, self.prog);
+                // TLCGet("level") expanding a state is its level, the depth it was found at
+                let depth = self.stats.depth;
+                m.level.set(depth);
+                let res = {
+                    let this = &mut *self;
+                    let (found, next_level) = (&mut found, &mut next_level);
+                    let mut emit = |t: &[Value], act: &crate::action::Act| -> R<bool> {
+                        count += 1;
+                        *found = this.successor(i, &s, t, act, depth + 1, next_level)?;
+                        m.level.set(depth);
+                        Ok(found.is_none())
+                    };
+                    let mut sink = Sink::new(&mut emit);
+                    enumerate_named(m, &prog.next, &None, &s, &mut buf, &start, &mut sink)
+                };
+                self.stats.generated += count;
+                self.stats.distinct = self.nodes.len() as u64;
+                buf.iter_mut().for_each(|x| *x = None);
+                match res {
+                    Ok(()) => {}
+                    Err((Fault::Unsupported(w), _)) => return Err(Fault::Unsupported(w)),
+                    Err((Fault::Eval(why), act)) => {
+                        return self.failed(Failure::Next(i, act, why));
+                    }
+                }
+                if let Some(f) = found {
+                    return self.failed(f);
+                }
+                if count == 0 && self.prog.check_deadlock {
+                    return self.failed(Failure::Deadlock(i));
+                }
+                self.within_limits()?;
+            }
+            level = next_level;
+        }
+        Ok((Verdict::Passed, None))
+    }
+
+    /// Checks initial state `t` as TLC does when Init generates it, keeping it in `level`
+    /// unless the CONSTRAINT prunes it or it was seen
+    fn initial(&mut self, t: Rc<[Value]>, level: &mut Vec<u32>) -> R<Option<Failure>> {
+        // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
+        // one computing Init does
+        let kept = self
+            .in_model(None, &t, 1)
+            .and_then(|k| k.then(|| self.key(&t)).transpose())?;
+        let at = match kept {
+            Some(key) => {
+                if !self.seen.insert(key) {
+                    return Ok(None);
+                }
+                let id = self.nodes.len() as u32;
+                self.nodes.push(Node {
+                    state: t.clone(),
+                    parent: None,
+                    action: None,
+                });
+                level.push(id);
+                At::Kept(id)
+            }
+            None => At::Pruned {
+                parent: None,
+                state: t.clone(),
+                action: None,
+            },
+        };
+        // TLC checks a new initial state's invariants, then the PROPERTY's state predicates
+        if let Some((code, why)) = self.invariants(&t, 1)? {
+            return Ok(Some(Failure::Invariant(code, at, why)));
+        }
+        Ok(self
+            .properties(PropertyKind::Initial, None, &t, 1)?
+            .map(|k| Failure::Property(PropertyKind::Initial, k, at)))
+    }
+
+    /// Checks successor `t` of kept state `i` as TLC does when it generates it: a state the
+    /// CONSTRAINT or ACTION_CONSTRAINT prunes, at TLC level `depth`, has its invariants
+    /// checked each time, and a kept one the first time
+    fn successor(
+        &mut self,
+        i: u32,
+        s: &Rc<[Value]>,
+        t: &[Value],
+        act: &crate::action::Act,
+        depth: u64,
+        next_level: &mut Vec<u32>,
+    ) -> R<Option<Failure>> {
+        let t: Rc<[Value]> = Rc::from(t);
+        // an error evaluating a constraint is one computing the successor
+        let at = if !self.in_model(Some(s), &t, depth)? {
+            At::Pruned {
+                parent: Some(i),
+                state: t.clone(),
+                action: Some(act.label()),
+            }
+        } else if !self.seen.insert(self.key(&t)?) {
+            At::Seen {
+                parent: i,
+                state: t.clone(),
+                action: act.label(),
+            }
+        } else {
+            let id = self.nodes.len() as u32;
+            self.nodes.push(Node {
+                state: t.clone(),
+                parent: Some(i),
+                action: Some(act.label()),
+            });
+            next_level.push(id);
+            At::Kept(id)
+        };
+        // TLC checks the invariants of a state it has not seen, then the PROPERTY's
+        // [][A]_v on every step it generates
+        if !matches!(at, At::Seen { .. })
+            && let Some((code, why)) = self.invariants(&t, depth)?
+        {
+            return Ok(Some(Failure::Invariant(code, at, why)));
+        }
+        Ok(self
+            .properties(PropertyKind::Action, Some(s), &t, depth)?
+            .map(|k| Failure::Property(PropertyKind::Action, k, at)))
+    }
+
+    /// The verdict and trace for the failure that stopped the search
+    fn failed(&self, f: Failure) -> R<(Verdict, Option<Trace>)> {
+        Ok(match f {
+            Failure::Deadlock(i) => {
+                let path = self.path(&At::Kept(i));
+                (Verdict::Deadlock, Some(self.render(&path, Head::Deadlock)))
+            }
+            Failure::Invariant(code, at, why) => {
+                let name = self.prog.invariants[((code & !EVAL) - 1) as usize]
+                    .0
+                    .clone();
+                let path = self.path(&at);
+                if code & EVAL != 0 {
+                    let t = self.render(&path, Head::InvariantError(&name));
+                    (
+                        Verdict::InvariantError {
+                            invariant: name,
+                            message: why,
+                        },
+                        Some(t),
+                    )
+                } else {
+                    let t = self.render(&path, Head::Violated(&name));
+                    (Verdict::Violated { invariant: name }, Some(t))
+                }
+            }
+            Failure::Property(kind, k, at) => {
+                let parts = match kind {
+                    PropertyKind::Initial => &self.prog.init_props,
+                    PropertyKind::Action => &self.prog.action_props,
+                };
+                let property = parts[k].0.clone();
+                let t = self.render(&self.path(&at), Head::Property(kind, &property));
+                (Verdict::PropertyViolated { kind, property }, Some(t))
+            }
+            Failure::Next(i, act, message) => {
+                let path = self.path(&At::Kept(i));
+                let action = act.map(|a| a.to_string());
+                let t = self.render(&path, Head::Next(action.as_deref()));
+                (Verdict::NextError { action, message }, Some(t))
+            }
+        })
+    }
+
+    /// The states from an initial one to `at`, each with the action into it
+    fn path(&self, at: &At) -> Vec<Step> {
+        let mut out = Vec::new();
+        let mut cur = match at {
+            At::Kept(i) => Some(*i),
+            At::Pruned {
+                parent,
+                state,
+                action,
+            } => {
+                out.push((state.clone(), action.clone(), true));
+                *parent
+            }
+            At::Seen {
+                parent,
+                state,
+                action,
+            } => {
+                out.push((state.clone(), Some(action.clone()), false));
+                Some(*parent)
+            }
+        };
+        while let Some(i) = cur {
+            let n = &self.nodes[i as usize];
+            out.push((n.state.clone(), n.action.clone(), false));
+            cur = n.parent;
+        }
+        out.reverse();
+        out
+    }
+
+    fn render(&self, path: &[Step], head: Head<'_>) -> Trace {
+        let n = path.len();
+        let (kind, name, mut text) = match head {
+            Head::Deadlock => ("deadlock", None, "Error: Deadlock reached.".to_string()),
+            Head::Violated(x) => (
+                "invariant",
+                Some(x),
+                format!("Error: Invariant {x} is violated"),
+            ),
+            Head::InvariantError(x) => (
+                "invariant evaluation error",
+                Some(x),
+                format!("Error: Evaluating invariant {x} failed"),
+            ),
+            Head::Property(PropertyKind::Initial, x) => (
+                "initial",
+                Some(x),
+                format!("Error: Property {x} is violated"),
+            ),
+            Head::Property(PropertyKind::Action, x) => (
+                "action",
+                Some(x),
+                format!("Error: Action property {x} is violated"),
+            ),
+            Head::Next(Some(a)) => (
+                "encoding overflow",
+                Some(a),
+                format!(
+                    "Error: Encoding overflow computing a successor of state {n} with action {a}"
+                ),
+            ),
+            Head::Next(None) => (
+                "encoding overflow",
+                None,
+                format!("Error: Encoding overflow computing a successor of state {n}"),
+            ),
+        };
+        let mut steps = Vec::new();
+        for (i, (s, label, pruned)) in path.iter().enumerate() {
+            let action = label.as_ref().map_or("Initial predicate", |l| &*l.name);
+            let initial = matches!(
+                head,
+                Head::Violated(_) | Head::Property(PropertyKind::Initial, _)
+            );
+            if initial && n == 1 {
+                text.push_str(" by the initial state:\n");
+            } else {
+                if i == 0 {
+                    text.push_str(if matches!(head, Head::Deadlock) {
+                        "\n"
+                    } else {
+                        ".\n"
+                    });
+                    text.push_str("Error: The behavior up to this point is:\n");
+                }
+                text.push_str(&format!("State {}: <{action}>\n", i + 1));
+            }
+            let mut vars = Map::new();
+            let mut tla = Map::new();
+            let many = self.prog.vars.len() > 1;
+            for (k, (var, v)) in self.prog.vars.iter().zip(s.iter()).enumerate() {
+                if k > 0 {
+                    text.push('\n');
+                }
+                if many {
+                    text.push_str("/\\ ");
+                }
+                let mut shown = String::new();
+                v.write_tla(&mut shown);
+                text.push_str(var);
+                text.push_str(" = ");
+                text.push_str(&shown);
+                vars.insert(var.clone(), v.to_json());
+                tla.insert(var.clone(), Json::String(shown));
+            }
+            text.push_str("\n\n");
+            let mut step = json!({
+                "action": action,
+                "state": i + 1,
+                "tla": Json::Object(tla),
+                "vars": Json::Object(vars),
+            });
+            // the dumps read an action's context from the arguments it was applied to
+            if let Some(call) = label.as_ref().and_then(Label::call) {
+                step["call"] = json!(call);
+            }
+            if *pruned {
+                step["pruned"] = json!(true);
+            }
+            steps.push(step);
+        }
+        let json = sorted(json!({
+            "trace": steps,
+            "violation": {"kind": kind, "name": name},
+        }));
+        Trace {
+            text: text.trim_end().to_string(),
+            json,
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Head<'a> {
+    Deadlock,
+    Violated(&'a str),
+    InvariantError(&'a str),
+    Property(PropertyKind, &'a str),
+    Next(Option<&'a str>),
+}
+
+/// `v` with every object's keys sorted, as the runner writes its JSON
+fn sorted(v: Json) -> Json {
+    match v {
+        Json::Object(m) => {
+            let mut kv: Vec<(String, Json)> = m.into_iter().map(|(k, x)| (k, sorted(x))).collect();
+            kv.sort_by(|a, b| a.0.cmp(&b.0));
+            Json::Object(kv.into_iter().collect())
+        }
+        Json::Array(xs) => Json::Array(xs.into_iter().map(sorted).collect()),
+        x => x,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn sorted_orders_nested_keys() {
+        let v = sorted(json!({"b": {"y": 1, "x": [ {"d": 1, "c": 2} ]}, "a": 0}));
+        assert_eq!(
+            serde_json::to_string(&v).unwrap(),
+            r#"{"a":0,"b":{"x":[{"c":2,"d":1}],"y":1}}"#
+        );
+    }
+
+    #[test]
+    fn permute_reorders_sets_of_model_values() {
+        let i = crate::value::Interner::default();
+        let (a, b) = (i.atom("a"), i.atom("b"));
+        let p: HashMap<Atom, Value> = [
+            (a.clone(), Value::Model(b.clone())),
+            (b.clone(), Value::Model(a.clone())),
+        ]
+        .into_iter()
+        .collect();
+        let s = Value::seq(vec![Value::Model(a.clone()), Value::Int(1)]).unwrap();
+        let q = permute(&s, &p).unwrap();
+        assert_eq!(q, Value::seq(vec![Value::Model(b), Value::Int(1)]).unwrap());
+        let _ = crate::value::eq(&q, &s).unwrap();
+    }
+}

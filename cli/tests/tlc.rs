@@ -531,6 +531,7 @@ const CONTINUE_CASES: &[Case] = &[
 /// `warpspec tlc` with TLC's command line `args`, on the CPU, sharing the tests' cache
 fn tlc(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .arg("tlc")
         .args(args)
         .env("WARPSPEC_GEN", generator())
@@ -544,6 +545,7 @@ fn tlc(args: &[&str]) -> Output {
 /// `warpspec check --cpu --json` on what the TLC command line `args` checks
 fn check(args: &[&str]) -> Output {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.env("WARPSPEC_TIER0", "off");
     cmd.arg("check");
     let mut args = args.iter();
     let mut spec_and_cfg: (Option<String>, Option<String>) = (None, None);

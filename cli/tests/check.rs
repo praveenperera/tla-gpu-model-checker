@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use harness::{cache_dir, counts, generator, json, repo, run, stdout, target, warpspec};
+use harness::{cache_dir, counts, generator, json, repo, run, stdout, target, tier0, warpspec};
 
 #[test]
 fn ewd998_n3_matches_tlc_in_human_and_json_output() {
@@ -1004,6 +1004,7 @@ fn a_pruned_runtime_tree_is_rewritten() {
     let cache = tempfile::tempdir().expect("a temporary directory");
     let check = |spec: &str, backend: &str| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.env("WARPSPEC_TIER0", "off");
         cmd.args(["check", spec, "--cpu", "--cpu-backend", backend, "--json"])
             .arg("--cache-dir")
             .arg(cache.path())
@@ -1038,6 +1039,7 @@ fn a_pruned_runtime_tree_is_rewritten() {
             let cache_dir = cache.path().to_path_buf();
             std::thread::spawn(move || {
                 let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+                cmd.env("WARPSPEC_TIER0", "off");
                 cmd.args([
                     "check",
                     "cli/tests/specs/Jugs.tla",
@@ -1504,6 +1506,8 @@ fn view_error_on_an_initial_state_exits_75() {
             &format!("specs/regress/{cfg}.cfg"),
             "--cpu",
             "--json",
+            "--cpu-backend",
+            "rustc",
         ]);
         let v = json(&out);
         assert_eq!(out.status.code(), Some(75), "{cfg}: {v}");
@@ -1550,6 +1554,8 @@ fn view_collapses_states_with_one_view() {
         "cli/tests/specs/CountdownView.cfg",
         "--cpu",
         "--json",
+        "--cpu-backend",
+        "rustc",
     ]);
     assert_eq!(out.status.code(), Some(0));
     let v = json(&out);
@@ -1563,9 +1569,22 @@ fn view_collapses_states_with_one_view() {
             &serde_json::json!(2)
         )
     );
-    // the CPU lowering leaves the VIEW to the rustc runner, and says so
     assert_eq!(v["cpu_backend"], "rustc", "{v}");
     assert!(v["notes"].to_string().contains("VIEW"), "{v}");
+    // the default backend leaves the VIEW to the tier-0 interpreter, with TLC's counts
+    let v = json(
+        &tier0(&[
+            "check",
+            "cli/tests/specs/Countdown.tla",
+            "cli/tests/specs/CountdownView.cfg",
+            "--cpu",
+            "--json",
+        ])
+        .output()
+        .expect("run warpspec"),
+    );
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(counts(&v), (2, 3, 2), "{v}");
     let backend = "jit";
     let out = run(&[
         "check",
@@ -1595,6 +1614,8 @@ fn view_collapses_states_with_one_view() {
         "cli/tests/specs/Countdown.tla",
         "cli/tests/specs/CountdownView.cfg",
         "--cpu",
+        "--cpu-backend",
+        "rustc",
         "--compact",
         "1024",
     ]);
@@ -1618,6 +1639,8 @@ fn view_collapses_states_with_one_view() {
                 "cli/tests/specs/Countdown.tla",
                 "cli/tests/specs/CountdownView.cfg",
                 "--cpu",
+                "--cpu-backend",
+                "rustc",
             ][..],
             mode,
         ]
@@ -1844,6 +1867,7 @@ fn cuda_oxide_refuses_a_model_with_pruned_checks() {
     let cache = dir.path().join("cache");
     let run = |extra: &[&str]| {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args([
                 "check",
                 "specs/regress/PrunedChecks.tla",
@@ -1895,6 +1919,7 @@ fn nvrtc_check(cache: &Path, extra: &[&str]) -> Command {
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 fn nvrtc_check_of(spec: &[&str], cache: &Path, extra: &[&str]) -> Command {
     let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.env("WARPSPEC_TIER0", "off");
     cmd.arg("check")
         .args(spec)
         .args(["--gpu", "--build-only"])
@@ -2252,6 +2277,7 @@ fn installs_nvidia_s_nvrtc_and_compiles_with_it() {
     let cache = tempfile::tempdir().expect("a temporary directory");
     let install = || {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args(["install-nvrtc", "--json", "--force", "--cache-dir"])
             .arg(cache.path())
             .env("WARPSPEC_ARCH", "sm_120")
@@ -2326,6 +2352,7 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     let cache = tempfile::tempdir().expect("a temporary directory");
     let build = || {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args([
                 "check",
                 "cli/tests/specs/Jugs.tla",
@@ -2396,6 +2423,7 @@ fn nvrtc_names_a_target_it_does_not_support() {
     }
     let cache = tempfile::tempdir().expect("a temporary directory");
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .args([
             "check",
             "cli/tests/specs/Jugs.tla",
@@ -2433,6 +2461,7 @@ fn nvrtc_names_a_target_it_does_not_support() {
 fn a_cuda_violation_is_traced_without_cargo() {
     let cache = tempfile::tempdir().expect("a temporary directory");
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .args(["check", "cli/tests/specs/Jugs.tla", "--gpu", "--json"])
         .arg("--cache-dir")
         .arg(cache.path())
@@ -2476,6 +2505,7 @@ fn pruned_state_checks_run_on_the_gpu() {
     let cache = tempfile::tempdir().expect("a temporary directory");
     let check = |extra: &[&str], env: &[(&str, &str)]| {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args(["check", "specs/regress/TracePruned.tla", "--json"])
             .args(extra)
             .arg("--cache-dir")
@@ -3743,6 +3773,7 @@ State 6: <Send>
             .concat();
             // a cache of its own, so the archive count is this test's alone
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .env("WARPSPEC_TIER0", "off")
                 .args(&args)
                 .arg("--cache-dir")
                 .arg(dir.path())
@@ -4218,6 +4249,7 @@ fn cargo_build_target_config_still_runs_this_spec() {
     .expect("write the cargo config");
 
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .args([
             "check",
             "cli/tests/specs/Jugs.tla",
@@ -5253,6 +5285,7 @@ mod continue_search {
         let cache = tempfile::tempdir().expect("temp dir");
         let check = |spec: &str, backend: &str| {
             let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .env("WARPSPEC_TIER0", "off")
                 .args(["check", spec, "--cpu", "--continue", "--json"])
                 .args(["--cpu-backend", backend, "--cache-dir"])
                 .arg(cache.path())
@@ -6945,10 +6978,11 @@ fn deadlock_outranks_an_overflow_in_the_same_level() {
 fn deadlock_outranks_a_view_error_in_the_same_level() {
     // the initial state other than Src deadlocks, and Src's successor has a failing view; TLC
     // reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for Src = 1. A level
-    // reports the deadlock either way, the shortest counterexample, as over an action's error
-    for (src, stuck) in [("0", 1), ("1", 0)] {
+    // reports the deadlock either way on the rustc runner, the shortest counterexample, as
+    // over an action's error; the default backend's tier-0 interpreter keeps TLC's order
+    for (src, stuck, tlc) in [("0", 1, 75), ("1", 0, 11)] {
         let cfg = format!("cli/tests/specs/ViewDeadlock{src}.cfg");
-        let out = run(&[
+        let args = [
             "check",
             "cli/tests/specs/ViewDeadlock.tla",
             &cfg,
@@ -6956,11 +6990,14 @@ fn deadlock_outranks_a_view_error_in_the_same_level() {
             "--threads",
             "1",
             "--json",
-        ]);
+        ];
+        let out = run(&[&args[..], &["--cpu-backend", "rustc"]].concat());
         let v = json(&out);
         assert_eq!(out.status.code(), Some(11), "Src = {src}: {v}");
         assert_eq!(v["result"], "deadlock", "Src = {src}: {v}");
         assert_eq!(v["trace"][0]["vars"]["x"], stuck, "Src = {src}: {v}");
+        let out = tier0(&args).output().expect("run warpspec");
+        assert_eq!(out.status.code(), Some(tlc), "Src = {src}: {}", json(&out));
     }
 }
 
@@ -7140,6 +7177,7 @@ fn cpu_checks_never_touch_the_gpu_toolchain() {
     let cache = dir.path().join("cache");
     let check = |extra: &[&str], arch: Option<&str>| {
         let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+        cmd.env("WARPSPEC_TIER0", "off");
         cmd.args(["check", "cli/tests/specs/Jugs.tla", "--json", "--no-trace"])
             .args(extra)
             .arg("--cache-dir")
@@ -9059,6 +9097,7 @@ fn checks_run_without_cargo_on_path() {
     let cache = tempfile::tempdir().expect("temp dir");
     let check = |args: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args(args)
             .arg("--cache-dir")
             .arg(cache.path())
@@ -9099,8 +9138,25 @@ fn checks_run_without_cargo_on_path() {
     assert_eq!(v["violation"]["property"], "StaysLow", "{v}");
     assert!(v["lasso_trace"]["cycle"].is_array(), "{v}");
 
-    // a model only the rustc runner runs needs cargo
+    // auto never reaches for rustc: with tier 0 off, a model only the rustc runner runs
+    // stops with why and how to ask for it
     let out = check(&WIDTH);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
+    let msg = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        msg.contains("past the 64"),
+        "says why the JIT refused it: {v}"
+    );
+    assert!(
+        v["error"]["hint"]
+            .as_str()
+            .is_some_and(|h| h.contains("--cpu-backend rustc")),
+        "{v}"
+    );
+    // asked for, the rustc runner needs cargo
+    let out = check(&[&WIDTH[..], &["--cpu-backend", "rustc"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
     assert_eq!(v["result"], "stopped", "{v}");
@@ -9108,7 +9164,7 @@ fn checks_run_without_cargo_on_path() {
     let msg = v["error"]["message"].as_str().expect("a message");
     assert!(msg.contains("cargo is not on PATH"), "{v}");
     assert!(
-        msg.contains("past the 64"),
+        msg.contains("--cpu-backend rustc"),
         "says why rustc was needed: {v}"
     );
     assert!(
@@ -9139,6 +9195,7 @@ fn simulation_replays_without_cargo_on_path() {
     let path = path_without_cargo();
     let cache = tempfile::tempdir().expect("temp dir");
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .args([
             "check",
             "cli/tests/specs/Jugs.tla",
@@ -9181,6 +9238,7 @@ fn simulation_replays_without_cargo_on_path() {
         String::from_utf8_lossy(&lowered.stderr)
     );
     let replay = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .arg("__runner")
         .arg("--model")
         .arg(&model)
@@ -9199,9 +9257,10 @@ fn simulation_replays_without_cargo_on_path() {
     assert_eq!(v["trace"], run["trace"], "{v}");
 }
 
-/// `auto` checks a model the zero-rustc backend cannot lower with rustc and says why; an
-/// explicit `jit` refuses it with what to change; a bad variable or the removed `c` backend is
-/// a usage error
+/// `auto` hands a model the zero-rustc backend cannot lower to the tier-0 interpreter, and
+/// with tier 0 off stops with why and a hint naming `--cpu-backend rustc`, the only choice
+/// that compiles with rustc; an explicit `jit` refuses it with what to change; a bad variable
+/// or the removed `c` backend is a usage error
 #[test]
 fn cpu_backend_choice_falls_back_or_refuses() {
     // a liveness check is the JIT's under auto, with no note
@@ -9217,14 +9276,23 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
 
     let wide = WIDTH;
-    let v = json(&run(&wide));
-    assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    assert_eq!(v["result"], "ok", "{v}");
-    let notes = v["notes"].to_string();
+    let out = run(&wide);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(1), "{v}");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
     assert!(
-        notes.contains("zero-rustc") && notes.contains("rustc runner"),
+        v["error"]["message"].to_string().contains("zero-rustc"),
         "{v}"
     );
+    assert!(
+        v["error"]["hint"]
+            .to_string()
+            .contains("--cpu-backend rustc"),
+        "{v}"
+    );
+    let v = json(&tier0(&wide).output().expect("run warpspec"));
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
     let v = json(&run(&[&wide[..], &["--cpu-backend", "rustc"]].concat()));
     assert_eq!(v["cpu_backend"], "rustc", "{v}");
     assert!(!v["notes"].to_string().contains("zero-rustc"), "{v}");
@@ -9244,7 +9312,8 @@ fn cpu_backend_choice_falls_back_or_refuses() {
     let err = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{err}");
     assert!(
-        err.contains("invalid value 'c'") && err.contains("possible values: auto, jit, rustc"),
+        err.contains("invalid value 'c'")
+            && err.contains("possible values: auto, jit, interp, rustc"),
         "{err}"
     );
     let out = warpspec(&wide)
@@ -9393,6 +9462,7 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
     let cache = tempfile::tempdir().expect("temp dir");
     let check = |flags: &[&str]| {
         Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args([
                 "check",
                 "specs/regress/LiveCounter.tla",
@@ -9484,6 +9554,7 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
         .expect("the model's directory")
         .join("model.rs");
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .arg("__runner")
         .arg("--model")
         .arg(&model)
@@ -9500,16 +9571,25 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
     );
 }
 
-/// A model wider than the 64 words the model ABI's drivers take goes to the rustc runner
-/// under `auto`, and an explicit `--cpu-backend jit` refuses it before compiling anything
+/// A model wider than the 64 words the model ABI's drivers take goes to the tier-0
+/// interpreter under `auto`, never to rustc, which only `--cpu-backend rustc` runs; an
+/// explicit `--cpu-backend jit` refuses it before compiling anything
 #[test]
-fn a_model_past_the_abi_width_goes_to_rustc() {
+fn a_model_past_the_abi_width_goes_to_the_interpreter() {
     let args = WIDTH;
-    let v = json(&run(&args));
+    let out = tier0(&args)
+        .env("WARPSPEC_TIER0_MAX_STATES", "1")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
     assert_eq!(v["result"], "ok", "{v}");
     assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
+    assert_eq!(v["cpu_backend"], "interp", "{v}");
+    assert_eq!(v["tier0"]["outcome"], "fallback", "{v}");
+    assert!(v["notes"].to_string().contains("past the 64"), "{v}");
+    let v = json(&run(&[&args[..], &["--cpu-backend", "rustc"]].concat()));
+    assert_eq!(counts(&v), (3, 3, 3), "TLC's counts: {v}");
     assert_eq!(v["cpu_backend"], "rustc", "{v}");
-    assert!(v["notes"].to_string().contains("model ABI"), "{v}");
     let out = run(&[&args[..], &["--cpu-backend", "jit"]].concat());
     let v = json(&out);
     assert_eq!(out.status.code(), Some(1), "{v}");
@@ -9545,6 +9625,7 @@ fn each_generators_cpu_lowering_is_cached_apart() {
     let cache = dir.path().join("cache");
     let check = |generator: &Path| {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args([
                 "check",
                 "specs/regress/ChooseOrderVar.tla",
@@ -9591,6 +9672,7 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
     let cache = dir.path().join("cache");
     let check = || {
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .args([
                 "check",
                 "specs/regress/ChooseOrderVar.tla",
@@ -9645,6 +9727,7 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
     let runner = |text: &str| {
         std::fs::write(files.path().join("model.lir"), text).expect("write the IR");
         let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .env("WARPSPEC_TIER0", "off")
             .arg("__runner")
             .arg("--model")
             .arg(&model)
@@ -9698,6 +9781,7 @@ fn a_generator_without_emit_lir_is_named() {
     std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))
         .expect("make it executable");
     let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .env("WARPSPEC_TIER0", "off")
         .args([
             "check",
             "specs/regress/ChooseOrderVar.tla",

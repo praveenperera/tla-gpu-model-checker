@@ -127,6 +127,8 @@ pub struct Draft {
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
     pub alias: Option<AliasReport>,
+    /// What the tier-0 interpreter did, when the check ran it
+    pub tier0: Option<crate::interp::Tier0>,
     /// The counterexample files `--dump-trace-json` and `--dump-trace-tla` wrote
     pub trace_dumps: Vec<crate::trace_dump::Written>,
     /// What the cfg's POSTCONDITIONs came to, when TLC evaluates them after this check
@@ -171,6 +173,7 @@ impl Draft {
             stopped_bfs: None,
             diagnostics: Diagnostics::default(),
             alias: None,
+            tier0: None,
             trace_dumps: Vec::new(),
             postcondition: None,
             symmetry_liveness: None,
@@ -326,6 +329,9 @@ impl Report {
         });
         if let Some(a) = &self.draft.alias {
             out["alias"] = a.to_json();
+        }
+        if let Some(t) = &self.draft.tier0 {
+            out["tier0"] = crate::interp::json(t);
         }
         if let Some(p) = &self.draft.postcondition {
             out["postcondition"] = p.to_json();
