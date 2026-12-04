@@ -97,8 +97,8 @@ pub fn lower_model(src: &str, name: &str, dialect: Dialect) -> Result<Lowered, B
 }
 
 /// [`lower_model`] for a model that may check pruned states, leaving those checks out: for a
-/// caller that only counts the states a search keeps, such as a test against TLC's counts,
-/// and never reports a verdict on the model
+/// caller that only compares code or counts kept states and never reports a verdict on the
+/// model. Metal's and CUDA's searches refuse what it lowers (`Pruned::Skipped`)
 pub fn lower_model_skipping_pruned_checks(
     src: &str,
     name: &str,

@@ -468,12 +468,8 @@ mod tests {
     #[test]
     fn direct_ptx_writes_each_program_with_its_pruned_checks() {
         let rs = include_str!("../../model/gen/trace_pruned.rs");
-        let low = warpspec_lir::lower_model_skipping_pruned_checks(
-            rs,
-            "trace_pruned",
-            warpspec_lir::Dialect::Cuda,
-        )
-        .expect("the CUDA lowering");
+        let low = warpspec_lir::lower_model(rs, "trace_pruned", warpspec_lir::Dialect::Cuda)
+            .expect("the CUDA lowering");
         let model = Model {
             meta: low.meta,
             cu: low.code,
