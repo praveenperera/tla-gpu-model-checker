@@ -41,6 +41,21 @@ pub fn available() -> bool {
     cfg!(unix) && std::env::var_os(ENV_ISOLATE).is_none_or(|v| v.is_empty() || v == "0")
 }
 
+/// Gives this process the `RUST_LIB_BACKTRACE=0` a runner child is started with
+/// (`runner::command`), where the drivers may run in it. The host makes an eyre report as a
+/// search stops on a violation, before its trace pauses the progress clock, and the drivers'
+/// color-eyre hook resolves a backtrace into each report `RUST_BACKTRACE` asks one for, which
+/// takes seconds in a debug build. A panic still reads `RUST_BACKTRACE`
+///
+/// # Safety
+/// No other thread may be running, as for [`std::env::set_var`]
+pub unsafe fn take_runner_env() {
+    if available() {
+        // SAFETY: the caller's contract
+        unsafe { std::env::set_var("RUST_LIB_BACKTRACE", "0") };
+    }
+}
+
 /// Runs the drivers in this process with `args`, the runner's command line after the
 /// program name, over `model`, with the code cache at `cache` when there is one. An error
 /// means the run never started, so it may still run as a child

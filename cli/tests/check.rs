@@ -789,6 +789,33 @@ fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_isolated()
     assert_eq!(got[0], got[1]);
 }
 
+/// The drivers running in `warpspec` see the `RUST_LIB_BACKTRACE=0` a runner child gets, so
+/// the report a search stops on resolves no backtrace when `RUST_BACKTRACE` is set, which in
+/// a debug build takes most of a second and longer on a loaded machine
+#[cfg(unix)]
+#[test]
+fn a_violation_in_process_costs_no_backtrace_under_rust_backtrace() {
+    let spec = "cli/tests/specs/Jugs.tla";
+    let warm = run(&["check", spec, "--cpu", "--json", "--build-only"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", stdout(&warm));
+    let run_s = |backtrace: &str| {
+        let out = warpspec(&["check", spec, "--cpu", "--json"])
+            .env_remove("WARPSPEC_ISOLATE_RUNNER")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .env("RUST_BACKTRACE", backtrace)
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "violation", "RUST_BACKTRACE={backtrace}: {v}");
+        v["timings"]["run_s"].as_f64().expect("run_s")
+    };
+    let (quiet, asked) = (run_s("0"), run_s("1"));
+    assert!(
+        asked < quiet + 0.4,
+        "run {asked:.3} s with RUST_BACKTRACE=1, {quiet:.3} s without"
+    );
+}
+
 #[test]
 fn invariant_violation_exits_12_and_names_the_invariant() {
     let json_run = run(&["check", "cli/tests/specs/Jugs.tla", "--cpu", "--json"]);

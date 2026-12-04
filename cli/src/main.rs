@@ -560,6 +560,8 @@ struct GenArgs {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: no other thread has started yet
+    unsafe { zero_rustc::inproc::take_runner_env() };
     let args = pcal::rewrite_java_options(std::env::args_os().collect());
     let is_pcal = pcal::is_pcal_command(&args);
     let cli = match Cli::try_parse_from(args) {
