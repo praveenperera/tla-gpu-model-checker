@@ -7740,8 +7740,8 @@ fn zero_rustc_backends_cache_their_model() {
 }
 
 /// A cached CPU lowering is used only as the generator hashed it: a description whose checks
-/// were dropped, or a safety-only `model.lir` beside a description with liveness checks, is
-/// lowered again rather than passing a property nothing checked, and the JIT refuses a
+/// were dropped, or a safety-only `model.lir` in place of the IR beside a description with
+/// liveness checks, is lowered again rather than passing a property nothing checked, and the JIT refuses a
 /// description whose liveness tables are not its model's however it is handed one
 #[test]
 fn a_cached_lowering_cannot_drop_a_liveness_check() {
@@ -7767,7 +7767,7 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
             .output()
             .expect("run warpspec")
     };
-    // models/<key>/zero/<lowering>/, each with its model.json and, without liveness, model.lir
+    // models/<key>/zero/<lowering>/, each with its model.json and model.lir
     let lowerings = || -> Vec<PathBuf> {
         std::fs::read_dir(cache.path().join("models"))
             .expect("the cache's models")
@@ -7816,13 +7816,14 @@ fn a_cached_lowering_cannot_drop_a_liveness_check() {
         .into_iter()
         .find(|l| checks(l) == 0)
         .expect("the safety-only lowering");
-    assert!(
-        !live.join("model.lir").exists(),
-        "a liveness model has no IR"
-    );
-    std::fs::copy(safety.join("model.lir"), live.join("model.lir")).expect("add the IR");
+    let ir = std::fs::read(live.join("model.lir")).expect("a liveness model has its IR");
+    std::fs::copy(safety.join("model.lir"), live.join("model.lir")).expect("swap the IR");
     violated(&check(&[]), "safety-only IR");
-    assert!(!live.join("model.lir").exists(), "the stray IR is gone");
+    assert_eq!(
+        std::fs::read(live.join("model.lir")).expect("the IR"),
+        ir,
+        "the stray IR is replaced by the model's own"
+    );
 
     // past the cache, the JIT itself refuses a description whose tables are not the model's
     let edited = tempfile::tempdir().expect("temp dir");

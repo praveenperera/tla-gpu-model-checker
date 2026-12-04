@@ -536,8 +536,6 @@ impl CompiledModel {
     ) -> Result<Self, Error> {
         let start = Instant::now();
         check_entry_points(m)?;
-        let optimized = warpspec_lir::opt::optimize(m);
-        let m = &optimized;
         let mut exports = vec!["successors", "invariants_hold", "fingerprint"];
         if m.meta.runtime {
             exports.push("rt_start");
@@ -546,6 +544,9 @@ impl CompiledModel {
         if one_by_one {
             exports.push("invariant_failed");
         }
+        // only what the entry points call is compiled, so only that is optimized
+        let optimized = warpspec_lir::opt::optimize_reachable(m, &exports);
+        let m = &optimized;
         let jit = Jit::new(m, &exports, runtime)?;
         let succ = jit.ptr("successors");
         let inv = jit.ptr("invariants_hold");

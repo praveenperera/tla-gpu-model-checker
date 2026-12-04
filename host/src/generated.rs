@@ -182,6 +182,95 @@ pub struct LiveMeta {
     pub checks: &'static [LiveCheck],
 }
 
+impl LiveMeta {
+    /// Whether every PROPERTY conjunct is a state predicate checked on the initial states or a
+    /// `[][A]_v` checked on each step, with no temporal check and no fairness, and every atom
+    /// is one of those conjuncts': the plain search then checks them where the liveness pass
+    /// does (`Props::Checked`), with no state graph to record
+    pub fn steps_only(&self) -> bool {
+        let covers = |n: usize, conjuncts: &[(&str, u32)]| (0..n as u32).all(|a| conjuncts.iter().any(|&(_, b)| b == a));
+        self.on && self.checks.is_empty() && self.fair.is_empty() && covers(self.state_atoms, self.init) && covers(self.step_atoms, self.action)
+    }
+}
+
+/// Whether the plain search checks a PROPERTY's initial-state and `[][A]_v` conjuncts itself,
+/// for a model whose PROPERTIES need nothing else (`LiveMeta::steps_only`)
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Props {
+    /// The PROPERTIES are the liveness pass's, or there are none
+    Off,
+    /// Each initial state and each step Next generates, pruned or kept, is checked; the first
+    /// failure, or an error evaluating a conjunct, hands the run to the liveness pass
+    Checked,
+}
+
+/// What stops a plain search with `Props::Checked` where a PROPERTY conjunct fails or raises an
+/// error, or where the search would leave memory for the spilling search, which checks none:
+/// the liveness pass runs the spec again from its start and reports it as it always has, its
+/// counterexample, counts and exit code included
+#[derive(Debug)]
+pub(crate) struct ToLiveness;
+
+impl std::fmt::Display for ToLiveness {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("the plain search hands a PROPERTY's checks to the liveness pass")
+    }
+}
+
+impl std::error::Error for ToLiveness {}
+
+/// Whether the step `s -> t` fails a PROPERTY's `[][A]_v` conjunct or cannot evaluate one, as
+/// the liveness pass decides it; `bits` is scratch space of the model's step atom words
+pub(crate) fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut [u64]) -> bool {
+    bits.fill(0);
+    let e = P::live_step(s, t, true, bits);
+    P::meta().live.action.iter().any(|&(_, a)| e == a + 1 || bits[a as usize / 64] >> (a % 64) & 1 == 0)
+}
+
+/// Whether initial state `s` fails a PROPERTY's state-predicate conjunct or cannot evaluate
+/// one, as the liveness pass decides it; `bits` is scratch space of the state atom words
+fn fails_initial<P: Spec>(s: &P::St, bits: &mut [u64]) -> bool {
+    bits.fill(0);
+    let e = P::live_state(s, true, bits);
+    e != 0 || P::meta().live.init.iter().any(|&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0)
+}
+
+/// Forwards a model's successors to `inner`, checking each step from `cur` against the
+/// PROPERTY's `[][A]_v` conjuncts first, a pruned successor's included, as the liveness pass
+/// does; sets `failed` at the first step that fails one or cannot evaluate one
+struct StepCheck<'a, P: Spec, K> {
+    cur: &'a P::St,
+    inner: &'a mut K,
+    failed: &'a AtomicBool,
+    bits: &'a mut [u64],
+}
+
+impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for StepCheck<'_, P, K> {
+    fn generated(&mut self) {
+        self.inner.generated();
+    }
+
+    fn emit(&mut self, t: &P::St) {
+        // the run stops at the level's end once one step fails, so no other needs checking
+        if !self.failed.load(Ordering::Relaxed) && fails_action::<P>(self.cur, t, self.bits) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        self.inner.emit(t);
+    }
+
+    fn overflow(&mut self) {
+        self.inner.overflow();
+    }
+
+    fn pruned(&mut self, code: u32) {
+        // the model checks a pruned successor's [][A]_v conjuncts itself, in its code
+        if matches!(PrunedFail::parse::<P>(code), PrunedFail::Property { .. }) {
+            self.failed.store(true, Ordering::Relaxed);
+        }
+        self.inner.pruned(code);
+    }
+}
+
 /// A liveness check as a generated model lists it: the property, the tableau's nodes as
 /// (initial, literals, successors) and its acceptance sets
 pub type LiveCheck = (&'static str, &'static [(bool, &'static [u32], &'static [u32])], &'static [&'static [u32]]);
@@ -1520,6 +1609,8 @@ struct CpuSink<'a, P: Spec> {
     told: u64,
     err: u64,
     inv: u32,
+    /// Step atom words a worker evaluates a PROPERTY's `[][A]_v` conjuncts into
+    steps: Vec<u64>,
 }
 
 impl<'a, P: Spec> CpuSink<'a, P> {
@@ -1527,7 +1618,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         // a successor left waiting for room has its invariants checked at the level's end, so
         // a model that writes registers probes on for room, as a fixed table does
         let probes = if keep && !writes_registers::<P>() { AUTO_PROBES } else { MAX_PROBE };
-        Self { table, probes, keep, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
+        Self { table, probes, keep, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0, steps: Vec::new() }
     }
 
     /// Adds `s` to the table and, when it is new, to the next level
@@ -1761,13 +1852,20 @@ impl WithModel for CpuBfs<'_> {
         }
 
         let threads = rt_begin::<P>(threads, ck.recover.is_some())?;
+        let mut props = Props::Off;
         if !args.skip_liveness && P::meta().live.on {
             // the generator refuses these, and a model library's `has_view` is checked here
             if P::meta().view {
                 bail!("liveness PROPERTIES under the cfg's VIEW are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness checks safety only)");
             }
 
-            if compact.is_some() {
+            // PROPERTIES of initial-state and [][A]_v conjuncts alone need no state graph, so
+            // the plain search checks them, and hands a failure to the liveness pass to report;
+            // a model with runtime operators keeps to the pass, as running the spec again would
+            // print and set what it did a second time
+            if P::meta().live.steps_only() && args.liveness_engine == crate::fair::LiveEngine::Tarjan && P::meta().runtime.is_none() && compact.is_none() && !ck.active() {
+                props = Props::Checked;
+            } else if compact.is_some() {
                 bail!("the liveness pass keeps its own state graph; --compact needs --skip-liveness");
             }
 
@@ -1775,7 +1873,9 @@ impl WithModel for CpuBfs<'_> {
                 bail!("checkpoints save the safety search, and the liveness pass keeps its own state graph; --checkpoint and --recover need --skip-liveness");
             }
 
-            if let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS)) {
+            if props == Props::Off
+                && let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS))
+            {
                 return traced::<P>(run, t, trace::PrunedChecks::Checked, threads);
             }
         }
@@ -1799,7 +1899,11 @@ impl WithModel for CpuBfs<'_> {
                     None if ck.active() => Sizing::Fixed(LEVEL_SLOTS),
                     None => Sizing::Auto(auto.config()?),
                 };
-                traced::<P>(cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads)
+                let run = match cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>(), props) {
+                    Err(e) if e.is::<ToLiveness>() => cpu_live::<P>(args, threads, LEVEL_SLOTS).ok_or_else(|| eyre!("the model's build has no liveness pass to report its PROPERTY"))?,
+                    run => run,
+                };
+                traced::<P>(run, t, trace::PrunedChecks::Checked, threads)
             }
         }
     }
@@ -1947,7 +2051,7 @@ impl WithModel for Simulate<'_> {
 /// expanded or counted twice; when doubling would pass the memory budget the search, mid-level,
 /// moves to the compact set and the spill tier (`spill::cpu::resume`). A fixed table may save
 /// and resume the search at level boundaries through `ck`
-pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
+pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, ck: &CheckpointArgs, deadlock: bool, props: Props) -> Result<Value> {
     let (slots, auto) = match sizing {
         Sizing::Fixed(s) => (*s, None),
         Sizing::Auto(a) => (a.start, Some(a)),
@@ -1987,6 +2091,11 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even
             // when it rejects them all
             tot.gen_all += P::meta().init_generated;
+            // TLC checks a PROPERTY's state predicates on those too: the generator refuses a
+            // conjunct that is not a constant there, so one listed has failed
+            if props == Props::Checked && P::meta().init_pruned.iter().any(|&c| matches!(PrunedFail::parse::<P>(c), PrunedFail::Property { .. })) {
+                return Err(Report::new(ToLiveness));
+            }
             let init = P::init().to_vec();
             // with every initial state pruned no level is expanded, so the invariants the
             // pruned ones fail stop the run here
@@ -1998,6 +2107,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         }
     };
     let mut paused = false;
+    // whether a step a level generated failed a PROPERTY's [][A]_v conjunct, with Props::Checked
+    let failed = AtomicBool::new(false);
+    let step_words = P::meta().live.step_atoms.div_ceil(64).max(1);
     loop {
         let width: u64 = cur.iter().map(|v| v.len() as u64).sum();
         if width == 0 {
@@ -2085,6 +2197,10 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     if writes_registers::<P>() {
                         bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
                     }
+                    // the spilling search checks no PROPERTY, so the liveness pass runs the spec
+                    if props == Props::Checked {
+                        return Err(Report::new(ToLiveness));
+                    }
                     eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
                     let at = chunks.get(from).copied().unwrap_or((cur.len(), 0));
                     let acc = crate::spill::Counts { gen_all: part.gen_all, gen_in: part.gen_in, expand: crate::spill::Faults { err: part.err, inv: part.inv }, ..Default::default() };
@@ -2127,7 +2243,17 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                 expand_from::<P, _>(&table, keep, level, from, 1, trip, |sink, s| sink.emit(s))
             } else {
                 expand_from::<P, _>(&table, keep, level, from, threads, trip, |sink, s| {
-                    if P::successors(s, inline, sink) == 0 && deadlock {
+                    let n = match props {
+                        Props::Off => P::successors(s, inline, sink),
+                        Props::Checked => {
+                            let mut bits = std::mem::take(&mut sink.steps);
+                            bits.resize(step_words, 0);
+                            let n = P::successors(s, inline, &mut StepCheck::<P, _> { cur: s, inner: &mut *sink, failed: &failed, bits: &mut bits });
+                            sink.steps = bits;
+                            n
+                        }
+                    };
+                    if n == 0 && deadlock {
                         sink.fail(ERR_DEADLOCK);
                     }
                 })
@@ -2142,6 +2268,15 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         check::<P>(part.err, part.inv)?;
         if seed {
             init_error::<P>()?;
+        }
+        // the liveness pass checks a PROPERTY after the level's invariants, deadlock and
+        // errors, as TLC does: the initial states' state predicates once the initial states
+        // hold the invariants, and each level's steps once its new states do
+        if props == Props::Checked {
+            let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
+            if failed.load(Ordering::Relaxed) || (seed && part.next.iter().flatten().any(|s| fails_initial::<P>(s, &mut bits))) {
+                return Err(Report::new(ToLiveness));
+            }
         }
         // Init's states go through the emit site unexpanded, so the seed level counts none
         tot.gen_all += part.gen_all;
@@ -2479,7 +2614,7 @@ mod tests {
         // TLC finds Inv violated in the initial state, where ENABLED tests Len(Append(s, 1))
         // of a sequence at its cap; the checker cannot hold that value, so it stops rather
         // than evaluate ENABLED on the cut-short one and pass
-        let e = cpu_bfs_of::<seq_cap_enabled::Params>(false, 1, &Sizing::Fixed(1 << 10), &CheckpointArgs::default(), true).unwrap_err();
+        let e = cpu_bfs_of::<seq_cap_enabled::Params>(false, 1, &Sizing::Fixed(1 << 10), &CheckpointArgs::default(), true, Props::Off).unwrap_err();
         assert_eq!(
             e.to_string(),
             "checker error: encoding overflow in invariant Inv"
