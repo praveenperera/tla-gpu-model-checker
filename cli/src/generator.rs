@@ -46,6 +46,9 @@ pub struct GenFlags {
     pub skip_liveness: bool,
     /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
     pub all_init: bool,
+    /// TLC's `-postCondition Mod!Op`s: the root module extends each Mod, and each Op is
+    /// evaluated once the check is done, before the cfg's checks
+    pub postconditions: Vec<crate::postcondition::Operator>,
 }
 
 /// What one generator run does with the effects of evaluating the constants: TLC's prints, the
@@ -411,6 +414,9 @@ fn run(
     for lib in lib_dirs(flags, bundled) {
         cmd.arg("--lib").arg(lib);
     }
+    for p in &flags.postconditions {
+        cmd.arg("--postcondition").arg(p.to_string());
+    }
 
     let start = Instant::now();
     let output = match cancel {
@@ -576,6 +582,9 @@ impl AfterCheck {
         for lib in lib_dirs(&self.flags, &self.bundled) {
             cmd.arg("--lib").arg(lib);
         }
+        for p in &self.flags.postconditions {
+            cmd.arg("--postcondition").arg(p.to_string());
+        }
         let output = crate::proc::output(&mut cmd)
             .map_err(|e| format!("run {}: {e}", self.gen_bin.display()))?;
         if output.status.success() {
@@ -712,8 +721,8 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {}",
-            flags.ints, flags.skip_liveness, flags.all_init
+            "{:?} {} {} {:?}",
+            flags.ints, flags.skip_liveness, flags.all_init, flags.postconditions
         )
         .as_bytes(),
     );

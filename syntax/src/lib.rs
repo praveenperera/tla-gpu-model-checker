@@ -388,6 +388,8 @@ pub enum SearchDir {
 pub struct Library {
     path: Vec<SearchDir>,
     modules: Vec<(String, Cow<'static, str>)>,
+    /// Modules the root module extends after the ones its EXTENDS lists
+    root_extends: Vec<String>,
 }
 
 impl Default for Library {
@@ -413,7 +415,24 @@ impl Library {
         Self {
             path,
             modules: Vec::new(),
+            root_extends: Vec::new(),
         }
+    }
+
+    /// This library with the root module extending `name` after the modules its EXTENDS
+    /// lists, as TLC extends it with the module of each `-postCondition Mod!Op`; a module it
+    /// extends already, or the root module itself, is not added again
+    pub fn extending(mut self, name: impl Into<String>) -> Self {
+        let name = name.into();
+        if !self.root_extends.contains(&name) {
+            self.root_extends.push(name);
+        }
+        self
+    }
+
+    /// The modules the root module extends after the ones its EXTENDS lists, in order
+    pub fn root_extends(&self) -> &[String] {
+        &self.root_extends
     }
 
     /// This library with the module `name` whose text is `source`, found when no directory

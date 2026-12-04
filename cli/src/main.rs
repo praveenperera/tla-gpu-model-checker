@@ -648,6 +648,7 @@ fn main() -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
+                postconditions: Vec::new(),
             };
             match check::gen_only(
                 &args.spec,
@@ -943,6 +944,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
+            postconditions: Vec::new(),
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
@@ -957,6 +959,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         diagnostics,
         trace_output: trace_dump::TraceOutput {
             diff: args.diff_trace,
+            view: false,
             dumps,
         },
         symmetry_liveness: Some(SymmetryRequest::check(args.unsafe_symmetry_liveness)),
@@ -984,6 +987,7 @@ fn run_conform(args: ConformArgs) -> ExitCode {
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
+                postconditions: Vec::new(),
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,

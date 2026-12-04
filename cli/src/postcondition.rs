@@ -158,6 +158,61 @@ pub struct RunSettings<'a> {
     pub possible_log: Option<&'a std::path::Path>,
 }
 
+/// An operator TLC's command line names as `-postCondition Mod!Op`: the root module extends
+/// Mod, and once the check is done Op is evaluated before the cfg's `_POSSIBLE` predicates and
+/// POSTCONDITIONs
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Operator {
+    pub module: String,
+    pub op: String,
+}
+
+impl Operator {
+    /// Reads `Mod!Op` as TLC's command line does; an error is TLC's message for it
+    pub fn parse(s: &str) -> Result<Self, String> {
+        if !s.contains('!') {
+            return Err(format!(
+                "Module!Operator for postCondition required. Encountered: {s}"
+            ));
+        }
+        // Java's String.split, which TLC splits it with, drops trailing empty parts
+        let mut parts: Vec<&str> = s.split('!').collect();
+        while parts.last() == Some(&"") {
+            parts.pop();
+        }
+        let [module, op] = parts[..] else {
+            return Err(format!(
+                "Module!Operator for postCondition must be of the form module!operator. Encountered: {s}"
+            ));
+        };
+        if module.is_empty() {
+            return Err(format!(
+                "Module name for postCondition required. Encountered: {s}"
+            ));
+        }
+        if module.contains('.') {
+            return Err(format!(
+                "Module name for postCondition must not contain a dot. Encountered: {module}"
+            ));
+        }
+        if op.contains('.') {
+            return Err(format!(
+                "Operator name for postCondition must not contain a dot. Encountered: {op}"
+            ));
+        }
+        Ok(Self {
+            module: module.to_string(),
+            op: op.to_string(),
+        })
+    }
+}
+
+impl std::fmt::Display for Operator {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "{}!{}", self.module, self.op)
+    }
+}
+
 /// What TLC checks once the check is done, as the cfg at `path` names it: its `_POSSIBLE`
 /// predicates and its POSTCONDITIONs, in order; a cfg that does not parse names none here,
 /// and the generator reports why

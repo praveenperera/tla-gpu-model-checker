@@ -1009,6 +1009,224 @@ fn init_states_the_constraint_prunes_count_a_level() {
     assert_eq!(v["stats"]["distinct"], 0, "{v}");
 }
 
+/// `-postCondition Mod!Op` evaluates Op of module Mod, which TLC adds to the spec's EXTENDS,
+/// before the cfg's `_POSSIBLE` predicates and POSTCONDITIONs, stopping at the first that
+/// fails; a malformed one is a bad command line, with TLC's message. As `java tlc2.TLC
+/// -workers 1` prints them
+#[test]
+fn command_line_postconditions_read_as_tlcs() {
+    let run = |args: &[&str]| {
+        let args = [
+            &["-workers", "1"][..],
+            args,
+            &["cli/tests/specs/tlc/PostOp"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        (out.status.code(), stdout(&out))
+    };
+    // PostChecks's constant-level Says prints as TLC evaluates it at startup
+    let (code, text) = run(&[
+        "-postCondition",
+        "PostChecks!Says",
+        "-postCondition",
+        "PostChecks!Fails",
+    ]);
+    assert_eq!(code, Some(10), "{text}");
+    assert!(
+        text.contains("\"checks\"\nComputing initial states...\n"),
+        "{text}"
+    );
+    assert_eq!(
+        verdict_text(&text),
+        "\"checks\"\n3\n\
+         Error: Postcondition Fails at line 4, col 10 to line 4, col 44 of module PostChecks is false.\n\
+         3 states generated, 3 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 3.\n"
+    );
+    // the command line's, then the cfg's _POSSIBLE Two, then its POSTCONDITION
+    let (code, text) = run(&["-postCondition", "PostChecks!Says"]);
+    assert_eq!(code, Some(0), "{text}");
+    assert_eq!(
+        verdict_text(&text),
+        "\"checks\"\n\"cfg\"\nModel checking completed. No error has been found.\n\
+         3 states generated, 3 distinct states found, 0 states left on queue.\n\
+         The depth of the complete state graph search is 3.\n"
+    );
+    for (value, message) in [
+        (
+            "PostChecks",
+            "Module!Operator for postCondition required. Encountered: PostChecks",
+        ),
+        (
+            "!Says",
+            "Module name for postCondition required. Encountered: !Says",
+        ),
+        (
+            "A.B!Says",
+            "Module name for postCondition must not contain a dot. Encountered: A.B",
+        ),
+        (
+            "PostChecks!A.b",
+            "Operator name for postCondition must not contain a dot. Encountered: A.b",
+        ),
+    ] {
+        let (code, text) = run(&["-postCondition", value]);
+        assert_eq!(code, Some(1), "{value}: {text}");
+        assert!(
+            text.contains(&format!("Error: {message}\n")),
+            "{value}: {text}"
+        );
+    }
+    let out = tlc(&["-postCondition"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("Error: Error: Module!Operator for postCondition required.\n"),
+        "{}",
+        stdout(&out)
+    );
+    // TLC stops with a runtime error once the search is done, which warpspec says up front
+    let (code, text) = run(&["-postCondition", "PostChecks!Nope"]);
+    assert_eq!(code, Some(1), "{text}");
+    assert!(
+        text.contains("Could not find operator: Nope in module: PostChecks"),
+        "{text}"
+    );
+}
+
+/// `-userFile` writes what Print and PrintT print to the file, startup's included, and
+/// nothing of it to stdout, as TLC does
+#[test]
+fn user_file_takes_the_prints() {
+    let work = tempfile::tempdir().expect("a temporary directory");
+    let file = work.path().join("user.txt");
+    std::fs::write(&file, "stale\n").expect("write the stale file");
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-userFile",
+        file.to_str().expect("a UTF-8 path"),
+        "-postCondition",
+        "PostChecks!Says",
+        "cli/tests/specs/tlc/PostOp",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        !text.contains("\"checks\"") && !text.contains("\"cfg\""),
+        "{text}"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&file).expect("the user file"),
+        "\"checks\"\n\"checks\"\n\"cfg\"\n"
+    );
+    let out = tlc(&["-userFile"]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("Error: Error: need to specify the full qualified file.\n"),
+        "{}",
+        stdout(&out)
+    );
+    let missing = work.path().join("no/such/dir/user.txt");
+    let out = tlc(&[
+        "-userFile",
+        missing.to_str().expect("a UTF-8 path"),
+        "cli/tests/specs/tlc/PostOp",
+    ]);
+    assert_eq!(out.status.code(), Some(1));
+    assert!(
+        stdout(&out).contains("Error: Failed to create user output log file.\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// The counterexample's states, from `The behavior up to this point is:` to the totals,
+/// without the action's location TLC gives and warpspec does not
+fn behavior(text: &str) -> String {
+    let tail = text
+        .split_once("The behavior up to this point is:\n")
+        .map_or(text, |(_, t)| t);
+    let states = tail.split(" states generated").next().unwrap_or(tail);
+    // up to the line of the totals, keeping the newline that ends the states
+    let states = states.rfind('\n').map_or("", |i| &states[..=i]);
+    states
+        .lines()
+        .map(|l| match (l.find(" line "), l.rfind('>')) {
+            (Some(at), Some(end)) if at < end => format!("{}{}\n", &l[..at], &l[end..]),
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// `-view` prints each state of a counterexample as the cfg's VIEW of it: a tuple of as many
+/// values as the VIEW names variables as those variables, in the order the spec declares
+/// them, and any other value bare, with no blank line after it; an ALIAS prints them instead,
+/// and `-difftrace` diffs the states it does not print whole over their variables. As `java
+/// tlc2.TLC -workers 1` prints them
+#[test]
+fn view_prints_the_states_as_tlc_does() {
+    let run = |args: &[&str]| {
+        let args = [
+            &["-workers", "1", "-view"][..],
+            args,
+            &["cli/tests/specs/tlc/ViewTrace"],
+        ]
+        .concat();
+        let out = tlc(&args);
+        assert_eq!(out.status.code(), Some(12), "{args:?}: {}", stdout(&out));
+        stdout(&out)
+    };
+    assert_eq!(
+        behavior(&run(&["-config", "ViewTraceRec.cfg"])),
+        "State 1: <Initial predicate>\n[a |-> 0, b |-> 1]\n\
+         State 2: <Next>\n[a |-> 1, b |-> 1]\n\
+         State 3: <Next>\n[a |-> 2, b |-> 1]\n"
+    );
+    // Swapped is <<y, x>>, whose values TLC names x and y in their declared order
+    assert_eq!(
+        behavior(&run(&["-config", "ViewTraceSwapped.cfg"])),
+        "State 1: <Initial predicate>\n/\\ x = 1\n/\\ y = 0\n\n\
+         State 2: <Next>\n/\\ x = 1\n/\\ y = 1\n\n\
+         State 3: <Next>\n/\\ x = 1\n/\\ y = 2\n\n"
+    );
+    assert_eq!(
+        behavior(&run(&["-config", "ViewTraceAlias.cfg"])),
+        "State 1: <Initial predicate>\n/\\ x = 0\n/\\ sum = 1\n\n\
+         State 2: <Next>\n/\\ x = 1\n/\\ sum = 2\n\n\
+         State 3: <Next>\n/\\ x = 2\n/\\ sum = 3\n\n"
+    );
+    assert_eq!(
+        behavior(&run(&["-difftrace", "-config", "ViewTraceRec.cfg"])),
+        "State 1: <Initial predicate>\n[a |-> 0, b |-> 1]\n\
+         State 2: <Next>\n/\\ x = 1\n\n\
+         State 3: <Next>\n[a |-> 2, b |-> 1]\n"
+    );
+    let frames = framed(&run(&["-tool", "-config", "ViewTraceRec.cfg"]));
+    assert_eq!(
+        steps(&frames),
+        [
+            "1: <Initial predicate>\n[a |-> 0, b |-> 1]",
+            "2: <Next>\n[a |-> 1, b |-> 1]",
+            "3: <Next>\n[a |-> 2, b |-> 1]",
+        ]
+    );
+    // without -view the trace prints the variables
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-config",
+        "ViewTraceRec.cfg",
+        "cli/tests/specs/tlc/ViewTrace",
+    ]);
+    assert!(
+        behavior(&stdout(&out))
+            .starts_with("State 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 1\n\n"),
+        "{}",
+        stdout(&out)
+    );
+}
+
 /// TLC's jar, when it is at hand
 fn tlc_jar() -> Option<PathBuf> {
     let jar = std::env::var_os("TLA2TOOLS_JAR")

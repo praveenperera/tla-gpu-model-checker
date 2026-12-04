@@ -147,12 +147,8 @@ fn findings(name: &str, found: Vec<Unaliased>) -> (Vec<String>, Option<String>) 
     (warnings, (!errors.is_empty()).then(|| errors.join(". ")))
 }
 
-/// Rewrites every trace in `draft` and `verdict` through the ALIAS
-pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
-    let mut report = AliasReport {
-        name: run.name.clone(),
-        ..AliasReport::default()
-    };
+/// The states of every trace in `draft` and `verdict`, in the order the rewrites take them
+fn request(draft: &Draft, verdict: &Verdict) -> Request {
     let mut req = Request::default();
     if let Some(t) = &draft.trace {
         req.behavior(&trace_steps(t), None);
@@ -161,15 +157,26 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
         let (steps, next) = lasso_steps(l);
         req.behavior(&steps, next);
     }
-    if let Verdict::Violations { found, .. } = &*verdict {
+    if let Verdict::Violations { found, .. } = verdict {
         for f in found.all() {
             if let Some(t) = &f.trace {
                 req.behavior(&trace_steps(t), None);
             }
         }
     }
+    req
+}
+
+/// Rewrites every trace in `draft` and `verdict` through the ALIAS
+pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
+    let mut report = AliasReport {
+        name: run.name.clone(),
+        ..AliasReport::default()
+    };
+    let req = request(draft, verdict);
     if !req.steps.is_empty() {
-        match evaluate(run, &req) {
+        let what = format!("ALIAS {}", run.name);
+        match evaluate(&run.check, &what, &req, false) {
             Ok(results) => {
                 // a trace is aliased whole or not at all
                 let saved = (
@@ -198,28 +205,128 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
     draft.alias = Some(report);
 }
 
-/// The generator's aliased steps, one per step of `req`
-fn evaluate(run: &AliasRun, req: &Request) -> Result<Vec<Value>, String> {
-    let scratch = run
-        .check
+/// Rewrites the text of every trace in `draft` and `verdict` through the cfg's VIEW, as TLC's
+/// `-view` prints them; the JSON steps keep the states' variables, as TLC's `-dumpTrace`
+/// writes them. A state the generator cannot print through the VIEW prints its variables, and
+/// a note says why. With `diff`, TLC's `-difftrace`, which prints the last state whole when it
+/// holds, the trace is diffed over the states' variables first, as TLC diffs them, and only
+/// the states it prints whole print through the VIEW. Says whether it rewrote the traces, and
+/// so diffed them
+pub fn apply_view(
+    check: &AfterCheck,
+    diff: Option<bool>,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> bool {
+    let req = request(draft, verdict);
+    if req.steps.is_empty() {
+        return false;
+    }
+    let results = match evaluate(check, "-view", &req, true) {
+        Ok(r) => r,
+        Err(e) => {
+            draft
+                .notes
+                .push(format!("{e}; the trace prints the states' variables"));
+            return false;
+        }
+    };
+    let saved = (draft.trace_text.clone(), verdict.clone());
+    let mut at = 0;
+    let mut blocks = |n: usize| -> Vec<String> {
+        let b = results[at..at + n]
+            .iter()
+            .map(|r| r["text"].as_str().unwrap_or_default().to_string())
+            .collect();
+        at += n;
+        b
+    };
+    // TLC prints a whole state through the VIEW, and diffs the others over their variables
+    let through = |text: &mut Option<String>, b: Vec<String>| -> Result<(), String> {
+        let Some(whole_last) = diff else {
+            return rewrite_text(text, &b);
+        };
+        let Some(t) = text.as_mut() else {
+            return Ok(());
+        };
+        let last = (whole_last && !crate::trace_dump::is_lasso(t)).then(|| b.len() - 1);
+        *t = crate::trace_dump::diff_trace(t, whole_last);
+        let masked: Vec<Option<&str>> = b
+            .iter()
+            .enumerate()
+            .map(|(i, s)| (i == 0 || Some(i) == last).then_some(s.as_str()))
+            .collect();
+        rewrite_masked(text, &masked)
+    };
+    let mut rewrite = || -> Result<(), String> {
+        let lasso = draft.lasso_trace.is_some();
+        if let Some(t) = &draft.trace {
+            let b = blocks(trace_steps(t).len());
+            if !lasso {
+                through(&mut draft.trace_text, b)?;
+            }
+        }
+        if let Some(l) = &draft.lasso_trace {
+            let b = blocks(lasso_steps(l).0.len());
+            through(&mut draft.trace_text, b)?;
+        }
+        if let Verdict::Violations { found, .. } = &mut *verdict {
+            for f in found.all_mut() {
+                if let Some(t) = &f.trace {
+                    let b = blocks(trace_steps(t).len());
+                    through(&mut f.trace_text, b)?;
+                }
+            }
+        }
+        Ok(())
+    };
+    if let Err(e) = rewrite() {
+        (draft.trace_text, *verdict) = saved;
+        draft.notes.push(format!(
+            "-view could not be applied to the trace: {e}; the trace prints the states' variables"
+        ));
+        return false;
+    }
+    let refused: Vec<&str> = results
+        .iter()
+        .filter(|r| r["kind"] == "refused")
+        .filter_map(|r| r["message"].as_str())
+        .collect();
+    if let Some(m) = refused.first() {
+        draft.notes.push(format!(
+            "{m}; {} state(s) print their variables",
+            refused.len()
+        ));
+    }
+    true
+}
+
+/// The generator's steps through `what`, the ALIAS or with `view` the VIEW, one per step of
+/// `req`
+fn evaluate(
+    check: &AfterCheck,
+    what: &str,
+    req: &Request,
+    view: bool,
+) -> Result<Vec<Value>, String> {
+    let scratch = check
         .cache
         .scratch("alias")
-        .map_err(|e| format!("ALIAS {}: {e:#}", run.name))?;
+        .map_err(|e| format!("{what}: {e:#}"))?;
     let input = scratch.path().join("states.json");
     let out = scratch.path().join("aliased.json");
-    let body = json!({ "states": req.states, "steps": req.steps });
+    let body = json!({ "states": req.states, "steps": req.steps, "view": view });
     std::fs::write(&input, body.to_string())
-        .map_err(|e| format!("ALIAS {}: write {}: {e}", run.name, input.display()))?;
-    run.check.eval(After::Alias, &input, &out)?;
+        .map_err(|e| format!("{what}: write {}: {e}", input.display()))?;
+    check.eval(After::Alias, &input, &out)?;
     let text = std::fs::read_to_string(&out)
-        .map_err(|e| format!("ALIAS {}: read {}: {e}", run.name, out.display()))?;
-    let v: Value = serde_json::from_str(&text)
-        .map_err(|e| format!("ALIAS {}: the generator's output: {e}", run.name))?;
+        .map_err(|e| format!("{what}: read {}: {e}", out.display()))?;
+    let v: Value =
+        serde_json::from_str(&text).map_err(|e| format!("{what}: the generator's output: {e}"))?;
     let steps = v["steps"].as_array().cloned().unwrap_or_default();
     if steps.len() != req.steps.len() {
         return Err(format!(
-            "ALIAS {}: the generator aliased {} states of {}",
-            run.name,
+            "{what}: the generator printed {} states of {}",
             steps.len(),
             req.steps.len()
         ));
@@ -322,6 +429,12 @@ fn rewrite_steps<'v>(
 /// ends where it did: after its last state's last line, without the newline the report
 /// prints after it, so a `_format` that ends in more than one `%n` keeps the rest
 fn rewrite_text(text: &mut Option<String>, blocks: &[String]) -> Result<(), String> {
+    let blocks: Vec<Option<&str>> = blocks.iter().map(|b| Some(b.as_str())).collect();
+    rewrite_masked(text, &blocks)
+}
+
+/// `rewrite_text`, keeping the lines of each state whose block is None
+fn rewrite_masked(text: &mut Option<String>, blocks: &[Option<&str>]) -> Result<(), String> {
     let Some(t) = text.as_ref() else {
         return Ok(());
     };
@@ -338,9 +451,12 @@ fn rewrite_text(text: &mut Option<String>, blocks: &[String]) -> Result<(), Stri
         if !header {
             continue;
         }
-        let block = next
+        let Some(block) = next
             .next()
-            .ok_or("the text prints more states than the trace holds")?;
+            .ok_or("the text prints more states than the trace holds")?
+        else {
+            continue;
+        };
         while lines.next_if(|l| !l.is_empty()).is_some() {}
         lines.next_if(|l| l.is_empty());
         out.push_str(block);

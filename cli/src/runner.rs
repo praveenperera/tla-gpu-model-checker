@@ -1141,6 +1141,7 @@ mod tests {
                             },
                         }),
                         coverage: true,
+                        possible_log: None,
                     },
                 })),
             };
@@ -1222,6 +1223,7 @@ mod tests {
                 Diagnostics {
                     dump: None,
                     coverage: true,
+                    possible_log: None,
                 }
             ),
             "gen-cpu-bfs --model user_spec --threads 4 --live-spill-dir /c/spill --coverage"

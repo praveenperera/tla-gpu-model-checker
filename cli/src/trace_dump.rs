@@ -99,6 +99,8 @@ pub struct Written {
 pub struct TraceOutput {
     /// Print each state after the first with only the variables that changed
     pub diff: bool,
+    /// Print each state as the cfg's VIEW of it, TLC's `-view`
+    pub view: bool,
     pub dumps: Vec<TraceDump>,
 }
 
@@ -997,9 +999,7 @@ struct StateBlock {
 /// that with `whole_last` a trace that ends at a failing state, not a lasso, prints its last
 /// state whole, as TLC's model checker does and its simulator does not
 pub fn diff_trace(text: &str, whole_last: bool) -> String {
-    let lasso = text.lines().any(|l| {
-        l.starts_with("Back to state ") || (l.starts_with("State ") && l.ends_with(": Stuttering"))
-    });
+    let lasso = is_lasso(text);
     let lines: Vec<&str> = text.lines().collect();
     let mut blocks: Vec<StateBlock> = Vec::new();
     let mut i = 0;
@@ -1064,6 +1064,13 @@ pub fn diff_trace(text: &str, whole_last: bool) -> String {
         joined.push('\n');
     }
     joined
+}
+
+/// Whether the TLC-format trace `text` is a lasso, which goes back to a state or stutters
+pub fn is_lasso(text: &str) -> bool {
+    text.lines().any(|l| {
+        l.starts_with("Back to state ") || (l.starts_with("State ") && l.ends_with(": Stuttering"))
+    })
 }
 
 /// The variable a state's line `x = v` gives

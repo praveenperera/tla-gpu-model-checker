@@ -276,7 +276,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         .as_deref()
         .map(crate::postcondition::Configured::read)
         .unwrap_or_default();
-    let postconditions = configured.any();
+    let postconditions = configured.any() || !opts.generator.postconditions.is_empty();
     // TLC counts the _POSSIBLE predicates as its search meets each state and step, which the
     // CPU's labeled search writes to a witness log here for the generator to count them over;
     // the scratch space holds it until they are checked
@@ -302,18 +302,27 @@ pub fn run(mut opts: CheckOptions) -> Report {
     };
     let mut after = None;
     let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
+    let mut trace_output = opts.trace_output.clone();
     if let Some(check) = after {
         // every backend's trace is in the draft by now, so one pass explains them all, over the
         // states' own variables, before the ALIAS rewrites them
         if opts.generator.ints == Ints::Tlc {
             crate::explain::apply(&check, &mut draft, &mut verdict);
         }
-        if let Some(name) = crate::alias::configured(&check.cfg) {
+        let alias = crate::alias::configured(&check.cfg);
+        let view = warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
+        if let Some(name) = alias {
             let run = AliasRun {
                 name,
                 check: check.clone(),
             };
             crate::alias::apply(&run, &mut draft, &mut verdict);
+        } else if trace_output.view && view {
+            // TLC's -view prints the states as the cfg's VIEW of them, unless an ALIAS prints
+            // them, and diffs them over their variables, so the view diffs them here
+            let diff = trace_output.diff.then_some(opts.simulate.is_none());
+            let diffed = crate::alias::apply_view(&check, diff, &mut draft, &mut verdict);
+            trace_output.diff &= !diffed;
         }
         // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
         if postconditions {
@@ -335,7 +344,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         draft.trace_text = None;
     }
     // the dumps hold the states as they print, through the ALIAS
-    opts.trace_output.apply(
+    trace_output.apply(
         &opts.generator.libs,
         opts.simulate.is_some(),
         &mut draft,

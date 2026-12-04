@@ -32,6 +32,7 @@ mod stage;
 mod sym;
 mod text;
 mod ty;
+mod view;
 
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
@@ -76,6 +77,11 @@ struct Args {
     /// looks in its working directory first
     #[arg(long, value_name = "DIR")]
     lib_first: Vec<PathBuf>,
+    /// TLC's `-postCondition MOD!OP`: the root module extends MOD after the modules it lists,
+    /// and once the check is done OP is evaluated, before the cfg's _POSSIBLE predicates and
+    /// POSTCONDITIONs; may be given more than once
+    #[arg(long = "postcondition", value_name = "MOD!OP", value_parser = PostconditionOp::parse)]
+    postconditions: Vec<PostconditionOp>,
     /// Check safety only: PROPERTY entries other than `[]P` are left unchecked instead of
     /// lowered for the liveness pass; the model's header and the generator's output name them
     #[arg(long)]
@@ -155,7 +161,8 @@ struct Args {
     arena_temps: Option<String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
     /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
-    /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`
+    /// and writes each step's aliased state to OUT as `{"steps": [...]}`; with `"view": true`
+    /// in the file, through the cfg's VIEW, as TLC's `-view` prints them
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_lir", "gpu_eligibility"])]
     eval_alias: Option<PathBuf>,
     /// Instead of generating a model, find the error TLC raises at a counterexample's last
@@ -430,9 +437,50 @@ struct Sources {
     names: Vec<String>,
     /// The level SANY gave each definition in the root module's scope
     levels: HashMap<String, Level>,
+    /// SANY's parameters of the body of each definition without parameters in the root
+    /// module's scope, which `-view` prints a VIEW by
+    all_params: HashMap<String, Vec<String>>,
     /// The `STANDARD` modules the spec loads, lowered for their names and parameters only:
     /// their operators are evaluated natively, which a named instance's `I!Op` calls
     standard: HashMap<String, Module>,
+}
+
+/// An operator of a module named on TLC's command line as `-postCondition Mod!Op`, which the
+/// root module extends
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PostconditionOp {
+    pub module: String,
+    pub op: String,
+}
+
+impl PostconditionOp {
+    /// Reads `Mod!Op`, which the CLI checked as TLC does
+    fn parse(s: &str) -> std::result::Result<Self, String> {
+        match s.split_once('!') {
+            Some((module, op)) if !module.is_empty() && !op.is_empty() && !op.contains('!') => {
+                Ok(Self {
+                    module: module.to_string(),
+                    op: op.to_string(),
+                })
+            }
+            _ => Err(format!("expected MOD!OP, found {s}")),
+        }
+    }
+}
+
+/// Checks each `-postCondition Mod!Op` names an operator Mod defines, which TLC looks up once
+/// the check is done and stops on without one; warpspec refuses it before the check
+fn check_postcondition_ops(modules: &[Module], ops: &[PostconditionOp]) -> Result<()> {
+    for p in ops {
+        let defined = modules
+            .iter()
+            .filter(|m| m.name == p.module)
+            .any(|m| m.defs.iter().any(|d| d.name == p.op));
+        if !defined {
+            bail!("Could not find operator: {} in module: {}", p.op, p.module);
+        }
+    }
+    Ok(())
 }
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
@@ -454,6 +502,11 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         ),
         Standard::Generator,
     );
+    // TLC adds the module of each -postCondition to the root module's EXTENDS
+    let library = args
+        .postconditions
+        .iter()
+        .fold(library, |l, p| l.extending(p.module.clone()));
     let checked = check_file(&args.spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
@@ -465,10 +518,21 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             .filter_map(|d| Some((d.name().to_string(), d.level()?)))
             .collect()
     });
+    let all_params = checked.spec().map_or_else(HashMap::new, |spec| {
+        spec.root()
+            .definitions()
+            .filter(|d| d.arity() == 0)
+            .map(|d| {
+                let ps = d.all_params().into_iter().map(str::to_string).collect();
+                (d.name().to_string(), ps)
+            })
+            .collect()
+    });
     let mut sources = Sources {
         modules: HashMap::new(),
         names: warpspec_syntax::tlc_interned_names(&args.spec, &library),
         levels,
+        all_params,
         standard: HashMap::new(),
     };
     // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
@@ -2345,6 +2409,9 @@ struct Front {
     cdot: bool,
     /// The level SANY gave each definition in the root module's scope
     levels: HashMap<String, Level>,
+    /// SANY's parameters of the body of each definition without parameters in the root
+    /// module's scope
+    all_params: HashMap<String, Vec<String>>,
     /// The definition the cfg's VIEW names (through a `<-`) as its module wrote it: TLC
     /// takes the view's body from there, past the cfg's module-scoped overrides
     view_written: Option<Rc<Def>>,
@@ -2489,6 +2556,7 @@ fn front(args: &Args) -> Result<Front> {
     }
 
     let levels = std::mem::take(&mut sources.levels);
+    let all_params = std::mem::take(&mut sources.all_params);
     let order = tlc_order(args, &sources);
     Ok(Front {
         modules,
@@ -2498,6 +2566,7 @@ fn front(args: &Args) -> Result<Front> {
         scoped_values,
         cdot,
         levels,
+        all_params,
         view_written,
         order,
         tables,
@@ -2685,6 +2754,7 @@ fn compile_staged(
         view_written,
         order,
         tables,
+        ..
     } = front(args)?;
     let named = checked_names(&cfg);
     let mut g = new_gen(
@@ -2710,6 +2780,7 @@ fn compile_staged(
     }
     check_cfg_names(&g, &cfg)?;
     check_possible(&g, &cfg, &levels)?;
+    check_postcondition_ops(&modules, &args.postconditions)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -4653,6 +4724,8 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         scoped_values,
         cdot,
         levels,
+        all_params,
+        view_written,
         order,
         tables,
         ..
@@ -4669,13 +4742,27 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         order.clone(),
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
-    let name = cfg
-        .alias
-        .as_deref()
-        .ok_or_else(|| eyre!("{} names no ALIAS", args.cfg.display()))?;
-    let a = alias::Alias::new(&g, name, &levels).map_err(|m| eyre!(m))?;
-    let models = alias::model_values(&g);
     let req: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    // TLC's -view prints each state through the cfg's VIEW instead
+    let through = match req["view"].as_bool() == Some(true) {
+        true => {
+            let name = cfg
+                .view
+                .as_deref()
+                .ok_or_else(|| eyre!("{} names no VIEW", args.cfg.display()))?;
+            let def = view_written.ok_or_else(|| eyre!("VIEW {name}: no operator is defined"))?;
+            let params = all_params.get(&def.name).cloned().unwrap_or_default();
+            Through::View(view::View::new(name, def, &params, &g.vars))
+        }
+        false => {
+            let name = cfg
+                .alias
+                .as_deref()
+                .ok_or_else(|| eyre!("{} names no ALIAS", args.cfg.display()))?;
+            Through::Alias(alias::Alias::new(&g, name, &levels).map_err(|m| eyre!(m))?)
+        }
+    };
+    let models = alias::model_values(&g);
     let mut states = Vec::new();
     for s in req["states"]
         .as_array()
@@ -4733,14 +4820,25 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             span: first..cur + 1,
         }));
         // a state the ALIAS cannot be folded on prints its variables, and the rest keep theirs
-        let out = a.step(&g, &map(cur)?, &map(next)?, &states[cur]);
+        let out = match &through {
+            Through::Alias(a) => a.step(&g, &map(cur)?, &map(next)?, &states[cur]),
+            Through::View(v) => v.step(&g, &states[cur]),
+        };
         steps.push(out);
     }
     std::fs::write(
         &args.out,
-        serde_json::to_string(&serde_json::json!({"alias": a.name(), "steps": steps}))?,
+        serde_json::to_string(&serde_json::json!({"steps": steps}))?,
     )?;
     Ok(())
+}
+
+/// What `--eval-alias` prints each state through
+enum Through<'a> {
+    /// The cfg's ALIAS
+    Alias(alias::Alias<'a>),
+    /// The cfg's VIEW, for TLC's `-view`
+    View(view::View),
 }
 
 /// Where `p` leads, to tell whether two paths name one file before either is written: the

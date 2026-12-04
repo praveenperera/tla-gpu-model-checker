@@ -98,12 +98,18 @@ Options:
                       given once per format
   -difftrace          print each counterexample state after the first with only the
                       variables that changed
+  -view               print each counterexample state as the cfg's VIEW of it, unless the
+                      cfg names an ALIAS
+  -postCondition MOD!OP
+                      once the check is done, check operator OP of module MOD, which is
+                      added to the spec's EXTENDS, before the cfg's _POSSIBLE predicates and
+                      POSTCONDITIONs; may be given more than once
+  -userFile FILE      write what Print and PrintT print to FILE instead of stdout
   -cleanup, -terse, -gzip, -fp N, -fpbits N, -fpmem X, -maxSetSize N, -noGenerateSpecTE,
-  -teSpecOutDir DIR, -lncheck WHEN, -aril N, -view
+  -teSpecOutDir DIR, -lncheck WHEN, -aril N
                       accepted and ignored with a warning: they tune TLC itself
-  -generateSpecTE, -userFile, -debugger, -postcondition
-                      refused: warpspec has no counterpart yet; the cfg's POSTCONDITION names
-                      what -postcondition would
+  -generateSpecTE, -debugger
+                      refused: warpspec has no counterpart yet
 
 warpspec's own options, which TLC does not have:
   --sound-symmetry-liveness
@@ -149,11 +155,6 @@ const IGNORED: &[(&str, Takes, &str)] = &[
         "-noGenerateSpecTE",
         Takes::Nothing,
         "warpspec writes no trace-exploration spec",
-    ),
-    (
-        "-view",
-        Takes::Nothing,
-        "warpspec prints states without the cfg's VIEW",
     ),
     (
         "-fp",
@@ -206,15 +207,7 @@ const UNSUPPORTED: &[(&str, &str)] = &[
         "-generateSpecTE",
         "warpspec writes no trace-exploration spec",
     ),
-    (
-        "-userFile",
-        "warpspec writes Print output only to the standard output",
-    ),
     ("-debugger", "warpspec has no TLA+ debugger"),
-    (
-        "-postcondition",
-        "warpspec reads the POSTCONDITIONs only from the cfg",
-    ),
 ];
 
 /// A TLC command line, parsed
@@ -240,6 +233,10 @@ pub struct Invocation {
     pub dump: Option<StateDump>,
     /// `-difftrace` and `-dumpTrace`
     pub trace_output: TraceOutput,
+    /// `-postCondition Mod!Op`, in order
+    pub postconditions: Vec<crate::postcondition::Operator>,
+    /// `-userFile FILE`: where what Print and PrintT print goes instead of the standard output
+    pub user_file: Option<PathBuf>,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
     /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
@@ -278,6 +275,8 @@ pub enum ArgError {
         flag: &'static str,
         with: &'static str,
     },
+    /// A value TLC rejects, with TLC's message
+    Tlc(String),
 }
 
 impl fmt::Display for ArgError {
@@ -297,6 +296,7 @@ impl fmt::Display for ArgError {
             Self::Conflict { flag, with } => {
                 write!(f, "warpspec does not run {flag} together with {with}")
             }
+            Self::Tlc(m) => f.write_str(m),
         }
     }
 }
@@ -324,6 +324,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         coverage: false,
         dump: None,
         trace_output: TraceOutput::default(),
+        postconditions: Vec::new(),
+        user_file: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
         libs: Vec::new(),
@@ -380,12 +382,20 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 inv.checkpoint_minutes = (minutes > 0).then_some(minutes);
             }
             "-recover" => inv.recover = Some(PathBuf::from(value("-recover")?)),
+            "-userFile" => {
+                // TLC's message names its own error twice
+                let v = args.next().ok_or_else(|| {
+                    ArgError::Tlc("Error: need to specify the full qualified file.".into())
+                })?;
+                inv.user_file = Some(PathBuf::from(v));
+            }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
             "-nowarning" => inv.no_warning = true,
             // double-dashed, as no TLC option is, so it cannot collide with one TLC adds
             "--sound-symmetry-liveness" => inv.sound_symmetry_liveness = true,
             "-difftrace" => inv.trace_output.diff = true,
+            "-view" => inv.trace_output.view = true,
             "-coverage" => {
                 // TLC reports every MIN minutes and once more at the end; warpspec at the end
                 let v = value("-coverage")?;
@@ -418,6 +428,15 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                         format: DumpFormat::States,
                     },
                 });
+            }
+            // TLC reads this option's name in any case
+            flag if flag.eq_ignore_ascii_case("-postCondition") => {
+                // TLC's message names its own error twice
+                let v = args.next().ok_or_else(|| {
+                    ArgError::Tlc("Error: Module!Operator for postCondition required.".into())
+                })?;
+                let op = crate::postcondition::Operator::parse(&v).map_err(ArgError::Tlc)?;
+                inv.postconditions.push(op);
             }
             // TLC reads this option's name in any case
             flag if flag.eq_ignore_ascii_case("-dumpTrace") => {
@@ -701,6 +720,7 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
+                postconditions: self.postconditions.clone(),
                 ..GenFlags::default()
             },
             dfid: self.dfid,
@@ -765,16 +785,18 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
             println!("{HELP}");
             return ExitCode::SUCCESS;
         }
-        Err(e) => {
-            let tool = args.iter().any(|a| a == "-tool");
-            // TLC names its version before it reads the command line
-            let msgs = [
-                version().into(),
-                Msg::new(CODE_BAD_COMMAND_LINE, Class::Error, format!("{e}\n{USAGE}")).into(),
-            ];
-            print!("{}", render(&msgs, tool));
-            return ExitCode::from(1);
-        }
+        Err(e) => return bad_command_line(args, &e),
+    };
+    // TLC creates the file as it reads the command line
+    let prints = match &inv.user_file {
+        None => Prints::default(),
+        Some(path) => match std::fs::File::create(path) {
+            Ok(f) => Prints(Some(Arc::new(Mutex::new(f)))),
+            Err(_) => {
+                let e = ArgError::Tlc("Error: Failed to create user output log file.".into());
+                return bad_command_line(args, &e);
+            }
+        },
     };
     let env = std::env::var(cpu_backend::ENV).ok();
     let live = Arc::new(Mutex::new(Live::default()));
@@ -783,6 +805,7 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
             let _reporter = progress::Reporter::start(
                 Box::new(Progress {
                     inv: inv.clone(),
+                    prints: prints.clone(),
                     started,
                     live: Arc::clone(&live),
                 }),
@@ -808,15 +831,51 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
         finished: SystemTime::now(),
     };
     let live = live.lock().unwrap_or_else(PoisonError::into_inner).clone();
-    print!(
-        "{}",
-        render(&messages(&report, &inv, &clock, &live), inv.tool)
-    );
+    let lines = prints.divert(messages(&report, &inv, &clock, &live));
+    print!("{}", render(&lines, inv.tool));
     ExitCode::from(if inv.continue_search {
         report.verdict.continued_exit_code()
     } else {
         report.verdict.exit_code()
     })
+}
+
+/// TLC's message for a command line it cannot run, after its version, and its exit code
+fn bad_command_line(args: &[OsString], e: &ArgError) -> ExitCode {
+    let tool = args.iter().any(|a| a == "-tool");
+    // TLC names its version before it reads the command line
+    let msgs = [
+        version().into(),
+        Msg::new(CODE_BAD_COMMAND_LINE, Class::Error, format!("{e}\n{USAGE}")).into(),
+    ];
+    print!("{}", render(&msgs, tool));
+    ExitCode::from(1)
+}
+
+/// Where the lines Print and PrintT print go: the standard output, with TLC's messages, or
+/// the file `-userFile` names
+#[derive(Clone, Default)]
+struct Prints(Option<Arc<Mutex<std::fs::File>>>);
+
+impl Prints {
+    /// `lines` without what Print and PrintT printed, once that went to the file, if any
+    fn divert(&self, lines: Vec<Line>) -> Vec<Line> {
+        let Some(file) = &self.0 else {
+            return lines;
+        };
+        let mut file = file.lock().unwrap_or_else(PoisonError::into_inner);
+        lines
+            .into_iter()
+            .filter(|line| match line {
+                // TLC writes on as it can, as its PrintStream does
+                Line::Output(text) => {
+                    let _ = writeln!(file, "{text}");
+                    false
+                }
+                Line::Msg(_) => true,
+            })
+            .collect()
+    }
 }
 
 /// How long TLC's search runs before its first progress report
@@ -866,6 +925,7 @@ fn dfid_init_done(init: u64) -> Msg {
 /// first
 struct Progress {
     inv: Invocation,
+    prints: Prints,
     started: SystemTime,
     live: Arc<Mutex<Live>>,
 }
@@ -903,9 +963,10 @@ impl progress::Render for Progress {
             (tick.prev_generated, tick.prev_distinct),
             self.inv.tool,
         ));
+        let lines = self.prints.divert(out.0);
         // drivers running in this process hold descriptor 1 meanwhile
         let mut stdout = crate::zero_rustc::inproc::own_stdout();
-        let _ = stdout.write_all(render(&out.0, self.inv.tool).as_bytes());
+        let _ = stdout.write_all(render(&lines, self.inv.tool).as_bytes());
         let _ = stdout.flush();
     }
 }
@@ -1872,12 +1933,23 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, n
     for step in steps {
         out.push(match step {
             // TLC's depth-first search prints a deadlocked behavior's states without actions
-            Step::State { n, vars, .. } if dfid && matches!(v, Verdict::Deadlock) => {
-                Msg::new(2216, Class::State, format!("{n}:\n{vars}\n"))
-            }
-            Step::State { n, label, vars } => {
-                Msg::new(2217, Class::State, format!("{n}: {label}\n{vars}\n"))
-            }
+            Step::State {
+                n, vars, newline, ..
+            } if dfid && matches!(v, Verdict::Deadlock) => Msg::new(
+                2216,
+                Class::State,
+                format!("{n}:\n{vars}{}", if newline { "\n" } else { "" }),
+            ),
+            Step::State {
+                n,
+                label,
+                vars,
+                newline,
+            } => Msg::new(
+                2217,
+                Class::State,
+                format!("{n}: {label}\n{vars}{}", if newline { "\n" } else { "" }),
+            ),
             Step::Stuttering { n } => Msg::new(2218, Class::State, format!("{n}: Stuttering")),
             Step::BackTo { n, label } => Msg {
                 plain: Some(format!("Back to state {n}: {label}\n")),
@@ -1890,8 +1962,15 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, n
 /// One step of a TLC-format trace
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum Step {
-    /// `State n: <label>` and its variables, one per line
-    State { n: u64, label: String, vars: String },
+    /// `State n: <label>` and its variables, one per line, and whether a blank line ends
+    /// them, as it does unless `-view` or an ALIAS's `_format` prints the state without the
+    /// newline a state's text ends in
+    State {
+        n: u64,
+        label: String,
+        vars: String,
+        newline: bool,
+    },
     /// A lasso closing by stuttering after its last state
     Stuttering { n: u64 },
     /// A lasso closing back to its state n
@@ -1902,6 +1981,12 @@ enum Step {
 fn steps(text: &str) -> Vec<Step> {
     let mut out = Vec::new();
     let mut lines = text.lines().peekable();
+    let header = |l: &str| {
+        l.starts_with("Back to state ")
+            || l.strip_prefix("State ")
+                .and_then(|rest| rest.split_once(": "))
+                .is_some_and(|(n, _)| n.parse::<u64>().is_ok())
+    };
     while let Some(line) = lines.next() {
         if let Some(rest) = line.strip_prefix("Back to state ")
             && let Some((n, label)) = rest.split_once(": ")
@@ -1925,14 +2010,27 @@ fn steps(text: &str) -> Vec<Step> {
             continue;
         }
         let mut vars = Vec::new();
-        while let Some(l) = lines.next_if(|l| !l.trim().is_empty()) {
+        while let Some(l) = lines.next_if(|l| !l.trim().is_empty() && !header(l)) {
             vars.push(l);
         }
         out.push(Step::State {
             n,
             label: label.to_string(),
             vars: vars.join("\n"),
+            newline: lines.peek().is_none_or(|l| l.trim().is_empty()),
         });
+    }
+    // the text ends after the last state's lines, which end as the states before them do
+    let ends_bare = out
+        .iter()
+        .any(|s| matches!(s, Step::State { newline: false, .. }));
+    if let Some(Step::State { newline, .. }) = out
+        .iter_mut()
+        .rev()
+        .find(|s| matches!(s, Step::State { .. }))
+        && ends_bare
+    {
+        *newline = false;
     }
     out
 }
@@ -2322,12 +2420,14 @@ mod tests {
                 Step::State {
                     n: 1,
                     label: "<Initial predicate>".into(),
-                    vars: "/\\ x = 0\n/\\ y = 1".into()
+                    vars: "/\\ x = 0\n/\\ y = 1".into(),
+                    newline: true,
                 },
                 Step::State {
                     n: 2,
                     label: "<Next>".into(),
-                    vars: "/\\ x = 1\n/\\ y = 1".into()
+                    vars: "/\\ x = 1\n/\\ y = 1".into(),
+                    newline: true,
                 },
                 Step::BackTo {
                     n: 1,
@@ -2341,9 +2441,28 @@ mod tests {
                 Step::State {
                     n: 1,
                     label: "<Initial predicate>".into(),
-                    vars: "x = 0".into()
+                    vars: "x = 0".into(),
+                    newline: true,
                 },
                 Step::Stuttering { n: 2 },
+            ]
+        );
+        // -view prints a value that is no tuple of the variables with no blank line after it
+        assert_eq!(
+            steps("State 1: <Initial predicate>\n[a |-> 0]\nState 2: <Next>\n[a |-> 1]\n"),
+            [
+                Step::State {
+                    n: 1,
+                    label: "<Initial predicate>".into(),
+                    vars: "[a |-> 0]".into(),
+                    newline: false,
+                },
+                Step::State {
+                    n: 2,
+                    label: "<Next>".into(),
+                    vars: "[a |-> 1]".into(),
+                    newline: false,
+                },
             ]
         );
     }

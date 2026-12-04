@@ -25,6 +25,10 @@
 //! A POSTCONDITION that is FALSE, that is not a Boolean, or whose evaluation fails, is TLC's
 //! "Postcondition P ... is false" or "Evaluating postcondition P ... failed" (exit 10). One
 //! the stager cannot fold, which TLC would evaluate, is refused with the reason
+//!
+//! TLC's `-postCondition Mod!Op` (`--postcondition`) names more: operator Op of module Mod,
+//! which TLC adds to the root module's EXTENDS, evaluated by the same rules before the cfg's
+//! `_POSSIBLE` predicates (gen/src/possible.rs) and POSTCONDITIONs
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::Path;
@@ -46,6 +50,18 @@ enum Outcome {
     Error(String),
     /// The generator cannot evaluate it, for this reason, where TLC would
     Refused(String),
+}
+
+impl Outcome {
+    /// Its `outcome` and `message` in the CLI's results
+    fn json(&self) -> (&'static str, Option<&str>) {
+        match self {
+            Self::True => ("true", None),
+            Self::False => ("false", None),
+            Self::Error(m) => ("error", Some(m.as_str())),
+            Self::Refused(m) => ("refused", Some(m.as_str())),
+        }
+    }
 }
 
 /// `--eval-postcondition`: each POSTCONDITION of the cfg over the finished run in `input`,
@@ -128,7 +144,22 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // TLC checks the _POSSIBLE predicates before the cfg's POSTCONDITIONs, and stops at the
     // first that fails
     let mut stopped = false;
-    for (i, p) in preds.iter().enumerate() {
+    // TLC's command line's postconditions come first
+    for p in &args.postconditions {
+        let at = modules
+            .iter()
+            .filter(|m| m.name == p.module)
+            .find_map(|m| m.body_ranges.get(&p.op))
+            .map_or_else(|| p.op.clone(), |r| format!("{r} of module {}", p.module));
+        let outcome = eval_one(&g, &p.op);
+        let (kind, message) = outcome.json();
+        results.push(json!({"kind": "postcondition", "name": p.op, "location": at, "outcome": kind, "message": message}));
+        if !matches!(outcome, Outcome::True) {
+            stopped = true;
+            break;
+        }
+    }
+    for (i, p) in preds.iter().enumerate().filter(|_| !stopped) {
         let (outcome, message) = match counts.as_ref().expect("counted when there are predicates") {
             Err(why) => ("refused", Some(why.clone())),
             Ok(c) if c[i].is_none_or(|n| n == 0) => {
@@ -155,12 +186,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             }
             _ => eval_one(&g, name),
         };
-        let (kind, message) = match &outcome {
-            Outcome::True => ("true", None),
-            Outcome::False => ("false", None),
-            Outcome::Error(m) => ("error", Some(m.as_str())),
-            Outcome::Refused(m) => ("refused", Some(m.as_str())),
-        };
+        let (kind, message) = outcome.json();
         results.push(json!({"kind": "postcondition", "name": name, "location": at, "outcome": kind, "message": message}));
         if !matches!(outcome, Outcome::True) {
             break;
