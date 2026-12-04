@@ -116,8 +116,9 @@ struct Args {
     io_dir: Option<PathBuf>,
     /// Evaluate the constants without writing the files their IOUtils, CBOR, CSV and Json
     /// operators write, starting the processes IOUtils starts, or printing what they print,
-    /// for a second run over inputs a first run already did that for: a process the
-    /// --io-replay record does not hold is an error rather than run
+    /// for a second run over inputs a first run already did that for, or a run whose model may
+    /// be set aside: a process the --io-replay record does not hold is an error rather than
+    /// run, and the `effects:` lines still name what it skipped
     #[arg(long)]
     no_effects: bool,
     /// After performing the file writes, record here what a second run needs to see what
@@ -1596,6 +1597,15 @@ fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
         std::fs::write(p, text).map_err(|e| eyre!("{}: {e}", p.display()))?;
     }
     Ok(())
+}
+
+/// Names what evaluating the constants read, printed or wrote (`effects:` lines), with
+/// `--no-effects` too, which skips the prints and writes: a caller that ran this generation
+/// to see the model learns it cannot stand for one that performs them
+fn report_effects(io: &const_eval::Io) {
+    for e in &io.effects {
+        eprintln!("effects: {e}");
+    }
 }
 
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
@@ -4861,6 +4871,7 @@ fn run(args: &Args) -> Result<()> {
                     eprintln!("print: {line}");
                 }
             }
+            report_effects(&io);
             if let Err(w) = perform_effects(args, &io) {
                 eprintln!("note: {w}");
             }
@@ -4880,6 +4891,8 @@ fn run(args: &Args) -> Result<()> {
             None => e,
         }
     })?;
+    // before the writes and the size check, either of which may fail the run
+    report_effects(&report.io);
     // TLC prints and writes these before its search, once, so only the final round of
     // `generate` does
     perform_effects(args, &report.io)?;
@@ -5015,9 +5028,6 @@ fn run(args: &Args) -> Result<()> {
         for line in &report.io.printed {
             eprintln!("print: {line}");
         }
-    }
-    for e in &report.io.effects {
-        eprintln!("effects: {e}");
     }
     for a in &report.actions {
         eprintln!("action: {a}");
