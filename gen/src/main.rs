@@ -26,6 +26,7 @@ mod locate;
 mod pinst;
 mod postcondition;
 mod rt;
+mod shadow;
 mod stage;
 mod sym;
 mod text;
@@ -34,6 +35,7 @@ mod ty;
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
 use cv::{CV, EVAL_ERROR};
+use shadow::Loaded;
 use stage::{Cx, Env, Gen, V};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -174,7 +176,8 @@ const INIT_EVAL_ERROR: &str = "Evaluating the initial states failed";
 /// The `--int-bits` an integer with an unbounded side gets when the flag is not given
 pub(crate) const DEFAULT_INT_BITS: u32 = 5;
 
-/// Modules TLC builds in, which are never read from source here
+/// Modules TLC builds in and the TLAPS proof modules, which are never lowered here; a local
+/// copy of one is accepted only where `shadow::Loaded` finds nothing the generator would ignore
 const STANDARD: &[&str] = &[
     "Naturals",
     "Integers",
@@ -432,7 +435,8 @@ struct Sources {
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
 /// except the `STANDARD` ones the generator evaluates natively. A spec SANY rejects is
-/// refused with SANY's messages
+/// refused with SANY's messages, and a local copy of a `STANDARD` module that holds what the
+/// generator would ignore is refused too (see `shadow`)
 fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     // the spec's directory, then each --lib directory, then the built-in modules, so a spec
     // or --lib copy wins over a built-in one
@@ -476,19 +480,23 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         }
     }
     for file in checked.sources() {
-        if STANDARD.contains(&&*file.name) {
-            if let Ok(m) = warpspec_syntax::lower::lower(&file.module) {
-                uses.standard_defs
-                    .extend(m.defs.iter().map(|d| d.name.clone()));
-                sources.standard.insert(file.name.to_string(), m);
-            }
-            continue;
-        }
         // a module copied out of the root file has the root file's path
         let shown = file.path.as_ref().map_or_else(
             || format!("(built-in) {}.tla", file.name),
             |p| p.display().to_string(),
         );
+        match Loaded::of(file) {
+            Loaded::Lowered => {}
+            Loaded::BuiltIn | Loaded::Theorems => {
+                if let Ok(m) = warpspec_syntax::lower::lower(&file.module) {
+                    uses.standard_defs
+                        .extend(m.defs.iter().map(|d| d.name.clone()));
+                    sources.standard.insert(file.name.to_string(), m);
+                }
+                continue;
+            }
+            Loaded::Ignored(why) => bail!("{shown}: {why}"),
+        }
         if bundled::is_builtin_text(&file.name, &file.text) {
             uses.builtin_text.insert(file.name.to_string());
         }
@@ -5958,6 +5966,159 @@ mod tests {
                 .contains("a nested module is named Naturals"),
             "{standard}"
         );
+    }
+
+    /// A local copy of a standard module the generator evaluates natively is refused unless
+    /// it is the built-in text, and a local proof module is refused when it holds anything TLC
+    /// evaluates or the generator would read as a standard operator; TLC loads the copy
+    #[test]
+    fn local_standard_and_proof_module_copies_are_refused_unless_skippable() {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let nat = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+        let tlaps = "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+        let refused = [
+            (
+                "Naturals",
+                "Nat == {0}\na + b == 0",
+                "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1",
+                "Naturals.tla: local copy of standard module Naturals differs from the built-in one",
+            ),
+            (
+                "Naturals",
+                "ASSUME FALSE",
+                nat,
+                "local copy of standard module Naturals differs",
+            ),
+            (
+                "Sequences",
+                "Len(s) == 7",
+                "EXTENDS Sequences\nVARIABLE x\nInit == x = Len(<<>>)\nNext == UNCHANGED x",
+                "local copy of standard module Sequences differs",
+            ),
+            (
+                "TLC",
+                "PrintT(v) == FALSE",
+                "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+                "local copy of standard module TLC differs",
+            ),
+            (
+                "TLAPS",
+                "ASSUME FALSE",
+                tlaps,
+                "TLAPS.tla: local proof module TLAPS contains an ASSUME, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "AXIOM FALSE",
+                tlaps,
+                "local proof module TLAPS contains an ASSUME",
+            ),
+            (
+                "NaturalsInduction",
+                "ASSUME FALSE",
+                "EXTENDS NaturalsInduction\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+                "local proof module NaturalsInduction contains an ASSUME",
+            ),
+            (
+                "TLAPS",
+                "Len(s) == 999",
+                tlaps,
+                "local proof module TLAPS defines Len, which shadows a standard operator",
+            ),
+            (
+                "TLAPS",
+                "a + b == 0",
+                "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1",
+                "local proof module TLAPS defines operator +, which the generator only evaluates as a standard operator",
+            ),
+            (
+                "TLAPS",
+                "INSTANCE Helper",
+                tlaps,
+                "local proof module TLAPS contains an INSTANCE, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "H == INSTANCE Helper",
+                tlaps,
+                "local proof module TLAPS contains an INSTANCE",
+            ),
+            (
+                "TLAPS",
+                "EXTENDS Helper",
+                tlaps,
+                "local proof module TLAPS EXTENDS Helper, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "---- MODULE Inner ----\nASSUME FALSE\n====",
+                tlaps,
+                "local proof module TLAPS contains a nested module, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "CONSTANT C",
+                tlaps,
+                "local proof module TLAPS declares C, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "VARIABLE y",
+                tlaps,
+                "local proof module TLAPS declares y",
+            ),
+        ];
+        for (module, body, main, message) in refused {
+            let err = compile_main(
+                "local-copy",
+                &[(module, body), ("Helper", "ASSUME FALSE"), ("Main", main)],
+                cfg,
+            )
+            .expect_err(message)
+            .to_string();
+            assert!(err.contains(message), "{module} {body:?}: {err}");
+        }
+        // a theorem-only proof module holds nothing TLC evaluates
+        compile_main(
+            "local-theorems",
+            &[
+                ("TLAPS", "THEOREM T == TRUE = TRUE\nOBVIOUS\nZenon == TRUE"),
+                ("Main", tlaps),
+            ],
+            cfg,
+        )
+        .expect("a theorem-only local proof module compiles");
+        // the built-in text on disk, as is or with CRLF line endings, is the built-in module;
+        // any other change to its whitespace is refused, as it may move a junction's bullets
+        let naturals = warpspec_syntax::standard_source("Naturals").unwrap();
+        let tlaps_text = warpspec_modules::source("TLAPS").unwrap();
+        let copies = [
+            ("Naturals", naturals.to_string(), nat, true),
+            ("Naturals", naturals.replace('\n', "\r\n"), nat, true),
+            ("Naturals", naturals.replacen('\n', " \n", 1), nat, false),
+            ("TLAPS", tlaps_text.to_string(), tlaps, true),
+        ];
+        for (module, text, main, accepted) in copies {
+            let res = in_spec_dir("copy", &[("Main", main)], cfg, &[], |args| {
+                let dir = args.spec.parent().unwrap();
+                std::fs::write(dir.join(format!("{module}.tla")), &text).unwrap();
+                compile(
+                    args,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &mut BTreeSet::new(),
+                )
+            });
+            match res {
+                Ok(_) => assert!(accepted, "{module} {text:?} compiled"),
+                Err(e) => assert!(
+                    !accepted
+                        && e.to_string()
+                            .contains("local copy of standard module Naturals differs"),
+                    "{module}: {e}"
+                ),
+            }
+        }
     }
 
     /// Writes `files` (module name, body) and the cfg into a fresh directory and compiles Main

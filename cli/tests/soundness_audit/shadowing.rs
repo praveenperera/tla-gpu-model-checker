@@ -1,1 +1,161 @@
-//! Placeholder, filled in by its fix
+//! A local copy of a standard or proof module, found before the built-in one as SANY finds
+//! it, which the generator would skip though TLC loads it: a modified copy is refused, and an
+//! unmodified or theorem-only one checks as the built-in module does
+
+use std::path::Path;
+
+use serde_json::Value;
+
+use crate::harness::{counts, json, run};
+use crate::support::{BACKENDS, arg, write_spec};
+
+const CFG: &str = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+
+/// Counts to 3 and stops: TLC finds 4 distinct states, 4 generated, depth 4
+const COUNTER: &str = "---- MODULE Counter ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x <= 3\n====\n";
+
+/// `COUNTER` extending TLAPS as well
+const COUNTER_TLAPS: &str = "---- MODULE Counter ----\nEXTENDS Naturals, TLAPS\nVARIABLE x\nInit == x = 0\nNext == x < 3 /\\ x' = x + 1\nInv == x <= 3\n====\n";
+
+/// `warpspec check` of the spec in `dir` on `backend`, with its exit code and JSON report
+fn check(dir: &Path, tla: &str, backend: &str) -> (Option<i32>, Value) {
+    let (p, c) = write_spec(dir, "Counter", tla, CFG);
+    let out = run(&[
+        "check",
+        arg(&p),
+        arg(&c),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ]);
+    (out.status.code(), json(&out))
+}
+
+/// The spec `tla` checked beside the local module `module` with text `text`
+fn beside(module: &str, text: &str, tla: &str, backend: &str) -> (Option<i32>, Value) {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(dir.path().join(format!("{module}.tla")), text).expect("write the module");
+    check(dir.path(), tla, backend)
+}
+
+/// A check the generator refused, with a message naming the local file and the reason
+fn assert_refused(module: &str, (code, v): (Option<i32>, Value), reason: &str, backend: &str) {
+    assert_eq!(code, Some(1), "{module} on {backend}: {v}");
+    assert_eq!(v["result"], "stopped", "{module} on {backend}: {v}");
+    assert_eq!(
+        v["error"]["kind"], "generation",
+        "{module} on {backend}: {v}"
+    );
+    let message = v["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains(&format!("{module}.tla: {reason}")),
+        "{module} on {backend}: {message}"
+    );
+}
+
+/// The built-in text of standard module `module` with `from` replaced by `to`
+fn modified(module: &str, from: &str, to: &str) -> String {
+    let text = warpspec_syntax::standard_source(module).expect("a built-in module");
+    assert!(text.contains(from), "{module} defines {from}");
+    text.replacen(from, to, 1)
+}
+
+/// A modified local Naturals or Sequences is loaded by TLC, but the generator would evaluate
+/// the built-in module natively in its place: TLC 2.19 still binds its Java `+` and `Len` by
+/// module name, yet fails on the copy's `ASSUME FALSE` (exit 10) where the built-in Naturals
+/// passes
+#[test]
+fn modified_local_standard_modules_are_refused() {
+    let sequences = "---- MODULE Counter ----\nEXTENDS Naturals, Sequences\nVARIABLE x\nInit == x = Len(<<>>)\nNext == x < 3 /\\ x' = x + 1\nInv == x <= 7\n====\n";
+    let cases = [
+        (
+            "Naturals",
+            modified("Naturals", "a+b       == {a, b}", "a+b       == 0"),
+            COUNTER,
+        ),
+        (
+            "Naturals",
+            modified(
+                "Naturals",
+                "a .. b    ==  {a, b}",
+                "a .. b    ==  {a, b}\nASSUME FALSE",
+            ),
+            COUNTER,
+        ),
+        (
+            "Sequences",
+            modified(
+                "Sequences",
+                "Len(s) == CHOOSE n \\in Nat : DOMAIN s = 1..n",
+                "Len(s) == 7",
+            ),
+            sequences,
+        ),
+    ];
+    for backend in BACKENDS {
+        for (module, text, tla) in &cases {
+            assert_refused(
+                module,
+                beside(module, text, tla, backend),
+                &format!(
+                    "local copy of standard module {module} differs from the built-in one; the generator evaluates the built-in {module} natively and would ignore the copy"
+                ),
+                backend,
+            );
+        }
+    }
+}
+
+/// A local proof module's ASSUME, or an operator it defines that the generator reads as the
+/// standard one, would be skipped with the module: TLC 2.19 fails on the ASSUME (exit 10),
+/// and with TLAPS's `a + b == 0` finds 1 distinct state where the built-in `+` counts on
+#[test]
+fn local_proof_modules_with_assumptions_or_standard_operators_are_refused() {
+    let cases = [
+        (
+            "---- MODULE TLAPS ----\nASSUME FALSE\n====\n",
+            COUNTER_TLAPS,
+            "local proof module TLAPS contains an ASSUME, which the generator skips",
+        ),
+        (
+            "---- MODULE TLAPS ----\na + b == 0\n====\n",
+            "---- MODULE Counter ----\nEXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\nInv == TRUE\n====\n",
+            "local proof module TLAPS defines operator +, which the generator only evaluates as a standard operator",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (text, tla, reason) in cases {
+            assert_refused(
+                "TLAPS",
+                beside("TLAPS", text, tla, backend),
+                reason,
+                backend,
+            );
+        }
+    }
+}
+
+/// The built-in Naturals copied beside the spec, or a TLAPS holding only a theorem, leaves
+/// nothing for the generator to ignore: the check finds what it finds without them
+#[test]
+fn unmodified_or_theorem_only_local_copies_check_as_the_built_in_modules() {
+    let naturals = warpspec_syntax::standard_source("Naturals").expect("the built-in Naturals");
+    let theorems = "---- MODULE TLAPS ----\nTHEOREM T == TRUE = TRUE\nOBVIOUS\n====\n";
+    for backend in BACKENDS {
+        for (module, text, tla) in [
+            ("Naturals", naturals, COUNTER),
+            ("TLAPS", theorems, COUNTER_TLAPS),
+        ] {
+            let alone = tempfile::tempdir().expect("a temporary directory");
+            let (code, base) = check(alone.path(), tla, backend);
+            assert_eq!(code, Some(0), "{module} on {backend}: {base}");
+            assert_eq!(base["result"], "ok", "{module} on {backend}: {base}");
+            assert_eq!(counts(&base), (4, 4, 4), "{module} on {backend}: {base}");
+            let (code, v) = beside(module, text, tla, backend);
+            assert_eq!(code, Some(0), "{module} on {backend}: {v}");
+            assert_eq!(v["result"], base["result"], "{module} on {backend}: {v}");
+            assert_eq!(counts(&v), counts(&base), "{module} on {backend}: {v}");
+        }
+    }
+}
