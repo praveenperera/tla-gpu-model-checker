@@ -12142,6 +12142,8 @@ pub fn may_be_bool(v: &V) -> bool {
         V::C(c) => matches!(c, CV::Bool(_)),
         V::B(_) => true,
         V::E(u, _) => u.list.iter().any(|x| matches!(x, CV::Bool(_))),
+        // an arena handle holds any value
+        V::H(_) => true,
         _ => false,
     }
 }
