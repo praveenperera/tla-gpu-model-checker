@@ -3653,7 +3653,7 @@ impl<'a> Gen<'a> {
     /// `var_eq` as TLC evaluates it, field by field in TLC's order of their names
     fn var_tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Tri> {
         let Ok(sides) = Self::var_sides(a, b) else {
-            if let Some(t) = self.var_const_tri(cx, a, b) {
+            if let Some(t) = self.var_const_tri(cx, a, b)? {
                 return Ok(t);
             }
             // a variant that may be a model value instead is unequal to a value of another
@@ -3683,23 +3683,47 @@ impl<'a> Gen<'a> {
     }
 
     /// TLC's `a = b` where one side is a variant record and the other a value that is no
-    /// record, a constant or a tuple, taken per field set the variant may have as TLC
-    /// compares a value of that domain with the other: FALSE or TLC's error by side and size,
-    /// as `<<1, 2>> = [f |-> 0]` is FALSE while `[f |-> 0] = <<1, 2>>` and `<<0>> = [f |-> 0]`
-    /// stop TLC. A runtime tuple stands as one of its length, its elements never compared,
-    /// as no record's field name is an integer. None for other sides, or where the outcome
-    /// depends on the fields' or elements' values
-    fn var_const_tri(&self, cx: &mut Cx, a: &V, b: &V) -> Option<Tri> {
+    /// record, a constant, a tuple or a packed sequence, taken per field set the variant may
+    /// have as TLC compares a value of that domain with the other: FALSE or TLC's error by
+    /// side and size, as `<<1, 2>> = [f |-> 0]` is FALSE while `[f |-> 0] = <<1, 2>>` and
+    /// `<<0>> = [f |-> 0]` stop TLC. A runtime tuple stands as one of its length, and a
+    /// sequence as one of each length it may have, their elements never compared, as no
+    /// record's field name is an integer. None for other sides, or where the outcome depends
+    /// on the fields' or elements' values
+    fn var_const_tri(&self, cx: &mut Cx, a: &V, b: &V) -> R<Option<Tri>> {
         let (u, c, other, var_left) = match (a, b) {
-            (V::Var(u, c, _), V::C(_) | V::Tup(_)) => (u, c, b, true),
-            (V::C(_) | V::Tup(_), V::Var(u, c, _)) => (u, c, a, false),
-            _ => return None,
+            (V::Var(u, c, _), V::C(_) | V::Tup(_) | V::Seq(..)) => (u, c, b, true),
+            (V::C(_) | V::Tup(_) | V::Seq(..), V::Var(u, c, _)) => (u, c, a, false),
+            _ => return Ok(None),
         };
-        let outcome = |sh: &CV, filler: &CV| -> Option<bool> {
+        /// A value the other side may be
+        enum Other<'c> {
+            Const(&'c CV),
+            /// A tuple of this length, its elements never compared
+            Len(usize),
+        }
+        // each value the other side may be, where it is that one
+        let others: Vec<(V, Other)> = match other {
+            V::C(k) => vec![(V::C(CV::Bool(true)), Other::Const(k))],
+            V::Tup(xs) => vec![(V::C(CV::Bool(true)), Other::Len(xs.len()))],
+            V::Seq(t, sc) => {
+                let Ty::Seq { cap: Some(cap), .. } = &**t else {
+                    return Ok(None);
+                };
+                let len = self.seq_len(cx, t, sc);
+                let mut out = Vec::new();
+                for n in 0..=*cap {
+                    let at = self.eq(cx, &len, &V::C(CV::Int(n as i64)))?;
+                    out.push((at, Other::Len(n)));
+                }
+                out
+            }
+            _ => unreachable!(),
+        };
+        let outcome = |sh: &CV, other: &Other, filler: &CV| -> Option<bool> {
             let k = match other {
-                V::C(k) => k.clone(),
-                V::Tup(xs) => CV::Tup(vec![filler.clone(); xs.len()]),
-                _ => unreachable!(),
+                Other::Const(k) => (*k).clone(),
+                Other::Len(n) => CV::Tup(vec![filler.clone(); *n]),
             };
             let k = &k;
             let rep = match sh {
@@ -3725,26 +3749,36 @@ impl<'a> Gen<'a> {
                 Err(_) => Some(true),
             }
         };
-        let mut stops = Vec::new();
-        for (i, sh) in u.list.iter().enumerate() {
-            // the domains decide when two fillers of different kinds agree
-            let stop = outcome(sh, &CV::Int(0))?;
-            if outcome(sh, &CV::Str(String::new()))? != stop {
-                return None;
+        let mut err = V::C(CV::Bool(false));
+        for (at, o) in &others {
+            if matches!(at, V::C(CV::Bool(false))) {
+                continue;
             }
-            if stop {
-                stops.push(i.to_string());
+            let mut stops = Vec::new();
+            for (i, sh) in u.list.iter().enumerate() {
+                // the domains decide when two fillers of different kinds agree
+                let Some(stop) = outcome(sh, o, &CV::Int(0)) else {
+                    return Ok(None);
+                };
+                if outcome(sh, o, &CV::Str(String::new())) != Some(stop) {
+                    return Ok(None);
+                }
+                if stop {
+                    stops.push(i.to_string());
+                }
             }
+            let here = match stops.len() {
+                0 => continue,
+                n if n == u.list.len() => V::C(CV::Bool(true)),
+                _ => V::B(self.t(cx, "bool", format!("matches!({c}, {})", stops.join(" | ")))),
+            };
+            let here = self.and(cx, at.clone(), here)?;
+            err = self.or(cx, err, here)?;
         }
-        let err = match stops.len() {
-            0 => V::C(CV::Bool(false)),
-            n if n == u.list.len() => V::C(CV::Bool(true)),
-            _ => V::B(self.t(cx, "bool", format!("matches!({c}, {})", stops.join(" | ")))),
-        };
-        Some(Tri {
+        Ok(Some(Tri {
             eq: V::C(CV::Bool(false)),
             err,
-        })
+        }))
     }
 
     /// For a side of `a = b` that is a variant record that may be an untyped model value
@@ -9950,9 +9984,14 @@ impl<'a> Gen<'a> {
         let Ty::Seq { elem, .. } = &**t else {
             unreachable!()
         };
-        // TLC stops on a key that is no integer, a model value included, where the sequence
-        // has elements; an empty one is taken as the function built empty, such as
-        // `[p \in {} |-> 0]`, which TLC leaves as it is, rather than the tuple <<>>, which
+        // an untyped model value is unequal to every integer, so it is outside the domain of
+        // a function on 1..n built from a set, which TLC leaves as it is
+        if top(key) == Some(Top::Model(None)) {
+            return Ok(V::Seq(t.clone(), c.to_string()));
+        }
+        // TLC stops on any other key that is no integer, a typed model value included, where
+        // the sequence has elements; an empty one is taken as the function built empty, such
+        // as `[p \in {} |-> 0]`, which TLC leaves as it is, rather than the tuple <<>>, which
         // the run does not tell apart from it (`specs/regress/EmptyExcept.tla`)
         if matches!(top(key), Some(k) if k != Top::Int) {
             let len = self.seq_len(cx, t, c);
@@ -9983,7 +10022,17 @@ impl<'a> Gen<'a> {
         if pushed {
             cx.conds.pop();
         }
-        let raw = r?;
+        // TLC evaluates the replacement only where the key is inside, so a replacement that
+        // is TLC's own error is raised only there, as in `except_where`
+        let raw = match r {
+            Ok(raw) => raw,
+            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                let ok = self.not(cx, inside)?;
+                self.check(cx, bv(&ok)?, Kind::Error);
+                return Ok(V::Seq(t.clone(), c.to_string()));
+            }
+            Err(m) => return Err(m),
+        };
         let shift = match key {
             V::C(CV::Int(k)) => format!("{}u32", lw as i64 + ew as i64 * (k - 1)),
             _ => format!("(({lw} + {ew} * ({} - 1)) as u32)", iv(key)?),

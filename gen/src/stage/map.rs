@@ -5,7 +5,7 @@
 //! so every operation reads a value only under its bit, and packing writes zero bits there,
 //! which keeps equal maps equal as words
 
-use super::{Bind, Cx, Env, Gen, Kind, V, bind, bv, graph, mask, possible};
+use super::{Bind, Cx, Env, Gen, Kind, V, bind, bv, graph, mask, possible, rec_fields};
 use crate::cv::{CV, R, Sym, Univ, eval_error, model_type};
 use crate::ty::{Lay, Ty};
 use std::collections::BTreeMap;
@@ -795,35 +795,58 @@ impl<'a> Gen<'a> {
     }
 
     /// Where TLC stops comparing `a` with the constant `b`, as (sure, unsure). Two tuples of
-    /// one length compare element by element up to the first that differs, so a clash within
-    /// one is reached only where every earlier element is equal; any other runtime function
-    /// or set is looked into only where it is compared, so a clash inside one is unsure
+    /// one length compare element by element up to the first that differs, and two records
+    /// of one field set field by field in TLC's order of their names, so a clash within one
+    /// is reached only where every earlier element is equal; any other runtime function or
+    /// set is looked into only where it is compared, so a clash inside one is unsure
     pub(super) fn clash_with(&self, cx: &mut Cx, a: &V, b: &CV) -> R<(V, V)> {
         let no = || V::C(CV::Bool(false));
+        if let (V::Rec(_) | V::Fun(_), CV::Rec(_) | CV::Fun(_)) = (a, b)
+            && let (Some(xs), Some(ys)) = (rec_fields(a), rec_fields(&V::C(b.clone())))
+        {
+            let ys: Vec<(String, CV)> = ys
+                .into_iter()
+                .map(|(n, y)| match y {
+                    V::C(c) => (n, c),
+                    _ => unreachable!("a constant's fields are constants"),
+                })
+                .collect();
+            // records of other field names are unequal before any field is compared
+            if xs.len() != ys.len() || xs.iter().zip(&ys).any(|(x, y)| x.0 != y.0) {
+                return Ok((no(), no()));
+            }
+            let names: Vec<CV> = xs.iter().map(|(n, _)| CV::Str(n.clone())).collect();
+            let names: Vec<&CV> = names.iter().collect();
+            let pairs: Vec<(V, CV)> = match self.order.members(&names) {
+                Some(order) => order
+                    .into_iter()
+                    .map(|i| (xs[i].1.clone(), ys[i].1.clone()))
+                    .collect(),
+                // fields compared in an order not known make any clash in them unsure
+                None => {
+                    let mut unsure = no();
+                    for ((_, x), (_, y)) in xs.iter().zip(&ys) {
+                        let (s, u) = self.clash_with(cx, x, y)?;
+                        let c = self.or(cx, s, u)?;
+                        unsure = self.or(cx, unsure, c)?;
+                    }
+                    return Ok((no(), unsure));
+                }
+            };
+            return self.ordered_clash(cx, &pairs);
+        }
         match (a, b) {
             (V::C(_) | V::E(..), _) => Ok((self.cmp_clash(cx, a, &V::C(b.clone()))?, no())),
             (V::Tup(_) | V::Fun(_), CV::Tup(ys))
                 if super::seq_graph(a).is_some_and(|g| g.len() == ys.len()) =>
             {
-                let xs: Vec<V> = graph(a)
+                let pairs: Vec<(V, CV)> = graph(a)
                     .unwrap_or_default()
                     .into_iter()
-                    .map(|(_, x)| x)
+                    .zip(ys)
+                    .map(|((_, x), y)| (x, y.clone()))
                     .collect();
-                let (mut sure, mut unsure, mut reached) = (no(), no(), V::C(CV::Bool(true)));
-                for (x, y) in xs.iter().zip(ys) {
-                    let (s, u) = self.clash_with(cx, x, y)?;
-                    let s = self.and(cx, reached.clone(), s)?;
-                    let u = self.and(cx, reached.clone(), u)?;
-                    sure = self.or(cx, sure, s)?;
-                    unsure = self.or(cx, unsure, u)?;
-                    let same = self.eq(cx, x, &V::C(y.clone()))?;
-                    reached = self.and(cx, reached, same)?;
-                    if matches!(reached, V::C(CV::Bool(false))) {
-                        break;
-                    }
-                }
-                Ok((sure, unsure))
+                self.ordered_clash(cx, &pairs)
             }
             // functions on 1..n of two lengths are unequal before any element is compared
             (V::Tup(_) | V::Fun(_), CV::Tup(_)) if super::seq_graph(a).is_some() => {
@@ -852,6 +875,26 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+    }
+
+    /// Where TLC stops comparing values pairwise in order, as (sure, unsure): each pair is
+    /// compared only where every earlier pair is equal
+    fn ordered_clash(&self, cx: &mut Cx, pairs: &[(V, CV)]) -> R<(V, V)> {
+        let no = || V::C(CV::Bool(false));
+        let (mut sure, mut unsure, mut reached) = (no(), no(), V::C(CV::Bool(true)));
+        for (x, y) in pairs {
+            let (s, u) = self.clash_with(cx, x, y)?;
+            let s = self.and(cx, reached.clone(), s)?;
+            let u = self.and(cx, reached.clone(), u)?;
+            sure = self.or(cx, sure, s)?;
+            unsure = self.or(cx, unsure, u)?;
+            let same = self.eq(cx, x, &V::C(y.clone()))?;
+            reached = self.and(cx, reached, same)?;
+            if matches!(reached, V::C(CV::Bool(false))) {
+                break;
+            }
+        }
+        Ok((sure, unsure))
     }
 
     /// Raises TLC's error comparing two sets, bitsets `x` and `y` over `u`, where it compares

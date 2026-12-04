@@ -10047,16 +10047,19 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
 }
 
 /// A variable that is NULL or one of many records, typed as a variant record, compared with
-/// functions, constant or runtime tuples from either side and sets of functions, joined with other model values and field sets,
-/// chosen by IF against model values and tuples, given to DOMAIN, an EXCEPT with a runtime
-/// key and the arena, stored in a function variable, or holding records of another field; records whose field is an integer or
-/// a boolean by turns; an EXCEPT on a value that is a tuple or a record, or records of other
-/// fields, by turns, whose index writes a register, whose key is no string or clashes
-/// inside a tuple with the domain's, or whose replacement or path fails on a member never
-/// held there or at a key it lacks; and folds over a runtime set that write TLC's
-/// registers, skip their recursive call, never reach their base, compare values of
-/// different kinds, at the top or inside records and only where reached, or call an
-/// operator the config replaces, each against TLC 2026.11.28's verdict and counts
+/// functions, constant or runtime tuples and packed sequences from either side and sets of
+/// functions, joined with other model values and field sets, chosen by IF against model
+/// values and tuples, given to DOMAIN, an EXCEPT with a runtime key and the arena, stored in
+/// a function variable, or holding records of another field; records whose field is an
+/// integer or a boolean by turns; an EXCEPT on a value that is a tuple or a record, or
+/// records of other fields, by turns, whose index writes a register, whose key is no string,
+/// a runtime record or clashes inside a tuple with the domain's, or whose replacement or
+/// path fails on a member never held there or at a key it lacks; an EXCEPT on a sequence at
+/// an untyped model value or whose replacement fails only outside it; and folds over a
+/// runtime set that write TLC's registers, skip their recursive call, never reach their
+/// base, compare values of different kinds, at the top or inside records and only where
+/// reached, or call an operator the config replaces, each against TLC 2026.11.28's verdict
+/// and counts
 #[test]
 fn variant_records_and_set_folds_match_tlc() {
     let check = |spec: &str| {
@@ -10095,6 +10098,11 @@ fn variant_records_and_set_folds_match_tlc() {
         ("VarRuntimeTuple", (132, 8582, 2)),
         ("VarRuntimeTupleEq", (132, 8582, 2)),
         ("VarTransferShape", (4289, 8514, 2)),
+        ("RecordKeyExcept", (2, 4, 1)),
+        ("SeqAbsentReplacement", (2, 3, 2)),
+        ("SeqFunctionModelKey", (2, 3, 2)),
+        ("VarPackedTuple", (66, 4291, 2)),
+        ("VarPackedTupleRight", (66, 4291, 2)),
     ] {
         let v = check(spec);
         assert_eq!(v["result"], "ok", "{spec}: {v}");
@@ -10117,8 +10125,9 @@ fn variant_records_and_set_folds_match_tlc() {
     }
     // DOMAIN of NULL, comparing `TRUE` or a record of `TRUE` with `{}` in a fold, an EXCEPT
     // on a record at an integer key, at a tuple key holding a Boolean where the domain's
-    // holds an integer, or whose every replacement fails, and a record compared with a
-    // tuple on its right are TLC's errors
+    // holds an integer, or whose every replacement fails, a record compared with a tuple
+    // on its right, and a sequence of one element compared with a record or a record with
+    // a sequence are TLC's errors
     for spec in [
         "VarNullDomain",
         "FoldMixedSet",
@@ -10129,6 +10138,8 @@ fn variant_records_and_set_folds_match_tlc() {
         "ExceptOnlyBadReplacement",
         "VarRuntimeTupleRight",
         "VarRuntimeTupleEqRight",
+        "VarPackedTupleStop",
+        "VarPackedTupleLeftStop",
     ] {
         let v = check(spec);
         assert_eq!(v["result"], "error", "{spec}: {v}");

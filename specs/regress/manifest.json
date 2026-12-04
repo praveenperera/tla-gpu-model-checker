@@ -6008,6 +6008,84 @@
           "stateDepth": 2
         }
       ]
+    },
+    {
+      "path": "specs/regress/RecordKeyExcept.tla",
+      "models": [
+        {
+          "path": "specs/regress/RecordKeyExcept.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SeqAbsentReplacement.tla",
+      "models": [
+        {
+          "path": "specs/regress/SeqAbsentReplacement.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SeqFunctionModelKey.tla",
+      "models": [
+        {
+          "path": "specs/regress/SeqFunctionModelKey.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarPackedTuple.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarPackedTuple.cfg",
+          "result": "success",
+          "distinctStates": 66,
+          "totalStates": 4291,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarPackedTupleRight.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarPackedTupleRight.cfg",
+          "result": "success",
+          "distinctStates": 66,
+          "totalStates": 4291,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarPackedTupleStop.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarPackedTupleStop.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/VarPackedTupleLeftStop.tla",
+      "models": [
+        {
+          "path": "specs/regress/VarPackedTupleLeftStop.cfg",
+          "result": "evaluation error: Inv"
+        }
+      ]
     }
   ]
 }
