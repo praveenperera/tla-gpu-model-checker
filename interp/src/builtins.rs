@@ -60,6 +60,15 @@ impl<'p> Machine<'p> {
     }
 
     pub(crate) fn builtin(&self, bi: Bi, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        if self.labeling.get()
+            && matches!(
+                bi,
+                Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime
+            )
+        {
+            // the label goes without its arguments rather than print, set or draw
+            return Err(Fault::eval("a trace label's argument with an effect"));
+        }
         let ev = |i: usize| self.eval(&args[i], env, cx);
         let ints = || -> R<(i64, i64)> { Ok((ev(0)?.as_int()?, ev(1)?.as_int()?)) };
         match bi {
@@ -284,7 +293,7 @@ impl<'p> Machine<'p> {
                 Ok(Value::Seq(Rc::from(out)))
             }
             Bi::IsFiniteSet => match ev(0)? {
-                Value::Lazy(l) => Ok(Value::Bool(!is_infinite(&l))),
+                Value::Lazy(l) => Ok(Value::Bool(value::finite(&l)?)),
                 Value::Set(_) => Ok(Value::TRUE),
                 v => Err(Fault::eval(format!(
                     "Attempted to apply IsFiniteSet to {} {v}, which is not a set",
@@ -326,7 +335,7 @@ impl<'p> Machine<'p> {
                 if holds.as_bool()? {
                     return Ok(Value::TRUE);
                 }
-                Err(Fault::eval(format!(
+                Err(Fault::Assert(format!(
                     "The first argument of Assert evaluated to FALSE; the second argument was:\n{msg}"
                 )))
             }

@@ -63,6 +63,8 @@ pub enum Verdict {
     NextError {
         action: Option<String>,
         message: String,
+        /// A false Assert raised it, which TLC exits 14 for rather than 75
+        assert: bool,
     },
     /// Computing the initial states raised an error TLC raises too
     InitError {
@@ -208,7 +210,9 @@ type Found = (Verdict, Stats, Option<Trace>);
 fn stop(f: Fault) -> Stop {
     match f {
         Fault::Unsupported(w) => Stop::Unsupported(w),
-        Fault::Eval(w) => Stop::Unsupported(format!("an evaluation error outside a state: {w}")),
+        Fault::Eval(w) | Fault::Assert(w) => {
+            Stop::Unsupported(format!("an evaluation error outside a state: {w}"))
+        }
     }
 }
 
@@ -233,7 +237,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                 )));
             }
             // a value that is no Boolean is TLC's evaluation error on the first state
-            Ok(_) | Err(Fault::Eval(_)) => continue,
+            Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => continue,
             Err(u) => return Err(stop(u)),
         }
     }
@@ -246,7 +250,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
                 v.write_tla(&mut s);
                 format!("ASSUME at {at}: its value {s} is not a Boolean")
             }
-            Err(Fault::Eval(why)) => format!("ASSUME at {at}: {why}"),
+            Err(Fault::Eval(why) | Fault::Assert(why)) => format!("ASSUME at {at}: {why}"),
             Err(u) => return Err(stop(u)),
         };
         return Ok((Verdict::Assumption { message }, Stats::default(), None));
@@ -403,8 +407,9 @@ enum Failure {
     Deadlock(u32),
     /// An invariant's code (index + 1, `EVAL` set for an evaluation error), where, and why
     Invariant(u32, At, String),
-    /// A kept state whose successors failed to compute, in the action named
-    Next(u32, Option<Rc<str>>, String),
+    /// A kept state whose successors failed to compute, in the action named, and whether a
+    /// false Assert raised it
+    Next(u32, Option<Rc<str>>, String, bool),
     /// The index of the PROPERTY part that fails, into the program's list of its kind
     Property(PropertyKind, usize, At),
 }
@@ -452,7 +457,7 @@ impl<'m, 'p> Search<'m, 'p> {
                         ),
                     )));
                 }
-                Err(Fault::Eval(why)) => return Ok(Some((code | EVAL, why))),
+                Err(Fault::Eval(why) | Fault::Assert(why)) => return Ok(Some((code | EVAL, why))),
                 Err(u) => return Err(u),
             }
         }
@@ -479,7 +484,7 @@ impl<'m, 'p> Search<'m, 'p> {
             match self.m.eval(e, &None, &cx) {
                 Ok(Value::Bool(true)) => {}
                 Ok(Value::Bool(false)) => return Ok(Some(k)),
-                Ok(_) | Err(Fault::Eval(_)) => {
+                Ok(_) | Err(Fault::Eval(_) | Fault::Assert(_)) => {
                     return Err(Fault::unsupported(format!(
                         "an error evaluating the PROPERTY {name}, which TLC words its own way"
                     )));
@@ -558,7 +563,9 @@ impl<'m, 'p> Search<'m, 'p> {
         self.stats.distinct = self.nodes.len() as u64;
         match res {
             Ok(()) => {}
-            Err(Fault::Eval(message)) => return Ok((Verdict::InitError { message }, None)),
+            Err(Fault::Eval(message) | Fault::Assert(message)) => {
+                return Ok((Verdict::InitError { message }, None));
+            }
             Err(u) => return Err(u),
         }
         if let Some(f) = found {
@@ -602,7 +609,10 @@ impl<'m, 'p> Search<'m, 'p> {
                     Ok(()) => {}
                     Err((Fault::Unsupported(w), _)) => return Err(Fault::Unsupported(w)),
                     Err((Fault::Eval(why), act)) => {
-                        return self.failed(Failure::Next(i, act, why));
+                        return self.failed(Failure::Next(i, act, why, false));
+                    }
+                    Err((Fault::Assert(why), act)) => {
+                        return self.failed(Failure::Next(i, act, why, true));
                     }
                 }
                 if let Some(f) = found {
@@ -739,11 +749,18 @@ impl<'m, 'p> Search<'m, 'p> {
                 let t = self.render(&self.path(&at), Head::Property(kind, &property));
                 (Verdict::PropertyViolated { kind, property }, Some(t))
             }
-            Failure::Next(i, act, message) => {
+            Failure::Next(i, act, message, assert) => {
                 let path = self.path(&At::Kept(i));
                 let action = act.map(|a| a.to_string());
                 let t = self.render(&path, Head::Next(action.as_deref()));
-                (Verdict::NextError { action, message }, Some(t))
+                (
+                    Verdict::NextError {
+                        action,
+                        message,
+                        assert,
+                    },
+                    Some(t),
+                )
             }
         })
     }

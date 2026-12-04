@@ -1660,13 +1660,16 @@ fn view_collapses_states_with_one_view() {
         );
     }
 
-    // --coverage runs under a VIEW and lists what TLC 2026.12.01 lists for it
+    // --coverage runs under a VIEW on the rustc runner, which tier 0 and the JIT leave to,
+    // and lists what TLC 2026.12.01 lists for it
     let out = run(&[
         "check",
         "cli/tests/specs/Countdown.tla",
         "cli/tests/specs/CountdownView.cfg",
         "--cpu",
         "--coverage",
+        "--cpu-backend",
+        "rustc",
     ]);
     let text = stdout(&out);
     assert_eq!(out.status.code(), Some(0), "{out:?}");
@@ -7704,6 +7707,8 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
         "--dump-dot",
         dot.to_str().expect("utf-8 path"),
         "--json",
+        "--cpu-backend",
+        "rustc",
     ]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
@@ -7729,6 +7734,8 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
         "--cpu",
         "--coverage",
         "--json",
+        "--cpu-backend",
+        "rustc",
     ]);
     let v = json(&out);
     assert_eq!(out.status.code(), Some(75), "{v}");

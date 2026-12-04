@@ -649,10 +649,13 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|d| d.op_arity.iter().map(|&a| a as u32).collect())
             .collect();
+        // a cfg replacement `MapThenFoldSet <- R` calls R, as TLC does, so only the
+        // definition Folds gives runs natively
         let natives: HashSet<String> = self
             .index
             .get("MapThenFoldSet")
             .filter(|&&id| self.origins[id as usize] == ("Folds".into(), "MapThenFoldSet".into()))
+            .filter(|_| !self.replace.contains_key("MapThenFoldSet"))
             .map(|_| "MapThenFoldSet".to_string())
             .into_iter()
             .collect();

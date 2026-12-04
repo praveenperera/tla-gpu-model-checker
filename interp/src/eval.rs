@@ -130,6 +130,9 @@ pub(crate) struct Machine<'p> {
     expired: Cell<bool>,
     /// Where the stack was when the machine was made, which evaluation's use is measured from
     stack_base: usize,
+    /// While a trace label's arguments are evaluated, which TLC never evaluates for a label,
+    /// so no builtin with an effect or a varying value may run
+    pub labeling: Cell<bool>,
 }
 
 /// How many evaluation steps pass between looks at the clock
@@ -163,6 +166,7 @@ impl<'p> Machine<'p> {
             ticks: Cell::new(0),
             expired: Cell::new(false),
             stack_base: stack_here(),
+            labeling: Cell::new(false),
         }
     }
 
@@ -886,14 +890,23 @@ impl<'p> Machine<'p> {
             return Ok(v.clone());
         };
         let Some(old) = v.apply(k)? else {
-            // TLC leaves a function unchanged at a key outside its domain
-            if !v.is_fcn() {
-                return Err(Fault::eval(format!(
+            return match (v, k) {
+                // TLC fails a tuple, a function over 1..n or a record at a key of the wrong
+                // type, but leaves a function over another set unchanged, and the
+                // interpreter holds them alike
+                (Value::Seq(_), k) if !matches!(k, Value::Int(_)) => Err(Fault::unsupported(
+                    format!("EXCEPT at the key {k}, which is not an integer, of {v}"),
+                )),
+                (Value::Rec(_), k) if !matches!(k, Value::Str(_)) => Err(Fault::unsupported(
+                    format!("EXCEPT at the key {k}, which is not a string, of {v}"),
+                )),
+                _ if !v.is_fcn() => Err(Fault::eval(format!(
                     "Attempted to apply EXCEPT to {} {v}, which is not a function",
                     v.describe()
-                )));
-            }
-            return Ok(v.clone());
+                ))),
+                // TLC leaves a function unchanged at a key outside its domain
+                _ => Ok(v.clone()),
+            };
         };
         let new = if rest.is_empty() {
             let env2 = push(env, vec![Binding::Val(old)]);
@@ -927,7 +940,7 @@ impl<'p> Machine<'p> {
 /// there may be one TLC never meets, so the interpreter cannot report it as TLC would
 fn lazily<T>(r: R<T>, what: &str) -> R<T> {
     r.map_err(|f| match f {
-        Fault::Eval(why) => Fault::unsupported(format!(
+        Fault::Eval(why) | Fault::Assert(why) => Fault::unsupported(format!(
             "an error in {what}, which TLC evaluates only where it is used: {why}"
         )),
         u => u,
@@ -1005,32 +1018,47 @@ pub(crate) fn set_members(s: &Value) -> R<Rc<[Value]>> {
 }
 
 /// The members of a bound's set, an interval kept as its ends
-enum Members {
+pub(crate) enum Members {
     Interval(i64, usize),
+    /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
+    /// at a limit never lists them all
+    Subset(Rc<[Value]>, usize),
     Listed(Rc<[Value]>),
 }
 
 impl Members {
-    fn of(set: &Value) -> R<Self> {
-        if let Value::Lazy(l) = set
-            && let Lazy::Interval(a, z) = &**l
-        {
-            let len = if z < a { 0 } else { (z - a) as usize + 1 };
-            return Ok(Self::Interval(*a, len));
+    pub(crate) fn of(set: &Value) -> R<Self> {
+        if let Value::Lazy(l) = set {
+            match &**l {
+                Lazy::Interval(a, z) => {
+                    let len = if z < a { 0 } else { (z - a) as usize + 1 };
+                    return Ok(Self::Interval(*a, len));
+                }
+                Lazy::Subset(s) => {
+                    let base = set_members(s)?;
+                    // a larger one is refused as listing it would be
+                    if base.len() < 63 && 1u64 << base.len() <= value::LIST_LIMIT {
+                        let len = 1usize << base.len();
+                        return Ok(Self::Subset(base, len));
+                    }
+                }
+                _ => {}
+            }
         }
         Ok(Self::Listed(set_members(set)?))
     }
 
-    fn len(&self) -> usize {
+    pub(crate) fn len(&self) -> usize {
         match self {
-            Self::Interval(_, n) => *n,
+            Self::Interval(_, n) | Self::Subset(_, n) => *n,
             Self::Listed(xs) => xs.len(),
         }
     }
 
-    fn get(&self, i: usize) -> Value {
+    pub(crate) fn get(&self, i: usize) -> Value {
         match self {
             Self::Interval(a, _) => Value::Int(a + i as i64),
+            Self::Subset(base, _) => value::subset_at(base, i as u64),
             Self::Listed(xs) => xs[i].clone(),
         }
     }

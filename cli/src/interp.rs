@@ -23,7 +23,7 @@ use crate::cache::Cache;
 use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, Ints, Lowering};
-use crate::outcome::{EvalError, OverflowSite, SearchStats, Stats, Stop, StopKind, Verdict};
+use crate::outcome::{EvalError, Raised, SearchStats, Stats, Stop, StopKind, Verdict};
 use crate::report::Draft;
 use crate::runtime;
 
@@ -47,16 +47,41 @@ const MAX_MS: u64 = 100;
 /// What tier 0 did in a check, for the report
 #[derive(Clone, Debug, PartialEq, Serialize)]
 pub struct Tier0 {
-    /// `checked`: the interpreter gave the verdict; `promoted`: it passed its limit and the
-    /// compiled pipeline took over; `declined`: it does not evaluate the spec, or met an error
-    /// the compiled pipeline reports; `fallback`: the generator refused the spec and the
-    /// interpreter checked it; `refused`: neither could
-    pub outcome: &'static str,
+    /// What became of the check
+    pub outcome: Outcome,
     /// Why it was not `checked`
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
     /// Loading and searching, in seconds
     pub seconds: f64,
+}
+
+/// What became of a check tier 0 took part in, as the report's `tier0.outcome` names it
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Outcome {
+    /// The interpreter gave the verdict
+    Checked,
+    /// It passed its limit and the compiled pipeline took over
+    Promoted,
+    /// It does not evaluate the spec, or met an error the compiled pipeline reports
+    Declined,
+    /// The generator refused the spec and the interpreter checked it
+    Fallback,
+    /// Neither could check it
+    Refused,
+}
+
+impl std::fmt::Display for Outcome {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Checked => "checked",
+            Self::Promoted => "promoted",
+            Self::Declined => "declined",
+            Self::Fallback => "fallback",
+            Self::Refused => "refused",
+        })
+    }
 }
 
 /// How a check uses the interpreter
@@ -277,7 +302,7 @@ pub(crate) fn fallback(
         }
         _ => {
             report.tier0 = tried.tier0.map(|t| Tier0 {
-                outcome: "refused",
+                outcome: Outcome::Refused,
                 ..t
             });
             v
@@ -338,7 +363,9 @@ fn run(
     };
     let r = match (res, how) {
         (Ok(r), _) => r,
-        (Err(warpspec_interp::Stop::Limit(why)), _) => return declined(report, "promoted", why),
+        (Err(warpspec_interp::Stop::Limit(why)), _) => {
+            return declined(report, Outcome::Promoted, why);
+        }
         (Err(warpspec_interp::Stop::Spec(m)), Use::Only) => {
             return Err(Stop::new(StopKind::Spec, m));
         }
@@ -354,7 +381,7 @@ fn run(
                 "use --cpu-backend auto, which compiles what the interpreter does not evaluate",
             ));
         }
-        (Err(e), _) => return declined(report, "declined", e.message().to_string()),
+        (Err(e), _) => return declined(report, Outcome::Declined, e.message().to_string()),
     };
     // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
     // has it
@@ -368,7 +395,7 @@ fn run(
     if how == Use::Cold && error {
         return declined(
             report,
-            "declined",
+            Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         );
     }
@@ -397,9 +424,9 @@ fn run(
     report.timings.search_s = r.stats.seconds;
     report.tier0 = Some(tier0(
         if how == Use::Fallback {
-            "fallback"
+            Outcome::Fallback
         } else {
-            "checked"
+            Outcome::Checked
         },
         None,
     ));
@@ -451,9 +478,15 @@ fn verdict(v: warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Verdict {
             ..
         } => Verdict::Error(EvalError::InitInvariant(invariant)),
         V::InvariantError { invariant, .. } => Verdict::Error(EvalError::Invariant(invariant)),
-        V::NextError { action, .. } => {
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action }))
-        }
+        // TLC exits 14 for a false Assert computing a successor and 75 for another error
+        V::NextError { action, assert, .. } => Verdict::Error(EvalError::Next {
+            action,
+            raised: if assert {
+                Raised::Assert
+            } else {
+                Raised::Error
+            },
+        }),
         // TLC's error computing the initial states (exit 75), in its words
         V::InitError { message } => {
             Verdict::Error(EvalError::Init(message.trim_end_matches('.').to_string()))
@@ -497,7 +530,7 @@ mod tests {
     #[test]
     fn a_tier0_report_names_its_outcome_and_reason() {
         let t = Tier0 {
-            outcome: "promoted",
+            outcome: Outcome::Promoted,
             reason: Some("more than 10 distinct states".into()),
             seconds: 0.5,
         };
@@ -506,7 +539,7 @@ mod tests {
             serde_json::json!({"outcome": "promoted", "reason": "more than 10 distinct states", "seconds": 0.5})
         );
         let checked = Tier0 {
-            outcome: "checked",
+            outcome: Outcome::Checked,
             reason: None,
             seconds: 0.0,
         };

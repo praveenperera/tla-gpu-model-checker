@@ -336,6 +336,8 @@ fn run_into(
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Verdict, Stop> {
+    // the options are refused alike whichever tier checks the spec
+    check_options(opts)?;
     // a cold check, or `--cpu-backend interp`, runs the tier-0 interpreter first, and a spec
     // the compiled pipeline refuses or overflows on is handed to it
     if let Some(v) = crate::interp::before(opts, report, after)? {
@@ -497,6 +499,23 @@ pub(crate) enum Prep {
     Done(Verdict),
 }
 
+/// Refuses the options no check can honor, before either tier reads the spec: a `--lib`
+/// that is no directory, diagnostics that conflict, or two dumps to one file
+fn check_options(opts: &CheckOptions) -> Result<(), Stop> {
+    if let Some(dir) = opts.generator.libs.iter().find(|d| !d.is_dir()) {
+        return Err(Stop::new(
+            StopKind::Usage,
+            format!("--lib {} is not a directory", dir.display()),
+        ));
+    }
+    diagnostics_conflict(opts)?;
+    let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
+    if let Some(why) = opts.trace_output.clone().collision(state_dump) {
+        return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
+    }
+    Ok(())
+}
+
 /// Resolves the inputs, generates the model and builds (or finds) what runs it, recording
 /// what it learns in `report`; `after` as for `run_into`
 pub(crate) fn prepare(
@@ -509,9 +528,7 @@ pub(crate) fn prepare(
     let inputs = Inputs::resolve(&opts.spec, opts.cfg.as_deref())?;
     report.spec = Some(inputs.spec.clone());
     report.cfg = Some(inputs.cfg.clone());
-    if let Some(dir) = opts.generator.libs.iter().find(|d| !d.is_dir()) {
-        return Err(usage(format!("--lib {} is not a directory", dir.display())));
-    }
+    check_options(opts)?;
     let gen_bin = generator::locate()?;
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
@@ -526,11 +543,6 @@ pub(crate) fn prepare(
     });
 
     report.continue_search = opts.continue_search;
-    diagnostics_conflict(opts)?;
-    let state_dump = opts.diagnostics.dump.as_ref().map(|d| d.path.as_path());
-    if let Some(why) = opts.trace_output.clone().collision(state_dump) {
-        return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
-    }
     let plan = GenPlan {
         gen_bin,
         inputs: inputs.clone(),

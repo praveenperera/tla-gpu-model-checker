@@ -13,9 +13,11 @@
 use std::rc::Rc;
 
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Defer, Env, Machine, St, let_frame, lookup, push};
+use crate::eval::{
+    Binding, Closure, Ctx, Defer, Env, Machine, Members, St, let_frame, lookup, push,
+};
 use crate::ir::{Expr, OpId};
-use crate::value::{self, Lazy, Value};
+use crate::value::{self, Value};
 
 /// The action a successor comes from, as TLC splits Next into actions: the innermost
 /// operator applied to constant arguments, with those arguments
@@ -386,10 +388,11 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn step(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         let _g = self.m.enter()?;
-        // once Init has assigned every variable TLC evaluates the rest of it as a Boolean
+        // once Init or Next has assigned every variable TLC evaluates the rest as a Boolean
         // rather than walking its branches, so `x = 0 /\ (TRUE \/ TRUE)` generates one state
-        // (with no variables TLC gives no initial state at all)
-        if self.init && !self.next.is_empty() && self.next.iter().all(Option::is_some) {
+        // and a TLCSet in each of two later disjuncts runs once (with no variables TLC gives
+        // no initial state at all)
+        if !self.next.is_empty() && self.next.iter().all(Option::is_some) {
             return self.guard(e, env, k, act);
         }
         match e {
@@ -565,18 +568,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let cx = self.cx();
                         self.m.eval(set, env, &cx)?
                     };
-                    if let Value::Lazy(l) = &s
-                        && let Lazy::Interval(a, z) = **l
-                    {
-                        for x in a..=z {
-                            if !self.assign(i, Value::Int(x), k, &act)? {
-                                return Ok(false);
-                            }
-                        }
-                        return Ok(true);
-                    }
-                    for x in s.members()?.iter() {
-                        if !self.assign(i, x.clone(), k, &act)? {
+                    // each member is made as it is assigned, so a limit stops the walk
+                    let ms = Members::of(&s)?;
+                    for j in 0..ms.len() {
+                        if !self.assign(i, ms.get(j), k, &act)? {
                             return Ok(false);
                         }
                     }
@@ -649,13 +644,18 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     }
 
     /// The values of an action's constant arguments, which only label its steps, so one TLC
-    /// would never evaluate leaves the label without them rather than fail the step
+    /// would never evaluate leaves the label without them rather than fail the step, and one
+    /// that prints, sets or draws leaves it without them rather than do so
     fn arg_values(&self, args: &'p [Expr], env: &Env<'p>) -> Option<Rc<[Value]>> {
         let cx = self.cx();
-        args.iter()
+        let was = self.m.labeling.replace(true);
+        let vals = args
+            .iter()
             .map(|a| self.m.eval(a, env, &cx).ok())
             .collect::<Option<Vec<_>>>()
-            .map(Rc::from)
+            .map(Rc::from);
+        self.m.labeling.set(was);
+        vals
     }
 
     fn call_let(

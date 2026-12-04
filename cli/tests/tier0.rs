@@ -380,6 +380,16 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
             "The invariant of Inv is equal to FALSE",
         ),
         ("InitDup", "InitDup", None, 0, ""),
+        ("NativeOverride", "NativeOverride", None, 12, "Inv"),
+        ("LabelUnusedPass", "LabelUnusedPass", None, 12, "Inv"),
+        ("AfterAssigned", "AfterAssigned", None, 12, "Inv"),
+        (
+            "AssertNext",
+            "AssertNext",
+            None,
+            14,
+            "Error: The first argument of Assert evaluated to FALSE computing a successor with action Next.",
+        ),
     ];
     for &(module, cfg, flag, code, what) in cases {
         for backend in ["interp", "jit"] {
@@ -402,4 +412,51 @@ fn both_tiers_agree_with_tlc_on_the_review_repros() {
             }
         }
     }
+
+    // the generator refuses `Nat \ Nat`, and the interpreter reaches TLC's exit 75, as TLC
+    // cannot tell whether it is finite
+    let out = tier0(&[
+        "check",
+        &format!("{SPECS}/InfiniteDiff.tla"),
+        "--cpu",
+        "--no-cache",
+        "--json",
+    ])
+    .output()
+    .expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(outcome(&v), "fallback", "{v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "{v}");
+}
+
+/// The options either tier would refuse are refused before tier 0 runs, and nothing is
+/// written
+#[test]
+fn tier0_refuses_the_options_the_compiled_tier_refuses() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let same = dir.path().join("trace.out");
+    let same = same.to_str().expect("utf-8 temp dir");
+    let s = spec("Lambda");
+    for (extra, why) in [
+        (
+            vec!["--dump-trace-json", same, "--dump-trace-tla", same],
+            "would both be written to",
+        ),
+        (vec!["--lib", "/nonexistent-lib-dir"], "is not a directory"),
+    ] {
+        for backend in ["interp", "auto"] {
+            let mut args = vec!["check", &s, "--cpu", "--no-cache", "--json"];
+            args.extend(["--cpu-backend", backend]);
+            args.extend(&extra);
+            let out = tier0(&args).output().expect("run warpspec");
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {extra:?}: {v}");
+            assert_eq!(v["error"]["kind"], "usage", "{backend} {extra:?}: {v}");
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(message.contains(why), "{backend} {extra:?}: {message}");
+            assert!(v["tier0"].is_null(), "{backend} {extra:?}: {v}");
+        }
+    }
+    assert!(!dir.path().join("trace.out").exists());
 }

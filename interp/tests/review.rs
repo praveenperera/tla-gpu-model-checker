@@ -209,6 +209,101 @@ fn the_limits_hold_inside_init_and_a_wide_fanout() {
 }
 
 #[test]
+fn a_cfg_replacement_of_a_native_operator_is_called() {
+    // `MapThenFoldSet <- Replacement`: TLC calls Replacement, 42, rather than Folds' 3
+    assert_eq!(violated(run("NativeOverride")), "Inv");
+}
+
+#[test]
+fn an_unused_action_argument_is_never_evaluated() {
+    // A(TLCSet(0, 1)) never uses its argument, so TLC never sets the register to 1
+    assert_eq!(violated(run("LabelUnusedPass")), "Inv");
+}
+
+#[test]
+fn next_is_a_boolean_once_every_variable_is_assigned() {
+    // the TLCSet disjuncts after x' run once a step, so the register counts 2 at x = 2,
+    // where TLC finds Inv violated in 3 generated states
+    assert_eq!(violated(run("AfterAssigned")), "Inv");
+}
+
+#[test]
+fn the_finiteness_of_a_difference_of_infinite_sets_is_tlcs_error() {
+    // TLC cannot tell whether Nat \ Nat is finite and stops with exit 75
+    match run("InfiniteDiff") {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    initial: true,
+                },
+            ..
+        }) => {
+            assert_eq!(invariant, "Inv");
+            assert!(message.contains("is finite"), "{message}");
+        }
+        other => panic!("expected TLC's error, got {other:?}"),
+    }
+}
+
+#[test]
+fn a_false_assert_in_next_is_told_apart() {
+    // TLC exits 14 for it, rather than its 75 for another error computing a successor
+    match run("AssertNext") {
+        Ok(Report {
+            verdict: Verdict::NextError { action, assert, .. },
+            ..
+        }) => {
+            assert!(assert);
+            assert_eq!(action.as_deref(), Some("Next"));
+        }
+        other => panic!("expected Assert's error, got {other:?}"),
+    }
+}
+
+#[test]
+fn except_at_a_key_of_the_wrong_type_is_refused() {
+    // TLC fails `[<<0>> EXCEPT ![A] = @]` on the tuple, but leaves a function over {1} as
+    // it is, and the interpreter holds the two alike
+    let dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../specs/regress");
+    let r = check(
+        &dir.join("RuntimeTupleModelKey.tla"),
+        &dir.join("RuntimeTupleModelKey.cfg"),
+        &Options::default(),
+        Limits::default(),
+    );
+    match r {
+        Err(Stop::Unsupported(why)) => assert!(why.contains("EXCEPT at the key"), "{why}"),
+        other => panic!("expected a refusal, got {other:?}"),
+    }
+}
+
+/// `x \in SUBSET (1..22)` makes each of its 4,194,304 subsets as Init assigns it, so a limit
+/// of one state stops the search at once rather than after listing them all
+#[test]
+fn a_limit_stops_init_before_it_lists_a_powerset() {
+    let limits = Limits {
+        max_distinct: Some(1),
+        max_elapsed: None,
+    };
+    let start = Instant::now();
+    let r = check(
+        &spec("PowerInit"),
+        &cfg("PowerInit"),
+        &Options::default(),
+        limits,
+    );
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    // listing them takes over a second in a debug build, and one state a few milliseconds
+    assert!(
+        start.elapsed() < Duration::from_millis(250),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
 fn a_symmetry_over_every_permutation_is_not_closed_again() {
     // Permutations of eight model values is a group of 40,320 already; TLC finds 1 distinct
     // state of 16 generated, 8 of them initial

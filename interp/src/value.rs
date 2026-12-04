@@ -891,6 +891,50 @@ pub fn is_infinite(l: &Lazy) -> bool {
     }
 }
 
+/// Whether a lazy set is finite, as TLC's `IsFiniteSet` tells it: `S \ T` is finite when
+/// S is, infinite when only T is, and TLC fails when neither is; `S \cup T` asks S first
+/// and answers infinite without asking T
+pub fn finite(l: &Lazy) -> R<bool> {
+    let fin = |v: &Value| match v {
+        Value::Lazy(l) => finite(l),
+        _ => Ok(true),
+    };
+    let all = |vs: &mut dyn Iterator<Item = &Value>| -> R<bool> {
+        let mut every = true;
+        for v in vs {
+            every &= fin(v)?;
+        }
+        Ok(every)
+    };
+    Ok(match l {
+        Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+        Lazy::Interval(..) => true,
+        Lazy::Seq(s) => fin(s)? && is_empty(s),
+        Lazy::Subset(s) => fin(s)?,
+        Lazy::FunSet(d, r) => {
+            let (fd, fr) = (fin(d)?, fin(r)?);
+            (fd || is_empty(r)) && (fr || is_empty(d))
+        }
+        Lazy::RecSet(fs) => {
+            all(&mut fs.iter().map(|(_, s)| s))? || fs.iter().any(|(_, s)| is_empty(s))
+        }
+        Lazy::Product(ss) => all(&mut ss.iter())? || ss.iter().any(is_empty),
+        Lazy::Cup(a, b) => fin(a)? && fin(b)?,
+        Lazy::Diff(a, b) => {
+            if fin(a)? {
+                true
+            } else if fin(b)? {
+                false
+            } else {
+                return Err(Fault::eval(format!(
+                    "Attempted to check if the set {} is finite.",
+                    Value::Lazy(Rc::new(l.clone()))
+                )));
+            }
+        }
+    })
+}
+
 /// Whether a set value has no members, told without listing a lazy one; a difference with
 /// an infinite side counts as holding some
 fn is_empty(v: &Value) -> bool {
@@ -1094,11 +1138,46 @@ pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
 /// order written until then: a comparison that fails sorting may be one TLC never makes
 fn unsorted(r: R<()>, what: &str) -> R<()> {
     r.map_err(|f| match f {
-        Fault::Eval(why) => Fault::unsupported(format!(
+        Fault::Eval(why) | Fault::Assert(why) => Fault::unsupported(format!(
             "sorting {what}, which TLC sorts only when it must: {why}"
         )),
         u => u,
     })
+}
+
+/// The `i`th subset of `base`, a listed set of fewer than 63 members, in TLC's order on sets: by size, then by members in order, so `SUBSET S` is walked without
+/// listing it
+pub fn subset_at(base: &[Value], mut i: u64) -> Value {
+    let n = base.len() as u64;
+    // binomials C(m, j) for m <= n, which fit as their sum, 2^n, does
+    let choose = |m: u64, j: u64| -> u64 {
+        if j > m {
+            return 0;
+        }
+        let j = j.min(m - j);
+        (0..j).fold(1u64, |c, t| c * (m - t) / (t + 1))
+    };
+    let mut k = 0;
+    while i >= choose(n, k) {
+        i -= choose(n, k);
+        k += 1;
+    }
+    // the rank-`i` k-combination of 0..n in lexicographic order
+    let mut out = Vec::with_capacity(k as usize);
+    let mut c = 0;
+    for j in 0..k {
+        loop {
+            let after = choose(n - 1 - c, k - 1 - j);
+            if i < after {
+                break;
+            }
+            i -= after;
+            c += 1;
+        }
+        out.push(base[c as usize].clone());
+        c += 1;
+    }
+    Value::set_sorted(out)
 }
 
 /// A lazy set listed, or Unsupported when it is infinite or too large
@@ -1123,35 +1202,10 @@ pub fn materialize(l: &Lazy) -> R<Value> {
         Lazy::Seq(_) => Ok(Value::set_sorted(vec![Value::empty_seq()])),
         Lazy::Subset(s) => {
             let base = s.members()?;
-            let n = base.len();
-            let mut out = Vec::with_capacity(1 << n);
-            // by size, then members in order: TLC's order on sets
-            for k in 0..=n {
-                let mut idx: Vec<usize> = (0..k).collect();
-                loop {
-                    out.push(Value::set_sorted(
-                        idx.iter().map(|&i| base[i].clone()).collect(),
-                    ));
-                    // the next k-combination in lexicographic order
-                    let mut i = k;
-                    let mut advanced = false;
-                    while i > 0 {
-                        i -= 1;
-                        if idx[i] < n - k + i {
-                            idx[i] += 1;
-                            for j in i + 1..k {
-                                idx[j] = idx[j - 1] + 1;
-                            }
-                            advanced = true;
-                            break;
-                        }
-                    }
-                    if !advanced {
-                        break;
-                    }
-                }
-            }
-            Ok(Value::set_sorted(out))
+            let n = 1u64 << base.len();
+            Ok(Value::set_sorted(
+                (0..n).map(|i| subset_at(&base, i)).collect(),
+            ))
         }
         Lazy::FunSet(d, r) => {
             let (dom, rng) = (d.members()?, r.members()?);
