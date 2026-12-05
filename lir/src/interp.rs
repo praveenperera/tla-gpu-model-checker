@@ -155,11 +155,13 @@ pub trait Sink {
 /// Steps a call may take by default
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 
-/// How much stack one [`Interp::call`] may take before a nested call reports running out
+/// How much stack one [`Interp::call`] may take before an expression reports running out
 /// rather than overflow its thread's stack, small enough that a thread of 512 KiB keeps
-/// room for the frame past the check. The models do not recurse: the deepest checked-in
-/// search reaches about 43 KiB in an unoptimized build
-pub const STACK_BUDGET: usize = 192 << 10;
+/// room for the frames past the check. Every expression checks it, not only a call, so a
+/// recursion passes it by one expression's frames, about 16 KiB in an unoptimized build on
+/// Linux. The models do not recurse: the deepest checked-in search reaches about 43 KiB in
+/// an unoptimized build
+pub const STACK_BUDGET: usize = 384 << 10;
 
 /// An interpreter over one module, whose constants it evaluates once
 pub struct Interp<'m> {
@@ -296,6 +298,14 @@ struct Frame<'f> {
 }
 
 impl<'i, 'm, 's> Run<'i, 'm, 's> {
+    /// Running out when the call has taken its stack budget
+    fn stack_room(&self) -> R<()> {
+        if self.stack.abs_diff(stack_addr()) > STACK_BUDGET {
+            return Err(Error::OutOfFuel);
+        }
+        Ok(())
+    }
+
     fn step(&mut self) -> R<()> {
         if self.fuel == 0 {
             return Err(Error::OutOfFuel);
@@ -306,9 +316,7 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
 
     /// Runs `f` with its parameters bound to `params`, the addresses of their arguments
     fn invoke(&mut self, f: &'m Func, params: Vec<Option<Addr>>) -> R<Value> {
-        if self.stack.abs_diff(stack_addr()) > STACK_BUDGET {
-            return Err(Error::OutOfFuel);
-        }
+        self.stack_room()?;
         let base = self.mem.len();
         for l in &f.locals {
             self.mem.push(Value::zero(&l.ty));
@@ -663,6 +671,9 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
     }
 
     fn expr(&mut self, fr: &mut Frame<'m>, e: &'m Expr) -> R<Value> {
+        // between two calls the nested expressions take stack too, which an unoptimized
+        // build spends freely
+        self.stack_room()?;
         let v = self.eval(fr, e)?;
         if !v.has_shape(&e.ty) {
             return malformed(format!("{v:?} for an expression of type {:?}", e.ty));
