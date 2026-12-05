@@ -16,6 +16,7 @@
 //! and spill directories, active entries, and foreign files are never evicted
 
 pub mod evict;
+pub mod model_lock;
 
 use std::collections::BTreeSet;
 use std::fs::File;
@@ -186,8 +187,8 @@ pub struct Cache {
     policy: CachePolicy,
     /// Canonical entry roots actively read or written by this process, never evicted by it
     active: Arc<Mutex<BTreeSet<PathBuf>>>,
-    /// Shared locks held on active `models/<key>/model.rs` files so concurrent processes
-    /// never evict a model directory while this process is using it
+    /// Shared locks held on the `models/<key>.lock` of every model this process claimed, so
+    /// concurrent processes never evict a model directory while it is written or used
     _model_locks: Arc<Mutex<Vec<File>>>,
 }
 
@@ -249,20 +250,17 @@ impl Cache {
         }
     }
 
-    /// Protects `model_dir` in this process and holds a shared lock on its `model.rs` so
-    /// concurrent `warpspec` processes will not evict it while this check runs
-    pub fn protect_model(&self, model_dir: &Path) {
+    /// Claims `model_dir` for this process before it is created, written or read: protects it
+    /// from this process's eviction and holds its `models/<key>.lock` shared until the process
+    /// exits, so no concurrent `warpspec` evicts it ([`model_lock`])
+    pub fn claim_model(&self, model_dir: &Path) -> std::io::Result<()> {
         self.protect(model_dir);
-        let model_rs = model_dir.join("model.rs");
-        if std::fs::symlink_metadata(&model_rs).is_ok_and(|m| m.is_file())
-            && let Ok(file) = File::open(&model_rs)
-            && file.lock_shared().is_ok()
-        {
-            self._model_locks
-                .lock()
-                .unwrap_or_else(|p| p.into_inner())
-                .push(file);
-        }
+        let lock = model_lock::acquire_shared(model_dir)?;
+        self._model_locks
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .push(lock);
+        Ok(())
     }
 
     /// Runs write-time eviction across all managed areas, protecting all entries active in
@@ -554,7 +552,9 @@ pub const NVRTC_INSTALL_LOCK: &str = "install.lock";
 const RUNTIME_LOCK_PREFIX: &str = "runtime-";
 /// The runtime locks, `runtime-<hash>.lock`, as reports name them together
 pub const RUNTIME_LOCKS: &str = "runtime-*.lock";
-const LOCK_SUFFIX: &str = ".lock";
+/// The per-model locks, `models/<key>.lock`, as reports name them together
+pub const MODEL_LOCKS: &str = "models/*.lock";
+pub(crate) const LOCK_SUFFIX: &str = ".lock";
 
 /// Top-level directories owned by managed (auto-evicted) cache areas
 pub const MANAGED_TOP_DIRS: &[&str] = &[
@@ -610,7 +610,8 @@ pub enum Area {
     Nvrtc,
     /// Active per-run scratch space and spilled search states (never auto-evicted or pruned)
     Scratch,
-    /// The lock files concurrent processes coordinate through, which nothing deletes
+    /// The lock files concurrent processes coordinate through, which nothing deletes but a
+    /// model's `models/<key>.lock`, unlinked under its own lock once its model is gone
     Locks,
     /// Anything warpspec does not write, which nothing deletes
     Other,
@@ -757,7 +758,8 @@ pub fn child_area(top: &str, dir: &Path, name: &str, kind: FileKind) -> Area {
     let is_dir = kind == FileKind::Dir;
     let is_file = kind == FileKind::File;
     let ours = match top {
-        MODELS => is_dir && is_hex(name, 20),
+        MODELS if is_file && model_lock::key_of(name).is_some() => return Area::Locks,
+        MODELS => is_dir && is_model_key(name),
         INPUTS => {
             let (base, _) = split_partial(name);
             is_file
@@ -847,6 +849,11 @@ fn split_partial(name: &str) -> (&str, bool) {
         Some((base, pid)) if is_digits(pid) => (base, true),
         _ => (name, false),
     }
+}
+
+/// Whether `name` is a model key, the name of a `models/<key>/` directory
+pub(crate) fn is_model_key(name: &str) -> bool {
+    is_hex(name, 20)
 }
 
 fn is_hex(s: &str, len: usize) -> bool {

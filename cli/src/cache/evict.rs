@@ -6,7 +6,10 @@
 //! removes the least recently used managed entries across all areas until total managed size is
 //! at or below the configured cap. Downloaded `nvrtc/`, locks, `tmp/`, `spill/`, foreign files,
 //! active locks, the active runtime/bundled version, and protected (just-written or in-use)
-//! entries are never evicted
+//! entries are never evicted. Each removal holds, through the whole removal, the lock its
+//! writers and users hold: `build.lock` for build directories, `runtime-<hash>.lock` (and
+//! `build.lock`) for runtime trees, `code/write.lock` for compiled code, and a model's own
+//! `models/<key>.lock` ([`model_lock`]) for its directory
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs::File;
@@ -16,6 +19,7 @@ use std::time::SystemTime;
 
 use crate::cache::{
     self, ActiveVersions, Area, BUILD_LOCK, EVICT_LOCK, FileKind, LEGACY_TARGET, MODELS, Retention,
+    model_lock,
 };
 
 /// What one eviction pass removed
@@ -113,39 +117,28 @@ pub fn evict_locked(
     )
 }
 
-#[derive(Debug)]
-struct Candidate {
-    top: &'static str,
-    area: Area,
-    name: String,
-    path: PathBuf,
-    bytes: u64,
-    modified: Option<SystemTime>,
+/// One child of a managed area's top-level directory, which counts toward the unified cap
+/// whatever its [`Retention`]
+#[derive(Clone, Debug)]
+pub struct ManagedEntry {
+    pub top: &'static str,
+    pub area: Area,
+    pub retention: Retention,
+    pub name: String,
+    pub path: PathBuf,
+    pub metrics: EntryMetrics,
 }
 
-/// Core eviction pass with injectable `now` and `versions` for deterministic testing
-pub(crate) fn evict_at(
+/// Every entry of a managed area under `root`: the one definition of managed bytes that
+/// `cache status`, write-time eviction and `cache prune` all hold to the cap. Active
+/// `runtime/`/`bundled/` trees, live partial files and protected entries count here even
+/// though nothing removes them; symlinked area directories, locks and foreign files do not
+pub fn managed_entries(
     root: &Path,
-    cap: u64,
-    protected: &BTreeSet<PathBuf>,
-    versions: &ActiveVersions,
     now: SystemTime,
-    code_lock_held: bool,
-) -> Evicted {
-    let mut out = Evicted::default();
-    let mut stale = Vec::new();
-    let mut lru = Vec::new();
-    let mut total_managed: u64 = 0;
-
-    let mut protected_roots: BTreeSet<PathBuf> = BTreeSet::new();
-    for p in protected {
-        if let Some(entry_root) = cache::entry_root(root, p) {
-            protected_roots.insert(entry_root);
-        } else {
-            protected_roots.insert(p.clone());
-        }
-    }
-
+    versions: &ActiveVersions,
+) -> Vec<ManagedEntry> {
+    let mut out = Vec::new();
     for &top in cache::MANAGED_TOP_DIRS {
         let dir = root.join(top);
         let Ok(dir_meta) = std::fs::symlink_metadata(&dir) else {
@@ -170,42 +163,59 @@ pub(crate) fn evict_at(
                 .ok();
             let (area, retention) =
                 cache::classify_child(top, &dir, &name, kind, modified_hint, now, versions);
-            match retention {
-                Retention::NeverEvict => continue,
-                Retention::ActiveVersion => {
-                    let metrics = measure_entry(&path);
-                    total_managed = total_managed.saturating_add(metrics.bytes);
-                }
-                Retention::StaleVersion => {
-                    let metrics = measure_entry(&path);
-                    if protected_roots.contains(&path) {
-                        total_managed = total_managed.saturating_add(metrics.bytes);
-                    } else {
-                        stale.push(Candidate {
-                            top,
-                            area,
-                            name,
-                            path,
-                            bytes: metrics.bytes,
-                            modified: metrics.modified,
-                        });
-                    }
-                }
-                Retention::Lru => {
-                    let metrics = measure_entry(&path);
-                    total_managed = total_managed.saturating_add(metrics.bytes);
-                    if !protected_roots.contains(&path) {
-                        lru.push(Candidate {
-                            top,
-                            area,
-                            name,
-                            path,
-                            bytes: metrics.bytes,
-                            modified: metrics.modified,
-                        });
-                    }
-                }
+            if !area.is_managed() {
+                continue;
             }
+            let metrics = measure_entry(&path);
+            out.push(ManagedEntry {
+                top,
+                area,
+                retention,
+                name,
+                path,
+                metrics,
+            });
+        }
+    }
+    out
+}
+
+/// Total bytes of `entries`, saturating
+pub fn total_bytes(entries: &[ManagedEntry]) -> u64 {
+    entries
+        .iter()
+        .fold(0u64, |acc, e| acc.saturating_add(e.metrics.bytes))
+}
+
+/// Core eviction pass with injectable `now` and `versions` for deterministic testing
+pub(crate) fn evict_at(
+    root: &Path,
+    cap: u64,
+    protected: &BTreeSet<PathBuf>,
+    versions: &ActiveVersions,
+    now: SystemTime,
+    code_lock_held: bool,
+) -> Evicted {
+    let mut out = Evicted::default();
+
+    let mut protected_roots: BTreeSet<PathBuf> = BTreeSet::new();
+    for p in protected {
+        if let Some(entry_root) = cache::entry_root(root, p) {
+            protected_roots.insert(entry_root);
+        } else {
+            protected_roots.insert(p.clone());
+        }
+    }
+
+    let entries = managed_entries(root, now, versions);
+    let mut total_managed = total_bytes(&entries);
+    let removable = |e: &ManagedEntry| !protected_roots.contains(&e.path);
+    let (mut stale, mut lru): (Vec<ManagedEntry>, Vec<ManagedEntry>) = (Vec::new(), Vec::new());
+    for e in entries {
+        match e.retention {
+            Retention::StaleVersion if removable(&e) => stale.push(e),
+            Retention::Lru if removable(&e) => lru.push(e),
+            _ => {}
         }
     }
 
@@ -214,15 +224,13 @@ pub(crate) fn evict_at(
     // phase 1: remove stale version directories and abandoned partial files first
     let mut removed_legacy = false;
     for c in stale {
-        if locks.can_evict(&c) && remove_entry_safe(&c.path) == Removal::Gone {
+        if locks.remove(&c) == Removal::Gone {
+            total_managed = total_managed.saturating_sub(c.metrics.bytes);
             out.stale = out.stale.saturating_add(1);
-            out.freed_bytes = out.freed_bytes.saturating_add(c.bytes);
+            out.freed_bytes = out.freed_bytes.saturating_add(c.metrics.bytes);
             if c.top == LEGACY_TARGET {
                 removed_legacy = true;
             }
-        } else {
-            // a stale entry that could not be removed still occupies cache space
-            total_managed = total_managed.saturating_add(c.bytes);
         }
     }
     if removed_legacy {
@@ -232,21 +240,25 @@ pub(crate) fn evict_at(
     // phase 2: remove least recently used managed entries until total <= cap
     if total_managed > cap {
         lru.sort_by(|a, b| {
-            a.modified
-                .cmp(&b.modified)
+            a.metrics
+                .modified
+                .cmp(&b.metrics.modified)
                 .then_with(|| a.path.cmp(&b.path))
         });
         for c in lru {
             if total_managed <= cap {
                 break;
             }
-            if locks.can_evict(&c) && remove_entry_safe(&c.path) == Removal::Gone {
-                total_managed = total_managed.saturating_sub(c.bytes);
+            if locks.remove(&c) == Removal::Gone {
+                total_managed = total_managed.saturating_sub(c.metrics.bytes);
                 out.lru = out.lru.saturating_add(1);
-                out.freed_bytes = out.freed_bytes.saturating_add(c.bytes);
+                out.freed_bytes = out.freed_bytes.saturating_add(c.metrics.bytes);
             }
         }
     }
+
+    // lock files of models removed by `cache clean`, `prune` or a crashed writer
+    model_lock::sweep_orphans(root);
 
     out
 }
@@ -271,12 +283,33 @@ impl AreaLocks {
         }
     }
 
-    fn can_evict(&mut self, c: &Candidate) -> bool {
+    /// Removes `c` while holding whatever lock keeps its users out, through the whole removal
+    fn remove(&mut self, c: &ManagedEntry) -> Removal {
+        match c.area {
+            // a model is guarded by its own lock, held exclusively from the check through the
+            // removal and unlinked only once the directory is gone
+            Area::Models if c.top == MODELS => {
+                let Some(lock) = model_lock::Exclusive::try_acquire(&c.path) else {
+                    return Removal::Kept;
+                };
+                let removal = remove_entry_safe(&c.path);
+                if removal == Removal::Gone {
+                    lock.release_removed();
+                }
+                removal
+            }
+            _ if self.area_held(c) => remove_entry_safe(&c.path),
+            _ => Removal::Kept,
+        }
+    }
+
+    /// Takes (and keeps for the rest of the pass) the area lock that writers of `c` hold
+    fn area_held(&mut self, c: &ManagedEntry) -> bool {
         match c.area {
             Area::Build => self.try_build_shared(),
-            Area::Runtime => self.try_runtime_shared(&c.name),
+            // a rustc build of any runtime version reads its host sources under `build.lock`
+            Area::Runtime => self.try_build_shared() && self.try_runtime_shared(&c.name),
             Area::Code => self.try_code_shared(),
-            Area::Models if c.top == MODELS => can_evict_model(&c.path),
             Area::Models | Area::Kernels | Area::Digests => true,
             Area::Nvrtc | Area::Scratch | Area::Locks | Area::Other => false,
         }
@@ -285,47 +318,25 @@ impl AreaLocks {
     /// Holds `build.lock` shared (non-blocking) while removing build directories so no
     /// concurrent rustc/oxide build can be writing into `targets/` or `target-oxide/`
     fn try_build_shared(&mut self) -> bool {
-        let slot = self.build.get_or_insert_with(|| {
-            let path = self.root.join(BUILD_LOCK);
-            if let Ok(meta) = std::fs::symlink_metadata(&path)
-                && !meta.is_file()
-            {
-                return None;
-            }
-            let file = File::options()
-                .create(true)
-                .truncate(false)
-                .write(true)
-                .open(path)
-                .ok()?;
-            match file.try_lock_shared() {
-                Ok(()) => Some(file),
-                Err(_) => None,
-            }
-        });
+        let path = self.root.join(BUILD_LOCK);
+        let slot = self.build.get_or_insert_with(|| try_shared(&path));
         slot.is_some()
     }
 
-    /// Checks `runtime-<hash>.lock` if it already exists, without creating orphan lock files
+    /// Takes `runtime-<hash>.lock` shared, creating it if missing: a writer of that runtime
+    /// creates and locks it before installing the tree, so checking only for an existing file
+    /// would let an install start between the check and the removal
     fn try_runtime_shared(&mut self, hash: &str) -> bool {
         let path = self.root.join(cache::runtime_lock_name(hash));
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            return true;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        let slot = self.runtimes.entry(hash.to_string()).or_insert_with(|| {
-            let file = File::open(&path).ok()?;
-            match file.try_lock_shared() {
-                Ok(()) => Some(file),
-                Err(_) => None,
-            }
-        });
+        let slot = self
+            .runtimes
+            .entry(hash.to_string())
+            .or_insert_with(|| try_shared(&path));
         slot.is_some()
     }
 
-    /// Checks `code/write.lock` if not already held by this caller and if the lock file exists
+    /// Takes `code/write.lock` shared unless this caller already holds it, creating it if
+    /// missing for the same reason as [`Self::try_runtime_shared`]
     fn try_code_shared(&mut self) -> bool {
         if self.code_lock_held {
             return true;
@@ -334,42 +345,27 @@ impl AreaLocks {
             .root
             .join(cache::CODE)
             .join(crate::zero_rustc::code_cache::LOCK);
-        let Ok(meta) = std::fs::symlink_metadata(&path) else {
-            return true;
-        };
-        if !meta.is_file() {
-            return false;
-        }
-        let slot = self.code.get_or_insert_with(|| {
-            let file = File::open(&path).ok()?;
-            match file.try_lock_shared() {
-                Ok(()) => Some(file),
-                Err(_) => None,
-            }
-        });
+        let slot = self.code.get_or_insert_with(|| try_shared(&path));
         slot.is_some()
     }
 }
 
-/// Whether `model_dir` has no active shared lock on its `model.rs`
-fn can_evict_model(model_dir: &Path) -> bool {
-    let model_rs = model_dir.join("model.rs");
-    match std::fs::symlink_metadata(&model_rs) {
-        Ok(meta) if meta.is_file() => {
-            let file = File::options()
-                .read(true)
-                .write(true)
-                .open(&model_rs)
-                .or_else(|_| File::open(&model_rs));
-            match file {
-                Ok(f) => f.try_lock().is_ok(),
-                Err(e) if e.kind() == ErrorKind::NotFound => true,
-                Err(_) => false,
-            }
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => true,
-        _ => false,
+/// Opens (creating) the lock file at `path` and takes it shared without waiting; None when it is
+/// held exclusively or is not a regular file
+fn try_shared(path: &Path) -> Option<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return None;
     }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
+    file.try_lock_shared().ok()?;
+    Some(file)
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

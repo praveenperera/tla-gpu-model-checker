@@ -1057,13 +1057,14 @@ pub fn stage(
     if !backend.is_metal() {
         return Ok(Stage::Then(backend));
     }
-    let _archive_guard = pipelines.as_ref().map(|dir| {
-        cache.protect(dir);
-        ArchiveEvictGuard {
-            cache,
-            dir: dir.clone(),
-            before: archive_stamp(dir),
-        }
+    // the archive's model directory is claimed like a CPU model's, so no concurrent check
+    // evicts it while its pipelines are written or read; a model that cannot be claimed is
+    // searched without the pipeline cache
+    let pipelines = pipelines.filter(|dir| cache.claim_model(dir).is_ok());
+    let _archive_guard = pipelines.as_ref().map(|dir| ArchiveEvictGuard {
+        cache,
+        dir: dir.clone(),
+        before: archive_stamp(dir),
     });
     let (mut model, layout) = load(msl)?;
     model.pipeline_cache = pipelines;

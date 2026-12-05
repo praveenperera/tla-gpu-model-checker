@@ -923,9 +923,17 @@ pub(crate) fn prepare(
             cache.model_dir(&key)
         };
         if !opts.no_cache {
-            match store_model(&model_dir, &model_src, &inputs) {
+            // the model's lock comes before its directory, so no other check evicts it
+            // while it is written or used
+            let stored = cache
+                .claim_model(&model_dir)
+                .map_err(|e| {
+                    let lock = cache::model_lock::path_for(&model_dir);
+                    Stop::new(StopKind::Build, format!("lock {}: {e}", lock.display()))
+                })
+                .and_then(|()| store_model(&model_dir, &model_src, &inputs));
+            match stored {
                 Ok(wrote) => {
-                    cache.protect_model(&model_dir);
                     if wrote {
                         cache.evict();
                     }
@@ -1173,6 +1181,9 @@ fn generate_for(
                 &g.digest,
                 &runtime::shared_host_dir(cache),
             ));
+            // held before the model is looked at, so no other check evicts it between this
+            // look and the check's use of it
+            cache.claim_model(&dir).ok()?;
             let model = dir.join("model.rs");
             // a lowering the record says succeeded must be in the model's directory
             let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);

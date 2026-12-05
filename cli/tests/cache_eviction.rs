@@ -514,7 +514,13 @@ fn active_locks_protect_targets_runtimes_models_and_lock_files() {
         .unwrap();
     rt_lock.lock().unwrap();
 
-    let model_lock = File::open(&locked_model).unwrap();
+    // a running check holds its model's lock, beside the directory, shared
+    let model_lock = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join("models/aaaaaaaaaaaaaaaaaaaa.lock"))
+        .unwrap();
     model_lock.lock_shared().unwrap();
 
     let first = spec(t.path(), "LockedOne", 4);
@@ -546,6 +552,11 @@ fn active_locks_protect_targets_runtimes_models_and_lock_files() {
     assert!(!stale_runtime.exists(), "unlocked stale runtime survived");
     assert!(!stale_bundled.exists(), "unlocked stale bundled survived");
     assert!(!locked_model.exists(), "unlocked model survived");
+    #[cfg(unix)]
+    assert!(
+        !cache.join("models/aaaaaaaaaaaaaaaaaaaa.lock").exists(),
+        "an evicted model's lock file stayed behind"
+    );
 
     // all lock files remain intact
     for lock in [
@@ -735,4 +746,93 @@ fn cache_prune_uses_configured_cap_and_covers_all_managed_areas() {
         "{}",
         stdout(&o)
     );
+}
+
+/// A model directory a concurrent check is still writing (no `model.rs` yet, only its partial
+/// copy) is held by that check's `models/<key>.lock` from before the directory existed, so
+/// eviction under `--cache-max 0` never removes it out from under the writer
+#[test]
+fn a_model_being_written_survives_eviction_by_another_check() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let key = "bbbbbbbbbbbbbbbbbbbb";
+    let lock_path = cache.join(format!("models/{key}.lock"));
+    std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
+    let writer = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&lock_path)
+        .unwrap();
+    writer.lock_shared().unwrap();
+    let partial = write_aged(
+        &cache,
+        &format!("models/{key}/model.partial-4242"),
+        8192,
+        10 * DAY,
+    );
+
+    let tla = spec(t.path(), "WhileWriting", 4);
+    let out = json(&run_ok(check_cmd(&tla, &cache).args(["--cache-max", "0"])));
+    assert_eq!(counts(&out).0, 4);
+    assert!(partial.exists(), "a model being written was evicted");
+    assert!(lock_path.exists(), "a held model lock was removed");
+
+    // once the writer is gone, the next cold write evicts the abandoned directory and its lock
+    drop(writer);
+    let tla = spec(t.path(), "AfterWriting", 5);
+    let out = json(&run_ok(check_cmd(&tla, &cache).args(["--cache-max", "0"])));
+    assert_eq!(counts(&out).0, 5);
+    assert!(!partial.exists(), "an unheld abandoned model survived");
+    #[cfg(unix)]
+    assert!(
+        !lock_path.exists(),
+        "an evicted model's lock file stayed behind"
+    );
+}
+
+/// `cache prune` holds the same managed bytes to the cap as `cache status` and write-time
+/// eviction: an active `runtime/<hash>/` it never removes still counts, so a removable model
+/// that puts the total over the cap goes, and the bytes left match `cache status`
+#[test]
+fn prune_counts_retained_active_runtime_toward_the_cap() {
+    let t = tempfile::tempdir().unwrap();
+    // a warm check names the running binary's runtime hash
+    let warm = t.path().join("warm");
+    let tla = spec(t.path(), "PruneHash", 3);
+    run_ok(check_cmd(&tla, &warm).args(["--cache-max", "unlimited"]));
+    let hashes: Vec<String> = std::fs::read_dir(warm.join("bundled"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    assert_eq!(hashes.len(), 1, "{hashes:?}");
+
+    let cache = t.path().join("cache");
+    let retained = write_aged(
+        &cache,
+        &format!("runtime/{}/retained-source", hashes[0]),
+        100,
+        DAY,
+    );
+    let model = write_aged(
+        &cache,
+        &format!("models/{}/model.rs", "1".repeat(20)),
+        50,
+        HOUR,
+    );
+    assert_eq!(status_json(&cache, Some("100"))["managed_bytes"], 150);
+
+    let mut cmd = bare(&["cache", "prune", "--json", "--cache-dir"]);
+    cmd.arg(&cache).env("WARPSPEC_CACHE_MAX", "100");
+    let v = json(&run_ok(&mut cmd));
+    assert_eq!(v["max_bytes"], 100, "{v}");
+    assert_eq!(v["removed_count"], 1, "{v}");
+    assert_eq!(v["freed_bytes"], 50, "{v}");
+    assert_eq!(v["remaining_count"], 1, "{v}");
+    assert_eq!(v["remaining_bytes"], 100, "{v}");
+    assert!(!model.exists(), "prune kept a removable model over the cap");
+    assert!(retained.exists(), "prune removed the active runtime");
+
+    let after = status_json(&cache, Some("100"));
+    assert_eq!(after["managed_bytes"], v["remaining_bytes"], "{after}");
 }

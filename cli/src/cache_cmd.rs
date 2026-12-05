@@ -79,9 +79,6 @@ pub struct Entry {
     pub area: Area,
     /// The top-level name it is under, or is
     pub top: String,
-    /// The entry's own file or directory name
-    pub name: String,
-    pub kind: FileKind,
     pub path: PathBuf,
     pub bytes: u64,
     pub files: u64,
@@ -109,16 +106,16 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
                     let name = child.file_name().to_string_lossy().into_owned();
                     let child_kind = FileKind::of(child.file_type()?);
                     let area = cache::child_area(&top, &path, &name, child_kind);
-                    entries.push(entry(area, top.clone(), name, child_kind, child.path()));
+                    entries.push(entry(area, top.clone(), child.path()));
                 }
             }
-            (FileKind::Dir, None) => entries.push(entry(Area::Other, top.clone(), top, kind, path)),
+            (FileKind::Dir, None) => entries.push(entry(Area::Other, top, path)),
             (FileKind::File, _) => {
                 let area = Area::of_file(&top);
-                entries.push(entry(area, top.clone(), top, kind, path));
+                entries.push(entry(area, top, path));
             }
             (FileKind::Special, _) => {
-                entries.push(entry(Area::Other, top.clone(), top, kind, path));
+                entries.push(entry(Area::Other, top, path));
             }
         }
     }
@@ -126,17 +123,28 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
     Ok(entries)
 }
 
-fn entry(area: Area, top: String, name: String, kind: FileKind, path: PathBuf) -> Entry {
+fn entry(area: Area, top: String, path: PathBuf) -> Entry {
     let metrics = cache::evict::measure_entry(&path);
     Entry {
         area,
         top,
-        name,
-        kind,
         path,
         bytes: metrics.bytes,
         files: metrics.files,
         modified: metrics.modified,
+    }
+}
+
+impl From<cache::evict::ManagedEntry> for Entry {
+    fn from(e: cache::evict::ManagedEntry) -> Self {
+        Self {
+            area: e.area,
+            top: e.top.to_string(),
+            path: e.path,
+            bytes: e.metrics.bytes,
+            files: e.metrics.files,
+            modified: e.metrics.modified,
+        }
     }
 }
 
@@ -291,7 +299,6 @@ pub struct Status {
 pub fn status(root: &Root) -> io::Result<Status> {
     let entries = scan(root)?;
     let mut by_area: BTreeMap<Area, (u64, u64, u64, BTreeSet<String>)> = BTreeMap::new();
-    let mut managed_bytes = 0u64;
     let mut non_evicted_bytes = 0u64;
     let mut nvrtc_bytes = 0u64;
     for e in &entries {
@@ -301,19 +308,28 @@ pub fn status(root: &Root) -> io::Result<Status> {
         a.2 = a.2.saturating_add(1);
         let top = if e.area == Area::Locks && e.top.starts_with("runtime-") {
             cache::RUNTIME_LOCKS.to_string()
+        } else if e.area == Area::Locks && e.top == cache::MODELS {
+            cache::MODEL_LOCKS.to_string()
         } else {
             e.top.clone()
         };
         a.3.insert(top);
-        if e.area.is_managed() {
-            managed_bytes = managed_bytes.saturating_add(e.bytes);
-        } else {
+        if !e.area.is_managed() {
             non_evicted_bytes = non_evicted_bytes.saturating_add(e.bytes);
             if e.area == Area::Nvrtc {
                 nvrtc_bytes = nvrtc_bytes.saturating_add(e.bytes);
             }
         }
     }
+    // the bytes write-time eviction and `prune` hold to the cap, by their own definition
+    let managed_bytes = match root {
+        Root::Dir(dir) => cache::evict::total_bytes(&cache::evict::managed_entries(
+            dir,
+            SystemTime::now(),
+            &ActiveVersions::current(),
+        )),
+        Root::Missing(_) => 0,
+    };
     let total_res = CachePolicy::resolve_total(None);
     let code_res = CachePolicy::resolve_code();
     let cap = CapStatus::from_result(total_res.clone());
@@ -555,6 +571,8 @@ pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
     for e in scan(root)?.into_iter().filter(|e| areas.contains(&e.area)) {
         remove(&e, &mut out.removed, &mut out.failed);
     }
+    // the locks of the models just removed, which no check holds under the in-use lock
+    cache::model_lock::sweep_orphans(dir);
     // the area directories go too once nothing else is left in them
     for top in areas.iter().flat_map(|a| a.dirs()) {
         let _ = std::fs::remove_dir(dir.join(top));
@@ -661,7 +679,10 @@ pub struct Prune {
     pub removed: Vec<Removed>,
     pub removed_count: u64,
     pub freed_bytes: u64,
+    /// Managed entries left, the active `runtime/`/`bundled/` trees and live partial files
+    /// that prune never removes included
     pub remaining_count: u64,
+    /// Managed bytes left, as `cache status` reports `managed_bytes`
     pub remaining_bytes: u64,
     pub failed: Vec<Failed>,
 }
@@ -705,16 +726,22 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         },
         _ => None,
     };
-    let versions = ActiveVersions::current();
-    let mut candidates: Vec<(Retention, Entry)> = scan(root)?
-        .into_iter()
-        .filter_map(|e| {
-            let parent = e.path.parent().unwrap_or(root.path());
-            let (_, retention) =
-                cache::classify_child(&e.top, parent, &e.name, e.kind, e.modified, now, &versions);
-            retention.is_prunable().then_some((retention, e))
-        })
-        .collect();
+    let entries = match root {
+        Root::Dir(dir) => cache::evict::managed_entries(dir, now, &ActiveVersions::current()),
+        Root::Missing(_) => Vec::new(),
+    };
+    // every managed entry counts toward the cap, as `cache status` and write-time eviction
+    // count it, but only the prunable ones are ever removed
+    let mut total = cache::evict::total_bytes(&entries);
+    let mut candidates: Vec<(Retention, Entry)> = Vec::new();
+    for e in entries {
+        if e.retention.is_prunable() {
+            candidates.push((e.retention, Entry::from(e)));
+        } else {
+            out.remaining_count = out.remaining_count.saturating_add(1);
+            out.remaining_bytes = out.remaining_bytes.saturating_add(e.metrics.bytes);
+        }
+    }
     // for byte limits, stale version entries go first, then least recently used;
     // for age limits, least recently used first (unreadable times first)
     match limit {
@@ -730,9 +757,6 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
                 .then_with(|| a.path.cmp(&b.path))
         }),
     }
-    let mut total: u64 = candidates
-        .iter()
-        .fold(0u64, |acc, (_, e)| acc.saturating_add(e.bytes));
     let cutoff = |age: Duration| now.checked_sub(age).unwrap_or(UNIX_EPOCH);
     let mut removed_legacy = false;
     for (_, e) in candidates {
@@ -757,8 +781,13 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
             out.remaining_bytes = out.remaining_bytes.saturating_add(e.bytes);
         }
     }
-    if removed_legacy && let Root::Dir(dir) = root {
-        let _ = std::fs::remove_dir(dir.join(cache::LEGACY_TARGET));
+    if let Root::Dir(dir) = root
+        && !dry_run
+    {
+        if removed_legacy {
+            let _ = std::fs::remove_dir(dir.join(cache::LEGACY_TARGET));
+        }
+        cache::model_lock::sweep_orphans(dir);
     }
     out.removed_count = out.removed.len() as u64;
     out.freed_bytes = out
