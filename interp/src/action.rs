@@ -643,6 +643,19 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Expr::In(lhs, set) => {
                 let act = act.fix();
                 if let Some(i) = self.target(lhs, env) {
+                    // a union TLC keeps unbuilt is assigned in its own order, repeats and all
+                    let lazy = {
+                        let cx = self.cx();
+                        crate::cup::members(self.m, set, env, &cx)?
+                    };
+                    if let Some(xs) = lazy {
+                        for x in xs {
+                            if !self.assign(i, x, k, &act)? {
+                                return Ok(false);
+                            }
+                        }
+                        return Ok(true);
+                    }
                     let s = {
                         let cx = self.cx();
                         self.m.eval(set, env, &cx)?
