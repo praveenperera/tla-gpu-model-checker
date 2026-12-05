@@ -1791,8 +1791,8 @@ fn store_model(
     inputs: &Inputs,
 ) -> Result<bool, Stop> {
     let build = |what: String| Stop::new(StopKind::Build, what);
-    model_dir
-        .ensure_dir()
+    // stamped before anything goes in, so only a directory warpspec made is ever evicted
+    crate::cache::stamp_model_dir(model_dir)
         .map_err(|e| build(format!("create {}: {e}", model_dir.path().display())))?;
     let wrote = match model_dir.open_regular("model.rs") {
         Ok(_) => false,
@@ -1979,13 +1979,20 @@ mod tests {
         .expect_err("a file blocks it");
         assert_eq!(stop.kind, StopKind::Build);
         assert!(stop.message.contains("create"), "{}", stop.message);
+        let ok = Path::new("ok").join("0".repeat(20));
         store_model(
-            &warpspec_cachefile::CacheDir::under(dir.path(), "ok"),
+            &warpspec_cachefile::CacheDir::under(dir.path(), &ok),
             &src,
             &inputs,
         )
         .expect("a writable directory");
-        assert!(dir.path().join("ok/model.rs").is_file());
+        assert!(dir.path().join(&ok).join("model.rs").is_file());
+        assert!(
+            dir.path()
+                .join(&ok)
+                .join(crate::cache::MODEL_MARKER)
+                .is_file()
+        );
 
         let cli = crate::Cli::try_parse_from(["warpspec", "check", "S.tla", "--simulate"])
             .expect("the arguments parse");

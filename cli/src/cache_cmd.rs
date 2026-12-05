@@ -26,7 +26,8 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use serde::Serialize;
 
 use crate::cache::{
-    self, ActiveVersions, Area, CacheLimit, CachePolicy, FileKind, Maintenance, Retention,
+    self, ActiveVersions, Area, CacheLimit, CachePolicy, FileKind, LayoutHold, LayoutMaintenance,
+    Maintenance, Retention,
 };
 
 pub use crate::cache::parse_bytes;
@@ -104,11 +105,38 @@ pub struct Entry {
 
 /// Every entry under `root`, its layout's included, sorted by path; none when `root` is missing
 pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
+    scan_with(root, LayoutScan::Report)
+}
+
+/// How a scan reads the layout and `nvrtc/` beside it, which the layout's `cache.lock` covers
+#[derive(Clone, Copy)]
+enum LayoutScan<'a> {
+    /// Reads them to report, deleting nothing (`cache status`)
+    Report,
+    /// Reads them for deletion under the exclusive hold, only the layout the hold covers
+    Held(&'a LayoutHold),
+    /// Reads them not at all: a deletion without the hold, as when there was no layout to lock,
+    /// leaves them alone, since a check may create the layout and use it at any moment
+    Excluded,
+}
+
+impl LayoutScan<'_> {
+    /// Whether the scan reads `path`, the layout or `nvrtc/` under the cache directory
+    fn reads(self, path: &Path, top: &str) -> bool {
+        match self {
+            Self::Report => true,
+            Self::Held(hold) => top == cache::NVRTC || hold.layout() == path,
+            Self::Excluded => false,
+        }
+    }
+}
+
+fn scan_with(root: &Root, layout: LayoutScan) -> io::Result<Vec<Entry>> {
     let Root::Dir(dir) = root else {
         return Ok(Vec::new());
     };
     let mut entries = Vec::new();
-    scan_level(dir, Level::Base, &mut entries)?;
+    scan_level(dir, Level::Base, layout, &mut entries)?;
     entries.sort_by(|a, b| a.path.cmp(&b.path));
     Ok(entries)
 }
@@ -139,11 +167,20 @@ impl Level {
     }
 }
 
-fn scan_level(dir: &Path, level: Level, entries: &mut Vec<Entry>) -> io::Result<()> {
+fn scan_level(
+    dir: &Path,
+    level: Level,
+    layout: LayoutScan,
+    entries: &mut Vec<Entry>,
+) -> io::Result<()> {
     for item in std::fs::read_dir(dir)? {
         let item = item?;
         let top = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
+        let covered = level == Level::Base && (top == cache::LAYOUT_DIR || top == cache::NVRTC);
+        if covered && !layout.reads(&path, &top) {
+            continue;
+        }
         // not followed: a symlink is one entry of its own
         let kind = FileKind::of(item.file_type()?);
         let push = |entries: &mut Vec<Entry>, area: Area, top: String, path: PathBuf| {
@@ -153,7 +190,7 @@ fn scan_level(dir: &Path, level: Level, entries: &mut Vec<Entry>) -> io::Result<
         match (kind, level.area_of_dir(&top)) {
             // the layout is read as the cache directory is, and only as a real directory
             (FileKind::Dir, _) if level == Level::Base && top == cache::LAYOUT_DIR => {
-                match scan_level(&path, Level::Layout, entries) {
+                match scan_level(&path, Level::Layout, layout, entries) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {}
                     res => res?,
                 }
@@ -208,8 +245,8 @@ fn scan_level(dir: &Path, level: Level, entries: &mut Vec<Entry>) -> io::Result<
     Ok(())
 }
 
-/// The layout under the cache directory `dir` when it exists as a real directory, the only
-/// layout `prune` and the layout half of `clean` work in
+/// The layout under the cache directory `dir` when it exists as a real directory, which a
+/// `prune --dry-run` reports on without holding it
 fn layout_dir(dir: &Path) -> Option<PathBuf> {
     let layout = dir.join(cache::LAYOUT_DIR);
     std::fs::symlink_metadata(&layout)
@@ -696,6 +733,12 @@ const LEGACY_BUSY: &str = "an older warpspec is building or installing in the ca
 /// ([`cache::legacy_maintenance`]). Releases 0.2 and earlier read a warm tree under no lock,
 /// so stop them before cleaning what they wrote
 pub fn clean(root: &Root, plan: &CleanPlan) -> io::Result<Clean> {
+    clean_with(root, plan, || {})
+}
+
+/// [`clean`], calling `locked` once it has taken, or found it cannot take, the layout's lock and
+/// before it reads anything to delete, where a test runs another process's work
+fn clean_with(root: &Root, plan: &CleanPlan, locked: impl FnOnce()) -> io::Result<Clean> {
     let mut out = Clean {
         cache_dir: shown(root.path()),
         exists: root.exists(),
@@ -710,22 +753,41 @@ pub fn clean(root: &Root, plan: &CleanPlan) -> io::Result<Clean> {
     let Root::Dir(dir) = root else {
         return Ok(out);
     };
-    // the layout's lock covers `nvrtc/` too, which checks in the layout load
-    let layout = layout_dir(dir);
-    let mut _held = Vec::new();
-    if !plan.legacy_only
-        && let Some(layout) = &layout
-    {
-        match cache::maintenance(layout)? {
-            Maintenance::Held(f) => _held.push(f),
-            Maintenance::Busy => {
+    // the layout's lock covers `nvrtc/` too, which checks in the layout load, so nothing in
+    // either is read for deletion without it. With no layout there is nothing in it to
+    // delete, and a check could create it at any moment, so it is never scanned then; to
+    // remove `nvrtc/` the layout is created as a check would create it, and locked
+    let mut plan = plan.clone();
+    let wants_nvrtc = !plan.legacy_only
+        && plan.areas.contains(&Area::Nvrtc)
+        && std::fs::symlink_metadata(dir.join(cache::NVRTC)).is_ok_and(|m| m.is_dir());
+    if wants_nvrtc {
+        let _ = cache::create_layout(dir);
+    }
+    let hold = if plan.legacy_only {
+        None
+    } else {
+        match cache::layout_maintenance(dir)? {
+            LayoutMaintenance::Held(hold) => Some(hold),
+            LayoutMaintenance::Busy => {
                 out.refused = Some(BUSY.to_string());
                 return Ok(out);
             }
+            LayoutMaintenance::NoLayout => {
+                if wants_nvrtc {
+                    out.refused = Some(format!(
+                        "{} is not a real directory, so nvrtc/, which its lock covers, was kept",
+                        dir.join(cache::LAYOUT_DIR).display()
+                    ));
+                }
+                None
+            }
         }
-    }
-    let mut plan = plan.clone();
-    let entries: Vec<Entry> = scan(root)?
+    };
+    locked();
+    let scan = hold.as_ref().map_or(LayoutScan::Excluded, LayoutScan::Held);
+    let mut _held = Vec::new();
+    let entries: Vec<Entry> = scan_with(root, scan)?
         .into_iter()
         .filter(|e| plan.selects(e))
         .collect();
@@ -742,7 +804,7 @@ pub fn clean(root: &Root, plan: &CleanPlan) -> io::Result<Clean> {
     // an install renames into nvrtc/ under its own lock, which a process that did not
     // locate the cache could hold
     let mut _nvrtc = None;
-    if plan.areas.contains(&Area::Nvrtc) && !plan.legacy_only {
+    if plan.areas.contains(&Area::Nvrtc) && hold.is_some() {
         match nvrtc_lock(dir)? {
             Some(Maintenance::Busy) => {
                 plan.areas.retain(|a| *a != Area::Nvrtc);
@@ -751,23 +813,31 @@ pub fn clean(root: &Root, plan: &CleanPlan) -> io::Result<Clean> {
             held => _nvrtc = held,
         }
     }
-    let removing = |e: &Entry| plan.selects(e) && (legacy || e.layout == Layout::Current);
+    // an entry of the layout or `nvrtc/` was scanned only under the hold
+    let removing = |e: &Entry| {
+        plan.selects(e)
+            && match e.layout {
+                Layout::Legacy => legacy,
+                Layout::Current => hold.is_some(),
+            }
+    };
     for e in entries.iter().filter(|e| removing(e)) {
         remove(e, &mut out.removed, &mut out.failed);
     }
     // the area directories go too once nothing else is left in them (never removing a symlink)
+    let nvrtc = hold.is_some() && plan.areas.contains(&Area::Nvrtc);
     let mut parents: Vec<(&Path, Level)> = Vec::new();
-    if let Some(layout) = layout.as_deref().filter(|_| !plan.legacy_only) {
-        parents.push((layout, Level::Layout));
+    if let Some(hold) = &hold {
+        parents.push((hold.layout(), Level::Layout));
     }
-    if legacy || plan.areas.contains(&Area::Nvrtc) {
+    if legacy || nvrtc {
         parents.push((dir, Level::Base));
     }
     for (parent, level) in parents {
         for top in plan.areas.iter().flat_map(|a| a.dirs()) {
             let ours = match level {
                 Level::Layout => top != cache::NVRTC,
-                Level::Base => (top == cache::NVRTC && !plan.legacy_only) || legacy,
+                Level::Base => (top == cache::NVRTC && nvrtc) || (top != cache::NVRTC && legacy),
             };
             let top_path = parent.join(top);
             if ours && std::fs::symlink_metadata(&top_path).is_ok_and(|m| m.is_dir()) {
@@ -910,20 +980,23 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         remaining_bytes: 0,
         failed: Vec::new(),
     };
-    let layout = match root {
-        Root::Dir(dir) => layout_dir(dir),
-        Root::Missing(_) => None,
-    };
-    let _held = match &layout {
-        Some(layout) if !dry_run => match cache::maintenance(layout)? {
-            Maintenance::Held(f) => Some(f),
-            Maintenance::Busy => {
+    // a prune deletes from the layout only under its exclusive hold; a dry run deletes nothing
+    let (hold, layout) = match root {
+        Root::Dir(dir) if dry_run => (None, layout_dir(dir)),
+        Root::Dir(dir) => match cache::layout_maintenance(dir)? {
+            LayoutMaintenance::Held(hold) => {
+                let layout = hold.layout().to_path_buf();
+                (Some(hold), Some(layout))
+            }
+            LayoutMaintenance::Busy => {
                 out.refused = Some(BUSY.to_string());
                 return Ok(out);
             }
+            LayoutMaintenance::NoLayout => (None, None),
         },
-        _ => None,
+        Root::Missing(_) => (None, None),
     };
+    let _hold = hold;
     let entries = match &layout {
         Some(layout) => cache::evict::managed_entries(layout, &ActiveVersions::current()),
         None => Vec::new(),
@@ -1012,8 +1085,49 @@ pub fn print_prune(p: &Prune) {
 
 #[cfg(test)]
 mod tests {
-    use super::{CleanSelection, human_bytes, parse_bytes, parse_days, utc};
+    use super::{CleanSelection, Root, clean_with, human_bytes, parse_bytes, parse_days, utc};
     use crate::cache::Area;
+
+    /// Regression for PR #149 r7 P0 (`clean-race`): a `cache clean` that started before the
+    /// layout existed never reads or deletes what a check then created there and holds
+    /// `cache.lock` shared over, while one that starts after refuses as the cache is in use
+    #[test]
+    fn a_clean_that_found_no_layout_never_deletes_one_made_after() {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().to_path_buf();
+        let key = "a".repeat(20);
+        let model = base.join("v1/models").join(&key);
+        let held = std::cell::RefCell::new(None);
+        let plan = CleanSelection::default().plan();
+        let out = clean_with(&Root::Dir(base.clone()), &plan, || {
+            // what a check starting now does: create the layout, hold its lock shared, and
+            // publish a stamped model
+            std::fs::create_dir_all(&model).unwrap();
+            let lock = std::fs::File::create(base.join("v1/cache.lock")).unwrap();
+            lock.lock_shared().unwrap();
+            std::fs::write(
+                model.join(crate::cache::MODEL_MARKER),
+                crate::cache::model_marker_text(&key),
+            )
+            .unwrap();
+            std::fs::write(model.join("model.rs"), "// a live model\n").unwrap();
+            *held.borrow_mut() = Some(lock);
+        })
+        .unwrap();
+        assert_eq!(out.removed_count, 0, "{out:?}");
+        assert!(out.failed.is_empty(), "{out:?}");
+        assert!(model.join("model.rs").is_file());
+
+        let after = clean_with(&Root::Dir(base.clone()), &plan, || {}).unwrap();
+        assert_eq!(after.removed_count, 0, "{after:?}");
+        assert!(after.refused.is_some(), "{after:?}");
+        assert!(model.join("model.rs").is_file());
+
+        drop(held);
+        let free = clean_with(&Root::Dir(base), &plan, || {}).unwrap();
+        assert_eq!(free.removed_count, 1, "{free:?}");
+        assert!(!model.exists());
+    }
 
     #[test]
     fn times_print_as_utc() {

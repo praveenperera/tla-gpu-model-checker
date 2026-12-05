@@ -399,6 +399,7 @@ fn writable(root: &Root) -> Result<(), String> {
                             | warpspec_cachefile::ExistingLock::Opened(_),
                         ) => {}
                     }
+                    layout_entries_usable(&layout)?;
                     layout
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => d.clone(),
@@ -429,6 +430,41 @@ fn writable(root: &Root) -> Result<(), String> {
         .open(&probe)
         .map_err(|e| format!("create a file in {}: {e}", probe_dir.display()))?;
     let _ = std::fs::remove_file(&probe);
+    Ok(())
+}
+
+/// Fails as a check would on the layout `layout`: a check creates its area directories, and
+/// the locks it takes, without following a symlink, so one that stands as a symlink, a file or
+/// anything but a real directory (an area) or a regular file (a lock) stops it
+fn layout_entries_usable(layout: &Path) -> Result<(), String> {
+    use crate::cache::{self, FileKind};
+    let runtime_lock = cache::runtime_lock_name(crate::runtime::hash());
+    let areas = cache::Area::ALL
+        .iter()
+        .flat_map(|a| a.dirs())
+        .filter(|top| *top != cache::NVRTC && *top != cache::LEGACY_TARGET)
+        .map(|top| (top, FileKind::Dir));
+    let locks = [cache::BUILD_LOCK, runtime_lock.as_str()]
+        .into_iter()
+        .map(|name| (name, FileKind::File));
+    for (name, want) in areas.chain(locks) {
+        let path = layout.join(name);
+        let kind = match std::fs::symlink_metadata(&path) {
+            Ok(m) => FileKind::of(m.file_type()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(e) => return Err(format!("read {}: {e}", path.display())),
+        };
+        if kind != want {
+            let what = match want {
+                FileKind::Dir => "a real directory",
+                _ => "a regular file",
+            };
+            return Err(format!(
+                "{} is not {what}, so a check cannot use it; remove it",
+                path.display()
+            ));
+        }
+    }
     Ok(())
 }
 

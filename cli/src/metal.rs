@@ -1036,7 +1036,9 @@ pub fn stage(
     if !backend.is_metal() {
         return Ok(Stage::Then(backend));
     }
-    // the archive's model directory is used like a CPU model's, so this session's trim keeps it
+    // the archive's model directory is used like a CPU model's, so this session's trim keeps it,
+    // and is stamped as warpspec's before an archive goes in; one that cannot be is not used
+    let pipelines = pipelines.filter(|dir| crate::cache::stamp_model_dir(dir).is_ok());
     if let Some(dir) = &pipelines {
         cache.protect(&dir.path());
     }

@@ -610,8 +610,10 @@ impl Cache {
         Ok(path)
     }
 
-    /// A fresh directory under `tmp/` for one invocation's scratch files, removed when the
-    /// returned guard drops
+    /// A fresh directory under `tmp/` for one invocation's scratch files, stamped with
+    /// [`SCRATCH_MARKER`] so `cache clean` can tell it from a directory a user made there, and
+    /// removed when the returned guard drops. Something that renames scratch work into place
+    /// renames a subdirectory of it, never the stamped directory itself
     pub fn scratch(&self, tag: &str) -> Result<Scratch> {
         static SEQ: AtomicU64 = AtomicU64::new(0);
         let nanos = SystemTime::now()
@@ -627,7 +629,14 @@ impl Cache {
         let dir = self.root.join(&rel);
         warpspec_cachefile::ensure_real_dir_under(&self.root, &rel)
             .wrap_err_with(|| format!("create {}", dir.display()))?;
-        Ok(Scratch(dir))
+        let scratch = Scratch(dir);
+        warpspec_cachefile::write_atomic_under(
+            &self.root,
+            &rel.join(SCRATCH_MARKER),
+            scratch_marker_text(&name).as_bytes(),
+        )
+        .wrap_err_with(|| format!("stamp {}", scratch.path().display()))?;
+        Ok(scratch)
     }
 
     /// Holds the lock for runtime `hash` until dropped, serializing writes and stale-tree
@@ -694,6 +703,46 @@ pub const TARGET_MARKER: &str = ".warpspec-target";
 /// and `key` (`<hash>` or `<arch>`)
 pub fn target_marker_text(kind: &str, key: &str) -> String {
     format!("warpspec-{kind}-target\n{key}\n")
+}
+
+/// Ownership stamp warpspec writes inside `v1/models/<key>/` before anything else goes there, so
+/// a directory a user made under `models/`, whatever it holds, is never counted or deleted
+pub const MODEL_MARKER: &str = ".warpspec-model";
+
+/// Exact contents of [`MODEL_MARKER`] in `models/<key>/`
+pub fn model_marker_text(key: &str) -> String {
+    format!("warpspec-model\n{key}\n")
+}
+
+/// Ownership stamp [`Cache::scratch`] writes inside each `v1/tmp/<name>/` it makes
+pub const SCRATCH_MARKER: &str = ".warpspec-scratch";
+
+/// Exact contents of [`SCRATCH_MARKER`] in `tmp/<name>/`
+pub fn scratch_marker_text(name: &str) -> String {
+    format!("warpspec-scratch\n{name}\n")
+}
+
+/// Stamps the model directory `dir` (`models/<key>/`, anchored under the layout) as
+/// warpspec's, creating it, before a model, runner, lowering or archive is written into it.
+/// The stamp names the key, so a directory copied under another name is not warpspec's
+pub fn stamp_model_dir(dir: &CacheDir) -> std::io::Result<()> {
+    let key = dir
+        .rel()
+        .file_name()
+        .and_then(|k| k.to_str())
+        .filter(|k| is_model_key(k))
+        .ok_or_else(|| {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                format!("{} is not a model directory", dir.path().display()),
+            )
+        })?;
+    dir.ensure_dir()?;
+    let text = model_marker_text(key);
+    if has_marker(&dir.path(), MODEL_MARKER, &text) {
+        return Ok(());
+    }
+    dir.write_atomic(MODEL_MARKER, text.as_bytes())
 }
 
 pub const MODELS: &str = "models";
@@ -916,30 +965,41 @@ impl Retention {
     }
 }
 
+/// Who wrote the area directory an entry sits in, which decides what proves warpspec wrote it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Provenance {
+    /// The layout `v1/`, which only this release's code writes: every directory entry carries
+    /// warpspec's ownership stamp ([`MODEL_MARKER`], [`SCRATCH_MARKER`], [`TARGET_MARKER`] or
+    /// `.complete`) and every file entry holds content in the format warpspec writes there
+    Layout,
+    /// Directly under the cache directory, where releases before the layout wrote without
+    /// stamps; only `cache clean` removes these, when asked
+    Legacy,
+}
+
 /// The area of `name`, a child of the top-level directory `top` at `path` inside the layout
-/// (`v1/`): `top`'s own only when its name, file kind, warpspec ownership marker and directory
-/// contents (where it is a tree) are provably ones warpspec writes there, `Locks` for a lock,
-/// and `Other` for anything else (including symlinks, special files, or a directory holding any
-/// foreign file, symlink or `.tla` module), so `clean`, `prune` and auto-eviction never delete
-/// anything warpspec did not write
+/// (`v1/`): `top`'s own only when its name, file kind, warpspec ownership stamp and contents
+/// are provably ones warpspec writes there, `Locks` for a lock, and `Other` for anything else
+/// (including symlinks, special files, an unstamped directory, a file whose content is not in
+/// warpspec's format, or a directory holding any foreign file, symlink or `.tla` module), so
+/// `clean`, `prune` and auto-eviction never count or delete anything warpspec did not write
 pub fn child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
-    child_area_with(top, name, kind, path, true)
+    child_area_of(Provenance::Layout, top, name, kind, path)
 }
 
 /// Like [`child_area`], for legacy entries written directly under the cache directory by releases
-/// before the `v1/` layout (which did not write [`TARGET_MARKER`] in `targets/` or
-/// `target-oxide/`). Legacy entries are never auto-evicted or pruned; only `cache clean` removes
-/// them
+/// before the `v1/` layout, which wrote no ownership stamps. Legacy entries are never
+/// auto-evicted or pruned; only `cache clean` removes them
 pub fn legacy_child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
-    child_area_with(top, name, kind, path, false)
+    child_area_of(Provenance::Legacy, top, name, kind, path)
 }
 
-fn child_area_with(
+fn child_area_of(
+    provenance: Provenance,
     top: &str,
     name: &str,
     kind: FileKind,
     path: &Path,
-    require_target_marker: bool,
 ) -> Area {
     if kind == FileKind::Special {
         return Area::Other;
@@ -949,35 +1009,40 @@ fn child_area_with(
     };
     let is_dir = kind == FileKind::Dir;
     let is_file = kind == FileKind::File;
+    let stamped = provenance == Provenance::Layout;
+    // a file entry of the layout must hold what warpspec writes there; legacy files are known
+    // by name alone, as releases before the layout may have written other formats
+    let content = |check: fn(&Path, bool) -> bool| {
+        let (_, partial) = split_partial(name);
+        !stamped || check(path, partial || is_kernel_tmp(name))
+    };
     let ours = match top {
-        MODELS => is_dir && is_model_key(name) && is_model_dir(path),
-        INPUTS => is_file && is_inputs_file(name),
+        MODELS => is_dir && is_model_key(name) && is_model_dir(path, stamped.then_some(name)),
+        INPUTS => is_file && is_inputs_file(name) && content(is_inputs_content),
         DIGESTS => {
             let (base, _) = split_partial(name);
-            is_file && is_hex(base, 32)
+            is_file && is_hex(base, 32) && content(is_digest_content)
         }
         CODE if is_file && name == code_cache::LOCK => return Area::Locks,
-        CODE => is_file && code_cache::is_cache_file(name),
+        CODE => is_file && code_cache::is_cache_file(name) && content(is_code_content),
         TARGETS => {
-            is_dir
-                && is_hex(name, 16)
-                && is_cargo_host_target(path, require_target_marker.then_some(name))
+            is_dir && is_hex(name, 16) && is_cargo_host_target(path, stamped.then_some(name))
         }
         RUNTIME => is_dir && is_hex(name, 16) && is_runtime_tree(name, path),
         BUNDLED => is_dir && is_hex(name, 16) && is_bundled_tree(name, path),
         OXIDE_TARGETS => {
             is_dir
                 && name.strip_prefix("sm_").is_some_and(is_digits)
-                && is_oxide_target(path, require_target_marker.then_some(name))
+                && is_oxide_target(path, stamped.then_some(name))
         }
         // legacy `target/` is classified atomically as one tree by `is_legacy_target`, never
         // child-by-child, so its marker cannot be separated from its build artifacts
         LEGACY_TARGET => false,
-        PTX | CUDA => is_file && is_kernel_file(name),
+        PTX | CUDA => is_file && is_kernel_file(name) && content(is_kernel_content),
         NVRTC if is_file && name == NVRTC_INSTALL_LOCK => return Area::Locks,
-        NVRTC => is_dir && is_nvrtc_dir(name) && is_nvrtc_tree(path),
-        TMP => is_dir && is_scratch_dir(name) && is_scratch_tree(path),
-        SPILL => is_dir && is_spill_dir(name) && holds_no_module(path),
+        NVRTC => is_dir && is_nvrtc_entry(name, path),
+        TMP => is_dir && is_scratch_dir(name) && is_scratch_tree(path, stamped.then_some(name)),
+        SPILL => is_dir && is_spill_dir(name) && is_spill_tree(path),
         _ => false,
     };
     if ours { area } else { Area::Other }
@@ -1028,7 +1093,13 @@ pub fn is_legacy_target(root: &Path, target_dir: &Path) -> bool {
 /// Reads [`TARGET_MARKER`] directly under `dir` (never following a symlink) and checks that it
 /// equals [`target_marker_text(kind, key)`]
 fn has_target_marker(dir: &Path, kind: &str, key: &str) -> bool {
-    let Ok(mut file) = warpspec_cachefile::open_regular_under(dir, Path::new(TARGET_MARKER)) else {
+    has_marker(dir, TARGET_MARKER, &target_marker_text(kind, key))
+}
+
+/// Reads the ownership stamp `file` directly under `dir` (never following a symlink) and checks
+/// that it is exactly `text`
+fn has_marker(dir: &Path, file: &str, text: &str) -> bool {
+    let Ok(mut file) = warpspec_cachefile::open_regular_under(dir, Path::new(file)) else {
         return false;
     };
     let Ok(meta) = file.metadata() else {
@@ -1037,8 +1108,8 @@ fn has_target_marker(dir: &Path, kind: &str, key: &str) -> bool {
     if meta.len() > 128 {
         return false;
     }
-    let mut text = String::new();
-    file.read_to_string(&mut text).is_ok() && text == target_marker_text(kind, key)
+    let mut read = String::new();
+    file.read_to_string(&mut read).is_ok() && read == text
 }
 
 /// Whether `target_dir` is provably a cargo target directory for warpspec's `tla-gpu-host`
@@ -1437,16 +1508,6 @@ fn is_crate_artifact(name: &str) -> bool {
             ))
 }
 
-/// Whether the tree at `dir` holds only real directories and regular files, none a TLA+ module
-fn holds_no_module(dir: &Path) -> bool {
-    each_child(dir, |kind, name, path| match kind {
-        FileKind::Dir => holds_no_module(path),
-        _ => !name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tla")),
-    })
-}
-
 /// Whether `dir` is a real directory with nothing in it
 fn is_empty_dir(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
@@ -1542,10 +1603,18 @@ fn is_bundled_tree(hash: &str, dir: &Path) -> bool {
 }
 
 /// Whether `dir` is provably a `models/<key>/` directory warpspec wrote, with no foreign files,
-/// symlinks, special files or `.tla` modules at any depth
-fn is_model_dir(dir: &Path) -> bool {
-    let mut has_any = false;
+/// symlinks, special files or `.tla` modules at any depth. With `stamp` (every layout model,
+/// `Some(key)`), it must carry warpspec's [`MODEL_MARKER`] for `key`, which proves it whatever
+/// files it holds yet; a legacy one must hold at least one model file
+fn is_model_dir(dir: &Path, stamp: Option<&str>) -> bool {
+    if let Some(key) = stamp
+        && !has_marker(dir, MODEL_MARKER, &model_marker_text(key))
+    {
+        return false;
+    }
+    let mut has_any = stamp.is_some();
     let owned = each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, MODEL_MARKER) => stamp.is_some(),
         (
             FileKind::File,
             "model.rs" | "source.txt" | "models.rs" | "runner" | "runner.exe" | "runner.pdb",
@@ -1672,8 +1741,15 @@ fn is_inputs_file(name: &str) -> bool {
 }
 
 /// Whether `dir` is a `tmp/<scratch>` tree with no symlinks, special files or foreign `.tla`
-/// modules (bundled modules staged under `gen/modules/` are allowed)
-fn is_scratch_tree(dir: &Path) -> bool {
+/// modules (bundled modules staged under `gen/modules/` are allowed). With `stamp` (every layout
+/// scratch directory, `Some(name)`), it must carry the [`SCRATCH_MARKER`] [`Cache::scratch`]
+/// wrote for `name`
+fn is_scratch_tree(dir: &Path, stamp: Option<&str>) -> bool {
+    if let Some(name) = stamp
+        && !has_marker(dir, SCRATCH_MARKER, &scratch_marker_text(name))
+    {
+        return false;
+    }
     scratch_tree_ok(dir, None, None)
 }
 
@@ -1693,14 +1769,59 @@ fn scratch_tree_ok(dir: &Path, parent_name: Option<&str>, grandparent_name: Opti
     })
 }
 
-/// Whether `dir` is an `nvrtc/<install>` tree with no `.tla` modules, no special files, and no
-/// symlinks pointing outside `dir` (NVIDIA's Linux archives contain internal relative SONAME
-/// symlinks such as `libnvrtc.so -> libnvrtc.so.12`)
-pub(crate) fn is_nvrtc_tree(dir: &Path) -> bool {
-    nvrtc_tree_ok(dir, 0)
+/// Whether `dir` is a spill directory a search left: every spill tier unlinks each file it
+/// creates at once, so one holds nothing but files a killed search created and had not yet
+/// unlinked, named `<n>.bin` (the model and Metal tiers) or `live-<n>.bin` (liveness)
+fn is_spill_tree(dir: &Path) -> bool {
+    each_child(dir, |kind, name, _| {
+        kind == FileKind::File
+            && name
+                .strip_suffix(".bin")
+                .map(|n| n.strip_prefix("live-").unwrap_or(n))
+                .is_some_and(is_digits)
+    })
 }
 
-fn nvrtc_tree_ok(dir: &Path, depth: usize) -> bool {
+/// Whether `dir`, named `name` under `nvrtc/`, is exactly what an install leaves there: an
+/// install or the copy one set aside ([`is_nvrtc_tree`]), or an install's staging directory
+/// holding the downloaded archive and the members it unpacked
+fn is_nvrtc_entry(name: &str, dir: &Path) -> bool {
+    if !is_nvrtc_dir(name) {
+        return false;
+    }
+    let staging = name.starts_with('.') && !name.ends_with(".replaced");
+    if !staging {
+        return is_nvrtc_tree(dir);
+    }
+    each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, "nvrtc.tar.xz" | "nvrtc.zip") => true,
+        (FileKind::Dir, "unpacked") => each_child(path, |kind, _, path| {
+            kind == FileKind::Dir && nvrtc_install_ok(path)
+        }),
+        _ => false,
+    })
+}
+
+/// Whether `dir` is an `nvrtc/<install>` tree holding only what an install unpacks: NVIDIA's
+/// `LICENSE` and the NVRTC libraries under `lib/`, `bin/` or `bin/x64/`, with the relative
+/// SONAME symlinks NVIDIA's Linux archives carry (`libnvrtc.so -> libnvrtc.so.12`) pointing at
+/// a sibling library, and nothing else: no foreign file, directory, `.tla` module or other link
+pub(crate) fn is_nvrtc_tree(dir: &Path) -> bool {
+    nvrtc_install_ok(dir)
+}
+
+fn nvrtc_install_ok(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, "LICENSE") => true,
+        (FileKind::Dir, "lib") => nvrtc_lib_dir_ok(path, false),
+        (FileKind::Dir, "bin") => nvrtc_lib_dir_ok(path, true),
+        _ => false,
+    })
+}
+
+/// A library directory of an NVRTC install: NVRTC libraries, links from one to a sibling
+/// library, and, in `bin/` (`x64_parent`), the `x64/` directory CUDA 13's Windows archives use
+fn nvrtc_lib_dir_ok(dir: &Path, x64_parent: bool) -> bool {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return false;
     };
@@ -1715,59 +1836,124 @@ fn nvrtc_tree_ok(dir: &Path, depth: usize) -> bool {
         let Some(name) = name.to_str() else {
             return false;
         };
-        if ft.is_symlink() {
-            let Ok(target) = std::fs::read_link(item.path()) else {
-                return false;
-            };
-            if !relative_symlink_stays_within(&target, depth) {
-                return false;
-            }
-            continue;
-        }
-        if ft.is_dir() {
-            if !nvrtc_tree_ok(&item.path(), depth + 1) {
-                return false;
-            }
-            continue;
-        }
-        if !ft.is_file() {
-            return false;
-        }
-        if name
-            .rsplit_once('.')
-            .is_some_and(|(_, ext)| ext.eq_ignore_ascii_case("tla"))
-        {
+        let ok = if ft.is_symlink() {
+            crate::nvrtc_install::is_library_name(name)
+                && std::fs::read_link(item.path()).is_ok_and(|target| {
+                    target.to_str().is_some_and(|t| {
+                        !t.contains(['/', '\\']) && crate::nvrtc_install::is_library_name(t)
+                    })
+                })
+        } else if ft.is_dir() {
+            x64_parent && name == "x64" && nvrtc_lib_dir_ok(&item.path(), false)
+        } else {
+            ft.is_file() && crate::nvrtc_install::is_library_name(name)
+        };
+        if !ok {
             return false;
         }
     }
     true
 }
 
-fn relative_symlink_stays_within(target: &Path, depth: usize) -> bool {
-    if target.is_absolute() {
+/// The first `limit` bytes of the regular file `path`, opened without following a symlink, or
+/// None when it is not one or cannot be read
+fn read_head(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
+        return None;
+    };
+    let file = warpspec_cachefile::open_regular_under(dir, Path::new(name)).ok()?;
+    let mut out = Vec::new();
+    file.take(limit).read_to_end(&mut out).ok()?;
+    Some(out)
+}
+
+/// The whole regular file `path` when it is at most `limit` bytes
+fn read_small(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let bytes = read_head(path, limit + 1)?;
+    (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// Whether a file a writer may have stopped in the middle of, `partial`, starts as `full` does:
+/// empty, or `head`'s first bytes, where a finished file must start with all of `head`
+fn starts_as(bytes: &[u8], head: &[u8], partial: bool) -> bool {
+    if partial {
+        let n = bytes.len().min(head.len());
+        bytes[..n] == head[..n]
+    } else {
+        bytes.starts_with(head)
+    }
+}
+
+/// `inputs/<key>.json`: the JSON object `Cache::record` writes
+fn is_inputs_content(path: &Path, partial: bool) -> bool {
+    if partial {
+        return read_head(path, 1).is_some_and(|b| starts_as(&b, b"{", true));
+    }
+    read_small(path, 64 << 20).is_some_and(|b| {
+        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).is_ok()
+    })
+}
+
+/// `digests/<id[..32]>`: `<id>\n<digest>`, both 64 hex digits, as `publish_exe_digest` writes
+fn is_digest_content(path: &Path, partial: bool) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
         return false;
-    }
-    let mut level = depth as isize;
-    for comp in target.components() {
-        match comp {
-            Component::CurDir => {}
-            Component::ParentDir => {
-                level -= 1;
-                if level < 0 {
-                    return false;
-                }
-            }
-            Component::Normal(_) => level += 1,
-            Component::Prefix(_) | Component::RootDir => return false,
+    };
+    let (base, _) = split_partial(name);
+    let Some(bytes) = read_small(path, 129) else {
+        return false;
+    };
+    let Ok(text) = std::str::from_utf8(&bytes) else {
+        return false;
+    };
+    match text.split_once('\n') {
+        Some((id, digest)) => {
+            is_hex(id, 64)
+                && id.starts_with(base)
+                && (is_hex(digest, 64)
+                    || (partial && digest.len() < 64 && is_hex(digest, digest.len())))
         }
+        None => partial && text.len() <= 64 && is_hex(text, text.len()),
     }
-    true
 }
 
+/// `code/*.wscode`: starts with the `.wscode` magic
+fn is_code_content(path: &Path, partial: bool) -> bool {
+    let magic = warpspec_cranelift::wscode::MAGIC;
+    read_head(path, magic.len() as u64).is_some_and(|b| starts_as(&b, magic, partial))
+}
+
+/// `ptx/<key>.ptx` and `cuda/<key>.{ptx,cubin}`: PTX text with its `.version` directive near the
+/// top, or a cubin's ELF header
+fn is_kernel_content(path: &Path, partial: bool) -> bool {
+    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+        return false;
+    };
+    let (base, _) = split_partial(name);
+    let Some(head) = read_head(path, 8192) else {
+        return false;
+    };
+    if base.contains(".cubin") {
+        return starts_as(&head, b"\x7fELF", partial);
+    }
+    if partial {
+        return head.is_empty() || head.starts_with(b"/") || head.starts_with(b".");
+    }
+    std::str::from_utf8(&head)
+        .ok()
+        .or_else(|| {
+            // a head cut inside a multibyte character still reads up to it
+            let valid = std::str::from_utf8(&head).err()?.valid_up_to();
+            std::str::from_utf8(&head[..valid]).ok()
+        })
+        .is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with(".version")))
+}
+
+/// `warpspec-spill-<pid>-<nanos>`, or `warpspec-spill-<pid>-<nanos>-<seq>` as the liveness tier
+/// names its own
 fn is_spill_dir(name: &str) -> bool {
     name.strip_prefix("warpspec-spill-")
-        .and_then(|r| r.split_once('-'))
-        .is_some_and(|(pid, nanos)| is_digits(pid) && is_digits(nanos))
+        .is_some_and(|r| matches!(r.split('-').count(), 2 | 3) && r.split('-').all(is_digits))
 }
 
 fn is_target_triple(name: &str) -> bool {
@@ -1924,22 +2110,71 @@ fn try_acquire_legacy_locks(base: &Path) -> std::io::Result<Option<Vec<File>>> {
     Ok(Some(held))
 }
 
-/// Who may delete from the cache now
+/// Proof that this process holds the layout's `cache.lock` exclusively, so no process is using
+/// anything in the layout or `nvrtc/` beside it until this is dropped. Only [`layout_maintenance`]
+/// makes one, and `cache clean` and `cache prune` read or delete under `v1/` only through it
+#[derive(Debug)]
+pub struct LayoutHold {
+    layout: PathBuf,
+    _lock: File,
+}
+
+impl LayoutHold {
+    /// The layout this hold covers, `<cache>/v1`
+    pub fn layout(&self) -> &Path {
+        &self.layout
+    }
+}
+
+/// Who may delete from the layout now
+#[derive(Debug)]
+pub enum LayoutMaintenance {
+    /// No process is using the layout, and none can open it until the hold is dropped
+    Held(LayoutHold),
+    /// A process holds the layout's `cache.lock`, so nothing in it may be deleted
+    Busy,
+    /// No layout stands under the cache directory as a real directory: absent, or a symlink
+    /// or file in its place. Nothing under `v1/` may be read for deletion, as a process could
+    /// create the layout and start using it at any moment
+    NoLayout,
+}
+
+/// Takes the layout's `cache.lock` exclusively without waiting, for deleting from the layout
+/// under the cache directory `base`. The layout and every component to its lock are traversed
+/// without following symlinks, and the layout is never created: when there is none, the caller
+/// deletes nothing in it
+pub fn layout_maintenance(base: &Path) -> std::io::Result<LayoutMaintenance> {
+    let layout = Path::new(LAYOUT_DIR);
+    match warpspec_cachefile::verify_real_dir_under(base, layout) {
+        Ok(()) => {}
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LayoutMaintenance::NoLayout);
+        }
+        // a symlink or file standing in for the layout is foreign, and holds no layout
+        Err(_) => return Ok(LayoutMaintenance::NoLayout),
+    }
+    match try_exclusive(base, &layout.join(IN_USE_LOCK))? {
+        Some(lock) => Ok(LayoutMaintenance::Held(LayoutHold {
+            layout: base.join(LAYOUT_DIR),
+            _lock: lock,
+        })),
+        None => Ok(LayoutMaintenance::Busy),
+    }
+}
+
+/// Creates the layout under the cache directory `base` as a check would, so `cache clean` can
+/// take its lock before removing `nvrtc/`, which the layout's lock covers
+pub fn create_layout(base: &Path) -> std::io::Result<()> {
+    warpspec_cachefile::ensure_real_dir_under(base, Path::new(LAYOUT_DIR))
+}
+
+/// Who may delete what releases before the layout wrote now
 pub enum Maintenance {
     /// No process that takes these locks is using what they cover, and none can start until
     /// this is dropped
     Held(Vec<File>),
     /// A process holds one of the locks, so nothing they cover may be deleted
     Busy,
-}
-
-/// Takes the layout's `cache.lock` at `layout` exclusively without waiting, for deleting from
-/// the layout, which exists as a real directory
-pub fn maintenance(layout: &Path) -> std::io::Result<Maintenance> {
-    match try_exclusive(layout, Path::new(IN_USE_LOCK))? {
-        Some(file) => Ok(Maintenance::Held(vec![file])),
-        None => Ok(Maintenance::Busy),
-    }
 }
 
 /// Takes, without waiting, every lock a process before the layout could hold on the cache

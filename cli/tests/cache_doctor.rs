@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-use harness::{generator, json, stdout};
+use harness::{generator, json, plant_cache_file, stdout};
 use serde_json::Value;
 
 const DAY: u64 = 86_400;
@@ -73,11 +73,11 @@ fn file(dir: &Path, rel: &str, bytes: usize, days_ago: u64) -> PathBuf {
     file_at(&place(dir, rel), bytes, days_ago)
 }
 
-/// A file of `bytes` bytes at `path`, last modified `days_ago` days before now
+/// A file of `bytes` bytes at `path`, in the format and stamped directory a check leaves in the
+/// layout ([`plant_cache_file`]), last modified `days_ago` days before now
 fn file_at(path: &Path, bytes: usize, days_ago: u64) -> PathBuf {
     let path = path.to_path_buf();
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, vec![b'x'; bytes]).unwrap();
+    plant_cache_file(&path, bytes);
     let when = SystemTime::now() - Duration::from_secs(days_ago * DAY);
     File::options()
         .write(true)
@@ -122,7 +122,24 @@ fn populated() -> tempfile::TempDir {
     t
 }
 
-const POPULATED_BYTES: u64 = 1000 + 24 + 2000 + 4000 + 500 + 100 + 8000 + 300 + 7000 + 10 + 5;
+/// The `.warpspec-model` stamp of one model directory (`warpspec-model\n<key>\n`)
+const MODEL_STAMP: u64 = 36;
+/// The `.warpspec-scratch` stamp of `tmp/gen-123-456-0/`
+const SCRATCH_STAMP: u64 = 31;
+
+const POPULATED_BYTES: u64 = 1000
+    + 24
+    + 2000
+    + 4000
+    + 500
+    + 3 * MODEL_STAMP
+    + 100
+    + 8000
+    + 300
+    + 7000
+    + 10
+    + SCRATCH_STAMP
+    + 5;
 
 fn area<'a>(status: &'a Value, name: &str) -> &'a Value {
     status["areas"]
@@ -167,20 +184,27 @@ fn status_reports_a_populated_cache_by_area() {
     let v = json(&o);
     assert_eq!(v["cache_dir"], t.path().to_str().unwrap());
     assert_eq!(v["total_bytes"], POPULATED_BYTES);
-    assert_eq!(v["managed_bytes"], POPULATED_BYTES - 7000 - 10 - 5);
-    assert_eq!(v["non_evicted_bytes"], 7000 + 10 + 5);
+    assert_eq!(
+        v["managed_bytes"],
+        POPULATED_BYTES - 7000 - 10 - SCRATCH_STAMP - 5
+    );
+    assert_eq!(v["non_evicted_bytes"], 7000 + 10 + SCRATCH_STAMP + 5);
     assert_eq!(v["nvrtc_bytes"], 7000);
     assert_eq!(v["max_bytes"], 128u64 << 20);
     assert_eq!(v["cap"]["mode"], "bounded");
     assert_eq!(v["cap"]["bytes"], 128u64 << 20);
-    assert_eq!(v["total_files"], 15);
+    // the files planted and the four stamps
+    assert_eq!(v["total_files"], 19);
     assert_eq!(v["models"], 3);
     // three models and a record, a target, a kernel, an NVRTC, a scratch dir, two locks and
     // the stray file
     assert_eq!(v["entries"], 11);
     let models = area(&v, "models");
     assert_eq!(models["managed"], true);
-    assert_eq!(models["bytes"], 1000 + 24 + 2000 + 4000 + 500 + 100);
+    assert_eq!(
+        models["bytes"],
+        1000 + 24 + 2000 + 4000 + 500 + 3 * MODEL_STAMP + 100
+    );
     assert_eq!(models["entries"], 4);
     assert_eq!(models["dirs"], serde_json::json!(["inputs", "models"]));
     assert_eq!(area(&v, "build")["bytes"], 8000);
@@ -237,9 +261,10 @@ fn removed_names(v: &Value) -> Vec<String> {
 fn prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries() {
     let t = populated();
     let models = place(t.path(), "models");
-    // managed prunable entries total 15924 bytes: stale target (8000), OLD (1024, 30d),
-    // INPUT (100, 30d), MID (2000, 10d), ptx (300, 5d), NEW (4500, 1d). Under 5000, the stale
-    // target goes first, then the oldest entries until ptx (300) + NEW (4500) = 4800 remain
+    // managed prunable entries total 16032 bytes: stale target (8000), OLD (1024 + 36 stamp,
+    // 30d), INPUT (100, 30d), MID (2000 + 36, 10d), ptx (300, 5d), NEW (4500 + 36, 1d). Under
+    // 5000, the stale target goes first, then the oldest entries until ptx (300) + NEW (4536)
+    // = 4836 remain
     let o = cache(
         &[
             "cache",
@@ -260,9 +285,9 @@ fn prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries() {
     assert!(removed.contains(&OLD.to_string()));
     assert!(removed.contains(&MID.to_string()));
     assert!(removed.iter().any(|n| n.ends_with(".json")));
-    assert_eq!(v["freed_bytes"], 8000 + 1024 + 100 + 2000);
+    assert_eq!(v["freed_bytes"], 8000 + 1024 + 100 + 2000 + 2 * MODEL_STAMP);
     assert_eq!(v["remaining_count"], 2);
-    assert_eq!(v["remaining_bytes"], 4800);
+    assert_eq!(v["remaining_bytes"], 4800 + MODEL_STAMP);
     assert!(models.join(OLD).exists() && models.join(MID).exists());
     assert!(place(t.path(), TARGET).exists() && place(t.path(), INPUT).exists());
 
@@ -301,7 +326,7 @@ fn prune_by_age_evicts_managed_entries_unused_that_long() {
     assert!(removed.contains(&MID.to_string()));
     assert!(removed.iter().any(|n| n.ends_with(".json")));
     assert_eq!(v["removed_count"], 3);
-    assert_eq!(v["freed_bytes"], 3024 + 100);
+    assert_eq!(v["freed_bytes"], 3024 + 2 * MODEL_STAMP + 100);
     let models = place(t.path(), "models");
     assert!(!models.join(OLD).exists() && !models.join(MID).exists());
     assert!(!place(t.path(), INPUT).exists());
@@ -1025,4 +1050,98 @@ fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
             assert_eq!(v["cache"]["writable"], false, "{name}: {v}");
         }
     }
+}
+
+/// Regression for PR #149 r7 P1 (`doctor-symlinked-area`): an area directory of the layout that
+/// is a symlink, or a file, or a lock a check takes that is a directory, stops `warpspec check`,
+/// so `doctor` fails too, with `ok` and `cache.ok` false and exit 1, and leaves it in place
+#[cfg(unix)]
+#[test]
+fn doctor_fails_when_a_layout_area_or_lock_is_not_what_a_check_uses() {
+    use std::os::unix::fs::symlink;
+    let t = tempfile::tempdir().unwrap();
+    let outside = t.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    let tla = t.path().join("Counter.tla");
+    std::fs::write(
+        &tla,
+        "---- MODULE Counter ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\nOk == x < 3\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        t.path().join("Counter.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Ok\n",
+    )
+    .unwrap();
+    for (name, plant) in [
+        ("bundled-symlink", "bundled"),
+        ("models-symlink", "models"),
+        ("tmp-file", "tmp"),
+        ("build-lock-dir", "build.lock"),
+    ] {
+        let c = t.path().join(name);
+        let v1 = c.join("v1");
+        std::fs::create_dir_all(&v1).unwrap();
+        let at = v1.join(plant);
+        match name {
+            "tmp-file" => std::fs::write(&at, "not a directory\n").unwrap(),
+            "build-lock-dir" => std::fs::create_dir(&at).unwrap(),
+            _ => symlink(&outside, &at).unwrap(),
+        }
+        let o = doctor(generator(), true, &c);
+        assert_eq!(o.status.code(), Some(1), "{name}: {}", stdout(&o));
+        let v = json(&o);
+        assert_eq!(v["ok"], false, "{name}: {v}");
+        assert_eq!(v["cache"]["ok"], false, "{name}: {v}");
+        assert!(
+            v["cache"]["error"]
+                .as_str()
+                .unwrap()
+                .contains(at.to_str().unwrap()),
+            "{name}: {v}"
+        );
+        assert!(std::fs::symlink_metadata(&at).is_ok(), "{name}: removed");
+        let text = doctor(generator(), false, &c);
+        assert_eq!(text.status.code(), Some(1), "{name}: {}", stdout(&text));
+    }
+    // the repro's case: the check doctor vouches for fails on the symlinked bundled/ too
+    let c = t.path().join("bundled-symlink");
+    let o = bare(&[
+        "check",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+        "--cache-dir",
+    ])
+    .arg(&c)
+    .arg(&tla)
+    .env("WARPSPEC_GEN", generator())
+    .output()
+    .unwrap();
+    assert_ne!(o.status.code(), Some(0), "{}", stdout(&o));
+    assert_eq!(std::fs::read_dir(&outside).unwrap().count(), 0);
+}
+
+/// Regression for PR #149 r7 P0 (`clean-before-layout`): `cache clean` in a cache directory with
+/// no layout reads and deletes nothing in `v1/` or `nvrtc/`, and never creates the layout,
+/// unless it is asked to remove `nvrtc/`, which it removes only under the layout's lock
+#[test]
+fn clean_without_a_layout_touches_neither_v1_nor_nvrtc_unlocked() {
+    let t = tempfile::tempdir().unwrap();
+    let d = t.path();
+    let install = file(d, &format!("{NVRTC}/lib/libnvrtc.so"), 100, 3);
+    let o = cache(&["cache", "clean", "--json"], d);
+    ok(&o);
+    let v = json(&o);
+    assert_eq!(v["removed_count"], 0, "{v}");
+    assert!(!d.join("v1").exists(), "clean created the layout: {v}");
+    assert!(install.is_file());
+
+    let o = cache(&["cache", "clean", "--all", "--json"], d);
+    ok(&o);
+    let v = json(&o);
+    assert_eq!(v["removed_count"], 1, "{v}");
+    assert!(!install.exists(), "{v}");
+    assert!(d.join("v1/cache.lock").is_file(), "{v}");
 }

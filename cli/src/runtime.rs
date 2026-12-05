@@ -72,7 +72,7 @@ impl Bundled {
 
 /// Whether `name` is a bundled TLA+ module embedded under `gen/modules/`
 pub fn is_bundled_module(name: &str) -> bool {
-    FILES
+    BUNDLED_FILES
         .iter()
         .any(|(rel, _)| rel.strip_prefix("gen/modules/") == Some(name))
 }
@@ -130,7 +130,13 @@ fn ensure_tree(cache: &Cache, top: &str, hash: &str, keep: impl Fn(&str) -> bool
 }
 
 /// Whether `<cache.root>/<top>/<hash>/` holds a finished tree: anchored at `cache.root` without
-/// following symlinks, with `.complete` equal to `hash`
+/// following symlinks, with `.complete` equal to `hash`, and holding exactly the embedded files
+/// of `top`'s tree and nothing else. A check hands the bundled modules to the generator as a
+/// library directory, so an extra module, a symlink to one outside the cache, or an edited one
+/// would change what it loads; such a tree is not finished, and `install` refuses to replace
+/// it rather than delete what it holds. Bundled files must match their embedded contents;
+/// runtime files must match their embedded sizes, since reading the whole embedded runtime
+/// source on every warm check costs about 1.4 MiB of peak RSS
 fn is_complete(cache: &Cache, top: &str, hash: &str) -> bool {
     use std::io::Read;
     let rel = Path::new(top).join(hash).join(".complete");
@@ -144,7 +150,106 @@ fn is_complete(cache: &Cache, top: &str, hash: &str) -> bool {
         return false;
     }
     let mut text = String::new();
-    file.read_to_string(&mut text).is_ok() && text.trim() == hash
+    if !(file.read_to_string(&mut text).is_ok() && text.trim() == hash) {
+        return false;
+    }
+    let rel = Path::new(top).join(hash);
+    match top {
+        crate::cache::RUNTIME => holds_exactly(
+            cache,
+            &rel,
+            FILES.iter().filter(|(rel, _)| shared_file(rel)),
+            Match::Size,
+        ),
+        crate::cache::BUNDLED => holds_exactly(cache, &rel, BUNDLED_FILES.iter(), Match::Contents),
+        _ => false,
+    }
+}
+
+/// How closely a finished tree's files must match their embedded originals
+#[derive(Clone, Copy)]
+enum Match {
+    /// Same length
+    Size,
+    /// Same bytes
+    Contents,
+}
+
+/// Whether the real directory `rel` under `cache.root` holds exactly the embedded `files`, each a
+/// regular file matching its embedded original by `match_by`, `.complete`, and the directories
+/// between them, with no other entry and no symlink anywhere
+fn holds_exactly(
+    cache: &Cache,
+    rel: &Path,
+    files: impl Iterator<Item = &'static (&'static str, &'static str)>,
+    match_by: Match,
+) -> bool {
+    use std::collections::BTreeMap;
+    if warpspec_cachefile::verify_real_dir_under(&cache.root, rel).is_err() {
+        return false;
+    }
+    let mut expected: BTreeMap<String, &str> = files
+        .map(|(rel, contents)| (rel.to_string(), *contents))
+        .collect();
+    let mut dirs = std::collections::BTreeSet::new();
+    for rel in expected.keys() {
+        let mut cur = rel.as_str();
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            dirs.insert(parent.to_string());
+            cur = parent;
+        }
+    }
+    fn walk(
+        dir: &Path,
+        prefix: &str,
+        expected: &mut BTreeMap<String, &str>,
+        dirs: &std::collections::BTreeSet<String>,
+        match_by: Match,
+    ) -> bool {
+        let Ok(entries) = std::fs::read_dir(dir) else {
+            return false;
+        };
+        for entry in entries {
+            let Ok(entry) = entry else {
+                return false;
+            };
+            let Ok(ft) = entry.file_type() else {
+                return false;
+            };
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return false;
+            };
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let ok = if ft.is_dir() {
+                dirs.contains(&rel) && walk(&entry.path(), &rel, expected, dirs, match_by)
+            } else if ft.is_file() && rel == ".complete" {
+                true
+            } else if ft.is_file() {
+                expected.remove(&rel).is_some_and(|contents| {
+                    std::fs::symlink_metadata(entry.path())
+                        .is_ok_and(|m| m.is_file() && m.len() == contents.len() as u64)
+                        && match match_by {
+                            Match::Size => true,
+                            Match::Contents => {
+                                std::fs::read(entry.path()).is_ok_and(|b| b == contents.as_bytes())
+                            }
+                        }
+                })
+            } else {
+                false
+            };
+            if !ok {
+                return false;
+            }
+        }
+        true
+    }
+    walk(&cache.root.join(rel), "", &mut expected, &dirs, match_by) && expected.is_empty()
 }
 
 /// Verifies that an incomplete directory at `root` contains only real directories and regular
@@ -264,9 +369,11 @@ fn install(
     }
 
     let root = cache.root.join(top).join(hash);
+    // the tree is staged in a subdirectory, as the scratch directory itself carries its stamp
     let stage = cache.scratch("runtime")?;
-    write_files(stage.path(), &keep)?;
-    std::fs::write(stage.path().join(".complete"), hash)?;
+    let tree = stage.path().join("tree");
+    write_files(&tree, &keep)?;
+    std::fs::write(tree.join(".complete"), hash)?;
     warpspec_cachefile::ensure_real_dir_under(&cache.root, Path::new(top))
         .wrap_err_with(|| format!("create {}", cache.root.join(top).display()))?;
     at(Step::Staged);
@@ -275,7 +382,7 @@ fn install(
         if is_complete(cache, top, hash) {
             return Ok(());
         }
-        let err = match std::fs::rename(stage.path(), &root) {
+        let err = match std::fs::rename(&tree, &root) {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
@@ -343,9 +450,19 @@ mod tests {
     use std::time::Duration;
 
     use super::{
-        FILES, Step, bundled, hash, install, is_complete, shared, shared_file, write_files,
+        BUNDLED_FILES, FILES, Step, bundled, bundled_file, hash, install, is_complete, shared,
+        shared_file, write_files,
     };
     use crate::cache::Cache;
+
+    #[test]
+    fn the_bundled_run_is_exactly_the_bundled_files() {
+        let filtered: Vec<_> = FILES.iter().filter(|(rel, _)| bundled_file(rel)).collect();
+        let run: Vec<_> = BUNDLED_FILES.iter().collect();
+        assert!(!run.is_empty());
+        assert!(run.iter().any(|(rel, _)| *rel == "gen/modules/Bags.tla"));
+        assert_eq!(run, filtered);
+    }
 
     fn cache(dir: &Path) -> Cache {
         Cache::for_test(dir.to_path_buf())
@@ -358,13 +475,19 @@ mod tests {
     }
 
     /// Publishes a complete tree at `root` the way a binary from before the runtime lock
-    /// does, with a file that marks it as that binary's tree
+    /// does, its `.complete` ending in a newline, which `install` never writes, so a test can
+    /// tell that binary's tree apart ([`published_unlocked`])
     fn publish_unlocked(cache: &Cache, root: &Path) {
         let tmp = cache.scratch("unlocked").expect("a scratch directory");
-        write_files(tmp.path(), shared_file).expect("the tree");
-        std::fs::write(tmp.path().join("unlocked"), "").expect("the sentinel");
-        std::fs::write(tmp.path().join(".complete"), hash()).expect("the marker");
-        std::fs::rename(tmp.path(), root).expect("publish");
+        let tree = tmp.path().join("tree");
+        write_files(&tree, shared_file).expect("the tree");
+        std::fs::write(tree.join(".complete"), format!("{}\n", hash())).expect("the marker");
+        std::fs::rename(&tree, root).expect("publish");
+    }
+
+    /// Whether the tree at `root` is the one [`publish_unlocked`] published
+    fn published_unlocked(root: &Path) -> bool {
+        std::fs::read_to_string(root.join(".complete")).ok() == Some(format!("{}\n", hash()))
     }
 
     fn scratch_entries(cache: &Cache) -> Vec<PathBuf> {
@@ -391,10 +514,7 @@ mod tests {
 
         assert_eq!(steps, [Step::Staged, Step::MovedAside]);
         assert!(is_complete(&cache, crate::cache::RUNTIME, hash()));
-        assert!(
-            root.join("unlocked").is_file(),
-            "the published tree was replaced"
-        );
+        assert!(published_unlocked(&root), "the published tree was replaced");
         assert!(root.join("host/Cargo.toml").is_file());
         assert_eq!(scratch_entries(&cache), Vec::<PathBuf>::new());
     }
@@ -417,10 +537,7 @@ mod tests {
         .expect("install accepts the published tree");
 
         assert_eq!(steps, [Step::Staged]);
-        assert!(
-            root.join("unlocked").is_file(),
-            "the published tree moved aside"
-        );
+        assert!(published_unlocked(&root), "the published tree moved aside");
         assert_eq!(scratch_entries(&cache), Vec::<PathBuf>::new());
     }
 
@@ -471,6 +588,47 @@ mod tests {
         assert_eq!(
             std::fs::read_to_string(&r_notes).unwrap(),
             "keep runtime notes\n"
+        );
+    }
+
+    /// A finished tree is trusted only as exactly the embedded files: a module planted in it,
+    /// as a file or a symlink, makes it unfinished and refused with the plant kept, and an
+    /// embedded file whose contents changed has the tree replaced
+    #[test]
+    fn a_finished_tree_holding_anything_else_is_refused_or_replaced() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let cache = cache(dir.path());
+        let b = bundled(&cache).expect("the bundled tree");
+        assert!(is_complete(&cache, crate::cache::BUNDLED, hash()));
+
+        let planted = b.modules_dir().join("Planted.tla");
+        std::fs::write(&planted, "---- MODULE Planted ----\n====\n").unwrap();
+        assert!(!is_complete(&cache, crate::cache::BUNDLED, hash()));
+        let err = bundled(&cache).expect_err("a planted module is refused");
+        assert!(err.to_string().contains("unexpected file"), "{err:#}");
+        assert!(planted.is_file());
+        std::fs::remove_file(&planted).unwrap();
+
+        #[cfg(unix)]
+        {
+            let outside = dir.path().join("Outside.tla");
+            std::fs::write(&outside, "---- MODULE Outside ----\n====\n").unwrap();
+            std::os::unix::fs::symlink(&outside, &planted).unwrap();
+            assert!(!is_complete(&cache, crate::cache::BUNDLED, hash()));
+            let err = bundled(&cache).expect_err("a planted link is refused");
+            assert!(err.to_string().contains("symlink"), "{err:#}");
+            assert!(std::fs::symlink_metadata(&planted).is_ok());
+            std::fs::remove_file(&planted).unwrap();
+        }
+
+        let bags = b.modules_dir().join("Bags.tla");
+        std::fs::write(&bags, "---- MODULE Bags ----\n====\n").unwrap();
+        assert!(!is_complete(&cache, crate::cache::BUNDLED, hash()));
+        bundled(&cache).expect("a changed embedded file is replaced");
+        assert!(is_complete(&cache, crate::cache::BUNDLED, hash()));
+        assert_ne!(
+            std::fs::read_to_string(&bags).unwrap(),
+            "---- MODULE Bags ----\n====\n"
         );
     }
 

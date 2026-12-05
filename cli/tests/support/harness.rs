@@ -96,3 +96,59 @@ pub fn counts(v: &Value) -> (u64, u64, u64) {
         s["depth"].as_u64().expect("depth"),
     )
 }
+
+/// Plants `path` as a check would leave it in a cache layout (`.../v1/...`): about `bytes` bytes
+/// in the format warpspec writes in its area (a JSON object in `inputs/`, `<id>\n<digest>` in
+/// `digests/`, whatever `bytes`, the `.wscode` magic in `code/`, PTX text or an ELF cubin in
+/// `ptx/` and `cuda/`), with the ownership stamp of the `models/<key>/` or `tmp/<name>/`
+/// directory it is in. Outside a layout, as releases before it wrote, it is `bytes` of `a`
+pub fn plant_cache_file(path: &Path, bytes: usize) {
+    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+    let names: Vec<&str> = path
+        .components()
+        .filter_map(|c| c.as_os_str().to_str())
+        .collect();
+    let Some(v1) = names.iter().rposition(|n| *n == "v1") else {
+        std::fs::write(path, vec![b'a'; bytes]).unwrap();
+        return;
+    };
+    let rel = &names[v1 + 1..];
+    let base = path.ancestors().nth(rel.len()).unwrap().to_path_buf();
+    if let [top @ ("models" | "tmp"), entry, _, ..] = rel {
+        let (marker, text) = match *top {
+            "models" => (".warpspec-model", format!("warpspec-model\n{entry}\n")),
+            _ => (".warpspec-scratch", format!("warpspec-scratch\n{entry}\n")),
+        };
+        let dir = base.join(top).join(entry);
+        let marker = dir.join(marker);
+        if !marker.exists() {
+            std::fs::write(&marker, text).unwrap();
+            // a stamp is older than anything in its directory, so it never makes an entry
+            // look recently used
+            std::fs::File::options()
+                .write(true)
+                .open(&marker)
+                .unwrap()
+                .set_modified(std::time::SystemTime::UNIX_EPOCH)
+                .unwrap();
+        }
+    }
+    let name = *rel.last().unwrap();
+    let pad = |head: &[u8], fill: u8| {
+        let mut out = head.to_vec();
+        out.resize(bytes.max(head.len()), fill);
+        out
+    };
+    let content = match rel {
+        ["inputs", _] => pad(b"{}", b' '),
+        ["digests", _] => {
+            let key = name.split(".partial-").next().unwrap();
+            format!("{key}{}\n{}", "0".repeat(64 - key.len()), "d".repeat(64)).into_bytes()
+        }
+        ["code", _] if name != "write.lock" => pad(b"WSCODE\0\n", b'a'),
+        ["ptx" | "cuda", _] if name.contains(".cubin") => pad(b"\x7fELF", b'a'),
+        ["ptx" | "cuda", _] => pad(b"//\n.version 8.0\n", b' '),
+        _ => vec![b'a'; bytes],
+    };
+    std::fs::write(path, content).unwrap();
+}

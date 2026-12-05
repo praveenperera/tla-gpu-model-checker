@@ -504,6 +504,13 @@ fn wanted(entry: &str, top: &str) -> bool {
     else {
         return false;
     };
+    is_library_name(name)
+}
+
+/// Whether `name` is an NVRTC or NVRTC builtins library an install unpacks: `libnvrtc.so*` and
+/// `libnvrtc-builtins.so*` on Linux, `nvrtc64_*.dll` and `nvrtc-builtins64_*.dll` (not the
+/// `.alt` builds) on Windows
+pub fn is_library_name(name: &str) -> bool {
     let linux = name.starts_with("libnvrtc.so") || name.starts_with("libnvrtc-builtins.so");
     let windows = (name.starts_with("nvrtc64_") || name.starts_with("nvrtc-builtins64_"))
         && name.ends_with(".dll")
@@ -1175,10 +1182,19 @@ mod tests {
         assert!(!backup.exists());
         assert_eq!(tree(&dir).len(), 6);
         // reinstalling over a copy replaces it and leaves no backup
-        std::fs::write(dir.join("lib/stale"), "old").unwrap();
+        std::fs::write(dir.join("lib/libnvrtc.so.76"), "old").unwrap();
         assert_eq!(install(&release, &cache, &fetch).unwrap(), dir);
-        assert!(!dir.join("lib/stale").exists() && !backup.exists());
+        assert!(!dir.join("lib/libnvrtc.so.76").exists() && !backup.exists());
         assert_eq!(tree(&dir).len(), 6);
+        // but a copy holding a file no install writes is a user's, and is kept
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        let err = install(&release, &cache, &fetch).unwrap_err();
+        assert!(err.contains("refusing to replace foreign entry"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "mine"
+        );
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
 
         // an archive without the builtins is refused before anything is unpacked
         let (bare, bare_archive) = mock_release(r.path(), false);

@@ -13,7 +13,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::time::{Duration, SystemTime};
 
-use harness::{counts, generator, json, stdout};
+use harness::{counts, generator, json, plant_cache_file, stdout};
 use serde_json::Value;
 
 const HOUR: Duration = Duration::from_secs(3600);
@@ -89,20 +89,21 @@ fn status_json(cache: &Path, env_max: Option<&str>) -> Value {
     json(&run_ok(&mut cmd))
 }
 
-/// Writes a regular file of `bytes` bytes at `root/rel` with mtime `ago` before now
+/// Writes a regular file of `bytes` bytes at `root/rel` with mtime `ago` before now, in the
+/// format and stamped directory a check leaves in the layout ([`plant_cache_file`])
 fn write_aged(root: &Path, rel: &str, bytes: usize, ago: Duration) -> PathBuf {
     let path = root.join(rel);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    std::fs::write(&path, vec![b'a'; bytes]).unwrap();
+    plant_cache_file(&path, bytes);
     set_age(&path, ago);
     path
 }
 
-/// Writes a sparse file of `bytes` apparent bytes at `root/rel` with mtime `ago` before now
+/// Writes a sparse file of `bytes` apparent bytes at `root/rel` with mtime `ago` before now, in
+/// a stamped directory where a check leaves one ([`plant_cache_file`])
 fn write_sparse_aged(root: &Path, rel: &str, bytes: u64, ago: Duration) -> PathBuf {
     let path = root.join(rel);
-    std::fs::create_dir_all(path.parent().unwrap()).unwrap();
-    let f = File::create(&path).unwrap();
+    plant_cache_file(&path, 0);
+    let f = File::options().write(true).open(&path).unwrap();
     f.set_len(bytes).unwrap();
     drop(f);
     set_age(&path, ago);
@@ -214,7 +215,8 @@ fn default_128_mib_cap_evicts_excess_managed_entries_and_protects_nvrtc() {
     let before = status_json(&cache, None);
     assert_eq!(before["max_bytes"], 128u64 << 20, "{before}");
     assert_eq!(before["cap"]["mode"], "bounded", "{before}");
-    assert_eq!(before["managed_bytes"], 130u64 << 20, "{before}");
+    // the model and its 36-byte stamp
+    assert_eq!(before["managed_bytes"], (130u64 << 20) + 36, "{before}");
     assert_eq!(before["nvrtc_bytes"], 200u64 << 20, "{before}");
     assert_eq!(before["non_evicted_bytes"], 200u64 << 20, "{before}");
 
@@ -794,7 +796,8 @@ fn prune_counts_retained_active_runtime_toward_the_cap() {
     let cache = t.path().join("cache");
 
     let v1 = layout(&cache);
-    // .complete is 16 bytes + Cargo.toml is 84 bytes = 100 bytes total
+    // .complete is 16 bytes + Cargo.toml is 84 bytes = 100 bytes total, and the model 50 bytes
+    // with its 36-byte stamp
     let retained = plant_runtime(&v1, &hashes[0], 84, DAY);
     let model = write_aged(
         &v1,
@@ -802,14 +805,14 @@ fn prune_counts_retained_active_runtime_toward_the_cap() {
         50,
         HOUR,
     );
-    assert_eq!(status_json(&cache, Some("100"))["managed_bytes"], 150);
+    assert_eq!(status_json(&cache, Some("100"))["managed_bytes"], 186);
 
     let mut cmd = bare(&["cache", "prune", "--json", "--cache-dir"]);
     cmd.arg(&cache).env("WARPSPEC_CACHE_MAX", "100");
     let v = json(&run_ok(&mut cmd));
     assert_eq!(v["max_bytes"], 100, "{v}");
     assert_eq!(v["removed_count"], 1, "{v}");
-    assert_eq!(v["freed_bytes"], 50, "{v}");
+    assert_eq!(v["freed_bytes"], 86, "{v}");
     assert_eq!(v["remaining_count"], 1, "{v}");
     assert_eq!(v["remaining_bytes"], 100, "{v}");
     assert!(!model.exists(), "prune kept a removable model over the cap");
@@ -2204,4 +2207,230 @@ fn rustc_build_marks_target_dir_and_is_classified_as_managed_build() {
         !target_dir.exists(),
         "prune --max-bytes 0 kept real rustc target dir"
     );
+}
+
+/// `cache status`, `--json` of `bare` with `args`, on `cache`
+fn cache_json(cache: &Path, args: &[&str]) -> Value {
+    let mut cmd = bare(args);
+    cmd.args(["--json", "--cache-dir"]).arg(cache);
+    json(&run_ok(&mut cmd))
+}
+
+/// Regression for PR #149 r7 P0 (`foreign-model`): a directory named like a model under
+/// `v1/models/` that warpspec never stamped, or a file in `inputs/`, `digests/`, `code/` or
+/// `ptx/` named as warpspec names one but not in its format, is a user's: `cache status` counts
+/// none of it as managed, and the trim after `check --cache-max 0`, `cache prune --max-bytes 0`
+/// and `cache clean --all` all leave it byte for byte
+#[test]
+fn unstamped_model_dirs_and_foreign_format_files_are_never_counted_or_deleted() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let foreign: Vec<(PathBuf, &str)> = vec![
+        (
+            v1.join(format!("models/{}/model.rs", "f".repeat(20))),
+            "// manually saved project source\n",
+        ),
+        (
+            v1.join(format!("inputs/{}.json", "e".repeat(64))),
+            "my notes, not JSON\n",
+        ),
+        (
+            v1.join(format!("digests/{}", "d".repeat(32))),
+            "a digest I wrote down\n",
+        ),
+        (
+            v1.join(format!("code/{}-{}.wscode", "0".repeat(16), "c".repeat(40))),
+            "not compiled code\n",
+        ),
+        (v1.join(format!("ptx/{}.ptx", "b".repeat(20))), "not PTX\n"),
+        (
+            v1.join(format!("cuda/{}.cubin", "a".repeat(20))),
+            "not a cubin\n",
+        ),
+    ];
+    for (path, text) in &foreign {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    let intact = |when: &str| {
+        for (path, text) in &foreign {
+            assert_eq!(
+                std::fs::read_to_string(path).ok().as_deref(),
+                Some(*text),
+                "{when} changed {}",
+                path.display()
+            );
+        }
+    };
+
+    let status = cache_json(&cache, &["cache", "status"]);
+    assert_eq!(status["managed_bytes"], 0, "{status}");
+    assert_eq!(status["models"], 0, "{status}");
+
+    let tla = spec(t.path(), "ForeignModel", 3);
+    let out = json(&run_ok(check_cmd(&tla, &cache).args(["--cache-max", "0"])));
+    assert_eq!(counts(&out).0, 3, "{out}");
+    intact("check --cache-max 0");
+
+    let pruned = cache_json(&cache, &["cache", "prune", "--max-bytes", "0"]);
+    assert!(
+        foreign.iter().all(|(path, _)| !lists(&pruned, path)),
+        "{pruned}"
+    );
+    intact("cache prune --max-bytes 0");
+
+    let cleaned = cache_json(&cache, &["cache", "clean", "--all"]);
+    assert!(cleaned["removed_count"].as_u64().unwrap() > 0, "{cleaned}");
+    intact("cache clean --all");
+    let status = cache_json(&cache, &["cache", "status"]);
+    assert_eq!(status["managed_bytes"], 0, "{status}");
+}
+
+/// A model directory warpspec made carries its stamp from the first check, so it is counted and
+/// evicted like any managed entry, while a copy of it under another key is not warpspec's
+#[test]
+fn a_checked_model_dir_is_stamped_and_a_copy_under_another_key_is_foreign() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "StampedModel", 3);
+    run_ok(check_cmd(&tla, &cache).args(["--cache-max", "unlimited"]));
+    let model = only_file(&v1.join("models"));
+    let key = model.file_name().unwrap().to_str().unwrap().to_string();
+    assert_eq!(
+        std::fs::read_to_string(model.join(".warpspec-model")).unwrap(),
+        format!("warpspec-model\n{key}\n")
+    );
+    let copy = v1.join(format!("models/{}", "9".repeat(20)));
+    std::fs::create_dir_all(&copy).unwrap();
+    for name in [".warpspec-model", "model.rs"] {
+        std::fs::copy(model.join(name), copy.join(name)).unwrap();
+    }
+    let status = cache_json(&cache, &["cache", "status"]);
+    assert_eq!(status["models"], 1, "{status}");
+    let cleaned = cache_json(&cache, &["cache", "clean", "--models"]);
+    assert!(lists_removed(&cleaned, &model), "{cleaned}");
+    assert!(!model.exists());
+    assert!(copy.join("model.rs").is_file(), "{cleaned}");
+}
+
+/// Whether a `cache clean` report removed `path`
+fn lists_removed(clean: &Value, path: &Path) -> bool {
+    clean["removed"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|r| r["path"] == path.to_str().unwrap())
+}
+
+/// Regression for PR #149 r7 P0 (`foreign-scratch`): a user's file in a directory named like
+/// warpspec's scratch (`v1/tmp/`), spill (`v1/spill/`) or NVRTC install (`nvrtc/`) entry is
+/// never deleted by `cache clean --all`, while the scratch directory warpspec stamped, the spill
+/// files a killed search left and a whole NVRTC install are
+#[test]
+fn clean_all_keeps_foreign_files_in_scratch_spill_and_nvrtc_entries() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let notes = [
+        v1.join("tmp/gen-1-2-3/notes.txt"),
+        v1.join("spill/warpspec-spill-1-2/notes.txt"),
+        cache.join("nvrtc/13.0-linux-x86_64/notes.txt"),
+    ];
+    for path in &notes {
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, "manually saved notes\n").unwrap();
+    }
+    // what warpspec leaves: a stamped scratch directory, the spill files of a killed search,
+    // and a whole NVRTC install with its SONAME link
+    let scratch = write_aged(&v1, "tmp/gen-4-5-6/model.rs", 64, DAY);
+    let spill = write_aged(&v1, "spill/warpspec-spill-7-8-9/0.bin", 64, DAY);
+    let live = write_aged(&v1, "spill/warpspec-spill-7-8/live-3.bin", 64, DAY);
+    let install = cache.join("nvrtc/13.0.48-linux-x86_64");
+    write_aged(&cache, "nvrtc/13.0.48-linux-x86_64/LICENSE", 16, DAY);
+    write_aged(
+        &cache,
+        "nvrtc/13.0.48-linux-x86_64/lib/libnvrtc.so.13",
+        64,
+        DAY,
+    );
+    #[cfg(unix)]
+    std::os::unix::fs::symlink("libnvrtc.so.13", install.join("lib/libnvrtc.so")).unwrap();
+
+    let cleaned = cache_json(&cache, &["cache", "clean", "--all"]);
+    for path in &notes {
+        assert_eq!(
+            std::fs::read_to_string(path).ok().as_deref(),
+            Some("manually saved notes\n"),
+            "clean --all removed {}: {cleaned}",
+            path.display()
+        );
+    }
+    for gone in [&scratch, &spill, &live, &install] {
+        assert!(!gone.exists(), "{} survived: {cleaned}", gone.display());
+    }
+}
+
+/// Regression for PR #149 r7 P1 (`bundled-symlink`): a module planted in the finished
+/// `v1/bundled/<hash>/gen/modules/`, as a symlink to one outside the cache or as a file, is
+/// never handed to the generator: the check refuses the tree, leaves what is there, and never
+/// checks a spec against the planted module
+#[test]
+fn a_module_planted_in_a_ready_bundled_tree_is_never_loaded() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "Seed", 3);
+    run_ok(&mut check_cmd(&tla, &cache));
+    let modules = only_file(&v1.join("bundled")).join("gen/modules");
+
+    let outside = t.path().join("outside/OutsideReview.tla");
+    std::fs::create_dir_all(outside.parent().unwrap()).unwrap();
+    let module = "---- MODULE OutsideReview ----\nN == 1\n====\n";
+    std::fs::write(&outside, module).unwrap();
+    let probe_dir = t.path().join("other-spec");
+    std::fs::create_dir_all(&probe_dir).unwrap();
+    let probe = probe_dir.join("UsesOutside.tla");
+    std::fs::write(
+        &probe,
+        "---- MODULE UsesOutside ----\nEXTENDS OutsideReview\nVARIABLE x\nInit == x = 0\nNext == x' = N\nOk == x # N\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        probe_dir.join("UsesOutside.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Ok\n",
+    )
+    .unwrap();
+
+    // a cache with no planted module stops: the module is nowhere a check looks
+    let fresh = check_cmd(&probe, &t.path().join("fresh")).output().unwrap();
+    assert_eq!(json(&fresh)["result"], "stopped", "{}", stdout(&fresh));
+
+    let planted = modules.join("OutsideReview.tla");
+    #[cfg(unix)]
+    let ways: Vec<&str> = vec!["symlink", "file"];
+    #[cfg(not(unix))]
+    let ways: Vec<&str> = vec!["file"];
+    for way in ways {
+        match way {
+            #[cfg(unix)]
+            "symlink" => std::os::unix::fs::symlink(&outside, &planted).unwrap(),
+            _ => std::fs::write(&planted, module).unwrap(),
+        }
+        let o = check_cmd(&probe, &cache).output().unwrap();
+        assert_ne!(o.status.code(), Some(12), "{way}: {}", stdout(&o));
+        assert_eq!(o.status.code(), Some(1), "{way}: {}", stdout(&o));
+        let v = json(&o);
+        assert_ne!(v["result"], "violation", "{way}: {v}");
+        assert!(
+            std::fs::symlink_metadata(&planted).is_ok(),
+            "{way}: the planted module was deleted"
+        );
+        assert_eq!(std::fs::read_to_string(&outside).unwrap(), module);
+        std::fs::remove_file(&planted).unwrap();
+    }
+    // with the plant gone the tree is warpspec's again, and checks use it
+    let again = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&again).0, 3, "{again}");
 }

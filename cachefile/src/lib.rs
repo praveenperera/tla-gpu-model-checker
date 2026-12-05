@@ -499,6 +499,9 @@ mod platform {
         Ok(dir)
     }
 
+    /// How many times an `O_CREAT` open that fails with ENOENT is tried
+    const CREATE_ATTEMPTS: u32 = 16;
+
     pub(super) fn open_or_create_lock_under(root: &Path, comps: &[&OsStr]) -> io::Result<File> {
         let (leaf, parents) = comps.split_last().expect("non-empty components");
         let dir = ensure_parents(root, parents)?;
@@ -512,21 +515,34 @@ mod platform {
             }
         }
         let c = to_cstring(leaf)?;
-        let fd = unsafe {
-            libc::openat(
-                dir.as_raw_fd(),
-                c.as_ptr(),
-                libc::O_RDWR
-                    | libc::O_CREAT
-                    | libc::O_NOFOLLOW
-                    | libc::O_NONBLOCK
-                    | libc::O_CLOEXEC,
-                0o666,
-            )
+        // APFS can fail an `O_CREAT` open with ENOENT while other threads create the same name
+        // at once, as every thread of a check opening one lock does, though the directory this
+        // handle holds is still there; the open is tried again a few times, and only a directory
+        // that really went away keeps failing
+        let mut attempts = 0;
+        let fd = loop {
+            let fd = unsafe {
+                libc::openat(
+                    dir.as_raw_fd(),
+                    c.as_ptr(),
+                    libc::O_RDWR
+                        | libc::O_CREAT
+                        | libc::O_NOFOLLOW
+                        | libc::O_NONBLOCK
+                        | libc::O_CLOEXEC,
+                    0o666,
+                )
+            };
+            if fd >= 0 {
+                break fd;
+            }
+            let err = io::Error::last_os_error();
+            attempts += 1;
+            if err.kind() != ErrorKind::NotFound || attempts >= CREATE_ATTEMPTS {
+                return Err(err);
+            }
+            std::thread::yield_now();
         };
-        if fd < 0 {
-            return Err(io::Error::last_os_error());
-        }
         let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         if !file.metadata()?.is_file() {
             return Err(io::Error::new(
@@ -1223,6 +1239,41 @@ mod tests {
                 .unwrap(),
             old
         );
+    }
+
+    /// Threads that all open one new lock at once each get it, as the threads of a check
+    /// repairing a cache do, under a cache root reached through a symlinked parent as macOS's
+    /// `/var -> /private/var` is, and every handle is to the one regular file
+    #[test]
+    fn threads_creating_one_lock_at_once_all_open_it() {
+        let t = tempfile::tempdir().unwrap();
+        #[cfg(unix)]
+        let base = {
+            std::fs::create_dir(t.path().join("private")).unwrap();
+            std::os::unix::fs::symlink(t.path().join("private"), t.path().join("var")).unwrap();
+            t.path().join("var")
+        };
+        #[cfg(not(unix))]
+        let base = t.path().to_path_buf();
+        for round in 0..64 {
+            let root = base.join(format!("cache-{round}"));
+            let barrier = std::sync::Barrier::new(8);
+            let files: Vec<std::fs::File> = std::thread::scope(|s| {
+                let handles: Vec<_> = (0..8)
+                    .map(|_| {
+                        s.spawn(|| {
+                            barrier.wait();
+                            open_or_create_lock_under(&root, Path::new("runtime-0.lock"))
+                                .expect("every thread opens the lock")
+                        })
+                    })
+                    .collect();
+                handles.into_iter().map(|h| h.join().unwrap()).collect()
+            });
+            assert_eq!(files.len(), 8);
+            assert!(files.iter().all(|f| f.metadata().unwrap().is_file()));
+            assert!(root.join("runtime-0.lock").is_file());
+        }
     }
 
     #[test]
