@@ -1487,3 +1487,149 @@ Live == <> (1 \\div x = 1)
         );
     }
 }
+
+/// P1-3 (r8): the BFS stop at a pruned initial state whose invariant raises is the search's,
+/// not Init's. In `DfidCut` the CONSTRAINT prunes `x = 0`, where Inv divides by zero, and
+/// Init's second branch prints `"late-init"` and fails an Assert. TLC 2026.11.28 BFS stops at
+/// the division (exit 75, `1 generated, 0 distinct, 0 queued`) and prints nothing, while
+/// `-dfid 3` computes all of Init first, prints `"late-init"` and reports the Assert (exit 75).
+/// A `--compact` run, which would check Init out of TLC's order, is refused before it prints
+#[test]
+fn dfid_computes_init_past_a_pruned_invariant_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE DfidCut ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == \\/ x = 0
+        \\/ x = 1 /\\ PrintT(\"late-init\") /\\ Assert(FALSE, \"late-error\")
+Next == UNCHANGED x
+Keep == x # 0
+Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let stopped =
+        serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--dfid", "3"]);
+        assert_eq!(code, Some(75), "dfid {b}: {v}");
+        assert_eq!(v["error"]["kind"], "init_evaluation", "dfid {b}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Assert")),
+            "dfid {b}: {v}"
+        );
+        assert_eq!(prints(&v), vec!["\"late-init\""], "dfid {b}: {v}");
+        assert!(v["trace"].is_null(), "dfid {b}: {v}");
+
+        for extra in [&[][..], &["--slots", "16"][..]] {
+            let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, extra);
+            assert_eq!(code, Some(75), "bfs {b} {extra:?}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "bfs {b} {extra:?}: {v}");
+            assert_eq!(prints(&v), Vec::<String>::new(), "bfs {b} {extra:?}: {v}");
+            assert_eq!(
+                v["runner"]["stopped_bfs"], stopped,
+                "bfs {b} {extra:?}: {v}"
+            );
+        }
+
+        let (code, v) = check(dir.path(), "DfidCut", tla, cfg, b, &["--compact", "64"]);
+        assert_eq!(code, Some(1), "compact {b}: {v}");
+        assert_eq!(prints(&v), Vec::<String>::new(), "compact {b}: {v}");
+    }
+}
+
+/// P1-3 (r8): a conformance check matches a log against every state Init allows, past a
+/// pruned initial state whose invariant raises. In `ConformCut` the CONSTRAINT prunes
+/// `x = 0`, where Inv divides by zero, so TLC 2026.11.28 BFS stops there (exit 75,
+/// `1 generated, 0 distinct, 0 queued`), but the log `{"x":1}` starts in Init's `x = 1` and
+/// conforms, with or without `--no-invariants`
+#[test]
+fn conform_keeps_init_past_a_pruned_invariant_error() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE ConformCut ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in 0..1
+Next == UNCHANGED x
+Keep == x # 0
+Inv == IF x = 0 THEN 1 \\div x = 0 ELSE TRUE
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (spec, conf) = write_spec(dir.path(), "ConformCut", tla, cfg);
+    let log = dir.path().join("ConformCut.jsonl");
+    std::fs::write(&log, "{\"x\":1}\n").expect("write the log");
+    let stopped =
+        serde_json::json!({"depth": 1, "generated": 1, "distinct": 0, "queue": 0, "init": null});
+    for b in BACKENDS {
+        for extra in [&[][..], &["--no-invariants"][..]] {
+            let mut args = vec![
+                "conform",
+                arg(&spec),
+                arg(&conf),
+                arg(&log),
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "conform {b} {extra:?}: {v}");
+            assert_eq!(v["verdict"], "conforms", "conform {b} {extra:?}: {v}");
+        }
+
+        let (code, v) = check(dir.path(), "ConformCut", tla, cfg, b, &[]);
+        assert_eq!(code, Some(75), "bfs {b}: {v}");
+        assert_eq!(v["runner"]["stopped_bfs"], stopped, "bfs {b}: {v}");
+    }
+}
+
+/// P1-2 (r8): TLC's second pass over Init after a temporal atom's error checks every initial
+/// state, those sharing a VIEW with an earlier one too. In `ViewReplay` `x = 0` and `x = 1`
+/// share the view `x \div 2`; P divides by zero on `x = 0`, and Inv fails on `x = 1`. TLC
+/// 2026.11.28 reports both errors, traces `x = 1`, and stops with `2 generated, 1 distinct,
+/// 1 queued` (exit 255), in memory and with the liveness graph on disk. The JIT runs no VIEW
+#[test]
+fn init_replay_checks_states_that_share_a_view() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE ViewReplay ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in 0..1
+Next == UNCHANGED x
+V == x \\div 2
+Inv == x = 0
+P == <> (IF x = 0 THEN 1 \\div x = 0 ELSE x = 0)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nVIEW V\nINVARIANT Inv\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
+    let spill = dir.path().join("spill");
+    let stopped =
+        serde_json::json!({"depth": 1, "generated": 2, "distinct": 1, "queue": 1, "init": null});
+    for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+        let (code, v) = check(dir.path(), "ViewReplay", tla, cfg, "rustc", extra);
+        assert_eq!(code, Some(255), "{extra:?}: {v}");
+        assert_eq!(v["error"]["kind"], "temporal_evaluation", "{extra:?}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{extra:?}: {v}");
+        assert_eq!(xs(&v), vec![1], "{extra:?}: {v}");
+        assert_eq!(v["runner"]["stopped_bfs"], stopped, "{extra:?}: {v}");
+    }
+    let (code, v) = check(dir.path(), "ViewReplay", tla, cfg, "jit", &[]);
+    assert_eq!(code, Some(1), "jit: {v}");
+    assert_eq!(v["error"]["kind"], "usage", "jit: {v}");
+
+    let (spec, conf) = write_spec(dir.path(), "ViewReplay", tla, cfg);
+    let (code, text) = tlc(&spec, &conf, "rustc", &[]);
+    assert_eq!(code, Some(255), "tlc:\n{text}");
+    assert!(
+        text.contains("Error: Evaluating the temporal property's state predicate P: state predicate 0 failed on an initial state.\nError: Invariant Inv is violated by the initial state:\nx = 1\n"),
+        "tlc:\n{text}"
+    );
+    assert!(
+        text.contains("2 states generated, 1 distinct states found, 1 states left on queue."),
+        "tlc:\n{text}"
+    );
+}

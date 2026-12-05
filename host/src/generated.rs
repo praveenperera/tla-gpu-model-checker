@@ -2517,6 +2517,17 @@ impl WithModel for CpuBfs<'_> {
             return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
         }
 
+        // the compact set checks a level's invariants once its expansion ends, so they would
+        // read registers its later states wrote, or print after the prints of Next they follow
+        // and fail out of TLC's order, where TLC checks each successor as found; the same rule
+        // stops an auto-sized search before it moves to the compact set. Refused before Init's
+        // effects run, so a refused run prints nothing; `rt_begin` lowers the workers only for a
+        // model that writes registers, which `in_order` refuses whatever their number
+        if compact.is_some()
+            && let Some(why) = in_order::<P>(threads)
+        {
+            bail!("{why}, which --compact and --spill check out of TLC's order; run without them");
+        }
         // the plain search checks Init's states in TLC's order; the compact set and the spill
         // tier do not, and take only a model whose order TLC does not fix (`in_order`)
         let fx = match (ck.recover.is_some(), compact) {
@@ -2567,15 +2578,6 @@ impl WithModel for CpuBfs<'_> {
         }
 
         let level = slots.unwrap_or(LEVEL_SLOTS);
-        // the compact set checks a level's invariants once its expansion ends, so they would
-        // read registers its later states wrote, or print after the prints of Next they follow
-        // and fail out of TLC's order, where TLC checks each successor as found; the same rule
-        // stops an auto-sized search before it moves to the compact set
-        if compact.is_some()
-            && let Some(why) = in_order::<P>(threads)
-        {
-            bail!("{why}, which --compact and --spill check out of TLC's order; run without them");
-        }
         match (compact, spill.config()?) {
             (Some(nb), Some(cfg)) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
             (Some(nb), None) => traced::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),

@@ -57,11 +57,12 @@ pub struct GenFlags {
 /// Which of the states Init emits a generated model keeps
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum InitStates {
-    /// One state of each VIEW, each once, as TLC's search fingerprints them
+    /// Each state once, with each VIEW evaluated as TLC's search fingerprints them; the search
+    /// keeps the first state of each view
     #[default]
     Distinct,
-    /// Every state, not one per VIEW (`--all-init`), as `warpspec conform` matches a log that
-    /// may start in any of them
+    /// Each state once with no VIEW evaluated (`--all-init`), as `warpspec conform` matches a
+    /// log that may start in any of them
     All,
     /// Every state Init emits, in its order, repeats included (`--emitted-init`), as TLC's
     /// simulator checks each emission and picks a behavior's first state among them

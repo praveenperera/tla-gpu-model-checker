@@ -93,8 +93,9 @@ struct Args {
     /// lowered for the liveness pass; the model's header and the generator's output name them
     #[arg(long)]
     skip_liveness: bool,
-    /// Keep every initial state, not only the first with each VIEW, so that a conformance
-    /// check (`warpspec conform`) can match any state Init allows
+    /// Evaluate no VIEW on the initial states, so that a conformance check (`warpspec
+    /// conform`), which fingerprints none, can match any state Init allows even past one whose
+    /// VIEW raises
     #[arg(long)]
     all_init: bool,
     /// Keep every state Init emits, in Init's order: a state two branches emit twice, and each
@@ -2729,6 +2730,35 @@ fn init_values(brs: &[Cx]) -> HashMap<&str, Vec<&CV>> {
     m
 }
 
+/// Which of Init's states the model lists, by the run that reads them. Each lists every state
+/// Init emits up to the branch that raises TLC's error, whatever a pruned state fails: each
+/// driver stops where its TLC mode does, BFS at the first failure in Init's order, `-dfid`
+/// once all of Init is computed, and a conformance check never
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitStream {
+    /// Each distinct state once, for the exhaustive searches: TLC fingerprints a kept state, so
+    /// the VIEW is evaluated on it and Init stops where that raises. States that share a view
+    /// are all listed, as TLC's second pass over Init after a temporal atom's error checks each,
+    /// and the search keeps the first of each view as it admits them
+    Search,
+    /// Each distinct state once with no VIEW evaluated (`--all-init`), as a conformance check
+    /// fingerprints none
+    All,
+    /// Every emission in Init's order, repeats included (`--emitted-init`), as TLC's simulator
+    /// checks each and picks a behavior's first state among them
+    Emitted,
+}
+
+impl InitStream {
+    fn of(args: &Args) -> Self {
+        match (args.all_init, args.emitted_init) {
+            (_, true) => Self::Emitted,
+            (true, false) => Self::All,
+            (false, false) => Self::Search,
+        }
+    }
+}
+
 fn compile_staged(
     args: &Args,
     extra: &BTreeMap<String, BTreeSet<CV>>,
@@ -3265,14 +3295,11 @@ fn compile_staged(
     // Init's branches can repeat a state, and Init is a set of states: kept once, in the
     // order first reached, so the search finds the same levels. One branch repeats none, as
     // the members of the set its last conjunct ranges over are distinct, so a set of millions
-    // is not held twice. TLC's simulator keeps each emission instead, checks each, and picks
-    // among them, so `--emitted-init` keeps them all
+    // is not held twice. TLC's simulator keeps each emission instead ([`InitStream::Emitted`])
+    let stream = InitStream::of(args);
     let mut seen = HashSet::new();
     let one_branch = init_brs.iter().filter(|b| !b.dead).count() == 1;
     let lay = g.layout.as_ref().unwrap();
-    // the packed views of the initial states kept so far, and whether TLC stops on the view
-    // of the state after them
-    let mut init_views: HashSet<Vec<u64>> = HashSet::new();
     let mut init_error = None;
     let init_reads = g.rt.reads() > reads_before_init;
     let sets_before_checks = g.rt.sets();
@@ -3416,12 +3443,10 @@ fn compile_staged(
                 };
                 // the state's first failure comes first, so a run that stops reports it alone
                 let mut failed = Vec::new();
-                let mut init_inv_err = false;
                 for (j, (n, p, env)) in inv_list.iter().enumerate() {
                     if let Some(error) = fails(&format!("invariant {n}"), env, p)? {
                         failed.push(InitFail::Invariant { at: j, error });
                         if error {
-                            init_inv_err = true;
                             break;
                         }
                     }
@@ -3450,24 +3475,15 @@ fn compile_staged(
                         vals: vals.clone(),
                     }));
                 }
-                if init_inv_err && !args.emitted_init {
-                    // TLC's exhaustive search stops Init at an initial state whose invariant
-                    // raises an error, even under -continue, so later initial states are never
-                    // reached; `--emitted-init` (simulation) keeps the full Init stream
-                    // because TLC's simulator generates all initial states before scanning
-                    // invariants and properties
-                    cut = Some(i + 1);
-                    break 'brs;
-                }
+                // TLC's exhaustive search stops Init at an initial state whose invariant raises
+                // an error, even under -continue, but `-dfid` computes all of Init first and a
+                // conformance check stops nowhere, so the later states stay listed and the
+                // search stops at this one in Init's order
                 continue;
             }
             // TLC fingerprints an initial state the CONSTRAINT keeps, so it evaluates the view
-            // there, and keeps only the first state found with each view; `--all-init` keeps
-            // them all, as a log may start in any of them, and so does `--emitted-init`, as
-            // TLC's simulator never fingerprints its initial states
-            if let (Some((n, body, _)), Some(vc), false) =
-                (view_def, &view, args.all_init || args.emitted_init)
-            {
+            // there and stops where that raises; the search keeps the first state of each view
+            if let (Some((n, body, _)), Some(vc), InitStream::Search) = (view_def, &view, stream) {
                 let mut cx = Cx {
                     init: true,
                     assigns: assigns.clone().into_owned(),
@@ -3491,9 +3507,6 @@ fn compile_staged(
                         let mut vw = vec![0u64; vc.words];
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
-                        if !init_views.insert(vw) {
-                            continue;
-                        }
                     }
                     // TLC stops here, once the initial states before this one are checked
                     Err(m) if m.starts_with(cv::EVAL_ERROR) => {
@@ -3514,7 +3527,7 @@ fn compile_staged(
                 };
                 g.pack_const(l, v, &mut words).map_err(e)?;
             }
-            if args.emitted_init || one_branch || seen.insert(words.clone()) {
+            if stream == InitStream::Emitted || one_branch || seen.insert(words.clone()) {
                 if !init_pruned.is_empty() {
                     kept_after_pruned_fail = true;
                 }
