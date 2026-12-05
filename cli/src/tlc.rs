@@ -1583,6 +1583,12 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
     }
+    // an action-property stop ends BFS mid-level with states still left on the queue
+    if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "action")
+        && let Some(stopped) = draft.stopped_bfs
+    {
+        return Some(stopped);
+    }
     match verdict.stats() {
         Some(s) => Some(StoppedBfs {
             depth: s.depth,

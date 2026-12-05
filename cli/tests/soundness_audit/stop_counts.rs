@@ -182,6 +182,19 @@ fn tlc(dir: &Path, name: &str, backend: &str) -> std::process::Output {
         .expect("run warpspec tlc")
 }
 
+/// `warpspec tlc -tool` on `name` in `dir`, on `backend`
+fn tlc_tool(dir: &Path, name: &str, backend: &str) -> std::process::Output {
+    Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["tlc", "-tool", "-workers", "1", name])
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .env("WARPSPEC_NO_GPU", "1")
+        .current_dir(dir)
+        .output()
+        .expect("run warpspec tlc -tool")
+}
+
 /// `warpspec tlc` closes with TLC's totals and depth at the failure on both CPU backends
 #[test]
 fn tlc_closes_a_stopped_search_with_its_totals_at_the_failure() {
@@ -206,5 +219,273 @@ fn tlc_closes_a_stopped_search_with_its_totals_at_the_failure() {
                 "{at}"
             );
         }
+    }
+}
+
+/// `StopKindOrder`: level 2 has x = 1 -> 3 failing `Inv` before x = 2 deadlocks.
+/// `StopInvariantOrder`: x = 1 fails `Inv2` before x = 2 fails `Inv1`.
+/// `StopDeadlockQueue`: x = 1 -> 3 is valid, then x = 2 deadlocks with x = 3 queued.
+/// `InitInvOrder`: initial state x = 1 fails `Inv2` before x = 2 fails `Inv1`.
+/// All four must match TLC's verdict, violated invariant, trace and totals across exact,
+/// `--compact` and `--spill`, and on both JIT and rustc
+#[test]
+fn safety_stop_selects_tlcs_first_failure_and_counts_in_all_storage_modes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let safety_modes: &[&[&str]] = &[
+        &[],
+        &["--compact", "64"],
+        &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
+    ];
+
+    // 1. StopKindOrder: TLC exits 12 on Inv, trace 0 -> 1 -> 3, (4, 4, 1, 3)
+    let kind_tla = r"---- MODULE StopKindOrder ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == \/ /\ x = 0 /\ x' \in {1, 2}
+        \/ /\ x = 1 /\ x' = 3
+Inv == x # 3
+====
+";
+    let (kind_p, kind_f) = write_spec(
+        dir.path(),
+        "StopKindOrder",
+        kind_tla,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+
+    // 2. StopInvariantOrder: TLC exits 12 on Inv2, trace 0 -> 1, (2, 2, 0, 2)
+    let inv_tla = r"---- MODULE StopInvariantOrder ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \in 1..3
+Inv1 == x # 2
+Inv2 == x # 1
+====
+";
+    let (inv_p, inv_f) = write_spec(
+        dir.path(),
+        "StopInvariantOrder",
+        inv_tla,
+        "INIT Init\nNEXT Next\nINVARIANTS Inv1 Inv2\n",
+    );
+
+    // 3. StopDeadlockQueue: TLC exits 11 on deadlock, trace 0 -> 2, (4, 4, 1, 3)
+    let dead_tla = r"---- MODULE StopDeadlockQueue ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == \/ /\ x = 0 /\ x' \in {1, 2}
+        \/ /\ x = 1 /\ x' = 3
+====
+";
+    let (dead_p, dead_f) = write_spec(
+        dir.path(),
+        "StopDeadlockQueue",
+        dead_tla,
+        "INIT Init\nNEXT Next\n",
+    );
+
+    // 4. InitInvOrder: TLC exits 12 on Inv2 at initial state x = 1
+    let init_tla = r"---- MODULE InitInvOrder ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in 1..3
+Next == UNCHANGED x
+Inv1 == x # 2
+Inv2 == x # 1
+====
+";
+    let (init_p, init_f) = write_spec(
+        dir.path(),
+        "InitInvOrder",
+        init_tla,
+        "INIT Init\nNEXT Next\nINVARIANTS Inv1 Inv2\n",
+    );
+
+    for b in BACKENDS {
+        for extra in safety_modes {
+            let run_case = |p: &Path, f: &Path| {
+                let mut args = vec![
+                    "check",
+                    arg(p),
+                    arg(f),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                (out.status.code(), json(&out))
+            };
+
+            let (code, v) = run_case(&kind_p, &kind_f);
+            let at = format!("StopKindOrder {b} {extra:?}: {v}");
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(trace(&v), [json!(0), json!(1), json!(3)], "{at}");
+            assert_eq!(stopped(&v), (4, 4, 1, 3), "{at}");
+
+            let (code, v) = run_case(&inv_p, &inv_f);
+            let at = format!("StopInvariantOrder {b} {extra:?}: {v}");
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv2", "{at}");
+            assert_eq!(trace(&v), [json!(0), json!(1)], "{at}");
+            assert_eq!(stopped(&v), (2, 2, 0, 2), "{at}");
+
+            let (code, v) = run_case(&dead_p, &dead_f);
+            let at = format!("StopDeadlockQueue {b} {extra:?}: {v}");
+            assert_eq!(code, Some(11), "{at}");
+            assert_eq!(v["result"], "deadlock", "{at}");
+            assert_eq!(trace(&v), [json!(0), json!(2)], "{at}");
+            assert_eq!(stopped(&v), (4, 4, 1, 3), "{at}");
+
+            let (code, v) = run_case(&init_p, &init_f);
+            let at = format!("InitInvOrder {b} {extra:?}: {v}");
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv2", "{at}");
+            assert_eq!(trace(&v), [json!(1)], "{at}");
+        }
+    }
+}
+
+/// `RepeatedAction`: Next emits 1, 1, 2 from x = 0 and `P == [][x' # 2]_x`. TLC exits 13 with
+/// trace 0 -> 2 and totals (4, 3, 1, 2). Both JSON and `warpspec tlc -tool` must preserve
+/// queue = 1 and depth = 2, in memory and with liveness spill, on both JIT and rustc
+#[test]
+fn repeated_action_preserves_stop_queue_and_depth_in_json_and_tlc_tool() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let tla = r"---- MODULE RepeatedAction ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == \/ x' = 1
+        \/ x' = 1
+        \/ x' = 2
+P == [][x' # 2]_x
+====
+";
+    let (p, f) = write_spec(
+        dir.path(),
+        "RepeatedAction",
+        tla,
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+    );
+    let liveness_modes: &[&[&str]] = &[&[], &["--spill", spill, "--spill-ram", "0"]];
+    for b in BACKENDS {
+        for extra in liveness_modes {
+            let mut args = vec![
+                "check",
+                arg(&p),
+                arg(&f),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(*extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("RepeatedAction {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(13), "{at}");
+            assert_eq!(v["violation"]["kind"], "action", "{at}");
+            assert_eq!(v["violation"]["property"], "P", "{at}");
+            assert_eq!(trace(&v), [json!(0), json!(2)], "{at}");
+            assert_eq!(v["stats"]["generated"], 4, "{at}");
+            assert_eq!(v["stats"]["distinct"], 3, "{at}");
+            assert_eq!(v["stats"]["depth"], 2, "{at}");
+            assert_eq!(stopped(&v), (4, 3, 1, 2), "{at}");
+        }
+
+        let out = tlc_tool(dir.path(), "RepeatedAction", b);
+        let text = stdout(&out);
+        let at = format!("RepeatedAction tlc -tool {b}: {text}");
+        assert_eq!(out.status.code(), Some(13), "{at}");
+        assert!(
+            text.contains("4 states generated, 3 distinct states found, 1 states left on queue."),
+            "{at}"
+        );
+        assert!(
+            text.contains("The depth of the complete state graph search is 2."),
+            "{at}"
+        );
+    }
+}
+
+/// `AtomInitProgress`: starts with 1 initial state, generates it twice, then raises a liveness
+/// atom error during expansion. TLC reports 1 generated initial state with tool code 2190, not
+/// 3 with code 2191, and closes with (3, 1, 0, 1)
+#[test]
+fn expansion_atom_error_preserves_init_progress_counts() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let tla = r"---- MODULE AtomInitProgress ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == (x' = x) \/ (x' = x)
+F == 1 \div (x - x) = 0
+P == []<> F
+====
+";
+    let (p, f) = write_spec(
+        dir.path(),
+        "AtomInitProgress",
+        tla,
+        "INIT Init\nNEXT Next\nPROPERTY P\n",
+    );
+    let liveness_modes: &[&[&str]] = &[&[], &["--spill", spill, "--spill-ram", "0"]];
+    for b in BACKENDS {
+        for extra in liveness_modes {
+            let mut args = vec![
+                "check",
+                arg(&p),
+                arg(&f),
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(*extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("AtomInitProgress {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(76), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(stopped(&v), (3, 1, 0, 1), "{at}");
+            assert_eq!(v["runner"]["stopped_bfs"]["init"], 1, "{at}");
+            assert_eq!(v["runner"]["stopped_bfs"]["init_generated"], 1, "{at}");
+        }
+
+        let out = tlc_tool(dir.path(), "AtomInitProgress", b);
+        let text = stdout(&out);
+        let at = format!("AtomInitProgress tlc -tool {b}: {text}");
+        assert!(
+            text.contains("@!@!@STARTMSG 2190:0 @!@!@")
+                && text.contains("Finished computing initial states: 1 distinct state generated"),
+            "{at}"
+        );
+        assert!(!text.contains("@!@!@STARTMSG 2191:0 @!@!@"), "{at}");
+        assert!(
+            text.contains("3 states generated, 1 distinct states found, 0 states left on queue."),
+            "{at}"
+        );
+        assert!(
+            text.contains("The depth of the complete state graph search is 1."),
+            "{at}"
+        );
     }
 }

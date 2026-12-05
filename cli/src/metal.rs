@@ -1111,6 +1111,20 @@ pub fn stage(
     report.stopped_bfs = parsed.stopped_bfs;
     report.init_generated = parsed.init_generated;
     let mut verdict = parsed.verdict;
+    let stop_err = ran.stop.as_ref().map_or(0, |s| s.err);
+    let ambiguous = ran
+        .stop
+        .as_ref()
+        .is_some_and(|stop| crate::cuda::ambiguous_gpu_stop(&model.meta, stop.err));
+    if ambiguous {
+        describe(report, opts, &Backend::Cpu);
+        return Ok(Stage::Trace(crate::cuda::Found {
+            gpu: crate::eligibility::Gpu::Metal,
+            level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
+            verdict,
+            replay: None,
+        }));
+    }
     let failed = ran
         .stop
         .as_ref()
@@ -1129,7 +1143,7 @@ pub fn stage(
         describe(report, opts, &Backend::Cpu);
         return Ok(Stage::Trace(crate::cuda::Found {
             gpu: crate::eligibility::Gpu::Metal,
-            level: vec![verdict.clone()],
+            level: crate::cuda::level_verdicts(&model.meta, &ran.stderr, stop_err),
             verdict,
             replay: None,
         }));

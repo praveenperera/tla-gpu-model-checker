@@ -1807,6 +1807,28 @@ impl<'a> Live<'a> {
         }
     }
 
+    /// Initial particle-tableau nodes TLC evaluates on each kept initial state in
+    /// `LiveCheck.addInitState` before checking invariants, each an ordered list of state
+    /// literals `atom << 1 | positive` indexing into `self.state`
+    pub fn init_tableau_nodes(&self) -> R<Vec<Vec<u32>>> {
+        if self.temporal.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut checks_tf = Vec::new();
+        for Temporal { f, .. } in &self.temporal {
+            for d in f.neg().disjuncts() {
+                let mut all = self.assume.clone();
+                all.push(d);
+                checks_tf.push(Tf::and(all));
+            }
+        }
+        let sols = build_solutions(&[], &checks_tf)?;
+        Ok(sols
+            .into_iter()
+            .flat_map(|s| s.nodes.into_iter().take(s.init_nodes))
+            .collect())
+    }
+
     /// The liveness section, staged over the layout `g` now has
     pub fn lower(mut self, g: &Gen<'a>, symmetry: bool) -> R<(LiveCode, Vec<String>)> {
         let mut notes = Vec::new();

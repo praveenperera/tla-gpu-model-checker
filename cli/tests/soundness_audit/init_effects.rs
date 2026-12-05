@@ -227,3 +227,45 @@ fn a_printing_state_predicate_in_a_property_is_refused() {
         assert!(m.contains("calls Print, PrintT or TLCSet"), "{at}");
     }
 }
+
+/// Init prints 100 + x while the initial tableau atom for `P` divides by zero at x = 0.
+/// TLC prints 100, reports the error, replays Init (printing 100 again), checks `Inv` (or
+/// finishes Init when no invariant fails), and exits 255. Because warpspec does not replay
+/// Init's effects a second time, it refuses the combination cleanly before printing anything
+const INIT_EFFECT_REPLAY: &str = r"---- MODULE InitEffectReplay ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in 0..2 /\ PrintT(100 + x)
+Next == UNCHANGED x
+Inv == x # 0
+P == <>((1 \div x) = 0)
+====
+";
+
+#[test]
+fn init_effects_with_failing_initial_tableau_atom_are_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for b in BACKENDS {
+        for inv in ["INVARIANT Inv\n", ""] {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let cfg = format!("INIT Init\nNEXT Next\n{inv}PROPERTY P\n");
+                let (code, v) = check(
+                    dir.path(),
+                    "InitEffectReplay",
+                    INIT_EFFECT_REPLAY,
+                    &cfg,
+                    b,
+                    extra,
+                );
+                let at = format!("{inv:?} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(1), "{at}");
+                assert_eq!(v["result"], "stopped", "{at}");
+                assert!(prints(&v).is_empty(), "{at}");
+                let m = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(m.contains("replay Init a second time"), "{at}");
+            }
+        }
+    }
+}

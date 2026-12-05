@@ -850,17 +850,16 @@ fn invariant_violation_exits_12_and_names_the_invariant() {
 fn one_levels_failures_weigh_alike_in_every_search() {
     // the level after x = 1 holds a kept x = 3, a pruned x = 4 and the deadlock at x = 2.
     // With no deadlock check TLC stops on Inv at the pruned x = 4 (LevelFailures.cfg), and on
-    // Early at the kept x = 3 before Late at x = 4 (LevelFailuresOrder.cfg), and so must the
-    // plain, compact and spill searches, which weigh the level's failures together. With it,
-    // every search reports the deadlock at x = 2, the shorter counterexample
-    // (LevelFailuresDead.cfg), where TLC reports Inv, as its queue reaches x = 4 first
+    // Early at the kept x = 3 before Late at x = 4 (LevelFailuresOrder.cfg). With deadlock
+    // checking on, TLC still stops on Inv at x = 4 first (LevelFailuresDead.cfg), because its
+    // queue expands x = 1 before x = 2, and every search mode must agree with TLC
     let dir = target().join("spill-level-failures");
     std::fs::create_dir_all(&dir).expect("spill dir");
     let spill = dir.to_str().expect("utf-8");
     for (cfg, name, trace) in [
         ("LevelFailures.cfg", "Inv", &["0", "1", "4"][..]),
         ("LevelFailuresOrder.cfg", "Early", &["0", "1", "3"][..]),
-        ("LevelFailuresDead.cfg", "deadlock", &["0", "2"][..]),
+        ("LevelFailuresDead.cfg", "Inv", &["0", "1", "4"][..]),
     ] {
         let cfg = format!("cli/tests/specs/{cfg}");
         for mode in [
@@ -955,8 +954,7 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         }
     }
 
-    // past an overflow the spill search checks, in a fresh table, successors the others' full
-    // table never took, so it can name another invariant the level fails (TLC: EarlierSeen)
+    // all three search modes replay in TLC's order and report EarlierSeen on 0 -> 2
     let (spec, cfg) = (
         "cli/tests/specs/LaterKept.tla",
         "cli/tests/specs/LaterKept.cfg",
@@ -967,8 +965,8 @@ fn a_full_table_or_another_worker_keeps_the_levels_invariant() {
         (&["--compact", "4096"][..], "EarlierSeen", ["0", "2"]),
         (
             &["--compact", "4096", "--spill", spill][..],
-            "Preferred",
-            ["1", "7"],
+            "EarlierSeen",
+            ["0", "2"],
         ),
     ] {
         let args = [&["check", spec, cfg, "--cpu", "--json"][..], &small, mode].concat();
@@ -7470,9 +7468,8 @@ fn deadlock_outranks_an_overflow_in_the_same_level() {
 #[test]
 fn deadlock_outranks_a_view_error_in_the_same_level() {
     // the initial state other than Src deadlocks, and Src's successor has a failing view; TLC
-    // reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for Src = 1. A level
-    // reports the deadlock either way, the shortest counterexample, as over an action's error
-    for (src, stuck) in [("0", 1), ("1", 0)] {
+    // reports whichever it expands first, x = 0: 75 for Src = 0 and 11 for Src = 1
+    for (src, code, result) in [("0", 75, "error"), ("1", 11, "deadlock")] {
         let cfg = format!("cli/tests/specs/ViewDeadlock{src}.cfg");
         let out = run(&[
             "check",
@@ -7484,9 +7481,11 @@ fn deadlock_outranks_a_view_error_in_the_same_level() {
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(11), "Src = {src}: {v}");
-        assert_eq!(v["result"], "deadlock", "Src = {src}: {v}");
-        assert_eq!(v["trace"][0]["vars"]["x"], stuck, "Src = {src}: {v}");
+        assert_eq!(out.status.code(), Some(code), "Src = {src}: {v}");
+        assert_eq!(v["result"], result, "Src = {src}: {v}");
+        if code == 11 {
+            assert_eq!(v["trace"][0]["vars"]["x"], 0, "Src = {src}: {v}");
+        }
     }
 }
 
@@ -8299,13 +8298,11 @@ fn dump_dot_and_coverage_match_tlc() {
             pruned: 0,
         },
         Case {
-            // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
-            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
-            // on it (75) rather than report the violation
+            // Big's step to x = 2 fails Small before Div's division by zero runs, so TLC exits
+            // 12 on Small and writes Big's step to the dump
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 75,
+            exit: 12,
             coverage: None,
             pruned: 0,
         },
@@ -8604,7 +8601,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -11241,9 +11238,8 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
-        // Small's level stops the run
-        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
+        // Big's step fails Small before Div divides by zero, matching TLC (exit 12)
+        ("cli/tests/specs/DivStep.tla", &[], "violation", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",

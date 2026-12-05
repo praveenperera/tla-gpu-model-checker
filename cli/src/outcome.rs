@@ -1002,20 +1002,22 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         let lasso_trace = v.get("counterexample").cloned();
         // a [][A]_v property's trace is a safety trace through the step that violates it
         let trace = v.get("trace").cloned();
-        // an error verdict carries no totals, so TLC's closing ones come from the search's, its
-        // depth the level of the step that failed, where the behavior ends
+        // a mid-level action-property stop carries its exact stop snapshot (`stopped_bfs`);
+        // otherwise an error verdict with no stop snapshot falls back to the search's totals
         let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
-        let stopped_bfs = match (&verdict, stats_of(v)) {
-            (Verdict::Error(_), Some(s)) => Some(StoppedBfs {
-                depth: s.depth.max(steps),
-                generated: s.generated,
-                distinct: s.distinct,
-                queue: 0,
-                init: Some(s.search.init),
-                init_generated,
-            }),
-            _ => None,
-        };
+        let stopped_bfs = v.get("stopped_bfs").and_then(StoppedBfs::of).or_else(|| {
+            match (&verdict, stats_of(v)) {
+                (Verdict::Error(_), Some(s)) => Some(StoppedBfs {
+                    depth: s.depth.max(steps),
+                    generated: s.generated,
+                    distinct: s.distinct,
+                    queue: 0,
+                    init: Some(s.search.init),
+                    init_generated,
+                }),
+                _ => None,
+            }
+        });
         return RunnerOutcome {
             verdict,
             raw,

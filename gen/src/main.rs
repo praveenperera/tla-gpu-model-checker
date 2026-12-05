@@ -2060,43 +2060,103 @@ fn order_init_checks(
         }
         Ok(Judged::Holds)
     };
+    // initial tableau nodes TLC evaluates in `LiveCheck.addInitState` before invariants: when
+    // Init has runtime effects, an error there makes TLC replay Init a second time
+    let init_nodes = if !start.is_empty() && !live.temporal.is_empty() {
+        live.init_tableau_nodes()
+            .map_err(|m| eyre!("{m} (--skip-liveness checks safety only)"))?
+    } else {
+        Vec::new()
+    };
     // the first failure: whether it is a PROPERTY's, and the length of `start` there
     let mut first = None;
     for f in found {
         match *f {
             Found::Kept { branch, .. } if !first_of_orbit(branch)? => {}
-            Found::Kept { branch, at, fx } => match judge(branch)? {
-                Judged::Holds => {}
-                Judged::Fails { property: p } => {
-                    first = Some((p, fx));
-                    // TLC stops at a failed PROPERTY even under -continue, so it checks no
-                    // pruned state after it; under -continue it goes on past a failed
-                    // invariant to the pruned states' invariants
-                    if stop {
-                        // TLC checks no state after this one, so the GPU's seed, which keeps
-                        // no order among its failures, meets no other
-                        init_pruned.clear();
-                        init.truncate(at + 1);
-                    } else if p {
-                        init_pruned.clear();
-                    } else {
-                        init_pruned.retain(|(f, _)| !property(f));
+            Found::Kept { branch, at, fx } => {
+                if !init_nodes.is_empty() {
+                    let mut evaluated: HashMap<usize, bool> = HashMap::new();
+                    for node in &init_nodes {
+                        for &lit in node {
+                            let a = (lit >> 1) as usize;
+                            let pos = lit & 1 != 0;
+                            let val = match evaluated.get(&a).copied() {
+                                Some(v) => v,
+                                None => {
+                                    let atom = &live.state[a];
+                                    let ok = if matches!(atom.kind, liveness::AtomKind::Pred) {
+                                        let mut cx = Cx {
+                                            init: true,
+                                            when: rt::When::InitState,
+                                            assigns: init_brs[branch].assigns.clone(),
+                                            ..Default::default()
+                                        };
+                                        let (held, runs) =
+                                            g.rt.probe(|| g.ev(&mut cx, &atom.env, atom.ast));
+                                        let raised = cx
+                                            .checks
+                                            .iter()
+                                            .any(|(c, k)| c == "false" && k.raises());
+                                        match held {
+                                            Ok(V::C(CV::Bool(b)))
+                                                if !runs && !raised && cx.checks.is_empty() =>
+                                            {
+                                                Some(b)
+                                            }
+                                            _ => None,
+                                        }
+                                    } else {
+                                        None
+                                    };
+                                    let Some(b) = ok else {
+                                        bail!(
+                                            "liveness atom {} on an initial state cannot run with Init's Print, PrintT or TLCSet effects: an error evaluating it makes TLC replay Init a second time, which warpspec does not reproduce (--skip-liveness checks safety only)",
+                                            atom.label
+                                        );
+                                    };
+                                    evaluated.insert(a, b);
+                                    b
+                                }
+                            };
+                            if val != pos {
+                                break;
+                            }
+                        }
                     }
-                    break;
                 }
-                // the search runs the effects of the Init branches after this state before
-                // these checks, where TLC runs them after
-                Judged::Runs(e) if fx < start.len() => return Err(e),
-                // a pruned state that fails comes later, or effects TLC skips once this state
-                // fails, so TLC's order needs this state's checks
-                Judged::Runs(e) | Judged::Unknown(e)
-                    if !init_pruned.is_empty() || (stop && fx < start.len()) =>
-                {
-                    return Err(e);
+                match judge(branch)? {
+                    Judged::Holds => {}
+                    Judged::Fails { property: p } => {
+                        first = Some((p, fx));
+                        // TLC stops at a failed PROPERTY even under -continue, so it checks no
+                        // pruned state after it; under -continue it goes on past a failed
+                        // invariant to the pruned states' invariants
+                        if stop {
+                            // TLC checks no state after this one, so the GPU's seed, which keeps
+                            // no order among its failures, meets no other
+                            init_pruned.clear();
+                            init.truncate(at + 1);
+                        } else if p {
+                            init_pruned.clear();
+                        } else {
+                            init_pruned.retain(|(f, _)| !property(f));
+                        }
+                        break;
+                    }
+                    // the search runs the effects of the Init branches after this state before
+                    // these checks, where TLC runs them after
+                    Judged::Runs(e) if fx < start.len() => return Err(e),
+                    // a pruned state that fails comes later, or effects TLC skips once this state
+                    // fails, so TLC's order needs this state's checks
+                    Judged::Runs(e) | Judged::Unknown(e)
+                        if !init_pruned.is_empty() || (stop && fx < start.len()) =>
+                    {
+                        return Err(e);
+                    }
+                    // nothing after this state is left to settle
+                    Judged::Runs(_) | Judged::Unknown(_) => break,
                 }
-                // nothing after this state is left to settle
-                Judged::Runs(_) | Judged::Unknown(_) => break,
-            },
+            }
             Found::Pruned { fx, kept } => {
                 first = Some((property(&init_pruned[0].0), fx));
                 let mut head = true;

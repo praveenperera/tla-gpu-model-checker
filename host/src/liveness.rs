@@ -93,6 +93,8 @@ struct Expansion<St> {
     events: u64,
     /// Where `action` was met
     action_at: At,
+    /// Whether `action` failed on a newly discovered state in an ordered search
+    action_new: bool,
     /// Where the first error bit of `err` was raised
     err_at: Option<At>,
     /// a step atom whose evaluation raised an error (1-based)
@@ -106,7 +108,7 @@ struct Expansion<St> {
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, events: 0, action_at: (0, 0), err_at: None, atom_err: 0, ordered_atom: None, io: None }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, events: 0, action_at: (0, 0), action_new: false, err_at: None, atom_err: 0, ordered_atom: None, io: None }
     }
 
     fn bytes(&self) -> usize {
@@ -252,7 +254,9 @@ impl<P: Spec> EdgeSink<'_, P> {
         // TLC checks a new successor's invariants as it generates it, before the `[][A]_v`
         // conjuncts on the step to it, and stops at the first that fails (Worker.addElement).
         // A state the map lacks may be one a run holds, which is not new
+        let mut ordered_added = false;
         if real && self.ordered && fresh && self.unspilled(fp) && self.checked.lock().unwrap_or_else(PoisonError::into_inner).insert(fp) {
+            ordered_added = true;
             let c = P::invariants_hold(t);
             if c != 0 {
                 self.out.inv = first_failure(self.out.inv, c);
@@ -284,6 +288,7 @@ impl<P: Spec> EdgeSink<'_, P> {
             self.out.action = fail.map(|f| (f, self.cur_id, StepTo::Kept(*t)));
             if self.out.action.is_some() {
                 self.out.action_at = (self.cur_id, self.out.events);
+                self.out.action_new = ordered_added;
                 self.fail(0);
             }
         }
@@ -447,7 +452,8 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
         // TLC checks a new successor's invariants as it adds it, before the `[][A]_v`
         // conjuncts on the step to it (Worker.addElement)
         let fp = self.nodes.fp::<P>(t);
-        if self.new.contains(&fp) && self.met.insert(fp) {
+        let added = self.new.contains(&fp) && self.met.insert(fp);
+        if added {
             self.out.distinct += 1;
             let c = P::invariants_hold(t);
             if c != 0 {
@@ -468,6 +474,7 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
             }
         });
         if let Some(f) = fail {
+            self.out.stop_new = added;
             self.stop(Stop::Action(f, self.cur_id, StepTo::Kept(*t)));
         } else if self.next_fps.insert(fp) {
             self.next.push(*t);
@@ -1245,6 +1252,7 @@ fn explore<P: Spec>(
         let mut action = None;
         // where the level's first action failure and first error were met
         let (mut action_at, mut err_at): (Option<At>, Option<At>) = (None, None);
+        let mut action_new = false;
         let mut atom_err = 0;
         let mut ordered_atom = None;
         let (mut ierr, mut iinv, mut iaerr) = (0, 0, 0);
@@ -1343,6 +1351,7 @@ fn explore<P: Spec>(
                 tot.gen_in += p.gen_in;
                 if action.is_none() && p.action.is_some() {
                     action_at = Some(p.action_at);
+                    action_new = p.action_new;
                 }
                 action = action.or(p.action);
                 err_at = err_at.or(p.err_at);
@@ -1429,6 +1438,8 @@ fn explore<P: Spec>(
         }
 
         tot.distinct = g.states() as u64;
+        let mut action_stop = None;
+        let mut action_depth = None;
         if safety && !ordered && (err | ierr != 0 || action.is_some() || atom_err != 0 || iaerr != 0 || src_here.is_some()) {
             // TLC stops at the first failure it meets, in the order one worker generates the
             // level, finishing each source state's temporal graph checks before expanding the
@@ -1437,20 +1448,27 @@ fn explore<P: Spec>(
             tot.gen_all = gen_all0 + r.gen_all;
             tot.gen_in = gen_in0 + r.gen_in;
             tot.distinct = (hi as u64) + r.distinct;
+            let depth = tot.depth + u64::from(r.distinct > 0);
+            let at = crate::progress::Stop {
+                start: (tot.depth, gen_all0, hi as u64),
+                depth,
+                generated: tot.gen_all,
+                distinct: tot.distinct,
+                queue: r.queue - u64::from(r.stop_new),
+            };
             match r.stop {
                 Some(Stop::Safety(stop)) => {
-                    crate::progress::stopped(Some(crate::progress::Stop {
-                        start: (tot.depth, gen_all0, hi as u64),
-                        depth: tot.depth + u64::from(r.distinct > 0),
-                        generated: tot.gen_all,
-                        distinct: tot.distinct,
-                        queue: r.queue - u64::from(r.stop_new),
-                    }));
+                    crate::progress::stopped(Some(at));
                     stop.check::<P>(err | ierr, first_failure(iinv, pruned))?
                 }
-                Some(Stop::Action(f, from, to)) => action = Some((f, from, to)),
+                Some(Stop::Action(f, from, to)) => {
+                    action_depth = Some(depth);
+                    crate::progress::stopped(Some(at));
+                    action_stop = crate::progress::last_level();
+                    action = Some((f, from, to));
+                }
                 Some(Stop::Atom { base, code }) => {
-                    crate::progress::level(tot.depth + u64::from(r.distinct > 0), tot.gen_all, tot.distinct, r.queue);
+                    crate::progress::stopped(Some(at));
                     atom_error::<P>(base, code, false)?;
                 }
                 None => bail!("checker error: the level at depth {} failed where its replay in order did not", tot.depth),
@@ -1462,6 +1480,22 @@ fn explore<P: Spec>(
                 _ => (err, pruned),
             };
             check::<P>(err | ierr, first_failure(iinv, pruned))?;
+            if let Some((cur_id, _)) = action_at
+                && action.is_some()
+            {
+                let added = tot.distinct.saturating_sub(hi as u64);
+                let depth = tot.depth + u64::from(added > 0);
+                let at = crate::progress::Stop {
+                    start: (tot.depth, gen_all0, hi as u64),
+                    depth,
+                    generated: tot.gen_all,
+                    distinct: tot.distinct,
+                    queue: (hi - 1 - cur_id as usize) as u64 + added - u64::from(action_new),
+                };
+                action_depth = Some(depth);
+                crate::progress::stopped(Some(at));
+                action_stop = crate::progress::last_level();
+            }
         } else {
             // an error generating a successor (an overflow, say) leaves the graph without a
             // step; the invariants' verdicts and deadlock are the search by orbits'
@@ -1478,7 +1512,13 @@ fn explore<P: Spec>(
                     property,
                     lasso: None,
                 };
-                let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
+                // keep `tot.depth` at the expanded level for `run_counted`'s caller (`explore`),
+                // while reporting TLC's state-graph depth at the stop
+                let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };
+                let mut out = report::<P>(&reported, (g.states(), g.edges()), start, v.json(), None, mem);
+                if let Some(at) = action_stop {
+                    out["stopped_bfs"] = at;
+                }
                 if let Some(text) = text {
                     // the trace goes to stderr as TLC prints it and into the JSON
                     let g = g.finish(mem)?;
@@ -1512,14 +1552,18 @@ fn explore<P: Spec>(
                         return atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false).map(|()| unreachable!("a nonzero code is an error"));
                     }
                 };
+                let reported = Totals { depth: action_depth.unwrap_or(tot.depth), ..*tot };
                 let mut out = report::<P>(
-                    tot,
+                    &reported,
                     counts,
                     start,
                     json!({"status": "property_error", "kind": "action", "property": property, "raised": raised}),
                     None,
                     mem,
                 );
+                if let Some(at) = action_stop {
+                    out["stopped_bfs"] = at;
+                }
                 out["violation"] = json!({"kind": "action property error", "name": property});
                 if let Some(text) = text {
                     let mut head = format!("Error: Evaluating action property {property} failed.");

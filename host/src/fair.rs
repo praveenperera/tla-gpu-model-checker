@@ -436,7 +436,8 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
         // TLC checks a new successor's invariants as it adds it, before the `[][A]_v`
         // conjuncts on the step to it (Worker.addElement)
         let fp = P::fingerprint(t);
-        if self.seen.insert(fp) {
+        let added = self.seen.insert(fp);
+        if added {
             self.next.push(*t);
             if counted {
                 self.f.distinct += 1;
@@ -447,7 +448,11 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
                 }
             }
         }
+        let was_failed = self.failed();
         self.step(t, true);
+        if !was_failed && self.f.action.is_some() && added {
+            self.f.stop_new = true;
+        }
         if !self.failed() && self.cur_fps.insert(fp) {
             self.cur_next.push(*t);
         }
@@ -528,9 +533,7 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
                 }
             }
             if target && sink.failed() {
-                if sink.f.stopped.is_some() {
-                    sink.f.queue = (level.len() - 1 - i) as u64 + sink.f.distinct - u64::from(sink.f.stop_new);
-                }
+                sink.f.queue = (level.len() - 1 - i) as u64 + sink.f.distinct - u64::from(sink.f.stop_new);
                 break;
             }
         }
@@ -716,24 +719,32 @@ pub fn run<P: Spec, D: Dev>(
             tot.gen_all = gen_all0 + f.gen_all;
             tot.gen_in = gen_in0 + f.gen_in;
             tot.distinct = hi + f.distinct;
+            let depth = tot.depth + u64::from(f.distinct > 0);
+            let at = crate::progress::Stop {
+                start: (tot.depth, gen_all0, hi),
+                depth,
+                generated: tot.gen_all,
+                distinct: tot.distinct,
+                queue: f.queue,
+            };
             if let Some(stop) = f.stopped {
-                crate::progress::stopped(Some(crate::progress::Stop {
-                    start: (tot.depth, gen_all0, hi),
-                    depth: tot.depth + u64::from(f.distinct > 0),
-                    generated: tot.gen_all,
-                    distinct: tot.distinct,
-                    queue: f.queue,
-                }));
+                crate::progress::stopped(Some(at));
                 stop.check::<P>(err, inv_code(c[ctl::INV]))?;
             }
             match f.action {
                 Some((k, true)) => {
-                    return Ok(report(
+                    tot.depth = depth;
+                    crate::progress::stopped(Some(at));
+                    let mut out = report(
                         &tot,
                         violation("action", P::meta().live.action[k].0),
                         c[ctl::EDGES],
                         None,
-                    ));
+                    );
+                    if let Some(snap) = crate::progress::last_level() {
+                        out["stopped_bfs"] = snap;
+                    }
+                    return Ok(out);
                 }
                 Some((k, false)) => {
                     // an error TLC raises too, as the Tarjan pass reports it; a check the
@@ -744,14 +755,24 @@ pub fn run<P: Spec, D: Dev>(
                         Some(Fault::Overflow) | None => None,
                     };
                     if let Some(raised) = raised {
+                        tot.depth = depth;
+                        crate::progress::stopped(Some(at));
                         let property = P::meta().live.action[k].0;
                         let mut v = json!({"status": "property_error", "kind": "action", "property": property, "raised": raised});
                         v["violation"] = json!({"kind": "action property error", "name": property});
-                        return Ok(report(&tot, v, c[ctl::EDGES], None));
+                        let mut out = report(&tot, v, c[ctl::EDGES], None);
+                        if let Some(snap) = crate::progress::last_level() {
+                            out["stopped_bfs"] = snap;
+                        }
+                        return Ok(out);
                     }
+                    crate::progress::stopped(Some(at));
                     atom_error::<P>(P::meta().live.state_atoms, u64::from(P::meta().live.action[k].1) + 1, false)?;
                 }
                 None => {}
+            }
+            if f.step != 0 || f.state != 0 {
+                crate::progress::stopped(Some(at));
             }
             atom_error::<P>(P::meta().live.state_atoms, f.step, false)?;
             atom_error::<P>(0, f.state, false)?;
@@ -1988,6 +2009,7 @@ mod tests {
                 gen_all: 1,
                 gen_in: 1,
                 distinct: 1,
+                stop_new: true,
                 ..Firsts::default()
             }
         );
@@ -2004,6 +2026,7 @@ mod tests {
                 gen_all: 1,
                 gen_in: 1,
                 distinct: 1,
+                stop_new: true,
                 ..Firsts::default()
             }
         );

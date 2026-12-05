@@ -585,15 +585,15 @@ pub(crate) enum SafetyStop {
 
 impl SafetyStop {
     /// Stops the run on this failure, with `err` and `inv` the level's error bits and lowest
-    /// failing invariant code. A value outside the encoding, an overflow or an invariant's,
-    /// may be the layout's own limit, past which TLC goes on to the level's other failures,
-    /// so it is reported as the level's, which settles it with a wider layout
+    /// failing invariant code. A successor outside the encoding may be the layout's own limit,
+    /// past which TLC goes on to a failed invariant in the same level, so it is reported as the
+    /// level's (without a later deadlock hiding it), which settles it with a wider layout
     pub(crate) fn check<P: Spec>(self, err: u64, inv: u32) -> Result<()> {
         let capacity = err & !SPEC_ERRORS;
         match self {
-            Self::Invariant(code) if !matches!(InvFailure::parse::<P>(code)?, InvFailure::Overflow(_)) => check::<P>(ERR_INVARIANT | capacity, code),
+            Self::Invariant(code) => check::<P>(ERR_INVARIANT | capacity, code),
             Self::Deadlock => check::<P>(ERR_DEADLOCK | capacity, 0),
-            Self::Invariant(_) | Self::Overflow => check::<P>(err, inv),
+            Self::Overflow => check::<P>(err & !ERR_DEADLOCK, inv),
         }
     }
 }
@@ -605,30 +605,68 @@ pub(crate) struct LevelStop {
     pub at: crate::progress::Stop,
 }
 
-impl LevelStop {
-    /// Whether this is the failure that `check` reports for a level with error bits `err` and
-    /// lowest failing invariant code `inv`: several workers may meet another one of the
-    /// level's failures first, which the run reports instead
-    fn reports<P: Spec>(&self, err: u64, inv: u32) -> bool {
-        match (Cause::of::<P>(err, inv), self.stop) {
-            (Ok(Some(Cause::Deadlock)), SafetyStop::Deadlock) | (Ok(Some(Cause::Overflow)), SafetyStop::Overflow) => true,
-            (Ok(Some(Cause::Invariant { code, .. })), SafetyStop::Invariant(c)) => code == c,
-            _ => false,
+/// Result of replaying a failing level on one worker in TLC's BFS order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum StopReplay {
+    /// Replaying met this first failure and its TLC totals
+    Found(LevelStop),
+    /// Replaying from Init exceeded `RECOUNT_STATES` before reaching the failing level
+    TooLarge,
+    /// Replaying met no failure (for example, a full table dropped states, or a multi-worker
+    /// SYMMETRY/VIEW race admitted another orbit representative)
+    NoFailure,
+}
+
+/// Stops a level past Init with error bits `err` and lowest failing invariant code `inv` on the
+/// first failure TLC meets in that level, recording TLC's totals there (`stopped_bfs`) and
+/// returning that failure as `Stopped`. `find` replays the level on one worker in TLC's order
+/// when the level has a spec error and no runtime operators. If replay is unavailable past
+/// `RECOUNT_STATES` and the level's failures could disagree on which TLC reports first, stops
+/// with an explicit error instead of guessing
+pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, find: impl FnOnce() -> StopReplay) -> Result<()> {
+    if Cause::of::<P>(err, inv)?.is_none() {
+        return check_err(err);
+    }
+    if P::meta().runtime.is_some() {
+        return check::<P>(err, inv);
+    }
+    match find() {
+        StopReplay::Found(found) => {
+            crate::progress::stopped(Some(found.at));
+            found.stop.check::<P>(err, inv)
+        }
+        StopReplay::TooLarge => {
+            let ambiguous_kind = (err & ERR_DEADLOCK != 0) && (err & (ERR_INVARIANT | ERR_ENCODING) != 0);
+            let ambiguous_inv = (err & ERR_INVARIANT != 0) && multi_inv;
+            if ambiguous_kind || ambiguous_inv {
+                bail!("the failing level had multiple failures past the {RECOUNT_STATES}-state replay limit, so warpspec cannot tell which failure TLC reports first; rerun without --compact or --spill");
+            }
+            crate::progress::stopped(None);
+            check::<P>(err, inv)
+        }
+        StopReplay::NoFailure => {
+            crate::progress::stopped(None);
+            check::<P>(err, inv)
         }
     }
 }
 
-/// Leaves TLC's totals at the failure a level with error bits `err` and lowest failing
-/// invariant code `inv` stops on for the run's report of where it stopped (`stopped_bfs`),
-/// which `find` gives by expanding the level again on one worker in TLC's order. The totals
-/// are the level's when `find` gives none, or a failure the level does not report, so the
-/// last call for a level settles them. A model with TLC runtime operators keeps the level's:
-/// their effects already ran
-pub(crate) fn note_stop<P: Spec>(err: u64, inv: u32, find: impl FnOnce() -> Option<LevelStop>) {
-    if P::meta().runtime.is_some() || !matches!(Cause::of::<P>(err, inv), Ok(Some(_))) {
-        return;
+/// Stops Init with error bits `err` and lowest failing invariant code `inv` on the first
+/// initial state that fails in TLC's order
+pub(crate) fn check_init_stop<P: Spec>(err: u64, inv: u32) -> Result<()> {
+    if err & ERR_INVARIANT != 0 && P::meta().runtime.is_none() {
+        let mut seen = std::collections::HashSet::new();
+        for s in P::init() {
+            if seen.insert(P::fingerprint(s)) {
+                let c = P::invariants_hold(s);
+                if c != 0 {
+                    let capacity = err & !SPEC_ERRORS;
+                    return check::<P>(ERR_INVARIANT | capacity, c);
+                }
+            }
+        }
     }
-    crate::progress::stopped(find().filter(|s| s.reports::<P>(err, inv)).map(|s| s.at));
+    check::<P>(err, inv)
 }
 
 /// A level's expansion on one worker in TLC's order: where it stopped, or the next level
@@ -741,28 +779,30 @@ where
 const RECOUNT_STATES: u64 = 1 << 22;
 
 /// The first failure a one-worker search from Init meets, with TLC's totals there, for a
-/// search that no longer holds the failing level's states (`--compact`, `--spill`). None when
-/// the search meets none past Init, Init's states fail, or it passes `RECOUNT_STATES`
-pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> Option<LevelStop> {
+/// search that no longer holds the failing level's states (`--compact`, `--spill`)
+pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> StopReplay {
     if P::meta().runtime.is_some() || init_pruned_inv::<P>() != 0 {
-        return None;
+        return StopReplay::NoFailure;
     }
     let mut seen = std::collections::HashSet::new();
     let mut cur = Vec::new();
     for s in P::init() {
         if seen.insert(P::fingerprint(s)) {
             if P::invariants_hold(s) != 0 {
-                return None;
+                return StopReplay::NoFailure;
             }
             cur.push(*s);
         }
     }
     let (mut depth, mut generated) = (0, P::meta().init_generated);
-    while !cur.is_empty() && seen.len() as u64 <= RECOUNT_STATES {
+    while !cur.is_empty() {
+        if seen.len() as u64 > RECOUNT_STATES {
+            return StopReplay::TooLarge;
+        }
         depth += 1;
         let start = (depth, generated, seen.len() as u64);
         match run_level::<P>(&cur, cur.len() as u64, start, &|fp| !seen.contains(&fp), true, deadlock) {
-            LevelRun::Stopped(s) => return Some(s),
+            LevelRun::Stopped(s) => return StopReplay::Found(s),
             LevelRun::Done { next, generated: g } => {
                 generated += g;
                 seen.extend(next.iter().map(P::fingerprint));
@@ -770,7 +810,7 @@ pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> Option<LevelStop> {
             }
         }
     }
-    None
+    StopReplay::NoFailure
 }
 
 /// `err` with its deadlock bit cleared unless the run checks deadlock: the kernels and the
@@ -1788,16 +1828,26 @@ fn filter_insert<P: Spec>(
             }
         },
     );
-    let inv = fresh.iter().fold(expanded.1, |a, f| first_failure(a, f.inv));
+    let mut multi_inv = false;
+    let inv = fresh.iter().fold(expanded.1, |a, f| {
+        if a != 0 && f.inv != 0 && a != f.inv {
+            multi_inv = true;
+        }
+        first_failure(a, f.inv)
+    });
     let err = fresh
         .iter()
         .fold(expanded.0, |a, f| {
             a | f.err
         });
     if depth > 0 {
-        note_stop::<P>(err, inv, || recount_stop::<P>(deadlock));
+        // also treat multiple configured invariants in a single worker bucket as ambiguous if
+        // recount_stop ever passes RECOUNT_STATES
+        let multi = multi_inv || P::meta().invariant_names.len() > 1;
+        check_level_stop::<P>(err, inv, multi, || recount_stop::<P>(deadlock))?;
+    } else {
+        check_init_stop::<P>(err, inv)?;
     }
-    check::<P>(err, inv)?;
 
     // the filter phase has ended, so these inserts race only with each other, and every key is
     // distinct: the level table let one copy of each through
@@ -1869,7 +1919,8 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         tot.depth += 1;
         crate::rt::set_level(tot.depth);
         tot.widest = tot.widest.max(width as u64);
-        crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width as u64);
+        let gen_all0 = tot.gen_all;
+        crate::progress::level(tot.depth, gen_all0, tot.distinct, width as u64);
         let sinks = par_over(&cur, threads, || LevelSink::<P>::new(&level), |sink, s| {
             if P::successors(s, inline, sink) == 0 && deadlock {
                 sink.err |= ERR_DEADLOCK;
@@ -1886,15 +1937,20 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             cands.extend(s.cand.0);
         }
 
-        // a deadlock outranks whatever the filter could find in the level; its totals are
-        // TLC's at the first failure, when that is the deadlock, and the level's new states
-        // are those the compact set lacks
+        // a deadlock ends the level before the filter: replay in TLC's one-worker order to pick
+        // whichever failure TLC meets first along with its totals (`cur` is already in that order
+        // on one worker; with several workers, recount from Init)
         if err & ERR_DEADLOCK != 0 {
-            note_stop::<P>(err, 0, || match run_level::<P>(cur.iter().flatten(), width as u64, (tot.depth, tot.gen_all, tot.distinct), &|fp| !v.has(fp), false, deadlock) {
-                LevelRun::Stopped(s) => Some(s),
-                LevelRun::Done { .. } => None,
-            });
-            check::<P>(err, 0)?;
+            check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
+                if threads == 1 {
+                    match run_level::<P>(cur.iter().flatten(), width as u64, (tot.depth, gen_all0, tot.distinct), &|fp| !v.has(fp), false, deadlock) {
+                        LevelRun::Stopped(s) => StopReplay::Found(s),
+                        LevelRun::Done { .. } => StopReplay::NoFailure,
+                    }
+                } else {
+                    recount_stop::<P>(deadlock)
+                }
+            })?;
         }
 
         // this level's states are expanded; free them before the filter allocates the next
@@ -2742,20 +2798,24 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         }
 
         // a level's errors stop the run once all of it has run, whichever worker found them,
-        // with TLC's totals at the failure: the level's new states are the next level's and
-        // the waiting ones the table lacks
+        // replaying in TLC's one-worker order so verdict, trace and totals agree: on one worker
+        // `cur` is already in that order (with new states in `part.next` and `part.pending`);
+        // with several workers, recount from Init so worker chunk order cannot change the stop
         if !seed {
-            note_stop::<P>(part.err, part.inv, || {
-                let mut new: std::collections::HashSet<u64> = part.next.iter().flatten().map(P::fingerprint).collect();
-                new.extend(table.lacks::<P>(&part.pending, threads).into_iter().map(P::fingerprint));
-                match run_level::<P>(cur.iter().flatten(), width, (tot.depth, tot.gen_all, tot.distinct), &|fp| new.contains(&fp), false, deadlock) {
-                    LevelRun::Stopped(s) => Some(s),
-                    LevelRun::Done { .. } => None,
+            check_level_stop::<P>(part.err, part.inv, P::meta().invariant_names.len() > 1, || {
+                if threads == 1 {
+                    let mut new: std::collections::HashSet<u64> = part.next.iter().flatten().map(P::fingerprint).collect();
+                    new.extend(table.lacks::<P>(&part.pending, threads).into_iter().map(P::fingerprint));
+                    match run_level::<P>(cur.iter().flatten(), width, (tot.depth, tot.gen_all, tot.distinct), &|fp| new.contains(&fp), false, deadlock) {
+                        LevelRun::Stopped(s) => StopReplay::Found(s),
+                        LevelRun::Done { .. } => StopReplay::NoFailure,
+                    }
+                } else {
+                    recount_stop::<P>(deadlock)
                 }
-            });
-        }
-        check::<P>(part.err, part.inv)?;
-        if seed {
+            })?;
+        } else {
+            check_init_stop::<P>(part.err, part.inv)?;
             init_error::<P>()?;
         }
         // Init's states go through the emit site unexpanded, so the seed level counts none
@@ -2830,14 +2890,19 @@ pub mod gpu {
 
     /// `check` over a launch's stats, with Init's pruned failures folded in: no kernel sees
     /// a pruned initial state, since the generated model decides those when it is generated
-    fn check_stats<P: Spec>(st: &[u64], deadlock: bool) -> Result<()> {
-        let pruned = if PRUNED_CHECKS {
+    fn check_stats<P: Spec>(st: &[u64], depth: u64, deadlock: bool) -> Result<()> {
+        let pruned = if PRUNED_CHECKS && depth == 0 {
             init_pruned_inv::<P>()
         } else {
             0
         };
         let err = mask_deadlock(st[3], deadlock) | if pruned != 0 { ERR_INVARIANT } else { 0 };
-        check::<P>(err, first_failure(inv_code(st[4]), pruned))
+        let inv = first_failure(inv_code(st[4]), pruned);
+        if depth > 0 {
+            check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || recount_stop::<P>(deadlock))
+        } else {
+            check_init_stop::<P>(err, inv)
+        }
     }
 
     pub(crate) fn cfg(threads: u64) -> LaunchConfig {
@@ -2937,7 +3002,7 @@ pub mod gpu {
             let t_level = Instant::now();
             let n_cand = stream.clone_dtoh(&cand_len)?[0];
             let st = stream.clone_dtoh(&stats)?;
-            check_stats::<P>(&st, deadlock)?;
+            check_stats::<P>(&st, tot.depth, deadlock)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
             }
@@ -3048,7 +3113,7 @@ pub mod gpu {
         loop {
             let n_cur = stream.clone_dtoh(&next_len)?[0];
             let st = stream.clone_dtoh(&stats)?;
-            check_stats::<P>(&st, deadlock)?;
+            check_stats::<P>(&st, tot.depth, deadlock)?;
             if tot.depth == 0 {
                 init_error::<P>()?;
             }

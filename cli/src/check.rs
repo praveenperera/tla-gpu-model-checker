@@ -685,8 +685,10 @@ fn run_into(
             note_to(report, opts, n);
         }
         // the rerun stops on the same failure, so its counts stand for TLC's totals where the
-        // verdict carries none
-        if verdict.stats().is_none() {
+        // verdict carries none (or stopped mid-level on an action property)
+        if verdict.stats().is_none()
+            || matches!(verdict, Verdict::PropertyViolated { ref kind, .. } if kind == "action")
+        {
             report.stopped_bfs = parsed.stopped_bfs;
         }
         report.init_generated = parsed.init_generated;

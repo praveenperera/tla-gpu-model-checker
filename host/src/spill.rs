@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::Totals;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};
-use crate::generated::{LevelStop, Spec, check, init_error, init_pruned_inv, mask_deadlock, note_stop, recount_stop};
+use crate::generated::{Spec, StopReplay, check_init_stop, check_level_stop, init_error, init_pruned_inv, mask_deadlock, recount_stop};
 use tier::{Checkpoints, Handover, Put, Resume, Save, Shape};
 pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
 
@@ -89,9 +89,9 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     let check = |err: u64, inv: u32| {
         let err = mask_deadlock(err, deadlock);
         if seeded.get() {
-            stop_totals::<P>(&found, err, inv, deadlock);
+            return stop_level::<P>(&found, err, inv, deadlock);
         }
-        check::<P>(err, inv)?;
+        check_init_stop::<P>(err, inv)?;
         if !seeded.replace(true) {
             init_error::<P>()?;
         }
@@ -104,11 +104,11 @@ pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usi
     Ok((totals(&t), report, paused))
 }
 
-/// Leaves TLC's totals at the failure a level past Init stops on: the tier no longer holds the
-/// level's states, so a search from Init finds it once (`recount_stop`), kept in `found` for
-/// each check of the level, the last of which settles the totals
-fn stop_totals<P: Spec>(found: &std::cell::OnceCell<Option<LevelStop>>, err: u64, inv: u32, deadlock: bool) {
-    note_stop::<P>(err, inv, || *found.get_or_init(|| recount_stop::<P>(deadlock)));
+/// Stops a level past Init on the first failure TLC meets, with TLC's totals there: the tier
+/// no longer holds the level's states, so a search from Init finds it once (`recount_stop`),
+/// kept in `found` across the tier's checks of the level
+fn stop_level<P: Spec>(found: &std::cell::OnceCell<StopReplay>, err: u64, inv: u32, deadlock: bool) -> Result<()> {
+    check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || *found.get_or_init(|| recount_stop::<P>(deadlock)))
 }
 
 /// A search the plain CPU search began with an auto-sized table and hands over partway through
@@ -171,10 +171,12 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
     let found = std::cell::OnceCell::new();
     let check = |err: u64, inv: u32| {
         let err = mask_deadlock(err, deadlock);
-        if !at_init.replace(false) {
-            stop_totals::<P>(&found, err, inv, deadlock);
+        if !at_init.get() {
+            return stop_level::<P>(&found, err, inv, deadlock);
         }
-        check::<P>(err, inv)
+        check_init_stop::<P>(err, inv)?;
+        at_init.set(false);
+        Ok(())
     };
     // Init's pruned failures, when this is Init's level, are among the handed-over counts
     let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default(), orbits: orbits::<P>() };
