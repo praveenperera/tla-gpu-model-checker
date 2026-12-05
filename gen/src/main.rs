@@ -2696,6 +2696,7 @@ fn builtins_config(
             })
             .collect(),
         models: cfg_models(cfg, scoped),
+        max_set_size: args.max_set_size.max(1),
         effects: if args.no_effects {
             const_eval::Effects::Withhold
         } else {
@@ -2838,7 +2839,6 @@ fn new_gen<'a>(
         startup: Vec::new(),
         tlc_ints: false,
         walk_assigned: false,
-        max_set_size: cv::DEFAULT_MAX_SET_SIZE,
     }
 }
 
@@ -2877,7 +2877,6 @@ fn compile_staged(
     );
     g.tlc_ints = args.tlc_ints;
     g.walk_assigned = args.walk_assigned;
-    g.max_set_size = args.max_set_size.max(1);
     check_constants(&modules, &g.defs, &cfg)?;
     if let Some(n) = modules.iter().find_map(|m| let_register_write(m, &g.defs)) {
         bail!(

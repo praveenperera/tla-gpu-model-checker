@@ -1364,3 +1364,78 @@ fn tier0_successor_fault_exit_codes_and_incomplete_counts_match_tlc() {
         );
     }
 }
+
+#[test]
+fn a_module_exception_in_next_keeps_tlcs_exit_code_on_every_auto_path() {
+    // DivNext's `x \div 0` is TLC's standard-module exception: exit 255, the trace x = 0, and
+    // 1 generated, 1 distinct, 0 queued, depth 1. The compiled runners raise it as exit 75,
+    // so a cold check keeps the interpreter's verdict, and a promoted or warm one asks it
+    let spec = "interp/tests/specs/DivNext.tla";
+    let check = |extra: &[&str], env: &[(&str, &str)], dir: &std::path::Path| {
+        let mut args = vec!["check", spec, "--cpu", "--json"];
+        args.extend_from_slice(extra);
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(&args)
+            .arg("--cache-dir")
+            .arg(dir)
+            .env("WARPSPEC_GEN", harness::generator())
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .envs(env.iter().copied())
+            .current_dir(harness::repo())
+            .output()
+            .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    let tlcs = |at: &str, code: Option<i32>, v: &Value, tier0: &str| {
+        assert_eq!(code, Some(255), "{at}: {v}");
+        assert_eq!(outcome(v), tier0, "{at}: {v}");
+        let b = &v["stopped_bfs"];
+        let n = |k: &str| b[k].as_u64();
+        assert_eq!(
+            (n("generated"), n("distinct"), n("queue"), n("depth")),
+            (Some(1), Some(1), Some(0), Some(1)),
+            "{at}: {v}"
+        );
+        let xs: Vec<&str> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| s["tla"]["x"].as_str().expect("x"))
+            .collect();
+        assert_eq!(xs, ["0"], "{at}: {v}");
+    };
+    let dir = harness::target().join("cli-test-tier0-divnext");
+    let _ = std::fs::remove_dir_all(&dir);
+    for backend in ["interp", "auto"] {
+        let (code, v) = check(&["--no-cache", "--cpu-backend", backend], &[], &dir);
+        tlcs(&format!("cold {backend}"), code, &v, "checked");
+    }
+    let (code, v) = check(&["--no-cache"], &[("WARPSPEC_TIER0_MAX_STATES", "0")], &dir);
+    tlcs("promoted", code, &v, "fallback");
+    // the JIT caches the model, so the default backend then runs it warm
+    let (code, v) = check(&["--cpu-backend", "jit"], &[], &dir);
+    assert_eq!(code, Some(75), "jit: {v}");
+    let (code, v) = check(&[], &[], &dir);
+    assert_eq!(v["cache"]["hit"], true, "warm: {v}");
+    tlcs("warm", code, &v, "fallback");
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn an_interval_subset_test_finishes_within_a_cold_time_limit() {
+    // TLC passes (0..2147483647) \subseteq (Nat \cup STRING) after walking each member;
+    // tier 0 decides it whole or hands it on within the limit, never walking 2^31 members
+    // (interp/tests/review.rs checks the deadline inside a walk it cannot skip)
+    let spec = "interp/tests/specs/SubsetDeadline.tla";
+    let out = tier0(&["check", spec, "--cpu", "--no-cache", "--json"])
+        .env("WARPSPEC_TIER0_MAX_MS", "1")
+        .output()
+        .expect("run warpspec");
+    let v = json(&out);
+    assert!(matches!(outcome(&v), "checked" | "promoted"), "{v}");
+    let seconds = v["tier0"]["seconds"].as_f64().expect("tier 0's seconds");
+    assert!(seconds < 1.0, "tier 0 took {seconds} s: {v}");
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (1, 2, 1), "{v}");
+}

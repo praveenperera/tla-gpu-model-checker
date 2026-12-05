@@ -1403,3 +1403,72 @@ fn mixed_kind_unions_empty_set_ops_max_set_size_and_successor_faults_match_tlc()
     assert_eq!(trace_states(&r), ["x=0", "x=null"]);
     assert_eq!(totals(&r), (Some((1, 1)), 2, 1, 0, 1));
 }
+
+#[test]
+fn the_configured_set_bound_reaches_every_listing_and_intervals_stay_walkable() {
+    let bound11 = Options {
+        max_set_size: 11,
+        ..Options::default()
+    };
+    // TLCEval and ToString list (1..4) \X (1..4), 16 members past -maxSetSize 11: TLC stops
+    // on the initial state x = 0 with 1 generated, 1 distinct, 1 queued, depth 1 (exit 75)
+    for name in ["EvalProductBound", "StringProductBound"] {
+        let r = run_with(name, name, &bound11).expect("checks");
+        assert!(
+            matches!(&r.verdict, Verdict::InvariantError { invariant, initial: true, message }
+                if invariant == "Inv" && message.contains("too many elements (>11)")),
+            "{name}: {:?}",
+            r.verdict
+        );
+        assert_eq!(trace_states(&r), ["x=0"], "{name}");
+        assert_eq!(totals(&r), (None, 1, 1, 1, 1), "{name}");
+        // the default bound lists it
+        assert_eq!(
+            run(name).expect("checks").verdict,
+            Verdict::Passed,
+            "{name}"
+        );
+    }
+    // TLC keeps the product in the state unlisted and fails to fingerprint it, with
+    // 1 generated and 0 distinct, which the interpreter does not reproduce, so it declines
+    match run_with("StateProductBound", "StateProductBound", &bound11) {
+        Err(Stop::MaybeEval(why)) => assert!(why.contains("too many elements (>11)"), "{why}"),
+        other => panic!("StateProductBound: expected MaybeEval, got {other:?}"),
+    }
+    // TLC walks an interval past the bound without listing it: (1..12) \subseteq Nat passes
+    let r = run_with("RangeBound", "RangeBound", &bound11).expect("RangeBound checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 1, 0, 1));
+    assert_eq!(passed("LargeSubset"), (1, 2, 1));
+    // (0..2147483647) \subseteq (Nat \cup STRING) holds on Nat, the union's first operand,
+    // without testing each member
+    let start = Instant::now();
+    assert_eq!(passed("SubsetDeadline"), (1, 2, 1));
+    assert!(
+        start.elapsed() < Duration::from_secs(5),
+        "{:?}",
+        start.elapsed()
+    );
+}
+
+#[test]
+fn a_deadline_stops_an_interval_subset_test_as_it_runs() {
+    // (0..2147483647) \subseteq ((Nat \ {5}) \cup Nat) tests the difference first, member
+    // by member, so only the evaluation's deadline stops it
+    let start = Instant::now();
+    let r = check(
+        &spec("SubsetWalk"),
+        &cfg("SubsetWalk"),
+        &Options::default(),
+        Limits {
+            max_distinct: None,
+            max_elapsed: Some(Duration::from_millis(1)),
+        },
+    );
+    assert!(matches!(r, Err(Stop::Limit(_))), "{r:?}");
+    assert!(
+        start.elapsed() < Duration::from_secs(2),
+        "{:?}",
+        start.elapsed()
+    );
+}

@@ -187,8 +187,8 @@ impl<'p> Machine<'p> {
                 }
                 if is_reducible(&a) && is_reducible(&b) {
                     let budget = self.budget();
-                    let ma = Members::of_with(&a, budget)?;
-                    let mb = Members::of_with(&b, budget)?;
+                    let ma = Members::of(&a, budget)?;
+                    let mb = Members::of(&b, budget)?;
                     // union's distinct count is at least max(|a|, |b|), so reject huge sides early
                     budget.check_set_size(ma.len() as u64)?;
                     budget.check_set_size(mb.len() as u64)?;
@@ -202,7 +202,7 @@ impl<'p> Machine<'p> {
                         let x = mb.get(i);
                         // TLC's Reducible.cup checks `!this.member(elem)` before adding,
                         // raising cross-kind comparison errors when both sides are nonempty
-                        if !value::member(&x, &a).map_err(Fault::demote_module)? {
+                        if !value::member(&x, &a, budget).map_err(Fault::demote_module)? {
                             xs.push(x);
                             budget.check_set_size(xs.len() as u64)?;
                         }
@@ -234,12 +234,12 @@ impl<'p> Machine<'p> {
                     (a, b)
                 };
                 let budget = self.budget();
-                let ms = Members::of_with(&small, budget)?;
+                let ms = Members::of(&small, budget)?;
                 let mut out = Vec::new();
                 for i in 0..ms.len() {
                     budget.tick()?;
                     let x = ms.get(i);
-                    if value::member(&x, &other).map_err(Fault::demote_module)? {
+                    if value::member(&x, &other, budget).map_err(Fault::demote_module)? {
                         out.push(x);
                         budget.check_set_size(out.len() as u64)?;
                     }
@@ -252,19 +252,22 @@ impl<'p> Machine<'p> {
                     return Ok(Value::Lazy(Rc::new(Lazy::Diff(a, b))));
                 }
                 let budget = self.budget();
-                let ma = Members::of_with(&a, budget)?;
+                let ma = Members::of(&a, budget)?;
                 let mut out = Vec::new();
                 for i in 0..ma.len() {
                     budget.tick()?;
                     let x = ma.get(i);
-                    if !value::member(&x, &b).map_err(Fault::demote_module)? {
+                    if !value::member(&x, &b, budget).map_err(Fault::demote_module)? {
                         out.push(x);
                         budget.check_set_size(out.len() as u64)?;
                     }
                 }
                 Ok(Value::set_sorted(out))
             }
-            Bi::Subseteq => Ok(Value::Bool(value::subseteq(&ev(0)?, &ev(1)?)?)),
+            Bi::Subseteq => {
+                let (a, b) = (ev(0)?, ev(1)?);
+                Ok(Value::Bool(value::subseteq(&a, &b, self.budget())?))
+            }
             Bi::Subset => {
                 let s = ev(0)?;
                 if !s.is_set() {
@@ -278,13 +281,13 @@ impl<'p> Machine<'p> {
             Bi::BigUnion => {
                 let s = ev(0)?;
                 let budget = self.budget();
-                let ms = Members::of_with(&s, budget)?;
+                let ms = Members::of(&s, budget)?;
                 let mut xs = Vec::new();
                 let mut nonempty_sets = 0usize;
                 for i in 0..ms.len() {
                     budget.tick()?;
                     let m = ms.get(i);
-                    let mm = Members::of_with(&m, budget)?;
+                    let mm = Members::of(&m, budget)?;
                     budget.check_set_size(mm.len() as u64)?;
                     if mm.len() > 0 {
                         nonempty_sets += 1;
@@ -294,7 +297,7 @@ impl<'p> Machine<'p> {
                         xs.push(mm.get(j));
                     }
                 }
-                Value::set_with(xs, budget, nonempty_sets >= 2)
+                Value::set(xs, budget, nonempty_sets >= 2)
             }
             Bi::Domain => ev(0)?.domain(),
             Bi::Seq => {
@@ -320,7 +323,7 @@ impl<'p> Machine<'p> {
             },
             Bi::Append => {
                 let mut xs = seq_of(&ev(0)?, "Append")?.to_vec();
-                xs.push(ev(1)?.normalized()?);
+                xs.push(ev(1)?.normalized(self.budget())?);
                 Ok(Value::Seq(Rc::from(xs)))
             }
             Bi::Head => {
@@ -397,7 +400,7 @@ impl<'p> Machine<'p> {
                 Ok(Value::Seq(Rc::from(out)))
             }
             Bi::IsFiniteSet => match ev(0)? {
-                Value::Lazy(l) => Ok(Value::Bool(value::finite(&l)?)),
+                Value::Lazy(l) => Ok(Value::Bool(value::finite(&l, self.budget())?)),
                 Value::Set(_) => Ok(Value::TRUE),
                 v => Err(Fault::eval(format!(
                     "Attempted to apply IsFiniteSet to {} {v}, which is not a set",
@@ -409,7 +412,7 @@ impl<'p> Machine<'p> {
             // the cardinality would not need it
             Bi::Cardinality => match ev(0)? {
                 Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
-                v @ Value::Lazy(_) => count(value::tlc_size(&v)?, "Cardinality"),
+                v @ Value::Lazy(_) => count(value::tlc_size(&v, self.budget())?, "Cardinality"),
                 v => Err(Fault::module(format!(
                     "Attempted to compute the cardinality of {} {v}, which is not a set",
                     v.describe()
@@ -454,13 +457,16 @@ impl<'p> Machine<'p> {
                     "The first argument of TLCSet should be a nonnegative integer, but instead it is {i}"
                 ))),
                 Value::Int(i) => {
-                    let v = ev(1)?.normalized()?;
+                    let v = ev(1)?.normalized(self.budget())?;
                     self.regs.borrow_mut().insert(i, v);
                     Ok(Value::TRUE)
                 }
                 v => Err(Fault::unsupported(format!("TLCSet({v}, ...)"))),
             },
-            Bi::ColonGt => Value::fun(vec![(ev(0)?, ev(1)?)]),
+            Bi::ColonGt => {
+                let (k, v) = (ev(0)?, ev(1)?);
+                Value::fun(vec![(k, v)], self.budget())
+            }
             Bi::AtAt => {
                 let (f, g) = (ev(0)?, ev(1)?);
                 let (Some(mut kv), Some(gv)) = (f.graph(), g.graph()) else {
@@ -469,14 +475,14 @@ impl<'p> Machine<'p> {
                     )));
                 };
                 for (k, v) in gv {
-                    if f.apply(&k)?.is_none() {
+                    if f.apply(&k, self.budget())?.is_none() {
                         kv.push((k, v));
                     }
                 }
-                Value::fun(kv)
+                Value::fun(kv, self.budget())
             }
             Bi::Permutations => {
-                let s = ev(0)?.members().map_err(|f| match f {
+                let s = ev(0)?.members(self.budget()).map_err(|f| match f {
                     Fault::Eval(m) => Fault::Module(m),
                     other => other,
                 })?;
@@ -496,7 +502,7 @@ impl<'p> Machine<'p> {
                             .collect(),
                     ));
                 });
-                Value::set(out)
+                Value::set(out, self.budget(), false)
             }
             Bi::SortSeq => {
                 let xs = seq_of(&ev(0)?, "SortSeq")?;
@@ -522,9 +528,11 @@ impl<'p> Machine<'p> {
             }
             Bi::ToString => {
                 let v = ev(0)?;
-                Ok(Value::Str(self.prog.interner.atom(&v.to_tla_string()?)))
+                Ok(Value::Str(
+                    self.prog.interner.atom(&v.to_tla_string(self.budget())?),
+                ))
             }
-            Bi::TlcEval => tlc_eval(ev(0)?),
+            Bi::TlcEval => tlc_eval(ev(0)?, self.budget()),
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(
                 "{bi:?}, which TLC computes from the clock or randomness"
             ))),
@@ -533,14 +541,14 @@ impl<'p> Machine<'p> {
                 let base = ev(1)?;
                 let f = self.closure_of(&args[2], env)?;
                 let choose = self.closure_of(&args[3], env)?;
-                let mut rest = ev(4)?.members()?.to_vec();
+                let mut rest = ev(4)?.members(self.budget())?.to_vec();
                 let mut order = Vec::with_capacity(rest.len());
                 while !rest.is_empty() {
                     let s = Value::set_sorted(rest.clone());
                     let x = self.apply_closure(&choose, vec![s], cx)?;
                     let at = rest
                         .iter()
-                        .position(|y| value::eq(y, &x).unwrap_or(false))
+                        .position(|y| value::eq(y, &x, self.budget()).unwrap_or(false))
                         .ok_or_else(|| {
                             Fault::eval(format!(
                                 "MapThenFoldSet's choose picked {x}, which is not in the set"
@@ -584,7 +592,7 @@ fn permute(idx: &mut Vec<usize>, k: usize, f: &mut dyn FnMut(&[usize])) {
 /// `TLCEval(v)` as TLC forces it: a set it holds lazily is listed, an interval too, and `Nat`,
 /// `Int`, `STRING` and `Seq(S)`, which TLC never lists, stay as they are. Listing any other
 /// infinite set is TLC's error
-fn tlc_eval(v: Value) -> R<Value> {
+fn tlc_eval(v: Value, budget: value::Budget<'_>) -> R<Value> {
     let Value::Lazy(l) = &v else {
         return Ok(v);
     };
@@ -593,6 +601,6 @@ fn tlc_eval(v: Value) -> R<Value> {
         l if is_unlisted(l) => Err(Fault::eval(format!(
             "Attempted to enumerate the non-enumerable set {v} computing TLCEval"
         ))),
-        l => value::materialize(l),
+        l => value::materialize(l, budget),
     }
 }

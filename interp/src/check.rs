@@ -14,7 +14,7 @@ use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
 use crate::load::{CheckKind, Program, SpecConstant};
-use crate::value::{Atom, Lazy, Value};
+use crate::value::{Atom, Budget, Lazy, Value};
 
 /// When the interpreter gives a search up for the compiled pipeline
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -410,7 +410,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
 /// one member may be a permutation other than the identity
 fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
-    let members = set.members()?;
+    let members = set.members(m.budget())?;
     if members.len() < 2 {
         return Ok(Vec::new());
     }
@@ -525,25 +525,34 @@ fn group(
 }
 
 /// `v` with each model value replaced as `p` maps it
-fn permute(v: &Value, p: &HashMap<Atom, Value>) -> R<Value> {
+fn permute(v: &Value, p: &HashMap<Atom, Value>, budget: Budget<'_>) -> R<Value> {
     Ok(match v {
         Value::Model(a) => p.get(a).cloned().unwrap_or_else(|| v.clone()),
         Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
-        Value::Set(xs) => Value::set(xs.iter().map(|x| permute(x, p)).collect::<R<_>>()?)?,
-        Value::Seq(xs) => Value::seq(xs.iter().map(|x| permute(x, p)).collect::<R<_>>()?)?,
+        Value::Set(xs) => Value::set(
+            xs.iter().map(|x| permute(x, p, budget)).collect::<R<_>>()?,
+            budget,
+            false,
+        )?,
+        Value::Seq(xs) => Value::seq(
+            xs.iter().map(|x| permute(x, p, budget)).collect::<R<_>>()?,
+            budget,
+        )?,
         Value::Rec(fs) => Value::rec(
             fs.iter()
-                .map(|(n, x)| Ok((n.clone(), permute(x, p)?)))
+                .map(|(n, x)| Ok((n.clone(), permute(x, p, budget)?)))
                 .collect::<R<_>>()?,
+            budget,
         )?,
         Value::Fun(kv) => Value::fun(
             kv.iter()
-                .map(|(k, x)| Ok((permute(k, p)?, permute(x, p)?)))
+                .map(|(k, x)| Ok((permute(k, p, budget)?, permute(x, p, budget)?)))
                 .collect::<R<_>>()?,
+            budget,
         )?,
         // an interval holds no model value, and a state keeps it as written
         Value::Lazy(l) if matches!(**l, Lazy::Interval(..)) => v.clone(),
-        Value::Lazy(_) => permute(&v.clone().normalized()?, p)?,
+        Value::Lazy(_) => permute(&v.clone().normalized(budget)?, p, budget)?,
     })
 }
 
@@ -600,7 +609,10 @@ impl<'m, 'p> Search<'m, 'p> {
                 return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
             }
             self.m.level.set(level);
-            return self.m.eval(v, &None, &Ctx::state(t))?.normalized();
+            return self
+                .m
+                .eval(v, &None, &Ctx::state(t))?
+                .normalized(self.m.budget());
         }
         let plain = Value::Seq(t.clone());
         if self.perms.is_empty() {
@@ -608,7 +620,7 @@ impl<'m, 'p> Search<'m, 'p> {
         }
         let mut best = plain.clone();
         for p in &self.perms {
-            let q = permute(&plain, p)?;
+            let q = permute(&plain, p, self.m.budget())?;
             if q < best {
                 best = q;
             }
@@ -1278,9 +1290,13 @@ mod tests {
         ]
         .into_iter()
         .collect();
-        let s = Value::seq(vec![Value::Model(a.clone()), Value::Int(1)]).unwrap();
-        let q = permute(&s, &p).unwrap();
-        assert_eq!(q, Value::seq(vec![Value::Model(b), Value::Int(1)]).unwrap());
-        let _ = crate::value::eq(&q, &s).unwrap();
+        let budget = Budget::OUTSIDE_EVAL;
+        let s = Value::seq(vec![Value::Model(a.clone()), Value::Int(1)], budget).unwrap();
+        let q = permute(&s, &p, budget).unwrap();
+        assert_eq!(
+            q,
+            Value::seq(vec![Value::Model(b), Value::Int(1)], budget).unwrap()
+        );
+        let _ = crate::value::eq(&q, &s, budget).unwrap();
     }
 }

@@ -73,6 +73,29 @@ pub const MAX_SUBSET_BASE: usize = 20;
 /// each powerset then has one form, so equal sets compare, dedup and test membership as equal
 pub const LISTED_SUBSET_BASE: usize = 12;
 
+/// The most members of a constant interval the generator walks one by one, for
+/// `\subseteq` or a quantifier, past which it is refused
+const MAX_INTERVAL_WALK: u128 = 1 << 22;
+
+/// Whether each member of the nonempty interval `lo..hi` is in `s`, told from `s`'s
+/// description where every member's membership test answers without an error, as TLC's
+/// `member` answers on each: `None` where the members must be tested one by one. A union
+/// tests its first operand first, so it is told only from that operand
+fn interval_within(lo: i64, hi: i64, s: &CV) -> Option<bool> {
+    let CV::Sym(sym) = s else {
+        return None;
+    };
+    match &**sym {
+        Sym::Interval(a, b) => Some(*a <= lo && hi <= *b),
+        Sym::Nat => Some(lo >= 0),
+        Sym::Int | Sym::Any => Some(true),
+        Sym::Cup(parts) => parts
+            .first()
+            .and_then(|p| interval_within(lo, hi, p).filter(|w| *w)),
+        _ => None,
+    }
+}
+
 /// The most members a described finite set may have for a SUBSET of it to list it as its base
 const MAX_LISTED_BASE: u128 = 1 << 16;
 
@@ -621,12 +644,77 @@ impl CV {
                 }
                 // TLC stops on any use of Any that lists it, such as its emptiness
                 Sym::Any => Err(eval_error("Shouldn't enumerate the value ANY".into())),
-                Sym::Interval(..) => Err(eval_error(
-                    "Attempted to construct a set with too many elements.".into(),
+                // TLC walks an interval without a `ValueVec`, so listing one is no error of
+                // TLC's: an operation that walks it, as `\subseteq` does, handles it itself,
+                // and the generator refuses one that would list it
+                Sym::Interval(lo, hi) => Err(format!(
+                    "listing the interval {lo}..{hi}, past -maxSetSize, which the generator keeps \
+                     described"
                 )),
             },
             _ => Err(format!("expected a set, got {self}")),
         }
+    }
+
+    /// The members of a constant set in TLC's order as a quantifier, `{e : x \in S}` or
+    /// `x \in S` in Init walks them: an interval past `-maxSetSize`, which TLC enumerates
+    /// with no `ValueVec`, is walked up to [`MAX_INTERVAL_WALK`] members and refused past it,
+    /// so a `ValueVec` the walk fills raises TLC's error where TLC does
+    pub fn walk(&self) -> R<Vec<CV>> {
+        let CV::Sym(sym) = self else {
+            return self.elems();
+        };
+        let Sym::Interval(lo, hi) = **sym else {
+            return self.elems();
+        };
+        let n = self.count().unwrap_or(u128::MAX);
+        if n > MAX_INTERVAL_WALK {
+            return Err(format!(
+                "walking the interval {lo}..{hi} of {n} members, past the {MAX_INTERVAL_WALK} \
+                 the generator walks"
+            ));
+        }
+        Ok((lo..=hi).map(CV::Int).collect())
+    }
+
+    /// `self \subseteq s` for a constant set `self`, as TLC's `isSubsetEq` decides it: each
+    /// member in order tested for membership in `s`. An interval is walked without listing
+    /// it, and a walk past [`MAX_INTERVAL_WALK`] members is refused
+    pub fn subseteq(&self, s: &CV) -> R<bool> {
+        let CV::Sym(sym) = self else {
+            for x in self.elems()? {
+                if !x.member(s)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        };
+        let Sym::Interval(lo, hi) = **sym else {
+            for x in self.elems()? {
+                if !x.member(s)? {
+                    return Ok(false);
+                }
+            }
+            return Ok(true);
+        };
+        if hi < lo {
+            return Ok(true);
+        }
+        if let Some(within) = interval_within(lo, hi, s) {
+            return Ok(within);
+        }
+        let n = (hi as i128 - lo as i128 + 1) as u128;
+        if n > MAX_INTERVAL_WALK {
+            return Err(format!(
+                "{self} \\subseteq {s}, which tests each of its {n} members"
+            ));
+        }
+        for i in lo..=hi {
+            if !CV::Int(i).member(s)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
     }
 
     /// Whether this is TLC's `Any`
@@ -759,14 +847,7 @@ impl CV {
                     }
                     // a described set, such as SUBSET (1..13), by its members, refused when it
                     // has too many to list
-                    CV::Sym(_) => {
-                        for x in self.elems()? {
-                            if !x.member(b)? {
-                                return Ok(false);
-                            }
-                        }
-                        Ok(true)
-                    }
+                    CV::Sym(_) => self.subseteq(b),
                     _ => Ok(false),
                 },
                 Sym::RecSet(fs) => match self {

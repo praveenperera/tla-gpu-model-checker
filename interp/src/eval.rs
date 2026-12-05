@@ -66,7 +66,7 @@ fn snapshot(st: St<'_>, out: &mut Vec<Option<Value>>) {
 
 /// Whether `st` assigns each variable `kept` assigns the same value, as TLC's
 /// `TLCState.isSubset`: a pair TLC cannot compare is not the same
-fn within(kept: &[Option<Value>], st: St<'_>) -> bool {
+fn within(kept: &[Option<Value>], st: St<'_>, budget: value::Budget<'_>) -> bool {
     for (i, k) in kept.iter().enumerate() {
         let Some(k) = k else { continue };
         let now = match st {
@@ -74,7 +74,7 @@ fn within(kept: &[Option<Value>], st: St<'_>) -> bool {
             St::Full(s) => s.get(i),
             St::Partial(s) => s.get(i).and_then(Option::as_ref),
         };
-        if !now.is_some_and(|now| value::same(now, k)) {
+        if !now.is_some_and(|now| value::same(now, k, budget)) {
             return false;
         }
     }
@@ -93,14 +93,14 @@ fn width(st: St<'_>) -> usize {
 impl Memo {
     /// The value kept for evaluating in `cx`, if one may be reused there. TLC evaluates a
     /// primed expression with no next state, where it never caches
-    fn get(&self, cx: &Ctx) -> Option<Value> {
+    fn get(&self, cx: &Ctx, budget: value::Budget<'_>) -> Option<Value> {
         if cx.primed {
             return None;
         }
         let kept = self.0.borrow();
         let k = kept.as_ref()?;
         let (cur, next) = k.seen.split_at(k.split);
-        (k.enabled == cx.enabled && within(cur, cx.cur) && within(next, cx.next))
+        (k.enabled == cx.enabled && within(cur, cx.cur, budget) && within(next, cx.next, budget))
             .then(|| k.value.clone())
     }
 
@@ -430,12 +430,12 @@ impl<'p> Machine<'p> {
             Expr::Eq(a, b) => {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
-                Ok(Value::Bool(value::eq(&x, &y)?))
+                Ok(Value::Bool(value::eq(&x, &y, self.budget())?))
             }
             Expr::Neq(a, b) => {
                 let x = self.eval(a, env, cx)?;
                 let y = self.eval(b, env, cx)?;
-                Ok(Value::Bool(!value::eq(&x, &y)?))
+                Ok(Value::Bool(!value::eq(&x, &y, self.budget())?))
             }
             Expr::In(a, b) => {
                 let x = self.eval(a, env, cx)?;
@@ -485,7 +485,7 @@ impl<'p> Machine<'p> {
             Expr::Choose(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
-                let members = Members::of_with(&set, budget)?;
+                let members = Members::of(&set, budget)?;
                 for i in 0..members.len() {
                     budget.tick()?;
                     let x = members.get(i);
@@ -511,7 +511,7 @@ impl<'p> Machine<'p> {
             Expr::SetFilter(b, body) => {
                 let set = self.eval(&b.set, env, cx)?;
                 let budget = self.budget();
-                let members = Members::of_with(&set, budget)?;
+                let members = Members::of(&set, budget)?;
                 let mut out = Vec::new();
                 for i in 0..members.len() {
                     budget.tick()?;
@@ -559,7 +559,7 @@ impl<'p> Machine<'p> {
                     kv.push((k, lazily(v, "[x \\in S |-> e]'s e")?));
                     Ok(true)
                 })?;
-                Value::fun(kv)
+                Value::fun(kv, self.budget())
             }
             Expr::FuncSet(d, r) => {
                 let d = self.eval(d, env, cx)?;
@@ -572,7 +572,7 @@ impl<'p> Machine<'p> {
                     .iter()
                     .map(|(a, x)| Ok((a.clone(), self.eval(x, env, cx)?)))
                     .collect::<R<Vec<_>>>()?;
-                Value::rec(fs)
+                Value::rec(fs, self.budget())
             }
             Expr::RecordSet(fs) => {
                 // keep written field order and defer set checks, as TLC's SetOfRcdsValue does
@@ -597,7 +597,7 @@ impl<'p> Machine<'p> {
                                 if vs.len() == 1 {
                                     Ok(vs.into_iter().next().expect("one index"))
                                 } else {
-                                    Value::seq(vs)
+                                    Value::seq(vs, self.budget())
                                 }
                             }
                         })
@@ -618,15 +618,16 @@ impl<'p> Machine<'p> {
                         args.iter()
                             .map(|a| self.eval(a, env, cx))
                             .collect::<R<Vec<_>>>()?,
+                        self.budget(),
                     )?
                 };
-                apply(&fv, &k)
+                apply(&fv, &k, self.budget())
             }
             Expr::Field(r, a) => {
                 let rv = self.eval(r, env, cx)?;
                 match &rv {
                     Value::Rec(_) | Value::Fun(_) | Value::Seq(_) => {
-                        match rv.apply(&Value::Str(a.clone()))? {
+                        match rv.apply(&Value::Str(a.clone()), self.budget())? {
                             Some(v) => Ok(v),
                             None => Err(Fault::eval(format!(
                                 "Attempted to access nonexistent field '{}' of record\n{rv}",
@@ -645,6 +646,7 @@ impl<'p> Machine<'p> {
                 xs.iter()
                     .map(|x| self.eval(x, env, cx))
                     .collect::<R<Vec<_>>>()?,
+                self.budget(),
             ),
             Expr::Product(xs) => {
                 // TLC checks that each factor is a set only when an operation inspects it
@@ -661,7 +663,7 @@ impl<'p> Machine<'p> {
                 let now = self.eval(x, env, cx)?;
                 let pcx = cx.primed();
                 let then = self.eval(x, env, &pcx)?;
-                Ok(Value::Bool(value::eq(&now, &then)?))
+                Ok(Value::Bool(value::eq(&now, &then, self.budget())?))
             }
             Expr::SquareAct(a, v) => {
                 if self.bool(a, env, cx)? {
@@ -697,14 +699,14 @@ impl<'p> Machine<'p> {
     fn member_of(&self, x: &Value, set: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<bool> {
         let Expr::SetEnum(xs) = set else {
             let s = self.eval(set, env, cx)?;
-            return value::member(x, &s);
+            return value::member(x, &s, self.budget());
         };
         let members = xs
             .iter()
             .map(|e| self.eval(e, env, cx))
             .collect::<R<Vec<_>>>()?;
         for m in &members {
-            if value::eq(m, x)? {
+            if value::eq(m, x, self.budget())? {
                 return Ok(true);
             }
         }
@@ -716,7 +718,7 @@ impl<'p> Machine<'p> {
         let now = self.eval(v, env, cx)?;
         let pcx = cx.primed();
         let then = self.eval(v, env, &pcx)?;
-        value::eq(&now, &then)
+        value::eq(&now, &then, self.budget())
     }
 
     pub(crate) fn local(&self, s: Slot, env: &Env<'p>, cx: &Ctx) -> R<Value> {
@@ -725,7 +727,7 @@ impl<'p> Machine<'p> {
             Binding::Val(v) => Ok(v.clone()),
             Binding::Thunk(x, tenv) => self.eval(x, tenv, cx),
             Binding::Arg(x, tenv, memo) => {
-                if let Some(v) = memo.get(cx) {
+                if let Some(v) = memo.get(cx, self.budget()) {
                     return Ok(v);
                 }
                 let v = self.eval(x, tenv, cx)?;
@@ -739,7 +741,7 @@ impl<'p> Machine<'p> {
                 // an expression's LET keeps every value, as TLC keeps it, effects and all;
                 // one an action walks keeps only a value that cannot differ between uses
                 let keep = d.memo || *from == LetFrom::Expression;
-                if keep && let Some(v) = memo.get(cx) {
+                if keep && let Some(v) = memo.get(cx, self.budget()) {
                     return Ok(v);
                 }
                 let fenv = Some(frame.clone());
@@ -796,6 +798,7 @@ impl<'p> Machine<'p> {
                 args.iter()
                     .map(|a| self.eval(a, env, cx))
                     .collect::<R<Vec<_>>>()?,
+                self.budget(),
             )?
         };
         // the key's part for each bound: the key itself for one, else its components
@@ -808,7 +811,7 @@ impl<'p> Machine<'p> {
         let sets = self.bind_sets(binds, &fenv, cx)?;
         let mut inner = fenv;
         for ((b, part), set) in binds.iter().zip(&parts).zip(&sets) {
-            if !value::member(part, set)? {
+            if !value::member(part, set, self.budget())? {
                 return Ok(None);
             }
             inner = push(&inner, bind_slots(b, part)?);
@@ -977,7 +980,7 @@ impl<'p> Machine<'p> {
         let budget = self.budget();
         let dims: Vec<Members> = sets
             .iter()
-            .map(|s| Members::of_with(s, budget))
+            .map(|s| Members::of(s, budget))
             .collect::<R<_>>()?;
         if dims.iter().any(|d| d.len() == 0) {
             return Ok(true);
@@ -1043,7 +1046,7 @@ impl<'p> Machine<'p> {
             }
             return Ok(true);
         }
-        for x in set.members_with(budget)?.iter() {
+        for x in set.members(budget)?.iter() {
             budget.tick()?;
             if !go(x, keys, f)? {
                 return Ok(false);
@@ -1056,7 +1059,7 @@ impl<'p> Machine<'p> {
         let Some((k, rest)) = keys.split_first() else {
             return Ok(v.clone());
         };
-        let Some(old) = v.apply(k)? else {
+        let Some(old) = v.apply(k, self.budget())? else {
             return match (v, k) {
                 // TLC fails a tuple, a function over 1..n or a record at a key of the wrong
                 // type, but leaves a function over another set unchanged, and the
@@ -1077,11 +1080,11 @@ impl<'p> Machine<'p> {
         };
         let new = if rest.is_empty() {
             let env2 = push(env, vec![Binding::Val(old)]);
-            self.eval(x, &env2, cx)?.normalized()?
+            self.eval(x, &env2, cx)?.normalized(self.budget())?
         } else {
             self.except(&old, rest, x, env, cx)?
         };
-        replace_at(v, k, new)
+        replace_at(v, k, new, self.budget())
     }
 
     /// Whether action `a` has a successor from state `s`
@@ -1152,6 +1155,7 @@ impl<'p> Machine<'p> {
                 args.iter()
                     .map(|a| self.eval(a, env, cx))
                     .collect::<R<_>>()?,
+                self.budget(),
             )?,
         };
         let sets = self.bind_sets(binds, fenv, cx)?;
@@ -1170,7 +1174,7 @@ impl<'p> Machine<'p> {
         }
         let mut out = fenv.clone();
         for ((b, set), key) in binds.iter().zip(&sets).zip(&keys) {
-            if !value::member(key, set)? {
+            if !value::member(key, set, self.budget())? {
                 return Err(outside());
             }
             out = push(&out, bind_slots(b, key)?);
@@ -1193,11 +1197,7 @@ pub(crate) enum Members {
 }
 
 impl Members {
-    pub(crate) fn of(set: &Value) -> R<Self> {
-        Self::of_with(set, value::Budget::DEFAULT)
-    }
-
-    pub(crate) fn of_with(set: &Value, budget: value::Budget<'_>) -> R<Self> {
+    pub(crate) fn of(set: &Value, budget: value::Budget<'_>) -> R<Self> {
         if let Value::Lazy(l) = set {
             match &**l {
                 Lazy::Interval(a, z) => {
@@ -1213,8 +1213,8 @@ impl Members {
                     }
                 }
                 Lazy::Cup(a, b) => {
-                    let ma = Self::of_with(a, budget)?;
-                    let mb = Self::of_with(b, budget)?;
+                    let ma = Self::of(a, budget)?;
+                    let mb = Self::of(b, budget)?;
                     return Ok(Self::Pair(Box::new(ma), Box::new(mb)));
                 }
                 _ => {}
@@ -1261,8 +1261,8 @@ pub(crate) fn bind_slots<'p>(b: &Bind, x: &Value) -> R<Vec<Binding<'p>>> {
 }
 
 /// `f[k]`, an error outside the domain
-pub(crate) fn apply(f: &Value, k: &Value) -> R<Value> {
-    match f.apply(k)? {
+pub(crate) fn apply(f: &Value, k: &Value, budget: value::Budget<'_>) -> R<Value> {
+    match f.apply(k, budget)? {
         Some(v) => Ok(v),
         None => Err(Fault::eval(format!(
             "Attempted to apply function:\n{f}\nto argument {k}, which is not in the domain of the function."
@@ -1271,7 +1271,7 @@ pub(crate) fn apply(f: &Value, k: &Value) -> R<Value> {
 }
 
 /// Function `f` with the value at key `k`, which is in its domain, replaced by `new`
-pub(crate) fn replace_at(f: &Value, k: &Value, new: Value) -> R<Value> {
+pub(crate) fn replace_at(f: &Value, k: &Value, new: Value, budget: value::Budget<'_>) -> R<Value> {
     Ok(match f {
         Value::Seq(xs) => {
             let i = k.as_int()? as usize - 1;
@@ -1292,7 +1292,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value) -> R<Value> {
         Value::Fun(kv) => {
             let mut v = kv.to_vec();
             for slot in v.iter_mut() {
-                if value::eq(&slot.0, k)? {
+                if value::eq(&slot.0, k, budget)? {
                     slot.1 = new;
                     break;
                 }

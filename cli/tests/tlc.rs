@@ -2445,3 +2445,63 @@ fn tool_trace_includes_action_call_and_honors_max_set_size() {
         }
     }
 }
+
+#[test]
+fn max_set_size_reaches_every_listing_and_leaves_intervals_walkable() {
+    // Under -maxSetSize 11 TLC 2026.11.28 lists (1..4) \X (1..4) for TLCEval and ToString
+    // and raises its evaluation error (exit 75, x = 0), fingerprints the same product kept
+    // in a state only after generating it, and walks (1..12) and (1..1000001) member by
+    // member for \subseteq Nat (exit 0). The compiled model cannot tell how TLC built a set,
+    // so it refuses the listings (exit 1) rather than answer differently
+    let ok = Some("2 states generated, 1 distinct states found, 0 states left on queue.");
+    for (spec_path, want) in [
+        (
+            "interp/tests/specs/EvalProductBound",
+            [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+        ),
+        (
+            "interp/tests/specs/StringProductBound",
+            [("auto", 75), ("interp", 75), ("jit", 1), ("rustc", 1)],
+        ),
+        // TLC raises 75 with 1 generated; the fingerprint error is not modeled, so stop
+        (
+            "interp/tests/specs/StateProductBound",
+            [("auto", 1), ("interp", 1), ("jit", 1), ("rustc", 1)],
+        ),
+        (
+            "interp/tests/specs/RangeBound",
+            [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
+        ),
+        (
+            "interp/tests/specs/LargeSubset",
+            [("auto", 0), ("interp", 0), ("jit", 0), ("rustc", 0)],
+        ),
+    ] {
+        for (backend, code) in want {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("tlc")
+                .args(["-tool", "-workers", "1", "-maxSetSize", "11", spec_path])
+                .env("WARPSPEC_CPU_BACKEND", backend)
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_NO_GPU", "1")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(code),
+                "{spec_path} ({backend}): {text}"
+            );
+            if code == 0 {
+                let f = frames(&text);
+                assert!(
+                    f.iter()
+                        .any(|(c, _, t)| *c == 2199 && Some(t.as_str()) == ok),
+                    "{spec_path} ({backend}): {f:#?}"
+                );
+            }
+        }
+    }
+}

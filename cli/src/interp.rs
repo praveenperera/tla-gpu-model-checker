@@ -11,8 +11,13 @@
 //!
 //! The interpreter reports what the compiled pipeline would: a pass, a violated invariant or
 //! a deadlock, with the same counts and trace. A cold check hands an evaluation error to the
-//! compiled pipeline, whose reporting of it is TLC's; a check nothing else can run reports it
-//! from the interpreter
+//! compiled pipeline, whose reporting of it is TLC's, and which must then report an error
+//! TLC exits with the same code for; a check nothing else can run reports it from the
+//! interpreter. A standard-module exception computing a successor, such as `\div` by 0 (TLC's
+//! exit 255), is one no compiled runner tells from another error (exit 75): a cold check
+//! reports the interpreter's verdict for it, and a compiled check that ends in an error
+//! computing a successor asks the interpreter, within the cold check's default state limit,
+//! which error TLC raises
 
 use std::time::{Duration, Instant};
 
@@ -60,9 +65,20 @@ pub struct Tier0 {
     pub seconds: f64,
     /// The evaluation error, one TLC raises too, that a cold check met and handed to the
     /// compiled pipeline to report in TLC's words, which that pipeline must then report as
-    /// an error too
+    /// an error of the same kind
     #[serde(skip)]
-    pub handed_error: Option<String>,
+    pub handed: Option<Handed>,
+}
+
+/// An evaluation error a cold check handed to the compiled pipeline
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Handed {
+    /// The error, in the interpreter's words
+    pub message: String,
+    /// TLC's exit code for it, which the compiled pipeline's error must exit with too; `None`
+    /// where the interpreter met an error TLC may raise later or not at all
+    /// (`Stop::MaybeEval`), which any error or stop of the compiled pipeline agrees with
+    pub exit: Option<u8>,
 }
 
 /// What became of a check tier 0 took part in, as the report's `tier0.outcome` names it
@@ -255,20 +271,48 @@ pub(crate) fn before(
     run(opts, generator, report, after, &inputs, how, limits)
 }
 
-/// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead: the
-/// generator refused the spec, or the runner met a value its encoding cannot hold, which it
-/// reports as TLC's evaluation error since it cannot tell the two apart
-fn handed_on(v: &Verdict) -> Option<String> {
+/// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead, and
+/// how: the generator refused the spec, or the runner met a value its encoding cannot hold,
+/// which it reports as TLC's evaluation error since it cannot tell the two apart, and the
+/// interpreter checks it with no limit; or the runner met an error computing a successor,
+/// which it cannot tell from a standard-module exception (TLC's exit 255), and the
+/// interpreter tells which within the cold check's default state limit
+fn handed_on(v: &Verdict) -> Option<(String, Recheck)> {
     match v {
-        Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(format!(
-            "the compiled pipeline refused the spec ({})",
-            first_line(&s.message)
+        Verdict::Stopped(s) if s.kind == StopKind::Generation => Some((
+            format!(
+                "the compiled pipeline refused the spec ({})",
+                first_line(&s.message)
+            ),
+            Recheck::Answer,
         )),
-        Verdict::Error(EvalError::EncodingOverflow(_)) => {
-            Some("the compiled model's state encoding overflowed".to_string())
-        }
+        Verdict::Error(EvalError::EncodingOverflow(_)) => Some((
+            "the compiled model's state encoding overflowed".to_string(),
+            Recheck::Answer,
+        )),
+        Verdict::Error(EvalError::Next {
+            raised: Raised::Error,
+            ..
+        }) => Some((
+            "the compiled pipeline cannot tell a standard-module exception computing a \
+             successor (TLC's exit 255) from another error (exit 75)"
+                .to_string(),
+            Recheck::NextError,
+        )),
         _ => None,
     }
+}
+
+/// What the interpreter does with a compiled verdict it is handed after the search
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Recheck {
+    /// It checks the spec with no limit and its verdict stands, as the compiled pipeline
+    /// reached none of TLC's
+    Answer,
+    /// The compiled pipeline met an error computing a successor; the interpreter, within the
+    /// cold check's default state limit, replaces it with the error TLC raises, its counts
+    /// and trace, and stops the check where it finds no such error
+    NextError,
 }
 
 /// Tier 0 after the compiled pipeline: when it refused the spec or overflowed, the
@@ -280,9 +324,19 @@ pub(crate) fn fallback(
     after: &mut Option<AfterCheck>,
     v: Verdict,
 ) -> Verdict {
-    let Some(why) = handed_on(&v) else {
+    let Some((why, recheck)) = handed_on(&v) else {
         return v;
     };
+    // a cold check the interpreter declined already met the error and handed it on as one
+    // the compiled pipeline reports with the same exit code, or does not evaluate the spec
+    if recheck == Recheck::NextError
+        && report
+            .tier0
+            .as_ref()
+            .is_some_and(|t| t.outcome == Outcome::Declined)
+    {
+        return v;
+    }
     // an explicit --gpu is never answered on the CPU
     let eligible = opts.backend != BackendChoice::Gpu
         && matches!(
@@ -299,8 +353,16 @@ pub(crate) fn fallback(
     };
     let mut tried = Draft::new(Some(&opts.spec));
     let mut tried_after = None;
-    let limits = warpspec_interp::Limits::default();
-    match run(
+    let limits = match recheck {
+        Recheck::Answer => warpspec_interp::Limits::default(),
+        // a fixed state limit and no time limit, so whether the interpreter answers depends
+        // neither on how busy the machine is nor on the cold check's tuning
+        Recheck::NextError => warpspec_interp::Limits {
+            max_distinct: Some(MAX_STATES),
+            max_elapsed: None,
+        },
+    };
+    let found = run(
         opts,
         generator,
         &mut tried,
@@ -308,7 +370,40 @@ pub(crate) fn fallback(
         &inputs,
         Use::Fallback,
         limits,
-    ) {
+    );
+    if recheck == Recheck::NextError {
+        return match found {
+            Ok(Some(found @ Verdict::Error(EvalError::Next { .. }))) => {
+                adopt(report, tried);
+                *after = tried_after;
+                crate::check::note_to(
+                    report,
+                    opts,
+                    format!("{why}; the tier-0 interpreter reported TLC's error instead"),
+                );
+                if let Some(t) = report.tier0.as_mut() {
+                    t.reason = Some(why);
+                }
+                found
+            }
+            Ok(Some(found)) => Verdict::Stopped(
+                Stop::new(
+                    StopKind::Runner,
+                    format!(
+                        "the compiled pipeline met an error computing a successor, where the \
+                         tier-0 interpreter found `{}`; the two disagree, so the check gives \
+                         neither",
+                        found.label()
+                    ),
+                )
+                .with_hint("check this spec with TLC"),
+            ),
+            // past the limit, or a spec the interpreter does not check: the compiled error
+            // stands, as before tier 0
+            _ => v,
+        };
+    }
+    match found {
         Ok(Some(found)) => {
             adopt(report, tried);
             *after = tried_after;
@@ -367,22 +462,37 @@ fn error_message(v: &warpspec_interp::Verdict) -> String {
 }
 
 /// The compiled pipeline's verdict `v` on a cold check, unless tier 0 met an evaluation
-/// error TLC raises too and handed it on, and `v` is no error: the two disagree, and the
-/// check stops rather than give an answer TLC does not
+/// error TLC raises too and handed it on, and `v` is no error or one TLC exits with another
+/// code for: the two disagree, and the check stops rather than give an answer TLC does not
 pub(crate) fn agree(report: &Draft, v: Verdict) -> Verdict {
-    let Some(met) = report.tier0.as_ref().and_then(|t| t.handed_error.as_ref()) else {
+    let Some(met) = report.tier0.as_ref().and_then(|t| t.handed.as_ref()) else {
         return v;
     };
-    if matches!(v, Verdict::Error(_) | Verdict::Stopped(_)) {
+    let agrees = match (&v, met.exit) {
+        (Verdict::Stopped(_), _) => true,
+        // a value the compiled encoding cannot hold is no answer of TLC's, and stops the check
+        (Verdict::Error(EvalError::EncodingOverflow(_)), _) | (Verdict::Error(_), None) => true,
+        (Verdict::Error(_), Some(code)) => v.exit_code() == code,
+        _ => false,
+    };
+    if agrees {
         return v;
     }
+    let tlc = match met.exit {
+        Some(code) => format!(" (TLC's exit {code})"),
+        None => String::new(),
+    };
+    let found = match &v {
+        Verdict::Error(_) => format!("an error TLC exits {} for", v.exit_code()),
+        v => format!("`{}`", v.label()),
+    };
     Verdict::Stopped(
         Stop::new(
             StopKind::Runner,
             format!(
-                "the tier-0 interpreter met an evaluation error TLC raises ({met}), where the \
-                 compiled pipeline found `{}`; the two disagree, so the check gives neither",
-                v.label()
+                "the tier-0 interpreter met an evaluation error TLC raises{tlc} ({}), where the \
+                 compiled pipeline found {found}; the two disagree, so the check gives neither",
+                met.message
             ),
         )
         .with_hint("check this spec with TLC"),
@@ -440,7 +550,7 @@ fn run(
         outcome,
         reason,
         seconds,
-        handed_error: None,
+        handed: None,
     };
     let declined = |report: &mut Draft, outcome, why: String| {
         if opts.progress {
@@ -482,7 +592,10 @@ fn run(
         (Err(warpspec_interp::Stop::MaybeEval(why)), Use::Cold) => {
             declined(report, Outcome::Declined, why.clone())?;
             if let Some(t) = report.tier0.as_mut() {
-                t.handed_error = Some(why);
+                t.handed = Some(Handed {
+                    message: why,
+                    exit: None,
+                });
             }
             return Ok(None);
         }
@@ -498,22 +611,30 @@ fn run(
         (Err(e), _) => return declined(report, Outcome::Declined, e.message().to_string()),
     };
     // TLC's exit for an error is the compiled pipeline's to report on a cold check, which
-    // has it
-    let error = !matches!(
-        r.verdict,
+    // has it, except for a standard-module exception computing a successor (TLC's exit 255),
+    // which no compiled runner tells from another error, so the interpreter reports it
+    let handed = match &r.verdict {
         warpspec_interp::Verdict::Passed
-            | warpspec_interp::Verdict::Violated { .. }
-            | warpspec_interp::Verdict::PropertyViolated { .. }
-            | warpspec_interp::Verdict::Deadlock
-    );
-    if how == Use::Cold && error {
+        | warpspec_interp::Verdict::Violated { .. }
+        | warpspec_interp::Verdict::PropertyViolated { .. }
+        | warpspec_interp::Verdict::Deadlock => false,
+        warpspec_interp::Verdict::NextError { cause, .. } => !cause.module(),
+        warpspec_interp::Verdict::InvariantError { .. }
+        | warpspec_interp::Verdict::InitError { .. }
+        | warpspec_interp::Verdict::Assumption { .. } => true,
+    };
+    if how == Use::Cold && handed {
         declined(
             report,
             Outcome::Declined,
             "it met an evaluation error, which the compiled pipeline reports".to_string(),
         )?;
+        let exit = verdict(r.verdict.clone(), &r.stats).exit_code();
         if let Some(t) = report.tier0.as_mut() {
-            t.handed_error = Some(error_message(&r.verdict));
+            t.handed = Some(Handed {
+                message: error_message(&r.verdict),
+                exit: Some(exit),
+            });
         }
         return Ok(None);
     }
@@ -687,7 +808,7 @@ mod tests {
             outcome: Outcome::Promoted,
             reason: Some("more than 10 distinct states".into()),
             seconds: 0.5,
-            handed_error: None,
+            handed: None,
         };
         assert_eq!(
             json(&t),
@@ -697,7 +818,7 @@ mod tests {
             outcome: Outcome::Checked,
             reason: None,
             seconds: 0.0,
-            handed_error: None,
+            handed: None,
         };
         assert_eq!(
             json(&checked),

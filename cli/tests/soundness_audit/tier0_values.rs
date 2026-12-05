@@ -2,7 +2,8 @@
 //! one successor was once read by an `ENABLED` nested in the same action, which TLC
 //! evaluates afresh, so a deadlock went unreported. `TLCEval` once kept an interval lazy,
 //! a state listed an interval TLC keeps as written, and a cold check passed on the compiled
-//! tier a spec whose evaluation error tier 0 had found
+//! tier a spec whose evaluation error tier 0 had found. The generator once raised TLC's
+//! evaluation error testing `\subseteq` on an interval past the set bound, which TLC walks
 
 use serde_json::json;
 
@@ -155,4 +156,13 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
         &[],
         &Expect::everywhere(Tlc::Violated("Inv", &init)),
     );
+}
+
+#[test]
+fn an_interval_past_the_set_bound_is_walked_never_a_false_error() {
+    // TLC walks (1..1000001) and (0..2147483647) member by member with no ValueVec, so
+    // both pass with 1 distinct, 2 generated, depth 1 on every run
+    for module in ["LargeSubset", "SubsetDeadline"] {
+        assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
+    }
 }

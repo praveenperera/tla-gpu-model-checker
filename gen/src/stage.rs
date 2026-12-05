@@ -649,8 +649,6 @@ pub struct Gen<'a> {
     /// `--walk-assigned`: Next keeps walking its conjuncts as an action once every variable
     /// is assigned, as TLC does under -nowarning, rather than evaluate them as a Boolean
     pub walk_assigned: bool,
-    /// TLC's `-maxSetSize` bound on constructed enumerated sets (default 1,000,000)
-    pub max_set_size: u64,
 }
 
 /// TLC's text for an operation whose result leaves its 32-bit integers, as its
@@ -5118,11 +5116,49 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// TLC's `ValueVec` starts at capacity 10 and checks `TLCGlobals.setBound` (`-maxSetSize`)
-    /// only when growing past its current capacity, so `new ValueVec()` accepts up to
-    /// `max(10, self.max_set_size)` elements before failing with `(>max_set_size)`
+    /// TLC's `ValueVec` bound, [`crate::const_eval::Builtins::value_vec_bound`]
     fn value_vec_bound(&self) -> u64 {
-        self.max_set_size.max(10)
+        self.builtins.value_vec_bound()
+    }
+
+    /// Refuses `TLCEval(x)` where TLC may list a set of more members than its `ValueVec`
+    /// bound, which fails for a set TLC holds described: a constant as
+    /// [`crate::const_eval::Builtins::within_listing_bound`] decides, a runtime set by the most
+    /// members its universe or slots allow, and a described runtime set or an interned value,
+    /// whose size the generator does not bound, always
+    fn tlc_eval_within_bound(&self, x: &V) -> R<()> {
+        let bound = self.value_vec_bound() as usize;
+        let most = match x {
+            V::C(c) => return self.builtins.within_listing_bound(c, "TLCEval", false),
+            V::E(u, _) => {
+                return u
+                    .list
+                    .iter()
+                    .try_for_each(|c| self.builtins.within_listing_bound(c, "TLCEval", false));
+            }
+            // TLCEval lists no set inside a function, record or tuple
+            V::I(_)
+            | V::B(_)
+            | V::Rec(_)
+            | V::Fun(_)
+            | V::Tup(_)
+            | V::Seq(..)
+            | V::Var(..)
+            | V::Map { .. }
+            | V::RtFun(..) => return Ok(()),
+            V::Set(u, _) => Some(u.list.len()),
+            V::Elems(xs) => Some(xs.len()),
+            V::Sparse(_, _, ks) => Some(ks.len()),
+            V::X(_) | V::H(_) => None,
+        };
+        match most {
+            Some(n) if n <= bound => Ok(()),
+            _ => Err(format!(
+                "TLCEval of a runtime set that may have more than {bound} members, past \
+                 -maxSetSize {}, which TLC lists or not depending on how it built the set",
+                self.builtins.max_set_size()
+            )),
+        }
     }
 
     /// Rejects a constructed enumerated set past TLC's `ValueVec` bound (`max(10, max_set_size)`)
@@ -5130,7 +5166,7 @@ impl<'a> Gen<'a> {
         if (n as u64) > self.value_vec_bound() {
             return Err(crate::cv::eval_error(format!(
                 "Attempted to construct a set with too many elements (>{}).",
-                self.max_set_size
+                self.builtins.max_set_size()
             )));
         }
         Ok(())
@@ -5145,7 +5181,7 @@ impl<'a> Gen<'a> {
         let over = || {
             eval_error(format!(
                 "Attempted to construct a set with too many elements (>{}).",
-                self.max_set_size
+                self.builtins.max_set_size()
             ))
         };
         match op {
@@ -5153,7 +5189,17 @@ impl<'a> Gen<'a> {
                 if !x.finite()? || !y.finite()? {
                     return CV::cup(x.clone(), y.clone());
                 }
-                Err(over())
+                // TLC lists the union of two intervals as it builds it, and holds a union
+                // with a set it built described (`S \X T`) unlisted, which the generator's
+                // listed sets do not tell apart from one it built listed (`{1, 2}`)
+                if as_iv(x).is_some() && as_iv(y).is_some() {
+                    return Err(over());
+                }
+                Err(format!(
+                    "{x} \\cup {y}, past -maxSetSize {}, which TLC lists or keeps described \
+                     depending on how it built {y}",
+                    self.builtins.max_set_size()
+                ))
             }
             "\\cap" => match (as_iv(x), as_iv(y)) {
                 (Some((a, b)), Some((c, d))) => {
@@ -6028,16 +6074,20 @@ impl<'a> Gen<'a> {
             return self.sp_subseteq(cx, &x, &y);
         }
         if let (V::C(p), V::C(q)) = (x, y) {
-            // a described q, such as `Nat \ {0}`, is tested element by element
-            let Ok(qs) = q.elems() else {
-                for e in p.elems()? {
-                    if !e.member(q)? {
-                        return Ok(V::C(CV::Bool(false)));
-                    }
-                }
-                return Ok(V::C(CV::Bool(true)));
-            };
-            return Ok(V::C(CV::Bool(p.elems()?.iter().all(|e| qs.contains(e)))));
+            if let (Ok(ps), Ok(qs)) = (p.elems(), q.elems()) {
+                return Ok(V::C(CV::Bool(ps.iter().all(|e| qs.contains(e)))));
+            }
+            // a described q, such as `Nat \ {0}`, is tested element by element, and an
+            // interval p walked without listing it, as TLC walks it
+            return Ok(V::C(CV::Bool(p.subseteq(q)?)));
+        }
+        if let V::C(c @ CV::Sym(s)) = x
+            && matches!(**s, Sym::Interval(..))
+        {
+            return Err(format!(
+                "{c} \\subseteq a runtime set, which tests each member of an interval past \
+                 -maxSetSize"
+            ));
         }
         let listed = matches!(y, V::Set(..)) || matches!(y, V::C(c) if c.elems().is_ok());
         if listed && matches!(x, V::C(_) | V::Set(..) | V::Elems(_)) {
@@ -10313,7 +10363,10 @@ impl<'a> Gen<'a> {
                     ),
                 ))
             }
-            ("TLCEval", [x]) => Ok(x.clone()),
+            ("TLCEval", [x]) => {
+                self.tlc_eval_within_bound(x)?;
+                Ok(x.clone())
+            }
             // TLCSet("exit", TRUE) for a state stops TLC's search, and stops the run here;
             // any other value leaves the search going
             ("TLCSet", [V::C(CV::Str(k)), v]) if k == "exit" && !self.builtins.in_assume() => {
@@ -10429,7 +10482,7 @@ impl<'a> Gen<'a> {
                 format!("cannot range over {c}, which is not a set"),
             )),
             V::C(c) => Ok(c
-                .elems()?
+                .walk()?
                 .into_iter()
                 .map(|x| (x, V::C(CV::Bool(true))))
                 .collect()),

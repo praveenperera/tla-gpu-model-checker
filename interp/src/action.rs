@@ -603,7 +603,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 if let Some(i) = self.target(lhs, env) {
                     let v = {
                         let cx = self.cx();
-                        self.m.eval(rhs, env, &cx)?.normalized()?
+                        self.m.eval(rhs, env, &cx)?.normalized(self.m.budget())?
                     };
                     return self.assign(i, v, k, &act);
                 }
@@ -617,7 +617,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         self.m.eval(set, env, &cx)?
                     };
                     // each member is made as it is assigned, so a limit stops the walk
-                    let ms = Members::of(&s)?;
+                    let ms = Members::of(&s, self.m.budget())?;
                     for j in 0..ms.len() {
                         if !self.assign(i, ms.get(j), k, &act)? {
                             return Ok(false);
@@ -809,7 +809,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     let now = self.m.eval(x, env, &cx)?;
                     let pcx = cx.primed();
                     let then = self.m.eval(x, env, &pcx)?;
-                    value::eq(&now, &then)?
+                    value::eq(&now, &then, self.m.budget())?
                 };
                 if same {
                     self.unchanged(more, k, act)
@@ -825,7 +825,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                     r
                 }
                 Some(v) => {
-                    if value::eq(v, &self.s[i as usize])? {
+                    if value::eq(v, &self.s[i as usize], self.m.budget())? {
                         self.unchanged(more, k, act)
                     } else {
                         Ok(true)

@@ -24,7 +24,7 @@ use crate::compile::{Compiler, Globals};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Env, lookup};
 use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
-use crate::value::{Interner, Value};
+use crate::value::{Budget, Interner, Value};
 
 /// Modules TLC builds in, whose operators are evaluated natively and never read from source
 const STANDARD: &[&str] = &[
@@ -833,12 +833,15 @@ impl<'a> Loader<'a> {
                 xs.iter()
                     .map(|x| self.cfg_value(x))
                     .collect::<L<Vec<_>>>()?,
+                Budget::OUTSIDE_EVAL,
+                false,
             )
             .map_err(value_err)?,
             cfg::Value::Tuple(xs) => Value::seq(
                 xs.iter()
                     .map(|x| self.cfg_value(x))
                     .collect::<L<Vec<_>>>()?,
+                Budget::OUTSIDE_EVAL,
             )
             .map_err(value_err)?,
         })
@@ -1555,7 +1558,10 @@ fn literal(n: &str) -> Option<R<Value>> {
     match n {
         "TRUE" => Some(Ok(Value::Bool(true))),
         "FALSE" => Some(Ok(Value::Bool(false))),
-        "BOOLEAN" => Some(Value::set(vec![Value::Bool(false), Value::Bool(true)])),
+        "BOOLEAN" => Some(Ok(Value::set_sorted(vec![
+            Value::Bool(false),
+            Value::Bool(true),
+        ]))),
         _ => None,
     }
 }
