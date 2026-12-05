@@ -95,9 +95,10 @@ impl SetRep {
     /// unless the left one is empty, which gives the right one itself, and holds a union
     /// with a lazy operand lazily (an empty reducible operand gives the lazy one itself).
     /// None where an operand's representation, or whether a reducible left one is empty
-    /// beside a reducible right one, is not known
+    /// beside an interval right one, is not known
     pub fn cup(a: Option<SetRep>, a_empty: Option<bool>, b: Option<SetRep>) -> Option<SetRep> {
         match (a?, b?) {
+            (a, SetRep::Enum) if a.reducible() => Some(SetRep::Enum),
             (a, b) if a.reducible() && b.reducible() => {
                 Some(if a_empty? { b } else { SetRep::Enum })
             }

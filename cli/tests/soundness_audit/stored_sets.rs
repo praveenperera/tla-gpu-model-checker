@@ -174,3 +174,139 @@ fn a_lazy_difference_is_listed_into_a_sparse_set() {
         });
     }
 }
+
+/// TLC normalizes a stored filter (`SetPredValue`) when fingerprinting the state's `VIEW`
+/// unconditionally fingerprints that variable (`View == <<v, f>>` -> exit 0, 2/2/2), keeps
+/// it lazy when `VIEW` omits the variable (`View == v` -> exit 76 evaluation error on
+/// `m \notin f`), and refuses cleanly when `VIEW` conditionally fingerprints it
+#[test]
+fn view_normalizes_filters_it_contains_and_keeps_others_lazy() {
+    use crate::harness::{json, run};
+    use crate::support::{arg, write_spec};
+
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = format!("{CFG}VIEW View\n");
+
+    let normalized_cases = [
+        (
+            "FilterViewSelf",
+            r"View == <<v, f>>
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f",
+        ),
+        (
+            "FilterViewHelperOp",
+            r"Pair(a, b) == <<a, b>>
+View == Pair(v, f)
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f",
+        ),
+    ];
+    for (name, body) in normalized_cases {
+        let (spec, conf) = write_spec(dir.path(), name, &module(name, body), &cfg);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            "rustc",
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        holds(name, out.status.code(), &v, (2, 2, 2));
+    }
+
+    // control: VIEW does not contain `f`, so TLC leaves `f` lazy and fails evaluating `Inv`
+    let omit_body = r"View == v
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "FilterViewOmit",
+        &module("FilterViewOmit", omit_body),
+        &cfg,
+    );
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(76), "FilterViewOmit: {v}");
+    assert_eq!(v["result"], "error", "FilterViewOmit: {v}");
+    assert_eq!(v["error"]["kind"], "evaluation", "FilterViewOmit: {v}");
+    assert_eq!(v["error"]["invariant"], "Inv", "FilterViewOmit: {v}");
+
+    // conditional VIEW normalization of `f` stops cleanly rather than answering wrong
+    let cond_body = r"View == IF v = 0 THEN v ELSE <<v, f>>
+Init == v = 0 /\ f = {i \in SUBSET {1} : TRUE}
+Next == v = 0 /\ v' = 1 /\ f' = f
+Inv == IF v = 0 THEN TRUE ELSE m \notin f";
+    let (spec, conf) = write_spec(
+        dir.path(),
+        "FilterViewCond",
+        &module("FilterViewCond", cond_body),
+        &cfg,
+    );
+    let out = run(&[
+        "check",
+        arg(&spec),
+        arg(&conf),
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_ne!(out.status.code(), Some(0), "FilterViewCond: {v}");
+    assert_eq!(
+        v["error"]["kind"], "encoding_overflow",
+        "FilterViewCond: {v}"
+    );
+}
+
+/// TLC's `(0..v) \cup {}` is always a listed `SetEnumValue` regardless of whether `0..v` is
+/// empty (empty left returns right `{}`; nonempty left merges into a listed set), so EXCEPT
+/// with an untyped model value `m` leaves the function unchanged (exit 0, 2/3/2)
+#[test]
+fn interval_union_with_enum_infers_listed_domain() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let cases = [
+        (
+            "ExceptIntervalRightEmptyRt",
+            r"Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ((0..v) \cup {}) |-> i] EXCEPT ![m] = 3] = 0..v",
+        ),
+        (
+            "ExceptIntervalRightNamedEmpty",
+            r"Empty == {}
+Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ((0..v) \cup Empty) |-> i] EXCEPT ![m] = 3] = 0..v",
+        ),
+        (
+            "ExceptIntervalNestedEmpty",
+            r"Inv == IF v = 0 THEN TRUE ELSE DOMAIN [[i \in ({} \cup ((0..v) \cup {})) |-> i] EXCEPT ![m] = 3] = 0..v",
+        ),
+    ];
+    for (name, defs) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v' = 1\n{defs}\n====\n"
+        );
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            holds(at, code, v, (2, 3, 2));
+        });
+    }
+}

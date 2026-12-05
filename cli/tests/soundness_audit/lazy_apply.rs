@@ -435,3 +435,135 @@ fn a_wide_key_builds_the_function_in_its_own_scope() {
         }
     }
 }
+
+/// TLC caches constant module definitions, LET definitions, and operator arguments, so once
+/// an operation normalizes a cached `FcnLambdaValue` (via `=`, `{F} = {F}`, function-set
+/// membership, `CHOOSE`, etc., or startup materialization for reducible constant domains),
+/// subsequent applications and `EXCEPT`s on that same cached value use the materialized
+/// `FcnRcdValue` form:
+/// - `F == [i \in {1}, j \in {1} |-> 0]`, `F = F /\ F[<<1,1,2>>] = 0`: TLC exits 76
+///   (2 distinct, 2 generated, depth 2, trace `v = 0 -> v = 1`) because `<<1,1,2>>` is
+///   outside the domain `(<<1,1>> :> 0)`
+/// - `F == [i \in SUBSET {1} |-> 0]`, `F = F /\ [F EXCEPT ![m] = 1][{}] = 0`: TLC exits 0
+///   (2 distinct, 2 generated, depth 2) because normalizing `F` lists its domain
+/// - Without normalization (`[F EXCEPT ![m] = 1][{}] = 0` alone), TLC exits 76
+/// - A state-dependent module definition `F == [i \in {v}, j \in {1} |-> 0]` is evaluated
+///   afresh on each use, so `F = F /\ F[<<v,1,2>>] = 0` exits 0 in TLC
+#[test]
+fn normalized_cached_functions_use_materialized_form() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\nCONSTANT m = m\n";
+    let module = |name: &str, defs: &str| {
+        format!(
+            "---- MODULE {name} ----\nEXTENDS Integers\nCONSTANT m\nVARIABLE v\nInit == v = 0\nNext == v = 0 /\\ v' = 1\n{defs}\n====\n"
+        )
+    };
+
+    // cases where TLC exits 76 at v = 1 (2 distinct, 2 generated, depth 2, trace v = 0 -> v = 1)
+    let eval_err_cases = [
+        (
+            "NormalizedFnRepro",
+            r"F == [i \in {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ F[<<1,1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnLet",
+            r"Inv == IF v = 0 THEN TRUE ELSE LET F == [i \in {1}, j \in {1} |-> 0] IN F = F /\ F[<<1,1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnSetEq",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE {F} = {F} /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnFuncSetMem",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F \in [((SUBSET {1}) \X {1}) -> {0}] /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnChoose",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE (CHOOSE x \in {F} : TRUE) = F /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnAlias",
+            r"G == [i \in SUBSET {1}, j \in {1} |-> 0]
+F == G
+Inv == IF v = 0 THEN TRUE ELSE G = G /\ F[<<{},1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnSubsetExceptUnnorm",
+            r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE [F EXCEPT ![m] = 1][{}] = 0",
+        ),
+    ];
+    for (name, defs) in eval_err_cases {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(76), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}: {v}");
+            assert_eq!(v["error"]["invariant"], "Inv", "{at}: {v}");
+            let trace = v["trace"].as_array().expect("trace");
+            assert_eq!(trace.len(), 2, "{at}: {v}");
+            assert_eq!(trace[0]["tla"]["v"], json!("0"), "{at}: {v}");
+            assert_eq!(trace[1]["tla"]["v"], json!("1"), "{at}: {v}");
+        });
+    }
+
+    // cases where TLC exits 0 (2 distinct, 2 generated, depth 2)
+    let pass_cases = [
+        (
+            "NormalizedFnSubsetExcept",
+            r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ [F EXCEPT ![m] = 1][{}] = 0",
+        ),
+        (
+            "NormalizedFnSubsetExceptDomain",
+            r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ DOMAIN [F EXCEPT ![m] = 1] = SUBSET {1}",
+        ),
+        (
+            "NormalizedFnLetSubsetExcept",
+            r"Inv == IF v = 0 THEN TRUE ELSE LET F == [i \in SUBSET {1} |-> 0] IN F = F /\ [F EXCEPT ![m] = 1][{}] = 0",
+        ),
+        (
+            "NormalizedFnStateDepControl",
+            r"F == [i \in {v}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F = F /\ F[<<v,1,2>>] = 0",
+        ),
+        (
+            "NormalizedFnUnnormSubsetMulti",
+            r"F == [i \in SUBSET {1}, j \in {1} |-> 0]
+Inv == IF v = 0 THEN TRUE ELSE F[<<{},1,2>>] = 0",
+        ),
+    ];
+    for (name, defs) in pass_cases {
+        check_all_modes(dir.path(), name, &module(name, defs), cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+        });
+    }
+
+    // conditional cross-state normalization of a cached lazy constant function refuses cleanly
+    let refusal_tla = module(
+        "NormalizedFnCondRefusal",
+        r"F == [i \in SUBSET {1} |-> 0]
+Inv == IF v = 0 THEN F = F ELSE [F EXCEPT ![m] = 1][{}] = 0",
+    );
+    let (spec, conf) = write_spec(dir.path(), "NormalizedFnCondRefusal", &refusal_tla, cfg);
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(1), "cond refusal {b}: {v}");
+        assert_eq!(v["result"], "stopped", "cond refusal {b}: {v}");
+    }
+}

@@ -1407,6 +1407,7 @@ fn startup_value(g: &Gen, body: &Ast) -> Startup {
             if cx.checks.is_empty()
                 && let Some(c) = g.const_cv(&v) =>
         {
+            g.promote_unconditional_fn_norms(&cx);
             Startup::Value(c)
         }
         _ => Startup::Unknown,
@@ -1488,7 +1489,10 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
     // and write comes first; one it cannot compute is computed at its use instead
     g.builtins.set_startup(true);
     for n in &g.startup {
-        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+        let mut cx = Cx::default();
+        if g.ev(&mut cx, &None, &Ast::Ident(n.clone())).is_ok() {
+            g.promote_unconditional_fn_norms(&cx);
+        }
     }
     g.builtins.set_startup(false);
     for m in modules {
@@ -1511,7 +1515,10 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
             let why = match v {
                 // a check raised while staging is an error TLC would report if it were reached
                 Ok(_) if !cx.checks.is_empty() => "it raises runtime checks".to_string(),
-                Ok(V::C(CV::Bool(true))) => continue,
+                Ok(V::C(CV::Bool(true))) => {
+                    g.promote_unconditional_fn_norms(&cx);
+                    continue;
+                }
                 // TLC's words
                 Ok(V::C(CV::Bool(false))) => {
                     bail!("Assumption {at} is false")
@@ -2693,7 +2700,11 @@ fn new_gen<'a>(
         var_doms: Default::default(),
         var_set_reps: Default::default(),
         memo_lazy: Default::default(),
-        view: false,
+        memo_origins: Default::default(),
+        global_fn_norms: Default::default(),
+        global_fn_lazy_used: Default::default(),
+        const_fn_startup: Default::default(),
+        view_norms: None,
         quiet_mem: Default::default(),
         cont: Default::default(),
         cdot,
@@ -2763,7 +2774,6 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
-    g.view = cfg.view.is_some();
     if args.member_loops {
         g.action_unroll = stage::WITNESS_ELEMS;
     }
@@ -2925,7 +2935,9 @@ fn compile_staged(
         ));
     }
 
-    // types from `v \in S` conjuncts of the invariants, then bounds
+    // types from `v \in S` conjuncts of the invariants, then bounds; snapshot function
+    // normalization state across type inference so speculative evaluations never leak
+    let pre_infer_fn_snap = g.snap_fn_norms();
     let mut inv_conj = Vec::new();
     for n in &cfg.invariants {
         let d = g.cfg_def(n).ok_or_else(|| undefined("INVARIANT", n))?;
@@ -3136,6 +3148,7 @@ fn compile_staged(
     // Init is enumerated again below, once the layout is known
     drop(init_cvs);
     drop(early_brs);
+    g.restore_fn_norms(pre_infer_fn_snap);
     // a CONSTRAINT conjunct checked at run time prunes a successor before its invariants
     // are checked, where TLC checks them first; a successor widened past an invariant bound
     // could then be pruned and its violation missed, so the bounds stay as written (or as
@@ -3194,6 +3207,9 @@ fn compile_staged(
             Some((n.as_str(), body, kept))
         }
     };
+    if let Some((_, body, _)) = view_def {
+        g.view_norms = Some(g.compute_view_norms(body));
+    }
     let mut view = match view_def {
         None => None,
         Some((n, body, kept)) => {
@@ -3258,6 +3274,7 @@ fn compile_staged(
         .map_err(|m| init_failed("", m))?;
     // a VIEW staged before Init stored its sets read them as listed
     let mut reps_moved = g.settle_var_set_reps(g.branch_set_reps(&init_brs));
+    g.promote_init_fn_norms(&init_brs);
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
     let mut start: Vec<rt::Start> = Vec::new();
@@ -3533,6 +3550,7 @@ fn compile_staged(
     // in it: Next is staged again, from the same runtime state, while a read it staged
     // assumed another representation than its own writes then gave
     let rt_snap = g.rt.snap();
+    let fn_snap = g.snap_fn_norms();
     let mut brs;
     let mut restaged = 0;
     loop {
@@ -3550,6 +3568,7 @@ fn compile_staged(
             bail!("the representations of the sets the state variables store did not settle");
         }
         g.rt.restore(&rt_snap);
+        g.restore_fn_norms(fn_snap.clone());
     }
     // the VIEW is staged again once its reads assume how the variables' sets are held
     if reps_moved && let Some((n, body, kept)) = view_def {
@@ -6002,7 +6021,11 @@ fn check_substitutes(g: &Gen, subs: &[(String, String)], constants: &HashSet<&st
             continue;
         }
         let before = g.state_reads.get();
-        let failed = g.ev(&mut Cx::default(), &None, &d.body).is_err();
+        let mut cx = Cx::default();
+        let failed = g.ev(&mut cx, &None, &d.body).is_err();
+        if !failed {
+            g.promote_unconditional_fn_norms(&cx);
+        }
         if g.subst_cycle.get() {
             bail!(
                 "the cfg substitutes {y} for {x}, and {y} refers back to {x} through the cfg's substitutions, on which TLC overflows its stack"

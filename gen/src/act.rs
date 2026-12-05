@@ -720,7 +720,16 @@ impl<'a> Gen<'a> {
                     if !b.init && b.read_of.as_deref() == Some(v.as_str()) {
                         b.keeps.insert(v.clone());
                     }
-                    let val = self.stored_value(env, rhs, val);
+                    let rhs_orig = std::mem::take(&mut b.fn_origins);
+                    if self.view_norm(&v) != crate::stage::ViewNorm::Never && !rhs_orig.is_empty() {
+                        let norm_orig = if self.view_norm(&v) == crate::stage::ViewNorm::Maybe {
+                            rhs_orig.into_iter().map(|(id, _)| (id, true)).collect()
+                        } else {
+                            rhs_orig
+                        };
+                        self.record_fn_norm(&mut b, &norm_orig)?;
+                    }
+                    let val = self.stored_value(&v, env, rhs, val);
                     b.assigns.insert(v, val);
                     return Ok(vec![b]);
                 }
@@ -1436,7 +1445,7 @@ impl<'a> Gen<'a> {
                     continue;
                 };
                 b.label.push(format!("{v}'={x}"));
-                let x = self.stored_member(env, rhs, x);
+                let x = self.stored_member(&v, env, rhs, x);
                 b.assigns.insert(v.clone(), x);
                 out.push(b);
             }
