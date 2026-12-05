@@ -221,6 +221,11 @@ pub struct Loops {
     failed: RefCell<HashSet<String>>,
     /// The top-level definitions that reach themselves through another definition
     mutual: std::cell::OnceCell<HashSet<String>>,
+    /// The region of recursion a call on runtime values is staging (`cycle`)
+    pub(super) region: RefCell<Option<super::cycle::Region>>,
+    /// The bound each recursive operator's last region of recursion settled on, by body and
+    /// scope
+    pub(super) bounds: RefCell<HashMap<String, usize>>,
 }
 
 impl Loops {
@@ -242,12 +247,12 @@ enum Comp {
 
 /// One step of the loop, staged over its packed state
 struct Step {
-    stmts: Vec<String>,
+    stmts: Vec<crate::stage::Stmt>,
     /// whether the base arm is taken
     stop: String,
     /// each component's next value
     next: Vec<V>,
-    /// for each kind of check the step raised, whether one failed
+    /// each check the step raised, in the order TLC evaluates them, with whether it failed
     fails: Vec<(Kind, String)>,
     /// the next state's words
     words: Vec<String>,
@@ -255,9 +260,9 @@ struct Step {
 
 /// What staging a loop body saves of the context around it
 struct Outer {
-    stmts: Vec<String>,
+    stmts: Vec<crate::stage::Stmt>,
     checks: Vec<(String, Kind)>,
-    check_ix: HashMap<(String, Kind), CheckIx>,
+    check_ix: HashMap<(String, CheckClass), CheckIx>,
     err_at: Vec<(String, usize, usize, usize, Kind)>,
     cut: Vec<Cut>,
     truncs: usize,
@@ -308,7 +313,7 @@ impl Outer {
     }
 
     /// Restores the context, returning the body's statements and checks
-    fn leave(self, cx: &mut Cx) -> (Vec<String>, Vec<(String, Kind)>, bool) {
+    fn leave(self, cx: &mut Cx) -> (Vec<crate::stage::Stmt>, Vec<(String, Kind)>, bool) {
         let stmts = std::mem::replace(&mut cx.stmts, self.stmts);
         let checks = std::mem::replace(&mut cx.checks, self.checks);
         // a body that ended its branch or forked cannot be a loop's step, nor one that
@@ -321,7 +326,7 @@ impl Outer {
             && cx.cut.is_empty()
             && cx.effects.run().is_empty()
             && cx.effects.start().is_empty()
-            && checks.iter().all(|(_, k)| FLAG_KINDS.contains(k));
+            && checks.iter().all(|(_, k)| flags(*k));
         cx.check_ix = self.check_ix;
         cx.err_at = self.err_at;
         cx.cut = self.cut;
@@ -344,10 +349,29 @@ impl Outer {
     }
 }
 
-/// The check kinds a loop's flag word holds, by bit
-const FLAG_KINDS: [Kind; 3] = [Kind::Error, Kind::Overflow, Kind::Constrained];
-/// The flag bit set when the loop runs past `MAX_ITERS`
-const DEEP_BIT: u32 = 3;
+/// Whether a loop's flag word holds a check of kind `k`: an error, a false Assert, an
+/// overflow at any site, or a constraint. Each kind the step raises takes the next bit, so an
+/// overflow re-raised past the loop names its own site, and a false Assert keeps its own, so
+/// the run reports TLC's exit for it rather than another error's
+fn flags(k: Kind) -> bool {
+    matches!(
+        k,
+        Kind::Error | Kind::Assert | Kind::Overflow(_) | Kind::Constrained
+    )
+}
+/// The flag bit set when the loop runs past `MAX_ITERS`, above every kind's
+const DEEP_BIT: u32 = 63;
+
+/// The kinds a loop's flag word holds, one bit each, in the order the step first raises them
+fn flag_kinds(ks: impl Iterator<Item = Kind>) -> Vec<Kind> {
+    let mut kinds = Vec::new();
+    for k in ks {
+        if !kinds.contains(&k) {
+            kinds.push(k);
+        }
+    }
+    kinds
+}
 
 /// Moves every leaf id of `l` past the state's, so a value read from the state is never
 /// taken for one already stored in the loop's words
@@ -355,10 +379,7 @@ fn offset_ids(l: &mut Lay) {
     const BY: usize = 1 << 40;
     match l {
         Lay::Leaf(p, _) => p.id += BY,
-        Lay::Wide(a, b, _) => {
-            a.id += BY;
-            b.id += BY;
-        }
+        Lay::Wide(ps, _) => ps.iter_mut().for_each(|p| p.id += BY),
         Lay::Set(_, ps) => ps.iter_mut().for_each(|p| p.id += BY),
         Lay::Sparse(_, n, ps) => std::iter::once(n)
             .chain(ps.iter_mut())
@@ -417,7 +438,9 @@ impl<'a> Gen<'a> {
         match r {
             Ok(v) => Ok(Some(v)),
             Err(m) if m == UNROLL => {
-                self.rec.failed.borrow_mut().insert(sig);
+                if !self.region_dropped() {
+                    self.rec.failed.borrow_mut().insert(sig);
+                }
                 Ok(None)
             }
             Err(m) => Err(m),
@@ -750,19 +773,15 @@ impl<'a> Gen<'a> {
             }
             words = Self::rec_words(lay.words, &out);
         }
-        let mut fails = Vec::new();
-        for kind in FLAG_KINDS {
-            let bad: Vec<V> = cx
-                .checks
-                .iter()
-                .filter(|(_, k)| *k == kind)
-                .map(|(code, _)| V::B(format!("!({code})")))
-                .collect();
-            if !bad.is_empty() {
-                let any = self.any(cx, bad)?;
-                fails.push((kind, bv(&any)?));
-            }
+        // past the bits below DEEP_BIT the flag word cannot name each kind
+        if flag_kinds(cx.checks.iter().map(|(_, k)| *k)).len() >= DEEP_BIT as usize {
+            return Ok(None);
         }
+        let fails = cx
+            .checks
+            .iter()
+            .map(|(code, kind)| (*kind, format!("!({code})")))
+            .collect();
         Ok(Some((stop_code, next, fails, words)))
     }
 
@@ -831,11 +850,18 @@ impl<'a> Gen<'a> {
             };
             let n = self.fresh_n();
             let (fl, it) = (format!("rf{n}"), format!("ri{n}"));
-            let res = format!("v{}", self.fresh_n());
+            let res_temp = crate::stage::temp::Temp(self.fresh_n());
+            let res = res_temp.to_string();
+            // only the first check that fails sets its bit, so an Assert TLC meets before
+            // an error is the one reported, whichever kind comes first in the flag word
             let mut flags = String::new();
+            let kinds = flag_kinds(step.fails.iter().map(|(k, _)| *k));
             for (kind, f) in &step.fails {
-                let bit = FLAG_KINDS.iter().position(|k| k == kind).unwrap();
-                flags.push_str(&format!("{fl} |= ({f} as u64) << {bit}; "));
+                let bit = kinds.iter().position(|k| k == kind).unwrap();
+                flags.push_str(&format!("if {f} {{ {fl} |= 1 << {bit}; }} else "));
+            }
+            if !flags.is_empty() {
+                flags.push_str("{} ");
             }
             let words = |ws: &[String]| ws.join(", ");
             let outs: Vec<String> = (0..w)
@@ -845,7 +871,7 @@ impl<'a> Gen<'a> {
             let looped = format!(
                 "{{ let mut {src}: [u64; {w}] = [{first}]; let mut {fl}: u64 = 0; let mut {it}: u64 = 0; loop {{ {body} {flags}if {fl} != 0 || {stop} {{ break; }} {it} += 1; if {it} >= {MAX_ITERS} {{ {fl} |= 1 << {DEEP_BIT}; break; }} {src} = [{next}]; }} [{outs}] }}",
                 first = words(&first),
-                body = step.stmts.join(" "),
+                body = crate::stage::Stmt::join_rendered(&step.stmts),
                 stop = step.stop,
                 next = words(&step.words),
                 outs = outs.join(", "),
@@ -861,11 +887,13 @@ impl<'a> Gen<'a> {
                 self.mark_guarded();
                 format!("if {reach} {looped} else {{ [0u64; {}] }}", w + 1)
             };
-            cx.stmts
-                .push(format!("let {res}: [u64; {}] = {rhs};", w + 1));
+            cx.stmts.push(crate::stage::Stmt::impure(
+                res_temp,
+                format!("[u64; {}]", w + 1),
+                rhs,
+            ));
             let fword = format!("{res}[{w}]");
-            for (kind, _) in &step.fails {
-                let bit = FLAG_KINDS.iter().position(|k| k == kind).unwrap();
+            for (bit, kind) in kinds.iter().enumerate() {
                 self.check(cx, format!("(({fword} >> {bit}) & 1) == 0"), *kind);
             }
             self.check(

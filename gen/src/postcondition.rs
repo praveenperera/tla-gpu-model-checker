@@ -70,8 +70,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             tables,
         },
         cdot,
-        order,
-        const_eval::Builtins::new(builtins_config(args, &cfg)?),
+        order.clone(),
+        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     let models = alias::model_values(&g);
@@ -152,11 +152,7 @@ fn eval_one(g: &stage::Gen, name: &str) -> Outcome {
     }
     // a POSTCONDITION is constant, so every guard folds away and an error check that is
     // simply false, such as `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
-    if cx
-        .checks
-        .iter()
-        .any(|(c, k)| c == "false" && *k == stage::Kind::Error)
-    {
+    if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
         return Outcome::Error(
             "evaluating it fails (a false Assert or an evaluation error)".into(),
         );

@@ -48,8 +48,9 @@ fn every_model_lowers_to_both_dialects() {
     let m = lower(&model("ewd998_n3")).expect("lowers");
     assert_eq!(m.meta.words, 1);
     assert_eq!(m.meta.init.len(), 192);
-    // pending and token.pos are encoded from -1, since Next steps past TypeOK's lower bounds
-    assert_eq!(m.meta.init[..2], [0x249b739c, 0x449b739c]);
+    // pending and token.pos are encoded from -1, since Next steps past TypeOK's lower bounds,
+    // and TLC interns "white" before "black" so color = [i |-> "white"] comes first
+    assert_eq!(m.meta.init[..2], [0x1c249b739c, 0x1c449b739c]);
     assert_eq!(m.meta.init_generated, 192);
     assert!(!m.meta.check_deadlock);
     assert_eq!(
@@ -95,18 +96,19 @@ fn pruned_state_checks_lower_for_the_gpu() {
     let low = lower_model(&src, "trace_diehard", Dialect::Cuda).expect("lowers");
     assert_eq!(low.meta.pruned, Pruned::None);
 
-    // Metal's liveness pass checks no pruned state, so a model with temporal PROPERTIES stays
-    // off Metal; CUDA has no liveness pass, so its liveness goes to the CPU apart
+    // neither GPU's liveness pass checks a pruned state, so a model with temporal PROPERTIES
+    // stays off both
     let src = model("pruned_seq_prop");
-    let b = lower_model(&src, "pruned_seq_prop", Dialect::Msl).expect_err("Metal's liveness");
-    assert_eq!(b.kind, Kind::PrunedChecks);
-    assert!(
-        b.reason
-            .contains("the Metal liveness pass does not check them"),
-        "{b}"
-    );
-    assert!(b.hint.contains("--skip-liveness"), "{b}");
-    assert!(lower_model(&src, "pruned_seq_prop", Dialect::Cuda).is_ok());
+    for (d, backend) in [(Dialect::Msl, "Metal"), (Dialect::Cuda, "CUDA")] {
+        let b = lower_model(&src, "pruned_seq_prop", d).expect_err(backend);
+        assert_eq!(b.kind, Kind::PrunedChecks);
+        assert!(
+            b.reason
+                .contains(&format!("the {backend} liveness pass does not check them")),
+            "{b}"
+        );
+        assert!(b.hint.contains("--skip-liveness"), "{b}");
+    }
 }
 
 /// Builds the model's MSL for the host with `tests/host/bfs.h` and gives the search's JSON line

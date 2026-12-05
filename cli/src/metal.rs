@@ -508,6 +508,15 @@ fn live(
         live::Verdict::AtomError(name) => {
             ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
         }
+        live::Verdict::ActionError(property) => {
+            // the GPU cannot tell a false Assert, which keeps the model on the CPU, from any
+            // other error
+            summary["status"] = json!("property_error");
+            summary["kind"] = json!("action");
+            summary["property"] = json!(property);
+            summary["raised"] = json!("error");
+            ran.stdout = summary.to_string();
+        }
         live::Verdict::PropertyViolated {
             kind,
             property,
@@ -1140,17 +1149,36 @@ pub fn stage(
         note_to(report, opts, n);
     }
     let parsed = parse_runner(ran.success, &ran.stdout, &ran.stderr);
+    // the stop names an overflow beside the invariant its level failed, as the CPU runner's
+    // does, so the check settles it with a wider layout
+    report.level_overflow = crate::outcome::level_overflowed(&ran.stderr);
     if let Some(stats) = parsed.verdict.stats() {
         report.timings.search_s = stats.search.seconds;
     }
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
+    report.stopped_bfs = parsed.stopped_bfs;
     let mut verdict = parsed.verdict;
+    // the liveness pass records no behavior to a step whose [][A]_v conjunct failed to
+    // evaluate, so the CPU runner's search, which stops on the same step, traces it
+    if matches!(
+        verdict,
+        Verdict::Error(crate::outcome::EvalError::ActionProperty { .. })
+    ) && !opts.no_trace
+    {
+        describe(report, opts, &Backend::Cpu);
+        return Ok(Stage::Trace(crate::cuda::Found {
+            gpu: crate::eligibility::Gpu::Metal,
+            level: vec![verdict.clone()],
+            verdict,
+            replay: None,
+        }));
+    }
     let failed = ran
         .stop
         .as_ref()
         .and_then(|stop| gpu_trace::failure(&model.meta, &verdict, stop))
-        .filter(|_| !opts.no_trace);
+        .filter(|f| opts.traces(*f == Failure::Overflow));
     // --tlc-ints tells TLC's integer overflow from the trace's last state, which only the CPU
     // runner's trace gives, so the check goes on there
     if failed == Some(Failure::Overflow) && opts.generator.ints == crate::generator::Ints::Tlc {
@@ -1342,7 +1370,7 @@ fn simulate(
         s.run = Some(run);
     }
     let mut verdict = parsed.verdict;
-    if let Some(cause) = ran.cause.filter(|_| !opts.no_trace) {
+    if let Some(cause) = ran.cause.filter(|c| opts.traces(*c == Cause::Overflow)) {
         // the trace is extra: the verdict stands without it, as the CPU runner's does
         match sim_trace(&sim, model, layout, &o, ended, cause, rs) {
             Ok(r) => {

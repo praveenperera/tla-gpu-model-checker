@@ -162,12 +162,18 @@ enum Cmd {
         spill: spill::SpillArgs,
         #[command(flatten)]
         auto: generated::AutoArgs,
+        /// Where the liveness pass spills its state graph without --spill, once it passes
+        /// three quarters of the memory available [default: the spill directory of warpspec's
+        /// default cache]
+        #[arg(long, value_name = "DIR", hide = true)]
+        live_spill_dir: Option<std::path::PathBuf>,
         /// Keep searching past every invariant violation, deadlock and encoding overflow, as
         /// TLC's -continue does, and report each kind with a trace to its first state
         #[arg(long = "continue")]
         continue_search: bool,
+        // boxed to keep this variant near the others' size on every target
         #[command(flatten)]
-        checkpoint: checkpoint::CheckpointArgs,
+        checkpoint: Box<checkpoint::CheckpointArgs>,
         #[command(flatten)]
         diag: explore::DiagArgs,
     },
@@ -259,16 +265,18 @@ impl Cmd {
                 model.params()?;
             }
             Cmd::GenCpuBfs { model, slots, compact, spill, continue_search, checkpoint, auto, diag, .. } => {
-                check_gen::<M>(model, *compact, spill)?;
-                if *continue_search && compact.is_some() {
+                // without --compact, --spill spills the liveness pass, which the run checks the
+                // model has
+                check_gen::<M>(model, *compact, &spill::SpillArgs::default())?;
+                if *continue_search && (compact.is_some() || spill.spill.is_some()) {
                     bail!("--continue keeps the visited set in the fingerprint table; it cannot take --compact or --spill");
                 }
                 // --continue's search keeps every failure's trace state, which no checkpoint saves
                 if *continue_search && checkpoint.active() {
                     bail!("--continue cannot take --checkpoint or --recover; checkpoints save the search that stops at its first failure");
                 }
-                if diag.any() && compact.is_some() {
-                    bail!("--dump-dot and --coverage keep their own visited set; they do not combine with --compact");
+                if diag.any() && (compact.is_some() || spill.spill.is_some()) {
+                    bail!("--dump-dot and --coverage keep their own visited set; they do not combine with --compact or --spill");
                 }
                 if diag.any() && *continue_search {
                     bail!("--dump-dot and --coverage stop at the first violation; they do not combine with --continue");
@@ -848,7 +856,7 @@ mod gpu {
 /// models `M` lists, and prints its JSON
 pub fn main<M: Registry>() -> Result<()> {
     color_eyre::install()?;
-    run_cli::<M>(Cli::parse())
+    exit_on(run_cli::<M>(Cli::parse())?)
 }
 
 /// [`main`] for a process that embeds the drivers, such as `warpspec` running a model it
@@ -859,15 +867,43 @@ where
     I: IntoIterator<Item = T>,
     T: Into<std::ffi::OsString> + Clone,
 {
-    run_cli::<M>(Cli::parse_from(args))
+    exit_on(embedded::<M, I, T>(args)?)
 }
 
-fn run_cli<M: Registry>(cli: Cli) -> Result<()> {
+/// [`main_from`] for a process that runs the drivers in-process and carries on after them:
+/// the code a runner process would exit with, 0 when the run passed, 1 when it found a
+/// violation and 3 when it paused at a checkpoint, printed as a runner prints it but never
+/// exiting
+pub fn embedded<M: Registry, I, T>(args: I) -> Result<u8>
+where
+    I: IntoIterator<Item = T>,
+    T: Into<std::ffi::OsString> + Clone,
+{
+    match Cli::try_parse_from(args) {
+        Ok(cli) => run_cli::<M>(cli),
+        // a usage error, --help or --version prints as clap prints it and is the run's code,
+        // where `parse_from` would exit the process
+        Err(e) => {
+            let _ = e.print();
+            Ok(u8::try_from(e.exit_code()).unwrap_or(2))
+        }
+    }
+}
+
+/// Exits with `code` unless it is 0, as a runner process ends a run that did not pass
+fn exit_on(code: u8) -> Result<()> {
+    match code {
+        0 => Ok(()),
+        c => std::process::exit(i32::from(c)),
+    }
+}
+
+fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
     let cmd = cli.cmd;
     cmd.validate::<M>()?;
     // cargo xtask verify gpu-suite's dry pass: the command line is fine, and nothing else runs
     if std::env::var_os("TLAGPU_ARGS_ONLY").is_some() {
-        return Ok(());
+        return Ok(0);
     }
 
     let out = match run::<M>(cmd) {
@@ -883,6 +919,10 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<()> {
                 let mut out = stop.summary.clone().unwrap_or_else(|| json!({}));
                 if let (Some(o), Some(Value::Object(t))) = (out.as_object_mut(), stop.trace.as_ref().map(|t| &t.json)) {
                     o.extend(t.clone());
+                }
+                // the kind a trace's violation carries, for a run that printed none
+                if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
+                    o.insert("violation".into(), f.violation());
                 }
                 // a breadth-first search reports no summary, so its counts as the failing
                 // level started stand in for TLC's totals at the stop
@@ -906,13 +946,11 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<()> {
     println!("{out}");
     // a violated property is the run's verdict, printed above; the exit code tells it apart,
     // and tells a run paused at a checkpoint from both
-    match out.get("status").and_then(Value::as_str) {
-        Some("paused") => std::process::exit(3),
-        Some(s) if s != "ok" => std::process::exit(1),
-        _ => {}
-    }
-
-    Ok(())
+    Ok(match out.get("status").and_then(Value::as_str) {
+        Some("paused") => 3,
+        Some(s) if s != "ok" => 1,
+        _ => 0,
+    })
 }
 
 /// Runs one command; its JSON result
@@ -926,7 +964,7 @@ fn run<M: Registry>(cmd: Cmd) -> Result<Value> {
         Cmd::GpuBfs { model, slots, frontier, levels } => gpu::bfs(model.params()?, slots, frontier, levels)?,
         // --continue keeps a fixed table, of the size it had before the table grew on its own
         Cmd::GenCpuBfs { model, threads, slots, continue_search: true, .. } => generated::with_spec::<M, _>(&model, generated::CpuContinue { args: &model, threads, slots: slots.unwrap_or(generated::LEVEL_SLOTS) })??,
-        Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, ck: &checkpoint, diag: &diag })??,
+        Cmd::GenCpuBfs { model, threads, slots, compact, spill, continue_search: false, checkpoint, auto, live_spill_dir, diag } => generated::with_spec::<M, _>(&model, generated::CpuBfs { args: &model, threads, slots, compact, spill: &spill, auto: &auto, live_dir: live_spill_dir.as_deref(), ck: &checkpoint, diag: &diag })??,
         Cmd::GenCpuDfid { model, max_depth } => generated::with_spec::<M, _>(&model, generated::CpuDfid { args: &model, max_depth })??,
         Cmd::GenCpuSimulate { model, threads, sim } => generated::with_spec::<M, _>(&model, generated::Simulate { args: &model, threads, sim: &sim })??,
         Cmd::GenCpuConform { model, conform } => generated::with_spec::<M, _>(&model, conform::Conform { args: &model, conform: &conform })??,

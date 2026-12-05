@@ -256,6 +256,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "trace_wideseq",
+        "regress",
+        "TraceWideSeq.tla",
+        "TraceWideSeq.cfg",
+        &[],
+    ),
+    m(
         "trace_twoinv",
         "regress",
         "TraceTwoInv.tla",
@@ -274,6 +281,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         "regress",
         "TraceOverflow.tla",
         "TraceOverflow.cfg",
+        &[],
+    ),
+    m(
+        "trace_familycut",
+        "regress",
+        "FamilyCut.tla",
+        "FamilyCut.cfg",
         &[],
     ),
     m(
@@ -504,6 +518,27 @@ pub const GEN_MODELS: &[GenModel] = &[
         "regress",
         "SpillFullPruned.tla",
         "SpillFullPruned.cfg",
+        &[],
+    ),
+    m(
+        "sym_sparse",
+        "regress",
+        "SymSparse.tla",
+        "SymSparse.cfg",
+        &[],
+    ),
+    m(
+        "sym_wide_seq",
+        "regress",
+        "SymWideSeq.tla",
+        "SymWideSeq.cfg",
+        &[],
+    ),
+    m(
+        "sym_wide_split",
+        "regress",
+        "SymWideSplit.tla",
+        "SymWideSplit.cfg",
         &[],
     ),
 ];

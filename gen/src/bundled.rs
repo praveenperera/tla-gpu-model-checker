@@ -19,9 +19,12 @@ pub const QUALIFIED_NATIVE: &str = "!qualified-native";
 /// they are placeholders (`TRUE`, `CHOOSE v : TRUE`) for I/O, randomness, the current trace
 /// or TLC's registers, TLCCache reuses a value TLC computed earlier, or they format or order
 /// values the way TLC's Java does rather than as the definition says. The definition is never
-/// staged: on constant arguments, `const_eval::Builtins::java` computes what the Java does
-/// for SetToSeq, IOEnv, atoi, the Json operators and CSVWrite, and every other call is refused.
-/// TestRandomSetOfSubsets is not overridden itself, but calls RandomSetOfSubsets. TLC binds an override by module and operator
+/// staged: `const_eval::Builtins::java` computes what the Java does where the arguments are
+/// constant and the generator can (the file, process, CSV, Json, Randomization, SVG and
+/// Statistics operators, TLCModelValue, TLCGetOrDefault, atoi and SetToSeq, which the
+/// stager also computes on a runtime set), and [`override_error`] refuses every other call,
+/// with the reason. TestRandomSetOfSubsets is not overridden itself, but its five draws of
+/// RandomSetOfSubsets are computed natively. TLC binds an override by module and operator
 /// name, wherever the module's source comes from, so these are refused for a module of
 /// that name read from disk as well
 const REFUSED: &[(&str, &[&str])] = &[
@@ -93,7 +96,6 @@ const REFUSED: &[(&str, &[&str])] = &[
             "NodesOfDirectedMultiGraph",
             "PointOnLine",
             "SVGElemToString",
-            "SVGSerialize",
         ],
     ),
     ("GraphViz", &["DotDiGraph"]),
@@ -101,7 +103,7 @@ const REFUSED: &[(&str, &[&str])] = &[
     ("ShiViz", &["Host", "Clock"]),
     // TLC's Java orders the sequence by its own set enumeration, not by the definition's
     // CHOOSE over injective functions
-    ("SequencesExt", &["SetToSeq", "SetToSeqs"]),
+    ("SequencesExt", &["SetToSeq"]),
 ];
 
 /// How TLC binds the Java that a native operator reproduces
@@ -131,7 +133,61 @@ const NATIVE: &[(&str, &str, Binding)] = &[
     ("Bitwise", "Not", Binding::Operator),
     ("SequencesExt", "LongestCommonPrefix", Binding::Operator),
     ("DyadicRationals", "Reduce", Binding::Operator),
+    ("Bags", "IsABag", Binding::Operator),
 ];
+
+/// Operators the evaluator computes itself, each with the module whose definition it
+/// reproduces: those of the standard modules, which are never lowered, and the CommunityModules
+/// folds, whose definitions recurse through CHOOSE, and Range
+const BUILTIN: &[(&str, &str)] = &[
+    ("Sequences", "Len"),
+    ("Sequences", "Head"),
+    ("Sequences", "Tail"),
+    ("Sequences", "Append"),
+    ("Sequences", "Seq"),
+    ("Sequences", "SubSeq"),
+    ("Sequences", "SelectSeq"),
+    ("FiniteSets", "Cardinality"),
+    ("FiniteSets", "IsFiniteSet"),
+    ("TLC", "Print"),
+    ("TLC", "PrintT"),
+    ("TLC", "Assert"),
+    ("Functions", "Range"),
+    ("Functions", "FoldFunctionOnSet"),
+    ("FiniteSetsExt", "FoldSet"),
+];
+
+/// The operators of `BUILTIN` that mean their module's definition where the spec calls them:
+/// those no lowered module defines, and those whose last definition, as a later one replaces
+/// an earlier one, is their module's own with its built-in text (`builtin_text`). A spec's
+/// own `Range`, a local `Functions.tla` or a nested module `Functions` that changes it, or,
+/// without Sequences, a spec's own `Len` is staged as written, as TLC evaluates it
+pub fn builtins(modules: &[Module], builtin_text: &HashSet<String>) -> HashSet<&'static str> {
+    BUILTIN
+        .iter()
+        .filter(|(owner, op)| {
+            let last = modules
+                .iter()
+                .rev()
+                .find(|m| m.defs.iter().any(|d| d.name == *op));
+            last.is_none_or(|m| {
+                // a definition a bare INSTANCE brought in is its module of origin's
+                let origin = m
+                    .origins
+                    .get(*op)
+                    .map_or(m.name.as_str(), |(om, _)| om.as_str());
+                origin == *owner && builtin_text.contains(*owner)
+            })
+        })
+        .map(|(_, op)| *op)
+        .collect()
+}
+
+/// Whether the evaluator computes an operator named `op` itself where it is in scope, rather
+/// than staging a definition of it
+pub fn evaluated_natively(op: &str) -> bool {
+    BUILTIN.iter().any(|(_, o)| *o == op) || NATIVE.iter().any(|(_, o, _)| *o == op)
+}
 
 /// Whether `src`, the source of module `name`, is the built-in text. Line endings are not
 /// compared, so a copy checked out with CRLF line endings, as git does on Windows, still is
@@ -179,11 +235,65 @@ pub fn refused(module: &str, op: &str) -> bool {
         .any(|(m, ops)| *m == module && ops.contains(&op))
 }
 
-const OVERRIDE_ERROR: &str = "is implemented by TLC in Java (I/O, randomness, the trace or its own value order), which the generator does not reproduce";
+const OVERRIDE_ERROR: &str = "is implemented by TLC in Java";
+
+/// Why the generator does not reproduce the Java of refused operator `op` (`Module!Op`) for
+/// a call it cannot compute
+fn refusal_reason(op: &str) -> &'static str {
+    match op {
+        "TLCExt!AssertError" => {
+            "and compares the text of the Java exception TLC raises, which the generator's errors do not reproduce"
+        }
+        "TLCExt!Trace"
+        | "TLCExt!CounterExample"
+        | "TLCExt!ToTrace"
+        | "ShiViz!Host"
+        | "ShiViz!Clock" => {
+            "and reads the behavior TLC is exploring, which the generated model does not keep"
+        }
+        "TLCExt!TLCDefer" => {
+            "and evaluates its argument once TLC has generated the successor state, which the generated model does not"
+        }
+        "TLCExt!PickSuccessor" => "and asks TLC's user which successor to explore",
+        "TLCExt!TLCCache" => {
+            "and reuses the value it cached for an equal closure, which may differ from the expression's"
+        }
+        "TLCExt!TLCFP" | "GraphViz!DotDiGraph" => {
+            "and fingerprints values with a polynomial TLC picks at random for each run"
+        }
+        "TLCExt!TLCEvalDefinition" => "and evaluates a definition TLC looks up by name",
+        "TLCExt!TLCGetAndSet" => "and updates TLC's register for each worker as it explores",
+        "VectorClocks!CausalOrder" => {
+            "and orders the hosts by a Java hash map, whose order the generator does not reproduce"
+        }
+        "SVG!NodesOfDirectedMultiGraph" => "and lays the graph out with the JUNG Java library",
+        "IOUtils!IOSerialize" | "IOUtils!IODeserialize" => {
+            "and reads or writes TLC's own binary value format"
+        }
+        "CBOR!ToCBOR" | "CBOR!FromCBOR" | "CBOR!CBORSerialize" | "CBOR!CBORDeserialize" => {
+            "and the generator computes it only on constant arguments"
+        }
+        "IOUtils!IOExec"
+        | "IOUtils!IOEnvExec"
+        | "IOUtils!IOExecTemplate"
+        | "IOUtils!IOEnvExecTemplate" => {
+            "and runs a process, which the generator does only in an ASSUME, on constant arguments"
+        }
+        "IOUtils!Serialize" | "IOUtils!Deserialize" => {
+            "and the generator computes it only in the TXT format with a string payload, a UTF-8 or ASCII charset and a file that encodes in it, on constant arguments"
+        }
+        "SequencesExt!SetToSeq" => {
+            "and orders the set as TLC normalizes it, which the generator does for constant sets and runtime sets of one packed type"
+        }
+        _ => {
+            "and the generator computes it only on constant arguments (I/O, randomness, TLC's registers or its own value order)"
+        }
+    }
+}
 
 /// The staging error for a call of refused operator `op` (`Module!Op`)
 pub fn override_error(op: &str) -> String {
-    format!("{op} {OVERRIDE_ERROR}")
+    format!("{op} {OVERRIDE_ERROR}, {}", refusal_reason(op))
 }
 
 const QUALIFIED_ERROR: &str = "is computed by TLC in Java, which the generator reproduces only for the operator in scope unqualified, not through a named instance";

@@ -18,10 +18,12 @@ use syn::{
 
 use crate::gpu::Blocker;
 use crate::ir::{
-    Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic, Label,
-    Live, Liveness, Local, LocalDecl, Meta, Module, Param, Pass, Place, PrunedTrace, SinkCall,
-    Stmt, Table, Ty, UnOp, VisitOp,
+    ArenaFn, Arg, Arm, BinOp, Block, Const, ConstVal, Expr, ExprKind, Func, HostFn, Int, Intrinsic,
+    Label, Live, Liveness, Local, LocalDecl, Meta, Module, Param, Pass, Place, PrunedTrace,
+    SinkCall, Stmt, Table, Ty, UnOp, VisitOp,
 };
+
+mod arena;
 
 type R<T> = Result<T, String>;
 
@@ -40,7 +42,8 @@ pub fn lower_checking_pruned(src: &str) -> Result<Module, Blocker> {
 }
 
 fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
-    let file = syn::parse_file(src).map_err(|e| format!("parse the generated model: {e}"))?;
+    let mut file = syn::parse_file(src).map_err(|e| format!("parse the generated model: {e}"))?;
+    let intern = arena::desugar(&mut file)?;
     let mut m = ModuleCx {
         keep_pruned,
         ..ModuleCx::default()
@@ -107,6 +110,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         runtime: m.fns.contains_key("rt_start"),
         one_worker: m.consts.contains_key("RT_ONE_WORKER") && m.int_const("RT_ONE_WORKER")? != 0,
         optimized: false,
+        init_error: m.init_error.clone(),
     };
     // the atoms only the liveness pass reads: outside the subset, they are left out with the
     // reason, so the safety search still lowers
@@ -132,6 +136,7 @@ fn lower_text(src: &str, keep_pruned: bool) -> R<Module> {
         meta,
         live,
         pruned_trace,
+        intern,
     })
 }
 
@@ -306,7 +311,8 @@ fn kind_code(p: &syn::Path) -> R<u32> {
 struct LiveCode {
     state_atoms: u64,
     step_atoms: u64,
-    /// `state` and `step`, renamed `live_state` and `live_step`, with `out` given its length
+    /// `state` and `step`, renamed `live_state` and `live_step`, with `out` given its length,
+    /// and `step_fault`, renamed `live_step_fault`, where the model has it
     fns: Vec<(ItemFn, Sig)>,
     tables: BTreeMap<String, Table>,
 }
@@ -371,6 +377,16 @@ impl LiveCode {
                 .ok_or_else(|| format!("live::{name} has no out parameter"))?;
             *out.ty = syn::parse_str::<Type>(&format!("&mut [u64; {words}]"))
                 .map_err(|e| e.to_string())?;
+            let sig = m.sig(&f)?;
+            fns.push((f, sig));
+        }
+        // the [][A]_v conjuncts' checks told apart, which a model generated before it lacks
+        if let Some(f) = items.iter().find_map(|it| match it {
+            Item::Fn(f) if f.sig.ident == "step_fault" => Some(f),
+            _ => None,
+        }) {
+            let mut f = (*f).clone();
+            f.sig.ident = syn::Ident::new("live_step_fault", f.sig.ident.span());
             let sig = m.sig(&f)?;
             fns.push((f, sig));
         }
@@ -546,9 +562,33 @@ struct ModuleCx {
     fns: HashMap<String, Sig>,
     init: Vec<u64>,
     invariant_names: Vec<String>,
+    /// `INIT_EVAL_ERROR`, which a model from an older generator leaves out
+    init_error: String,
     /// The `live` module when the PROPERTIES need the liveness pass, or why it is outside the
     /// subset
     live: Option<R<LiveCode>>,
+}
+
+/// The arena operation a path `gm::name` names, or why it names none
+fn arena_fn(p: &syn::Path) -> Option<R<ArenaFn>> {
+    let segs: Vec<String> = p.segments.iter().map(|s| s.ident.to_string()).collect();
+    match segs.as_slice() {
+        [m, n] if m == "gm" => {
+            Some(ArenaFn::from_name(n).ok_or_else(|| format!("unsupported arena call gm::{n}")))
+        }
+        _ => None,
+    }
+}
+
+/// The lowering type of an IR type the arena's signatures name
+fn t_of(t: &Ty) -> T {
+    match t {
+        Ty::Bool => T::Bool,
+        Ty::Int(i) => T::Int(*i),
+        Ty::Tuple(ts) => T::Tuple(ts.iter().map(t_of).collect()),
+        Ty::Unit => T::Unit,
+        Ty::Array(t, n) => T::Array(Box::new(t_of(t)), *n),
+    }
 }
 
 /// Whether an item is compiled for the host only: `#[cfg(not(target_arch = "nvptx64"))]`
@@ -863,20 +903,65 @@ impl ModuleCx {
         match name.as_str() {
             // Init's states and the names live in the metadata, not the code
             "INIT" => {
-                let SynExpr::Array(states) = &*c.expr else {
-                    return Err("INIT is not an array".into());
-                };
-                for s in &states.elems {
-                    let SynExpr::Array(words) = s else {
+                let words = |e: &SynExpr| -> R<Vec<u64>> {
+                    let SynExpr::Array(words) = e else {
                         return Err("an INIT state is not an array".into());
                     };
-                    for w in &words.elems {
-                        self.init.push(
+                    words
+                        .elems
+                        .iter()
+                        .map(|w| {
                             u64::try_from(self.eval(w, &T::Int(Int::U64))?)
-                                .map_err(|_| "INIT word out of range")?,
-                        );
+                                .map_err(|_| "INIT word out of range".into())
+                        })
+                        .collect()
+                };
+                let mut init = Vec::new();
+                match &*c.expr {
+                    SynExpr::Array(states) => {
+                        for s in &states.elems {
+                            init.extend(words(s)?);
+                        }
                     }
+                    // too many states to list, as runs `(first, step, n)`: the n states
+                    // `first + i * step`, word by word with wrapping
+                    SynExpr::Reference(r) => {
+                        let SynExpr::Array(runs) = &*r.expr else {
+                            return Err("INIT is not an array of runs".into());
+                        };
+                        for run in &runs.elems {
+                            let SynExpr::Tuple(t) = run else {
+                                return Err("an INIT run is not a tuple".into());
+                            };
+                            let [first, step, n] = t.elems.iter().collect::<Vec<_>>()[..] else {
+                                return Err("an INIT run is not (first, step, n)".into());
+                            };
+                            let (first, step) = (words(first)?, words(step)?);
+                            let n = u64::try_from(self.eval(n, &T::Int(Int::U64))?)
+                                .map_err(|_| "INIT run length out of range")?;
+                            for i in 0..n {
+                                init.extend(
+                                    first
+                                        .iter()
+                                        .zip(&step)
+                                        .map(|(a, d)| a.wrapping_add(d.wrapping_mul(i))),
+                                );
+                            }
+                        }
+                    }
+                    _ => return Err("INIT is not an array".into()),
                 }
+                self.init.extend(init);
+                return Ok(());
+            }
+            "INIT_EVAL_ERROR" => {
+                let SynExpr::Lit(syn::ExprLit {
+                    lit: Lit::Str(s), ..
+                }) = &*c.expr
+                else {
+                    return Err("INIT_EVAL_ERROR is not a string".into());
+                };
+                self.init_error = s.value();
                 return Ok(());
             }
             "INVARIANT_NAMES" | "VAR_NAMES" | "SLOT_NAMES" => {
@@ -2163,7 +2248,21 @@ impl<'m> FnCx<'m> {
             SynExpr::Tuple(tu) => {
                 let ts = match want.map(|w| w.deref()) {
                     Some(T::Tuple(ts)) => ts.clone(),
-                    _ => return Err("a tuple whose type the context does not give".into()),
+                    // the elements' own types, when each has one
+                    _ => {
+                        let mut ts = Vec::new();
+                        for x in &tu.elems {
+                            match self.expr(x, None)?.1 {
+                                T::Lit | T::Var(_) => {
+                                    return Err(
+                                        "a tuple whose type the context does not give".into()
+                                    );
+                                }
+                                t => ts.push(t),
+                            }
+                        }
+                        ts
+                    }
                 };
                 let mut parts = Vec::new();
                 for (x, t) in tu.elems.iter().zip(&ts) {
@@ -2522,6 +2621,11 @@ impl<'m> FnCx<'m> {
                 _ => return Err("v.open of no kind".into()),
             },
             ("close", 0) => (HostFn::VisitClose, vec![]),
+            ("handle", 1) => {
+                let want = T::Int(Int::U32);
+                let (c, t) = self.expr(&mc.args[0], Some(&want))?;
+                (HostFn::VisitHandle, vec![self.coerce(c, &t, &want)?])
+            }
             _ => return Err(format!("unknown visitor call {name}")),
         };
         Ok((
@@ -2646,6 +2750,9 @@ impl<'m> FnCx<'m> {
         if let Some(f) = host_fn(&p.path) {
             return self.host_call(f, c);
         }
+        if let Some(f) = arena_fn(&p.path) {
+            return self.arena_call(f?, c);
+        }
         let name = ident_of(&p.path).ok_or("call of a qualified path")?;
         let sig = self
             .m
@@ -2714,6 +2821,27 @@ impl<'m> FnCx<'m> {
                 ty: ret,
             },
             t,
+        ))
+    }
+
+    /// A call into the arena, `gm::name(..)` as [`arena::desugar`] leaves it
+    fn arena_call(&mut self, f: ArenaFn, c: &syn::ExprCall) -> R<(Expr, T)> {
+        let (params, ret) = f.sig();
+        if params.len() != c.args.len() {
+            return Err(format!("gm::{}: argument count", f.name()));
+        }
+        let mut args = Vec::new();
+        for (a, pt) in c.args.iter().zip(&params) {
+            let pt = t_of(pt);
+            let (code, at) = self.expr(a, Some(&pt))?;
+            args.push(self.coerce(code, &at, &pt)?);
+        }
+        Ok((
+            Expr {
+                kind: ExprKind::Arena(f, args),
+                ty: ret.clone(),
+            },
+            t_of(&ret),
         ))
     }
 

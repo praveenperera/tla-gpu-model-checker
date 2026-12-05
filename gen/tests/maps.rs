@@ -5,6 +5,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
+use std::time::{Duration, Instant};
 
 fn regress(name: &str) -> PathBuf {
     Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -62,6 +63,66 @@ fn bags_widen_their_keys_from_next() {
     let src = generate_and_build("MapBag.tla", "MapBag.cfg");
     // Init gives keys "a" and "b"; Send stores "c"
     assert!(src.contains("//! - net: function over a subset of 3 keys -> 0..31"));
+}
+
+/// Generates `spec` with `cfg`, under `--int-bits bits` where given, asserting it succeeds
+/// within `limit`; returns the model's source
+fn generate_within(spec: &Path, cfg: &Path, bits: Option<u32>, limit: Duration) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("maps_room");
+    std::fs::create_dir_all(&dir).unwrap();
+    let name = cfg.file_stem().unwrap().to_string_lossy().to_lowercase();
+    let out = dir.join(format!("{name}-{bits:?}.rs"));
+    let start = Instant::now();
+    let g = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        .arg(spec)
+        .arg(cfg)
+        .arg(&out)
+        .args(
+            bits.iter()
+                .flat_map(|b| ["--int-bits".to_string(), b.to_string()]),
+        )
+        .current_dir(spec.parent().unwrap())
+        .output()
+        .unwrap();
+    assert!(g.status.success(), "{}", String::from_utf8_lossy(&g.stderr));
+    assert!(start.elapsed() < limit, "took {:?}", start.elapsed());
+    std::fs::read_to_string(&out).unwrap()
+}
+
+#[test]
+fn bag_keys_built_by_arithmetic_settle_at_the_integer_room() {
+    // Init gives the token q = 0, and node 1 passes on q + c for c up to the 2-bit encoding's
+    // 3: the keys widen past 3 of Init's once, and creeping on by at most 3 a round after
+    // that are held to it, rather than widening 3 further each round until the round limit
+    let src = generate_within(
+        &regress("MapBagArith.tla"),
+        &regress("MapBagArith.cfg"),
+        Some(2),
+        Duration::from_secs(30),
+    );
+    assert!(src.contains("//! - net: [2 keys -> function over a subset of 4 keys -> -3..4]"));
+}
+
+/// EWD998PCal's token passes on q + counter in a bag of messages, which widened until the
+/// round limit, past five minutes; settled, its keys are the payload message and a token of
+/// either color for each q in the default encoding's room. The key count is the check; the
+/// time limit only stops a run that widens to the round limit, with room for a slow debug
+/// build
+#[test]
+fn ewd998_pcal_bag_keys_settle() {
+    let dir =
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../corpus/examples/specifications/ewd998");
+    if !dir.is_dir() {
+        eprintln!("skipped: corpus/examples is not checked out");
+        return;
+    }
+    let src = generate_within(
+        &dir.join("EWD998PCal.tla"),
+        &dir.join("EWD998PCal.cfg"),
+        None,
+        Duration::from_secs(240),
+    );
+    assert!(src.contains("function over a subset of 65 keys"));
 }
 
 #[test]
@@ -291,4 +352,107 @@ fn comparisons_whose_order_tlc_keeps_apart_stop_the_run() {
         init_invariants("MapSortInterval.tla", "MapSortIntervalModel.cfg"),
         "f = ((2 :> 0) :> 0): holds\nf = ((m :> 0) :> 0): holds, next stops\n"
     );
+}
+
+/// Generates `tla` and `cfg`, written as module `name`, and compiles the model on its own;
+/// returns its `invariants_hold`
+fn invariants_src(name: &str, tla: &str, cfg: &str) -> String {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join("maps_src")
+        .join(name.to_lowercase());
+    std::fs::create_dir_all(&dir).unwrap();
+    let (spec, conf) = (
+        dir.join(format!("{name}.tla")),
+        dir.join(format!("{name}.cfg")),
+    );
+    std::fs::write(&spec, format!("---- MODULE {name} ----\n{tla}====\n")).unwrap();
+    std::fs::write(&conf, cfg).unwrap();
+    let out = dir.join("model.rs");
+    let g = generate(&spec, &conf, &out);
+    assert!(g.status.success(), "{}", String::from_utf8_lossy(&g.stderr));
+    let rustc = std::env::var("RUSTC").unwrap_or_else(|_| "rustc".into());
+    let built = Command::new(rustc)
+        .args(["--edition", "2024", "--crate-type", "lib", "--out-dir"])
+        .arg(&dir)
+        .arg(&out)
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "generated model does not compile:\n{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let src = std::fs::read_to_string(&out).unwrap();
+    let start = src
+        .find("pub fn invariants_hold(")
+        .expect("invariants_hold");
+    let len = src[start..].find("\n}\n").expect("its end");
+    src[start..start + len].to_string()
+}
+
+const MERGE_VARS: &str = r"EXTENDS Integers, Sequences, TLC
+CONSTANT P
+VARIABLES s, m, k, n, b
+Init == s = <<>> /\ m = <<>> /\ k \in P /\ n \in 0..99 /\ b \in BOOLEAN
+Next == /\ s' = IF Len(s) < 2 THEN Append(s, 1) ELSE <<>>
+        /\ m' = (k :> 2) @@ m
+        /\ k' \in P
+        /\ n' = (n + 1) % 100
+        /\ b' = ~b
+";
+
+const MERGE_CFG: &str = "CONSTANT P = {p1, p2, p3}\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+#[test]
+fn runtime_singleton_keys_set_their_bit_by_index() {
+    // an enum, a Boolean and an integer key each shift one bit to their index, where
+    // comparing the key with each value it may take would list them all
+    let inv = invariants_src(
+        "OneHot",
+        &format!("{MERGE_VARS}Inv == (k :> 4)[k] = 4 /\\ (b :> 1)[b] = 1 /\\ (n :> 4)[n] = 4\n"),
+        MERGE_CFG,
+    );
+    assert!(inv.contains("1u64 << "), "{inv}");
+    assert!(!inv.contains(" as u64) << "), "{inv}");
+    // n's 100-odd keys span words, each set only where the index falls in it
+    assert!(inv.contains(">> 6) == 1 { 1u64 << ("), "{inv}");
+}
+
+#[test]
+fn merging_with_an_empty_function_adds_no_code() {
+    let merged = invariants_src(
+        "EmptyMerge",
+        &format!(
+            "{MERGE_VARS}Inv == /\\ Len(<<>> @@ s) = Len(s) /\\ Len(s @@ <<>>) = Len(s)\n       /\\ (<<>> @@ m) = (m @@ <<>>)\n"
+        ),
+        MERGE_CFG,
+    );
+    let plain = invariants_src(
+        "EmptyMergePlain",
+        &format!("{MERGE_VARS}Inv == /\\ Len(s) = Len(s) /\\ Len(s) = Len(s)\n       /\\ m = m\n"),
+        MERGE_CFG,
+    );
+    assert_eq!(merged, plain);
+}
+
+#[test]
+fn merges_check_only_key_classes_that_clash() {
+    let errors = |name: &str, f: &str| {
+        let inv = invariants_src(
+            name,
+            &format!("{MERGE_VARS}Inv == (({f} :> 1) @@ (7 :> 2))[7] \\in {{1, 2}}\n"),
+            MERGE_CFG,
+        );
+        // the checks one conjunct raises are joined into the test before its return
+        let lines: Vec<&str> = inv.lines().collect();
+        lines
+            .windows(2)
+            .filter(|w| w[1].contains("return INV_EVAL_ERROR"))
+            .map(|w| w[0].matches(") && (").count() + 1)
+            .sum::<usize>()
+    };
+    // both raise the check that 7 is in the domain; Boolean keys meeting 7 also TLC's
+    // error comparing them, while integer keys compare with it as TLC does
+    assert_eq!(errors("MergeInts", "n"), 1);
+    assert_eq!(errors("MergeMixed", "b"), 2);
 }

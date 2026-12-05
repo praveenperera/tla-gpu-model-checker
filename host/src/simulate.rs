@@ -24,6 +24,7 @@
 //! the same behaviors from a seed as this does, so `--replay` retraces a behavior the GPU
 //! found failing
 
+use std::collections::BTreeMap;
 use std::num::NonZeroUsize;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
@@ -176,11 +177,32 @@ enum Fault<St> {
     /// A PROPERTY conjunct false on its initial state or on its last step, by index into the
     /// model's initial-state or `[][A]_v` conjuncts
     Property(PropertyKind, usize),
+    /// Evaluating the `[][A]_v` conjunct at this index on its last step raised an error TLC
+    /// raises too, a false Assert or another
+    PropertyError(usize, Raised),
     /// A temporal check, and the lasso of the behavior that violates it
     Temporal(BehaviorViolation<St>),
     /// Evaluating a PROPERTY's atom raised an error, which stops the run as it stops the
     /// liveness pass
     Atom(Report),
+}
+
+/// The error a `[][A]_v` conjunct raised on a step, which TLC tells apart by its exit code
+#[derive(Clone, Copy)]
+enum Raised {
+    Assert,
+    Error,
+}
+
+impl Raised {
+    /// The error TLC raises for the model's fault, or `None` for one the encoding failed
+    fn of(f: Option<crate::generated::Fault>) -> Option<Self> {
+        match f? {
+            crate::generated::Fault::Assert => Some(Self::Assert),
+            crate::generated::Fault::Eval => Some(Self::Error),
+            crate::generated::Fault::Overflow => None,
+        }
+    }
 }
 
 /// A behavior that stopped the run: what failed it, its states up to the failing one, and
@@ -192,6 +214,9 @@ struct Failure<St> {
     fault: Fault<St>,
     states: Vec<St>,
     end: End,
+    /// The registers as each state's expansion started, for a model that writes them, so the
+    /// trace and the last step's fault replay reading what the walk read
+    regs: Vec<BTreeMap<i64, i64>>,
 }
 
 /// How one behavior ended
@@ -224,14 +249,15 @@ impl Tally {
 
 /// The run's parameters
 #[derive(Clone, Copy)]
-struct Plan {
+struct Plan<'a> {
     inline: bool,
     /// Whether a state with no successor kept fails the behavior
     deadlock: bool,
     /// Whether the cfg's PROPERTIES are checked, as they are unless `--skip-liveness`
     props: bool,
-    /// The memory a behavior's liveness product may take
-    budget: Option<usize>,
+    /// Where and within how much memory a behavior's temporal checks run, when the run has
+    /// any
+    live: Option<&'a liveness::LiveSpill>,
     seed: u64,
     traces: u64,
     depth: u64,
@@ -259,7 +285,12 @@ fn action_fault<P: Spec>(cur: &P::St, ex: &Expansion<P::St>, bits: &mut Vec<u64>
         return None;
     }
 
-    let error = |k: usize| Fault::Atom(liveness::atom_error::<P>(live.state_atoms, live.action[k].1 + 1).expect_err("a nonzero atom code is an error"));
+    // a check the encoding failed, such as an Append past its cap, is no error TLC raises,
+    // and stops the run as an atom that could not be evaluated
+    let error = |k: usize, f: Option<crate::generated::Fault>| match Raised::of(f) {
+        Some(r) => Fault::PropertyError(k, r),
+        None => Fault::Atom(liveness::atom_error::<P>(live.state_atoms, live.action[k].1 + 1, false).expect_err("a nonzero atom code is an error")),
+    };
     for (j, t) in ex.kept.iter().enumerate() {
         bits.clear();
         bits.resize(live.step_atoms.div_ceil(64).max(1), 0);
@@ -268,7 +299,7 @@ fn action_fault<P: Spec>(cur: &P::St, ex: &Expansion<P::St>, bits: &mut Vec<u64>
         // first that errs or fails is the one TLC reports
         for (k, &(_, a)) in live.action.iter().enumerate() {
             if e == a + 1 {
-                return Some((StepTo::Kept(j), error(k)));
+                return Some((StepTo::Kept(j), error(k, crate::generated::Fault::from_code(P::step_fault(cur, t)))));
             }
             if !bit(bits, a) {
                 return Some((StepTo::Kept(j), Fault::Property(PropertyKind::Action, k)));
@@ -276,18 +307,20 @@ fn action_fault<P: Spec>(cur: &P::St, ex: &Expansion<P::St>, bits: &mut Vec<u64>
         }
     }
     ex.pruned.iter().find_map(|&p| match PrunedFail::parse::<P>(p) {
-        PrunedFail::Property { k, error: true } => Some((StepTo::Pruned(p), error(k))),
-        PrunedFail::Property { k, error: false } => Some((StepTo::Pruned(p), Fault::Property(PropertyKind::Action, k))),
+        PrunedFail::Property { k, error: Some(f) } => Some((StepTo::Pruned(p), error(k, Some(f)))),
+        PrunedFail::Property { k, error: None } => Some((StepTo::Pruned(p), Fault::Property(PropertyKind::Action, k))),
         PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
     })
 }
 
 /// Walks behavior `id` of block `block`, giving up once `stop` names a lower block; the states
 /// Next generates go into `tally`, `path` and `ex` are scratch space
-fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>) -> Walk<P::St> {
+fn walk<P: Spec>(plan: Plan<'_>, id: u64, block: u64, stop: &AtomicU64, tally: &mut Tally, path: &mut Vec<P::St>, ex: &mut Expansion<P::St>) -> Walk<P::St> {
     let mut rng = Rng::for_trace(plan.seed, id);
     let init = P::init();
     let mut bits = Vec::new();
+    let writes = crate::generated::writes_registers::<P>();
+    let mut regs = Vec::new();
     path.clear();
     path.push(init[rng.below(init.len() as u64) as usize]);
     for _ in 0..plan.depth {
@@ -299,6 +332,9 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
         ex.clear();
         // TLC's level of `cur`, which Init's states start at 1
         crate::rt::set_thread_level(Some(path.len() as u64));
+        if writes {
+            regs.push(crate::rt::snapshot());
+        }
         let n = P::successors(&cur, plan.inline, ex);
         tally.generated += ex.generated;
 
@@ -347,7 +383,7 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
             if plan.props
                 && let Some((StepTo::Pruned(p), fault)) = action_fault::<P>(&cur, ex, &mut bits)
             {
-                return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path), end: End::PrunedSuccessor(p) });
+                return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path), end: End::PrunedSuccessor(p), regs: std::mem::take(&mut regs) });
             }
             err |= ERR_DEADLOCK;
         }
@@ -357,7 +393,7 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
             }
 
             let end = pruned_bad.map_or(End::Kept, End::PrunedSuccessor);
-            return Walk::Failed(Failure { trace_id: id, fault: Fault::Safety { err, code }, states: std::mem::take(path), end });
+            return Walk::Failed(Failure { trace_id: id, fault: Fault::Safety { err, code }, states: std::mem::take(path), end, regs: std::mem::take(&mut regs) });
         }
 
         // TLC checks a successor's `[][A]_v` conjuncts after its invariants
@@ -371,7 +407,7 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
                 }
                 StepTo::Pruned(p) => End::PrunedSuccessor(p),
             };
-            return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path), end });
+            return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path), end, regs: std::mem::take(&mut regs) });
         }
 
         if ex.kept.is_empty() {
@@ -383,13 +419,13 @@ fn walk<P: Spec>(plan: Plan, id: u64, block: u64, stop: &AtomicU64, tally: &mut 
 
     let steps = path.len() as u64 - 1;
     // the temporal checks hold of the behavior as it ended, as TLC checks each trace
-    if plan.props && !P::meta().live.checks.is_empty() {
-        let fault = match liveness::check_behavior::<P>(path, plan.budget) {
+    if let Some(spill) = plan.live {
+        let fault = match liveness::check_behavior::<P>(path, spill) {
             Ok(None) => return Walk::Done { steps },
             Ok(Some(v)) => Fault::Temporal(v),
             Err(e) => Fault::Atom(e),
         };
-        return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path), end: End::Kept });
+        return Walk::Failed(Failure { trace_id: id, fault, states: std::mem::take(path), end: End::Kept, regs: Vec::new() });
     }
 
     Walk::Done { steps }
@@ -404,7 +440,7 @@ struct BlockOut<St> {
 
 /// Walks `plan.traces` behaviors on `threads` workers; the totals of every behavior before the
 /// first that failed, and that failure
-fn run_walks<P: Spec>(plan: Plan, threads: NonZeroUsize) -> (Tally, Option<Failure<P::St>>) {
+fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<Failure<P::St>>) {
     let threads = threads.get();
     // a few hundred blocks a worker keep every worker busy to the end, and the blocks few
     let size = (plan.traces / (threads as u64 * 256)).clamp(1, 1 << 12);
@@ -473,7 +509,7 @@ fn run_walks<P: Spec>(plan: Plan, threads: NonZeroUsize) -> (Tally, Option<Failu
 
 /// Behavior `id` of the run alone, its totals and its failure: what the run walks for it,
 /// whichever behaviors walk around it
-fn replay<P: Spec>(plan: Plan, id: u64) -> Result<(Tally, Option<Failure<P::St>>)> {
+fn replay<P: Spec>(plan: Plan<'_>, id: u64) -> Result<(Tally, Option<Failure<P::St>>)> {
     if id >= plan.traces {
         bail!("--replay {id}: the run walks behaviors 0 to {}", plan.traces - 1);
     }
@@ -493,13 +529,15 @@ fn replay<P: Spec>(plan: Plan, id: u64) -> Result<(Tally, Option<Failure<P::St>>
 /// Walks the random behaviors `sim` asks for of model `P` on `threads` workers; the run's
 /// summary, or a `Stopped` error carrying it when a behavior fails
 pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Value> {
+    // TLC's simulator computes all of Init before it walks a behavior
+    crate::generated::init_eval_error::<P>()?;
     // the runner's own --threads 0 runs on one worker, which the summary reports
     let threads = NonZeroUsize::new(threads).unwrap_or(NonZeroUsize::MIN);
     let live = &P::meta().live;
     let props = live.on && !args.skip_liveness;
     // the bound is read once, as every behavior's product is small and checked many times
-    let budget = if props && !live.checks.is_empty() { liveness::memory_budget() } else { None };
-    let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, budget, seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth };
+    let spill = if props && !live.checks.is_empty() { Some(liveness::LiveSpill::auto(None)?) } else { None };
+    let plan = Plan { inline: args.inline, deadlock: args.deadlock::<P>(), props, live: spill.as_ref(), seed: sim.seed.unwrap_or_else(random_seed), traces: sim.num_traces, depth: sim.depth };
     let traced = !args.trace.no_trace;
     let start = Instant::now();
     // the live counts start from Init's states, as the summary's do
@@ -538,7 +576,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         }
     }
     if let Some((states, end)) = bad {
-        let f = Failure { trace_id: 0, fault: Fault::Safety { err: ERR_INVARIANT, code }, states, end };
+        let f = Failure { trace_id: 0, fault: Fault::Safety { err: ERR_INVARIANT, code }, states, end, regs: Vec::new() };
         return finish::<P>(f, traced, summary(&Tally::default(), None));
     }
 
@@ -549,7 +587,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         let mut bad = None;
         for s in P::init() {
             bits.fill(0);
-            liveness::atom_error::<P>(0, P::live_state(s, true, &mut bits))?;
+            liveness::atom_error::<P>(0, P::live_state(s, true, &mut bits), false)?;
             if let Some(k) = live.init.iter().position(|&(_, a)| !bit(&bits, a)) {
                 bad = Some((k, vec![*s], End::Kept));
                 break;
@@ -563,7 +601,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
             });
         }
         if let Some((k, states, end)) = bad {
-            let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states, end };
+            let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states, end, regs: Vec::new() };
             return finish::<P>(f, traced, summary(&Tally::default(), None));
         }
     }
@@ -587,10 +625,11 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
 }
 
 /// The path of a failed behavior through `states` to its end, failing as `target` says
-fn failure_path<P: Spec>(target: Target, states: Vec<P::St>, end: End) -> Result<trace::Path<P::St>> {
+fn failure_path<P: Spec>(target: Target, states: Vec<P::St>, end: End, regs: &[BTreeMap<i64, i64>]) -> Result<trace::Path<P::St>> {
+    crate::progress::pause();
     match end {
-        End::Kept => trace::path_through::<P>(target, states, None),
-        End::PrunedSuccessor(code) => trace::path_through::<P>(target, states, None).and_then(|p| trace::ends_pruned::<P>(p, code)),
+        End::Kept => trace::path_through_regs::<P>(target, states, regs),
+        End::PrunedSuccessor(code) => trace::path_through_regs::<P>(target, states, regs).and_then(|p| trace::ends_pruned::<P>(p, code)),
         End::PrunedInit(j) => Ok(trace::pruned_init(target, j)),
     }
 }
@@ -601,8 +640,13 @@ fn failure_path<P: Spec>(target: Target, states: Vec<P::St>, end: End) -> Result
 /// as TLC prints it and put in the summary as the liveness pass puts it
 fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Result<Value> {
     let live = &P::meta().live;
+    // a fault replayed from the last state reads the registers its expansion started with, not
+    // what that expansion or a later walk wrote
+    if let Some(r) = f.regs.last() {
+        crate::rt::restore(r);
+    }
     match f.fault {
-        Fault::Safety { err, code } => Err(stopped::<P>(err, code, f.states, f.end, traced, summary)),
+        Fault::Safety { err, code } => Err(stopped::<P>(err, code, f.states, f.end, &f.regs, traced, summary)),
         Fault::Atom(e) => Err(e),
         Fault::Property(kind, k) => {
             let property = match kind {
@@ -613,11 +657,38 @@ fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Resul
             summary["kind"] = json!(kind.name());
             summary["property"] = json!(property);
             if traced {
-                match failure_path::<P>(Target::Property(kind, property), f.states, f.end).and_then(|p| trace::render::<P>(&p, None)) {
+                match failure_path::<P>(Target::Property(kind, property), f.states, f.end, &f.regs).and_then(|p| trace::render::<P>(&p, None, trace::PrunedChecks::Checked)) {
                     Ok(r) => {
                         eprint!("{}", r.text);
                         summary["violation"] = r.json["violation"].clone();
                         summary["trace"] = r.json["trace"].clone();
+                    }
+                    Err(e) => eprintln!("no counterexample trace: {e}"),
+                }
+            }
+            Ok(summary)
+        }
+        Fault::PropertyError(k, raised) => {
+            // TLC stops with its error and the behavior up to the step, exiting 14 for a false
+            // Assert and 255 for any other error, as the liveness pass reports it
+            let property = live.action[k].0;
+            summary["status"] = json!("property_error");
+            summary["kind"] = json!("action");
+            summary["property"] = json!(property);
+            summary["raised"] = json!(match raised {
+                Raised::Assert => "assert",
+                Raised::Error => "error",
+            });
+            summary["violation"] = json!({"kind": "action property error", "name": property});
+            if traced {
+                let mut head = format!("Error: Evaluating action property {property} failed.");
+                if matches!(raised, Raised::Assert) {
+                    head.push_str("\nThe first argument of Assert evaluated to FALSE.");
+                }
+                match failure_path::<P>(Target::Property(PropertyKind::Action, property), f.states, f.end, &f.regs).and_then(|p| trace::render_step_failure::<P>(&head, &p)) {
+                    Ok(r) => {
+                        eprint!("{}", r.text);
+                        summary["trace"] = r.json;
                     }
                     Err(e) => eprintln!("no counterexample trace: {e}"),
                 }
@@ -648,7 +719,7 @@ fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Resul
 /// The error a behavior that failed with error bits `err` and invariant code `code` stops the
 /// run with: its counterexample when `traced`, through `states` to `end`, and the run's
 /// summary. An overflow's ends at the state whose successor overflowed
-fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, traced: bool, summary: Value) -> Report {
+fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[BTreeMap<i64, i64>], traced: bool, summary: Value) -> Report {
     // a behavior fails one way at its last step: a deadlock, or an invariant before an
     // overflow, as a level ranks them
     let cause = match Cause::of::<P>(err, code) {
@@ -661,8 +732,13 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, traced: b
         Cause::Deadlock => (None, Some(Target::Deadlock)),
         Cause::Overflow => (None, Some(Target::Overflow)),
     };
+    // how the overflowing successor failed, which a rendered trace names on its own
+    let fault = match (cause, &end) {
+        (Cause::Overflow, End::Kept) if !traced => trace::behavior_fault::<P>(&states, trace::PrunedChecks::Checked),
+        _ => None,
+    };
     let trace = match target.filter(|_| traced) {
-        Some(t) => match failure_path::<P>(t, states, end).and_then(|p| trace::render::<P>(&p, inv)) {
+        Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render::<P>(&p, inv, trace::PrunedChecks::Checked)) {
             Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("no counterexample trace: {e}");
@@ -672,7 +748,8 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, traced: b
         None => None,
     };
 
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, summary: Some(summary) })
+    // TLC's simulator stops on an initial state's error with a code of its own, 255
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out
@@ -706,7 +783,7 @@ mod tests {
 
     /// `simulate`, under `--no-deadlock` when `no_deadlock`
     fn simulate_with(model: &str, threads: usize, sim: SimArgs, no_deadlock: bool) -> std::result::Result<Value, (Cause, Option<Value>, Value)> {
-        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, installed: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
+        let args = GenArgs { model: Some(model.into()), lib: None, inline: false, skip_liveness: true, no_deadlock, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
         crate::generated::with_spec::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads, sim: &sim }).and_then(|r| r).map_err(|e| {
             let s = e.downcast::<Stopped>().expect("a stopped run");
             (s.cause, s.trace.map(|t| t.json), s.summary.expect("a summary"))
@@ -744,7 +821,7 @@ mod tests {
         // a behavior that passes walks alone to its end, and one past the run is refused
         let passing = simulate("trace_diehard", 1, SimArgs { replay: Some(0), ..sim });
         assert!(id == 0 || passing.is_ok_and(|v| v["simulation"]["traces_completed"] == 1));
-        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, installed: false, liveness_engine: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
+        let args = GenArgs { model: Some("trace_diehard".into()), lib: None, inline: false, skip_liveness: true, no_deadlock: false, installed: false, liveness_engine: Default::default(), symmetry_liveness: Default::default(), live_caps: Default::default(), trace: crate::generated::TraceArgs { trace: false, no_trace: false, trace_limit: 1 << 20 } };
         let past = crate::generated::with_spec::<crate::generated::Models, _>(&args, crate::generated::Simulate { args: &args, threads: 1, sim: &SimArgs { replay: Some(2000), ..sim } }).and_then(|r| r);
         assert!(past.is_err_and(|e| e.to_string().contains("--replay 2000")));
     }
@@ -761,7 +838,7 @@ mod tests {
         let sim = SimArgs { num_traces: 500, depth: 100, seed: Some(1), replay: None };
         let v = simulate("ewd998_n3", 4, sim).expect("EWD998's invariants hold");
         let s = &v["simulation"];
-        assert_eq!((s["states_generated"].as_u64(), s["max_depth_reached"].as_u64(), s["mean_depth"].as_f64()), (Some(156050), Some(100), Some(50.194)), "{v}");
+        assert_eq!((s["states_generated"].as_u64(), s["max_depth_reached"].as_u64(), s["mean_depth"].as_f64()), (Some(146148), Some(100), Some(47.096)), "{v}");
     }
 
     #[test]
@@ -782,7 +859,7 @@ mod tests {
         let (cause, trace, _) = simulate("trace_overflow", 2, SimArgs { num_traces: 50, depth: 100, seed: Some(3), replay: None }).expect_err("Div divides by zero at x = 2");
         assert_eq!(cause, Cause::Overflow);
         let trace = trace.expect("a trace");
-        assert_eq!(trace["violation"], json!({"kind": "encoding overflow", "name": "Div"}));
+        assert_eq!(trace["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
         // the walk may stutter through Div before x = 2, but it never goes down
         let xs: Vec<i64> = trace["trace"].as_array().expect("trace states").iter().map(|s| s["vars"]["x"].as_i64().expect("x")).collect();
         assert_eq!(xs.first(), Some(&0), "{trace}");

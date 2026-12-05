@@ -173,6 +173,7 @@ impl Expand for Tracer {
         let kids = self.gpu.buffer(n * 4, "successor counts")?;
         let generated = self.gpu.buffer(n * 4, "generated counts")?;
         let over = self.gpu.buffer(n * 4, "overflowing slots")?;
+        let site = self.gpu.buffer(n * 8, "overflow sites")?;
         let npruned = self.gpu.buffer(n * 4, "pruned counts")?;
         let args = TrArgs { n: n as u64 };
         self.gpu_s += run(
@@ -183,20 +184,24 @@ impl Expand for Tracer {
                 Arg::Buf(&kids),
                 Arg::Buf(&generated),
                 Arg::Buf(&over),
+                Arg::Buf(&site),
                 Arg::Buf(&npruned),
                 Arg::Bytes(bytes_of(&args)),
             ],
             n,
         )?;
         // SAFETY: the dispatch finished
-        let counted = unsafe {
-            Counted {
-                kids: read(&kids, n),
-                generated: read(&generated, n),
-                over: read(&over, n),
-                pruned: read(&npruned, n),
-            }
+        let counts = unsafe {
+            (
+                read(&kids, n),
+                read(&generated, n),
+                read(&over, n),
+                read(&site, n),
+                read(&npruned, n),
+            )
         };
+        // a saturated count stops here, before the emit pass's buffers are sized from it
+        let counted = Counted::new(counts.0, counts.1, counts.2, counts.3, counts.4)?;
         let cw = self.cursor_words;
         // a successor's words, fingerprint, code and slot; a pruned record's code, slot and
         // cursor

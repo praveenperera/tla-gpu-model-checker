@@ -6,14 +6,16 @@
 //! The file names the IR it holds by [`format`], a hash of the source that defines the IR's
 //! types, so a file another build of this crate wrote reads only when its IR is this one's, and
 //! the generated Rust it was lowered from by that source's SHA-256, so a file beside another
-//! model's Rust never stands in for it; a reader that gets an error lowers the Rust model instead
+//! model's Rust never stands in for it; a reader that gets an error lowers the Rust model instead.
+//! A model whose values are interned carries its arena's seed ([`Intern`]) with the code, so
+//! the JIT seeds the same handles without reading the Rust model's tables
 
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
 use std::collections::BTreeMap;
 
-use crate::ir::{Const, Func, Live, Liveness, Meta, Module, PrunedTrace, Table};
+use crate::ir::{Const, Func, Intern, Live, Liveness, Meta, Module, PrunedTrace, Table};
 
 /// The source the IR's types are defined in, which `format` hashes
 const IR_SOURCE: &str = include_str!("ir.rs");
@@ -45,6 +47,7 @@ struct Out<'a> {
     meta: &'a Meta,
     live: Option<LiveOut<'a>>,
     pruned_trace: Option<&'a Result<PrunedTrace, String>>,
+    intern: Option<&'a Intern>,
 }
 
 /// A lowered `live` module as the file holds it: [`Live`]'s own serialization is the
@@ -66,6 +69,7 @@ struct In {
     meta: Meta,
     live: Option<LiveIn>,
     pruned_trace: Option<Result<PrunedTrace, String>>,
+    intern: Option<Intern>,
 }
 
 #[derive(Deserialize)]
@@ -97,15 +101,23 @@ pub fn to_string(module: &Module, src: &str) -> Option<String> {
         meta: &module.meta,
         live,
         pruned_trace: module.pruned_trace.as_ref(),
+        intern: module.intern.as_ref(),
     };
     serde_json::to_string(&out).ok()
 }
 
 /// The module a file's `text` holds for the generated Rust `src`, or why it cannot be read:
-/// another build's IR, a lowering of other Rust, or text that is not such a file
+/// another build's IR, a lowering of other Rust, or text that is not such a file. Reading
+/// recurses as deeply as the module's expressions nest, as lowering `src` does, so it needs
+/// the stack lowering that model takes
 pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
-    let wire: In =
-        serde_json::from_str(text).map_err(|e| format!("read the lowered model: {e}"))?;
+    // a set copied member by member between two universes ORs up to 64 terms, which nest past
+    // serde_json's default limit of 128 levels
+    let mut de = serde_json::Deserializer::from_str(text);
+    de.disable_recursion_limit();
+    let wire = In::deserialize(&mut de)
+        .and_then(|w| de.end().map(|()| w))
+        .map_err(|e| format!("read the lowered model: {e}"))?;
     if wire.format != format() {
         return Err(format!(
             "the lowered model is of IR {}, and this build reads IR {}",
@@ -129,5 +141,6 @@ pub fn from_str(text: &str, src: &str) -> Result<Module, String> {
             })
         }),
         pruned_trace: wire.pruned_trace,
+        intern: wire.intern,
     })
 }

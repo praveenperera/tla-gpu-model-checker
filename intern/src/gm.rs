@@ -162,7 +162,14 @@ pub fn seed_stream(a: &InternArena, stream: &[u32], strs: &[&str]) {
 pub struct Model {
     cell: OnceLock<InternArena>,
     /// The names TLC interns, in its order (`NameOrder`)
-    order: &'static [&'static str],
+    order: Order,
+}
+
+/// The names a model's arena orders strings and model values by: a generated model's are
+/// compiled in, a JIT-compiled model's read with its code
+enum Order {
+    Static(&'static [&'static str]),
+    Owned(Vec<String>),
 }
 
 impl Model {
@@ -170,17 +177,28 @@ impl Model {
     pub const fn new(order: &'static [&'static str]) -> Model {
         Model {
             cell: OnceLock::new(),
-            order,
+            order: Order::Static(order),
+        }
+    }
+
+    /// [`Model::new`] for names known only at run time, such as a model compiled in-process
+    pub fn with_order(order: Vec<String>) -> Model {
+        Model {
+            cell: OnceLock::new(),
+            order: Order::Owned(order),
         }
     }
 
     fn order(&self) -> NameOrder {
-        NameOrder::new(self.order.iter().copied())
+        match &self.order {
+            Order::Static(xs) => NameOrder::new(xs.iter().copied()),
+            Order::Owned(xs) => NameOrder::new(xs.iter().map(String::as_str)),
+        }
     }
 
     /// The arena, seeded by `seed` the first time it is reached
     #[inline]
-    pub fn get(&self, seed: fn(&InternArena)) -> &InternArena {
+    pub fn get(&self, seed: impl FnOnce(&InternArena)) -> &InternArena {
         self.cell.get_or_init(|| {
             let a = InternArena::new().with_order(self.order());
             seed(&a);
@@ -190,7 +208,7 @@ impl Model {
 
     /// Installs the arena a checkpoint saved, then reseeds it, which finds every seed value
     /// in place under its old id. Fails once the arena is in use
-    pub fn install(&self, bytes: &[u8], seed: fn(&InternArena)) -> Result<(), String> {
+    pub fn install(&self, bytes: &[u8], seed: impl FnOnce(&InternArena)) -> Result<(), String> {
         let snap = Snapshot::from_bytes(bytes).map_err(|e| e.0)?;
         let a = InternArena::import_arena(&snap, self.order()).map_err(|e| e.0)?;
         seed(&a);
@@ -200,7 +218,7 @@ impl Model {
     }
 
     /// The arena's contents, for a checkpoint
-    pub fn export(&self, seed: fn(&InternArena)) -> Vec<u8> {
+    pub fn export(&self, seed: impl FnOnce(&InternArena)) -> Vec<u8> {
         self.get(seed).export_arena().to_bytes()
     }
 }
@@ -346,6 +364,14 @@ pub fn members(a: &InternArena, s: u32) -> (&[u32], bool) {
     }
 }
 
+/// The members `ms` of a set in the order TLC walks an action-level `\\A` over it before
+/// every variable is assigned: the first, then the rest last first (Tool.java
+/// getNextStates, OPCODE_bf)
+#[inline]
+pub fn forall_walk(ms: &[u32]) -> impl Iterator<Item = &u32> {
+    ms.iter().take(1).chain(ms.iter().skip(1).rev())
+}
+
 /// A sequence's elements, head first
 #[inline]
 pub fn elems(a: &InternArena, s: u32) -> (&[u32], bool) {
@@ -468,6 +494,8 @@ pub enum Lazy {
     Int,
     Nat,
     Str,
+    /// TLC's `Any`, which holds every value
+    Any,
     /// `SUBSET S`
     Subset(Box<Lazy>),
     /// `Seq(S)`
@@ -504,6 +532,7 @@ impl Lazy {
         };
         match self {
             Lazy::Fin(s) => a.rt_mem(x, h(*s)),
+            Lazy::Any => Ok(true),
             Lazy::Int => match a.get(x) {
                 ArenaVal::Int(_) => Ok(true),
                 _ => other_kind("an integer"),
@@ -619,7 +648,7 @@ impl Lazy {
                 true => Listed::Over,
                 false => Listed::Set(h(*s)),
             },
-            Lazy::Int | Lazy::Nat | Lazy::Str | Lazy::Seq(_) => Listed::Unlisted,
+            Lazy::Int | Lazy::Nat | Lazy::Str | Lazy::Any | Lazy::Seq(_) => Listed::Unlisted,
             Lazy::FuncSet(d, r) => func_set(a, cap, d, r)?,
             // `2^n` subsets of `n` members, so at most `log2(cap)` members are listed
             Lazy::Subset(s) => match s.list(a, cap.max(1).ilog2() as usize)? {

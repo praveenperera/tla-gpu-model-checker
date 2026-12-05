@@ -345,7 +345,8 @@ impl Forward<'_> {
             ExprKind::Intrinsic(_, xs)
             | ExprKind::Array(xs)
             | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs) => xs.iter_mut().for_each(|x| self.expr(x)),
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter_mut().for_each(|x| self.expr(x)),
             ExprKind::Call { args, .. } => {
                 for a in args {
                     match a {
@@ -503,9 +504,11 @@ fn binary(op: BinOp, a: &Expr, b: &Expr, ty: &Ty) -> Option<Expr> {
 fn droppable(e: &Expr) -> bool {
     !e.any(&|x| match &x.kind {
         // a runtime call prints or reads and sets the registers
-        ExprKind::Call { .. } | ExprKind::Host(..) | ExprKind::Sink(_) | ExprKind::Block { .. } => {
-            true
-        }
+        ExprKind::Call { .. }
+        | ExprKind::Host(..)
+        | ExprKind::Arena(..)
+        | ExprKind::Sink(_)
+        | ExprKind::Block { .. } => true,
         ExprKind::Binary(BinOp::Div | BinOp::Rem, a, d) => !safe_divisor(a, d),
         ExprKind::Intrinsic(Intrinsic::DivEuclid | Intrinsic::RemEuclid, xs) => {
             !matches!(xs.as_slice(), [a, d] if safe_divisor(a, d))
@@ -648,7 +651,8 @@ fn sweep_expr(e: &mut Expr, info: &Info, reads: &[u32]) {
         ExprKind::Intrinsic(_, xs)
         | ExprKind::Array(xs)
         | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs) => xs.iter_mut().for_each(|x| sweep_expr(x, info, reads)),
+        | ExprKind::Host(_, xs)
+        | ExprKind::Arena(_, xs) => xs.iter_mut().for_each(|x| sweep_expr(x, info, reads)),
         ExprKind::Call { args, .. } => {
             for a in args {
                 if let Arg::Value(x) = a {
@@ -770,7 +774,8 @@ fn visit_expr(e: &Expr, v: &mut impl Visit) {
         ExprKind::Intrinsic(_, xs)
         | ExprKind::Array(xs)
         | ExprKind::Tuple(xs)
-        | ExprKind::Host(_, xs) => xs.iter().for_each(|x| visit_expr(x, v)),
+        | ExprKind::Host(_, xs)
+        | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| visit_expr(x, v)),
         ExprKind::Call { args, .. } => {
             for a in args {
                 match a {

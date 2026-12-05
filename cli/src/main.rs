@@ -27,6 +27,7 @@ mod check;
 mod conform;
 mod cpu_backend;
 mod cuda;
+mod cuda_live;
 mod doctor;
 mod download;
 mod eligibility;
@@ -49,9 +50,13 @@ mod report;
 mod runner;
 mod runtime;
 mod sany;
+mod symmetry_liveness;
 mod tlc;
 mod trace_dump;
+mod widen;
 mod zero_rustc;
+
+mod upgrade;
 
 use std::ffi::OsString;
 use std::path::PathBuf;
@@ -63,6 +68,7 @@ use crate::backend::BackendChoice;
 use crate::check::CheckOptions;
 use crate::cpu_backend::CpuBackendChoice;
 use crate::outcome::{Stop, StopKind};
+use crate::symmetry_liveness::SymmetryRequest;
 
 #[derive(Parser)]
 #[command(
@@ -119,8 +125,13 @@ enum Cmd {
     /// Report whether this machine can check specs: warpspec and tla-gpu-gen, the CPU and
     /// Cranelift, the GPU (Metal, or the CUDA driver and NVRTC), Rust and the cache. Exits 0
     /// when a CPU check can run, which needs no GPU and no Rust toolchain, and 1 when
-    /// tla-gpu-gen is missing or broken or the cache is not writable
+    /// tla-gpu-gen is missing or broken, this build has no embedded runtime sources, or the
+    /// cache is not writable
     Doctor(DoctorArgs),
+    /// Replace warpspec and tla-gpu-gen with the latest GitHub release's (or `--version TAG`'s),
+    /// checked against the release's SHA-256 sums first; `--check` only reports whether one is
+    /// newer. An install Homebrew, cargo or npm manages is left to it, with the command to run
+    Upgrade(upgrade::UpgradeArgs),
     /// Runs the CPU drivers in this process over a model compiled without rustc; `check`
     /// starts it, with the command line a rustc-built runner takes
     #[command(name = "__runner", hide = true)]
@@ -155,17 +166,19 @@ enum CacheCmd {
     /// Show the cache's path, size by area, entry count and oldest and newest entries
     Status(CacheStatusArgs),
     /// Remove cached entries. With no area flag, everything warpspec writes except the
-    /// downloaded NVRTC: models/ and inputs/ (generated models and runners), targets/,
+    /// downloaded NVRTC: models/ and inputs/ (generated models and runners), code/ (the
+    /// native code Cranelift compiled for them), targets/,
     /// target-oxide/ and target/ (build directories), runtime/ and bundled/, ptx/ and cuda/
     /// (GPU kernels), and tmp/, spill/ and digests/. Area flags pick only those areas, and
     /// --all adds nvrtc/. Only entries named as warpspec names them are removed: lock files
     /// and anything else in those directories are kept, and a missing cache directory is not
     /// an error. Refuses, exiting 1, while any warpspec process is using the cache
     Clean(CacheCleanArgs),
-    /// Remove generated models (models/<key>/), least recently used first, until the rest are
-    /// within --max-age or --max-bytes. A model's last use is the newest modification time
-    /// under its directory, which every check that uses it updates. Refuses, exiting 1, while
-    /// any warpspec process is using the cache
+    /// Remove generated models (models/<key>/) and their compiled code (code/*.wscode), least
+    /// recently used first, until the rest are within --max-age or --max-bytes. A model's last
+    /// use is the newest modification time under its directory, which every check that uses it
+    /// updates; compiled code's is its file's, which a check that loads it touches hourly.
+    /// Refuses, exiting 1, while any warpspec process is using the cache
     #[command(group(ArgGroup::new("limit").required(true).args(["max_age", "max_bytes"])))]
     Prune(CachePruneArgs),
 }
@@ -193,6 +206,9 @@ struct CacheCleanArgs {
     /// Remove generated models and runners (models/, inputs/)
     #[arg(long)]
     models: bool,
+    /// Remove the native code Cranelift compiled for models (code/)
+    #[arg(long)]
+    code: bool,
     /// Remove the build directories (targets/, target-oxide/, target/)
     #[arg(long)]
     target: bool,
@@ -200,7 +216,7 @@ struct CacheCleanArgs {
     #[arg(long)]
     nvrtc: bool,
     /// Remove every area, NVRTC included
-    #[arg(long, conflicts_with_all = ["models", "target", "nvrtc"])]
+    #[arg(long, conflicts_with_all = ["models", "code", "target", "nvrtc"])]
     all: bool,
 }
 
@@ -239,6 +255,9 @@ struct RunnerArgs {
     /// layout), for the Cranelift JIT
     #[arg(long, value_name = "JSON", requires = "model")]
     description: Option<PathBuf>,
+    /// The warpspec cache whose code cache holds the model compiled, or files it once compiled
+    #[arg(long, value_name = "DIR", requires = "model")]
+    code_cache: Option<PathBuf>,
     /// The runner's command line
     #[arg(trailing_var_arg = true, allow_hyphen_values = true)]
     args: Vec<OsString>,
@@ -273,8 +292,19 @@ struct GeneratorFlags {
     /// (exit 255). `warpspec tlc` always uses it
     #[arg(long, conflicts_with = "int_bits")]
     tlc_ints: bool,
+    /// Words, of 64 bits, a sequence whose type and constraints leave its length unbounded may
+    /// fill: 1 to 16 [default: one, or two when one holds fewer than 8 elements]
+    #[arg(long, value_name = "N", value_parser = clap::value_parser!(u32).range(1..=16))]
+    seq_words: Option<u32>,
+    /// Give a sequence a CONSTRAINT's `Len(s) <= k` caps room for one element past k, so a
+    /// successor the CONSTRAINT prunes keeps the element TLC still reads on it (its
+    /// invariants, ACTION_CONSTRAINTs and guards), with the CONSTRAINT checked as the model
+    /// runs; `check` sets it itself when a successor is cut short at the cap
+    #[arg(long)]
+    seq_cap_room: bool,
     /// Skip liveness, action and initial-state PROPERTY checks (required for --compact, and
-    /// for --gpu on NVIDIA; Metal checks them on the GPU)
+    /// for --gpu on NVIDIA when NVRTC builds the kernels; Metal and the direct PTX build check
+    /// them on the GPU)
     #[arg(long)]
     skip_liveness: bool,
 }
@@ -346,12 +376,15 @@ struct CheckArgs {
     #[arg(long, value_name = "N", value_parser = check::parse_gpu_device, conflicts_with = "cpu")]
     gpu_device: Option<usize>,
     /// With --compact: once the visited set or the frontier outgrows the compact set (on the
-    /// GPU, device memory), keep the rest in host memory and then in files under DIR
-    #[arg(long, value_name = "DIR", requires = "compact")]
+    /// GPU, device memory), keep the rest in host memory and then in files under DIR. Without
+    /// it: run the CPU liveness pass, which keeps its state graph and product in memory up to
+    /// --spill-ram and the rest in files under DIR (without --spill it spills under the cache
+    /// directory once past 3/4 of the memory available)
+    #[arg(long, value_name = "DIR")]
     spill: Option<PathBuf>,
-    /// Host memory --spill may fill before it writes to files, such as 512M or 64G
-    /// [default: half the memory available when the run starts, on Metal once its buffers are
-    /// taken]
+    /// Host memory --spill may fill before it writes to files, such as 512M or 64G; 0 sends
+    /// everything it can to files [default: half the memory available when the run starts, on
+    /// Metal once its buffers are taken]
     #[arg(long, value_name = "BYTES", requires = "spill", value_parser = check::parse_bytes)]
     spill_ram: Option<u64>,
     /// Save the CPU search into DIR at level boundaries, every --checkpoint-interval seconds
@@ -369,6 +402,14 @@ struct CheckArgs {
     recover: Option<PathBuf>,
     #[command(flatten)]
     generator: GeneratorFlags,
+    /// Under the cfg's SYMMETRY, check temporal PROPERTIES over the symmetry-reduced graph, as
+    /// TLC does, instead of over every state. Faster on large symmetry groups (up to N! fewer
+    /// states), but unsound: it can miss a violation or report a behavior the spec does not
+    /// have, as TLC warns. A PROPERTY that needs a tableau (`<>P`, `P ~> Q`) is still checked
+    /// over every state, since TLC's verdict on it depends on its own search order. Runs on
+    /// the CPU, as every liveness check under SYMMETRY does
+    #[arg(long, conflicts_with = "skip_liveness")]
+    unsafe_symmetry_liveness: bool,
     /// Search depth first with iterative deepening, as TLC's `-dfid MAX_DEPTH` does: check
     /// every behavior of at most MAX_DEPTH states (Init's counting as the first) against the
     /// invariants, and its first MAX_DEPTH - 1 states for deadlock, on one CPU thread with no
@@ -412,6 +453,13 @@ struct CheckArgs {
     /// reused, as this is a runtime flag
     #[arg(long)]
     no_deadlock: bool,
+    /// Stop on an encoding overflow computing a successor instead of checking again with a
+    /// wider --int-bits or --seq-words. Without it, a check whose integer or unbounded
+    /// sequence outgrew its encoding reruns from scratch with that flag doubled, up to 32
+    /// and 16, and the report lists each widening; --checkpoint and --recover never widen,
+    /// as a checkpoint holds states of one layout
+    #[arg(long)]
+    no_auto_widen: bool,
     /// Do not reconstruct or print a counterexample trace on a violation, a deadlock or an
     /// overflow computing a successor
     #[arg(long)]
@@ -434,8 +482,9 @@ struct CheckArgs {
     #[arg(long, value_name = "PATH", conflicts_with_all = ["dump_dot", "gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     dump_states: Option<PathBuf>,
     /// Report how many states each action generated and how many were new, as TLC's
-    /// `-coverage` does, flagging actions that generated none. An action the generator finds
-    /// can never be taken has no row, where TLC lists it at 0:0. CPU only
+    /// `-coverage` does, each action where the spec defines it and flagged when it generated
+    /// none, one the generator finds can never be taken listed at 0:0 as TLC lists it. TLC's
+    /// counts of each subexpression, variable and invariant are not reported. CPU only
     #[arg(long, conflicts_with_all = ["gpu", "compact", "continue_search", "dfid", "simulate", "checkpoint", "recover", "slots"])]
     coverage: bool,
     /// Print each counterexample state after the first with only the variables whose values
@@ -536,6 +585,8 @@ struct GenArgs {
 }
 
 fn main() -> ExitCode {
+    // SAFETY: no other thread has started yet
+    unsafe { zero_rustc::inproc::take_runner_env() };
     let args = pcal::rewrite_java_options(std::env::args_os().collect());
     let is_pcal = pcal::is_pcal_command(&args);
     let cli = match Cli::try_parse_from(args) {
@@ -606,7 +657,10 @@ fn main() -> ExitCode {
             finish(&report, json)
         }
         Cmd::Conform(args) => run_conform(*args),
-        Cmd::Runner(args) => zero_rustc::runner_main(args.installed(), args.args),
+        Cmd::Runner(args) => {
+            let cache = args.code_cache.clone();
+            zero_rustc::runner_main(args.installed(), cache, args.args)
+        }
         Cmd::Tlc(args) => tlc::main(&args.args, &java::ModulePath::default()),
         // clap drops a `--`, which SANY's command line and java's pass on, so these two read
         // their arguments as given
@@ -615,13 +669,12 @@ fn main() -> ExitCode {
         Cmd::Gen(args) => {
             let flags = generator::GenFlags {
                 ints: args.generator.ints(),
+                seq_words: args.generator.seq_words,
+                seq_cap_room: args.generator.seq_cap_room,
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: false,
-                no_effects: false,
-                io_replay: None,
-                io_record: None,
             };
             match check::gen_only(
                 &args.spec,
@@ -640,6 +693,7 @@ fn main() -> ExitCode {
         Cmd::InstallNvrtc(args) => install_nvrtc(&args),
         Cmd::Pcal(args) => pcal::run(&args),
         Cmd::Cache(cmd) => cache_command(cmd),
+        Cmd::Upgrade(args) => upgrade::run(&args),
         Cmd::Doctor(args) => {
             let report = doctor::run(args.cache_dir.as_deref());
             if args.json {
@@ -707,6 +761,7 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
         CacheCmd::Clean(a) => {
             let selection = cache_cmd::CleanSelection {
                 models: a.models,
+                code: a.code,
                 target: a.target,
                 nvrtc: a.nvrtc,
                 all: a.all,
@@ -911,16 +966,16 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         ),
         generator: generator::GenFlags {
             ints: args.generator.ints(),
+            seq_words: args.generator.seq_words,
+            seq_cap_room: args.generator.seq_cap_room,
             libs: args.generator.libs,
             lib_first: Vec::new(),
             skip_liveness: args.generator.skip_liveness,
             all_init: false,
-            no_effects: false,
-            io_replay: None,
-            io_record: None,
         },
         dfid: args.dfid,
         no_deadlock: args.no_deadlock,
+        auto_widen: !args.no_auto_widen,
         no_trace: args.no_trace,
         trace_limit: args.trace_limit,
         continue_search: args.continue_search,
@@ -934,6 +989,7 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
             diff: args.diff_trace,
             dumps,
         },
+        symmetry_liveness: Some(SymmetryRequest::check(args.unsafe_symmetry_liveness)),
     }
 }
 
@@ -954,13 +1010,12 @@ fn run_conform(args: ConformArgs) -> ExitCode {
             cpu_backend,
             generator: generator::GenFlags {
                 ints: args.generator.ints(),
+                seq_words: args.generator.seq_words,
+                seq_cap_room: args.generator.seq_cap_room,
                 libs: args.generator.libs,
                 lib_first: Vec::new(),
                 skip_liveness: args.generator.skip_liveness,
                 all_init: true,
-                no_effects: false,
-                io_replay: None,
-                io_record: None,
             },
             cache_dir: args.cache_dir,
             no_cache: args.no_cache,

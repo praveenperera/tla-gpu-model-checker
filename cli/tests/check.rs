@@ -10,7 +10,7 @@ use std::time::Instant;
 
 use serde_json::Value;
 
-use harness::{counts, generator, json, repo, run, stdout, target, warpspec};
+use harness::{cache_dir, counts, generator, json, repo, run, stdout, target, warpspec};
 
 #[test]
 fn ewd998_n3_matches_tlc_in_human_and_json_output() {
@@ -86,16 +86,19 @@ fn spill_to_files_keeps_tlc_counts() {
     assert!(spill["file_runs"].as_u64().expect("file runs") > 0, "{v}");
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 
+    // without --compact, --spill spills the liveness pass, which a safety-only cfg lacks
     let usage = run(&[
         "check",
         "specs/ewd998/EWD998.tla",
+        "specs/ewd998/EWD998_N3_safety.cfg",
         "--cpu",
         "--spill",
         dir.to_str().expect("utf-8"),
     ]);
     assert_eq!(usage.status.code(), Some(1));
     assert!(
-        String::from_utf8_lossy(&usage.stderr).contains("--compact"),
+        stdout(&usage)
+            .contains("this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
         "{usage:?}"
     );
 }
@@ -183,6 +186,36 @@ fn symmetry_copies_of_visited_states_pass_unchecked_after_a_spill() {
         );
     }
     assert!(spilled > 0, "no budget spilled");
+}
+
+#[test]
+fn a_register_writing_model_grows_its_table_mid_level_only_within_the_budget() {
+    // one state's 1,024 successors overflow a 16-slot table many times over in one expansion,
+    // where the table doubles in place; a 2 KiB budget holds the old and doubled table of no
+    // more than 64 slots before it
+    let out = runner_bfs_output(
+        "cli/tests/specs/RegisterFan.tla",
+        &["--threads", "1", "--auto-start", "16", "--auto-ram", "2048"],
+    );
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(!out.status.success(), "{stderr}");
+    assert!(
+        stderr.contains("the fingerprint table can grow no further within the 2 KiB memory budget")
+            && stderr.contains("so the search stops here"),
+        "{stderr}"
+    );
+    for line in stderr
+        .lines()
+        .filter(|l| l.starts_with("fingerprint table grown to 2^"))
+    {
+        let k: u32 = line["fingerprint table grown to 2^".len()..]
+            .split(' ')
+            .next()
+            .and_then(|k| k.parse().ok())
+            .unwrap_or_else(|| panic!("{line}"));
+        // the old table, the doubled one and its rehash all fit the budget
+        assert!(3 * (1u64 << (k - 1)) * 8 <= 2048, "{stderr}");
+    }
 }
 
 #[test]
@@ -351,6 +384,211 @@ fn a_step_property_under_symmetry_keeps_the_liveness_pass() {
     );
 }
 
+/// What TLC reports: a pass with (distinct, generated, depth) or a failed invariant, or, for
+/// a control run, a search stopped on a full buffer
+#[derive(Clone, Copy, Debug)]
+enum Verdict {
+    Passes((u64, u64, u64)),
+    Fails(&'static str),
+    Overflows,
+}
+
+/// One spec of `compact_and_spill_check_invariants_only_on_new_orbits`
+#[derive(Clone, Copy)]
+struct OrbitCase {
+    spec: &'static str,
+    cfg: &'static str,
+    /// The flags that bound the CPU's compact search, and the GPU's
+    cpu: &'static [&'static str],
+    gpu: &'static [&'static str],
+    /// The verdict of the exact search, and of the compact and spill searches
+    exact: Verdict,
+    compact: Verdict,
+}
+
+/// The flags that keep one state's five successors from fitting the CPU's compact search
+const CPU_TIGHT: &[&str] = &["--slots", "4"];
+/// The same for the GPU's: Metal rounds --slots up to 2^18, so its candidate buffer, which
+/// --frontier sizes under --compact, holds two states
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const GPU_TIGHT: &[&str] = &["--frontier", "2"];
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const GPU_TIGHT: &[&str] = &["--slots", "4"];
+/// The flags that keep one state's three successors from fitting, with the CPU's states
+/// expanded in Init's order, as one TLC worker does
+const CPU_TIGHTER: &[&str] = &["--slots", "2", "--threads", "1"];
+#[cfg(all(target_os = "macos", feature = "metal"))]
+const GPU_TIGHTER: &[&str] = GPU_TIGHT;
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+const GPU_TIGHTER: &[&str] = &["--slots", "2"];
+
+/// The compact set and the spill tier forget which member of an orbit they hold, so a search
+/// over them checks a successor's invariants only once they have dropped the states they hold:
+/// SymWrap's last state is a SYMMETRY copy of Init's that breaks Inv, which TLC never checks.
+/// Under SymWrapSpill the compact set has flushed Init's orbit to a file run by then, which
+/// the spill tier reads back. A new orbit that breaks an invariant still fails (SymAsymBad),
+/// and so does one state whose successors overflow the bounded buffers, on the ones it kept
+/// rather than on the full buffer (WideViol), which without the invariant the same flags fill
+/// (WideViolTypeOK). Under a SYMMETRY a full buffer that dropped a successor stops the search
+/// on the full buffer, since a later copy of it is no new orbit, never on an invariant the
+/// copy breaks (OverflowOrbit). The exact search, and the compact and spill searches on the CPU and the
+/// GPU (Metal, or CUDA's direct PTX and NVRTC where a device runs it), all give TLC's verdict.
+/// With Metal the test is `metal::`'s, which macOS CI runs when the runner has a GPU
+#[cfg(not(all(target_os = "macos", feature = "metal")))]
+#[test]
+fn compact_and_spill_check_invariants_only_on_new_orbits() {
+    orbit_checks();
+}
+
+/// The body of `compact_and_spill_check_invariants_only_on_new_orbits`
+fn orbit_checks() {
+    let dir = target().join("compact-sym-defer");
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).expect("spill dir");
+    let spill = dir.to_str().expect("utf-8");
+    let case = |spec, cfg, (cpu, gpu), exact, compact| OrbitCase {
+        spec,
+        cfg,
+        cpu,
+        gpu,
+        exact,
+        compact,
+    };
+    let open: (&[&str], &[&str]) = (&[], &[]);
+    let tight = (CPU_TIGHT, GPU_TIGHT);
+    let tighter = (CPU_TIGHTER, GPU_TIGHTER);
+    let cases = [
+        case(
+            "cli/tests/specs/SymWrap.tla",
+            "cli/tests/specs/SymWrap.cfg",
+            open,
+            Verdict::Passes((41, 42, 41)),
+            Verdict::Passes((41, 42, 41)),
+        ),
+        case(
+            "cli/tests/specs/SymWrap.tla",
+            "cli/tests/specs/SymWrapSpill.cfg",
+            open,
+            Verdict::Passes((501, 502, 501)),
+            Verdict::Passes((501, 502, 501)),
+        ),
+        case(
+            "cli/tests/specs/SymAsymBad.tla",
+            "cli/tests/specs/SymAsymBad.cfg",
+            open,
+            Verdict::Fails("Inv"),
+            Verdict::Fails("Inv"),
+        ),
+        case(
+            "cli/tests/specs/WideViol.tla",
+            "cli/tests/specs/WideViol.cfg",
+            tight,
+            Verdict::Fails("Inv"),
+            Verdict::Fails("Inv"),
+        ),
+        case(
+            "cli/tests/specs/WideViol.tla",
+            "cli/tests/specs/WideViolTypeOK.cfg",
+            tight,
+            Verdict::Passes((6, 31, 2)),
+            Verdict::Overflows,
+        ),
+        case(
+            "cli/tests/specs/OverflowOrbit.tla",
+            "cli/tests/specs/OverflowOrbit.cfg",
+            tighter,
+            Verdict::Passes((5, 6, 2)),
+            Verdict::Overflows,
+        ),
+    ];
+    let compact: &[&str] = &["--compact", "64"];
+    let spilled: &[&str] = &["--compact", "64", "--spill", spill, "--spill-ram", "0"];
+    let verdict = |what: &str, out: &Output, want: Verdict| {
+        let v = json(out);
+        match want {
+            Verdict::Passes(c) => {
+                assert_eq!(out.status.code(), Some(0), "{what}: {v}");
+                assert_eq!(counts(&v), c, "{what}: {v}");
+            }
+            Verdict::Fails(inv) => {
+                assert_eq!(out.status.code(), Some(12), "{what}: {v}");
+                assert_eq!(v["violation"]["property"], inv, "{what}: {v}");
+            }
+            Verdict::Overflows => {
+                assert_eq!(v["result"], "stopped", "{what}: {v}");
+                assert_eq!(v["error"]["kind"], "capacity", "{what}: {v}");
+            }
+        }
+        v
+    };
+    // SymWrapSpill's wrapped state is dropped by a read of the file run that holds Init's
+    // orbit, not by the hot tier
+    let read_back = |what: &str, c: &OrbitCase, v: &Value| {
+        if c.cfg.ends_with("SymWrapSpill.cfg") {
+            let s = &v["runner"]["extra"]["spill"];
+            assert!(
+                s["file_runs"].as_u64().expect("file runs") > 0,
+                "{what}: {v}"
+            );
+            assert!(
+                s["found_in_runs"].as_u64().expect("found in runs") > 0,
+                "{what}: {v}"
+            );
+        }
+    };
+
+    for c in &cases {
+        let out = run(&["check", c.spec, c.cfg, "--cpu", "--json"]);
+        verdict(&format!("{} exact", c.cfg), &out, c.exact);
+        let mut args = vec!["check", c.spec, c.cfg, "--cpu", "--json"];
+        args.extend(c.cpu);
+        args.extend(spilled);
+        let what = format!("{args:?}");
+        let v = verdict(&what, &run(&args), c.compact);
+        read_back(&what, c, &v);
+    }
+
+    // the GPU backends this machine runs: Metal, or CUDA's direct PTX and NVRTC
+    #[cfg(all(target_os = "macos", feature = "metal"))]
+    let backends: Vec<Option<&str>> = vec![None];
+    #[cfg(not(all(target_os = "macos", feature = "metal")))]
+    let backends: Vec<Option<&str>> = match warpspec_cuda::nvrtc::Nvrtc::load() {
+        Ok(_) => vec![Some("ptx"), Some("nvrtc")],
+        Err(e) => {
+            eprintln!("no NVRTC on this machine ({e}): only direct PTX runs");
+            vec![Some("ptx")]
+        }
+    };
+    for backend in backends {
+        for c in &cases {
+            for store in [compact, spilled] {
+                let mut args = vec!["check", c.spec, c.cfg, "--gpu", "--no-trace", "--json"];
+                args.extend(c.gpu);
+                args.extend(store);
+                let mut cmd = warpspec(&args);
+                if let Some(b) = backend {
+                    cmd.env("WARPSPEC_CUDA_BACKEND", b);
+                }
+                let out = cmd.output().expect("run warpspec");
+                let v = json(&out);
+                if v["error"]["kind"] == "gpu_unavailable" {
+                    eprintln!("skipped: no GPU runs the search here: {v}");
+                    return;
+                }
+                let what = format!("{backend:?} {args:?}");
+                let v = verdict(&what, &out, c.compact);
+                if store == spilled {
+                    read_back(&what, c, &v);
+                }
+                #[cfg(all(target_os = "macos", feature = "metal"))]
+                assert_eq!(v["backend"], "metal", "{v}");
+                #[cfg(not(all(target_os = "macos", feature = "metal")))]
+                assert_eq!(v["backend"], "gpu", "{v}");
+            }
+        }
+    }
+    assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
+}
 #[cfg(unix)]
 #[test]
 fn a_level_that_already_failed_writes_no_spill_file() {
@@ -416,6 +654,71 @@ fn a_level_that_already_failed_writes_no_spill_file() {
     assert_eq!(std::fs::read_dir(&dir).expect("spill dir").count(), 0);
 }
 
+/// A guard of 1500 conjuncts nests the model's IR 1500 deep, which lowering, compiling,
+/// cloning and dropping it recurse through; none of that may run on a main thread, whose
+/// stack here is 1 MiB, Windows' default, in the CLI or in the runner, nor may the trace's
+/// compile. A main thread doing any of it overflows there, while the CLI's argument parsing,
+/// which a debug build gives larger frames, still fits
+#[cfg(unix)]
+#[test]
+fn a_deeply_nested_model_checks_and_traces_on_a_small_main_stack() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // `% (k + 7) # k + 5` keeps each conjunct runtime-valued, so the generator folds none
+    let guard: String = (1..=1500)
+        .map(|k| format!("        /\\ (x * {k} + y) % {} # {}\n", k + 7, k + 5))
+        .collect();
+    let spec = dir.path().join("DeepGuard.tla");
+    std::fs::write(
+        &spec,
+        format!(
+            "---- MODULE DeepGuard ----\nEXTENDS Naturals\nVARIABLES x, y\n\
+             Init == x = 0 /\\ y = 0\nNext ==\n{guard}        \
+             /\\ x' = (x + 1) % 3\n        /\\ y' = (y + x) % 5\n\
+             Small == x + y < 3\n====\n"
+        ),
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("DeepGuard.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Small\n",
+    )
+    .expect("write the cfg");
+
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_warpspec"));
+    cmd.arg("check")
+        .arg(&spec)
+        .args(["--cpu", "--cpu-backend", "jit", "--threads", "1", "--json"])
+        .arg("--cache-dir")
+        .arg(dir.path().join("cache"))
+        .env("WARPSPEC_GEN", generator())
+        .current_dir(repo());
+    // SAFETY: setrlimit is a plain system call, safe between fork and exec
+    unsafe {
+        cmd.pre_exec(|| {
+            // the main thread's stack is RLIMIT_STACK at exec, and the CLI's children
+            // inherit it
+            let small = libc::rlimit {
+                rlim_cur: 1 << 20,
+                rlim_max: 1 << 20,
+            };
+            libc::setrlimit(libc::RLIMIT_STACK, &small);
+            Ok(())
+        });
+    }
+    let out = cmd.output().expect("run warpspec");
+    let v = json(&out);
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["property"], "Small", "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(3), "{v}");
+    assert_eq!(
+        v["trace"][2]["vars"],
+        serde_json::json!({"x": 2, "y": 1}),
+        "{v}"
+    );
+}
+
 #[test]
 fn a_level_waiting_on_a_full_table_ends_promptly() {
     // most of the level waits for room in the table, and the states that wait are checked
@@ -447,6 +750,125 @@ fn lamport_mutex_finds_its_cfg_and_matches_tlc() {
         "{v}"
     );
     assert_eq!(counts(&v), (724_274, 2_729_079, 61));
+}
+
+/// The drivers parse their command line in warpspec's own process as a runner process does: a
+/// usage error is the run's error, with clap's message, rather than an exit of warpspec with
+/// its output still captured
+#[test]
+fn a_runner_usage_error_reports_alike_in_process_and_isolated() {
+    let args = [
+        "check",
+        "cli/tests/specs/Jugs.tla",
+        "--cpu",
+        "--json",
+        "--compact",
+        "16",
+        "--spill=-spill",
+    ];
+    let mut got = Vec::new();
+    for isolate in [false, true] {
+        let mut cmd = warpspec(&args);
+        if isolate {
+            cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
+        } else {
+            cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "stopped", "isolate {isolate}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "isolate {isolate}: {v}");
+        let message = v["error"]["message"].as_str().expect("a message");
+        assert!(
+            message.contains("unexpected argument '-s' found"),
+            "isolate {isolate}: {v}"
+        );
+        got.push((out.status.code(), v["error"].clone()));
+    }
+    assert_eq!(got[0], got[1]);
+}
+
+/// A state dump past the file size limit stops the run with a report, in process as in a
+/// runner child: the signal the write raises must not kill `warpspec` before it prints
+#[cfg(unix)]
+#[test]
+fn a_dump_past_the_file_size_limit_still_reports_alike_in_process_and_isolated() {
+    use std::os::unix::process::CommandExt;
+
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    // 10,000 states, whose dump runs to about 200 KB
+    let spec = dir.path().join("Count.tla");
+    std::fs::write(
+        &spec,
+        "---- MODULE Count ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\n\
+         Next == x' = (x + 1) % 10000\nTypeOK == x \\in 0..9999\n====\n",
+    )
+    .expect("write the spec");
+    std::fs::write(
+        dir.path().join("Count.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT TypeOK\n",
+    )
+    .expect("write the cfg");
+    let dump = dir.path().join("states.dump");
+    let (spec, dump_arg) = (spec.to_str().expect("utf-8"), dump.to_str().expect("utf-8"));
+    // the model and its code are cached first, so the limited runs write only the dump
+    let warm = run(&["check", spec, "--cpu", "--json", "--build-only"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", stdout(&warm));
+    let args = ["check", spec, "--cpu", "--json", "--dump-states", dump_arg];
+    let mut got = Vec::new();
+    for isolate in [false, true] {
+        let _ = std::fs::remove_file(&dump);
+        let mut cmd = warpspec(&args);
+        if isolate {
+            cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
+        } else {
+            cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
+        }
+        // SAFETY: setrlimit is a plain system call, safe between fork and exec
+        unsafe {
+            cmd.pre_exec(|| {
+                let limit = libc::rlimit {
+                    rlim_cur: 64 << 10,
+                    rlim_max: 64 << 10,
+                };
+                libc::setrlimit(libc::RLIMIT_FSIZE, &limit);
+                Ok(())
+            });
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "stopped", "isolate {isolate}: {v}");
+        assert_eq!(v["error"]["kind"], "runner", "isolate {isolate}: {v}");
+        got.push((out.status.code(), v["result"].clone()));
+    }
+    assert_eq!(got[0], got[1]);
+}
+
+/// The drivers running in `warpspec` see the `RUST_LIB_BACKTRACE=0` a runner child gets, so
+/// the report a search stops on resolves no backtrace when `RUST_BACKTRACE` is set, which in
+/// a debug build takes most of a second and longer on a loaded machine
+#[cfg(unix)]
+#[test]
+fn a_violation_in_process_costs_no_backtrace_under_rust_backtrace() {
+    let spec = "cli/tests/specs/Jugs.tla";
+    let warm = run(&["check", spec, "--cpu", "--json", "--build-only"]);
+    assert_eq!(warm.status.code(), Some(0), "{}", stdout(&warm));
+    let run_s = |backtrace: &str| {
+        let out = warpspec(&["check", spec, "--cpu", "--json"])
+            .env_remove("WARPSPEC_ISOLATE_RUNNER")
+            .env_remove("RUST_LIB_BACKTRACE")
+            .env("RUST_BACKTRACE", backtrace)
+            .output()
+            .expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(v["result"], "violation", "RUST_BACKTRACE={backtrace}: {v}");
+        v["timings"]["run_s"].as_f64().expect("run_s")
+    };
+    let (quiet, asked) = (run_s("0"), run_s("1"));
+    assert!(
+        asked < quiet + 0.4,
+        "run {asked:.3} s with RUST_BACKTRACE=1, {quiet:.3} s without"
+    );
 }
 
 #[test]
@@ -696,6 +1118,70 @@ fn a_pruned_runtime_tree_is_rewritten() {
     assert!(tree.join("host/Cargo.toml").is_file());
 }
 
+/// Bag keys holding a token whose q each pass adds a count to, with no TypeOK, settle at the
+/// integer room rather than widen every generation round until the round limit, and the model
+/// matches TLC's counts; a room of 3 keeps the model small
+#[test]
+fn bag_keys_built_by_arithmetic_settle_and_match_tlc() {
+    let out = run(&[
+        "check",
+        "specs/regress/MapBagArith.tla",
+        "specs/regress/MapBagArith.cfg",
+        "--cpu",
+        "--json",
+        "--int-bits",
+        "2",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (36, 85, 9));
+}
+
+/// A set that creeps past its integer room is still held there when an unrelated variable
+/// holds the values it creeps through, a finite set that creeps once widens, so a violation
+/// past a widened invariant bound is reported rather than an overflow, and a copy of another
+/// variable's members widens past the room however it is reached
+#[test]
+fn room_holds_only_what_creeps_on_and_matches_tlc() {
+    // TLC's distinct states, states generated and depth, or the invariant it reports violated
+    // with the trace's length
+    for (spec, cfg, bits, want) in [
+        ("SetUnrelated", "SetUnrelated", "1", Ok((2, 4, 1))),
+        ("MapBagUnrelated", "MapBagUnrelated", "2", Ok((36, 85, 9))),
+        ("WideHeld", "WideHeld", "2", Err(("TypeOK", 2))),
+        ("CopyEnumSet", "CopyEnumSet", "2", Ok((5, 6, 5))),
+        ("CopyEnumSet", "CopyEnumViolation", "2", Err(("Inv", 3))),
+        ("CopySelect", "CopySelect", "2", Ok((24, 32, 5))),
+    ] {
+        let tla = format!("specs/regress/{spec}.tla");
+        let cfg = format!("specs/regress/{cfg}.cfg");
+        let out = run(&[
+            "check",
+            &tla,
+            &cfg,
+            "--cpu",
+            "--threads",
+            "1",
+            "--json",
+            "--int-bits",
+            bits,
+        ]);
+        let v = json(&out);
+        match want {
+            Ok(want) => {
+                assert_eq!(out.status.code(), Some(0), "{cfg}: {v}");
+                assert_eq!(counts(&v), want, "{cfg}: {v}");
+            }
+            Err((name, len)) => {
+                assert_eq!(out.status.code(), Some(12), "{cfg}: {v}");
+                assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(len), "{cfg}: {v}");
+            }
+        }
+    }
+}
+
 #[test]
 fn sparse_set_past_its_capacity_stops_and_its_bound_matches_tlc() {
     let spec = "cli/tests/specs/SparseOverflow.tla";
@@ -916,10 +1402,230 @@ fn nested_modules_instances_and_assumption_only_specs_match_tlc() {
     ]);
     assert_ne!(out.status.code(), Some(0), "{}", stdout(&out));
     assert!(
-        stdout(&out).contains("Error: Evaluating invariant Inv failed."),
+        stdout(&out).contains("Error: Evaluating invariant Inv failed on an initial state."),
         "{}",
         stdout(&out)
     );
+}
+
+/// Generator gaps found against TLC, each now checked as TLC checks it: IF over a singleton
+/// literal set, unions of runtime records, Init values of differing shapes, Init's evaluation
+/// errors, `[j \in 1..n |-> e]` past a word, `<-` with a built-in constant, a PROPERTY or
+/// INVARIANT that is a constant, EXCEPT and SelectSeq over empty or enum-typed functions,
+/// `:>` and `@@` with runtime keys, set operations mixing model values with integers, Bags'
+/// IsABag as TLC's Java computes it, on records and functions over runtime sets too, ENABLED
+/// of an operator argument or a LET in an instance, sequences of tuples checked by index, a
+/// SPECIFICATION over no variables, without Init or that is a constant, a function over a
+/// domain Next has not widened yet applied to a runtime value, a cfg `<-` of a defined
+/// INVARIANT or PROPERTY, an invariant that is no Boolean or fails on an initial state, even one
+/// a CONSTRAINT prunes, and `\o` of sequences whose joined elements need a wider word. The
+/// verdict and a pass's counts are TLC's, read from specs/regress/manifest.json, whose TLC
+/// logs are under results/tlc/regress
+#[test]
+fn generator_parity_fixtures_match_tlc() {
+    const MODULES: &[&str] = &[
+        "IfRecordSingleton",
+        "IfIntSingleton",
+        "GrowFixpoint",
+        "SetMapImages",
+        "UnionOverflow",
+        "ShapeTupLonger",
+        "ShapeTupShorter",
+        "ShapeTupBool",
+        "ShapeTupEmpty",
+        "ShapeRecFields",
+        "ShapeTupAppend",
+        "InitTailEmpty",
+        "InitAssertFails",
+        "HeadTailUnreached",
+        "FuncLitWide",
+        "FuncLitRuntimeN",
+        "FuncLitRuntimeTyped",
+        "SubstFalse",
+        "SubstFalseUnused",
+        "SubstBuiltin",
+        "PropConst",
+        "PropConstFalse",
+        "InvConstFalse",
+        "EmptyExcept",
+        "EmptySelect",
+        "SelectSeqTuple",
+        "EmptyEnumOps",
+        "EnumSelect",
+        "FunMerge",
+        "FunMergeOver",
+        "SetMinusModel",
+        "ConcatEnum",
+        "BagsOverride",
+        "EnabledInstanceArg",
+        "EnabledInstanceTlc",
+        "SeqTupleInv",
+        "StatelessInit",
+        "StatelessSpec",
+        "SpecWithoutInit",
+        "EmptyDomainApply",
+        "EnabledLetScope",
+        "CfgConstOverride",
+        "CfgInvUndefined",
+        "ConcatWidenWord",
+        "SelectorFn",
+        "SelectorLambda",
+        "SelectorChain",
+        "SelectorBadChain",
+        "StatelessProperty",
+        "BagNonFunction",
+        "BagValue",
+        "InvNotBoolean",
+        "ConstPropError",
+        "InitInvariantError",
+        "CfgOverrideDefined",
+        "StatelessSpecValue",
+        "StatelessSpecError",
+        "StatelessSpecDiv",
+        "ConcatCutCap",
+        "ConcatTwoPacked",
+        "BagRuntime",
+        "BagSparse",
+        "BagVarRecord",
+        "VarRecordDomain",
+        "InvRuntimeNotBoolean",
+        "InitPrunedInvError",
+    ];
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
+    )
+    .expect("manifest json");
+    let mut models = Vec::new();
+    for m in MODULES {
+        let path = format!("specs/regress/{m}.tla");
+        let entry = manifest["modules"]
+            .as_array()
+            .expect("modules")
+            .iter()
+            .find(|e| e["path"] == path.as_str())
+            .unwrap_or_else(|| panic!("{path} is in the manifest"));
+        for model in entry["models"].as_array().expect("models") {
+            models.push((path.clone(), model.clone()));
+        }
+    }
+    // each check spends most of its time starting up, so they run side by side
+    let failures: Vec<String> = std::thread::scope(|scope| {
+        let runs: Vec<_> = models
+            .iter()
+            .map(|(spec, model)| {
+                scope.spawn(move || {
+                    let cfg = model["path"].as_str().expect("cfg");
+                    let out = run(&["check", spec, cfg, "--cpu", "--json"]);
+                    let v = json(&out);
+                    let result = model["result"].as_str().expect("result");
+                    let code = out.status.code();
+                    let fine = match result {
+                        "success" => {
+                            let want = (
+                                model["distinctStates"].as_u64().expect("distinct"),
+                                model["totalStates"].as_u64().expect("total"),
+                                model["stateDepth"].as_u64().expect("depth"),
+                            );
+                            code == Some(0) && counts(&v) == want
+                        }
+                        "evaluation error" => code == Some(75) && v["result"] == "error",
+                        "config error" => code == Some(151),
+                        "initial property failure" => code == Some(13),
+                        r => {
+                            let inv = r.strip_prefix("safety failure: ").expect("a verdict");
+                            code == Some(12) && v["violation"]["property"] == inv
+                        }
+                    };
+                    (!fine).then(|| format!("{cfg}: TLC {result}, warpspec {code:?} {v}"))
+                })
+            })
+            .collect();
+        runs.into_iter()
+            .filter_map(|r| r.join().expect("a check"))
+            .collect()
+    });
+    assert!(failures.is_empty(), "{failures:#?}");
+}
+
+/// An invariant whose evaluation fails on an initial state is TLC's error computing the
+/// initial states, exit 75, which the runner tells without a trace: under --no-trace, and
+/// under a --trace-limit too small to hold the initial states
+#[test]
+fn an_initial_states_invariant_error_needs_no_trace() {
+    for extra in [
+        &[][..],
+        &["--no-trace"],
+        &["--trace-limit", "1"],
+        &["--dfid", "5"],
+    ] {
+        let mut args = vec![
+            "check",
+            "specs/regress/InitInvariantError.tla",
+            "specs/regress/InitInvariantError.cfg",
+            "--cpu",
+            "--json",
+        ];
+        args.extend_from_slice(extra);
+        let out = run(&args);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(75), "{extra:?}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{extra:?}: {v}");
+        assert_eq!(
+            v["error"]["message"], "Error: Evaluating invariant Inv failed on an initial state.",
+            "{extra:?}: {v}"
+        );
+    }
+}
+
+/// Subexpression selectors evaluate as TLC evaluates them: Selectors holds with TLC's counts,
+/// and SelectorsViolated breaks `Q!(3)` on TLC's trace, x = 0, 2, 4
+#[test]
+fn subexpression_selectors_match_tlc() {
+    let out = run(&[
+        "check",
+        "specs/regress/Selectors.tla",
+        "specs/regress/Selectors.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(counts(&v), (5, 11, 3), "{v}");
+    let out = run(&[
+        "check",
+        "specs/regress/SelectorsViolated.tla",
+        "specs/regress/SelectorsViolated.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    let xs: Vec<&str> = v["trace"]
+        .as_array()
+        .expect("a trace")
+        .iter()
+        .map(|s| s["tla"]["x"].as_str().expect("x"))
+        .collect();
+    assert_eq!(xs, ["0", "2", "4"], "{v}");
+}
+
+/// Tree and mutual recursion that walks a ledger the state holds, whose calls may reach
+/// themselves as far as the generator can tell, is staged to a bound and matches TLC's counts
+#[test]
+fn recursion_walking_state_data_matches_tlc() {
+    let out = run(&[
+        "check",
+        "specs/regress/RecDataWalk.tla",
+        "specs/regress/RecDataWalk.cfg",
+        "--cpu",
+        "--json",
+    ]);
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "ok");
+    assert_eq!(counts(&v), (36, 469, 3));
 }
 
 /// The VIEW fails on Init's second state (ViewEvalErrorInit), or on its first, so that no
@@ -950,8 +1656,10 @@ fn view_error_on_an_initial_state_exits_75() {
     }
 }
 
+/// Liveness under a VIEW walks the graph of views, as TLC does: Done fails by stuttering
+/// at x = 2, the last new view, with TLC's counts (2 distinct, 3 generated, depth 2)
 #[test]
-fn unsupported_construct_exits_1_with_the_generators_reason() {
+fn view_liveness_finds_tlcs_counterexample() {
     let out = run(&[
         "check",
         "cli/tests/specs/Countdown.tla",
@@ -959,15 +1667,74 @@ fn unsupported_construct_exits_1_with_the_generators_reason() {
         "--cpu",
         "--json",
     ]);
+    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    let v = json(&out);
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["property"], "Done", "{v}");
+    let stats = &v["stats"];
+    assert_eq!(
+        (&stats["distinct"], &stats["generated"], &stats["depth"]),
+        (
+            &serde_json::json!(2),
+            &serde_json::json!(3),
+            &serde_json::json!(2)
+        ),
+        "{v}"
+    );
+}
+
+/// A function set too large to list is refused at once, named with its size, rather than
+/// listed until memory runs out
+#[test]
+fn a_function_set_too_large_to_list_is_refused_with_its_size() {
+    let out = run(&[
+        "check",
+        "specs/regress/FuncSetTooMany.tla",
+        "specs/regress/FuncSetTooMany.cfg",
+        "--cpu",
+        "--json",
+    ]);
     assert_eq!(out.status.code(), Some(1));
     let v = json(&out);
-    assert_eq!(v["result"], "stopped");
-    assert_eq!(v["error"]["kind"], "generation");
+    assert_eq!(v["error"]["kind"], "generation", "{v}");
     let message = v["error"]["message"].as_str().expect("a message");
     assert!(
-        message.starts_with("liveness PROPERTIES under VIEW Parity are not supported"),
+        message.contains("[1..5 -> 1..121] has 25,937,424,601 members, too many to enumerate"),
         "{message}"
     );
+}
+
+/// TLC's counts for models whose generation once ran out of memory: an Init over a filter
+/// of 80,600 records, written as runs of states, on each CPU backend; and the permutations
+/// of a runtime sequence, as Quicksort's PermsOf takes them
+#[test]
+fn wide_inits_and_runtime_permutations_match_tlc() {
+    // TLC 2026.11.28: (distinct, generated, depth)
+    for (spec, backend, want) in [
+        ("InitFilterRuns", "jit", (80601, 160800, 2)),
+        ("InitFilterRuns", "rustc", (80601, 160800, 2)),
+        ("PermsOfRuntime", "jit", (120, 588, 1)),
+    ] {
+        let tla = format!("specs/regress/{spec}.tla");
+        let cfg = format!("specs/regress/{spec}.cfg");
+        let out = run(&[
+            "check",
+            &tla,
+            &cfg,
+            "--cpu",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{spec} {backend}: {v}");
+        let s = &v["stats"];
+        assert_eq!(
+            (&s["distinct"], &s["generated"], &s["depth"]),
+            (&want.0.into(), &want.1.into(), &want.2.into()),
+            "{spec} {backend}: {v}"
+        );
+    }
 }
 
 /// TLC keeps the first state found with each view: x = 1 repeats x = 3's parity, so the
@@ -1067,32 +1834,22 @@ fn view_collapses_states_with_one_view() {
         );
     }
 
-    // the labeled search behind --coverage and --dump-dot does not stop at INIT_ERROR, so
-    // it refuses before it writes anything
-    let dot = concat!(env!("CARGO_MANIFEST_DIR"), "/tests/never-written.dot");
-    for mode in [&["--coverage"][..], &["--dump-dot", dot]] {
-        let out = run(&[
-            &[
-                "check",
-                "cli/tests/specs/Countdown.tla",
-                "cli/tests/specs/CountdownView.cfg",
-                "--cpu",
-            ][..],
-            mode,
-        ]
-        .concat());
-        assert_eq!(out.status.code(), Some(1), "{mode:?} {out:?}");
-        let all = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        assert!(
-            all.contains("--dump-dot and --coverage under the cfg's VIEW are not supported"),
-            "{mode:?}: {all}"
-        );
+    // --coverage runs under a VIEW and lists what TLC 2026.12.01 lists for it
+    let out = run(&[
+        "check",
+        "cli/tests/specs/Countdown.tla",
+        "cli/tests/specs/CountdownView.cfg",
+        "--cpu",
+        "--coverage",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{out:?}");
+    for row in [
+        "  <Init line 11, col 1 to line 11, col 4 of module Countdown>: 1:1\n",
+        "  <Next line 13, col 1 to line 13, col 4 of module Countdown>: 1:2\n",
+    ] {
+        assert!(text.contains(row), "{text}");
     }
-    assert!(!std::path::Path::new(dot).exists());
 }
 
 #[test]
@@ -1640,6 +2397,7 @@ fn direct_ptx_kernels_cache_apart_from_nvrtc() {
     for k in [
         "ws_seed",
         "ws_expand",
+        "ws_check",
         "ws_filter",
         "ws_vinsert",
         "ws_fingerprints",
@@ -1805,6 +2563,7 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
     for k in [
         "ws_seed",
         "ws_expand",
+        "ws_check",
         "ws_filter",
         "ws_vinsert",
         "ws_fingerprints",
@@ -2177,7 +2936,7 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
     assert!(Path::new(msl).exists() && m["layout"].is_null(), "{m}");
     assert_eq!(
         m["layout_error"],
-        "variable x: a sequence of up to 65537 elements, past the 65536 a state can hold",
+        "variable x: a sequence of up to 65538 elements, past the 65536 a state can hold",
         "{m}"
     );
 
@@ -2237,6 +2996,23 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         Some(3),
         "{m}"
     );
+    // and so does CUDA, with the kernels warpspec-ptx writes
+    let cu_live = dir.path().join("live.cu");
+    let v = generate(
+        "specs/regress/LiveCounter.tla",
+        "specs/regress/LiveCounter.cfg",
+        &["--emit-cuda", cu_live.to_str().expect("utf-8 path")],
+    );
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+    let m: Value = serde_json::from_str(
+        &std::fs::read_to_string(cu_live.with_extension("json")).expect("metadata"),
+    )
+    .expect("JSON");
+    assert_eq!(
+        m["liveness"]["lowered"]["checks"].as_array().map(Vec::len),
+        Some(3),
+        "{m}"
+    );
 
     // but not under a SYMMETRY, whose classes its pass does not reduce by
     let spec = dir.path().join("SymOwner.tla");
@@ -2274,6 +3050,25 @@ fn generator_names_what_keeps_a_model_off_the_gpu() {
         b["hint"].as_str().expect("hint").contains("drop SYMMETRY"),
         "{v}"
     );
+    // nor CUDA's
+    let v = generate(
+        spec.to_str().expect("utf-8 path"),
+        cfg.to_str().expect("utf-8 path"),
+        &["--emit-cuda", cu_live.to_str().expect("utf-8 path")],
+    );
+    let b = &v["blockers"][0];
+    assert_eq!(
+        (&b["kind"], &b["subject"]["name"]),
+        (&"liveness".into(), &"Owned".into()),
+        "{v}"
+    );
+    assert!(
+        b["reason"]
+            .as_str()
+            .expect("reason")
+            .contains("CUDA backend does not run"),
+        "{v}"
+    );
 
     // a PROPERTY that folds to TRUE leaves the liveness pass nothing to check
     let spec = dir.path().join("Toggle.tla");
@@ -2305,6 +3100,26 @@ mod metal {
         "specs/paxos_commit/PaxosCommit.cfg",
     ];
     const PAXOS_COMMIT_COUNTS: (u64, u64, u64) = (1_321_761, 16_959_159, 28);
+
+    #[test]
+    fn an_append_stored_past_its_operands_cap_keeps_the_successor_on_metal() {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/PrunedAppendWide.tla",
+            "--gpu",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(11), "{v}");
+        assert_eq!(v["backend"], "metal", "{v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{v}");
+        assert_eq!(
+            trace[1]["vars"]["t"].as_array().map(Vec::len),
+            Some(26),
+            "{v}"
+        );
+    }
 
     #[test]
     fn paxos_commit_matches_tlc_on_metal() {
@@ -2691,7 +3506,7 @@ State 6: <Send>
         let dir = tempfile::tempdir().expect("temp dir");
         let spec = long_seq_spec(dir.path());
         let spec = spec.to_str().expect("utf-8 temp dir");
-        let note = "no counterexample trace: the GPU cannot decode this model's states (variable x: a sequence of up to 65537 elements, past the 65536 a state can hold); rerun with --cpu for the CPU runner's trace";
+        let note = "no counterexample trace: the GPU cannot decode this model's states (variable x: a sequence of up to 65538 elements, past the 65536 a state can hold); rerun with --cpu for the CPU runner's trace";
 
         let traced = run(&["check", spec, "--gpu", "--json"]);
         assert_eq!(traced.status.code(), Some(12), "{}", stdout(&traced));
@@ -2793,6 +3608,31 @@ State 6: <Send>
         let v = json(&full);
         assert_eq!(v["backend"], "metal");
         assert_eq!(v["error"]["kind"], "capacity", "{v}");
+    }
+
+    /// `compact_and_spill_check_invariants_only_on_new_orbits` on Metal
+    #[test]
+    fn compact_and_spill_on_metal_check_invariants_only_on_new_orbits() {
+        orbit_checks();
+    }
+
+    /// A state of the level past a full frontier still has its invariants checked, and the
+    /// violation outranks the full frontier, as TLC, with no frontier, reports it
+    #[test]
+    fn an_invariant_past_a_full_frontier_on_metal_still_fails() {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/LateFrontierInvariant.tla",
+            "--gpu",
+            "--frontier",
+            "2",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{v}");
+        assert_eq!(v["backend"], "metal", "{v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{v}");
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(2), "{v}");
     }
 
     #[test]
@@ -3764,7 +4604,7 @@ fn action_trace(v: &serde_json::Value) -> Vec<&str> {
 /// checked over every state, reaching the verdict and lasso the spec has without SYMMETRY
 #[test]
 fn symmetry_nested_values_and_liveness_match_tlc() {
-    const NOTE: &str = "the liveness check ignores SYMMETRY and searches every state";
+    const NOTE: &str = "the liveness check searches every state, not one per symmetry class";
     let notes = |v: &Value| v["notes"].to_string();
     let check = |spec: &str, cfg: &str| {
         run(&[
@@ -3874,6 +4714,8 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
             let vs = json(&sym);
             assert_eq!(vs["cpu_backend"], backend, "{cfg}: {vs}");
             assert!(notes(&vs).contains(NOTE), "{cfg} {backend}: {vs}");
+            assert_eq!(vs["symmetry_liveness"]["mode"], "unreduced", "{cfg}: {vs}");
+            assert_eq!(vs["symmetry_liveness"]["sound"], true, "{cfg}: {vs}");
             match want {
                 Some(prop) => {
                     assert_eq!(sym.status.code(), Some(13), "{cfg} {backend}: {vs}");
@@ -3940,6 +4782,274 @@ fn symmetry_nested_values_and_liveness_match_tlc() {
     assert_eq!(v["lasso_trace"]["back_to"]["action"], "Flip", "{v}");
 }
 
+/// `--unsafe-symmetry-liveness` checks temporal PROPERTIES over the symmetry-reduced graph, as
+/// TLC does: each fixture whose PROPERTIES need no tableau gets TLC's verdict, TLC's unsound
+/// ones included, from a graph of the orbits alone, on each CPU backend. One that needs a
+/// tableau is still checked over every state. The default check says on stderr why it searches
+/// every state and which flags change that, and the JSON report carries the same
+#[test]
+fn unsafe_symmetry_liveness_checks_orbits_as_tlc_does() {
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
+    )
+    .expect("manifest JSON");
+    // TLC's verdict and counts for a cfg, as the manifest records them
+    let tlc = |cfg: &str| -> (String, Option<(u64, u64, u64)>) {
+        let path = format!("specs/regress/{cfg}.cfg");
+        let m = manifest["modules"]
+            .as_array()
+            .expect("the manifest's modules")
+            .iter()
+            .flat_map(|s| s["models"].as_array().into_iter().flatten())
+            .find(|m| m["path"] == path.as_str())
+            .unwrap_or_else(|| panic!("{cfg} in the manifest"));
+        let n = |k: &str| m[k].as_u64();
+        let counts = match (n("distinctStates"), n("totalStates"), n("stateDepth")) {
+            (Some(d), Some(t), Some(s)) => Some((d, t, s)),
+            _ => None,
+        };
+        (m["result"].as_str().expect("a result").to_string(), counts)
+    };
+    let check = |spec: &str, cfg: &str, backend: &str, extra: &[&str]| {
+        run(&[
+            &[
+                "check",
+                &format!("specs/regress/{spec}.tla"),
+                &format!("specs/regress/{cfg}.cfg"),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ][..],
+            extra,
+        ]
+        .concat())
+    };
+
+    // the PROPERTIES of these need no tableau, so TLC checks them over the orbits' graph
+    for (spec, cfg) in [
+        ("SymEdges", "SymEdges"),
+        ("SymFairExit", "SymFairExit"),
+        ("SymReplay", "SymReplay"),
+        ("SymTwist", "SymTwist"),
+        ("SymLive", "SymLiveFail"),
+        ("SymMutex", "SymMutexWFFreed"),
+        ("SymMutex", "SymMutexSFServed"),
+    ] {
+        let (result, want) = tlc(cfg);
+        for backend in ["jit", "rustc"] {
+            let o = check(spec, cfg, backend, &["--unsafe-symmetry-liveness"]);
+            let v = json(&o);
+            assert_eq!(v["cpu_backend"], backend, "{cfg}: {v}");
+            let sym = &v["symmetry_liveness"];
+            assert_eq!(sym["mode"], "orbits", "{cfg} {backend}: {v}");
+            assert_eq!(sym["sound"], false, "{cfg} {backend}: {v}");
+            assert_eq!(sym["tableau_properties"], serde_json::json!([]), "{cfg}");
+            assert!(
+                sym["reason"]
+                    .as_str()
+                    .is_some_and(|r| r.contains("unsound")),
+                "{cfg}: {sym}"
+            );
+            let live = &v["runner"]["extra"]["liveness"];
+            assert_eq!(live["symmetry"], "orbits", "{cfg} {backend}: {v}");
+            // the pass's graph holds the orbits alone, no state outside the reduced search's
+            assert_eq!(
+                live["states"], v["stats"]["distinct"],
+                "{cfg} {backend}: {v}"
+            );
+            match result.strip_prefix("liveness failure") {
+                Some(_) => {
+                    assert_eq!(o.status.code(), Some(13), "{cfg} {backend}: {v}");
+                    assert_eq!(v["violation"]["kind"], "temporal", "{cfg} {backend}: {v}");
+                    assert!(
+                        v["lasso_trace"]["cycle"]
+                            .as_array()
+                            .is_some_and(|c| !c.is_empty()),
+                        "{cfg} {backend}: {v}"
+                    );
+                }
+                None => {
+                    assert_eq!(result, "success", "{cfg}");
+                    assert_eq!(o.status.code(), Some(0), "{cfg} {backend}: {v}");
+                    assert_eq!(Some(counts(&v)), want, "{cfg} {backend}");
+                }
+            }
+        }
+    }
+
+    // a PROPERTY that needs a tableau keeps the check over every state, whose verdict is the
+    // spec's without SYMMETRY: SymMutexSFStarve holds, where TLC reports a violation
+    for (spec, cfg, prop, code) in [
+        ("SymMutex", "SymMutexSFStarve", "Starve", 0),
+        ("SymTableau", "SymTableau", "Prop", 13),
+    ] {
+        for backend in ["jit", "rustc"] {
+            let o = check(spec, cfg, backend, &["--unsafe-symmetry-liveness"]);
+            let v = json(&o);
+            assert_eq!(o.status.code(), Some(code), "{cfg} {backend}: {v}");
+            let sym = &v["symmetry_liveness"];
+            assert_eq!(sym["mode"], "unreduced", "{cfg} {backend}: {v}");
+            assert_eq!(sym["requested"], "orbits", "{cfg}: {v}");
+            assert_eq!(
+                sym["tableau_properties"],
+                serde_json::json!([prop]),
+                "{cfg}"
+            );
+            assert_eq!(
+                v["runner"]["extra"]["liveness"]["symmetry"], "unreduced",
+                "{cfg}"
+            );
+        }
+        // so the default names only the flag that changes something
+        let o = check(spec, cfg, "jit", &[]);
+        let v = json(&o);
+        let sym = &v["symmetry_liveness"];
+        assert_eq!(
+            sym["alternatives"],
+            serde_json::json!([{
+                "flag": "--skip-liveness",
+                "effect": "check safety only, leaving the liveness PROPERTIES unchecked",
+            }]),
+            "{cfg}: {v}"
+        );
+        let reason = sym["reason"].as_str().expect("a reason");
+        assert!(
+            reason.contains("need a tableau") || reason.contains("needs a tableau"),
+            "{reason}"
+        );
+        assert!(!reason.contains("--unsafe-symmetry-liveness"), "{reason}");
+    }
+
+    // the default check is sound; the note goes to stderr only for a human, and the flags it
+    // names are in the report either way
+    let human = warpspec(&["check", "specs/regress/SymFairExit.tla", "--cpu"])
+        .output()
+        .expect("run warpspec");
+    let err = String::from_utf8_lossy(&human.stderr);
+    assert_eq!(human.status.code(), Some(0), "{err}");
+    for flag in ["--unsafe-symmetry-liveness", "--skip-liveness"] {
+        assert!(
+            err.lines().any(
+                |l| l.starts_with("warpspec: note: SYMMETRY with temporal PROPERTIES")
+                    && l.contains(flag)
+            ),
+            "{err}"
+        );
+    }
+    let o = run(&["check", "specs/regress/SymFairExit.tla", "--cpu", "--json"]);
+    let v = json(&o);
+    assert!(
+        !String::from_utf8_lossy(&o.stderr).contains("note:"),
+        "{}",
+        String::from_utf8_lossy(&o.stderr)
+    );
+    let flags: Vec<&str> = v["symmetry_liveness"]["alternatives"]
+        .as_array()
+        .expect("alternatives")
+        .iter()
+        .map(|a| a["flag"].as_str().expect("a flag"))
+        .collect();
+    assert_eq!(
+        flags,
+        ["--unsafe-symmetry-liveness", "--skip-liveness"],
+        "{v}"
+    );
+    // the search by states holds more than the reduced search counts
+    let live = &v["runner"]["extra"]["liveness"];
+    assert_eq!(live["symmetry"], "unreduced", "{v}");
+    assert!(
+        live["states"].as_u64() > v["stats"]["distinct"].as_u64(),
+        "{v}"
+    );
+
+    // a cfg with no temporal PROPERTY has nothing to say about it
+    let safety = run(&[
+        "check",
+        "specs/regress/SymLive.tla",
+        "specs/regress/SymLiveSafety.cfg",
+        "--cpu",
+        "--json",
+        "--unsafe-symmetry-liveness",
+    ]);
+    assert_eq!(
+        json(&safety)["symmetry_liveness"],
+        Value::Null,
+        "{}",
+        stdout(&safety)
+    );
+
+    // nor does a check that runs no liveness pass
+    for flags in [&["--build-only"][..], &["--skip-liveness"]] {
+        let args = [
+            &["check", "specs/regress/SymFairExit.tla", "--cpu", "--json"][..],
+            flags,
+        ]
+        .concat();
+        let o = run(&args);
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(
+            json(&o)["symmetry_liveness"],
+            Value::Null,
+            "{flags:?}: {}",
+            stdout(&o)
+        );
+        assert!(!err.contains("SYMMETRY with temporal"), "{flags:?}: {err}");
+        let human = warpspec(
+            &[
+                &["check", "specs/regress/SymFairExit.tla", "--cpu"][..],
+                flags,
+            ]
+            .concat(),
+        )
+        .output()
+        .expect("run warpspec");
+        let err = String::from_utf8_lossy(&human.stderr);
+        assert!(!err.contains("SYMMETRY with temporal"), "{flags:?}: {err}");
+    }
+    // nor one whose runner refuses the run before the pass
+    let refused = run(&[
+        "check",
+        "specs/regress/SymTwist.tla",
+        "--cpu",
+        "--compact",
+        "64",
+        "--json",
+    ]);
+    let v = json(&refused);
+    assert_eq!(refused.status.code(), Some(1), "{v}");
+    assert_eq!(v["symmetry_liveness"], Value::Null, "{v}");
+
+    // a lasso through orbits whose rebuild as a behavior meets an ACTION_CONSTRAINT that is
+    // not symmetric (which TLC's rebuild ignores) still reports the violation, without a trace
+    for backend in ["jit", "rustc"] {
+        for extra in [&[][..], &["--no-trace"]] {
+            let o = run(&[
+                &[
+                    "check",
+                    "cli/tests/specs/OrbitConstraint.tla",
+                    "--cpu",
+                    "--cpu-backend",
+                    backend,
+                    "--json",
+                    "--unsafe-symmetry-liveness",
+                ][..],
+                extra,
+            ]
+            .concat());
+            let v = json(&o);
+            assert_eq!(o.status.code(), Some(13), "{backend} {extra:?}: {v}");
+            assert_eq!(v["result"], "violation", "{backend} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["property"], "Prop",
+                "{backend} {extra:?}: {v}"
+            );
+            assert_eq!(v["lasso_trace"], Value::Null, "{backend} {extra:?}: {v}");
+            assert_eq!(v["symmetry_liveness"]["mode"], "orbits", "{backend}: {v}");
+        }
+    }
+}
+
 /// A generator older than the model's `SYMMETRY` constant, chosen with `WARPSPEC_GEN`, still
 /// gives a model the rustc runner builds and checks: the runner takes a missing `SYMMETRY`
 /// as false, which such a generator, refusing temporal PROPERTIES under SYMMETRY, means
@@ -3979,6 +5089,226 @@ fn a_model_without_symmetry_const_builds() {
     assert_eq!(counts(&v), (62, 131, 10), "{v}");
 }
 
+/// SYMMETRY over a sparse set, whose permuted members' keys the image sorts again, and over
+/// sequences wider than a word, one of whose model value fields crosses the boundary between
+/// its words, finds TLC's orbits on both CPU backends; the counts are TLC's, from
+/// specs/regress/manifest.json
+#[test]
+fn symmetry_over_sparse_sets_and_wide_sequences_matches_tlc() {
+    for (spec, want) in [
+        ("specs/regress/SymSparse.tla", (7, 13, 3)),
+        ("specs/regress/SymWideSeq.tla", (4, 5, 3)),
+        ("specs/regress/SymWideSplit.tla", (24, 27, 17)),
+    ] {
+        for backend in ["jit", "rustc"] {
+            let o = run(&[
+                "check",
+                spec,
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&o);
+            assert_eq!(o.status.code(), Some(0), "{spec} {backend}: {v}");
+            assert_eq!(counts(&v), want, "{spec} {backend}: {v}");
+        }
+    }
+}
+
+/// An action's `\E` and the `ENABLED` its fairness asks for walk a 300-member universe in
+/// loops, a `[][A]_v` property whose `A` forks into 2^36 branches is staged as one Boolean,
+/// and liveness under a VIEW is checked on the graph of views; each verdict and pass's counts
+/// are TLC's, from specs/regress/manifest.json
+#[test]
+fn loops_wide_steps_and_view_liveness_match_tlc() {
+    for (spec, cfg, code, want) in [
+        ("LoopMembers", "LoopMembers", 0, Some((2107, 4201, 4))),
+        ("LoopMembers", "LoopMembersUnfair", 13, None),
+        ("BoxFork", "BoxFork", 0, Some((64, 194, 7))),
+        ("BoxFork", "BoxForkFail", 13, None),
+        ("ViewLive", "ViewLive", 0, Some((2, 3, 2))),
+        ("ViewLive", "ViewLiveFail", 13, None),
+    ] {
+        let tla = format!("specs/regress/{spec}.tla");
+        let cfg = format!("specs/regress/{cfg}.cfg");
+        let o = run(&["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"]);
+        let v = json(&o);
+        assert_eq!(o.status.code(), Some(code), "{cfg}: {v}");
+        match want {
+            Some(want) => assert_eq!(counts(&v), want, "{cfg}: {v}"),
+            None => assert_eq!(v["result"], "violation", "{cfg}: {v}"),
+        }
+    }
+    // the failing property is the one TLC names
+    let v = json(&run(&[
+        "check",
+        "specs/regress/BoxFork.tla",
+        "specs/regress/BoxForkFail.cfg",
+        "--cpu",
+        "--json",
+    ]));
+    assert_eq!(v["violation"]["property"], "Fails", "{v}");
+}
+
+/// Under a VIEW the tableau reads each successor Next generates rather than its view's state,
+/// a tableau node first reached at an explored view through another of its states is refused,
+/// parallel steps to a view with different action atoms (where TLC's verdict flips with `-fp`)
+/// are refused, and a lasso closes on a state of its first state's view with the step TLC
+/// takes; a witness search tries every disjunct at a value, with the conjuncts after it,
+/// before the next value; `[A]_v` and `<<A>>_v` in an action skip the subscript A decides,
+/// `<<A>>_v` walks A first, and `ENABLED [A]_v` reads v only where A has no witness; and an
+/// inferred set widens past its integer room for a few rounds. Each verdict and pass's counts
+/// are TLC's, from specs/regress/manifest.json
+#[test]
+fn view_edges_witness_order_and_subscripts_match_tlc() {
+    enum Tlc {
+        /// Distinct states, states generated and depth
+        Pass(u64, u64, u64),
+        /// An error evaluating the named invariant
+        EvalError(&'static str),
+        /// An error evaluating the named action property
+        ActionEvalError(&'static str),
+        /// The named invariant violated by a trace of the given length
+        Violation(&'static str, usize),
+        /// TLC's verdict on the named temporal property rests on a tableau node it expands
+        /// from a successor the graph of views does not hold, so the check refuses it
+        Refused(&'static str),
+        /// Two steps from one state reach the same (view, tableau) node with different action
+        /// atoms, where TLC's verdict depends on `-fp`, so the check refuses it
+        RefusedEdge(&'static str),
+    }
+    for (spec, cfg, want) in [
+        // TLC flips on ViewEdge between -fp 0 (violated) and -fp 34 (passes) because Left and
+        // the stutter both reach (view 0, q0) with different <<Next>>_x bits
+        ("ViewEdge", "ViewEdge", Tlc::RefusedEdge("ReachesTwo")),
+        // TLC reports Response violated with 1 distinct state: x = 1 reaches the node
+        // pending x = 2 at x = 0's view, explored already, which TLC expands from x = 1
+        (
+            "ViewTableau",
+            "ViewTableauResponse",
+            Tlc::Refused("Response"),
+        ),
+        ("ViewTableau", "ViewTableauReaches", Tlc::Pass(1, 2, 1)),
+        (
+            "ViewTableau",
+            "ViewTableauError",
+            Tlc::EvalError("ReachesOneError"),
+        ),
+        // TLC flips on both ViewEdgeOrder configs between -fp 0 and -fp 34 because Wrong and
+        // Right both reach (view 0, q0) with different <<Right>>_x bits
+        ("ViewEdgeOrder", "ViewEdgeOrder", Tlc::RefusedEdge("Live")),
+        (
+            "ViewEdgeOrder",
+            "ViewEdgeOrderFirst",
+            Tlc::RefusedEdge("Live"),
+        ),
+        ("WitnessOrder", "WitnessOrder", Tlc::EvalError("Inv")),
+        (
+            "ActionWitnessOrder",
+            "ActionWitnessOrder",
+            Tlc::ActionEvalError("Prop"),
+        ),
+        ("WitnessNested", "WitnessNestedErr", Tlc::EvalError("Inv")),
+        ("WitnessNested", "WitnessNestedOk", Tlc::Pass(2, 4, 1)),
+        ("BoxShortCircuit", "BoxShortCircuit", Tlc::Pass(2, 4, 1)),
+        ("AngleShortCircuit", "AngleShortCircuit", Tlc::Pass(2, 4, 1)),
+        ("SetRoom", "SetRoom", Tlc::Pass(4, 8, 2)),
+        (
+            "WitnessSuffix",
+            "WitnessSuffixErr",
+            Tlc::EvalError("InvErr"),
+        ),
+        ("WitnessSuffix", "WitnessSuffixOk", Tlc::Pass(2, 4, 1)),
+        ("SetRoomRounds", "SetRoomRounds", Tlc::Pass(5, 7, 3)),
+        ("CopyBagRoom", "CopyBagRoom", Tlc::Pass(7, 11, 3)),
+        ("CopyUnionRoom", "CopyUnionRoom", Tlc::Pass(3, 4, 3)),
+        ("WideSetRoom", "WideSetRoom", Tlc::Violation("TypeOK", 2)),
+        ("AngleWalk", "AngleWalk", Tlc::Pass(2, 3, 2)),
+        ("AngleWitness", "AngleWitness", Tlc::Pass(2, 4, 1)),
+        (
+            "BoxEnabledShortCircuit",
+            "BoxEnabledShortCircuit",
+            Tlc::Pass(2, 4, 1),
+        ),
+    ] {
+        let tla = format!("specs/regress/{spec}.tla");
+        let cfg = format!("specs/regress/{cfg}.cfg");
+        let o = run(&["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"]);
+        let v = json(&o);
+        match want {
+            Tlc::Pass(d, g, depth) => {
+                assert_eq!(o.status.code(), Some(0), "{cfg}: {v}");
+                assert_eq!(counts(&v), (d, g, depth), "{cfg}: {v}");
+            }
+            Tlc::EvalError(name) => {
+                assert_eq!(v["error"]["kind"], "evaluation", "{cfg}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.starts_with(&format!("Error: Evaluating invariant {name}")),
+                    "{cfg}: {v}"
+                );
+            }
+            Tlc::ActionEvalError(name) => {
+                assert_eq!(
+                    v["error"]["kind"], "action_property_evaluation",
+                    "{cfg}: {v}"
+                );
+                assert_eq!(v["error"]["property"], name, "{cfg}: {v}");
+            }
+            Tlc::Violation(name, len) => {
+                assert_eq!(o.status.code(), Some(12), "{cfg}: {v}");
+                assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
+                assert_eq!(v["trace"].as_array().map(Vec::len), Some(len), "{cfg}: {v}");
+            }
+            Tlc::Refused(name) => {
+                assert_eq!(o.status.code(), Some(1), "{cfg}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(&format!("{name}'s tableau")), "{cfg}: {v}");
+            }
+            Tlc::RefusedEdge(name) => {
+                assert_eq!(o.status.code(), Some(1), "{cfg}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains("different action atoms") && message.contains(name),
+                    "{cfg}: {v}"
+                );
+            }
+        }
+    }
+    // TLC's lasso: x = 0, n = 0 steps to x = 1, n = 1, whose step to x = 0, n = 2 is back to
+    // state 1's view
+    let v = json(&run(&[
+        "check",
+        "specs/regress/ViewLive.tla",
+        "specs/regress/ViewLiveFail.cfg",
+        "--cpu",
+        "--threads",
+        "1",
+        "--json",
+    ]));
+    let lasso = &v["lasso_trace"];
+    let states: Vec<_> = lasso["cycle"]
+        .as_array()
+        .expect("a cycle")
+        .iter()
+        .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
+        .collect();
+    assert_eq!(
+        states,
+        [
+            (serde_json::json!(0), serde_json::json!(0)),
+            (serde_json::json!(1), serde_json::json!(1))
+        ],
+        "{v}"
+    );
+    assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
+    assert_eq!(lasso["back_to"]["state"], 1, "{v}");
+    assert_eq!(lasso["back_to"]["action"], "Next", "{v}");
+}
+
 #[test]
 fn liveness_action_guard_and_temporal_if_preserve_eval_errors() {
     let dir = target().join(format!("cli-test-live-eval-err-{}", std::process::id()));
@@ -4009,10 +5339,11 @@ Prop == [][Assert(FALSE, \"boom\") /\\ x' = 1]_x
         "--cpu",
         "--json",
     ]);
-    assert_eq!(act.status.code(), Some(76), "{}", stdout(&act));
+    // TLC stops on the Assert with its exit code for one, 14
+    assert_eq!(act.status.code(), Some(14), "{}", stdout(&act));
     let act_v = json(&act);
     assert_eq!(act_v["result"], "error");
-    assert_eq!(act_v["error"]["kind"], "evaluation");
+    assert_eq!(act_v["error"]["kind"], "action_property_assert");
 
     // folding IF Assert(FALSE, ...) THEN ... ELSE ... must not drop the failed Assert
     let if_tla = dir.join("IfAssert.tla");
@@ -4413,8 +5744,8 @@ mod continue_search {
         assert_eq!(out.status.code(), Some(75), "{v}");
         let found = v["violations"].as_array().expect("violations");
         assert_eq!(found.len(), 1, "{v}");
-        assert_eq!(found[0]["kind"], "encoding_overflow");
-        assert!(found[0]["name"].is_null(), "{v}");
+        assert_eq!(found[0]["kind"], "next_evaluation");
+        assert_eq!(found[0]["name"], "Next", "{v}");
         assert_eq!(
             (found[0]["states"].as_u64(), found[0]["depth"].as_u64()),
             (Some(1), Some(3))
@@ -4432,7 +5763,7 @@ mod continue_search {
         let text = stdout(&human);
         assert_eq!(human.status.code(), Some(75), "{text}");
         assert_eq!(
-            text.matches("Error: Encoding overflow").count(),
+            text.matches("Error: Evaluating action Next failed").count(),
             1,
             "{text}"
         );
@@ -4649,19 +5980,43 @@ fn violation_after_recover_prints_the_trace_from_init() {
 /// recovered search reads the same handles
 #[test]
 fn interned_values_match_tlc_and_survive_a_checkpoint() {
-    let spec = "specs/regress/InternSym.tla";
-    let cpu = |cfg: &str, extra: &[&str]| -> (Output, Value) {
+    let spec = "specs/regress/InternSymSeqs.tla";
+    let cpu = |spec: &str, cfg: &str, extra: &[&str]| -> (Output, Value) {
         let out = run(&[&["check", spec, cfg, "--cpu", "--json"][..], extra].concat());
         let v = json(&out);
         (out, v)
     };
 
-    // a set of sets over a universe of 2^15 values, which SYMMETRY permutes inside: no
-    // sparse set holds it, so it is interned and canonicalized by permuting the arena's values
-    let (out, v) = cpu("specs/regress/InternSym.cfg", &[]);
+    // a sequence of sequences that SelectSeq filters, which SYMMETRY permutes inside: no
+    // length bound packs it, so it is interned and canonicalized by permuting the arena's
+    // values
+    let (out, v) = cpu(spec, "specs/regress/InternSymSeqs.cfg", &[]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (115, 223, 8), "{v}");
+    assert!(v["notes"].to_string().contains("held as handles"), "{v}");
+
+    // a set of sets over a universe of 2^15 values that SYMMETRY permutes packs as a sparse
+    // set, whose slots each image sorts again, and its trace prints the sets
+    let sym = "specs/regress/InternSym.tla";
+    let (out, v) = cpu(sym, "specs/regress/InternSym.cfg", &[]);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(counts(&v), (31, 86, 3), "{v}");
-    assert!(v["notes"].to_string().contains("held as handles"), "{v}");
+    assert!(!v["notes"].to_string().contains("held as handles"), "{v}");
+    let (out, v) = cpu(sym, "specs/regress/InternSymTrace.cfg", &[]);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "Small", "{v}");
+    let steps = v["trace"].as_array().expect("trace array");
+    assert_eq!(steps.len(), 3, "{v}");
+    assert_eq!(steps[0]["tla"]["groups"], "{}", "{v}");
+    let last = steps[2]["vars"]["groups"]
+        .as_array()
+        .expect("groups as a JSON list");
+    assert_eq!(last.len(), 2, "{v}");
+    assert!(
+        last.iter()
+            .all(|t| t.as_array().is_some_and(|t| t.len() == 13)),
+        "{v}"
+    );
 
     // a set of sets with no SYMMETRY packs statically as a sparse set instead
     let sets = run(&[
@@ -4689,30 +6044,39 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
     assert_eq!(temps.status.code(), Some(0), "{v}");
     assert_eq!(counts(&v), (121, 121, 5), "{v}");
 
-    // the trace decodes each handle back into the set it names
-    let trace_cfg = "specs/regress/InternSymTrace.cfg";
-    let (out, v) = cpu(trace_cfg, &[]);
+    // the trace decodes each handle back into the sequence it names, the least image of
+    // each state as TLC prints it
+    let trace_cfg = "specs/regress/InternSymSeqsTrace.cfg";
+    let trace = [
+        "<<>>",
+        "<<<<p1>>>>",
+        "<<<<p1>>, <<p1, p1>>>>",
+        "<<<<p1>>, <<p1, p1>>, <<p1, p1, p1, p1>>>>",
+    ];
+    let tla = |v: &Value| -> Vec<String> {
+        v["trace"]
+            .as_array()
+            .expect("trace array")
+            .iter()
+            .map(|s| s["tla"]["q"].as_str().expect("q as TLA+").to_string())
+            .collect()
+    };
+    let (out, v) = cpu(spec, trace_cfg, &[]);
     assert_eq!(out.status.code(), Some(12), "{v}");
-    assert_eq!(v["violation"]["property"], "Small", "{v}");
-    let steps = v["trace"].as_array().expect("trace array");
-    assert_eq!(steps.len(), 3, "{v}");
-    assert_eq!(steps[0]["tla"]["groups"], "{}", "{v}");
-    let last = steps[2]["vars"]["groups"]
-        .as_array()
-        .expect("groups as a JSON list");
-    assert_eq!(last.len(), 2, "{v}");
-    assert!(
-        last.iter()
-            .all(|t| t.as_array().is_some_and(|t| t.len() == 13)),
-        "{v}"
-    );
+    assert_eq!(v["violation"]["property"], "Short", "{v}");
+    assert_eq!(tla(&v), trace, "{v}");
 
     // a paused search saves the arena beside the frontier, and recovering it ends with
     // TLC's counts and a trace whose handles still decode
-    // the trace's violation is three states deep, so its search pauses one level in
+    // the trace's violation is four states deep, so its search pauses two levels in
     for (name, cfg, code, pause) in [
-        ("checkpoint-interned", "specs/regress/InternSym.cfg", 0, "2"),
-        ("checkpoint-interned-trace", trace_cfg, 12, "1"),
+        (
+            "checkpoint-interned",
+            "specs/regress/InternSymSeqs.cfg",
+            0,
+            "3",
+        ),
+        ("checkpoint-interned-trace", trace_cfg, 12, "2"),
     ] {
         let dir = fresh_dir(name);
         let d = dir.to_str().expect("utf-8");
@@ -4743,21 +6107,14 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
             "{manifest}"
         );
 
-        let (done, v) = cpu(cfg, &["--recover", d]);
+        let (done, v) = cpu(spec, cfg, &["--recover", d]);
         assert_eq!(done.status.code(), Some(code), "{v}");
         if code == 0 {
-            assert_eq!(v["checkpoint"]["recovered_depth"], 2, "{v}");
-            assert_eq!(counts(&v), (31, 86, 3), "{v}");
+            assert_eq!(v["checkpoint"]["recovered_depth"], 3, "{v}");
+            assert_eq!(counts(&v), (115, 223, 8), "{v}");
             continue;
         }
-        let steps = v["trace"].as_array().expect("trace array");
-        assert_eq!(steps.len(), 3, "{v}");
-        assert!(
-            steps[2]["tla"]["groups"]
-                .as_str()
-                .is_some_and(|s| s.starts_with("{{")),
-            "{v}"
-        );
+        assert_eq!(tla(&v), trace, "{v}");
 
         // the recovered states' handles mean nothing without their arena, so a damaged one
         // stops the recovery
@@ -4766,7 +6123,7 @@ fn interned_values_match_tlc_and_survive_a_checkpoint() {
         let last = bytes.len() - 1;
         bytes[last] ^= 0xff;
         std::fs::write(&path, bytes).expect("write arena.bin");
-        let (bad, v) = cpu(cfg, &["--recover", d]);
+        let (bad, v) = cpu(spec, cfg, &["--recover", d]);
         assert_eq!(bad.status.code(), Some(1), "{v}");
         assert!(
             v["error"]["message"]
@@ -4843,13 +6200,461 @@ fn interned_loops_follow_tlc() {
     }
 }
 
+/// `warpspec check` where `cargo` and `rustc` name nothing, so a check that reached for either
+/// fails rather than finding the toolchain on PATH
+fn run_without_toolchain(args: &[&str]) -> Output {
+    warpspec(args)
+        .env("CARGO", "/nonexistent")
+        .env("RUSTC", "/nonexistent")
+        .env_remove("RUSTC_WRAPPER")
+        .output()
+        .expect("run warpspec")
+}
+
+/// TLC's verdict for a regress model, from specs/regress/manifest.json: its spec, cfg and
+/// result, with its distinct states, states generated and depth when it passes
+fn regress_verdict(cfg_stem: &str) -> (String, String, String, Option<(u64, u64, u64)>) {
+    let manifest: Value = serde_json::from_str(
+        &std::fs::read_to_string(repo().join("specs/regress/manifest.json")).expect("manifest"),
+    )
+    .expect("manifest JSON");
+    let cfg = format!("specs/regress/{cfg_stem}.cfg");
+    for module in manifest["modules"].as_array().expect("modules") {
+        for m in module["models"].as_array().expect("models") {
+            if m["path"] == cfg.as_str() {
+                let n = |k: &str| m[k].as_u64();
+                let counts = match (n("distinctStates"), n("totalStates"), n("stateDepth")) {
+                    (Some(d), Some(g), Some(depth)) => Some((d, g, depth)),
+                    _ => None,
+                };
+                return (
+                    module["path"].as_str().expect("spec").to_string(),
+                    cfg,
+                    m["result"].as_str().expect("result").to_string(),
+                    counts,
+                );
+            }
+        }
+    }
+    panic!("{cfg} is not in specs/regress/manifest.json")
+}
+
+/// Asserts a JSON report gives TLC's `result` (as specs/regress/manifest.json words it), with
+/// its counts when it passes
+fn assert_tlc_verdict(
+    name: &str,
+    out: &Output,
+    v: &Value,
+    result: &str,
+    want: Option<(u64, u64, u64)>,
+) {
+    let code = out.status.code();
+    match result.split_once(": ") {
+        None if result == "success" => {
+            assert_eq!(code, Some(0), "{name}: {v}");
+            assert_eq!(Some(counts(v)), want, "{name}: {v}");
+        }
+        None if result == "evaluation error" => {
+            assert_eq!(code, Some(76), "{name}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{name}: {v}");
+        }
+        None if result == "deadlock failure" => assert_eq!(code, Some(11), "{name}: {v}"),
+        Some(("safety failure", p)) => {
+            assert_eq!(code, Some(12), "{name}: {v}");
+            assert_eq!(v["violation"]["property"], p, "{name}: {v}");
+        }
+        Some(("liveness failure", p)) => {
+            assert_eq!(code, Some(13), "{name}: {v}");
+            assert_eq!(v["violation"]["property"], p, "{name}: {v}");
+        }
+        _ => panic!("{name}: no assertion for TLC's {result}"),
+    }
+}
+
+/// Every interned regress model checks on the Cranelift JIT with no Rust toolchain, as
+/// `--cpu-backend cranelift` and as the default backend's choice, on one worker and on four
+/// that share the arena: each verdict and count is TLC's (specs/regress/manifest.json)
+#[test]
+fn interned_specs_check_on_cranelift_without_a_rust_toolchain() {
+    let models = [
+        "InternChooseStrings",
+        "InternDomainKinds",
+        "InternFunDomain",
+        "InternLazyDomain",
+        "InternLazyKind",
+        "InternLazyProduct",
+        "InternLoopBool",
+        "InternLoopEffects",
+        "InternLoopOrder",
+        "InternModelNat",
+        "InternNewNames",
+        "InternProdStop",
+        "InternRecFieldOrder",
+        "InternRecFieldOrderRev",
+        "InternSetOfSets",
+        "InternSetOfSetsTrace",
+        "InternShapes",
+        "InternSkippedMemo",
+        "InternSkippedMemoNest",
+        "InternSkippedNames",
+        "InternSymSeqs",
+        "InternSymSeqsTrace",
+        "InternTemps",
+        "InternTupleBind",
+        "EmptyFunApply",
+        "KeySubset",
+        "KeyTyped",
+        "RecAgeBound",
+        "RecShapeWiden",
+        "SetMapCard",
+        "TupleToSeq",
+        "InternLive",
+        "InternLiveFail",
+        "InternLiveConstraint",
+        "InternLivePost",
+        "InternLiveDeadlock",
+        "InternLivePruned",
+    ];
+    for name in models {
+        let (spec, cfg, result, want) = regress_verdict(name);
+        for (backend, threads) in [("cranelift", "1"), ("auto", "4")] {
+            let out = run_without_toolchain(&[
+                "check",
+                &spec,
+                &cfg,
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--threads",
+                threads,
+                "--json",
+            ]);
+            let v = json(&out);
+            let tag = format!("{name} {backend} {threads}");
+            assert_eq!(v["cpu_backend"], "jit", "{tag}: {v}");
+            assert_tlc_verdict(&tag, &out, &v, &result, want);
+        }
+    }
+}
+
+/// SYMMETRY over interned values on the Cranelift JIT: a trace decodes each handle from the
+/// JIT's arena exactly as the rustc runner's does, and a checkpoint saves that arena, so a
+/// search paused on either backend recovers on the JIT with no Rust toolchain and reads the
+/// same handles
+#[test]
+fn interned_traces_and_checkpoints_match_on_cranelift_and_rustc() {
+    let spec = "specs/regress/InternSymSeqs.tla";
+    let trace_cfg = "specs/regress/InternSymSeqsTrace.cfg";
+    let jit = |cfg: &str, extra: &[&str]| {
+        let out = run_without_toolchain(
+            &[
+                &[
+                    "check",
+                    spec,
+                    cfg,
+                    "--cpu",
+                    "--cpu-backend",
+                    "cranelift",
+                    "--json",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        );
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], "jit", "{v}");
+        (out, v)
+    };
+    let rustc = run(&[
+        "check",
+        spec,
+        trace_cfg,
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+    ]);
+    let rustc = json(&rustc);
+    assert_eq!(rustc["cpu_backend"], "rustc", "{rustc}");
+    let (out, v) = jit(trace_cfg, &[]);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(v["violation"]["property"], "Short", "{v}");
+    assert_eq!(v["trace"], rustc["trace"], "{v}");
+    assert_eq!(v["trace"].as_array().map(Vec::len), Some(4), "{v}");
+
+    // --continue reports every violation, each with its shortest trace
+    let (out, v) = jit(trace_cfg, &["--continue"]);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    assert_eq!(counts(&v), (115, 223, 8), "{v}");
+
+    // a paused search saves the JIT's arena beside the frontier; one the rustc runner paused
+    // saves its own, which the JIT installs before it first interns a value
+    for (name, cfg, pauser, pause) in [
+        (
+            "cranelift-ckpt-sym",
+            "specs/regress/InternSymSeqs.cfg",
+            "cranelift",
+            "2",
+        ),
+        ("cranelift-ckpt-trace", trace_cfg, "cranelift", "1"),
+        ("cranelift-ckpt-from-rustc", trace_cfg, "rustc", "1"),
+    ] {
+        let dir = fresh_dir(name);
+        let d = dir.to_str().expect("utf-8");
+        let mut cmd = warpspec(&[
+            "check",
+            spec,
+            cfg,
+            "--cpu",
+            "--cpu-backend",
+            pauser,
+            "--json",
+            "--checkpoint",
+            d,
+            "--checkpoint-interval",
+            "0",
+        ]);
+        if pauser == "cranelift" {
+            cmd.env("CARGO", "/nonexistent")
+                .env("RUSTC", "/nonexistent");
+        }
+        let paused = cmd
+            .env("TLAGPU_PAUSE_AT_DEPTH", pause)
+            .output()
+            .expect("run warpspec");
+        let pv = json(&paused);
+        assert_eq!(paused.status.code(), Some(3), "{name}: {pv}");
+        let manifest: Value = serde_json::from_str(
+            &std::fs::read_to_string(dir.join("manifest.json")).expect("manifest"),
+        )
+        .expect("manifest JSON");
+        let data = dir.join(manifest["data"].as_str().expect("data dir"));
+        let arena = std::fs::metadata(data.join("arena.bin")).expect("arena.bin");
+        assert_eq!(
+            manifest["intern"]["bytes"].as_u64(),
+            Some(arena.len()),
+            "{name}"
+        );
+
+        let (done, v) = jit(cfg, &["--recover", d]);
+        if cfg == trace_cfg {
+            assert_eq!(done.status.code(), Some(12), "{name}: {v}");
+            assert_eq!(v["trace"], rustc["trace"], "{name}: {v}");
+        } else {
+            assert_eq!(done.status.code(), Some(0), "{name}: {v}");
+            assert_eq!(v["checkpoint"]["recovered_depth"], 2, "{name}: {v}");
+            assert_eq!(counts(&v), (115, 223, 8), "{name}: {v}");
+        }
+    }
+}
+
+/// The liveness pass and the simulator over a variable held as interned handles, on the
+/// Cranelift JIT with no Rust toolchain: the temporal atoms read the search's arena, and the
+/// verdicts, the lasso and the POSTCONDITION's failure under simulation are TLC's
+#[test]
+fn interned_liveness_and_simulation_run_on_cranelift() {
+    let spec = "specs/regress/InternLive.tla";
+    let check = |cfg: &str, extra: &[&str]| {
+        let cfg = format!("specs/regress/{cfg}.cfg");
+        let out = run_without_toolchain(
+            &[
+                &[
+                    "check",
+                    spec,
+                    &cfg[..],
+                    "--cpu",
+                    "--cpu-backend",
+                    "cranelift",
+                    "--json",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        );
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], "jit", "{cfg}: {v}");
+        (out, v)
+    };
+    // TLC: NeverFull fails on the lasso Init, Grow, Grow, Grow, back to Init by Drain
+    let lasso = |v: &Value| -> Vec<String> {
+        let cycle = v["lasso_trace"]["cycle"].as_array().expect("a lasso cycle");
+        cycle
+            .iter()
+            .map(|s| s["tla"]["q"].as_str().expect("q").to_string())
+            .chain([v["lasso_trace"]["back_to"]["action"].to_string()])
+            .collect()
+    };
+    let want = [
+        "<<>>",
+        "<<<<>>>>",
+        "<<<<>>, <<1>>>>",
+        "<<<<>>, <<1>>, <<1, 2>>>>",
+        "\"Drain\"",
+    ];
+    let (out, v) = check("InternLiveFail", &[]);
+    assert_eq!(out.status.code(), Some(13), "{v}");
+    assert_eq!(lasso(&v), want, "{v}");
+
+    for cfg in ["InternLive", "InternLiveFail"] {
+        let (out, v) = check(cfg, &["--simulate", "--seed", "1", "--depth", "20"]);
+        if cfg == "InternLive" {
+            assert_eq!(out.status.code(), Some(0), "{v}");
+        } else {
+            assert_eq!(out.status.code(), Some(13), "{v}");
+            assert_eq!(v["violation"]["property"], "NeverFull", "{v}");
+            assert_eq!(lasso(&v), want, "{v}");
+        }
+    }
+
+    // TLC's simulator counts no distinct states, so the POSTCONDITION that reads them fails
+    let (out, v) = check(
+        "InternLivePost",
+        &["--simulate", "--seed", "1", "--depth", "20"],
+    );
+    assert_eq!(out.status.code(), Some(10), "{v}");
+
+    // the CONSTRAINT prunes the state that fails the invariant, whose trace the decoders
+    // print by computing its interned values in the search's arena, as TLC prints it
+    let (out, v) = check("InternLivePruned", &[]);
+    assert_eq!(out.status.code(), Some(12), "{v}");
+    let qs: Vec<&str> = v["trace"]
+        .as_array()
+        .expect("a trace")
+        .iter()
+        .map(|s| s["tla"]["q"].as_str().expect("q"))
+        .collect();
+    assert_eq!(qs, want[..4], "{v}");
+    // the rustc runner's generated decoders reach the same arena and print the same trace
+    let rustc = run(&[
+        "check",
+        spec,
+        "specs/regress/InternLivePruned.cfg",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+    ]);
+    assert_eq!(rustc.status.code(), Some(12), "{}", stdout(&rustc));
+    assert_eq!(json(&rustc)["trace"], v["trace"], "{v}");
+
+    // the deadlock TLC reports, which --no-deadlock waives
+    let (out, v) = check("InternLiveDeadlock", &["--no-deadlock"]);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (4, 4, 4), "{v}");
+}
+
+/// The corpus models whose variables are interned check on the Cranelift JIT with no Rust
+/// toolchain, to TLC's verdicts: a successor family over a set of sets (SlidingPuzzles) and
+/// packed sets built into arena values (SDP_Verification)
+#[test]
+fn interned_corpus_models_check_on_cranelift() {
+    let sdp = "corpus/examples/specifications/SDP_Verification";
+    for (spec, cfg, extra, code, want) in [
+        (
+            "corpus/examples/specifications/SlidingPuzzles/SlidingPuzzles.tla".to_string(),
+            "corpus/examples/specifications/SlidingPuzzles/SlidingPuzzles.cfg".to_string(),
+            &[][..],
+            12,
+            "KlotskiGoal",
+        ),
+        (
+            format!("{sdp}/SDP_Attack_Spec/MC.tla"),
+            format!("{sdp}/SDP_Attack_Spec/MC.cfg"),
+            &[][..],
+            12,
+            "DataAccessSafeLaw",
+        ),
+        (
+            format!("{sdp}/SDP_Attack_New_Solution_Spec/MC.tla"),
+            format!("{sdp}/SDP_Attack_New_Solution_Spec/MC.cfg"),
+            &["--int-bits", "16"][..],
+            0,
+            "",
+        ),
+    ] {
+        let out = run_without_toolchain(
+            &[
+                &[
+                    "check",
+                    &spec[..],
+                    &cfg[..],
+                    "--cpu",
+                    "--cpu-backend",
+                    "cranelift",
+                    "--json",
+                ][..],
+                extra,
+            ]
+            .concat(),
+        );
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], "jit", "{spec}: {v}");
+        assert_eq!(out.status.code(), Some(code), "{spec}: {v}");
+        if code == 0 {
+            assert_eq!(counts(&v), (2881, 6826, 21), "{spec}: {v}");
+        } else {
+            assert_eq!(v["violation"]["property"], want, "{spec}: {v}");
+            // TLC's counterexamples: 117 states to the solved puzzle, 11 to the data access
+            let n = if want == "KlotskiGoal" { 117 } else { 11 };
+            assert_eq!(v["trace"].as_array().map(Vec::len), Some(n), "{spec}: {v}");
+        }
+    }
+}
+
+/// --coverage and --dump-dot over interned states print the same on the Cranelift JIT as on
+/// the rustc runner
+#[test]
+fn interned_coverage_and_state_graph_match_on_cranelift_and_rustc() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let mut seen = Vec::new();
+    for backend in ["cranelift", "rustc"] {
+        let dot = dir.path().join(format!("{backend}.dot"));
+        let args = [
+            "check",
+            "specs/regress/InternShapes.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--coverage",
+            "--dump-dot",
+            dot.to_str().expect("utf-8"),
+        ];
+        let out = if backend == "cranelift" {
+            run_without_toolchain(&args)
+        } else {
+            run(&args)
+        };
+        assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
+        let text = stdout(&out);
+        let coverage: Vec<String> = text
+            .lines()
+            .filter(|l| l.starts_with("  <"))
+            .map(str::to_string)
+            .collect();
+        seen.push((
+            coverage,
+            std::fs::read_to_string(&dot).expect("the dot file"),
+        ));
+    }
+    assert_eq!(
+        seen[0].0,
+        [
+            "  <Init line 8, col 1 to line 8, col 4 of module InternShapes>: 1:1",
+            "  <Grow line 11, col 1 to line 11, col 4 of module InternShapes>: 66:66",
+            "  <Prune line 15, col 1 to line 15, col 5 of module InternShapes>: 40:85",
+        ],
+        "{seen:?}"
+    );
+    assert_eq!(seen[0], seen[1]);
+}
+
 /// An interned model stays off the GPU: --gpu refuses it naming the variable, where the spec
 /// declares it and how to bound it, and the default backend checks it on the CPU
 #[cfg(not(all(target_os = "macos", feature = "metal")))]
 #[test]
 fn interned_values_keep_a_model_on_the_cpu() {
     let cache = fresh_dir("interned-gpu-cache");
-    let spec = ["specs/regress/InternSym.tla"];
+    let spec = ["specs/regress/InternSymSeqs.tla"];
     let out = nvrtc_check_of(&spec, &cache, &["--json"])
         .output()
         .expect("run warpspec");
@@ -4858,13 +6663,13 @@ fn interned_values_keep_a_model_on_the_cpu() {
     assert_eq!(v["error"]["kind"], "generation", "{v}");
     let message = v["error"]["message"].as_str().expect("message");
     assert!(
-        message.starts_with("--gpu: variable `groups` holds handles into the interned-value arena")
-            && message.ends_with("(InternSym.tla:8:10)"),
+        message.starts_with("--gpu: variable `q` holds handles into the interned-value arena")
+            && message.ends_with("(InternSymSeqs.tla:7:10)"),
         "{v}"
     );
     let hint = v["error"]["hint"].as_str().expect("hint");
     assert!(
-        hint.starts_with("bound `groups`'s shape") && hint.ends_with(", or rerun with --cpu"),
+        hint.starts_with("bound `q`'s shape") && hint.ends_with(", or rerun with --cpu"),
         "{v}"
     );
     let b = &v["gpu_ineligible"]["blockers"][0];
@@ -4872,11 +6677,11 @@ fn interned_values_keep_a_model_on_the_cpu() {
     assert_eq!(b["kind"], "interned_handle", "{v}");
     assert_eq!(
         (&b["subject"]["kind"], &b["subject"]["name"]),
-        (&"variable".into(), &"groups".into())
+        (&"variable".into(), &"q".into())
     );
     assert_eq!(
         (&b["location"]["line"], &b["location"]["column"]),
-        (&8.into(), &10.into())
+        (&7.into(), &10.into())
     );
 
     // WARPSPEC_ARCH skips the probe and no device is visible, so the check can only pass if
@@ -4895,7 +6700,8 @@ fn interned_values_keep_a_model_on_the_cpu() {
     let v = json(&out);
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(v["backend"], "cpu", "{v}");
-    assert_eq!(counts(&v), (31, 86, 3), "{v}");
+    assert_eq!(v["cpu_backend"], "jit", "{v}");
+    assert_eq!(counts(&v), (115, 223, 8), "{v}");
     assert_eq!(v["gpu_ineligible"]["outcome"], "cpu_fallback", "{v}");
     assert_eq!(
         v["gpu_ineligible"]["blockers"][0]["kind"], "interned_handle",
@@ -4907,7 +6713,7 @@ fn interned_values_keep_a_model_on_the_cpu() {
     let (gpu, msl) = (dir.path().join("gpu.json"), dir.path().join("model.metal"));
     let gen_out = Command::new(generator())
         .arg(repo().join(spec[0]))
-        .arg(repo().join("specs/regress/InternSym.cfg"))
+        .arg(repo().join("specs/regress/InternSymSeqs.cfg"))
         .arg(dir.path().join("model.rs"))
         .arg("--gpu-eligibility")
         .arg(&gpu)
@@ -4919,8 +6725,40 @@ fn interned_values_keep_a_model_on_the_cpu() {
     let v: Value =
         serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json")).expect("JSON");
     assert_eq!(v["blockers"][0]["kind"], "interned_handle", "{v}");
-    assert_eq!(v["blockers"][0]["subject"]["name"], "groups", "{v}");
+    assert_eq!(v["blockers"][0]["subject"]["name"], "q", "{v}");
     assert!(!msl.exists(), "no MSL for a model Metal cannot hold");
+
+    // while the CPU lowering, which the Cranelift JIT runs, holds the arena's calls
+    let (cpu, lir) = (dir.path().join("cpu.json"), dir.path().join("model.lir"));
+    let gen_out = Command::new(generator())
+        .arg(repo().join(spec[0]))
+        .arg(repo().join("specs/regress/InternSym.cfg"))
+        .arg(dir.path().join("model.rs"))
+        .arg("--gpu-eligibility")
+        .arg(&cpu)
+        .arg("--emit-lir")
+        .arg(&lir)
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(gen_out.status.success(), "{gen_out:?}");
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(&cpu).expect("cpu.json")).expect("JSON");
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
+    assert!(lir.exists(), "the CPU lowering's IR");
+
+    // a set of sets that SYMMETRY permutes packs as a sparse set, which the GPU holds
+    let gen_out = Command::new(generator())
+        .arg(repo().join("specs/regress/InternSym.tla"))
+        .arg(repo().join("specs/regress/InternSym.cfg"))
+        .arg(dir.path().join("sym.rs"))
+        .arg("--gpu-eligibility")
+        .arg(&gpu)
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(gen_out.status.success(), "{gen_out:?}");
+    let v: Value =
+        serde_json::from_str(&std::fs::read_to_string(&gpu).expect("gpu.json")).expect("JSON");
+    assert_eq!(v["blockers"], serde_json::json!([]), "{v}");
 
     // a model that computes in the arena with no interned variable names the invariant
     let gen_out = Command::new(generator())
@@ -5169,32 +7007,50 @@ fn simulate_checks_pruned_successors_before_a_deadlock() {
 }
 
 /// A pruned successor whose sequence its capacity cut short stops the check as an encoding
-/// overflow, with the trace to the state it was built from and the action that built it
+/// overflow, with the trace to the state it was built from and the action that built it.
+/// Widening gives the sequence room for the 13th element past Cap's cap (`--seq-cap-room`),
+/// whatever its elements' width, and TLC passes with 1 distinct state of 2 generated
 #[test]
 fn a_pruned_successor_cut_short_names_its_action() {
+    let check = |spec: &str, mode: &[&str], widen: bool| {
+        let path = format!("cli/tests/specs/{spec}.tla");
+        let mut args = vec!["check", path.as_str(), "--cpu", "--json"];
+        args.extend(mode);
+        if !widen {
+            args.push("--no-auto-widen");
+        }
+        let out = run(&args);
+        (out.status.code(), json(&out))
+    };
     for mode in [&[][..], &["--compact", "1024"], &["--dfid", "4"]] {
-        let out = run(&[
-            &[
-                "check",
-                "cli/tests/specs/PrunedTruncated.tla",
-                "--cpu",
-                "--json",
-            ][..],
-            mode,
-        ]
-        .concat());
-        let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "{mode:?}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{mode:?}: {v}");
-        assert!(
-            v["error"]["message"]
-                .as_str()
-                .is_some_and(|m| m.contains("with action Grow")),
-            "{mode:?}: {v}"
-        );
-        let trace = v["trace"].as_array().expect("a trace");
-        assert_eq!(trace.len(), 1, "{mode:?}: {v}");
-        assert_eq!(trace[0]["action"], "Initial predicate", "{mode:?}: {v}");
+        for spec in ["PrunedTruncated", "PrunedTruncatedWide"] {
+            let what = format!("{spec} {mode:?}");
+            let (code, v) = check(spec, mode, false);
+            assert_eq!(code, Some(75), "{what} unwidened: {v}");
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{what}: {v}");
+            assert_eq!(v["error"]["action"], "Grow", "{what}: {v}");
+            assert_eq!(v["error"]["cause"]["kind"], "cut", "{what}: {v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 1, "{what}: {v}");
+            assert_eq!(trace[0]["action"], "Initial predicate", "{what}: {v}");
+
+            let (code, v) = check(spec, mode, true);
+            assert_eq!(code, Some(0), "{what}: {v}");
+            assert_eq!(
+                (&v["stats"]["distinct"], &v["stats"]["generated"]),
+                (&1.into(), &2.into()),
+                "{what}: {v}"
+            );
+            // one step, which moves only the cap's room
+            let steps = v["auto_widen"]["steps"].as_array().expect("steps");
+            assert_eq!(steps.len(), 1, "{what}: {v}");
+            assert_eq!(steps[0]["cause"]["kind"], "cut", "{what}: {v}");
+            assert_eq!(
+                steps[0]["to"],
+                serde_json::json!({"int_bits": 5, "seq_words": null, "seq_cap_room": true}),
+                "{what}: {v}"
+            );
+        }
     }
 }
 
@@ -5241,51 +7097,112 @@ fn a_state_constraint_prunes_before_later_successor_checks() {
 }
 
 // TLC reports TypeOK on GuardCutDirect and GuardCutMemo (exit 12) and passes
-// GuardCutUnread; warpspec cannot read the cut-short value, so it must stop on
-// the cut rather than let a guard over that value pass the spec
+// GuardCutUnread; the default layout cannot read the cut-short value, so it must stop on
+// the cut rather than let a guard over that value pass the spec, and widening its integer
+// elements then gives it room for TLC's verdict
 #[test]
 fn a_guard_reading_a_cut_short_value_stops_on_the_cut() {
-    let check = |cfg: &str| {
-        let out = run(&[
+    let check = |cfg: &str, widen: bool| {
+        let cfg = format!("cli/tests/specs/GuardCut{cfg}.cfg");
+        let mut args = vec![
             "check",
             "cli/tests/specs/GuardCut.tla",
-            &format!("cli/tests/specs/GuardCut{cfg}.cfg"),
+            cfg.as_str(),
             "--cpu",
             "--json",
-        ]);
+        ];
+        if !widen {
+            args.push("--no-auto-widen");
+        }
+        let out = run(&args);
         let v = json(&out);
         (out.status.code(), v)
     };
     for next in ["Direct", "Memo"] {
-        let (code, v) = check(next);
+        let (code, v) = check(next, false);
         assert_eq!(code, Some(75), "{next}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{next}: {v}");
         assert_eq!(v["error"]["action"], next, "{next}: {v}");
+        assert_eq!(v["error"]["cause"]["kind"], "cut", "{next}: {v}");
         assert_eq!(v["trace"].as_array().map(Vec::len), Some(1), "{next}: {v}");
+        let (code, v) = check(next, true);
+        assert_eq!(code, Some(12), "{next}: {v}");
+        assert_eq!(v["violation"]["property"], "TypeOK", "{next}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{next}: {v}");
+        assert_eq!(trace[1]["action"], next, "{next}: {v}");
     }
-    let (code, v) = check("Unread");
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["result"], "ok", "{v}");
+    for widen in [false, true] {
+        let (code, v) = check("Unread", widen);
+        assert_eq!(code, Some(0), "{v}");
+        assert_eq!(v["result"], "ok", "{v}");
+    }
 }
 
-// TLC reports Inv on the 13-element successor under every cfg (exit 12); warpspec has no
-// room for it, so it must stop on the cut rather than let a folded guard or IF drop the
-// successor (Fold, FoldLet, FoldParam, FoldIf) or a CONSTRAINT prune it and its checks read
-// the cut-short value (Prune, and Reuse, whose ACTION_CONSTRAINT stages the same Append)
+/// An Append past its operand's CONSTRAINT cap prunes only a successor that stores it back
+/// under that cap: stored into a variable that holds more, it is kept, as TLC keeps it
 #[test]
-fn an_append_cut_short_stops_before_a_fold_or_a_prune_hides_it() {
-    for next in ["Fold", "Prune", "FoldLet", "FoldParam", "FoldIf", "Reuse"] {
+fn an_append_stored_past_its_operands_cap_keeps_the_successor() {
+    for backend in ["jit", "rustc"] {
         let out = run(&[
             "check",
-            "cli/tests/specs/AppendCut.tla",
-            &format!("cli/tests/specs/AppendCut{next}.cfg"),
+            "cli/tests/specs/PrunedAppendWide.tla",
             "--cpu",
+            "--cpu-backend",
+            backend,
             "--json",
         ]);
         let v = json(&out);
-        assert_eq!(out.status.code(), Some(75), "{next}: {v}");
+        // TLC: deadlock after Grow, with t = s \o <<6>>
+        assert_eq!(out.status.code(), Some(11), "{backend}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{backend}: {v}");
+        assert_eq!(trace[1]["action"], "Grow", "{backend}: {v}");
+        let t = trace[1]["vars"]["t"].as_array().expect("t");
+        assert_eq!(t.len(), 26, "{backend}: {v}");
+        assert_eq!(t[25], 6, "{backend}: {v}");
+    }
+}
+
+// TLC reports Inv on the 13-element successor under every cfg (exit 12); the default layout
+// has no room for it, so it must stop on the cut rather than let a folded guard or IF drop
+// the successor (Fold, FoldLet, FoldParam, FoldIf) or a CONSTRAINT prune it and its checks
+// read the cut-short value (Prune, and Reuse, whose ACTION_CONSTRAINT stages the same
+// Append). Widening then gives it room: the Fold cfgs' cap-sized sequence once its integer
+// elements round its words up, the others' once `--seq-words` does
+#[test]
+fn an_append_cut_short_stops_before_a_fold_or_a_prune_hides_it() {
+    for (next, cause) in [
+        ("Fold", "cut"),
+        ("Prune", "seq_len"),
+        ("FoldLet", "cut"),
+        ("FoldParam", "cut"),
+        ("FoldIf", "cut"),
+        ("Reuse", "seq_len"),
+    ] {
+        let check = |widen: bool| {
+            let cfg = format!("cli/tests/specs/AppendCut{next}.cfg");
+            let mut args = vec![
+                "check",
+                "cli/tests/specs/AppendCut.tla",
+                cfg.as_str(),
+                "--cpu",
+                "--json",
+            ];
+            if !widen {
+                args.push("--no-auto-widen");
+            }
+            let out = run(&args);
+            (out.status.code(), json(&out))
+        };
+        let (code, v) = check(false);
+        assert_eq!(code, Some(75), "{next}: {v}");
         assert_eq!(v["error"]["kind"], "encoding_overflow", "{next}: {v}");
         assert_eq!(v["error"]["action"], next, "{next}: {v}");
+        assert_eq!(v["error"]["cause"]["kind"], cause, "{next}: {v}");
+        let (code, v) = check(true);
+        assert_eq!(code, Some(12), "{next}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{next}: {v}");
     }
 }
 
@@ -5669,7 +7586,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["result"], "error");
-    assert_eq!(v["error"]["kind"], "encoding_overflow");
+    assert_eq!(v["error"]["kind"], "next_evaluation");
     assert_eq!(v["error"]["action"], "Next", "{v}");
     assert_eq!(
         v["trace"][0]["vars"],
@@ -5680,11 +7597,12 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     let text = stdout(&error(false));
     assert!(!text.contains("Deadlock"), "{text}");
     assert!(
-        text.contains("Error: Encoding overflow computing a successor of state 1 with action Next"),
+        text.contains("Error: Evaluating action Next failed computing a successor of state 1."),
         "{text}"
     );
 
-    // an error evaluating an invariant prints the behavior that leads to it
+    // an error evaluating an invariant prints the behavior that leads to it; on an initial
+    // state it is TLC's error computing initial states, 75 (TLC's simulator exits 255)
     let eval = run(&[
         "check",
         "specs/regress/SearchOrder.tla",
@@ -5695,7 +7613,7 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
         "--cpu",
     ]);
     let text = stdout(&eval);
-    assert_eq!(eval.status.code(), Some(76), "{text}");
+    assert_eq!(eval.status.code(), Some(75), "{text}");
     assert_eq!(
         text.matches("Evaluating invariant InvEmptyBound failed")
             .count(),
@@ -6192,6 +8110,159 @@ fn parse_dot(text: &str) -> Dot {
     }
 }
 
+/// `--coverage` lists an action the generator proves can never be taken at 0:0, and each row
+/// where the spec defines its operator, as TLC does (`java tlc2.TLC -workers 1 -coverage 1`)
+#[test]
+fn coverage_lists_untaken_actions_where_the_spec_defines_them() {
+    let spec = "cli/tests/specs/CoverageDead.tla";
+    let out = run(&["check", spec, "--cpu", "--coverage", "--json"]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(
+        coverage_rows(&v),
+        [
+            ("Init".to_string(), 1, 1),
+            ("Up".to_string(), 2, 2),
+            ("Reset".to_string(), 0, 0),
+            ("Step".to_string(), 0, 0),
+            ("Down".to_string(), 0, 2)
+        ]
+    );
+    assert_eq!(
+        v["coverage"][2]["location"], "line 8, col 1 to line 8, col 5 of module CoverageDead",
+        "{v}"
+    );
+
+    let human = run(&["check", spec, "--cpu", "--coverage"]);
+    let text = stdout(&human);
+    for row in [
+        "  <Init line 6, col 1 to line 6, col 4 of module CoverageDead>: 1:1\n",
+        "  <Step line 9, col 1 to line 9, col 7 of module CoverageDead>: 0:0  <- never generated a state\n",
+        "  <Down line 10, col 1 to line 10, col 4 of module CoverageDead>: 0:2\n",
+    ] {
+        assert!(text.contains(row), "{row:?} in:\n{text}");
+    }
+
+    // TLC 2026.12.01's rows (`java tlc2.TLC -coverage 1`): a dead Next that is the only
+    // action, never an operator that only calls another, and each action by where the spec
+    // defines it, an instance's where the spec names the instance, module by module
+    for (spec, want) in [
+        (
+            "DeadOnly",
+            &[
+                "  <Init line 4, col 1 to line 4, col 4 of module DeadOnly>: 1:1\n",
+                "  <Next line 5, col 1 to line 5, col 4 of module DeadOnly>: 0:0",
+            ][..],
+        ),
+        (
+            "Wrapper",
+            &[
+                "  <Init line 6, col 1 to line 6, col 4 of module Wrapper>: 1:1\n",
+                "  <Dead line 7, col 1 to line 7, col 4 of module Wrapper>: 0:0",
+                "  <A line 8, col 1 to line 8, col 1 of module Wrapper>: 0:1\n",
+            ],
+        ),
+        (
+            "CoverageOuter",
+            &[
+                "  <Init line 7, col 1 to line 7, col 4 of module CoverageOuter>: 1:1\n",
+                "  <I!Zed line 6, col 1 to line 6, col 1 of module CoverageOuter>: 2:2\n",
+                "  <Back line 8, col 1 to line 8, col 4 of module CoverageOuter>: 0:1\n",
+                "  <Aaa line 9, col 1 to line 9, col 3 of module CoverageOuter>: 0:1\n",
+            ],
+        ),
+        // the root module's actions, then each extended module's in the order it names them
+        (
+            "CoverageModules",
+            &[
+                "  <Init line 5, col 1 to line 5, col 4 of module CoverageModules>: 1:1\n",
+                "  <Here line 6, col 1 to line 6, col 4 of module CoverageModules>: 1:5\n",
+                "  <Second line 3, col 1 to line 3, col 6 of module CoverageFromB>: 1:5\n",
+                "  <First line 3, col 1 to line 3, col 5 of module CoverageFromA>: 1:5\n",
+                "  <Third line 4, col 1 to line 4, col 5 of module CoverageFromA>: 1:5\n",
+            ],
+        ),
+    ] {
+        let path = format!("cli/tests/specs/tlc/{spec}.tla");
+        let out = run(&["check", &path, "--cpu", "--coverage"]);
+        let text = stdout(&out);
+        let rows: Vec<&str> = text.lines().filter(|l| l.starts_with("  <")).collect();
+        assert_eq!(rows.len(), want.len(), "{spec}:\n{text}");
+        for (row, want) in rows.iter().zip(want) {
+            assert!(
+                format!("{row}\n").starts_with(want),
+                "{spec}: {row:?} is not {want:?}:\n{text}"
+            );
+        }
+    }
+}
+
+/// `--dump-dot` and `--coverage` under a VIEW search the graph of views, keeping the first
+/// state of each view, as TLC does (`java tlc2.TLC -workers 1 -coverage 1 -dump
+/// dot,actionlabels`, results/tlc/dump/viewhistory.dot), and stop where the plain search does
+/// on an error evaluating the view of an initial state
+#[test]
+fn dump_dot_and_coverage_under_a_view_match_tlc() {
+    let dir = tempfile::tempdir_in(target()).expect("temp dir");
+    let dot = dir.path().join("view.dot");
+    let out = run(&[
+        "check",
+        "specs/regress/ViewHistory.tla",
+        "--cpu",
+        "--coverage",
+        "--dump-dot",
+        dot.to_str().expect("utf-8 path"),
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    let tlc = std::fs::read_to_string(repo().join("results/tlc/dump/viewhistory.dot"))
+        .expect("TLC's dump");
+    assert_eq!(
+        parse_dot(&std::fs::read_to_string(&dot).expect("the dump")),
+        parse_dot(&tlc)
+    );
+    assert_eq!(
+        coverage_rows(&v),
+        [
+            ("Init".to_string(), 1, 1),
+            ("Up".to_string(), 3, 3),
+            ("Down".to_string(), 0, 3)
+        ]
+    );
+
+    let out = run(&[
+        "check",
+        "specs/regress/ViewEvalError.tla",
+        "specs/regress/ViewEvalErrorInit.cfg",
+        "--cpu",
+        "--coverage",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(75), "{v}");
+    assert_eq!(v["error"]["kind"], "view_evaluation", "{v}");
+
+    // with liveness PROPERTIES the liveness pass on the graph of views runs first and gives
+    // the plain search's verdict, TLC's: Live holds, and Settles fails
+    for (cfg, code, property) in [("ViewLive", 0, None), ("ViewLiveFail", 13, Some("Settles"))] {
+        let out = run(&[
+            "check",
+            "specs/regress/ViewLive.tla",
+            &format!("specs/regress/{cfg}.cfg"),
+            "--cpu",
+            "--coverage",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "{cfg}: {v}");
+        match property {
+            None => assert_eq!(counts(&v), (2, 3, 2), "{cfg}: {v}"),
+            Some(p) => assert_eq!(v["violation"]["property"], p, "{cfg}: {v}"),
+        }
+    }
+}
+
 /// Coverage rows as (action, distinct, generated)
 fn coverage_rows(v: &Value) -> Vec<(String, u64, u64)> {
     v["coverage"]
@@ -6278,10 +8349,12 @@ fn dump_dot_and_coverage_match_tlc() {
         },
         Case {
             // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first; the run reports the violation
+            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
+            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
+            // on it (75) rather than report the violation
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 12,
+            exit: 75,
             coverage: None,
             pruned: 0,
         },
@@ -6323,11 +8396,11 @@ fn dump_dot_and_coverage_match_tlc() {
         },
         Case {
             // TLC lists Unused, which can never be taken, at 0:0; the generated model has no
-            // slot for it, so it has no row
+            // slot for it, so its row comes from the generator's list of Next's actions
             args: &["cli/tests/specs/MissingAction.tla"],
             oracle: "missingaction",
             exit: 0,
-            coverage: Some(&[("Init", 1, 1), ("Stay", 0, 1)]),
+            coverage: Some(&[("Init", 1, 1), ("Stay", 0, 1), ("Unused", 0, 0)]),
             pruned: 0,
         },
     ];
@@ -6384,7 +8457,7 @@ fn dump_dot_and_coverage_match_tlc() {
             let (distinct, generated, _) = counts(&v);
             assert_eq!(rows.iter().map(|r| r.1).sum::<u64>(), distinct);
             assert_eq!(rows.iter().map(|r| r.2).sum::<u64>() + c.pruned, generated);
-        } else {
+        } else if c.exit != 75 {
             assert!(
                 !v["trace"].as_array().expect("a trace").is_empty(),
                 "{}",
@@ -6518,7 +8591,8 @@ fn dump_dot_and_coverage_match_tlc() {
         act_arg,
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(76), "{}", stdout(&out));
+    // TLC's exit for a false Assert evaluating an action property
+    assert_eq!(out.status.code(), Some(14), "{}", stdout(&out));
     let mut tlc = parse_dot(
         &std::fs::read_to_string(repo().join("results/tlc/dump/actionfail.dot"))
             .expect("TLC's dump"),
@@ -6537,7 +8611,7 @@ fn dump_dot_and_coverage_match_tlc() {
     // the counts take the whole level
     for (spec, extra, code, next, graph) in [
         ("LiveDiv", &["--skip-liveness"][..], 75, (0, 0), (1, 0)),
-        ("LiveAssert", &[][..], 76, (1, 2), (1, 1)),
+        ("LiveAssert", &[][..], 14, (1, 2), (1, 1)),
     ] {
         let tla = format!("cli/tests/specs/{spec}.tla");
         let mut args = vec![
@@ -6579,7 +8653,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -6589,8 +8663,8 @@ fn dump_dot_and_coverage_match_tlc() {
     assert_eq!(human.status.code(), Some(0), "{text}");
     for line in [
         "Coverage (distinct states found:states generated, per action):",
-        "  <Inc>: 3:6\n",
-        "  <Stuck>: 0:0  <- generated no state the CONSTRAINT kept",
+        "  <Inc line 11, col 1 to line 11, col 3 of module Coverage>: 3:6\n",
+        "  <Stuck line 15, col 1 to line 15, col 5 of module Coverage>: 0:0  <- generated no state the CONSTRAINT kept",
         "Warning: 1 action generated no states the CONSTRAINT kept (zero coverage): Stuck.",
         "2 generated successors the CONSTRAINT pruned",
     ] {
@@ -6632,7 +8706,7 @@ fn error_in_next_prints_its_trace_and_names_the_action() {
     assert_eq!(out.status.code(), Some(75));
     let v = json(&out);
     assert_eq!(v["result"], "error");
-    assert_eq!(v["error"]["kind"], "encoding_overflow");
+    assert_eq!(v["error"]["kind"], "next_evaluation");
     assert_eq!(v["error"]["action"], "Div", "{v}");
     assert!(v["error"]["invariant"].is_null());
     let xs: Vec<i64> = v["trace"]
@@ -6648,7 +8722,7 @@ fn error_in_next_prints_its_trace_and_names_the_action() {
     let text = stdout(&human);
     assert_eq!(human.status.code(), Some(75), "{text}");
     assert!(
-        text.contains("Error: Encoding overflow computing a successor of state 3 with action Div.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0"),
+        text.contains("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0"),
         "{text}"
     );
     assert!(text.contains("State 3: <Inc>\nx = 2"), "{text}");
@@ -6847,13 +8921,92 @@ fn a_checkpointing_spill_killed_by_a_signal_leaves_no_spill_directory() {
     }
 }
 
+/// A spilling check that runs in warpspec's own process, ended by a signal, dies of it and
+/// leaves no spill directory, as one whose runner is a child does
+#[cfg(unix)]
+#[test]
+fn a_spilling_check_in_process_killed_by_a_signal_leaves_no_spill_directory() {
+    use std::os::unix::process::{CommandExt, ExitStatusExt};
+    use std::process::Stdio;
+
+    let log = target().join("inproc_spill_signal.log");
+    for sig in [libc::SIGINT, libc::SIGTERM, libc::SIGHUP, libc::SIGQUIT] {
+        let spill = fresh_dir(&format!("inproc-spill-sig{sig}"));
+        std::fs::create_dir_all(&spill).expect("spill dir");
+        let mut cmd = warpspec(&[
+            "check",
+            "cli/tests/specs/Slow.tla",
+            "--cpu",
+            "--threads",
+            "2",
+            "--compact",
+            "1024",
+            "--spill",
+            spill.to_str().expect("utf-8"),
+            "--spill-ram",
+            "0",
+        ]);
+        cmd.env_remove("WARPSPEC_ISOLATE_RUNNER");
+        // a shell without job control starts background commands with SIGINT ignored, which
+        // warpspec keeps, so it starts from the default; SIGQUIT's default also dumps core
+        // SAFETY: signal and setrlimit are plain system calls, safe between fork and exec
+        unsafe {
+            cmd.pre_exec(|| {
+                libc::signal(libc::SIGINT, libc::SIG_DFL);
+                let none = libc::rlimit {
+                    rlim_cur: 0,
+                    rlim_max: 0,
+                };
+                libc::setrlimit(libc::RLIMIT_CORE, &none);
+                Ok(())
+            });
+        }
+        let mut child = cmd
+            .stdout(Stdio::null())
+            .stderr(std::fs::File::create(&log).expect("create the log"))
+            .spawn()
+            .expect("spawn warpspec");
+        let pid = child.id();
+        // the spill tier names its directory by the pid of the process that searches, which
+        // here is warpspec itself
+        let ours = format!("warpspec-spill-{pid}-");
+        let start = Instant::now();
+        while !std::fs::read_dir(&spill)
+            .expect("spill dir")
+            .flatten()
+            .any(|e| e.file_name().to_string_lossy().starts_with(&ours))
+        {
+            if start.elapsed() > std::time::Duration::from_secs(900) {
+                let _ = child.kill();
+                panic!(
+                    "no spill directory of {pid} appeared: {}",
+                    std::fs::read_to_string(&log).unwrap_or_default()
+                );
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+
+        // SAFETY: kill has no memory-safety preconditions
+        assert_eq!(unsafe { libc::kill(pid as i32, sig) }, 0);
+        let status = child.wait().expect("wait for warpspec");
+        assert_eq!(status.signal(), Some(sig), "warpspec exits by the signal");
+        let left: Vec<_> = std::fs::read_dir(&spill)
+            .expect("spill dir")
+            .flatten()
+            .map(|e| e.file_name())
+            .collect();
+        assert!(left.is_empty(), "signal {sig} left {left:?}");
+    }
+}
+
 #[cfg(target_os = "linux")]
 #[test]
 fn killing_warpspec_kills_its_runner() {
     use std::os::unix::process::{CommandExt, ExitStatusExt};
     use std::process::Stdio;
 
-    // SIGKILL runs no handler in warpspec: the runner's parent-death signal ends it
+    // SIGKILL runs no handler in warpspec: the runner's parent-death signal ends it. A check
+    // runs in warpspec's own process unless asked to isolate it
     let log = target().join("killing_warpspec.log");
     for sig in [libc::SIGTERM, libc::SIGINT, libc::SIGQUIT, libc::SIGKILL] {
         let mut cmd = warpspec(&[
@@ -6863,6 +9016,7 @@ fn killing_warpspec_kills_its_runner() {
             "--threads",
             "2",
         ]);
+        cmd.env("WARPSPEC_ISOLATE_RUNNER", "1");
         // a shell without job control starts background commands with SIGINT ignored,
         // which warpspec keeps, so warpspec starts from the default. SIGQUIT's default
         // also dumps core, which the test has no use for
@@ -6953,9 +9107,9 @@ fn verdict(v: &Value) -> Value {
 }
 
 /// Each CPU backend checks a model to the same verdict, counts and trace, which are TLC's: a
-/// pass, invariant violations and a deadlock with their traces, an encoding overflow with the
-/// action that raised it, an invariant's evaluation error, and under `--no-deadlock` the pass
-/// or the violation past the deadlock
+/// pass, invariant violations and a deadlock with their traces, an error in Next with the
+/// action that raised it, an invariant's evaluation error, one past a widened encoding
+/// included, and under `--no-deadlock` the pass or the violation past the deadlock
 #[test]
 fn cpu_backends_agree_with_each_other_and_tlc() {
     let cases: [(&str, &[&str], &str, i32); 10] = [
@@ -6966,7 +9120,9 @@ fn cpu_backends_agree_with_each_other_and_tlc() {
         ("TraceDeadlock", &["--no-deadlock"], "ok", 0),
         ("DeadBeforeInv", &[], "deadlock", 11),
         ("DeadBeforeInv", &["--no-deadlock"], "violation", 12),
-        ("IntOverflow", &[], "error", 75),
+        // x outgrows its 5-bit encoding, and the check widened past it reaches TLC's 32-bit
+        // overflow evaluating Inv at x = 128
+        ("IntOverflow", &[], "error", 76),
         ("TraceOverflow", &[], "error", 75),
         ("MemoChecks", &[], "error", 76),
     ];
@@ -7061,8 +9217,9 @@ fn negative_arithmetic_and_initial_states_past_bounds_match_tlc() {
     };
     let cases = [
         case("FloorDiv", "FloorDiv", "ok", 0, None, Some((90, 180, 1))),
-        // TLC's % stops on a divisor that is not positive
-        case("FloorDiv", "FloorDivModErr", "error", 76, None, None),
+        // TLC's % stops on a divisor that is not positive, here while computing the initial
+        // states
+        case("FloorDiv", "FloorDivModErr", "error", 75, None, None),
         case(
             "NegLiteral",
             "NegLiteral",
@@ -7139,7 +9296,7 @@ fn negative_arithmetic_and_initial_states_past_bounds_match_tlc() {
 /// Several successors of one state failing at once (two actions, one of them once per value
 /// of a set, beside kept successors) reach the same report under jit and rustc: the
 /// model ABI's backend sends one overflow event and counts the rest, so the generated totals
-/// under `--continue` and the precedence of a same-level violation over the errors match
+/// under `--continue`, and the stop on a violation whose level also raised an error, match
 #[test]
 fn several_overflows_from_one_state_agree_across_cpu_backends() {
     struct Case {
@@ -7167,14 +9324,10 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
             Some("DivA"),
         ),
         case("MultiOverflow", &["--continue"], "error", 75, None),
-        case("MultiOverflowInv", &[], "violation", 12, None),
-        case(
-            "MultiOverflowInv",
-            &["--no-deadlock"],
-            "violation",
-            12,
-            None,
-        ),
+        // TLC meets DivA's error first and exits 255; the violation in its level is not
+        // surely TLC's, so the run stops on the overflow
+        case("MultiOverflowInv", &[], "error", 75, None),
+        case("MultiOverflowInv", &["--no-deadlock"], "error", 75, None),
         case("MultiOverflowInv", &["--continue"], "violation", 12, None),
     ];
     for Case {
@@ -7220,8 +9373,9 @@ fn several_overflows_from_one_state_agree_across_cpu_backends() {
 }
 
 /// A JSON report without what may differ between two runs of the same check: timings, rates,
-/// memory and the table sized from it, the cache, the CPU backend, and the name the runner
-/// gives the model
+/// memory and the table sized from it, the cache, the CPU backend, the name the runner gives
+/// the model, and the bytes the liveness checks allocated, which depend on which worker's
+/// pool each check drew from
 fn comparable(mut v: Value) -> Value {
     fn strip(v: &mut Value) {
         match v {
@@ -7248,6 +9402,9 @@ fn comparable(mut v: Value) -> Value {
         if let Some(x) = r.get_mut("extra").and_then(Value::as_object_mut) {
             x.remove("slots");
             x.remove("auto");
+            if let Some(l) = x.get_mut("liveness").and_then(Value::as_object_mut) {
+                l.remove("array_bytes");
+            }
         }
     }
     v
@@ -7325,7 +9482,7 @@ fn cpu_backends_agree_on_liveness() {
         (r, "LiveReview", "LiveReviewFairOrder", &[], "ok", 0),
         (r, "LiveReview", "LiveReviewInitOnly", &[], "ok", 0),
         (r, "LiveReview", "LiveReviewImpliedStutter", &[], "ok", 0),
-        (r, "LiveReview", "LiveReviewImpliedError", &[], "error", 76),
+        (r, "LiveReview", "LiveReviewImpliedError", &[], "error", 14),
         (
             r,
             "LiveReview",
@@ -7383,7 +9540,8 @@ fn cpu_backends_agree_on_liveness() {
             "error",
             76,
         ),
-        (t, "LiveAtomErrors", "LiveAtomActionErr", &[], "error", 76),
+        // TLC exits 255 for an error evaluating a [][A]_v property
+        (t, "LiveAtomErrors", "LiveAtomActionErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
@@ -7742,8 +9900,8 @@ fn pruned_state_checks_run_on_the_jit() {
     assert_eq!(v["trace"], r["trace"], "{v}\n{r}");
 }
 
-/// The JIT's verification is cached with the model, so a second check compiles nothing; the
-/// human report names the backend
+/// The code Cranelift compiled is cached, so a second check maps it and compiles nothing;
+/// the human report names the backend
 #[test]
 fn zero_rustc_backends_cache_their_model() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -7778,7 +9936,13 @@ fn zero_rustc_backends_cache_their_model() {
     }
     assert_eq!(cold["cache"]["hit"], false, "{cold}");
     assert_eq!(warm["cache"]["hit"], true, "{warm}");
-    assert_eq!(warm["timings"]["build_s"], 0.0, "{warm}");
+    // the hit is the code cache's: one compiled model there, which the warm check read
+    let code: Vec<_> = std::fs::read_dir(cache_dir().join("code"))
+        .expect("the code cache")
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().ends_with(".wscode"))
+        .collect();
+    assert!(!code.is_empty(), "no .wscode file in the code cache");
     let human = run(&[
         "check",
         spec,
@@ -8094,50 +10258,82 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
     }
 }
 
-/// A generator from before `--emit-lir` stops a zero-rustc check with what to do, not with
-/// the generator's own usage error
+/// A generator of another contract than this warpspec's stops the check with what to do,
+/// whatever it wrote: one from before the contract that refuses a flag, one that wrote a
+/// model whose first state word means something else (an overflow read as TLC's error), and
+/// one of a later contract. None is recorded, so the right generator runs next time
 #[cfg(unix)]
 #[test]
-fn a_generator_without_emit_lir_is_named() {
+fn a_generator_of_another_contract_is_refused() {
     use std::os::unix::fs::PermissionsExt;
     let dir = tempfile::tempdir().expect("temp dir");
-    let old = dir.path().join("gen-old");
-    std::fs::write(
-        &old,
-        "#!/bin/sh\necho \"error: unexpected argument '--emit-lir' found\" >&2\nexit 2\n",
-    )
-    .expect("write the old generator");
-    std::fs::set_permissions(&old, std::fs::Permissions::from_mode(0o755))
-        .expect("make it executable");
-    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
-        .args([
-            "check",
-            "specs/regress/ChooseOrderVar.tla",
-            "--cpu",
-            "--json",
-        ])
-        .arg("--cache-dir")
-        .arg(dir.path().join("cache"))
-        .env("WARPSPEC_GEN", &old)
-        .env_remove("WARPSPEC_CACHE_DIR")
-        .env_remove("WARPSPEC_CPU_BACKEND")
-        .current_dir(repo())
-        .output()
-        .expect("run warpspec");
-    let v = json(&out);
-    assert_eq!(out.status.code(), Some(1), "{v}");
-    assert!(
-        v["error"]["message"]
-            .as_str()
-            .is_some_and(|m| m.contains("predates --emit-lir")),
-        "{v}"
-    );
-    assert!(
-        v["error"]["hint"]
-            .as_str()
-            .is_some_and(|h| h.contains("--cpu-backend rustc")),
-        "{v}"
-    );
+    let cache = dir.path().join("cache");
+    let gens = [
+        (
+            "refuses",
+            "echo \"error: unexpected argument '--emit-lir' found\" >&2\nexit 2".to_string(),
+            "names no generator contract".to_string(),
+        ),
+        (
+            "older",
+            "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
+            "names no generator contract".to_string(),
+        ),
+        (
+            "later",
+            format!(
+                "echo 'contract: {}' >&2\nexit 1",
+                warpspec_trace::GENERATOR_CONTRACT + 1
+            ),
+            format!(
+                "writes generator contract {}",
+                warpspec_trace::GENERATOR_CONTRACT + 1
+            ),
+        ),
+    ];
+    for (name, body, says) in gens {
+        let bin = dir.path().join(name);
+        std::fs::write(&bin, format!("#!/bin/sh\n{body}\n")).expect("write the generator");
+        std::fs::set_permissions(&bin, std::fs::Permissions::from_mode(0o755))
+            .expect("make it executable");
+        for backend in ["jit", "rustc"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args([
+                    "check",
+                    "specs/regress/ChooseOrderVar.tla",
+                    "--cpu",
+                    "--json",
+                    "--cpu-backend",
+                    backend,
+                ])
+                .arg("--cache-dir")
+                .arg(&cache)
+                .env("WARPSPEC_GEN", &bin)
+                .env_remove("WARPSPEC_CACHE_DIR")
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec");
+            let v = json(&out);
+            let what = format!("{name} {backend}");
+            assert_eq!(out.status.code(), Some(1), "{what}: {v}");
+            assert_eq!(v["error"]["kind"], "usage", "{what}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains(&says), "{what}: {v}");
+            assert!(
+                message.contains(&format!(
+                    "reads contract {}",
+                    warpspec_trace::GENERATOR_CONTRACT
+                )),
+                "{what}: {v}"
+            );
+            assert!(
+                v["error"]["hint"]
+                    .as_str()
+                    .is_some_and(|h| h.contains("WARPSPEC_GEN")),
+                "{what}: {v}"
+            );
+        }
+    }
 }
 
 /// Copies the checkpoint directory `from` to a fresh `to`, so each recovery resumes the same
@@ -8225,6 +10421,74 @@ fn checkpoints_resume_under_every_cpu_backend() {
     }
 }
 
+/// The default CPU backend runs every mode on the Cranelift JIT when it can lower the model, so
+/// no flag quietly builds the rustc runner with cargo
+#[test]
+fn auto_runs_every_mode_without_cargo() {
+    let dir = tempfile::tempdir_in(target()).expect("temp dir");
+    let d = |f: &str| dir.path().join(f).to_string_lossy().into_owned();
+    let (dot, ck) = (d("a.dot"), d("ck"));
+    let sym = "specs/regress/SymConstraint.tla";
+    let live = "specs/regress/LiveCounter.tla";
+    let cases: [(&str, Vec<&str>); 12] = [
+        ("safety", vec![sym]),
+        ("liveness", vec![live]),
+        (
+            "symmetric liveness",
+            vec!["specs/regress/SymLive.tla", "specs/regress/SymLiveLive.cfg"],
+        ),
+        ("simulate", vec![sym, "--simulate", "--depth", "20"]),
+        ("coverage", vec![sym, "--coverage"]),
+        ("dump-dot", vec![sym, "--dump-dot", &dot]),
+        ("int-bits", vec![sym, "--int-bits", "32"]),
+        ("dfid", vec![sym, "--dfid", "5"]),
+        ("checkpoint", vec![sym, "--checkpoint", &ck]),
+        ("continue", vec![sym, "--continue"]),
+        ("skip-liveness", vec![live, "--skip-liveness"]),
+        ("PrintT", vec!["specs/regress/RuntimePrintPruned.tla"]),
+    ];
+    for (what, args) in cases {
+        let out = run(&[
+            &["check"][..],
+            &args,
+            &["--cpu", "--cpu-backend", "auto", "--json"],
+        ]
+        .concat());
+        let v = json(&out);
+        assert_eq!(v["cpu_backend"], "jit", "{what}: {v}");
+    }
+}
+
+/// A pruned state's sequence of variable-domain maps prints as TLC prints it (`java tlc2.TLC
+/// -workers 1`) on both CPU backends, where the JIT once printed no trace at all
+#[test]
+fn a_pruned_sequence_of_maps_prints_in_its_trace() {
+    for backend in ["jit", "rustc"] {
+        let out = run(&[
+            "check",
+            "cli/tests/specs/PrunedSeqMaps.tla",
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+        let states: Vec<&str> = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("{backend}: a trace: {v}"))
+            .iter()
+            .map(|t| t["tla"]["s"].as_str().expect("s"))
+            .collect();
+        assert_eq!(
+            states,
+            ["<<>>", "<<[a |-> 0]>>", "<<[a |-> 0], [a |-> 1, b |-> 1]>>"],
+            "{backend}: {v}"
+        );
+        assert_eq!(v["trace"][2]["pruned"], true, "{backend}: {v}");
+    }
+}
+
 /// TLCGet, TLCSet, Print and PrintT run as the CPU explores states, printing what TLC prints
 /// (`java tlc2.TLC -workers 1` on each fixture) in its order and with its counts
 mod runtime_builtins {
@@ -8309,6 +10573,35 @@ mod runtime_builtins {
                     .contains("the search runs on one worker"),
                 "{backend}: {v}"
             );
+        }
+    }
+
+    /// A successor is checked against the registers as Next leaves them when it generates it,
+    /// even when the auto-sized table, at 4,096 slots, has no room for it yet: Fan sets
+    /// register 0 to `x` before building `x`'s successors, and a later state's TLCSet must not
+    /// pass the violation at `x = 600, y = 1` (TLC: exit 12 there)
+    #[test]
+    fn a_successor_is_checked_with_the_registers_it_was_generated_under() {
+        let spec = "cli/tests/specs/RuntimeChunks.tla";
+        for backend in BACKENDS {
+            for sizing in [&[][..], &["--slots", "1048576"][..]] {
+                let args = [
+                    &["check", spec, "--cpu", "--json", "--cpu-backend", backend][..],
+                    sizing,
+                ]
+                .concat();
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{backend} {sizing:?}: {v}");
+                assert_eq!(v["result"], "violation", "{backend} {sizing:?}: {v}");
+                let trace = v["trace"].as_array().expect("a trace");
+                let last = &trace.last().expect("a state")["vars"];
+                assert_eq!(
+                    (&last["x"], &last["y"]),
+                    (&serde_json::json!(600), &serde_json::json!(1)),
+                    "{backend} {sizing:?}: {v}"
+                );
+            }
         }
     }
 
@@ -8633,12 +10926,12 @@ mod runtime_builtins {
             );
 
             let (out, v) = check("RuntimeErrorPrint", &args);
-            assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+            assert_eq!(out.status.code(), Some(14), "{backend}: {v}");
             assert_eq!(prints(&v), ["<<\"n\", 0>>", "<<\"n\", 1>>"], "{backend}");
 
             // naming the failing action reads TLCGet("level") at the failing state's level
             let (out, v) = check("RuntimeErrorLevel", &args);
-            assert_eq!(out.status.code(), Some(75), "{backend}: {v}");
+            assert_eq!(out.status.code(), Some(14), "{backend}: {v}");
             assert_eq!(
                 steps(&v),
                 [("Initial predicate", 0), ("Next", 1)],
@@ -8686,10 +10979,6 @@ mod runtime_builtins {
                 "RuntimeActionConstraintSet",
                 "only on a successor the CONSTRAINT keeps",
             ),
-            (
-                "RuntimeConstraintPrunedCheck",
-                "may fail on a successor it prunes",
-            ),
         ] {
             let path = format!("cli/tests/specs/{spec}.tla");
             let out = run(&["check", path.as_str(), "--cpu", "--json"]);
@@ -8697,6 +10986,59 @@ mod runtime_builtins {
             assert_eq!(out.status.code(), Some(1), "{spec}: {v}");
             let msg = v["error"]["message"].as_str().expect("message");
             assert!(msg.contains(why), "{spec}: {v}");
+        }
+    }
+
+    /// A model whose Next prints checks the invariants on a successor the CONSTRAINT prunes,
+    /// as TLC does, without printing again (`java tlc2.TLC -workers 1` on each fixture)
+    #[test]
+    fn a_printing_next_checks_its_pruned_successors() {
+        let cases: [(&str, &[&str], &str); 2] = [
+            (
+                "RuntimePrintPruned",
+                &["<<\"step\", 0>>", "<<\"step\", 1>>"],
+                "x = 2",
+            ),
+            (
+                "RuntimePrintPrunedFamily",
+                &[
+                    "<<\"step\", 0, 1>>",
+                    "<<\"step\", 0, 2>>",
+                    "<<\"step\", 1, 1>>",
+                    "<<\"step\", 1, 2>>",
+                ],
+                "x = 3",
+            ),
+        ];
+        // a CONSTRAINT that writes a register prunes x = 1, where TLC still checks Safe
+        for backend in BACKENDS {
+            let out = run(&[
+                "check",
+                "cli/tests/specs/RuntimeConstraintPrunedCheck.tla",
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(12), "{backend}: {v}");
+            assert_eq!(v["violation"]["property"], "Safe", "{backend}: {v}");
+            assert_eq!(v["trace"][1]["tla"]["x"], "1", "{backend}: {v}");
+        }
+        for (spec, printed, last) in cases {
+            for backend in BACKENDS {
+                let (out, v) = check(spec, &["--cpu", "--cpu-backend", backend]);
+                assert_eq!(out.status.code(), Some(12), "{spec} {backend}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{spec} {backend}: {v}");
+                assert_eq!(prints(&v), printed, "{spec} {backend}: {v}");
+                let trace = v["trace"].as_array().expect("trace");
+                assert_eq!(trace.len(), 3, "{spec} {backend}: {v}");
+                assert_eq!(
+                    format!("x = {}", trace[2]["tla"]["x"].as_str().expect("x")),
+                    last,
+                    "{spec} {backend}: {v}"
+                );
+            }
         }
     }
 
@@ -8945,8 +11287,9 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate
-        ("cli/tests/specs/DivStep.tla", &[], "violation", 12),
+        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
+        // Small's level stops the run
+        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",
@@ -9361,4 +11704,406 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     assert_eq!(code, Some(12), "{v}");
     assert!(v["trace"].is_null(), "{v}");
     assert_eq!(p[0], "<<[x |-> 0], [x |-> 1], [x |-> 2]>>", "{v}");
+}
+
+/// A variable that is NULL or one of many records, typed as a variant record, compared with
+/// functions, constant or runtime tuples and packed sequences from either side and sets of
+/// functions, joined with other model values and field sets, chosen by IF against model
+/// values and tuples, given to DOMAIN, an EXCEPT with a runtime key and the arena, stored in
+/// a function variable, or holding records of another field; records whose field is an
+/// integer or a boolean by turns; an EXCEPT on a value that is a tuple or a record, or
+/// records of other fields, by turns, whose index writes a register, whose key is no string,
+/// a runtime record, one holding a sequence, or clashes inside a tuple with the domain's, or
+/// whose replacement or path fails on a member never held there or at a key it lacks; an
+/// EXCEPT on a sequence at an untyped model value or whose replacement fails only outside
+/// it; and folds over a runtime set that write TLC's registers, skip their recursive call,
+/// never reach their base, compare values of different kinds, at the top or inside records
+/// and only where reached, or call an operator the config replaces, each against TLC
+/// 2026.11.28's verdict and counts
+#[test]
+fn variant_records_and_set_folds_match_tlc() {
+    let check = |spec: &str| {
+        let out = run(&[
+            "check",
+            &format!("specs/regress/{spec}.tla"),
+            &format!("specs/regress/{spec}.cfg"),
+            "--cpu",
+            "--json",
+        ]);
+        json(&out)
+    };
+    for (spec, want) in [
+        ("VarNullFunEq", (132, 8582, 2)),
+        ("VarModelJoin", (268, 17960, 2)),
+        ("VarModelSelect", (264, 17164, 2)),
+        ("EnumExceptKinds", (3, 7, 2)),
+        ("FoldSkippedCall", (3, 6, 1)),
+        ("FoldBaseUnreached", (4, 8, 1)),
+        ("VarTupleEq", (66, 4291, 2)),
+        ("VarFunctionSet", (66, 4291, 2)),
+        ("VarMixedField", (67, 4423, 2)),
+        ("VarSelectProduct", (132, 8582, 2)),
+        ("VarExceptDynamicKey", (132, 8714, 2)),
+        ("VarRecExceptKey", (132, 8582, 2)),
+        ("VarInternEq", (132, 198, 2)),
+        ("EnumExceptDomain", (3, 7, 2)),
+        ("FoldOverrideLazy", (2, 4, 1)),
+        ("VarRecordTuple", (66, 4291, 2)),
+        ("VarInternDomain", (132, 198, 2)),
+        ("ExceptGuardedReplacement", (3, 7, 2)),
+        ("ExceptNestedFailed", (3, 7, 2)),
+        ("ExceptAbsentReplacement", (3, 7, 2)),
+        ("FoldMixedNestedUnreached", (1, 2, 1)),
+        ("FoldDisjointNested", (2, 3, 2)),
+        ("VarRuntimeTuple", (132, 8582, 2)),
+        ("VarRuntimeTupleEq", (132, 8582, 2)),
+        ("VarTransferShape", (4289, 8514, 2)),
+        ("RecordKeyExcept", (2, 4, 1)),
+        ("SeqAbsentReplacement", (2, 3, 2)),
+        ("VarPackedTuple", (66, 4291, 2)),
+        ("VarPackedTupleRight", (66, 4291, 2)),
+        ("RecordPackedSequenceKey", (2, 3, 2)),
+    ] {
+        let v = check(spec);
+        assert_eq!(v["result"], "ok", "{spec}: {v}");
+        assert_eq!(counts(&v), want, "{spec}: {v}");
+    }
+    // TLC runs the outermost step first, so its register holds the first member last
+    let v = check("FoldRegisterOrder");
+    assert_eq!(v["result"], "violation", "{v}");
+    assert_eq!(v["violation"]["property"], "Inv", "{v}");
+    // a NULL stored in a function variable, an EXCEPT whose index adds to a register once,
+    // and a fold calling an operator the config replaces with one writing a register
+    for spec in [
+        "VarMapCoerce",
+        "EnumExceptIndexEffect",
+        "FoldOverrideEffects",
+    ] {
+        let v = check(spec);
+        assert_eq!(v["result"], "violation", "{spec}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{spec}: {v}");
+    }
+    // DOMAIN of NULL, comparing `TRUE` or a record of `TRUE` with `{}` in a fold, an EXCEPT
+    // on a record at an integer key, at a tuple key holding a Boolean where the domain's
+    // holds an integer, or whose every replacement fails, a record compared with a tuple
+    // on its right, and a sequence of one element compared with a record or a record with
+    // a sequence are TLC's errors
+    for spec in [
+        "VarNullDomain",
+        "FoldMixedSet",
+        "FoldMixedNested",
+        "ExceptMixedKey",
+        "ExceptNestedKeyClash",
+        "ExceptNullableNestedKey",
+        "ExceptOnlyBadReplacement",
+        "VarRuntimeTupleRight",
+        "VarRuntimeTupleEqRight",
+        "VarPackedTupleStop",
+        "VarPackedTupleLeftStop",
+    ] {
+        let v = check(spec);
+        assert_eq!(v["result"], "error", "{spec}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "{spec}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
+    }
+    // an untyped model value as a sequence's EXCEPT key is TLC's error on the tuple <<0>>
+    // but leaves `[i \in {1} |-> 0]` as it is, which a packed sequence does not tell apart,
+    // so the run stops as unsure on both rather than answer for one
+    for spec in ["SeqFunctionModelKey", "RuntimeTupleModelKey"] {
+        let v = check(spec);
+        assert_eq!(v["result"], "error", "{spec}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{spec}: {v}");
+        assert_eq!(v["error"]["invariant"], "Inv", "{spec}: {v}");
+    }
+}
+
+/// IOUtils, CSV, Randomization, TLCExt, SVG, Statistics and CBOR at startup, in a directory of their
+/// own: every value the fixtures assume is TLC's, records print in TLC's field order (the
+/// order names first appear), and the files they leave are the bytes TLC writes, which a
+/// process run at startup already sees
+#[test]
+fn community_io_and_visualization_match_tlc() {
+    for spec in [
+        "CommunityIO",
+        "CommunityViz",
+        "CommunityCBOR",
+        "CommunityIOEdges",
+    ] {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        if spec == "CommunityIOEdges" {
+            std::fs::create_dir(dir.path().join("adir")).expect("make adir");
+            std::fs::write(dir.path().join("bad.txt"), b"a\xff").expect("write bad.txt");
+            std::fs::write(dir.path().join("over.txt"), b"ab\xffcd").expect("write over.txt");
+        }
+        for ext in ["tla", "cfg"] {
+            std::fs::copy(
+                repo().join(format!("cli/tests/specs/{spec}.{ext}")),
+                dir.path().join(format!("{spec}.{ext}")),
+            )
+            .expect("copy the fixture");
+        }
+        let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{spec}: {text}");
+        assert!(
+            text.contains("2 states generated, 1 distinct states found, 0 states left on queue."),
+            "{spec}: {text}"
+        );
+        let read = |f: &str| std::fs::read_to_string(dir.path().join(f)).expect("a written file");
+        if spec == "CommunityIO" {
+            assert_eq!(read("out.csv"), "1#\"x\"\nb#a\n{1, 2}#7\n");
+            assert_eq!(read("note.txt"), "hello\nmore");
+            assert!(
+                text.contains(
+                    "<<[b |-> \"\\\"x\\\"\", a |-> \"1\"], [b |-> \"a\", a |-> \"b\"], [b |-> \"7\", a |-> \"{1, 2}\"]>>"
+                ),
+                "{text}"
+            );
+        } else if spec == "CommunityIOEdges" {
+            // the row written after the process emptied the file, and the bytes Serialize
+            // left in place, are TLC's
+            assert_eq!(read("rows.csv"), "2\n");
+            assert_eq!(
+                std::fs::read(dir.path().join("bad.txt")).expect("bad.txt"),
+                b"xy"
+            );
+            assert_eq!(
+                std::fs::read(dir.path().join("over.txt")).expect("over.txt"),
+                b"XY\xffcd"
+            );
+        } else if spec == "CommunityCBOR" {
+            let bytes = std::fs::read(dir.path().join("out.cbor")).expect("out.cbor");
+            assert_eq!(
+                bytes,
+                [
+                    163, 97, 97, 131, 1, 98, 195, 169, 217, 1, 2, 130, 216, 39, 97, 109, 216, 39,
+                    97, 110, 97, 98, 217, 128, 232, 130, 130, 2, 245, 130, 5, 217, 1, 2, 128, 97,
+                    99, 57, 1, 43
+                ]
+            );
+        } else {
+            let svg = "<svg style='x' xmlns:xlink='http://www.w3.org/1999/xlink' xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 50'><g id='g'><circle fill='red' stroke-width='2' cx='10' cy='20' r='3'></circle><text x='5' y='6'>&lt;&lt;a&gt;&gt;</text></g></svg>";
+            assert_eq!(read("frame_007.svg"), svg);
+            assert!(text.contains(&format!("{svg:?}")), "{text}");
+        }
+    }
+
+    // TLC compares Any with nothing, itself included, which fails the ASSUME (exit 10)
+    let out = run(&["check", "specs/regress/AnyEq.tla", "--cpu"]);
+    assert_eq!(out.status.code(), Some(10), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains("Attempted to compare ANY with the value"),
+        "{}",
+        stdout(&out)
+    );
+
+    // SetToSeq of strings a state holds lists them in TLC's order, not by their text
+    let out = run(&[
+        "check",
+        "specs/regress/SetToSeqStrings.tla",
+        "--cpu",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(0), "{v}");
+    assert_eq!(counts(&v), (8, 13, 4), "{v}");
+
+    // a process run for each state is a side effect TLC repeats per state, which the
+    // generator refuses rather than run once
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::write(
+        dir.path().join("R.tla"),
+        "---- MODULE R ----\nEXTENDS Naturals, TLC, IOUtils\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == IOExec(<<\"echo\", ToString(x)>>).exitValue = 0\n====\n",
+    )
+    .expect("write R.tla");
+    std::fs::write(
+        dir.path().join("R.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    )
+    .expect("write R.cfg");
+    let out = warpspec(&["check", "R.tla", "--cpu"])
+        .current_dir(dir.path())
+        .output()
+        .expect("run warpspec");
+    assert_eq!(out.status.code(), Some(1), "{}", stdout(&out));
+    assert!(
+        stdout(&out).contains(
+            "IOUtils!IOExec is implemented by TLC in Java, and runs a process, which the generator does only in an ASSUME, on constant arguments"
+        ),
+        "{}",
+        stdout(&out)
+    );
+}
+
+/// Each fixture in `specs/review` exits as TLC 1.8.0 with CommunityModules does: 0 when its
+/// ASSUMEs or invariant hold, 10 when an ASSUME fails; `SetToSeqSparse`, which TLC passes, is
+/// refused (1) rather than listed in an order that is not TLC's
+#[test]
+fn review_fixtures_exit_as_tlc_does() {
+    for (spec, code) in [
+        // Any prints as "ANY"
+        ("AnyPrints", 10),
+        // CBOR nested 512 deep decodes, as in TLC
+        ("CborDeep", 0),
+        // a CBOR set compares its records by TLC's field order, which here meets an int
+        // against a string in one and two ints in the other
+        ("CborSetUnordered", 10),
+        ("CborSetOrdered", 0),
+        // with all observed counts 0 the p-value is NaN, which ChiSquare does not reject
+        ("ChiSquareZero", 10),
+        // records Java builds print in its order, records the spec writes in TLC's
+        ("ExecShapeBuilt", 0),
+        ("ExecShapeLiteral", 10),
+        ("CounterExampleLiteral", 10),
+        // SetToSeq compares ints with strings, which TLC refuses, and lists strings in the
+        // order TLC interns them
+        ("SetToSeqMixed", 10),
+        ("SetToSeqInterned", 0),
+        ("SetToSeqSparse", 1),
+        // two computed attribute names
+        ("SvgComputedNames", 0),
+        // malformed UTF-8 lengths and a read-only file, which the test makes
+        ("TextErrors", 0),
+        // Any, registers, CSVRead, ChiSquare's significance, functions where the Java takes
+        // a tuple or record, and CBOR's strings, keys and model values
+        ("JavaParity", 0),
+        // reads and writes in definitions nothing uses, which TLC computes at startup
+        ("StartupEffects", 0),
+        // CREATE_NEW on a link that leads nowhere, and a file this user may only write
+        ("TextLinks", 0),
+    ] {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        if spec == "StartupEffects" {
+            std::fs::write(dir.path().join("t.txt"), "old").expect("write t.txt");
+            std::fs::write(dir.path().join("r.csv"), "y\n").expect("write r.csv");
+            std::fs::write(dir.path().join("c.cbor"), [1]).expect("write c.cbor");
+        }
+        if spec == "TextLinks" {
+            std::os::unix::fs::symlink("target.txt", dir.path().join("dangling"))
+                .expect("link dangling");
+            let wo = dir.path().join("writeonly.txt");
+            std::fs::write(&wo, "old").expect("write writeonly.txt");
+            let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o200);
+            std::fs::set_permissions(&wo, perm).expect("make writeonly.txt write-only");
+        }
+        if spec == "TextErrors" {
+            for (f, b) in [
+                ("f1", &b"a\xe2A"[..]),
+                ("f2", b"a\xf0\x9f\x98Az"),
+                ("f3", b"a\xf0\x9f"),
+                ("f4", b"a\xf5A"),
+                ("f5", b"a\xc3A"),
+                ("f6", b"a\xed\xa0\x80z"),
+                ("f7", b"a\xe0\x80\x80z"),
+                ("f8", b"a\xf0\x9fA"),
+                ("f9", b"a\xe0\x80"),
+                ("f10", b"a\xf4\x90\x80\x80z"),
+                ("f11", b"a\xc0\x80"),
+                ("f12", b"a\xf0\x80"),
+                ("trunc", b"a\xe2\x82"),
+                ("mid", b"ab\xe2\x82cd"),
+            ] {
+                std::fs::write(dir.path().join(format!("{f}.txt")), b).expect("write a file");
+            }
+            let ro = dir.path().join("ro.txt");
+            std::fs::write(&ro, "old").expect("write ro.txt");
+            let mut perm = std::fs::metadata(&ro).expect("ro.txt").permissions();
+            perm.set_readonly(true);
+            std::fs::set_permissions(&ro, perm).expect("make ro.txt read-only");
+            // root writes a read-only file, so TLC too would write it there
+            if std::fs::OpenOptions::new().write(true).open(&ro).is_ok() {
+                continue;
+            }
+        }
+        for ext in ["tla", "cfg"] {
+            std::fs::copy(
+                repo().join(format!("cli/tests/specs/review/{spec}.{ext}")),
+                dir.path().join(format!("{spec}.{ext}")),
+            )
+            .expect("copy the fixture");
+        }
+        let out = warpspec(&["check", &format!("{spec}.tla"), "--cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(out.status.code(), Some(code), "{spec}: {}", stdout(&out));
+        if spec == "TextErrors" {
+            assert_eq!(
+                std::fs::read_to_string(dir.path().join("ro.txt")).expect("ro.txt"),
+                "old"
+            );
+        }
+        if spec == "TextLinks" {
+            assert!(!dir.path().join("target.txt").exists());
+            let wo = dir.path().join("writeonly.txt");
+            let mut perm = std::fs::metadata(&wo).expect("writeonly.txt").permissions();
+            std::os::unix::fs::PermissionsExt::set_mode(&mut perm, 0o600);
+            std::fs::set_permissions(&wo, perm).expect("make writeonly.txt readable");
+            assert_eq!(std::fs::read_to_string(&wo).expect("writeonly.txt"), "b");
+        }
+        if spec == "StartupEffects" {
+            assert!(dir.path().join("frame003.svg").exists());
+            assert!(!dir.path().join("e.txt").exists());
+        }
+    }
+}
+
+/// An ASSUME on which TLC 1.8.0 with CommunityModules stops with an evaluation error (exit
+/// 10), each checked against TLC: `Any` compared, a function where the Java takes a tuple
+/// or record, a set whose members TLC cannot compare, and arguments of a type the Java
+/// rejects
+#[test]
+fn review_rejections_exit_as_tlc_does() {
+    let dir = tempfile::tempdir().expect("a temporary directory");
+    std::fs::create_dir(dir.path().join("adir")).expect("make adir");
+    std::fs::write(
+        dir.path().join("Rj.cfg"),
+        "CONSTANT a_X = a_X\nINIT Init\nNEXT Next\n",
+    )
+    .expect("write Rj.cfg");
+    for assume in [
+        r##"Any \in {Any}"##,
+        r##"Any \in {1}"##,
+        r##"1 \in {Any}"##,
+        r##""a" \in {Any, "a"}"##,
+        r##"[Any -> {1}] = {}"##,
+        r##"Any = {}"##,
+        r##"{} = Any"##,
+        r##"a_X = Any"##,
+        r##"IOExec([i \in 1 .. 1 |-> "true"]).exitValue = 0"##,
+        r##"IOExec(1 :> "true").exitValue = 0"##,
+        r##"IOExec([[i \in 1 .. 1 |-> "true"] EXCEPT ![1] = "true"]).exitValue = 0"##,
+        r##"IOExecTemplate(<<"echo", "%s">>, [i \in 1 .. 1 |-> "a"]).exitValue = 0"##,
+        r##"SVGElemToString([k \in {"name", "attrs", "children", "innerText"} |-> IF k = "name" THEN "g" ELSE IF k = "attrs" THEN [a |-> "1"] ELSE IF k = "children" THEN <<>> ELSE ""]) # """##,
+        r##"RandomSubset(0, {1, "a"}) = {}"##,
+        r##"RandomSetOfSubsets(0, 0, {1, "a"}) = {}"##,
+        r##"SetToSeq(<<1>>) = <<1>>"##,
+        r##"CBORDeserialize(1) = 1"##,
+        r##"CBORDeserialize("adir") = 1"##,
+        r##"CBORSerialize(1, 2)"##,
+        r##"CSVRead(1, "#", "nope.csv") = <<>>"##,
+        r##"CSVWriteRecord([a |-> 1], "#", 1, "w.csv")"##,
+        r##"ChiSquare(1, 2, "0.5")"##,
+        r##"ChiSquare(<<1, 2>>, <<1, 2>>, 1)"##,
+        r##"ChiSquare(<<1, 2>>, <<1, 2>>, "inf") \/ TRUE"##,
+        r##"ChiSquare(<<1, 2>>, <<1, 2>>, "0x") \/ TRUE"##,
+        r##"FromCBOR(<<217, 1, 2>> \o ToCBOR(<<(<<"zz">> :> "x") @@ (<<"aa">> :> 1), (<<"zz">> :> 3) @@ (<<"aa">> :> 2)>>)) # {}"##,
+    ] {
+        std::fs::write(
+            dir.path().join("Rj.tla"),
+            format!(
+                "---- MODULE Rj ----\nEXTENDS Integers, Sequences, SequencesExt, TLC, IOUtils, CBOR, SVG, Statistics, Randomization, CSV\nCONSTANT a_X\nVARIABLE x\nASSUME {assume}\nInit == x = 0\nNext == UNCHANGED x\n====\n"
+            ),
+        )
+        .expect("write Rj.tla");
+        let out = warpspec(&["check", "Rj.tla", "--cpu"])
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec");
+        assert_eq!(out.status.code(), Some(10), "{assume}: {}", stdout(&out));
+    }
 }

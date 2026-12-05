@@ -42,8 +42,11 @@
 #define WS_CTL_SNAP 4
 #define WS_STOP_DONE 1ull
 #define WS_STOP_PAUSE 2ull
-// the level kernels' flags: a state with no successor is a deadlock
+// the level kernels' flags: a state with no successor is a deadlock; a new state's invariants
+// are left to ws_check, which the compact and spill searches run once the visited set has
+// dropped the states it holds
 #define WS_FLAG_DEADLOCK 1ull
+#define WS_FLAG_DEFER_INV 2ull
 
 // a relaxed atomic read of a word other threads change with atomicCAS while this runs: a
 // plain or volatile read of it would race under CUDA C++'s memory model. Before Volta, PTX has
@@ -61,12 +64,20 @@ WS_FN ws_u64 ws_load_relaxed(const ws_u64* p) {
 // the start slot of `fp` in a table of `cap` slots, cap <= 2^32, as the generated slot_of
 WS_FN ws_u64 ws_slot_of(ws_u64 fp, ws_u64 cap) { return ((fp >> 32) * cap) >> 32; }
 
-/// 0 = the key was present, 1 = this call added it, 2 = the probe window is full
-WS_FN ws_u32 ws_insert(ws_u64* table, ws_u64 cap, ws_u64 fp) {
+/// 0 = the key was present, 1 = this call added it, 2 = the probe window is full. With an
+/// `err_word`, a launch's shared error bits, it also gives 2 once another thread found the
+/// table full
+WS_FN ws_u32 ws_insert(ws_u64* table, ws_u64 cap, ws_u64 fp, const ws_u64* err_word) {
     ws_u64 i = ws_slot_of(fp, cap);
     // past every slot of a small table the window holds nothing more
     ws_u64 window = cap < WS_MAX_PROBE ? cap : WS_MAX_PROBE;
     for (ws_u64 probes = 0; probes < window; probes++) {
+        // near full every probe walks most of the window, so a thread polls the shared bits
+        // every 256 probes to stop with the rest; short probes never reach the load
+        if ((probes & 255u) == 255u && err_word != 0
+            && (ws_load_relaxed(err_word) & WS_ERR_TABLE_FULL) != 0) {
+            return 2;
+        }
         ws_u64 cur = ws_load_relaxed(table + i);
         if (cur == fp) {
             return 0;
@@ -113,14 +124,17 @@ WS_FN void ws_flush_inv(ws_u64* stats, ws_u32 inv) {
     }
 }
 
-/// The single emit site: insert the fingerprint, and on a new state check the invariants and
-/// append it to the next frontier
+/// The single emit site: insert the fingerprint, and on a new state check the invariants
+/// (unless WS_FLAG_DEFER_INV leaves them to ws_check) and append it to the next frontier
 struct DevSink {
     ws_u64* table;
     ws_u64 cap;
     ws_u64* next;
     ws_u64* next_len;
     ws_u64 next_cap;
+    // the launch's error bits, stats[3], where a full table is published at once
+    ws_u64* err_word;
+    bool check_inv;
     ws_u64 gen_all;
     ws_u64 gen_in;
     ws_u64 added;
@@ -143,25 +157,41 @@ struct DevSink {
         }
     }
 
+    // a thread takes a full table another found, so its later successors skip their probes
+    WS_FN void adopt_full() {
+        if ((err & WS_ERR_TABLE_FULL) == 0) {
+            err |= ws_load_relaxed(err_word) & WS_ERR_TABLE_FULL;
+        }
+    }
+
     WS_FN void emit(const State& s) {
         gen_in += 1;
+        // a full table stops the level, which runs again or ends the search, and near full
+        // each probe walks the whole window
+        if ((err & WS_ERR_TABLE_FULL) != 0) {
+            return;
+        }
         // the hook for GPU liveness: every edge of the state graph passes here, its source
         // being the state the thread expands, so a liveness pass would record the edge (the
         // two fingerprints, and the action for fairness) before the duplicate check below
         // drops it
-        ws_u32 r = ws_insert(table, cap, fingerprint(s));
+        ws_u32 r = ws_insert(table, cap, fingerprint(s), err_word);
         if (r == 2) {
             err |= WS_ERR_TABLE_FULL;
+            // published now rather than at the flush, so every other warp stops probing
+            atomicOr(err_word, WS_ERR_TABLE_FULL);
             return;
         }
         if (r == 0) {
             return;
         }
         added += 1;
-        ws_u32 c = invariants_hold(s);
-        if (c != 0) {
-            err |= WS_ERR_INVARIANT;
-            inv = inv == 0 ? c : ws_min(inv, c);
+        if (check_inv) {
+            ws_u32 c = invariants_hold(s);
+            if (c != 0) {
+                err |= WS_ERR_INVARIANT;
+                inv = inv == 0 ? c : ws_min(inv, c);
+            }
         }
         ws_u64 k = atomicAdd(next_len, 1ull);
         if (k < next_cap) {
@@ -172,13 +202,16 @@ struct DevSink {
     }
 };
 
-WS_FN DevSink ws_sink(ws_u64* table, ws_u64 cap, ws_u64* next, ws_u64* next_len, ws_u64 next_cap) {
+WS_FN DevSink ws_sink(ws_u64* table, ws_u64 cap, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
+                      ws_u64* stats, ws_u64 flags) {
     DevSink s;
     s.table = table;
     s.cap = cap;
     s.next = next;
     s.next_len = next_len;
     s.next_cap = next_cap;
+    s.err_word = stats + 3;
+    s.check_inv = (flags & WS_FLAG_DEFER_INV) == 0;
     s.gen_all = 0;
     s.gen_in = 0;
     s.added = 0;
@@ -212,7 +245,7 @@ WS_FN ws_u64 ws_level_n(ws_u64 n, const ws_u64* ctl) {
 /// member's; TLC keeps the first Init lists, which parallel threads would race for
 WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
                   ws_u64* table, ws_u64 cap, ws_u64* stats, const ws_u64* ctl, ws_u64 flags) {
-    DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
+    DevSink sink = ws_sink(table, cap, next, next_len, next_cap, stats, flags);
     ws_u64 n = ws_level_n(n_cur, ctl);
     // only thread 0 works, so only its warp, and only for a level that has states
     if (ws_warp_idle(n < 1 ? n : 1)) {
@@ -231,12 +264,13 @@ WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_le
 /// Inserts the initial states in `cur`, grid-stride, and appends the new ones to `next`
 WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
                   ws_u64* table, ws_u64 cap, ws_u64* stats, const ws_u64* ctl, ws_u64 flags) {
-    DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
+    DevSink sink = ws_sink(table, cap, next, next_len, next_cap, stats, flags);
     ws_u64 n = ws_level_n(n_cur, ctl);
     if (ws_warp_idle(n)) {
         return;
     }
     for (ws_u64 i = ws_tid(); i < n; i += ws_nthreads()) {
+        sink.adopt_full();
         State s = ws_load(cur + i * WS_W);
         sink.emit(s);
     }
@@ -249,13 +283,16 @@ WS_KERNEL ws_seed(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_le
 /// successor is a deadlock under WS_FLAG_DEADLOCK
 WS_KERNEL ws_expand(const ws_u64* cur, ws_u64 n_cur, ws_u64* next, ws_u64* next_len, ws_u64 next_cap,
                     ws_u64* table, ws_u64 cap, ws_u64* stats, const ws_u64* ctl, ws_u64 flags) {
-    DevSink sink = ws_sink(table, cap, next, next_len, next_cap);
+    DevSink sink = ws_sink(table, cap, next, next_len, next_cap, stats, flags);
     ws_u64 n = ws_level_n(n_cur, ctl);
     if (ws_warp_idle(n)) {
         return;
     }
     bool deadlock = (flags & WS_FLAG_DEADLOCK) != 0;
     for (ws_u64 i = ws_tid(); i < n; i += ws_nthreads()) {
+        // successors still run on a full table, so a deadlock is never masked, but emit
+        // probes no more
+        sink.adopt_full();
         State s = ws_load(cur + i * WS_W);
         if (successors(s, sink) == 0 && deadlock) {
             sink.err |= WS_ERR_DEADLOCK;
@@ -300,7 +337,7 @@ WS_KERNEL ws_rehash(const ws_u64* old, ws_u64 old_cap, ws_u64* table, ws_u64 cap
     for (ws_u64 i = ws_tid(); i < old_cap; i += ws_nthreads()) {
         ws_u64 fp = old[i];
         if (fp != 0) {
-            ws_u32 r = ws_insert(table, cap, fp);
+            ws_u32 r = ws_insert(table, cap, fp, 0);
             if (r == 1) {
                 moved += 1;
             } else if (r == 0) {
@@ -311,6 +348,27 @@ WS_KERNEL ws_rehash(const ws_u64* old, ws_u64 old_cap, ws_u64* table, ws_u64 cap
         }
     }
     ws_flush(stats, moved, dup, 0, err);
+}
+
+/// Checks the invariants of `n` new states, grid-stride, into stats' error bits and first
+/// failed invariant: the compact and spill searches' check, under WS_FLAG_DEFER_INV, once the
+/// visited set has dropped the states it holds. Under a SYMMETRY a state whose orbit was
+/// visited may break an invariant the visited member holds, and TLC never checks it
+WS_KERNEL ws_check(const ws_u64* states, ws_u64 n, ws_u64* stats) {
+    if (ws_warp_idle(n)) {
+        return;
+    }
+    ws_u64 err = 0;
+    ws_u32 inv = 0;
+    for (ws_u64 i = ws_tid(); i < n; i += ws_nthreads()) {
+        ws_u32 c = invariants_hold(ws_load(states + i * WS_W));
+        if (c != 0) {
+            err = WS_ERR_INVARIANT;
+            inv = inv == 0 ? c : ws_min(inv, c);
+        }
+    }
+    ws_flush(stats, 0, 0, 0, err);
+    ws_flush_inv(stats, inv);
 }
 
 /// Each state's fingerprint, for a host that keeps the visited set itself (--spill)
@@ -524,14 +582,18 @@ WS_KERNEL ws_vinsert(const ws_u64* cur, ws_u64 n, ws_u64* v, ws_u64 nb, ws_u64* 
 //   template <typename F> ws_u32 traced_successors(const State& s, F& f);
 //
 // which calls f.emit(k, t) for each successor t slot k builds that the CONSTRAINT keeps, in
-// the order `successors` emits them, f.overflow(k) for each build of slot k that left the
-// encoding, and f.pruned(k, code, from) for each build of a pruned successor that fails a
+// the order `successors` emits them, f.overflow(k, site) for each build of slot k that left
+// the encoding with the overflow site its failed check left, and f.pruned(k, code, from) for each build of a pruned successor that fails a
 // check with `code`, the slot's cursor at `from`. A run of states expands in two launches:
 // ws_tr_count counts each state's successors, the host turns the counts into offsets, and
 // ws_tr_emit writes them there, so they come back grouped by parent in the run's order and
 // in Next's order within a parent, whatever order threads run in
 
 #define WS_TR_NO_SLOT 0xffffffffu
+
+/// Where ws_tr_count's counts stop: the host refuses a state that reaches it rather than lay
+/// out a wrapped count that ws_tr_emit would write past
+#define WS_TR_SATURATED 0xffffffffu
 
 /// Whether a pruned successor's failed check is a sequence cut short, which the trace reads
 /// as a successor that overflowed
@@ -544,25 +606,32 @@ WS_FN bool ws_tr_pruned_inv(ws_u32 code) { return !ws_tr_truncated(code) && (cod
 struct WsTrCount {
     ws_u32 kids;
     ws_u32 over;
-    // the first pruned sequence cut short, which names the overflow only where no build
-    // overflows, as the CPU runner names it
+    // the overflow site the build at `over` left
+    ws_u64 site;
+    // the first pruned sequence cut short; of it and `over`, only the build the walk meets
+    // first is set, as the CPU runner names it
     ws_u32 trunc;
     ws_u32 pruned_n;
 
-    WS_FN void emit(ws_u32 k, const State& t) { kids += 1; }
+    WS_FN void emit(ws_u32 k, const State& t) {
+        if (kids != WS_TR_SATURATED) {
+            kids += 1;
+        }
+    }
 
-    WS_FN void overflow(ws_u32 k) {
-        if (over == WS_TR_NO_SLOT) {
+    WS_FN void overflow(ws_u32 k, ws_u64 at) {
+        if (over == WS_TR_NO_SLOT && trunc == WS_TR_NO_SLOT) {
             over = k;
+            site = at;
         }
     }
 
     template <unsigned long long N> WS_FN void pruned(ws_u32 k, ws_u32 code, const ws_array<ws_u64, N>& from) {
         if (ws_tr_truncated(code)) {
-            if (trunc == WS_TR_NO_SLOT) {
+            if (over == WS_TR_NO_SLOT && trunc == WS_TR_NO_SLOT) {
                 trunc = k;
             }
-        } else if (ws_tr_pruned_inv(code)) {
+        } else if (ws_tr_pruned_inv(code) && pruned_n != WS_TR_SATURATED) {
             pruned_n += 1;
         }
     }
@@ -589,7 +658,7 @@ struct WsTrEmit {
         at += 1;
     }
 
-    WS_FN void overflow(ws_u32 k) {}
+    WS_FN void overflow(ws_u32 k, ws_u64 site) {}
 
     // the cursor's N words per record: FAM for a model with families, else 1
     template <unsigned long long N> WS_FN void pruned(ws_u32 k, ws_u32 c, const ws_array<ws_u64, N>& from) {
@@ -615,20 +684,26 @@ WS_KERNEL ws_tr_eval(const ws_u64* cur, ws_u64 n, ws_u64* fp, ws_u32* code) {
 }
 
 /// Per state of `cur`: its kept successors, what `successors` returns, the slot of its first
-/// build that overflows (WS_TR_NO_SLOT for none) and its failed pruned successors
+/// build that overflows (WS_TR_NO_SLOT for none) and its overflow site, as the CPU runner's
+/// `overflow_action` names them, a sequence a pruned successor cuts short included, and its
+/// failed pruned successors
 WS_KERNEL ws_tr_count(const ws_u64* cur, ws_u64 n, ws_u32* kids, ws_u32* generated, ws_u32* over,
-                      ws_u32* npruned) {
+                      ws_u64* over_site, ws_u32* npruned) {
     ws_u64 tid = ws_tid();
     if (tid < n) {
         State s = ws_load(cur + tid * WS_W);
         WsTrCount c;
         c.kids = 0;
         c.over = WS_TR_NO_SLOT;
+        c.site = 0xffffffffffffffffull;
         c.trunc = WS_TR_NO_SLOT;
         c.pruned_n = 0;
         generated[tid] = traced_successors(s, c);
         kids[tid] = c.kids;
         over[tid] = c.over != WS_TR_NO_SLOT ? c.over : c.trunc;
+        // host/src/generated.rs's TRUNCATED_SITE for a cut, and its NO_SITE for no overflow
+        over_site[tid] = c.over != WS_TR_NO_SLOT ? c.site
+            : (c.trunc != WS_TR_NO_SLOT ? 0xfffffffffffffffeull : 0xffffffffffffffffull);
         npruned[tid] = c.pruned_n;
     }
 }

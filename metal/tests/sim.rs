@@ -81,8 +81,8 @@ fn a_safe_model_walks_every_behavior() {
     let out = sim.run(&o).expect("the walks run");
     assert_eq!(out.failed, None);
     assert_eq!(out.totals.completed, 500);
-    assert_eq!(out.totals.generated + model.meta.init_generated, 156050);
-    assert_eq!((out.totals.steps, out.totals.max_depth), (25097, 100));
+    assert_eq!(out.totals.generated + model.meta.init_generated, 146148);
+    assert_eq!((out.totals.steps, out.totals.max_depth), (23548, 100));
     let small = sim.run(&Options { chunk: 33, ..o }).expect("the walks run");
     assert_eq!(small.totals, out.totals);
 }
@@ -120,7 +120,7 @@ fn deadlocks_and_overflows_stop_the_walk() {
     let mut tracer = Tracer::new(&model).unwrap();
     let path = warpspec_trace::label(&mut tracer, states, Target::Overflow).unwrap();
     assert_eq!(path.states.last(), Some(&vec![2]));
-    assert_eq!(path.end, End::Overflow(1));
+    assert_eq!(path.end, End::Overflow(1, Some(0)));
     // x = 0 has no successor that overflows
     assert!(label(&mut tracer, vec![vec![0]], Target::Overflow).is_err());
 }
@@ -170,8 +170,8 @@ fn a_replay_spans_dispatches_as_the_run_walks() {
         }
     }
     // the totals the run counts over the same behaviors
-    assert_eq!((steps, max_depth), (25097, 100));
-    assert_eq!(generated + model.meta.init_generated, 156050);
+    assert_eq!((steps, max_depth), (23548, 100));
+    assert_eq!(generated + model.meta.init_generated, 146148);
     let mut tracer = Tracer::new(&model).unwrap();
     // a walk that ran to its depth ends at its last state, as a deadlocked one does
     let path = warpspec_trace::label(&mut tracer, deepest.unwrap(), Target::Deadlock)

@@ -24,7 +24,8 @@ use serde_json::{Value, json};
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::generated::{
-    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_pruned_inv, summary,
+    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error, init_pruned_inv,
+    summary,
 };
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 
@@ -47,7 +48,8 @@ pub struct DiagArgs {
     #[arg(long, value_name = "PATH")]
     pub dump_states: Option<PathBuf>,
     /// Count the states each action generates and how many of them are new, as TLC's
-    /// `-coverage` does; an action the generator finds can never be taken has no row
+    /// `-coverage` does; an action the generator finds can never be taken has no row here,
+    /// which the CLI adds from the generator's list of Next's actions
     #[arg(long)]
     pub coverage: bool,
 }
@@ -454,13 +456,12 @@ fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
 
 /// The liveness pass when the model needs one, then the search; the runner's JSON object,
 /// with `coverage` and `dump_dot` added
-pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<Value> {
-    // this search neither stops at INIT_ERROR nor keeps the liveness pass off the graph of
-    // views, so a VIEW model, generated or a library's, stays on the plain search
-    if P::meta().view {
-        return Err(eyre!(
-            "--dump-dot and --coverage under the cfg's VIEW are not supported: their search does not stop at an error evaluating the view on an initial state"
-        ));
+/// `live` gives the liveness pass's budget, read only when the run has a liveness pass, so a
+/// bad budget stops only a run that uses it
+pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn Fn() -> Result<crate::liveness::LiveSpill>) -> Result<Value> {
+    // the liveness pass below is the plain search's, with its refusals
+    if P::meta().live.on && !args.skip_liveness {
+        crate::generated::view_liveness_ok::<P>()?;
     }
     if !P::meta().labels_each_copy {
         return Err(eyre!(
@@ -473,18 +474,24 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs) -> Result<V
     let mut bound = Bound::default();
     let live = if P::meta().live.on && !args.skip_liveness {
         let mut tot = Totals::default();
+        let spill = live()?;
         let res = crate::liveness::run_counted::<P>(
             args.inline,
             threads,
             !args.trace.no_trace,
             args.deadlock::<P>(),
+            &spill,
+            args.symmetry_liveness,
             &mut tot,
         );
         // a step that fails a [][A]_v conjunct stops the pass as a violation, and one that
         // fails to evaluate it as an error; either way the dump stops at the first such step
         // in the last level, as TLC checks each step as it generates it
         let action = match &res {
-            Ok(out) => out["status"] == "property_violated" && out["kind"] == "action",
+            Ok(out) => {
+                (out["status"] == "property_violated" || out["status"] == "property_error")
+                    && out["kind"] == "action"
+            }
             Err(_) => true,
         };
         bound = Bound {
@@ -579,6 +586,10 @@ fn search<P: Spec>(
     }
 
     if let Err(e) = check::<P>(err, inv) {
+        return Ok(Ended::Spec(e));
+    }
+    // where the plain search stops on an error evaluating an initial state's VIEW
+    if let Err(e) = init_error::<P>() {
         return Ok(Ended::Spec(e));
     }
 
@@ -706,6 +717,7 @@ mod tests {
             skip_liveness: false,
             no_deadlock: false,
             liveness_engine: Default::default(),
+            symmetry_liveness: Default::default(),
             live_caps: Default::default(),
             trace: TraceArgs {
                 trace: false,
@@ -721,6 +733,7 @@ mod tests {
             compact: None,
             spill: &spill,
             auto: &auto,
+            live_dir: None,
             ck: &ck,
             diag,
         };

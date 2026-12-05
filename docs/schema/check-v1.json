@@ -2,13 +2,13 @@
   "$schema": "https://json-schema.org/draft/2020-12/schema",
   "$id": "https://github.com/praveenperera/warpspec/blob/master/docs/schema/check-v1.json",
   "title": "warpspec check --json, schema version 1",
-  "description": "The one JSON object `warpspec check --json` prints on stdout. Every key below `required` is always present, null when it does not apply; `alias`, `violations`, `coverage`, `coverage_constraint_pruned` and `dump_dot` appear only when the cfg or flags ask for them. A field added without bumping `schema_version` is a compatible change, so objects may carry keys this schema does not list and readers should ignore them; a field removed, renamed or retyped bumps it.",
+  "description": "The one JSON object `warpspec check --json` prints on stdout. Every key below `required` is always present, null when it does not apply; `alias`, `violations`, `coverage`, `coverage_constraint_pruned` and `dump_dot` appear only when the cfg or flags ask for them, and `symmetry_liveness` only when the liveness pass checks temporal PROPERTIES under the cfg's SYMMETRY. A field added without bumping `schema_version` is a compatible change, so objects may carry keys this schema does not list and readers should ignore them; a field removed, renamed or retyped bumps it.",
   "type": "object",
   "required": [
     "tool", "schema_version", "version", "result", "exit_code", "mode", "spec", "cfg",
     "backend", "cpu_backend", "threads", "device", "stats", "simulation", "violation",
     "trace", "lasso_trace", "error", "notes", "prints", "gpu_ineligible", "model", "cache",
-    "timings", "checkpoint", "runner_log", "runner"
+    "timings", "checkpoint", "runner_log", "runner", "auto_widen"
   ],
   "properties": {
     "tool": { "const": "warpspec" },
@@ -23,7 +23,7 @@
     },
     "exit_code": {
       "type": "integer",
-      "enum": [0, 1, 3, 10, 11, 12, 13, 75, 76, 150, 151, 255],
+      "enum": [0, 1, 3, 10, 11, 12, 13, 14, 75, 76, 150, 151, 255],
       "description": "The process's exit code, TLC's where TLC defines one"
     },
     "mode": { "enum": ["exhaustive", "dfid", "simulate"] },
@@ -113,6 +113,40 @@
         "warnings": { "type": "array", "items": { "type": "string" } }
       }
     },
+    "symmetry_liveness": {
+      "type": "object",
+      "description": "How the liveness pass decides the temporal PROPERTIES of a cfg with a SYMMETRY; present only for such a check",
+      "required": ["mode", "requested", "sound", "tableau_properties", "reason", "alternatives"],
+      "properties": {
+        "mode": {
+          "enum": ["unreduced", "orbits"],
+          "description": "unreduced: over every state, after a search by orbits that gives the counts and safety verdicts, so the verdict and counterexample are the spec's without SYMMETRY; orbits: over the symmetry-reduced graph, as TLC checks them (--unsafe-symmetry-liveness), which can miss a violation or report a behavior the spec does not have"
+        },
+        "requested": {
+          "enum": ["unreduced", "orbits"],
+          "description": "The mode the command line asked for; orbits runs as unreduced when a PROPERTY needs a tableau"
+        },
+        "sound": { "type": "boolean", "description": "Whether the verdict is the spec's without SYMMETRY (mode unreduced)" },
+        "tableau_properties": {
+          "type": "array",
+          "items": { "type": "string" },
+          "description": "The PROPERTIES that need a tableau, which TLC checks over the concrete states of each orbit in its own search order, so they keep the check over every state"
+        },
+        "reason": { "type": "string", "description": "Why the pass runs in this mode, the note printed on stderr" },
+        "alternatives": {
+          "type": "array",
+          "description": "The flags that change how these PROPERTIES are checked",
+          "items": {
+            "type": "object",
+            "required": ["flag", "effect"],
+            "properties": {
+              "flag": { "type": "string" },
+              "effect": { "type": "string" }
+            }
+          }
+        }
+      }
+    },
     "postcondition": {
       "type": "object",
       "description": "The cfg's POSTCONDITIONs, evaluated once the check is done; present only when the cfg names one",
@@ -159,7 +193,8 @@
         "properties": {
           "action": { "type": "string" },
           "distinct": { "$ref": "#/$defs/count" },
-          "generated": { "$ref": "#/$defs/count" }
+          "generated": { "$ref": "#/$defs/count" },
+          "location": { "type": "string", "description": "Where the spec defines the action, as TLC prints it, such as `line 5, col 1 to line 5, col 2 of module M`; absent when the spec does not define it under that name" }
         }
       }
     },
@@ -172,6 +207,34 @@
         "nodes": { "$ref": "#/$defs/count" },
         "edges": { "$ref": "#/$defs/count" }
       }
+    },
+    "auto_widen": {
+      "description": "What adaptive re-layout did: null when the check never widened its layout and had no reason to report for not widening",
+      "oneOf": [
+        { "type": "null" },
+        {
+          "type": "object",
+          "required": ["steps", "room", "refused"],
+          "properties": {
+            "steps": {
+              "type": "array",
+              "description": "Each rerun with a wider layout, in order",
+              "items": {
+                "type": "object",
+                "required": ["cause", "action", "from", "to"],
+                "properties": {
+                  "cause": { "$ref": "#/$defs/widen_cause" },
+                  "action": { "type": ["string", "null"], "description": "The action whose successor overflowed, when the trace names it" },
+                  "from": { "$ref": "#/$defs/room" },
+                  "to": { "$ref": "#/$defs/room" }
+                }
+              }
+            },
+            "room": { "$ref": "#/$defs/room", "description": "The layout flags the last run had" },
+            "refused": { "type": ["string", "null"], "description": "Why the last overflow was not widened, when the check still stopped on one" }
+          }
+        }
+      ]
     }
   },
   "$defs": {
@@ -311,26 +374,53 @@
       }
     },
     "eval_error": {
-      "description": "An error evaluating an ASSUME, an invariant, a successor or the VIEW",
+      "description": "An error evaluating an ASSUME, the initial states, an invariant, a successor, a `[][A]_v` property or the VIEW",
       "type": "object",
       "required": ["kind", "invariant", "message", "hint"],
       "properties": {
         "kind": {
           "enum": [
             "assumption", "evaluation", "encoding_overflow", "view_evaluation",
-            "int_overflow", "int_error", "number_too_big"
+            "int_overflow", "int_error", "number_too_big",
+            "assert", "next_evaluation", "init_evaluation",
+            "action_property_assert", "action_property_evaluation"
           ]
         },
         "invariant": { "type": ["string", "null"] },
-        "action": { "type": ["string", "null"], "description": "The action whose successor overflowed, when known" },
+        "action": { "type": ["string", "null"], "description": "encoding_overflow, int_overflow and int_error at next, assert and next_evaluation: the action whose successor failed, when known" },
+        "property": { "type": "string", "description": "action_property_assert and action_property_evaluation: the PROPERTY whose `[][A]_v` conjunct failed" },
         "computing": { "type": "string", "description": "int_overflow only: the operation TLC names, such as `2147483647+1`" },
         "numeral": { "type": "string", "description": "number_too_big only: the numeral outside TLC's integers" },
         "site": {
           "enum": ["init", "next", "invariant", "spec", "cfg"],
           "description": "int_overflow and int_error: where it was raised (init, next, invariant); number_too_big: the file the numeral is in (spec, cfg)"
         },
+        "cause": {
+          "description": "An encoding_overflow's cause, as auto_widen names it, or null when it named none",
+          "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/widen_cause" }]
+        },
         "message": { "type": "string" },
         "hint": { "type": ["string", "null"] }
+      }
+    },
+    "widen_cause": {
+      "description": "Why a successor left the state encoding: int, seq_len, limit, cut and value name the overflow site the generator lists, with the variable or operator (`at`) and what the encoding holds there (`detail`); evaluation_error is an error TLC raises too; fork is an action that forked one successor into more copies than a check counts; unknown is an overflow the run did not name; same_level is an overflow beside the invariant its level failed",
+      "type": "object",
+      "required": ["kind"],
+      "properties": {
+        "kind": { "enum": ["int", "seq_len", "limit", "cut", "value", "evaluation_error", "fork", "unknown", "same_level"] },
+        "at": { "type": "string" },
+        "detail": { "type": "string" }
+      }
+    },
+    "room": {
+      "description": "The layout flags a run had",
+      "type": "object",
+      "required": ["int_bits", "seq_words", "seq_cap_room"],
+      "properties": {
+        "int_bits": { "type": "integer", "minimum": 1, "maximum": 32 },
+        "seq_words": { "type": ["integer", "null"], "minimum": 1, "maximum": 16, "description": "null: the generator's own choice of one or two words" },
+        "seq_cap_room": { "type": "boolean", "description": "Whether a sequence a CONSTRAINT caps held one element past its cap (--seq-cap-room)" }
       }
     },
     "stop": {
@@ -417,7 +507,7 @@
       "type": "object",
       "required": ["kind", "name", "states", "depth", "trace", "trace_error"],
       "properties": {
-        "kind": { "enum": ["invariant", "evaluation", "encoding_overflow", "deadlock"] },
+        "kind": { "enum": ["invariant", "evaluation", "encoding_overflow", "assert", "next_evaluation", "init_evaluation", "deadlock"] },
         "name": { "type": ["string", "null"] },
         "states": { "$ref": "#/$defs/count", "description": "States that failed this way" },
         "depth": { "$ref": "#/$defs/count", "description": "States in the shortest trace to one" },
