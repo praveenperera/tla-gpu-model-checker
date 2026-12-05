@@ -12,8 +12,10 @@
 - Metal checks models with 128-bit integers, and keeps compiled kernels in the cache. On an M4 Pro with the OS shader cache cold, a later check of the 75,000-line `WideSeq` model compiles in 3.5 s instead of 134 s.
 - Models whose values no packed layout fits (sets of sets under `SYMMETRY`, sequences of unbounded sequences), which the generator used to refuse, check on the CPU with the Cranelift JIT and no Rust toolchain.
 - CPU checks cache the code Cranelift compiled in the cache's `code/` directory (512 MiB, `WARPSPEC_CODE_CACHE_MAX`) and run in-process, so a repeat check starts faster.
+- Large CPU models generate and warm-check faster: `model.lir` now holds pre-optimized IR for liveness and `CONSTRAINT`-pruned models, initial-state and `[][A]_v` `PROPERTIES` (without fairness, `SYMMETRY`, or `VIEW`) check on the plain BFS, `successors_inline` is emitted only with `--inline`, and independent `SYMMETRY` permutation groups canonicalize factor by factor (`|A|! + |B|!` instead of `|A|! * |B|!`).
 - The CPU liveness pass spills to disk past its memory budget instead of stopping, and runs its checks on up to `--threads` workers. `--spill DIR` no longer needs `--compact` for it.
 - Removed the C99 CPU backend (`--cpu-backend c`, `WARPSPEC_CPU_BACKEND=c`, `tla-gpu-gen --emit-c`). Use `jit` or `rustc`; a checkpoint saved under `c` resumes under either.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 11. Versions 1 to 10 still load, but `--dump-dot` and `--coverage` need version 3 or later, and liveness `PROPERTIES` under a `VIEW` need version 11 or later (which lists tableau atoms and provides `live_tableau`) and are refused on pre-11 libraries.
 
 ### CLI and tools
 
@@ -41,6 +43,7 @@
 - A false `Assert` in an action exits 14, as in TLC, and `--coverage` lists each action where the spec defines it.
 - A malformed cfg gets TLC's own `-tool` message code, and `warpspec tlc -continue` exits 0 after invariant violations, as TLC does.
 - The startup checks follow TLC's order and exit codes: cfg overrides of operator symbols, standard operators and module-scoped `<-[M]` names, INVARIANT and PROPERTY levels (76), tautologies (77), and membership errors TLC raises.
+- Liveness `PROPERTIES` are checked under a cfg's `VIEW`, as TLC checks them, `[A]_v` and `<<A>>_v` inside an action (MCRealTimeHourClock's `RTnow`) work, and specs with huge Init or constant sets (`CoffeeCan3000Beans`, `MCQuicksort`) or recursion over a state's data (`MCNano`) generate instead of running out of memory.
 
 ### Fixes
 
@@ -56,6 +59,11 @@
 - Membership in `Seq(S)`, `S \X T`, `[D -> S]`, `[f : S]` and `SUBSET S` takes a value as TLC does: a sequence's elements are tested only up to its length and its first element outside, and a function that is no sequence, a record tested against a product, or a domain TLC cannot compare with `D` raises TLC's error.
 - A standard operator that a loaded module computes in Java, even one loaded only by a named `INSTANCE`, is the Java method wherever the cfg names it (`INVARIANT`, `CONSTRAINT`, `x <- Nat`), as in TLC (exit 151), though the spec defines or declares the same name.
 - An unscoped cfg override reaches a named instance's references to the declaration it overrides, as in TLC, and a PROPERTY conjunct that is FALSE, or a `CONSTANT <-` that fails to compute, is refused at startup (exit 151). `ENABLED`, `TLCGet` and infix `\/` chains no longer make a PROPERTY a false tautology.
+- Multi-bound action `\E` varies its first bound fastest, and an action's `\A` over a set known only while checking walks its members in TLC's order (first, then the rest last first) when its body forks, raises, or runs effects (`TLCSet`, `Print`/`PrintT`), so the first trace, register values, and the state a `VIEW` keeps match TLC's. That holds for a set of interned values too, which used to stop generation.
+- An action's `\E` over `SUBSET S` tries the subsets in TLC's order, smallest first, and a set of strings is taken in TLC's order, by when TLC interned each string, not alphabetically. Under a `VIEW` the wrong order could keep a different state for a view and pass a property TLC finds violated.
+- Under a `VIEW`, a liveness check stops with an error when any fair accepting component, not only the one it reports, has a step whose concrete replay TLC can fail on, or when multiple incomparable fair accepting components make TLC's counterexample depend on its fingerprint order.
+- `Init`, and an action's `x' \in S` over a set of records, functions, tuples or subsets, take strings in TLC's order too. `Init == x \in {"zz", "aa"}` under a `VIEW` every state shares kept `"aa"` and could pass a property TLC finds violated on `"zz"`; without a `VIEW` the first trace could differ from TLC's.
+- Under a `VIEW`, a liveness check also stops with an error when some shortest stem into the reported component, which TLC may replay in place of the reported one depending on its fingerprint order, reaches a concrete state with no step to the stem's next view, where TLC fails with "Failed to recover the next state from its fingerprint".
 
 ## [0.2.1] - 2026-12-03
 
