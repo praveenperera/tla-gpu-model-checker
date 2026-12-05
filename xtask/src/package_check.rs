@@ -9,16 +9,17 @@
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io::Write;
 use std::path::{Component, Path, PathBuf};
 
 use color_eyre::eyre::{Context, Result, bail, eyre};
-use regex::Regex;
+use flate2::Compression;
+use flate2::write::GzEncoder;
 use serde::Deserialize;
 
 use crate::util;
 
-/// crates.io refuses a `.crate` file larger than this. The check sums the listed files
-/// uncompressed, which bounds the compressed upload from above
+/// crates.io refuses a `.crate` file, the gzipped tarball, larger than this
 pub const CRATES_IO_LIMIT: u64 = 10 << 20;
 
 /// Out-of-crate includes left for the final rename and fold, as (crate, source file
@@ -80,9 +81,9 @@ pub enum Blocker {
         /// The dependency's package name
         dependency: String,
     },
-    /// The listed files add up past crates.io's limit
+    /// The gzipped tarball of the listed files passes crates.io's limit
     TooLarge {
-        /// Their total size in bytes
+        /// Its size in bytes
         bytes: u64,
     },
 }
@@ -123,7 +124,7 @@ impl fmt::Display for Blocker {
             }
             Self::TooLarge { bytes } => write!(
                 f,
-                "{bytes} bytes of files, over crates.io's {CRATES_IO_LIMIT}"
+                "the files pack to {bytes} bytes, over crates.io's {CRATES_IO_LIMIT}"
             ),
         }
     }
@@ -134,7 +135,7 @@ impl fmt::Display for Blocker {
 pub struct CrateReport {
     /// The package name
     pub name: String,
-    /// The packaged files' total size in bytes
+    /// The size in bytes of the gzipped tarball of the packaged files
     pub bytes: u64,
     /// How many files the tarball holds
     pub files: usize,
@@ -156,11 +157,32 @@ struct Package {
     dependencies: Vec<Dependency>,
 }
 
-#[derive(Deserialize)]
+#[derive(Debug, Deserialize)]
 struct Dependency {
     name: String,
     req: String,
     path: Option<PathBuf>,
+    /// `None` for a normal dependency
+    kind: Option<DependencyKind>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum DependencyKind {
+    Dev,
+    Build,
+}
+
+/// The path dependencies `cargo package` refuses for having no version. It drops a
+/// path-only dev dependency from the published manifest instead
+fn unversioned(dependencies: &[Dependency]) -> Vec<Blocker> {
+    dependencies
+        .iter()
+        .filter(|d| d.path.is_some() && d.req == "*" && d.kind != Some(DependencyKind::Dev))
+        .map(|d| Blocker::Unversioned {
+            dependency: d.name.clone(),
+        })
+        .collect()
 }
 
 /// Checks every workspace member, prints a line per crate and per blocker, and returns
@@ -172,7 +194,7 @@ pub fn run(root: &Path, verbose: bool) -> Result<bool> {
     let mut seen = BTreeSet::new();
     for report in &reports {
         println!(
-            "{}: {} files, {} KiB",
+            "{}: {} files, {} KiB packed",
             report.name,
             report.files,
             report.bytes.div_ceil(1024)
@@ -258,23 +280,9 @@ fn check_crate(root: &Path, package: &Package) -> Result<CrateReport> {
         .ok_or_else(|| eyre!("{} has no directory", package.manifest_path.display()))?;
     let listed = list_files(root, &package.name)?;
 
-    let mut blockers: Vec<Blocker> = package
-        .dependencies
-        .iter()
-        .filter(|d| d.path.is_some() && d.req == "*")
-        .map(|d| Blocker::Unversioned {
-            dependency: d.name.clone(),
-        })
-        .collect();
+    let mut blockers = unversioned(&package.dependencies);
 
-    let mut bytes = 0;
-    for file in &listed {
-        // cargo writes Cargo.toml.orig, Cargo.lock and .cargo_vcs_info.json into the
-        // tarball itself; only files on disk are counted
-        if let Ok(meta) = std::fs::metadata(dir.join(file)) {
-            bytes += meta.len();
-        }
-    }
+    let bytes = packed_size(dir, &root.join("Cargo.lock"), &listed)?;
     if bytes > CRATES_IO_LIMIT {
         blockers.push(Blocker::TooLarge { bytes });
     }
@@ -294,6 +302,48 @@ fn check_crate(root: &Path, package: &Package) -> Result<CrateReport> {
         files: listed.len(),
         blockers,
     })
+}
+
+/// The size of the gzipped tarball of `listed`, the files under `dir`. Cargo generates
+/// three of them: Cargo.toml.orig is the manifest, the normalized Cargo.toml is counted as
+/// the manifest again, Cargo.lock as `lock` (the workspace's, a superset of the crate's)
+/// and .cargo_vcs_info.json is left out. This is a few KiB from what `cargo package`
+/// writes, which needs a crate's dependencies published first
+fn packed_size(dir: &Path, lock: &Path, listed: &BTreeSet<PathBuf>) -> Result<u64> {
+    let mut archive = tar::Builder::new(GzEncoder::new(
+        CountingSink::default(),
+        Compression::default(),
+    ));
+    for file in listed {
+        let source = match file.to_str() {
+            Some("Cargo.toml.orig") => dir.join("Cargo.toml"),
+            Some("Cargo.lock") if !dir.join("Cargo.lock").is_file() => lock.to_path_buf(),
+            _ => dir.join(file),
+        };
+        if !source.is_file() {
+            continue;
+        }
+        archive
+            .append_path_with_name(&source, file)
+            .wrap_err_with(|| format!("archiving {}", source.display()))?;
+    }
+    let sink = archive.into_inner()?.finish()?;
+    Ok(sink.0)
+}
+
+/// A writer that keeps only the number of bytes written to it
+#[derive(Default)]
+struct CountingSink(u64);
+
+impl Write for CountingSink {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.0 += buf.len() as u64;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 fn is_rust(file: &Path) -> bool {
@@ -322,59 +372,315 @@ fn list_files(root: &Path, name: &str) -> Result<BTreeSet<PathBuf>> {
 
 /// The includes in `text`, the source of the packaged file `file`, that point outside the
 /// crate or at a file `listed` leaves out. Covers `#[path]`, `include!`, `include_str!`
-/// and `include_bytes!` with a literal path, and `CARGO_MANIFEST_DIR` joined with `..`
+/// and `include_bytes!` with a literal path (plain or raw string), and a string starting
+/// with `..` in the statement that names `CARGO_MANIFEST_DIR`. An item under
+/// `#[cfg(test)]` is test code up to the end of that item
 pub fn include_blockers(file: &Path, text: &str, listed: &BTreeSet<PathBuf>) -> Vec<Blocker> {
-    let literal = Regex::new(r#"(?:#\[path\s*=\s*|\binclude(?:_str|_bytes)?!\s*\(\s*)"([^"]+)""#)
-        .expect("valid regex");
-    let manifest_up = Regex::new(r#"CARGO_MANIFEST_DIR.*?"(/?\.\./[^"]*)""#).expect("valid regex");
     let base = file.parent().unwrap_or(Path::new(""));
     let test_file = is_test_file(file);
-    // this repository keeps a file's inline test module last, so every line after its
-    // `#[cfg(test)]` is test code
-    let lines: Vec<&str> = text.lines().collect();
-    let tests_from = lines
-        .windows(2)
-        .position(|w| w[0].starts_with("#[cfg(test)]") && w[1].trim_end().ends_with('{'))
-        .unwrap_or(lines.len());
-
+    let tokens = tokenize(text);
+    let mut scope = TestScope::default();
+    let mut manifest_dir = false;
     let mut out = Vec::new();
-    for (index, line) in lines.iter().enumerate() {
-        let line_no = index + 1;
-        let in_test = test_file || index >= tests_from;
-        let outside = |target: String| {
-            if in_test {
-                Blocker::TestOnly {
-                    file: file.to_path_buf(),
-                    line: line_no,
-                    target,
-                }
-            } else {
-                Blocker::OutsideCrate {
-                    file: file.to_path_buf(),
-                    line: line_no,
-                    target,
-                }
+
+    for (index, token) in tokens.iter().enumerate() {
+        let in_test = test_file || scope.in_test();
+        let at = |offset: usize| tokens.get(index + offset).map(|t| &t.kind);
+        let blocker = |target: &str, line: usize, inside_crate: bool| {
+            let file = file.to_path_buf();
+            let target = target.to_owned();
+            match (in_test, inside_crate) {
+                (true, false) => Some(Blocker::TestOnly { file, line, target }),
+                (false, false) => Some(Blocker::OutsideCrate { file, line, target }),
+                (false, true) => Some(Blocker::NotPackaged { file, line, target }),
+                (true, true) => None,
             }
         };
-        for capture in literal.captures_iter(line) {
-            let target = capture[1].to_owned();
-            match normalize(&base.join(&target)) {
-                None => out.push(outside(target)),
-                Some(inside) if !listed.contains(&inside) && !in_test => {
-                    out.push(Blocker::NotPackaged {
-                        file: file.to_path_buf(),
-                        line: line_no,
-                        target,
-                    })
-                }
-                Some(_) => {}
+
+        // `#[path = "..."]` and `include*!("...")`
+        let included = match (&token.kind, at(1), at(2), at(3)) {
+            (
+                Kind::Punct('#'),
+                Some(Kind::Punct('[')),
+                Some(Kind::Ident(id)),
+                Some(Kind::Punct('=')),
+            ) if id == "path" => tokens.get(index + 4),
+            (Kind::Ident(id), Some(Kind::Punct('!')), Some(Kind::Punct('(')), _)
+                if matches!(id.as_str(), "include" | "include_str" | "include_bytes") =>
+            {
+                tokens.get(index + 3)
             }
+            _ => None,
+        };
+        if let Some(Token {
+            kind: Kind::Str(target),
+            line,
+        }) = included
+        {
+            let found = match normalize(&base.join(target)) {
+                None => blocker(target, *line, false),
+                Some(inside) if !listed.contains(&inside) => blocker(target, *line, true),
+                Some(_) => None,
+            };
+            out.extend(found);
         }
-        for capture in manifest_up.captures_iter(line) {
-            out.push(outside(capture[1].to_owned()));
+
+        // `CARGO_MANIFEST_DIR` joined with a path that climbs out, within one statement
+        match &token.kind {
+            Kind::Ident(id) | Kind::Str(id) if id == "CARGO_MANIFEST_DIR" => manifest_dir = true,
+            Kind::Punct(';' | '{' | '}') => manifest_dir = false,
+            Kind::Str(path) if manifest_dir && climbs(path) => {
+                out.extend(blocker(path, token.line, false));
+            }
+            _ => {}
         }
+
+        scope.step(&tokens, index);
     }
     out
+}
+
+/// Whether a path string climbs above the directory it is joined to
+fn climbs(path: &str) -> bool {
+    let path = path.strip_prefix('/').unwrap_or(path);
+    path == ".." || path.starts_with("../")
+}
+
+/// Where the scan is relative to items under `#[cfg(test)]`
+#[derive(Debug, Default)]
+enum TestScope {
+    /// Production code
+    #[default]
+    Outside,
+    /// After `#[cfg(test)]`, before its item's body or end, at brace depth `depth`
+    Pending { depth: usize, at: usize },
+    /// Inside the body of a test item that opened at brace depth `depth`
+    Inside { depth: usize, at: usize },
+    /// Production code at brace depth `at`
+    Depth { at: usize },
+}
+
+impl TestScope {
+    fn in_test(&self) -> bool {
+        matches!(self, Self::Pending { .. } | Self::Inside { .. })
+    }
+
+    fn depth(&self) -> usize {
+        match *self {
+            Self::Outside => 0,
+            Self::Pending { at, .. } | Self::Inside { at, .. } | Self::Depth { at } => at,
+        }
+    }
+
+    /// Moves past `tokens[index]`
+    fn step(&mut self, tokens: &[Token], index: usize) {
+        let depth = self.depth();
+        let kind = &tokens[index].kind;
+        *self = match (&*self, kind) {
+            (Self::Outside | Self::Depth { .. }, Kind::Punct('#'))
+                if is_cfg_test(&tokens[index..]) =>
+            {
+                Self::Pending { depth, at: depth }
+            }
+            (Self::Pending { depth: item, .. }, Kind::Punct('{')) if depth == *item => {
+                Self::Inside {
+                    depth: *item,
+                    at: depth + 1,
+                }
+            }
+            // `mod tests;`, or a field or match arm ending at `,`
+            (Self::Pending { depth: item, .. }, Kind::Punct(';' | ',')) if depth == *item => {
+                Self::Depth { at: depth }
+            }
+            // the last field or arm, ended by its parent's closing brace
+            (Self::Pending { depth: item, .. }, Kind::Punct('}')) if depth == *item => {
+                Self::Depth {
+                    at: depth.saturating_sub(1),
+                }
+            }
+            (Self::Inside { depth: item, .. }, Kind::Punct('}')) if depth == item + 1 => {
+                Self::Depth { at: *item }
+            }
+            (_, Kind::Punct('{')) => self.with_depth(depth + 1),
+            (_, Kind::Punct('}')) => self.with_depth(depth.saturating_sub(1)),
+            _ => return,
+        };
+    }
+
+    fn with_depth(&self, at: usize) -> Self {
+        match *self {
+            Self::Pending { depth, .. } => Self::Pending { depth, at },
+            Self::Inside { depth, .. } => Self::Inside { depth, at },
+            Self::Outside | Self::Depth { .. } => Self::Depth { at },
+        }
+    }
+}
+
+/// Whether `tokens` start with `#[cfg(test)]`
+fn is_cfg_test(tokens: &[Token]) -> bool {
+    let want = [
+        Kind::Punct('#'),
+        Kind::Punct('['),
+        Kind::Ident("cfg".to_owned()),
+        Kind::Punct('('),
+        Kind::Ident("test".to_owned()),
+        Kind::Punct(')'),
+        Kind::Punct(']'),
+    ];
+    tokens.len() >= want.len() && tokens.iter().zip(&want).all(|(t, w)| t.kind == *w)
+}
+
+/// A Rust token, as far as the include scan needs one
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum Kind {
+    /// An identifier or keyword
+    Ident(String),
+    /// A string literal's contents, plain, byte, C or raw
+    Str(String),
+    /// Any other single character outside literals and comments
+    Punct(char),
+}
+
+#[derive(Debug)]
+struct Token {
+    kind: Kind,
+    /// The line the token starts on, from 1
+    line: usize,
+}
+
+/// Splits Rust source into identifiers, string literals and punctuation, skipping
+/// comments, character literals, lifetimes and numbers
+fn tokenize(text: &str) -> Vec<Token> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut tokens = Vec::new();
+    let mut i = 0;
+    let mut line = 1;
+    let advance = |i: &mut usize, line: &mut usize, n: usize| {
+        for c in &chars[*i..(*i + n).min(chars.len())] {
+            if *c == '\n' {
+                *line += 1;
+            }
+        }
+        *i = (*i + n).min(chars.len());
+    };
+
+    while i < chars.len() {
+        let c = chars[i];
+        let next = chars.get(i + 1).copied();
+        let start = line;
+        if c == '/' && next == Some('/') {
+            while i < chars.len() && chars[i] != '\n' {
+                i += 1;
+            }
+        } else if c == '/' && next == Some('*') {
+            let mut nesting = 0usize;
+            loop {
+                match (chars.get(i), chars.get(i + 1)) {
+                    (Some('/'), Some('*')) => {
+                        nesting += 1;
+                        advance(&mut i, &mut line, 2);
+                    }
+                    (Some('*'), Some('/')) => {
+                        advance(&mut i, &mut line, 2);
+                        nesting -= 1;
+                        if nesting == 0 {
+                            break;
+                        }
+                    }
+                    (Some(_), _) => advance(&mut i, &mut line, 1),
+                    (None, _) => break,
+                }
+            }
+        } else if let Some((prefix, hashes)) = raw_string_start(&chars[i..]) {
+            advance(&mut i, &mut line, prefix);
+            let close: Vec<char> = std::iter::once('"')
+                .chain(std::iter::repeat_n('#', hashes))
+                .collect();
+            let begin = i;
+            while i < chars.len() && !chars[i..].starts_with(&close) {
+                advance(&mut i, &mut line, 1);
+            }
+            let value: String = chars[begin..i].iter().collect();
+            advance(&mut i, &mut line, close.len());
+            tokens.push(Token {
+                kind: Kind::Str(value),
+                line: start,
+            });
+        } else if c == '"' || (matches!(c, 'b' | 'c') && next == Some('"')) {
+            advance(&mut i, &mut line, if c == '"' { 1 } else { 2 });
+            let mut value = String::new();
+            while i < chars.len() && chars[i] != '"' {
+                if chars[i] == '\\' {
+                    if let Some(&escaped) = chars.get(i + 1) {
+                        value.push(escaped);
+                    }
+                    advance(&mut i, &mut line, 2);
+                } else {
+                    value.push(chars[i]);
+                    advance(&mut i, &mut line, 1);
+                }
+            }
+            advance(&mut i, &mut line, 1);
+            tokens.push(Token {
+                kind: Kind::Str(value),
+                line: start,
+            });
+        } else if c == '\'' || (c == 'b' && next == Some('\'')) {
+            let quote = if c == '\'' { i } else { i + 1 };
+            match (chars.get(quote + 1), chars.get(quote + 2)) {
+                // an escaped character literal
+                (Some('\\'), _) => {
+                    i = quote + 3;
+                    while i < chars.len() && chars[i] != '\'' {
+                        i += 1;
+                    }
+                    i += 1;
+                }
+                // a one-character literal
+                (Some(_), Some('\'')) => i = quote + 3,
+                // a lifetime or label: skip the quote, the name follows as an identifier
+                _ => i = quote + 1,
+            }
+        } else if c.is_alphabetic() || c == '_' {
+            let begin = i;
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+            let ident: String = chars[begin..i].iter().collect();
+            tokens.push(Token {
+                kind: Kind::Ident(ident),
+                line: start,
+            });
+        } else if c.is_ascii_digit() {
+            while i < chars.len() && (chars[i].is_alphanumeric() || chars[i] == '_') {
+                i += 1;
+            }
+        } else if c.is_whitespace() {
+            advance(&mut i, &mut line, 1);
+        } else {
+            tokens.push(Token {
+                kind: Kind::Punct(c),
+                line: start,
+            });
+            i += 1;
+        }
+    }
+    tokens
+}
+
+/// The prefix length and hash count when `chars` start a raw string: `r"`, `r#"`, `br##"`
+/// and so on, also `cr`
+fn raw_string_start(chars: &[char]) -> Option<(usize, usize)> {
+    let after_prefix = match chars {
+        ['r', ..] => 1,
+        ['b' | 'c', 'r', ..] => 2,
+        _ => return None,
+    };
+    let hashes = chars[after_prefix..]
+        .iter()
+        .take_while(|&&c| c == '#')
+        .count();
+    (chars.get(after_prefix + hashes) == Some(&'"')).then_some((after_prefix + hashes + 1, hashes))
 }
 
 /// Whether `file` holds only test, example or bench code: a target under tests/, examples/
@@ -467,5 +773,111 @@ mod tests {
                 target: "../../model/gen/live_weak.rs".to_owned(),
             }]
         );
+    }
+
+    #[test]
+    fn production_code_after_a_test_module_is_checked() {
+        let listed: BTreeSet<PathBuf> = [PathBuf::from("src/lib.rs")].into();
+        let text = r#"
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn probe_has_contents() {
+        assert!(!super::PROBE.is_empty());
+    }
+}
+
+pub const PROBE: &str = include_str!("../../../probe-external.txt");
+"#;
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), text, &listed),
+            vec![Blocker::OutsideCrate {
+                file: PathBuf::from("src/lib.rs"),
+                line: 10,
+                target: "../../../probe-external.txt".to_owned(),
+            }]
+        );
+    }
+
+    #[test]
+    fn raw_strings_and_comments_are_read_as_rust() {
+        let listed: BTreeSet<PathBuf> = [PathBuf::from("src/lib.rs")].into();
+        let text = r###"
+// include_str!("../commented.txt")
+/* #[path = "../../commented.rs"] /* nested */ */
+const QUOTE: char = '"';
+pub const A: &str = include_str!(r"../../../probe-external.txt");
+pub const B: &[u8] = include_bytes!(br#"../../"quoted".bin"#);
+#[path = r##"../../model/cset.rs"##]
+mod cset;
+"###;
+        let outside = |line, target: &str| Blocker::OutsideCrate {
+            file: PathBuf::from("src/lib.rs"),
+            line,
+            target: target.to_owned(),
+        };
+        assert_eq!(
+            include_blockers(Path::new("src/lib.rs"), text, &listed),
+            vec![
+                outside(5, "../../../probe-external.txt"),
+                outside(6, r#"../../"quoted".bin"#),
+                outside(7, "../../model/cset.rs"),
+            ]
+        );
+    }
+
+    #[test]
+    fn path_only_dev_dependencies_are_allowed() {
+        let dependencies: Vec<Dependency> = serde_json::from_str(
+            r#"[
+                {"name": "warpspec-syntax", "req": "*", "path": "/w/syntax", "kind": "dev"},
+                {"name": "warpspec-lir", "req": "*", "path": "/w/lir", "kind": null},
+                {"name": "warpspec-ptx", "req": "*", "path": "/w/ptx", "kind": "build"},
+                {"name": "warpspec-trace", "req": "=0.2.1", "path": "/w/trace", "kind": null},
+                {"name": "serde", "req": "*", "path": null, "kind": null}
+            ]"#,
+        )
+        .expect("metadata dependencies");
+        assert_eq!(
+            unversioned(&dependencies),
+            vec![
+                Blocker::Unversioned {
+                    dependency: "warpspec-lir".to_owned(),
+                },
+                Blocker::Unversioned {
+                    dependency: "warpspec-ptx".to_owned(),
+                },
+            ]
+        );
+    }
+
+    #[test]
+    fn size_is_the_compressed_tarball() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let listed: BTreeSet<PathBuf> = ["padding.txt", "noise.bin"]
+            .into_iter()
+            .map(PathBuf::from)
+            .collect();
+
+        // 11 MiB of zeros packs far below the limit
+        std::fs::write(dir.path().join("padding.txt"), vec![0u8; 11 << 20]).expect("write");
+        let compressible =
+            packed_size(dir.path(), Path::new("/nonexistent"), &listed).expect("packed size");
+        assert!(compressible > 0 && compressible < 1 << 20, "{compressible}");
+
+        // 11 MiB that gzip cannot shrink packs above it
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let noise: Vec<u8> = (0..11 << 20)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                state as u8
+            })
+            .collect();
+        std::fs::write(dir.path().join("noise.bin"), noise).expect("write");
+        let incompressible =
+            packed_size(dir.path(), Path::new("/nonexistent"), &listed).expect("packed size");
+        assert!(incompressible > CRATES_IO_LIMIT, "{incompressible}");
     }
 }

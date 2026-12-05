@@ -128,13 +128,19 @@ See [docs/fuzzing.md](../docs/fuzzing.md#generated-campaigns-fuzz-diff).
 ## Crate packaging
 
 `cargo xtask package-check` checks that each workspace crate's `cargo package` tarball would
-build on its own. It lists each crate's files with `cargo package --list` and fails on a path
-dependency with no version, a `#[path]`, `include!`, `include_str!`, `include_bytes!` or
-`CARGO_MANIFEST_DIR/..` path that leaves the crate or names a file the tarball omits, and a
-crate whose files pass crates.io's 10 MiB limit. Includes in tests, examples and inline test
-modules are counted but do not fail the check (`--verbose` lists them). Blockers left for the
-final rename and fold sit in `KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The check also
-fails when a listed blocker is gone, so the list only shrinks.
+build on its own. It lists each crate's files with `cargo package --list` and fails on any of
+these:
+
+- a normal or build path dependency with no version (cargo drops path-only dev dependencies)
+- a `#[path]`, `include!`, `include_str!` or `include_bytes!` path, plain or raw string, that
+  leaves the crate or names a file the tarball omits
+- a string starting with `..` in a statement that names `CARGO_MANIFEST_DIR`
+- a gzipped tarball over crates.io's 10 MiB limit
+
+Includes in tests, examples and items under `#[cfg(test)]` are counted but do not fail the
+check (`--verbose` lists them). Blockers left for the final rename and fold sit in
+`KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The check also fails when a listed blocker
+is gone, so the list only shrinks.
 
 ## PlusCal translation parity
 
