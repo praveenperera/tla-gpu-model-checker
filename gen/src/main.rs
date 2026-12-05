@@ -3199,6 +3199,8 @@ fn compile_staged(
     g.rt.restart();
     // the Init branch that raises TLC's error after the states before it
     let mut cut = None;
+    let mut kept_after_pruned_fail = false;
+    let mut pruned_init_reads = false;
     for (i, b) in init_brs.iter().enumerate() {
         if !b.pre.is_empty() || !b.post.is_empty() {
             bail!("Init has a guard that is not constant");
@@ -3290,8 +3292,18 @@ fn compile_staged(
                     assigns: b.assigns.clone(),
                     ..Default::default()
                 };
+                let reads = g.rt.reads();
                 let held = g.ev(&mut cx, env, p);
-                start.append(&mut cx.effects.take_start());
+                if !cx.effects.take_start().is_empty() {
+                    bail!(
+                        "{what} runs TLC's TLCSet, Print or PrintT on an initial state the \
+                         CONSTRAINT prunes: TLC runs those effects in Init's order and stops on \
+                         a failing invariant unless -continue is set, which is not supported"
+                    );
+                }
+                if g.rt.reads() > reads && !init.is_empty() {
+                    pruned_init_reads = true;
+                }
                 // the state's values are constants, so a check that is simply false, such as
                 // a failed Assert's, is one TLC raises evaluating it
                 let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
@@ -3310,10 +3322,12 @@ fn compile_staged(
             };
             // the state's first failure comes first, so a run that stops reports it alone
             let mut failed = Vec::new();
-            for (i, (n, p, env)) in inv_list.iter().enumerate() {
+            let mut init_inv_err = false;
+            for (j, (n, p, env)) in inv_list.iter().enumerate() {
                 if let Some(error) = fails(&format!("invariant {n}"), env, p)? {
-                    failed.push(InitFail::Invariant { at: i, error });
+                    failed.push(InitFail::Invariant { at: j, error });
                     if error {
+                        init_inv_err = true;
                         break;
                     }
                 }
@@ -3323,6 +3337,9 @@ fn compile_staged(
                     let at = &live.state[*a];
                     if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
                         failed.push(InitFail::Property { at: k, error });
+                        if error {
+                            init_inv_err = true;
+                        }
                         break;
                     }
                 }
@@ -3337,6 +3354,12 @@ fn compile_staged(
                     })
                     .collect();
                 init_pruned.extend(failed.into_iter().map(|f| (f, vals.clone())));
+            }
+            if init_inv_err {
+                // TLC stops Init at an initial state whose invariant or PROPERTY raises an
+                // error, even under -continue, so later initial states are never reached
+                cut = Some(i + 1);
+                break;
             }
             continue;
         }
@@ -3386,6 +3409,9 @@ fn compile_staged(
             g.pack_const(l, v, &mut words).map_err(e)?;
         }
         if seen.insert(words.clone()) {
+            if !init_pruned.is_empty() {
+                kept_after_pruned_fail = true;
+            }
             init.push(words);
         }
     }
@@ -3799,6 +3825,26 @@ fn compile_staged(
             "an invariant reads a register that Init or the checks of its states write, and \
              Init has several states: TLC checks each initial state's invariants before it \
              finds the next, which is not supported"
+        );
+    }
+    if kept_after_pruned_fail
+        && let Some((i, _)) = each
+            .iter()
+            .zip(&invariant_effects)
+            .find(|(_, fx)| !fx.is_empty())
+    {
+        bail!(
+            "invariant {} runs TLC's TLCSet, Print or PrintT on a later initial state after an \
+             initial state the CONSTRAINT prunes failed: TLC stops before checking the later \
+             initial state unless -continue is set, which is not supported",
+            i.name
+        );
+    }
+    if pruned_init_reads && g.rt.sets() > sets_before_invariants {
+        bail!(
+            "an invariant reads a register on an initial state the CONSTRAINT prunes while an \
+             invariant writes one on an earlier initial state: TLC checks each initial state's \
+             invariants in Init's order, which is not supported"
         );
     }
     // a successor the CONSTRAINT or ACTION_CONSTRAINT prunes has its invariants checked over

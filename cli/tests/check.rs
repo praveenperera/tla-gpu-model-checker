@@ -5312,9 +5312,11 @@ mod continue_search {
             );
         }
 
-        // Inv1 divides by zero there, so Inv2, which fails too, is never checked
+        // Inv1 divides by zero there, so Inv2, which fails too, is never checked; TLC exits
+        // 75 inside Init with 1 distinct, 1 generated, depth 1
         let (code, v, found) = check("cli/tests/specs/ContinueAllEvalError.tla", backend);
-        assert_eq!(code, Some(76), "{backend}: {v}");
+        assert_eq!(code, Some(75), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 1, 1), "{backend}: {v}");
         assert_eq!(found, [pair("evaluation", "Inv1")], "{backend}: {v}");
         assert_eq!(v["error"]["invariant"], "Inv1", "{backend}: {v}");
     }

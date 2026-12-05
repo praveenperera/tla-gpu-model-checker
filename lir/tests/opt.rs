@@ -824,7 +824,11 @@ pub fn fingerprint(s: &State) -> u64 {
             " & (((s[0] >> 12) & 1) == 1)",
         ),
     ] {
-        writeln!(src, "pub fn {name}({params}) -> bool {{\n    let f0: bool = {first};").unwrap();
+        writeln!(
+            src,
+            "pub fn {name}({params}) -> bool {{\n    let f0: bool = {first};"
+        )
+        .unwrap();
         for x in 1..=depth {
             writeln!(src, "    let f{x}: bool = f{} & f{};", x - 1, x - 1).unwrap();
         }
@@ -840,7 +844,10 @@ fn shared_chains_optimize_in_linear_time() {
     let o = optimize(&m);
     let took = started.elapsed();
     // 2^26 paths through the locals: flattening each path took minutes and gigabytes
-    assert!(took < std::time::Duration::from_secs(1), "optimizing took {took:?}");
+    assert!(
+        took < std::time::Duration::from_secs(1),
+        "optimizing took {took:?}"
+    );
     let (a, b) = (Interp::new(&m).unwrap(), Interp::new(&o).unwrap());
     for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
         let args = || vec![Value::Bool(x), Value::Bool(y)];
@@ -850,10 +857,14 @@ fn shared_chains_optimize_in_linear_time() {
     }
     let mut held = 0;
     for w in 0..1u64 << 13 {
-        let want = a.call("fields", &mut vec![state(&[w])], None);
+        let want = a.call("fields", &mut [state(&[w])], None);
         let holds = (w >> 4) & 3 == 1 && (w >> 8) & 3 == 2 && (w >> 12) & 1 == 1;
         assert_eq!(want, Ok(Value::Bool(holds)), "fields({w:#x})");
-        assert_eq!(b.call("fields", &mut vec![state(&[w])], None), want, "fields({w:#x})");
+        assert_eq!(
+            b.call("fields", &mut [state(&[w])], None),
+            want,
+            "fields({w:#x})"
+        );
         held += usize::from(holds);
     }
     assert_eq!(held, 256);

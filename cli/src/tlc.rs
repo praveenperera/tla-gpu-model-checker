@@ -1554,13 +1554,23 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
         return None;
     }
     match verdict.stats() {
-        Some(s) => Some(StoppedBfs {
-            depth: s.depth,
-            generated: s.generated,
-            distinct: s.distinct,
-            queue: 0,
-            init: Some(s.search.init),
-        }),
+        Some(s) => {
+            // TLC's -continue stops inside Init when Init or an initial state's invariant
+            // raises an error: it prints no Init-completion line, and the distinct initial
+            // states stay on the queue
+            let in_init = matches!(
+                verdict,
+                Verdict::Violations { found, .. }
+                    if found.tlc_stop().is_some_and(outcome::Found::stops_in_init)
+            );
+            Some(StoppedBfs {
+                depth: s.depth,
+                generated: s.generated,
+                distinct: s.distinct,
+                queue: if in_init { s.distinct } else { 0 },
+                init: (!in_init).then_some(s.search.init),
+            })
+        }
         None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
         None => None,
     }

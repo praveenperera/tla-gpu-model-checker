@@ -88,6 +88,9 @@ struct Sink<'a, P: Spec> {
     depth: u64,
     /// Whether the state being expanded produced a successor outside the encoding
     overflowed: bool,
+    /// Whether an initial state raised an error or overflow evaluating an invariant, which
+    /// stops TLC inside Init even under `-continue`
+    init_fatal: bool,
     /// The level being expanded and the place in it of the state being expanded
     at: (u64, u64),
     found: Found,
@@ -95,7 +98,7 @@ struct Sink<'a, P: Spec> {
 
 impl<'a, P: Spec> Sink<'a, P> {
     fn new(table: &'a FpTable, depth: u64) -> Self {
-        Self { table, next: Vec::new(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, overflowed: false, at: (0, 0), found: Found::default() }
+        Self { table, next: Vec::new(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, overflowed: false, init_fatal: false, at: (0, 0), found: Found::default() }
     }
 }
 
@@ -114,8 +117,14 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
                 // first that fails on a successor
                 if self.depth == 1 {
                     // the initial states are checked in the order Init gives them
-                    let (found, depth, at) = (&mut self.found, self.depth, (0, self.added - 1));
-                    P::invariant_failures(s, &mut |code| found.note(Failure::Invariant(code), depth, at));
+                    let (found, init_fatal, depth, at) = (&mut self.found, &mut self.init_fatal, self.depth, (0, self.added - 1));
+                    let fatal = P::meta().inv_eval_error | P::meta().inv_overflow;
+                    P::invariant_failures(s, &mut |code| {
+                        found.note(Failure::Invariant(code), depth, at);
+                        if code & fatal != 0 {
+                            *init_fatal = true;
+                        }
+                    });
                 } else {
                     let code = P::invariants_hold(s);
                     if code != 0 {
@@ -175,33 +184,51 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     let start = Instant::now();
     let mut tot = Totals::default();
     let mut seed = Sink::<P>::new(&table, 1);
+    let fatal = P::meta().inv_eval_error | P::meta().inv_overflow;
+    let mut init_fatal = false;
     for s in P::init() {
         seed.emit(s);
+        if seed.init_fatal {
+            init_fatal = true;
+            break;
+        }
     }
 
     if seed.full {
         check_err(ERR_TABLE_FULL)?;
     }
 
-    // Init's states the CONSTRAINT prunes are checked too, as TLC checks them
-    for &code in P::meta().init_pruned {
-        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
-            seed.found.note(Failure::Invariant(c), 1, (0, u64::MAX));
+    // Init's states the CONSTRAINT prunes are checked too, as TLC checks them, unless a kept
+    // initial state already stopped Init with a fatal invariant error
+    if !seed.init_fatal {
+        for &code in P::meta().init_pruned {
+            if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
+                seed.found.note(Failure::Invariant(c), 1, (0, u64::MAX));
+                if c & fatal != 0 {
+                    init_fatal = true;
+                }
+            }
         }
     }
 
-    // Init's states the CONSTRAINT rejects still count as generated, as in TLC
-    tot.gen_all += P::meta().init_generated;
+    // Init's states the CONSTRAINT rejects still count as generated, as in TLC; when a kept
+    // initial state's invariant stopped Init early, the kept states after it were not reached
+    let skipped = (P::init().len() as u64).saturating_sub(seed.gen_in);
+    tot.gen_all += P::meta().init_generated.saturating_sub(skipped);
     tot.gen_in += seed.gen_in;
     tot.distinct += seed.added;
     let mut found = seed.found;
-    // a later branch of Init that raises stops TLC once the states before it are checked,
-    // after the violations they report
+    // a later branch of Init that raises, or an initial state's invariant evaluation error,
+    // stops TLC inside Init after the violations before it are reported
     let init_error = match P::meta().init_error {
         Some(InitStop::Eval(m)) => Some(m),
         Some(InitStop::View) | None => None,
     };
-    let mut cur: Vec<Vec<P::St>> = if init_error.is_some() { Vec::new() } else { vec![seed.next] };
+    let init_stopped = init_error.is_some() || init_fatal;
+    if init_stopped && tot.gen_all > 0 {
+        tot.depth = 1;
+    }
+    let mut cur: Vec<Vec<P::St>> = if init_stopped { Vec::new() } else { vec![seed.next] };
     loop {
         let width: usize = cur.iter().map(Vec::len).sum();
         if width == 0 {
@@ -247,6 +274,9 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     let kinds = kinds::<P>(found)?;
     let violations = report::<P>(&kinds, threads, t);
     let mut out = summary::<P>("cpu", &tot, secs, json!({"threads": threads, "slots": slots, "alloc_s": alloc_s, "inline": inline, "continue": true}));
+    if init_stopped {
+        out["init"] = json!(tot.distinct);
+    }
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
     if let Some(m) = init_error {

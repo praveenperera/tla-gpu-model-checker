@@ -70,7 +70,7 @@ fn end(code: Option<i32>, v: &Value) -> End {
                 .map(|s| s["vars"].clone())
                 .collect(),
         ),
-        _ if v["error"]["kind"] == "capacity" => End::Full,
+        (Some(1), Some("stopped")) if v["error"]["kind"] == "capacity" => End::Full,
         _ => panic!("an unexpected end ({code:?}): {v}"),
     }
 }

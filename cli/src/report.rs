@@ -687,7 +687,7 @@ fn found_line(f: &Found) -> String {
     let n = f.states;
     let what = match &f.failure {
         Failure::Invariant(name) => format!("Invariant {name} is violated in"),
-        Failure::Evaluation(name) => format!("Evaluating invariant {name} failed in"),
+        Failure::Evaluation { name, .. } => format!("Evaluating invariant {name} failed in"),
         Failure::EncodingOverflow(Some(name)) => {
             format!("Encoding overflow while evaluating invariant {name} in")
         }

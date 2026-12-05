@@ -245,8 +245,12 @@ pub enum OverflowSite {
 pub enum Failure {
     /// The named invariant is false
     Invariant(String),
-    /// Evaluating the named invariant raised an error
-    Evaluation(String),
+    /// Evaluating the named invariant raised an error; `initial` is true when it failed on an
+    /// initial state, which TLC reports as an Init error (exit 75) rather than exit 76
+    Evaluation {
+        name: String,
+        initial: bool,
+    },
     /// A value fell outside the state encoding: while evaluating the named invariant, or
     /// while computing a successor
     EncodingOverflow(Option<String>),
@@ -269,7 +273,14 @@ impl Failure {
             Self::Invariant(n) => Verdict::Violated {
                 property: n.clone(),
             },
-            Self::Evaluation(n) => Verdict::Error(EvalError::Invariant(n.clone())),
+            Self::Evaluation {
+                name,
+                initial: true,
+            } => Verdict::Error(EvalError::InitInvariant(name.clone())),
+            Self::Evaluation {
+                name,
+                initial: false,
+            } => Verdict::Error(EvalError::Invariant(name.clone())),
             Self::EncodingOverflow(n) => Verdict::Error(EvalError::EncodingOverflow(match n {
                 Some(n) => OverflowSite::Invariant(n.clone()),
                 None => OverflowSite::Next {
@@ -291,7 +302,7 @@ impl Failure {
     pub fn on_a_state(&self) -> bool {
         matches!(
             self,
-            Self::Invariant(_) | Self::Evaluation(_) | Self::EncodingOverflow(Some(_))
+            Self::Invariant(_) | Self::Evaluation { .. } | Self::EncodingOverflow(Some(_))
         )
     }
 
@@ -309,7 +320,7 @@ impl Failure {
     pub fn kind(&self) -> &'static str {
         match self {
             Self::Invariant(_) => "invariant",
-            Self::Evaluation(_) => "evaluation",
+            Self::Evaluation { .. } => "evaluation",
             Self::EncodingOverflow(_) => "encoding_overflow",
             Self::Next {
                 raised: Raised::Assert,
@@ -327,7 +338,7 @@ impl Failure {
     /// The invariant it names, if any
     pub fn name(&self) -> Option<&str> {
         match self {
-            Self::Invariant(n) | Self::Evaluation(n) => Some(n),
+            Self::Invariant(n) | Self::Evaluation { name: n, .. } => Some(n),
             Self::EncodingOverflow(n) => n.as_deref(),
             Self::Next { action, .. } => action.as_deref(),
             Self::Deadlock | Self::Init(_) => None,
@@ -339,7 +350,7 @@ impl Failure {
     fn rank(&self) -> u8 {
         match self {
             Self::Invariant(_) => 0,
-            Self::Evaluation(_) => 1,
+            Self::Evaluation { .. } => 1,
             Self::EncodingOverflow(_) | Self::Next { .. } | Self::Init(_) => 2,
             Self::Deadlock => 3,
         }
@@ -366,6 +377,15 @@ pub struct Found {
 }
 
 impl Found {
+    /// Whether this failure stops TLC while it is still computing the initial states
+    pub fn stops_in_init(&self) -> bool {
+        match self.failure {
+            Failure::Init(_) | Failure::Evaluation { initial: true, .. } => true,
+            Failure::EncodingOverflow(Some(_)) => self.depth == 1,
+            _ => false,
+        }
+    }
+
     /// Whether the search met this failure before `other`: by the level it expanded, then by
     /// the state it expanded in it; a runner that gives no place leaves a level's failures equal
     fn met_before(&self, other: &Found) -> std::cmp::Ordering {
@@ -1176,10 +1196,14 @@ fn continued(
 
 /// One failure of a `--continue` summary
 fn found_of(v: &Value) -> Option<Found> {
+    let depth = v.get("depth")?.as_u64()?;
     let name = v.get("name").and_then(Value::as_str).map(str::to_string);
     let failure = match (v.get("kind")?.as_str()?, name) {
         ("invariant", Some(n)) => Failure::Invariant(n),
-        ("evaluation", Some(n)) => Failure::Evaluation(n),
+        ("evaluation", Some(n)) => Failure::Evaluation {
+            name: n,
+            initial: depth == 1,
+        },
         // the trace of a failure computing a successor tells an error TLC raises from an
         // overflow
         ("encoding_overflow", None) => match next_failure(Some(v)) {
@@ -1194,7 +1218,7 @@ fn found_of(v: &Value) -> Option<Found> {
     Some(Found {
         failure,
         states: v.get("states")?.as_u64()?,
-        depth: v.get("depth")?.as_u64()?,
+        depth,
         trace: v.get("trace").filter(|t| t.is_array()).cloned(),
         trace_text: text("text").map(|t| t.trim_end().to_string()),
         trace_error: text("trace_error"),
