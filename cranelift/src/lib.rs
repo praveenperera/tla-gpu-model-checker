@@ -159,7 +159,10 @@ impl std::error::Error for Error {}
 /// whose value leaves the range its encoding holds, setting `overflow_at` to `len` at the first
 /// of those, so a host can place it among the states. It calls `pruned` with the code of each
 /// failed check on a successor the CONSTRAINT or ACTION_CONSTRAINT pruned, which only code
-/// lowered with its pruned checks reports. [`StateBuf`] is a safe owner of one
+/// lowered with its pruned checks reports. With each state it appends it writes `generated`,
+/// which counts that state, at `gen_at + len`, so a host can place the successors the
+/// CONSTRAINT pruned among the kept ones; `gen_at` has room for `cap` counts. [`StateBuf`] is
+/// a safe owner of one
 #[repr(C)]
 #[derive(Debug)]
 pub struct Sink {
@@ -174,6 +177,7 @@ pub struct Sink {
     /// The states emitted before the first overflow; meaningful once `overflow` is nonzero
     pub overflow_at: u64,
     pub pruned: unsafe extern "C" fn(*mut Sink, u32),
+    pub gen_at: *mut u64,
 }
 
 /// Byte offsets of [`Sink`]'s fields, as the compiled code addresses them
@@ -186,6 +190,7 @@ pub(crate) mod sink_layout {
     pub const GROW: i32 = 40;
     pub const OVERFLOW_AT: i32 = 48;
     pub const PRUNED: i32 = 56;
+    pub const GEN_AT: i32 = 64;
 }
 
 const _: () = {
@@ -197,6 +202,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Sink, grow) == sink_layout::GROW as usize);
     assert!(std::mem::offset_of!(Sink, overflow_at) == sink_layout::OVERFLOW_AT as usize);
     assert!(std::mem::offset_of!(Sink, pruned) == sink_layout::PRUNED as usize);
+    assert!(std::mem::offset_of!(Sink, gen_at) == sink_layout::GEN_AT as usize);
 };
 
 /// A growable buffer of states behind a [`Sink`], for one `successors` call at a time
@@ -206,6 +212,8 @@ pub struct StateBuf {
     sink: Sink,
     words: usize,
     store: Vec<u64>,
+    /// Each state's place among the successors Next generated, counted from 1
+    gens: Vec<u64>,
     /// Where `grow` hands what it takes out, during [`StateBuf::forward`]
     forward: Option<Forward>,
     /// The overflows `forward` has handed on
@@ -222,6 +230,8 @@ pub struct PrunedAt {
     pub at: usize,
     /// The overflows met before it
     pub overflows: u64,
+    /// The successors generated before it, its own slot's included
+    pub generated: u64,
     /// The failure's code, as `Sink::pruned` takes it
     pub code: u32,
 }
@@ -250,6 +260,7 @@ impl StateBuf {
     pub fn new(words: usize) -> Self {
         assert!(words > 0, "a state has at least one word");
         let mut store = Vec::with_capacity(words * 64);
+        let mut gens = Vec::with_capacity(64);
         StateBuf {
             sink: Sink {
                 states: store.as_mut_ptr(),
@@ -260,9 +271,11 @@ impl StateBuf {
                 grow: grow_state_buf,
                 overflow_at: 0,
                 pruned: pruned_state_buf,
+                gen_at: gens.as_mut_ptr(),
             },
             words,
             store,
+            gens,
             forward: None,
             forwarded_overflows: 0,
             pruned: Vec::new(),
@@ -272,6 +285,7 @@ impl StateBuf {
     /// Empties the buffer and its counts
     pub fn clear(&mut self) {
         self.store.clear();
+        self.gens.clear();
         self.sync();
         self.sink.generated = 0;
         self.sink.overflow = 0;
@@ -282,8 +296,9 @@ impl StateBuf {
     /// Points the sink at the store as it is now
     fn sync(&mut self) {
         self.sink.states = self.store.as_mut_ptr();
+        self.sink.gen_at = self.gens.as_mut_ptr();
         self.sink.len = (self.store.len() / self.words) as u64;
-        self.sink.cap = (self.store.capacity() / self.words) as u64;
+        self.sink.cap = (self.store.capacity() / self.words).min(self.gens.capacity()) as u64;
     }
 
     /// The sink for compiled code; [`StateBuf::finish`] must follow the call before the buffer
@@ -302,8 +317,11 @@ impl StateBuf {
     /// [`StateBuf::sink`]
     pub unsafe fn finish(&mut self) {
         debug_assert!(self.sink.len <= self.sink.cap);
-        // the compiled code wrote `len` whole states below `cap`
-        unsafe { self.store.set_len(self.sink.len as usize * self.words) };
+        // the compiled code wrote `len` whole states below `cap`, and their counts
+        unsafe {
+            self.store.set_len(self.sink.len as usize * self.words);
+            self.gens.set_len(self.sink.len as usize);
+        }
     }
 
     /// Runs `run` on an empty buffer's sink, handing `each` every state the compiled code
@@ -358,6 +376,7 @@ impl StateBuf {
     pub fn push(&mut self, s: &[u64]) {
         debug_assert_eq!(s.len(), self.words);
         self.store.extend_from_slice(s);
+        self.gens.push(self.sink.generated);
     }
 
     pub fn generated(&mut self) {
@@ -413,6 +432,11 @@ impl StateBuf {
     pub fn words(&self) -> &[u64] {
         &self.store
     }
+
+    /// Each emitted state's place among the successors Next generated, counted from 1
+    pub fn generated_at(&self) -> &[u64] {
+        &self.gens
+    }
 }
 
 unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
@@ -429,6 +453,7 @@ unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
         None => buf.pruned.push(PrunedAt {
             at: buf.sink.len as usize,
             overflows: buf.sink.overflow,
+            generated: buf.sink.generated,
             code,
         }),
     }
@@ -466,9 +491,13 @@ unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {
         // SAFETY: the compiled code wrote `len` whole states from `states`
         unsafe { hand_on(buf, f) };
     }
-    unsafe { buf.store.set_len(buf.sink.len as usize * words) };
+    unsafe {
+        buf.store.set_len(buf.sink.len as usize * words);
+        buf.gens.set_len(buf.sink.len as usize);
+    }
     let want = buf.store.len().max(words * 64);
     buf.store.reserve(want);
+    buf.gens.reserve(want / words);
     buf.sync();
 }
 

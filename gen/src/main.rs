@@ -147,8 +147,10 @@ struct Args {
     /// search
     #[arg(long, requires = "simulate_depth", allow_negative_numbers = true)]
     simulate_num: Option<i64>,
-    /// TLC's `-depth N` under `-simulate`, a Java int: the most steps a behavior takes
-    #[arg(long, requires = "simulate_num", value_parser = clap::value_parser!(u64).range(0..=i32::MAX as u64))]
+    /// TLC's `-depth N` under `-simulate`, a Java int: the most steps a behavior takes; the
+    /// run is a simulation, whose `TLCGet("config").traces` is not known without
+    /// `--simulate-num`
+    #[arg(long, value_parser = clap::value_parser!(u64).range(0..=i32::MAX as u64))]
     simulate_depth: Option<u64>,
     /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
     /// register
@@ -2782,9 +2784,9 @@ fn builtins_config(
         } else {
             const_eval::Effects::Perform
         },
-        mode: match (args.simulate_num, args.simulate_depth) {
-            (Some(num), Some(depth)) => const_eval::RunMode::Simulate { num, depth },
-            _ => const_eval::RunMode::Bfs,
+        mode: match args.simulate_depth {
+            Some(depth) => const_eval::RunMode::Simulate { num: args.simulate_num, depth },
+            None => const_eval::RunMode::Bfs,
         },
     })
 }
@@ -4945,7 +4947,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         tables,
         ..
     } = front(args)?;
-    let g = new_gen(
+    let mut g = new_gen(
         &modules,
         &mut uses,
         &cfg,
@@ -4958,6 +4960,9 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     let req: serde_json::Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
+    // TLC prints the trace through the values its startup computed, as a POSTCONDITION reads
+    // them
+    postcondition::replay_startup(&mut g, &modules, &req)?;
     // TLC's -view prints each state through the cfg's VIEW instead
     let through = match req["view"].as_bool() == Some(true) {
         true => {

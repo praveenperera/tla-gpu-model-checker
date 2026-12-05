@@ -444,6 +444,7 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
             &None,
             Cx {
                 init: true,
+                init_copies: true,
                 when: rt::When::Init,
                 ..Default::default()
             },

@@ -935,14 +935,12 @@ fn check_options(args: CheckArgs, cpu_backend: CpuBackendChoice) -> CheckOptions
         ),
         cpu_backend,
         simulate: args.simulate.then(|| {
-            let traces = args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES);
-            runner::Simulate {
-                traces,
-                // `check::parse_traces` keeps it within TLC's long
-                num: i64::try_from(traces).unwrap_or(i64::MAX),
-                depth: args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
-                seed: args.seed.unwrap_or_else(check::random_seed),
-            }
+            runner::Simulate::total(
+                args.num_traces.unwrap_or(runner::Simulate::DEFAULT_TRACES),
+                generator::TlcWorkers::of(args.threads),
+                args.depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
+                args.seed.unwrap_or_else(check::random_seed),
+            )
         }),
         replay: args.replay,
         seed: None,
@@ -1189,7 +1187,8 @@ mod tests {
             };
             Ok::<_, clap::Error>(check_options(*args, CpuBackendChoice::Auto))
         };
-        let sim = opts(&["--simulate", "--seed", "5"])
+        // TLC's four workers each walk a quarter of the behaviors
+        let sim = opts(&["--simulate", "--seed", "5", "--threads", "4"])
             .expect("the arguments parse")
             .simulate
             .expect("a simulation");
@@ -1199,9 +1198,12 @@ mod tests {
                 traces: 10_000,
                 depth: 100,
                 seed: 5,
-                num: 10_000,
+                num: Some(2_500),
             }
         );
+        // no TLC run walks 10,000 behaviors on three workers
+        let odd = opts(&["--simulate", "--threads", "3"]).expect("the arguments parse");
+        assert_eq!(odd.simulate.map(|s| (s.traces, s.num)), Some((10_000, None)));
         let random = opts(&["--simulate", "--num-traces", "2^4", "--depth", "7"])
             .expect("the arguments parse")
             .simulate

@@ -262,7 +262,7 @@ pub struct Invocation {
     /// The last `-userFile FILE`, where what Print and PrintT print goes instead of the
     /// standard output; reading the command line created, and so truncated, each one given,
     /// as TLC does, before it reads the options after it
-    pub user_file: Option<PathBuf>,
+    pub user_file: Option<UserFile>,
     /// The options accepted with no effect, with why, which a warning names
     pub ignored: Vec<(String, &'static str)>,
     /// Directories searched for EXTENDS and INSTANCE modules before the spec's own, as TLC
@@ -422,10 +422,13 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 let v = args.next().ok_or_else(|| {
                     ArgError::Tlc("Error: need to specify the full qualified file.".into())
                 })?;
-                std::fs::File::create(&v).map_err(|_| {
+                let file = std::fs::File::create(&v).map_err(|_| {
                     ArgError::Tlc("Error: Failed to create user output log file.".into())
                 })?;
-                inv.user_file = Some(PathBuf::from(v));
+                inv.user_file = Some(UserFile {
+                    path: PathBuf::from(v),
+                    file: Arc::new(Mutex::new(file)),
+                });
             }
             "-metadir" => inv.metadir = Some(PathBuf::from(value("-metadir")?)),
             "-tool" => inv.tool = true,
@@ -559,13 +562,19 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         }
     }
     if simulate {
-        inv.simulate = Some(runner::Simulate {
-            // without num TLC walks behaviors until it is stopped, and reports Long.MAX_VALUE
-            num: traces.unwrap_or(i64::MAX),
-            traces: traces.map_or(runner::Simulate::DEFAULT_TRACES, i64::unsigned_abs),
-            depth: depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
-            seed: seed.unwrap_or_else(check::random_seed),
-        });
+        // TLC's workers each walk num behaviors
+        let workers = inv.workers.map_or_else(TlcWorkers::default, TlcWorkers::of);
+        inv.simulate = Some(
+            runner::Simulate::tlc(
+                traces,
+                workers,
+                depth.unwrap_or(runner::Simulate::DEFAULT_DEPTH),
+                seed.unwrap_or_else(check::random_seed),
+            )
+            .map_err(|why| {
+                bad("-simulate num", &traces.unwrap_or_default().to_string(), why)
+            })?,
+        );
     } else {
         // TLC reads them only to simulate
         if depth.is_some() {
@@ -882,17 +891,9 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
         }
         Err(e) => return bad_command_line(args, &e),
     };
-    // reading the command line created the file, so its prints append to what is there
-    let prints = match &inv.user_file {
-        None => Prints::default(),
-        Some(path) => match std::fs::OpenOptions::new().append(true).open(path) {
-            Ok(f) => Prints(Some(Arc::new(Mutex::new(f)))),
-            Err(_) => {
-                let e = ArgError::Tlc("Error: Failed to create user output log file.".into());
-                return bad_command_line(args, &e);
-            }
-        },
-    };
+    // the prints go through the handle reading the command line opened, at its offset, as
+    // TLC's stream writes them, whatever the spec wrote to the file since
+    let prints = Prints(inv.user_file.as_ref().map(|u| Arc::clone(&u.file)));
     let env = std::env::var(cpu_backend::ENV).ok();
     let live = Arc::new(Mutex::new(Live::default()));
     let report = match CpuBackendChoice::resolve(None, env.as_deref()) {
@@ -945,6 +946,26 @@ fn bad_command_line(args: &[OsString], e: &ArgError) -> ExitCode {
     ];
     print!("{}", render(&msgs, tool));
     ExitCode::from(1)
+}
+
+/// The file `-userFile` names, with the handle that created it, which TLC keeps open and
+/// writes through
+#[derive(Clone)]
+pub struct UserFile {
+    pub path: PathBuf,
+    file: Arc<Mutex<std::fs::File>>,
+}
+
+impl std::fmt::Debug for UserFile {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "UserFile({})", self.path.display())
+    }
+}
+
+impl PartialEq for UserFile {
+    fn eq(&self, other: &Self) -> bool {
+        self.path == other.path
+    }
 }
 
 /// Where the lines Print and PrintT print go: the standard output, with TLC's messages, or
@@ -1749,6 +1770,13 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
     {
         return None;
     }
+    // the labeled search gives TLC's totals at a [][A]_v step it placed
+    if let Verdict::PropertyViolated { kind, .. } = verdict
+        && kind == "action"
+        && let Some(at) = draft.stopped_bfs
+    {
+        return Some(at);
+    }
     match verdict.stats() {
         Some(s) => Some(StoppedBfs {
             depth: s.depth,
@@ -2407,8 +2435,14 @@ mod tests {
             .expect("a simulation");
         assert_eq!(
             (sim.traces, sim.depth, sim.seed, sim.num),
-            (7, 9, -3i64 as u64, 7)
+            (7, 9, -3i64 as u64, Some(7))
         );
+        // each of TLC's workers walks num behaviors
+        let sim = parsed(&["-workers", "3", "-simulate", "num=2", "S"]).expect("parses");
+        assert_eq!(sim.simulate.map(|s| (s.traces, s.num)), Some((6, Some(2))));
+        let bad = parsed(&["-workers", "4", "-simulate", "num=9223372036854775807", "S"])
+            .expect_err("more behaviors than warpspec counts");
+        assert!(matches!(&bad, ArgError::BadValue { flag, .. } if flag == "-simulate num"), "{bad:?}");
         // -simulate without sub-options leaves the next argument alone
         let bare = parsed(&["-simulate", "S"]).expect("a bare -simulate parses");
         assert_eq!(bare.spec, PathBuf::from("S.tla"));
@@ -2416,7 +2450,7 @@ mod tests {
         // walks its default
         assert_eq!(
             bare.simulate.map(|s| (s.traces, s.num)),
-            Some((10_000, i64::MAX))
+            Some((10_000, Some(i64::MAX)))
         );
 
         let inv = parsed(&["-depth", "5", "-seed", "-1", "-dfid", "6", "S"]).expect("parses");

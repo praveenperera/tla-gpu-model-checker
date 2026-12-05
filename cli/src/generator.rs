@@ -123,8 +123,9 @@ impl FpIndex {
 /// A simulation's settings `TLCGet("config")` reports
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct SimulateMode {
-    /// TLC's `-simulate num=N`, the Java long it parsed, or Long.MAX_VALUE when not given
-    pub num: i64,
+    /// TLC's `-simulate num=N`, the Java long it parsed, or Long.MAX_VALUE when not given;
+    /// None when no TLC run walks the run's behaviors on its workers
+    pub num: Option<i64>,
     /// The most steps each takes, `-depth N`
     pub depth: u64,
 }
@@ -161,7 +162,9 @@ fn run_settings(cmd: &mut Command, flags: &GenFlags) {
         cmd.arg("--fp").arg(fp.get().to_string());
     }
     if let Some(sim) = flags.simulate {
-        cmd.arg("--simulate-num").arg(sim.num.to_string());
+        if let Some(num) = sim.num {
+            cmd.arg("--simulate-num").arg(num.to_string());
+        }
         cmd.arg("--simulate-depth").arg(sim.depth.to_string());
     }
     if flags.no_deadlock {

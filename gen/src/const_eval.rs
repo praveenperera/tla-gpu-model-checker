@@ -96,8 +96,9 @@ pub enum RunMode {
     #[default]
     Bfs,
     /// TLC's random simulation, `simulate`, of up to `depth` steps a behavior; `num` is its
-    /// `-simulate num`, the Java long it parsed, or Long.MAX_VALUE when not given
-    Simulate { num: i64, depth: u64 },
+    /// `-simulate num`, the Java long it parsed, or Long.MAX_VALUE when not given, and None
+    /// when no TLC run walks the run's behaviors on its workers
+    Simulate { num: Option<i64>, depth: u64 },
 }
 
 /// Where the run's seed comes from, which decides what `TLCGet("config").seed` reports and
@@ -158,6 +159,9 @@ enum Unknown {
     Fingerprint,
     /// TLC reports where it is installed, which only the Java process knows
     Install,
+    /// A simulation whose behaviors in all no TLC run walks on its workers, each of which
+    /// walks `-simulate num`
+    Traces,
 }
 
 impl Unknown {
@@ -176,6 +180,7 @@ impl Unknown {
                 format!("-fp N (0 to {})", crate::fp64::POLYS.len() - 1),
             ),
             Unknown::Install => "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know".into(),
+            Unknown::Traces => "TLCGet(\"config\").traces: TLC reports -simulate num times its workers, each of which walks num behaviors, and no num gives the behaviors this run walks on its threads; give --num-traces a multiple of --threads".into(),
         }
     }
 }
@@ -1526,10 +1531,12 @@ impl Builtins {
             RunMode::Simulate { num, depth } => {
                 // TLC reports `num` times the workers as a Java int, the long product cut to
                 // its low 32 bits, so a run with no `num` reports -1 on one worker
-                let traces = num.wrapping_mul(i64::from(self.workers().get())) as i32;
+                let traces = num
+                    .map(|n| CV::Int(i64::from(n.wrapping_mul(i64::from(self.workers().get())) as i32)))
+                    .ok_or(Unknown::Traces);
                 f.extend([
                     ("mode", Ok(CV::Str("simulate".into()))),
-                    ("traces", Ok(CV::Int(i64::from(traces)))),
+                    ("traces", traces),
                     (
                         "depth",
                         Ok(CV::Int(i64::try_from(depth).unwrap_or(i64::MAX))),

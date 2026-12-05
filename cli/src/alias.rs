@@ -442,7 +442,11 @@ fn evaluate(
         .map_err(|e| format!("{what}: {e:#}"))?;
     let input = scratch.path().join("states.json");
     let out = scratch.path().join("aliased.json");
-    let body = json!({ "states": req.states, "steps": req.steps, "view": view });
+    let mut body = json!({ "states": req.states, "steps": req.steps, "view": view });
+    // the generator replays the ASSUMEs as the model's generation saw them run
+    if let Some(r) = &check.assumed_io {
+        body["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
+    }
     std::fs::write(&input, body.to_string())
         .map_err(|e| format!("{what}: write {}: {e}", input.display()))?;
     check.eval(After::Alias, &input, &out)?;

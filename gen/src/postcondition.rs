@@ -65,6 +65,33 @@ impl Outcome {
     }
 }
 
+/// Puts `g` where TLC was once its startup finished, for what is evaluated over a finished
+/// run, as the request `req` from that run says
+///
+/// TLC computed its constant definitions and checked the ASSUMEs once, at startup: a
+/// definition keeps the value it had then, and `TLCGet("all:named")` reads the registers the
+/// ASSUMEs set. What they printed, wrote and ran was printed, written and run as the model
+/// was generated, so the replay reads the files and processes as that generation saw them
+/// (`req["assumed_io"]`) and performs nothing; what is evaluated after it reads the files as
+/// they are now. The definitions TLC computed at startup are those the generation computed,
+/// whose values the replay keeps, so evaluating one later neither prints nor reads again
+pub(crate) fn replay_startup<'a>(g: &mut stage::Gen<'a>, modules: &'a [Module], req: &Value) -> Result<()> {
+    g.startup = crate::startup_defs(modules, g)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    let seen = match &req["assumed_io"] {
+        Value::Null => None,
+        v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
+    };
+    let performed = g.builtins.replaying(seen);
+    let printed = g.builtins.take_io();
+    let assumed = crate::check_assumes(g, modules);
+    g.builtins.replace_io(printed);
+    g.builtins.replayed(performed);
+    assumed
+}
+
 /// `--eval-postcondition`: each POSTCONDITION of the cfg over the finished run in `input`,
 /// written to `args.out`
 pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
@@ -100,27 +127,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     if !cfg.possible.is_empty() {
         g.order.intern(const_eval::POSSIBLE_REGISTER);
     }
-    // TLC computed its constant definitions and checked the ASSUMEs once, at startup: a
-    // definition keeps the value it had then, and `TLCGet("all:named")` reads the registers
-    // the ASSUMEs set. What they printed, wrote and ran was printed, written and run as the
-    // model was generated, so the replay reads the files and processes as that generation saw
-    // them and performs nothing; what is evaluated after it reads the files as they are now.
-    // The definitions TLC computed at startup are those the generation computed, whose
-    // values the replay keeps, so evaluating one later neither prints nor reads again
-    g.startup = crate::startup_defs(&modules, &g)
-        .into_iter()
-        .map(String::from)
-        .collect();
-    let seen = match &req["assumed_io"] {
-        Value::Null => None,
-        v => Some(const_eval::Record::from_json(&v.to_string()).map_err(|m| eyre!(m))?),
-    };
-    let performed = g.builtins.replaying(seen);
-    let printed = g.builtins.take_io();
-    let assumed = crate::check_assumes(&g, &modules);
-    g.builtins.replace_io(printed);
-    g.builtins.replayed(performed);
-    assumed?;
+    replay_startup(&mut g, &modules, &req)?;
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");
     let at = |modules: &[Module], op: &str| {

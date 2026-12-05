@@ -302,8 +302,9 @@ fn a_config_field_warpspec_does_not_know_is_refused() {
     }
 }
 
-/// TLC (2026.11.28): `-workers 2 -simulate num=1` reports 2 traces, so Init is x = 2 and
-/// fails Inv, exit 12
+/// TLC (2026.11.28): `-workers 2 -simulate num=1` walks one behavior on each worker and
+/// reports 2 traces, so Init is x = 2 and fails Inv, exit 12; `warpspec check` walking 2
+/// behaviors on 2 threads is that run
 const SIM_WORKERS: &str = "---- MODULE SimWorkers ----
 EXTENDS TLC
 VARIABLE x
@@ -334,7 +335,7 @@ fn a_simulation_reports_its_traces_times_the_workers() {
             "2",
             "--simulate",
             "--num-traces",
-            "1",
+            "2",
             "--depth",
             "1",
             "--seed",

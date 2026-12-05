@@ -296,6 +296,10 @@ pub struct Cx {
     /// Set where a branch cannot be a family slot, as inside ENABLED, which needs each
     /// branch's guards whole
     pub no_family: bool,
+    /// Enumerating Init into the copies of its states TLC computes, each one a branch: once
+    /// every variable is assigned, TLC evaluates what is left as a Boolean (Tool.java
+    /// getInitStates), so a disjunction, quantifier or implication there forks no copy
+    pub init_copies: bool,
     /// Searching an action for a witness, as `ENABLED` and liveness atoms do: TLC's search
     /// stops at the first branch that yields a successor, so a branch that fails even with no
     /// guard fails only where no earlier branch witnessed the action

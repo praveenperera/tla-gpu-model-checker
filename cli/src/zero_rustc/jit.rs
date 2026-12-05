@@ -843,45 +843,54 @@ enum Event<'a> {
 }
 
 /// The events of the successors in `buf`, in the order Next generated them: the kept ones
-/// with the overflows where the first came among them (the sink places only the first) and
-/// the failed checks on pruned successors where they came, then the ones the CONSTRAINT
-/// pruned
+/// with the overflows where the first came among them (the sink places only the first), the
+/// failed checks on pruned successors where they came, and the ones the CONSTRAINT pruned
+/// where the generated count at each kept state and failed check puts them
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
     let at = buf.overflow_at().unwrap_or(usize::MAX);
     let mut pruned = buf.pruned().iter().peekable();
-    let mut pruned_until = |f: &mut dyn FnMut(Event<'_>), i: usize, after_overflow: bool| {
+    // the successors the events so far count as generated
+    let mut counted = 0u64;
+    // the pruned successors generated before the `upto`th, as the generated count says
+    let constrained = |f: &mut dyn FnMut(Event<'_>), counted: &mut u64, upto: u64| {
+        while *counted < upto {
+            *counted += 1;
+            f(Event::Constrained);
+        }
+    };
+    let mut pruned_until = |f: &mut dyn FnMut(Event<'_>), counted: &mut u64, i: usize, after_overflow: bool| {
         while let Some(p) =
             pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
         {
+            // a slot reports its pruned copies' checks after generating them all
+            constrained(f, counted, p.generated);
             f(Event::Pruned(p.code));
         }
     };
-    let overflows = |f: &mut dyn FnMut(Event<'_>)| {
+    let overflows = |f: &mut dyn FnMut(Event<'_>), counted: &mut u64| {
         for _ in 0..buf.overflow_count() {
+            *counted += 1;
             f(Event::Overflow);
         }
     };
     let mut overflowed = false;
-    for (i, t) in buf.states().enumerate() {
-        pruned_until(&mut f, i, overflowed);
+    for ((i, t), &g) in buf.states().enumerate().zip(buf.generated_at()) {
+        pruned_until(&mut f, &mut counted, i, overflowed);
         if i == at {
-            overflows(&mut f);
+            overflows(&mut f, &mut counted);
             overflowed = true;
-            pruned_until(&mut f, i, true);
+            pruned_until(&mut f, &mut counted, i, true);
         }
+        constrained(&mut f, &mut counted, g.saturating_sub(1));
+        counted += 1;
         f(Event::Kept(t));
     }
-    pruned_until(&mut f, buf.len(), overflowed);
+    pruned_until(&mut f, &mut counted, buf.len(), overflowed);
     if at >= buf.len() && buf.overflowed() {
-        overflows(&mut f);
+        overflows(&mut f, &mut counted);
     }
-    pruned_until(&mut f, usize::MAX, true);
-    let rest = buf
-        .generated_count()
-        .saturating_sub(buf.len() as u64 + buf.overflow_count());
-    for _ in 0..rest {
-        f(Event::Constrained);
-    }
+    pruned_until(&mut f, &mut counted, usize::MAX, true);
+    constrained(&mut f, &mut counted, buf.generated_count());
 }
 
 unsafe extern "C" fn traced_successors(

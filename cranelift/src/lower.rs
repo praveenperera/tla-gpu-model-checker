@@ -1964,6 +1964,16 @@ impl<'a> Tr<'a, '_> {
                 for (k, w) in words.iter().enumerate() {
                     self.b.ins().store(fl, *w, at, 8 * k as i32);
                 }
+                // the state's place among the successors, so the host can place the pruned
+                // ones between the kept ones
+                let g = self
+                    .b
+                    .ins()
+                    .load(types::I64, fl, sink, sink_layout::GENERATED);
+                let gens = self.b.ins().load(types::I64, fl, sink, sink_layout::GEN_AT);
+                let off = self.b.ins().imul_imm_u(len, 8);
+                let at = self.b.ins().iadd(gens, off);
+                self.b.ins().store(fl, g, at, 0);
                 let len1 = self.b.ins().iadd_imm_s(len, 1);
                 self.b.ins().store(fl, len1, sink, sink_layout::LEN);
                 // TLC checks each successor as Next generates it, before the next one prints
