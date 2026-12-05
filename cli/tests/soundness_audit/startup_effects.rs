@@ -1,14 +1,14 @@
-//! TLC evaluates the constant definitions once, at startup, with their file reads and writes.
-//! POSTCONDITION and ALIAS were evaluated by a second generator run after the check's own
-//! writes, so they read what the check wrote rather than what TLC read, and `--build-only` made
-//! the writes a check makes again
+//! TLC evaluates the constant definitions and then the ASSUMEs once, at startup, with their
+//! file reads and writes. POSTCONDITION and ALIAS were evaluated by a second generator run
+//! after the check's own writes, so they read what the check wrote rather than what TLC read,
+//! that run skipped the ASSUMEs' writes, and `--build-only` made the writes a check makes again
 
 use std::path::Path;
 
 use serde_json::Value;
 use tempfile::tempdir;
 
-use crate::harness::{json, warpspec};
+use crate::harness::{counts, json, warpspec};
 use crate::support::{BACKENDS, arg, write_spec};
 
 /// `warpspec check --json` of `name` in `dir`, run there as TLC runs in its working directory
@@ -90,6 +90,36 @@ fn an_alias_reads_the_files_as_startup_did() {
             .collect();
         assert_eq!(got, [(0, 1), (1, 1), (2, 1)], "{b}: {v}");
         assert_eq!(rows(dir.path(), "AL2.csv"), 2, "{b}");
+    }
+}
+
+/// TLC evaluates the ASSUMEs at startup, after the constant definitions, so `Post` reads the
+/// row the ASSUME appended: TLC 2.19 prints "assumed" once, finds no error, 3 distinct of 3
+/// generated states, depth 3, and leaves 2 rows. The second evaluation skipped the ASSUME and
+/// read the file as it was before it, so `Post` was false (exit 10)
+#[test]
+fn a_postcondition_reads_what_an_assume_wrote() {
+    let tla = "---- MODULE AW2 ----\nEXTENDS Naturals, TLC, CSV\nASSUME PrintT(\"assumed\") /\\ CSVWrite(\"%1$s\", <<\"row\">>, \"AW2.csv\")\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == TLCGet(\"distinct\") >= 0 /\\ CSVRecords(\"AW2.csv\") = 2\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPOSTCONDITION Post\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--compact", "16"][..]] {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), "AW2", tla, cfg);
+            std::fs::write(dir.path().join("AW2.csv"), "row\n").unwrap();
+            let (code, v) = check_in(dir.path(), "AW2", b, extra);
+            assert_eq!(code, Some(0), "{b} {extra:?}: {v}");
+            assert_eq!(counts(&v), (3, 3, 3), "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["postcondition"]["checked"][0]["outcome"], "true",
+                "{b} {extra:?}: {v}"
+            );
+            assert_eq!(
+                v["prints"],
+                serde_json::json!(["\"assumed\""]),
+                "{b} {extra:?}: {v}"
+            );
+            assert_eq!(rows(dir.path(), "AW2.csv"), 2, "{b} {extra:?}");
+        }
     }
 }
 

@@ -1566,17 +1566,19 @@ fn startup_pass(g: &Gen) {
 }
 
 /// For an evaluation after the check (ALIAS, POSTCONDITION, `--explain-error`): computes
-/// the definitions TLC computed at startup as the check's generation did, reading files as
-/// its `--io-replay` record says they were, so a definition keeps the value TLC gave it
-/// rather than one read after the check's own writes. What that pass printed and wrote is
-/// left out of the returned mark's [`const_eval::Io::since`], as TLC did it once, before its
-/// search; the evaluation that follows still sees those writes when it reads the file
-pub(crate) fn replay_startup(g: &mut Gen, modules: &[Module]) -> const_eval::IoMark {
+/// the definitions TLC computed at startup and then its ASSUMEs as the check's generation
+/// did, reading files as its `--io-replay` record says they were, so a definition keeps the
+/// value TLC gave it rather than one read after the check's own writes. What that pass
+/// printed and wrote is left out of the returned mark's [`const_eval::Io::since`], as TLC did
+/// it once, before its search; the evaluation that follows still sees those writes, an
+/// ASSUME's included, when it reads the file
+pub(crate) fn replay_startup<'a>(g: &mut Gen<'a>, modules: &'a [Module]) -> const_eval::IoMark {
     g.startup = startup_defs(modules, g)
         .into_iter()
         .map(String::from)
         .collect();
-    startup_pass(g);
+    // the check passed its ASSUMEs, so only what they did outside the spec matters here
+    let _ = check_assumes(g, modules);
     g.builtins.io_mark()
 }
 
@@ -4907,6 +4909,33 @@ pub(crate) const GEN_STACK: usize = 1 << 30;
 /// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG or each
 /// other
 fn refuse_shared_outputs(args: &Args) -> Result<()> {
+    with_outputs(args, |outputs| {
+        distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], outputs)
+    })
+}
+
+/// Refuses a `--meta-out` that is the same file as an input or another output: the record is
+/// opened first, so warpspec reads it even from a run that crashes, and opening it truncates
+/// the file before the run checks its other paths
+fn refuse_shared_meta(args: &Args, meta: &Path) -> Result<()> {
+    with_outputs(args, |outputs| {
+        let read = [
+            ("--explain-error", &args.explain_error),
+            ("--eval-postcondition", &args.eval_postcondition),
+            ("--eval-alias", &args.eval_alias),
+        ];
+        let mut others: Vec<(&str, &Path)> = vec![("SPEC", &args.spec), ("CFG", &args.cfg)];
+        others.extend(
+            read.iter()
+                .filter_map(|(flag, p)| Some((*flag, p.as_deref()?))),
+        );
+        others.extend_from_slice(outputs);
+        distinct_outputs(&others, &[("--meta-out", meta)])
+    })
+}
+
+/// `f` of every output the command line names, each `(flag, path)`
+fn with_outputs<R>(args: &Args, f: impl FnOnce(&[(&str, &Path)]) -> R) -> R {
     let lowerings = lowerings(args);
     // a lowering writes its metadata beside its code
     let metas: Vec<PathBuf> = lowerings
@@ -4928,7 +4957,7 @@ fn refuse_shared_outputs(args: &Args) -> Result<()> {
             .map(|p| ("--gpu-eligibility", p)),
     );
     outputs.extend(args.io_record.as_deref().map(|p| ("--io-record", p)));
-    distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], &outputs)
+    f(&outputs)
 }
 
 fn main() -> Result<()> {
@@ -4936,6 +4965,7 @@ fn main() -> Result<()> {
     let args = Args::parse();
     // first, so warpspec reads the contract even from a run that crashes
     if let Some(p) = &args.meta_out {
+        refuse_shared_meta(&args, p)?;
         meta::start(p)?;
     }
     let out = dispatch(args);

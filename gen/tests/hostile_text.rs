@@ -154,3 +154,48 @@ fn control_lines_in_strings_stay_in_their_print() {
     assert!(record["symmetry_liveness"].is_null());
     assert!(record["failure"].is_null());
 }
+
+/// `--meta-out` naming SPEC, CFG or OUT once truncated that file before the run checked its
+/// paths, so the record replaced the spec, the cfg or the model; each is refused, by any
+/// spelling of the path, and the file is left as it was
+#[test]
+fn a_meta_record_never_overwrites_an_input_or_the_model() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("meta_collision");
+    std::fs::create_dir_all(&dir).unwrap();
+    let files = [
+        (
+            "Grid.tla",
+            "---- MODULE Grid ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n",
+        ),
+        ("Grid.cfg", "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"),
+        ("model.rs", "// the model an earlier run wrote\n"),
+    ];
+    let cases = [
+        ("Grid.tla", "SPEC"),
+        ("./Grid.cfg", "CFG"),
+        ("model.rs", "OUT"),
+    ];
+    for (meta, owner) in cases {
+        for (name, text) in files {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+            .args(["--meta-out", meta, "Grid.tla", "Grid.cfg", "model.rs"])
+            .current_dir(&dir)
+            .output()
+            .unwrap();
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert_eq!(out.status.code(), Some(1), "{meta}: {stderr}");
+        assert!(
+            stderr.contains(&format!("--meta-out {meta} is the same file as {owner}")),
+            "{meta}: {stderr}"
+        );
+        for (name, text) in files {
+            assert_eq!(
+                std::fs::read_to_string(dir.join(name)).unwrap(),
+                text,
+                "{meta} changed {name}"
+            );
+        }
+    }
+}
