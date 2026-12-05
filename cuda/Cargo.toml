@@ -14,12 +14,12 @@ eyre = "0.6"
 libloading = "0.9"
 serde_json = { version = "1", features = ["preserve_order"] }
 sha2 = "0.10"
-warpspec-cachefile = { path = "../cachefile" }
-warpspec-lir = { path = "../lir" }
-warpspec-ptx = { path = "../ptx" }
-warpspec-trace = { path = "../trace" }
+warpspec-cachefile = { workspace = true }
+warpspec-lir = { workspace = true }
+warpspec-ptx = { workspace = true }
+warpspec-trace = { workspace = true }
 
 [dev-dependencies]
 # the host simulator of the PTX kernels, which the liveness driver's tests run on
-warpspec-ptx = { path = "../ptx", features = ["host"] }
+warpspec-ptx = { workspace = true, features = ["host"] }
 tempfile = "3"
