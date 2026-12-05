@@ -244,11 +244,11 @@ pub fn seq_fit(ew: u32, bits: u32) -> usize {
         .unwrap_or(0)
 }
 
-/// The most elements a packed sequence may hold, whatever its elements' width: the staging
-/// unrolls a loop per element, and a counterexample's decoder reads no longer sequence. With
-/// each element in one word, it also keeps every cap times element width the staging
-/// computes in u32, a temporary's cap plus one or two caps summed included, below 2^24
-pub const MAX_SEQ_LEN: usize = 1 << 16;
+/// The most elements a packed sequence may hold, whatever its elements' width, which matters
+/// for zero-width elements, as wider ones meet `MAX_SEQ_BITS` first: it keeps every cap the
+/// staging computes in u32, a temporary's cap plus one or two caps summed included, and every
+/// cap times element width of a layout that fits, below 2^26
+pub const MAX_SEQ_LEN: usize = 1 << 24;
 
 /// The members a sparse set holds when no `Cardinality(v) <= k` bound gives its capacity
 pub const DEFAULT_SET_CAP: usize = 16;

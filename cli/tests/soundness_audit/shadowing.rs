@@ -287,3 +287,78 @@ fn startup_constants_follow_tlcs_level_bound() {
         }
     }
 }
+
+/// A local copy of a module whose operators TLC replaces with Java, `Bags` from tla2tools or
+/// `Functions` from CommunityModules: TLC binds the Java by module and operator name, so it
+/// ignores the copy's definitions. A copy that changes one is refused; one that keeps every
+/// built-in definition and adds its own checks as TLC does
+#[test]
+fn local_copies_of_java_modules_keep_tlcs_operators() {
+    let functions = std::fs::read_to_string(
+        crate::harness::repo().join("third_party/CommunityModules/modules/Functions.tla"),
+    )
+    .expect("CommunityModules' Functions");
+    let bags = warpspec_syntax::standard_source("Bags").expect("the built-in Bags");
+    // TLC's Java SetToBag gives each element one copy, whatever the copy says: violated by
+    // the initial state (exit 12)
+    let bag_spec = "---- MODULE Counter ----\nEXTENDS Naturals, Bags\nVARIABLE x\nInit == x = SetToBag({1, 2})\nNext == UNCHANGED x\nInv == x[1] = 2\n====\n";
+    // TLC's Java IsInjective holds on [i \in 1..2 |-> i]: no error (exit 0), 1 distinct of 2
+    // generated states, depth 1
+    let func_spec = "---- MODULE Counter ----\nEXTENDS Naturals, Functions\nVARIABLE x\nInit == x = [i \\in 1..2 |-> i]\nNext == UNCHANGED x\nInv == IsInjective(x)\n====\n";
+    let refused = [
+        (
+            "Bags",
+            bags.replacen(
+                "SetToBag(S) == [e \\in S |-> 1]",
+                "SetToBag(S) == [e \\in S |-> 2]",
+                1,
+            ),
+            bag_spec,
+            "Bags!SetToBag",
+        ),
+        (
+            "Functions",
+            functions.replacen(
+                "IsInjective(f) == \\A a,b \\in DOMAIN f : f[a] = f[b] => a = b",
+                "IsInjective(f) == FALSE",
+                1,
+            ),
+            func_spec,
+            "Functions!IsInjective",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (module, text, tla, op) in &refused {
+            let base = if *module == "Bags" {
+                bags
+            } else {
+                functions.as_str()
+            };
+            assert_ne!(text, base, "{module} defines the replaced operator");
+            let (code, v) = beside(module, text, tla, backend);
+            assert_eq!(code, Some(1), "{module} on {backend}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "generation",
+                "{module} on {backend}: {v}"
+            );
+            let message = v["error"]["message"].as_str().expect("a message");
+            assert!(
+                message.contains(&format!("{op} is implemented by TLC in Java")),
+                "{module} on {backend}: {message}"
+            );
+        }
+        let end = bags.find("\n====").expect("the module's end");
+        let extended = format!("{}\nOwnHelper == 1{}", &bags[..end], &bags[end..]);
+        let (code, v) = beside("Bags", &extended, bag_spec, backend);
+        assert_eq!(code, Some(12), "extended Bags on {backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(
+            v["trace"].as_array().map(Vec::len),
+            Some(1),
+            "{backend}: {v}"
+        );
+        let (code, v) = beside("Functions", &functions, func_spec, backend);
+        assert_eq!(code, Some(0), "unmodified Functions on {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+    }
+}

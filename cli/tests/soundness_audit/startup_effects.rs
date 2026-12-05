@@ -1,0 +1,122 @@
+//! TLC evaluates the constant definitions once, at startup, with their file reads and writes.
+//! POSTCONDITION and ALIAS were evaluated by a second generator run after the check's own
+//! writes, so they read what the check wrote rather than what TLC read, and `--build-only` made
+//! the writes a check makes again
+
+use std::path::Path;
+
+use serde_json::Value;
+use tempfile::tempdir;
+
+use crate::harness::{json, warpspec};
+use crate::support::{BACKENDS, arg, write_spec};
+
+/// `warpspec check --json` of `name` in `dir`, run there as TLC runs in its working directory
+fn check_in(dir: &Path, name: &str, backend: &str, extra: &[&str]) -> (Option<i32>, Value) {
+    let (p, c) = (
+        dir.join(format!("{name}.tla")),
+        dir.join(format!("{name}.cfg")),
+    );
+    let mut args = vec![
+        "check",
+        arg(&p),
+        arg(&c),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ];
+    args.extend_from_slice(extra);
+    let out = warpspec(&args)
+        .current_dir(dir)
+        .output()
+        .expect("run warpspec");
+    (out.status.code(), json(&out))
+}
+
+/// The lines of the CSV file `name` in `dir`
+fn rows(dir: &Path, name: &str) -> usize {
+    std::fs::read_to_string(dir.join(name))
+        .expect("the CSV file")
+        .lines()
+        .count()
+}
+
+/// `N` reads the file before `W` appends to it, so TLC 2.19 evaluates `N = 1` and finds the
+/// POSTCONDITION false (exit 10), leaving 2 rows; the second evaluation read the 2 rows and
+/// passed
+#[test]
+fn a_postcondition_reads_the_files_as_startup_did() {
+    let tla = "---- MODULE PC6 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nN == CSVRecords(\"PC6.csv\")\nW == CSVWrite(\"%1$s\", <<\"row\">>, \"PC6.csv\")\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == TLCGet(\"distinct\") >= 0 /\\ N = 2\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--compact", "16"][..]] {
+            let dir = tempdir().unwrap();
+            write_spec(dir.path(), "PC6", tla, cfg);
+            std::fs::write(dir.path().join("PC6.csv"), "row\n").unwrap();
+            let (code, v) = check_in(dir.path(), "PC6", b, extra);
+            assert_eq!(code, Some(10), "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["violation"]["kind"], "postcondition",
+                "{b} {extra:?}: {v}"
+            );
+            assert_eq!(v["violation"]["property"], "Post", "{b} {extra:?}: {v}");
+            assert_eq!(rows(dir.path(), "PC6.csv"), 2, "{b} {extra:?}");
+        }
+    }
+}
+
+/// TLC 2.19 prints `n = 1`, what `N` read before `W` appended, in every state of the aliased
+/// trace of `Inv`'s violation (exit 12, 3 states)
+#[test]
+fn an_alias_reads_the_files_as_startup_did() {
+    let tla = "---- MODULE AL2 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nN == CSVRecords(\"AL2.csv\")\nW == CSVWrite(\"%1$s\", <<\"row\">>, \"AL2.csv\")\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nInv == x < 2\nAl == [x |-> x, n |-> N]\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Al\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "AL2", tla, cfg);
+        std::fs::write(dir.path().join("AL2.csv"), "row\n").unwrap();
+        let (code, v) = check_in(dir.path(), "AL2", b, &[]);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        let got: Vec<(i64, i64)> = trace
+            .iter()
+            .map(|s| {
+                (
+                    s["vars"]["x"].as_i64().expect("x"),
+                    s["vars"]["n"].as_i64().expect("n"),
+                )
+            })
+            .collect();
+        assert_eq!(got, [(0, 1), (1, 1), (2, 1)], "{b}: {v}");
+        assert_eq!(rows(dir.path(), "AL2.csv"), 2, "{b}");
+    }
+}
+
+/// `--build-only` builds the model without the constants' prints and writes, so building and
+/// then checking writes the row once, as one TLC run does; constants that need a process's
+/// output to generate still run it, as the build needs it
+#[test]
+fn build_only_makes_no_writes_the_check_makes() {
+    let tla = "---- MODULE G1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nC == PrintT(\"const\") /\\ CSVWrite(\"%1$s\", <<\"c\">>, \"G1.csv\")\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(
+            dir.path(),
+            "G1",
+            tla,
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        let (code, v) = check_in(dir.path(), "G1", b, &["--build-only"]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert!(
+            !dir.path().join("G1.csv").exists(),
+            "{b}: --build-only wrote"
+        );
+        assert_eq!(v["prints"], Value::Array(Vec::new()), "{b}: {v}");
+        let (code, v) = check_in(dir.path(), "G1", b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(["\"const\""]), "{b}: {v}");
+        assert_eq!(rows(dir.path(), "G1.csv"), 1, "{b}");
+    }
+}

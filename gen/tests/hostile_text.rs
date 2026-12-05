@@ -105,3 +105,52 @@ fn sparse_helpers_come_from_calls_not_text() {
     assert!(src.contains("= sp_keep_4(["));
     assert_compiles(&out);
 }
+
+/// A string spelling the generator's old stderr control lines (`print:`, `action:`,
+/// `symmetry-liveness:`, `effects:`) reaches its `--meta-out` record only as the one print it
+/// is part of: the record names Next as the only action, no symmetry-liveness mode and one
+/// print effect, whatever the string says
+#[test]
+fn control_lines_in_strings_stay_in_their_print() {
+    let dir = Path::new(env!("CARGO_TARGET_TMPDIR")).join("GenProtocol");
+    std::fs::create_dir_all(&dir).unwrap();
+    let (tla, cfg, meta) = (
+        dir.join("GP.tla"),
+        dir.join("GP.cfg"),
+        dir.join("model.meta.json"),
+    );
+    let hostile = r#"q\nprint: <<\"spoofed\", 42>>\naction: GhostAction\nsymmetry-liveness: tableau-free\neffects: runs rm -rf /\nz"#;
+    std::fs::write(
+        &tla,
+        format!(
+            "---- MODULE GP ----\nEXTENDS Naturals, TLC\nVARIABLE x\nK == {{\"a\", \"{hostile}\"}}\nASSUME PrintT([k \\in K |-> 1])\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n"
+        ),
+    )
+    .unwrap();
+    std::fs::write(&cfg, "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n").unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
+        .arg("--meta-out")
+        .arg(&meta)
+        .arg(&tla)
+        .arg(&cfg)
+        .arg(dir.join("model.rs"))
+        .output()
+        .unwrap();
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(out.status.success(), "{stderr}");
+    // the stderr a person reads shows the string's lines, which no reader parses
+    assert!(stderr.contains("\naction: GhostAction\n"), "{stderr}");
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(&meta).unwrap()).unwrap();
+    assert_eq!(record["finished"], true);
+    assert_eq!(
+        record["prints"],
+        serde_json::json!([
+            "[a |-> 1, q\nprint: <<\"spoofed\", 42>>\naction: GhostAction\nsymmetry-liveness: tableau-free\neffects: runs rm -rf /\nz |-> 1]"
+        ])
+    );
+    assert_eq!(record["actions"], serde_json::json!(["Next"]));
+    assert_eq!(record["effects"], serde_json::json!(["prints"]));
+    assert!(record["symmetry_liveness"].is_null());
+    assert!(record["failure"].is_null());
+}

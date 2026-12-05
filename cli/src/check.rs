@@ -793,6 +793,12 @@ pub(crate) fn prepare(
     // check drops it, which stops its generator rather than waiting out its run
     let generation = match speculative.filter(|_| zero).and_then(Speculative::finish) {
         Some(g) => g,
+        // constants that need what a skipped effect gives, such as IOExec's output, build
+        // only by performing it
+        None if opts.build_only => match generate_for(&plan, &backend, zero, Run::Build) {
+            Err(f) if f.effects.any_skipped() => generate_for(&plan, &backend, zero, Run::Check),
+            r => r,
+        },
         None => generate_for(&plan, &backend, zero, Run::Check),
     };
     let Generation {
@@ -1084,6 +1090,9 @@ enum Run<'a> {
     Speculative(&'a crate::proc::Cancel),
     /// The check's own, which prints and writes them as TLC does
     Check,
+    /// A `--build-only` check's, which runs no search, so it skips them for the check that
+    /// runs the model to make, unless the model cannot be built without them
+    Build,
 }
 
 impl Drop for Speculative {
@@ -1179,6 +1188,7 @@ fn generate_for(
     }
     let (effects, cancel) = match run {
         Run::Speculative(c) => (EffectMode::Skip { replay: None }, Some(c)),
+        Run::Build => (EffectMode::Skip { replay: None }, None),
         // what the constants' files held before this run wrote them stays in the scratch
         // directory, for a second run that lowers the model for the CPU
         Run::Check => (

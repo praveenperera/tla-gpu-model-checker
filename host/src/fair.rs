@@ -1004,14 +1004,14 @@ fn par<S: Send>(
 }
 
 /// An element type whose all-zero bytes are a valid value
-trait Zero: Copy {}
+pub(crate) trait Zero: Copy {}
 impl Zero for u32 {}
 impl Zero for u64 {}
 
 /// A zeroed buffer of `n` entries of `words` elements. The zeroed allocation leaves untouched
 /// pages unmapped, so generous capacities cost only what is used, and one the system refuses
 /// is an error rather than an abort
-fn zeroed<T: Zero>(n: u64, words: u64, what: &str) -> Result<Vec<T>> {
+pub(crate) fn zeroed<T: Zero>(n: u64, words: u64, what: &str) -> Result<Vec<T>> {
     let len = buf_len::<T>(n, words, what)?;
     if len == 0 {
         return Ok(Vec::new());

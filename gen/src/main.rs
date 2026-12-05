@@ -2214,10 +2214,11 @@ impl<'a> Gen<'a> {
                 // CONSTRAINT is then evaluated on it, as a sparse set's is
                 let cap_room = from_constraint && cap_room;
                 let h = h as usize;
-                // a bound no layout holds, such as `Len(s) <= 2^30`, gives no cap: the
-                // sequence is encoded as one without a bound, which a longer value overflows
-                // and widens, and the bound stays a check
-                if wide(h) || h > ty::MAX_SEQ_LEN {
+                // a bound past any sequence the encoding holds, such as `Len(s) <= 2^30`,
+                // gives no cap: the sequence is encoded as one without a bound, which a longer
+                // value overflows and widens, and the bound stays a check. A smaller bound too
+                // wide for 16 words is the cap, and the layout refuses it
+                if h > ty::MAX_SEQ_LEN {
                     return Applied::No;
                 }
                 let room = if cap_room {
@@ -3313,18 +3314,47 @@ fn compile_staged(
             continue;
         }
         let mut ok = true;
+        // TLC's error evaluating a CONSTRAINT on this state, which ends Init as one Init raises
+        let mut raised = None;
         for c in &cfg.constraints {
             // TLC stops at the first CONSTRAINT that is false, so the ones after it never fail
             if !ok {
                 break;
             }
-            match g
-                .ev(&mut cx, &None, checked(&g, &named, c).unwrap())
-                .map_err(e)?
-            {
-                V::C(CV::Bool(x)) => ok &= x,
-                v => bail!("constraint {c} on an initial state is not constant: {v:?}"),
+            match g.ev(&mut cx, &None, checked(&g, &named, c).unwrap()) {
+                Ok(V::C(CV::Bool(x))) => ok &= x,
+                Err(m) => match m.strip_prefix(EVAL_ERROR) {
+                    Some(why) => {
+                        raised = Some(why.to_string());
+                        break;
+                    }
+                    None => return Err(e(m)),
+                },
+                Ok(v) => bail!("constraint {c} on an initial state is not constant: {v:?}"),
             }
+            // the state is constant, so a check left is a false one, raised where it raises
+            if let Some((_, k)) = cx.checks.iter().find(|(c, k)| c == "false" && k.raises()) {
+                raised = Some(
+                    match k {
+                        stage::Kind::Assert => "the first argument of Assert evaluated to FALSE",
+                        _ => "an evaluation error, such as a function applied outside its domain",
+                    }
+                    .to_string(),
+                );
+                break;
+            }
+        }
+        if let Some(why) = raised {
+            if init.is_empty() && init_pruned.is_empty() {
+                return Err(init_eval_error(&why));
+            }
+            // as an Init branch that raises after the first initial states
+            notes.push(
+                "a CONSTRAINT raises TLC's error on an initial state after the first, so the run checks those and then stops on it, as TLC does".to_string(),
+            );
+            init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
+            cut = Some(i);
+            break;
         }
         if let Some((c, _)) = cx.checks.first() {
             bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");

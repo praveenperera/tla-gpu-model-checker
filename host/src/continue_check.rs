@@ -170,7 +170,7 @@ fn rank<P: Spec>(f: Failure) -> (u8, u32) {
 /// with a trace to the first state of each kind unless `t` asks for none
 pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, deadlock: bool) -> Result<Value> {
     let t_alloc = Instant::now();
-    let table = FpTable::new(slots);
+    let table = FpTable::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut tot = Totals::default();

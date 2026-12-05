@@ -50,6 +50,8 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- A string in a spec can no longer change a check's verdict by mimicking the generator's output, a sequence bound past 2^16 no longer wraps the layout into a false pass, and a local `Bags` or CommunityModules copy that changes an operator TLC runs as Java is refused.
+- POSTCONDITION, ALIAS and `--explain-error` read files as the check found them, a `CONSTRAINT` error on an initial state stops as TLC does, `--build-only` skips the constants' prints and writes, and a table too large for memory stops with an error instead of aborting.
 
 ## [0.2.1] - 2026-12-03
 

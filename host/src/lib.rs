@@ -392,12 +392,8 @@ fn err_message(err: u64, inv: &str) -> Option<String> {
 struct Table(Box<[AtomicU64]>);
 
 impl Table {
-    fn new(cap: u64) -> Self {
-        // a zeroed boxed slice comes from calloc, so untouched pages stay unmapped
-        let zeros = vec![0u64; cap as usize].into_boxed_slice();
-        // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
-        let atomics = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
-        Self(atomics)
+    fn new(cap: u64) -> Result<Self> {
+        Ok(Self(crate::generated::zeroed_atomics(cap, 1, "the fingerprint table")?))
     }
 
     /// 0 = present, 1 = added, 2 = full
@@ -494,7 +490,7 @@ fn parse_threads(s: &str) -> std::result::Result<usize, String> {
 
 fn cpu_bfs(p: Params, threads: usize, slots: u64) -> Result<Value> {
     let t_alloc = Instant::now();
-    let table = Table::new(slots);
+    let table = Table::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut tot = Totals::default();

@@ -1203,13 +1203,18 @@ pub(crate) fn with_installed<M: Registry, F: WithModel>(args: &GenArgs, f: F) ->
 /// Open-addressing set of nonzero 64-bit fingerprints, the CPU twin of the kernel's set
 pub(crate) struct FpTable(pub(crate) Box<[AtomicU64]>);
 
+/// `n` zeroed entries of `words` atomic words, `what` naming them in the error the system's
+/// refusal gives, since the in-process runner cannot report an allocation that aborts
+pub(crate) fn zeroed_atomics(n: u64, words: u64, what: &str) -> Result<Box<[AtomicU64]>> {
+    // a zeroed allocation leaves untouched pages unmapped, so a generous table costs what it holds
+    let zeros = crate::fair::zeroed::<u64>(n, words, what)?.into_boxed_slice();
+    // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
+    Ok(unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) })
+}
+
 impl FpTable {
-    pub(crate) fn new(cap: u64) -> Self {
-        // a zeroed boxed slice comes from calloc, so untouched pages stay unmapped
-        let zeros = vec![0u64; cap as usize].into_boxed_slice();
-        // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
-        let atomics = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
-        Self(atomics)
+    pub(crate) fn new(cap: u64) -> Result<Self> {
+        Ok(Self(zeroed_atomics(cap, 1, "the fingerprint table")?))
     }
 
     /// 0 = present, 1 = added, 2 = full
@@ -1288,9 +1293,7 @@ impl CSet {
             bail!("--compact takes {}..=2^32 buckets", cset::MIN_NB);
         }
 
-        let zeros = vec![0u64; nb as usize * cset::WORDS].into_boxed_slice();
-        // SAFETY: AtomicU64 has the size and alignment of u64, and the box owns the slice
-        let w = unsafe { Box::from_raw(Box::into_raw(zeros) as *mut [AtomicU64]) };
+        let w = zeroed_atomics(nb, cset::WORDS as u64, "the --compact set")?;
         Ok(Self { g: cset::Geo::new(nb), w })
     }
 
@@ -1541,7 +1544,7 @@ fn filter_insert<P: Spec>(
 fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck: &CheckpointArgs, deadlock: bool) -> Result<Value> {
     let mut ck = Session::open::<P>(ck, Mode::Compact, deadlock)?;
     let t_alloc = Instant::now();
-    let level = FpTable::new(slots);
+    let level = FpTable::new(slots)?;
     let v = CSet::new(nb)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
@@ -1969,7 +1972,7 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: 
 
 /// `t` with twice the slots, its keys inserted across `threads`
 fn doubled<P: Spec>(t: &FpTable, threads: usize) -> Result<FpTable> {
-    let new = FpTable::new(t.0.len() as u64 * 2);
+    let new = FpTable::new(t.0.len() as u64 * 2)?;
     let lost: u64 = par_over(&[&t.0[..]], threads, || 0u64, |lost, a| {
         let fp = a.load(Ordering::Relaxed);
         if fp != 0 {
@@ -2258,7 +2261,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
 
     let mut ck = Session::open::<P>(ck, Mode::Plain, deadlock)?;
     let t_alloc = Instant::now();
-    let mut table = FpTable::new(slots);
+    let mut table = FpTable::new(slots)?;
     let alloc_s = t_alloc.elapsed().as_secs_f64();
     let start = Instant::now();
     let mut tot = Totals::default();
