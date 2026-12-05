@@ -20,6 +20,7 @@ use std::rc::Rc;
 use serde_json::{Value as Json, json};
 
 use crate::error::{Fault, R};
+use crate::list::{List, Part, mix};
 
 /// The most members a lazy set may list
 pub const LIST_LIMIT: u64 = 1 << 22;
@@ -111,13 +112,13 @@ pub enum Value {
     Str(Atom),
     Model(Atom),
     /// Members sorted in TLC's order, without duplicates
-    Set(Rc<[Value]>),
+    Set(List<Value>),
     /// A tuple, a sequence, or any function on `1..n`
-    Seq(Rc<[Value]>),
+    Seq(List<Value>),
     /// A function on a nonempty set of strings, sorted by field
-    Rec(Rc<[(Atom, Value)]>),
+    Rec(List<(Atom, Value)>),
     /// Any other function, sorted by key
-    Fun(Rc<[(Value, Value)]>),
+    Fun(List<(Value, Value)>),
     /// A set not listed
     Lazy(Rc<Lazy>),
 }
@@ -164,12 +165,12 @@ impl Value {
 
     /// The empty set
     pub fn empty_set() -> Value {
-        Value::Set(Rc::from(Vec::new()))
+        Value::Set(List::from(Vec::new()))
     }
 
     /// The empty sequence
     pub fn empty_seq() -> Value {
-        Value::Seq(Rc::from(Vec::new()))
+        Value::Seq(List::from(Vec::new()))
     }
 
     pub fn kind(&self) -> Kind {
@@ -225,12 +226,12 @@ impl Value {
             normalize_in_place(x)?;
         }
         unsorted(sort_dedup(&mut xs), "a set")?;
-        Ok(Value::Set(Rc::from(xs)))
+        Ok(Value::Set(List::from(xs)))
     }
 
     /// A set from members already sorted and deduplicated
     pub(crate) fn set_sorted(xs: Vec<Value>) -> Value {
-        Value::Set(Rc::from(xs))
+        Value::Set(List::from(xs))
     }
 
     /// A sequence or tuple
@@ -238,7 +239,7 @@ impl Value {
         for x in &mut xs {
             normalize_in_place(x)?;
         }
-        Ok(Value::Seq(Rc::from(xs)))
+        Ok(Value::Seq(List::from(xs)))
     }
 
     /// A function from its graph, keys in any order and distinct, in its canonical form
@@ -263,11 +264,11 @@ impl Value {
             return Ok(Value::empty_seq());
         }
         fs.sort_by(|a, b| a.0.cmp(&b.0));
-        Ok(Value::Rec(Rc::from(fs)))
+        Ok(Value::Rec(List::from(fs)))
     }
 
     /// The members of a set, listed
-    pub fn members(&self) -> R<Rc<[Value]>> {
+    pub fn members(&self) -> R<List<Value>> {
         match self {
             Value::Set(xs) => Ok(xs.clone()),
             Value::Lazy(l) => match materialize(l)? {
@@ -541,10 +542,14 @@ impl PartialEq for Value {
             (Value::Int(a), Value::Int(b)) => a == b,
             (Value::Str(a), Value::Str(b)) | (Value::Model(a), Value::Model(b)) => a == b,
             (Value::Set(a), Value::Set(b)) | (Value::Seq(a), Value::Seq(b)) => {
-                Rc::ptr_eq(a, b) || a[..] == b[..]
+                List::ptr_eq(a, b) || (a.may_equal(b) && a[..] == b[..])
             }
-            (Value::Rec(a), Value::Rec(b)) => Rc::ptr_eq(a, b) || a[..] == b[..],
-            (Value::Fun(a), Value::Fun(b)) => Rc::ptr_eq(a, b) || a[..] == b[..],
+            (Value::Rec(a), Value::Rec(b)) => {
+                List::ptr_eq(a, b) || (a.may_equal(b) && a[..] == b[..])
+            }
+            (Value::Fun(a), Value::Fun(b)) => {
+                List::ptr_eq(a, b) || (a.may_equal(b) && a[..] == b[..])
+            }
             (Value::Lazy(a), Value::Lazy(b)) => a == b,
             _ => false,
         }
@@ -555,58 +560,83 @@ impl Eq for Value {}
 
 impl Hash for Value {
     fn hash<H: Hasher>(&self, state: &mut H) {
+        state.write_u64(self.hash64());
+    }
+}
+
+/// The kinds' seeds of [`Value::hash64`], which keep a value of one kind from hashing as a
+/// value of another with the same payload
+const H_BOOL: u64 = 0x9e37_79b9_7f4a_7c15;
+const H_INT: u64 = 0x6a09_e667_f3bc_c908;
+const H_STR: u64 = 0xbb67_ae85_84ca_a73b;
+const H_MODEL: u64 = 0x3c6e_f372_fe94_f82b;
+const H_SET: u64 = 0xa54f_f53a_5f1d_36f1;
+const H_SEQ: u64 = 0x510e_527f_ade6_82d1;
+const H_REC: u64 = 0x9b05_688c_2b3e_6c1f;
+const H_FUN: u64 = 0x1f83_d9ab_fb41_bd6b;
+const H_LAZY: u64 = 0x5be0_cd19_137e_2179;
+
+impl Value {
+    /// The structural hash, equal for structurally equal values; a compound value's is
+    /// computed once and kept with its parts
+    pub fn hash64(&self) -> u64 {
         match self {
-            Value::Bool(b) => {
-                state.write_u8(0);
-                b.hash(state);
-            }
-            Value::Int(i) => {
-                state.write_u8(1);
-                i.hash(state);
-            }
-            Value::Str(a) => {
-                state.write_u8(2);
-                a.hash(state);
-            }
-            Value::Model(a) => {
-                state.write_u8(3);
-                a.hash(state);
-            }
-            Value::Set(xs) => {
-                state.write_u8(4);
-                state.write_usize(xs.len());
-                for x in xs.iter() {
-                    x.hash(state);
-                }
-            }
-            Value::Seq(xs) => {
-                state.write_u8(5);
-                state.write_usize(xs.len());
-                for x in xs.iter() {
-                    x.hash(state);
-                }
-            }
-            Value::Rec(fs) => {
-                state.write_u8(6);
-                state.write_usize(fs.len());
-                for (a, v) in fs.iter() {
-                    a.hash(state);
-                    v.hash(state);
-                }
-            }
-            Value::Fun(kv) => {
-                state.write_u8(7);
-                state.write_usize(kv.len());
-                for (k, v) in kv.iter() {
-                    k.hash(state);
-                    v.hash(state);
-                }
-            }
+            Value::Bool(b) => mix(H_BOOL ^ u64::from(*b)),
+            Value::Int(i) => mix(H_INT ^ *i as u64),
+            Value::Str(a) => mix(H_STR ^ u64::from(a.0.rank)),
+            Value::Model(a) => mix(H_MODEL ^ u64::from(a.0.rank)),
+            Value::Set(xs) => mix(H_SET ^ xs.content_hash()),
+            Value::Seq(xs) => mix(H_SEQ ^ xs.content_hash()),
+            Value::Rec(fs) => mix(H_REC ^ fs.content_hash()),
+            Value::Fun(kv) => mix(H_FUN ^ kv.content_hash()),
             Value::Lazy(l) => {
-                state.write_u8(8);
-                l.hash(state);
+                let mut h = crate::list::Prehashed::default();
+                l.hash(&mut h);
+                mix(H_LAZY ^ h.finish())
             }
         }
+    }
+
+    /// Whether a model value is in the value, at any depth: a value without one is its own
+    /// image under every SYMMETRY permutation. A lazy set is taken to hold one
+    pub fn has_model(&self) -> bool {
+        match self {
+            Value::Bool(_) | Value::Int(_) | Value::Str(_) => false,
+            Value::Model(_) | Value::Lazy(_) => true,
+            Value::Set(xs) | Value::Seq(xs) => xs.has_model(),
+            Value::Rec(fs) => fs.has_model(),
+            Value::Fun(kv) => kv.has_model(),
+        }
+    }
+}
+
+impl Part for Value {
+    fn part_hash(&self) -> u64 {
+        self.hash64()
+    }
+
+    fn part_model(&self) -> bool {
+        self.has_model()
+    }
+}
+
+impl Part for (Atom, Value) {
+    fn part_hash(&self) -> u64 {
+        mix(mix(H_STR ^ u64::from(self.0.0.rank)) ^ self.1.hash64().rotate_left(32))
+    }
+
+    fn part_model(&self) -> bool {
+        self.1.has_model()
+    }
+}
+
+impl Part for (Value, Value) {
+    fn part_hash(&self) -> u64 {
+        mix(self.0.hash64() ^ self.1.hash64().rotate_left(32))
+    }
+
+    fn part_model(&self) -> bool {
+        self.0.has_model() || self.1.has_model()
     }
 }
 
@@ -789,7 +819,7 @@ pub fn eq(a: &Value, b: &Value) -> R<bool> {
             }
         }
         (Value::Set(x), Value::Set(y)) => {
-            if Rc::ptr_eq(x, y) {
+            if List::ptr_eq(x, y) {
                 return Ok(true);
             }
             if x.len() != y.len() {
@@ -1068,7 +1098,7 @@ pub(crate) fn fun_sorted(kv: Vec<(Value, Value)>) -> Value {
                 .collect(),
         );
     }
-    Value::Fun(Rc::from(kv))
+    Value::Fun(List::from(kv))
 }
 
 fn normalize_in_place(v: &mut Value) -> R<()> {
@@ -1241,7 +1271,7 @@ pub fn materialize(l: &Lazy) -> R<Value> {
             }
         }
         Lazy::RecSet(fs) => {
-            let sets: Vec<Rc<[Value]>> = fs.iter().map(|(_, s)| s.members()).collect::<R<_>>()?;
+            let sets: Vec<List<Value>> = fs.iter().map(|(_, s)| s.members()).collect::<R<_>>()?;
             if sets.iter().any(|s| s.is_empty()) {
                 return Ok(Value::empty_set());
             }
@@ -1254,7 +1284,7 @@ pub fn materialize(l: &Lazy) -> R<Value> {
                     .zip(&sets)
                     .map(|(((a, _), &i), s)| (a.clone(), s[i].clone()))
                     .collect();
-                out.push(Value::Rec(Rc::from(rec)));
+                out.push(Value::Rec(List::from(rec)));
                 let mut j = fs.len();
                 loop {
                     if j == 0 {
@@ -1270,7 +1300,7 @@ pub fn materialize(l: &Lazy) -> R<Value> {
             }
         }
         Lazy::Product(ss) => {
-            let sets: Vec<Rc<[Value]>> = ss.iter().map(Value::members).collect::<R<_>>()?;
+            let sets: Vec<List<Value>> = ss.iter().map(Value::members).collect::<R<_>>()?;
             if sets.iter().any(|s| s.is_empty()) {
                 return Ok(Value::empty_set());
             }

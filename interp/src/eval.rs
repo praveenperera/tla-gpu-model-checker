@@ -8,6 +8,7 @@ use std::time::Instant;
 
 use crate::error::{Fault, R};
 use crate::ir::{Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot};
+use crate::list::List;
 use crate::load::Program;
 use crate::value::{self, Lazy, Value};
 
@@ -426,7 +427,7 @@ impl<'p> Machine<'p> {
                     let k = if single {
                         keys[0].clone()
                     } else {
-                        Value::Seq(Rc::from(keys.to_vec()))
+                        Value::Seq(List::from(keys.to_vec()))
                     };
                     // an outer label or build keeps its own, stricter mode
                     let was = self.effects.get();
@@ -1048,7 +1049,7 @@ impl<'p> Machine<'p> {
 }
 
 /// The members of a set value, listed
-pub(crate) fn set_members(s: &Value) -> R<Rc<[Value]>> {
+pub(crate) fn set_members(s: &Value) -> R<List<Value>> {
     s.members()
 }
 
@@ -1057,8 +1058,8 @@ pub(crate) enum Members {
     Interval(i64, usize),
     /// `SUBSET` of a listed set, each subset made when it is reached, so a search that stops
     /// at a limit never lists them all
-    Subset(Rc<[Value]>, usize),
-    Listed(Rc<[Value]>),
+    Subset(List<Value>, usize),
+    Listed(List<Value>),
 }
 
 impl Members {
@@ -1143,7 +1144,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value) -> R<Value> {
             let i = k.as_int()? as usize - 1;
             let mut v = xs.to_vec();
             v[i] = new;
-            Value::Seq(Rc::from(v))
+            Value::Seq(List::from(v))
         }
         Value::Rec(fs) => {
             let Value::Str(a) = k else {
@@ -1153,7 +1154,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value) -> R<Value> {
             if let Some(slot) = v.iter_mut().find(|(n, _)| n == a) {
                 slot.1 = new;
             }
-            Value::Rec(Rc::from(v))
+            Value::Rec(List::from(v))
         }
         Value::Fun(kv) => {
             let mut v = kv.to_vec();
@@ -1163,7 +1164,7 @@ pub(crate) fn replace_at(f: &Value, k: &Value, new: Value) -> R<Value> {
                     break;
                 }
             }
-            Value::Fun(Rc::from(v))
+            Value::Fun(List::from(v))
         }
         _ => unreachable!("only a function has a key in its domain"),
     })

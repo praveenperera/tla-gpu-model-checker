@@ -18,6 +18,7 @@ use crate::eval::{
     push,
 };
 use crate::ir::{Expr, OpId};
+use crate::list::List;
 use crate::value::{self, Value};
 
 /// The action a successor comes from, as TLC splits Next into actions: the innermost
@@ -25,7 +26,7 @@ use crate::value::{self, Value};
 #[derive(Clone, Debug)]
 pub(crate) struct Act {
     pub name: Rc<str>,
-    args: Option<Rc<[Value]>>,
+    args: Option<List<Value>>,
     fixed: bool,
 }
 
@@ -34,7 +35,7 @@ pub(crate) struct Act {
 #[derive(Clone, Debug)]
 pub(crate) struct Label {
     pub name: Rc<str>,
-    pub args: Option<Rc<[Value]>>,
+    pub args: Option<List<Value>>,
 }
 
 impl Label {
@@ -647,14 +648,14 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// The values of an action's constant arguments, which only label its steps, so one TLC
     /// would never evaluate leaves the label without them rather than fail the step, and one
     /// that prints, sets or draws leaves it without them rather than do so
-    fn arg_values(&self, args: &'p [Expr], env: &Env<'p>) -> Option<Rc<[Value]>> {
+    fn arg_values(&self, args: &'p [Expr], env: &Env<'p>) -> Option<List<Value>> {
         let cx = self.cx();
         let was = self.m.effects.replace(Effects::Label);
         let vals = args
             .iter()
             .map(|a| self.m.eval(a, env, &cx).ok())
             .collect::<Option<Vec<_>>>()
-            .map(Rc::from);
+            .map(List::from);
         self.m.effects.set(was);
         vals
     }

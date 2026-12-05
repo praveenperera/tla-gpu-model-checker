@@ -13,6 +13,7 @@ use crate::action::{Label, Sink, enumerate_init, enumerate_named};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine};
 use crate::ir::Expr;
+use crate::list::{Build, List};
 use crate::load::Program;
 use crate::value::{Atom, Value};
 
@@ -140,11 +141,11 @@ impl Stop {
 }
 
 /// A state of a trace, the action into it, and whether the constraints pruned it
-type Step = (Rc<[Value]>, Option<Label>, bool);
+type Step = (List<Value>, Option<Label>, bool);
 
 /// A kept state, with how the search reached it
 struct Node {
-    state: Rc<[Value]>,
+    state: List<Value>,
     /// The state it was generated from, none for an initial state
     parent: Option<u32>,
     action: Option<Label>,
@@ -159,14 +160,14 @@ enum At {
     Kept(u32),
     Pruned {
         parent: Option<u32>,
-        state: Rc<[Value]>,
+        state: List<Value>,
         action: Option<Label>,
     },
     /// A step from kept state `parent` to a state found before, which a `[][A]_v` is checked
     /// on all the same
     Seen {
         parent: u32,
-        state: Rc<[Value]>,
+        state: List<Value>,
         action: Label,
     },
 }
@@ -175,7 +176,7 @@ struct Search<'m, 'p> {
     m: &'m Machine<'p>,
     prog: &'p Program,
     nodes: Vec<Node>,
-    seen: HashSet<Value>,
+    seen: HashSet<Value, Build>,
     perms: Vec<HashMap<Atom, Value>>,
     stats: Stats,
     limits: Limits,
@@ -265,7 +266,7 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         m,
         prog,
         nodes: Vec::new(),
-        seen: HashSet::new(),
+        seen: HashSet::default(),
         perms,
         stats: Stats::default(),
         limits,
@@ -384,6 +385,10 @@ fn group(
 
 /// `v` with each model value replaced as `p` maps it
 fn permute(v: &Value, p: &HashMap<Atom, Value>) -> R<Value> {
+    // a part without a model value is its own image, however large
+    if !v.has_model() {
+        return Ok(v.clone());
+    }
     Ok(match v {
         Value::Model(a) => p.get(a).cloned().unwrap_or_else(|| v.clone()),
         Value::Bool(_) | Value::Int(_) | Value::Str(_) => v.clone(),
@@ -419,7 +424,7 @@ enum Failure {
 impl<'m, 'p> Search<'m, 'p> {
     /// The key a state is told apart by: its VIEW, or under SYMMETRY the least of its
     /// permutations
-    fn key(&self, t: &Rc<[Value]>) -> R<Value> {
+    fn key(&self, t: &List<Value>) -> R<Value> {
         if let Some(v) = &self.prog.view {
             if !self.perms.is_empty() {
                 return Err(Fault::unsupported("a VIEW together with a SYMMETRY"));
@@ -537,7 +542,7 @@ impl<'m, 'p> Search<'m, 'p> {
         // TLC counts every state Init gives as generated, a repeat too, and checks each
         // distinct one once. TLCGet("level") is 0 computing Init and 1 checking an initial
         // state
-        let mut uniq: HashSet<Rc<[Value]>> = HashSet::new();
+        let mut uniq: HashSet<Value, Build> = HashSet::default();
         let (m, prog) = (self.m, self.prog);
         let mut next = vec![None; prog.vars.len()];
         m.level.set(0);
@@ -545,9 +550,9 @@ impl<'m, 'p> Search<'m, 'p> {
             let this = &mut *self;
             let (found, level) = (&mut found, &mut level);
             let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
-                let t: Rc<[Value]> = Rc::from(t);
+                let t: List<Value> = List::from(t);
                 this.stats.generated += 1;
-                if !uniq.insert(t.clone()) {
+                if !uniq.insert(Value::Seq(t.clone())) {
                     return Ok(true);
                 }
                 this.stats.init += 1;
@@ -632,7 +637,7 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Checks initial state `t` as TLC does when Init generates it, keeping it in `level`
     /// unless the CONSTRAINT prunes it or it was seen
-    fn initial(&mut self, t: Rc<[Value]>, level: &mut Vec<u32>) -> R<Option<Failure>> {
+    fn initial(&mut self, t: List<Value>, level: &mut Vec<u32>) -> R<Option<Failure>> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
         let kept = self
@@ -673,13 +678,13 @@ impl<'m, 'p> Search<'m, 'p> {
     fn successor(
         &mut self,
         i: u32,
-        s: &Rc<[Value]>,
+        s: &List<Value>,
         t: &[Value],
         act: &crate::action::Act,
         depth: u64,
         next_level: &mut Vec<u32>,
     ) -> R<Option<Failure>> {
-        let t: Rc<[Value]> = Rc::from(t);
+        let t: List<Value> = List::from(t);
         // an error evaluating a constraint is one computing the successor
         let at = if !self.in_model(Some(s), &t, depth)? {
             At::Pruned {

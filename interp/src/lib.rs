@@ -27,6 +27,7 @@ mod compile;
 mod error;
 mod eval;
 mod ir;
+mod list;
 mod load;
 mod value;
 

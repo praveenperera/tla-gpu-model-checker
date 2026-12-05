@@ -5,6 +5,7 @@ use std::rc::Rc;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, lookup};
 use crate::ir::{Bi, Expr};
+use crate::list::List;
 use crate::value::{self, Lazy, Value, is_infinite, lazy_len};
 
 /// TLC's integers are 32-bit, and leaving that range is its error
@@ -20,7 +21,7 @@ fn int(n: i64, what: &str) -> R<Value> {
 /// SubSeq's first argument: a string's UTF-16 units, or a sequence's members
 enum Chars {
     Str(Vec<u16>),
-    Seq(Rc<[Value]>),
+    Seq(List<Value>),
 }
 
 impl Machine<'_> {
@@ -39,7 +40,7 @@ impl Machine<'_> {
     }
 }
 
-fn seq_of(v: &Value, op: &str) -> R<Rc<[Value]>> {
+fn seq_of(v: &Value, op: &str) -> R<List<Value>> {
     match v {
         Value::Seq(xs) => Ok(xs.clone()),
         v => Err(Fault::eval(format!(
@@ -234,13 +235,13 @@ impl<'p> Machine<'p> {
                 (a, b) => {
                     let mut xs = seq_of(&a, "\\o")?.to_vec();
                     xs.extend(seq_of(&b, "\\o")?.iter().cloned());
-                    Ok(Value::Seq(Rc::from(xs)))
+                    Ok(Value::Seq(List::from(xs)))
                 }
             },
             Bi::Append => {
                 let mut xs = seq_of(&ev(0)?, "Append")?.to_vec();
                 xs.push(ev(1)?.normalized()?);
-                Ok(Value::Seq(Rc::from(xs)))
+                Ok(Value::Seq(List::from(xs)))
             }
             Bi::Head => {
                 let xs = seq_of(&ev(0)?, "Head")?;
@@ -265,7 +266,7 @@ impl<'p> Machine<'p> {
                         "Attempted to apply Tail to the empty sequence.",
                     ));
                 }
-                Ok(Value::Seq(Rc::from(&xs[1..])))
+                Ok(Value::Seq(List::from(&xs[1..])))
             }
             Bi::SubSeq => {
                 let v = ev(0)?;
@@ -294,7 +295,7 @@ impl<'p> Machine<'p> {
                 };
                 match whole {
                     Chars::Str(u) => self.string(&u[range]),
-                    Chars::Seq(xs) => Ok(Value::Seq(Rc::from(&xs[range]))),
+                    Chars::Seq(xs) => Ok(Value::Seq(List::from(&xs[range]))),
                 }
             }
             Bi::SelectSeq => {
@@ -306,7 +307,7 @@ impl<'p> Machine<'p> {
                         out.push(x.clone());
                     }
                 }
-                Ok(Value::Seq(Rc::from(out)))
+                Ok(Value::Seq(List::from(out)))
             }
             Bi::IsFiniteSet => match ev(0)? {
                 Value::Lazy(l) => Ok(Value::Bool(value::finite(&l)?)),
@@ -428,7 +429,7 @@ impl<'p> Machine<'p> {
                         j -= 1;
                     }
                 }
-                Ok(Value::Seq(Rc::from(v)))
+                Ok(Value::Seq(List::from(v)))
             }
             Bi::ToString => {
                 let v = ev(0)?;
