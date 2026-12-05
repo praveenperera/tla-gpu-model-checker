@@ -288,8 +288,9 @@ pub fn names(ops: &[RtOp]) -> String {
 /// What a model that runs TLC's runtime operators needs from the checker
 #[derive(Clone, Debug, Default)]
 pub struct RtModel {
-    /// What Init and the CONSTRAINT on its states printed and set, in order
-    pub start: Vec<Start>,
+    /// What Init and the CONSTRAINT on its states printed and set, in order, each with how
+    /// many distinct states Init generated before it, whose checks TLC runs first
+    pub start: Vec<(u32, Start)>,
     /// The search must run on one worker, as registers written as it runs are shared
     pub one_worker: bool,
     /// The operators the model runs

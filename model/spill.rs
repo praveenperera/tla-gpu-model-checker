@@ -1092,6 +1092,9 @@ pub struct Handover<'a> {
     /// Successors found so far that may be new or not, whose invariants are checked once the
     /// runs show which are new
     pub pending: Misses,
+    /// Successors found so far that no run holds, each the first with its fingerprint, whose
+    /// invariants were checked: they join the next level with no second check
+    pub checked: Misses,
     /// What expanding the level's states before `cur` counted
     pub acc: Counts,
 }
@@ -1155,6 +1158,8 @@ pub fn resume<E: Engine + ?Sized>(eng: &mut E, shape: &Shape, store: Store, ram:
     // is dropped as a duplicate
     let mut next = Frontier::new(w, s.chunk);
     (h.next)(&mut Filling { f: &mut next, store: &mut s.store })?;
+    // the successors checked new are visited from now on, checked once
+    s.commit(h.checked, &mut next)?;
     // the waiting successors are misses of the empty hot tier
     let (c, cur) = s.level(cur, next, h.pending, h.acc, h.seed, tot.depth)?;
     // `h.tot` counts Init's generated states already, and the seed level's engine counts none

@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::generated::{FpTable, GenSink, InitStop, InvFailure, PrunedFail, Spec, TraceArgs, par_over_at, summary};
+use crate::init_order::Item;
 use crate::trace::{self, PrunedChecks, Target};
 
 /// One kind of failure the search notes
@@ -91,7 +92,8 @@ struct Sink<'a, P: Spec> {
     /// Whether an initial state raised an error or overflow evaluating an invariant, which
     /// stops TLC inside Init even under `-continue`
     init_fatal: bool,
-    /// The level being expanded and the place in it of the state being expanded
+    /// The level being expanded and the place in it of the state being expanded; for Init's
+    /// states, 0 and the place in Init's order of the state emitted
     at: (u64, u64),
     found: Found,
 }
@@ -116,8 +118,8 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
                 // TLC's -continue checks every invariant on an initial state, and only up to the
                 // first that fails on a successor
                 if self.depth == 1 {
-                    // the initial states are checked in the order Init gives them
-                    let (found, init_fatal, depth, at) = (&mut self.found, &mut self.init_fatal, self.depth, (0, self.added - 1));
+                    // the initial states are checked in Init's order, `at` giving each one's place
+                    let (found, init_fatal, depth, at) = (&mut self.found, &mut self.init_fatal, self.depth, self.at);
                     let fatal = P::meta().inv_eval_error | P::meta().inv_overflow;
                     P::invariant_failures(s, &mut |code| {
                         found.note(Failure::Invariant(code), depth, at);
@@ -185,12 +187,37 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     let mut tot = Totals::default();
     let mut seed = Sink::<P>::new(&table, 1);
     let fatal = P::meta().inv_eval_error | P::meta().inv_overflow;
-    let mut init_fatal = false;
-    for s in P::init() {
-        seed.emit(s);
-        if seed.init_fatal {
-            init_fatal = true;
+    // TLC checks each initial state as Init generates it, kept or pruned, between Init's
+    // prints, and notes each failure, but an error evaluating an invariant stops Init there
+    // even under -continue: no later state is generated, checked or printed
+    let mut stopped_at = None;
+    for (at, item) in crate::init_order::items::<P>() {
+        crate::rt::start_through(u64::from(at));
+        let stops = match item {
+            Item::Kept(i) => {
+                seed.at = (0, u64::from(at));
+                seed.emit(&P::init()[i]);
+                seed.init_fatal
+            }
+            Item::Pruned(j) => match PrunedFail::parse::<P>(P::meta().init_pruned[j]) {
+                PrunedFail::Invariant(c) => {
+                    seed.found.note(Failure::Invariant(c), 1, (0, u64::from(at)));
+                    c & fatal != 0
+                }
+                PrunedFail::Truncated | PrunedFail::Property { .. } => false,
+            },
+        };
+        if stops {
+            stopped_at = Some(at);
             break;
+        }
+    }
+    match stopped_at {
+        Some(_) if P::meta().runtime.is_some() => crate::rt::halt(),
+        Some(_) => {}
+        None => {
+            crate::rt::start_rest();
+            crate::rt::started();
         }
     }
 
@@ -198,23 +225,12 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
         check_err(ERR_TABLE_FULL)?;
     }
 
-    // Init's states the CONSTRAINT prunes are checked too, as TLC checks them, unless a kept
-    // initial state already stopped Init with a fatal invariant error
-    if !seed.init_fatal {
-        for &code in P::meta().init_pruned {
-            if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
-                seed.found.note(Failure::Invariant(c), 1, (0, u64::MAX));
-                if c & fatal != 0 {
-                    init_fatal = true;
-                }
-            }
-        }
-    }
-
-    // Init's states the CONSTRAINT rejects still count as generated, as in TLC; when a kept
-    // initial state's invariant stopped Init early, the kept states after it were not reached
-    let skipped = (P::init().len() as u64).saturating_sub(seed.gen_in);
-    tot.gen_all += P::meta().init_generated.saturating_sub(skipped);
+    // Init's states the CONSTRAINT rejects still count as generated, as in TLC; an error that
+    // stopped Init leaves those after it ungenerated
+    tot.gen_all += match stopped_at {
+        Some(at) => (u64::from(at) + 1).min(P::meta().init_generated),
+        None => P::meta().init_generated,
+    };
     tot.gen_in += seed.gen_in;
     tot.distinct += seed.added;
     let mut found = seed.found;
@@ -224,7 +240,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
         Some(InitStop::Eval(m)) => Some(m),
         Some(InitStop::View) | None => None,
     };
-    let init_stopped = init_error.is_some() || init_fatal;
+    let init_stopped = init_error.is_some() || stopped_at.is_some();
     if init_stopped && tot.gen_all > 0 {
         tot.depth = 1;
     }

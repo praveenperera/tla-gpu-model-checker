@@ -51,6 +51,9 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
+- Initial states are checked in the order Init generates them, kept and pruned alike, so a run stops at TLC's first failure, prints nothing after it, and `--continue` counts and reports Init as TLC `-continue` does. Init's prints interleave with the initial states' invariant prints as in TLC.
+- A pruned initial state whose PROPERTY fails to evaluate is an evaluation error (exit 75), not a property violation.
+- On one worker, explicit `--compact` and `--spill` refuse a model that prints, as the memory budget already did; a pruned successor's failure stops later actions' prints; and a search that spills mid-level prints each state's invariants once.
 
 ## [0.2.1] - 2026-12-03
 

@@ -20,8 +20,9 @@ use serde_json::{Value, json};
 
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
+    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, mask_deadlock, summary,
 };
+use crate::init_order::Live;
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
 
@@ -520,25 +521,11 @@ pub fn run<P: Spec, D: Dev>(
     let init = P::init();
     // Init's pruned states are the host's to check, as the recording's successors are its own
     let checks = dev.pruned_checks();
-    let init_pruned = match checks {
-        PrunedChecks::Checked => P::meta().init_pruned,
-        PrunedChecks::Unchecked => &[],
-    };
     dev.seed()?;
     let c = dev.ctl()?;
     check_room(c[ctl::ERR], caps, slots)?;
     tot.gen_in = init.len() as u64;
     tot.gen_all = P::meta().init_generated;
-    // an invariant's failure comes before an atom's, as TLC checks invariants first, on the
-    // initial states CONSTRAINT prunes too
-    let pruned = if init_pruned.is_empty() { 0 } else { init_pruned_inv::<P>() };
-    let err = if pruned != 0 { c[ctl::ERR] | crate::fairstep::ERR_INVARIANT } else { c[ctl::ERR] };
-    check::<P>(mask_deadlock(err, deadlock), first_failure(inv_code(c[ctl::INV]), pruned))?;
-    let (pred_err, atom_err) = match c[ctl::STATE_ERR] {
-        ctl::NONE => (0, 0),
-        _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state),
-    };
-    atom_error::<P>(0, pred_err, true)?;
     tot.distinct = c[ctl::STATES];
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {
         let mut extra = json!({"device": device, "liveness": {"engine": "coloring", "states": tot.distinct, "edges": edges, "checks": P::meta().live.checks.len(), "fairness": P::meta().live.fair.len()}});
@@ -555,29 +542,22 @@ pub fn run<P: Spec, D: Dev>(
         out
     };
 
-    // TLC checks a property's state-predicate conjuncts on the initial states, in their
-    // order, before it explores any; the host has them, so it checks them here
-    let mut seen = HashSet::new();
-    let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
-    for s in init {
-        if !seen.insert(P::fingerprint(s)) {
-            continue;
-        }
-        bits.fill(0);
-        P::live_state(s, true, &mut bits);
-        if let Some(&(name, _)) = P::meta().live.init
-            .iter()
-            .find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0)
-        {
-            return Ok(report(&tot, violation("initial", name), 0, None));
+    // TLC checks each initial state as Init generates it, kept or pruned, its invariants and
+    // then each PROPERTY's state-predicate conjuncts, and stops at the first that fails or
+    // fails to evaluate; the host has them, so it checks them here
+    if let Some(stop) = crate::init_order::first_live_failure::<P>(checks) {
+        match stop.fail {
+            Live::Safety(f) => check::<P>(f.err, f.inv)?,
+            Live::Error(code) => atom_error::<P>(0, u64::from(code), true)?,
+            Live::Property(k) => return Ok(report(&tot, violation("initial", P::meta().live.init[k].0), 0, None)),
         }
     }
-    for &code in init_pruned {
-        if let PrunedFail::Property { k, .. } = PrunedFail::parse::<P>(code) {
-            // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-            return Ok(report(&tot, violation("initial", P::meta().live.init[k].0), 0, None));
-        }
-    }
+    // Init's walk found no failure, which the device's checks of the kept states agree with
+    check::<P>(mask_deadlock(c[ctl::ERR], deadlock), inv_code(c[ctl::INV]))?;
+    let atom_err = match c[ctl::STATE_ERR] {
+        ctl::NONE => 0,
+        _ => crate::liveness::init_atom_errors::<P>(firsts::<P>(0, checks).state).1,
+    };
     // where TLC stops computing the initial states, once their invariants and properties are
     // checked, before it evaluates any other atom on them
     crate::generated::init_error::<P>()?;

@@ -788,8 +788,8 @@ fn masked_tests_keep_the_meaning() {
 }
 
 /// `probe` with `f0` the `&` of two Booleans and each `f{i}` the `&` of `f{i-1}` with itself,
-/// and `fields` likewise over two tests of one word, then a third: chains whose paths through
-/// their locals double at each one
+/// `fields` likewise over two tests of one word, then a third, and `kept` with a call in each
+/// link, which no flatten takes: chains whose paths through their locals double at each one
 fn shared_chains(depth: usize) -> String {
     let mut src = String::from(
         r#"
@@ -813,16 +813,21 @@ pub fn invariants_hold(s: &State) -> u32 {
 pub fn fingerprint(s: &State) -> u64 {
     s[0]
 }
+fn leaf(a: bool) -> bool {
+    a
+}
 "#,
     );
-    for (name, params, first, last) in [
-        ("probe", "a: bool, b: bool", "a & b", ""),
+    for (name, params, first, step, last) in [
+        ("probe", "a: bool, b: bool", "a & b", "", ""),
         (
             "fields",
             "s: &State",
             "(((s[0] >> 4) & 3) == 1) & (((s[0] >> 8) & 3) == 2)",
+            "",
             " & (((s[0] >> 12) & 1) == 1)",
         ),
+        ("kept", "a: bool, b: bool", "leaf(a) & b", " & leaf(a)", ""),
     ] {
         writeln!(
             src,
@@ -830,7 +835,7 @@ pub fn fingerprint(s: &State) -> u64 {
         )
         .unwrap();
         for x in 1..=depth {
-            writeln!(src, "    let f{x}: bool = f{} & f{};", x - 1, x - 1).unwrap();
+            writeln!(src, "    let f{x}: bool = (f{} & f{}){step};", x - 1, x - 1).unwrap();
         }
         writeln!(src, "    f{depth}{last}\n}}").unwrap();
     }
@@ -843,17 +848,20 @@ fn shared_chains_optimize_in_linear_time() {
     let started = std::time::Instant::now();
     let o = optimize(&m);
     let took = started.elapsed();
-    // 2^26 paths through the locals: flattening each path took minutes and gigabytes
+    // 2^26 paths through the locals: flattening each path took minutes and gigabytes, and a
+    // chain no flatten takes repeated its refused descent on each path
     assert!(
         took < std::time::Duration::from_secs(1),
         "optimizing took {took:?}"
     );
     let (a, b) = (Interp::new(&m).unwrap(), Interp::new(&o).unwrap());
-    for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
-        let args = || vec![Value::Bool(x), Value::Bool(y)];
-        let want = a.call("probe", &mut args(), None);
-        assert_eq!(want, Ok(Value::Bool(x && y)), "probe({x}, {y})");
-        assert_eq!(b.call("probe", &mut args(), None), want, "probe({x}, {y})");
+    for f in ["probe", "kept"] {
+        for (x, y) in [(true, true), (true, false), (false, true), (false, false)] {
+            let args = || vec![Value::Bool(x), Value::Bool(y)];
+            let want = a.call(f, &mut args(), None);
+            assert_eq!(want, Ok(Value::Bool(x && y)), "{f}({x}, {y})");
+            assert_eq!(b.call(f, &mut args(), None), want, "{f}({x}, {y})");
+        }
     }
     let mut held = 0;
     for w in 0..1u64 << 13 {

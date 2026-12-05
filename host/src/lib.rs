@@ -33,6 +33,7 @@ mod dfid;
 mod dump;
 mod explore;
 mod fair;
+mod init_order;
 pub mod generated;
 mod lamport;
 mod liveness;

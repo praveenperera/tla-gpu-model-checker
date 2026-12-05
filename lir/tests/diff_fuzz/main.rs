@@ -544,8 +544,8 @@ fn regression_aggregate_comparisons_refused() {
 }
 
 /// Recursion without end overflowed the thread's stack before the interpreter's fuel ran
-/// out; nested calls now stop at a stack budget and report running out. Every expression
-/// checks the budget, so an unoptimized build, whose frames are several times larger on
+/// out; nested calls and nested blocks now stop at a stack budget and report running out.
+/// Every statement and expression checks the budget, so an unoptimized build, whose frames are several times larger on
 /// macOS than on Linux, still stops before a thread of 512 KiB overflows
 #[test]
 fn regression_interpreter_bounds_recursion() {
@@ -566,6 +566,31 @@ fn regression_interpreter_bounds_recursion() {
     let small = std::thread::Builder::new().stack_size(512 << 10);
     let r = std::thread::scope(|s| small.spawn_scoped(s, || call(u32::MAX)).unwrap().join());
     assert_eq!(r.unwrap(), Err(warpspec_lir::interp::Error::OutOfFuel));
+
+    // nested blocks recurse with no expression or call between them, so each statement
+    // checks the budget too: 64 levels overflowed a thread of 512 KiB
+    let nest = |depth: usize| {
+        let src = format!(
+            "{}\nfn nest(a: bool, b: bool) -> bool {{\n{}let inner: bool = a;\n{}a & b\n}}\n",
+            case::PRELUDE,
+            "{\n".repeat(depth),
+            "};\n".repeat(depth)
+        );
+        let m = lower(&src).expect("lowers");
+        let it = Interp::new(&m).unwrap();
+        let small = std::thread::Builder::new().stack_size(512 << 10);
+        std::thread::scope(|s| {
+            small
+                .spawn_scoped(s, || {
+                    it.call("nest", &mut [Value::Bool(true), Value::Bool(true)], None)
+                })
+                .unwrap()
+                .join()
+                .unwrap()
+        })
+    };
+    assert_eq!(nest(4), Ok(Value::Bool(true)));
+    assert_eq!(nest(64), Err(warpspec_lir::interp::Error::OutOfFuel));
 }
 
 /// A write through a shared reference changed the caller's value; Rust refuses it, so the

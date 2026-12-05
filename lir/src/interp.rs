@@ -155,11 +155,11 @@ pub trait Sink {
 /// Steps a call may take by default
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 
-/// How much stack one [`Interp::call`] may take before an expression reports running out
-/// rather than overflow its thread's stack, small enough that a thread of 512 KiB keeps
-/// room for the frames past the check. Every expression checks it, not only a call, so a
-/// recursion passes it by one expression's frames, about 16 KiB in an unoptimized build on
-/// Linux. The models do not recurse: the deepest checked-in search reaches about 43 KiB in
+/// How much stack one [`Interp::call`] may take before a statement or expression reports
+/// running out rather than overflow its thread's stack, small enough that a thread of 512 KiB
+/// keeps room for the frames past the check. Every statement and expression checks it, not
+/// only a call, so a recursion, or a nest of blocks, passes it by one statement's or
+/// expression's frames, about 16 KiB in an unoptimized build on Linux. The models do not recurse: the deepest checked-in search reaches about 43 KiB in
 /// an unoptimized build
 pub const STACK_BUDGET: usize = 384 << 10;
 
@@ -414,6 +414,8 @@ impl<'i, 'm, 's> Run<'i, 'm, 's> {
 
     fn stmt(&mut self, fr: &mut Frame<'m>, s: &'m Stmt) -> R<Flow> {
         self.step()?;
+        // nested blocks recurse through here with no expression between them
+        self.stack_room()?;
         Ok(match s {
             Stmt::Let { local, init } => {
                 let decl = Self::local_decl(fr, *local)?;

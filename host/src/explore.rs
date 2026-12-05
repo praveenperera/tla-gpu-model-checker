@@ -23,8 +23,9 @@ use serde_json::{Value, json};
 
 use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
+use crate::trace::PrunedChecks;
 use crate::generated::{
-    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error, init_pruned_inv,
+    GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error,
     summary,
 };
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
@@ -560,19 +561,12 @@ fn search<P: Spec>(
         }
 
         level.push(*s);
-        let c = P::invariants_hold(s);
-        if c != 0 {
-            err |= ERR_INVARIANT;
-            inv = first_failure(inv, c);
-            dump.stopped = true;
-        }
     }
 
-    // the initial states the CONSTRAINT prunes still have their invariants checked, as in TLC
-    let pruned = init_pruned_inv::<P>();
-    if pruned != 0 {
-        err |= ERR_INVARIANT;
-        inv = first_failure(inv, pruned);
+    // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
+    // first that fails
+    if let Some(stop) = crate::init_order::first_failure::<P>(PrunedChecks::Checked) {
+        (err, inv) = (stop.fail.err, stop.fail.inv);
         dump.stopped = true;
     }
 

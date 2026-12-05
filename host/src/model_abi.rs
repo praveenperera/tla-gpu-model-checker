@@ -30,7 +30,10 @@
 //! `successors_batch`, which hands over a state's successors in one call, its kept states back
 //! to back, rather than an `emit` call per event. Version 10 appends `overflow_site`, which
 //! names what an overflowing action's failed check was; an older table loads with no site
-//! named
+//! named. Version 11 appends `init_at`, the place in Init's order of each initial state and
+//! each of Init's pruned failures, and numbers each effect `runtime.start` does by the place
+//! it follows, so the runner checks Init's states and does its effects in TLC's order; an
+//! older table loads with its kept states first and every effect before them
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -64,13 +67,13 @@ use crate::generated::{Fault, GenSink, InitStop, LiveCheck, LiveMeta, ModelCode,
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
 /// 6 with `intern`, version 8 is version 7 with `overflow_fault`, `action_fault` and
-/// `init_error`, version 9 is version 8 with `successors_batch`, and version 10 is version 9
-/// with `overflow_site`
+/// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9
+/// with `overflow_site`, and version 11 is version 10 with `init_at`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -325,6 +328,13 @@ pub struct ModelVTable {
     /// `MULT_MAX`, and else an entry of the generator's `site:` table, from 1; or 0 when the
     /// model cannot name one
     pub overflow_site: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
+    /// Version 11: the place in Init's order of each state `init` emits, then of each
+    /// `pruned.init_codes` entry: how many distinct states Init generated before its state.
+    /// The effects `runtime.start` does carry their place as their number, the `fx` of
+    /// `reg_set` and `pr_begin`: each follows the checks of the states placed before it. Empty
+    /// (len 0) when the model gives none, whose kept states then come first and its effects
+    /// before them
+    pub init_at: U32Slice,
 }
 
 /// Where `ModelIntern::export` writes the arena's snapshot, in one or more pieces
@@ -664,6 +674,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         7 => std::mem::offset_of!(ModelVTable, overflow_fault),
         8 => std::mem::offset_of!(ModelVTable, successors_batch),
         9 => std::mem::offset_of!(ModelVTable, overflow_site),
+        10 => std::mem::offset_of!(ModelVTable, init_at),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -749,6 +760,18 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         let i = unsafe { *vt.intern };
         Some(InternFns { export: i.export.ok_or_else(|| required("intern.export"))?, install: i.install.ok_or_else(|| required("intern.install"))? })
     };
+    let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };
+    // SAFETY: the ABI's init contract; `init` outlives the call
+    let status = unsafe { init_fn(vt.ctx, init_tramp, (&raw mut init).cast()) };
+    ensure!(status == 0, "init failed with status {status}");
+    if let Some(why) = init.bad {
+        bail!("init emitted {why}");
+    }
+    // SAFETY: the caller's contract; an older table's zeroed field reads as no places
+    let init_at = unsafe { items(vt.init_at.ptr, vt.init_at.len, "init_at")? };
+    let kept = init.states.len() / m.words;
+    ensure!(init_at.is_empty() || init_at.len() == kept + init_pruned.len(), "init_at holds {} places for {kept} initial states and {} pruned ones", init_at.len(), init_pruned.len());
+    let init_at: &'static [u32] = Vec::leak(init_at.to_vec());
     let meta: &'static SpecMeta = Box::leak(Box::new(SpecMeta {
         name,
         code,
@@ -769,19 +792,13 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         pruned_property: if pruned.is_some() { PRUNED_PROPERTY } else { 0 },
         pruned_truncated: if pruned.is_some() { PRUNED_TRUNCATED } else { 0 },
         init_pruned,
+        init_at,
         pruned_checks: pruned.is_some(),
         live,
         intern: intern.map(|_| crate::generated::InternHooks { export: dynamic_export, install: dynamic_install }),
         labels_each_copy: version >= 3,
     }));
 
-    let mut init = InitSink { words: m.words, states: Vec::new(), bad: None };
-    // SAFETY: the ABI's init contract; `init` outlives the call
-    let status = unsafe { init_fn(vt.ctx, init_tramp, (&raw mut init).cast()) };
-    ensure!(status == 0, "init failed with status {status}");
-    if let Some(why) = init.bad {
-        bail!("init emitted {why}");
-    }
     Ok(Loaded {
         ctx: vt.ctx,
         words: m.words,
@@ -1999,6 +2016,7 @@ mod tests {
                 intern: std::ptr::null(),
                 successors_batch: None,
                 overflow_site: Some(Self::overflow_site),
+                init_at: u32s(m.init_at),
             }))
         }
     }

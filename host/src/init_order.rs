@@ -1,0 +1,187 @@
+//! Init's states in the order TLC generates them
+//!
+//! The generated model lists the initial states the search keeps (`init()`) apart from the
+//! failures of those the CONSTRAINT prunes (`SpecMeta::init_pruned`), and gives each its place
+//! in Init's order (`SpecMeta::init_at`). TLC checks each state as Init generates it, does
+//! Init's prints and register writes as it goes, and stops at the first failure, so a search
+//! that keeps TLC's verdict, counts and prints walks them here in that order
+
+use std::collections::HashSet;
+
+use color_eyre::eyre::Result;
+
+use crate::generated::{PrunedFail, Spec};
+use crate::trace::PrunedChecks;
+use crate::{ERR_ENCODING, ERR_INVARIANT};
+
+/// One of Init's states, as the generated model lists it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Item {
+    /// `init()[i]`, a state the search keeps
+    Kept(usize),
+    /// `init_pruned[j]`, a state the CONSTRAINT prunes that fails a check TLC makes on it
+    Pruned(usize),
+}
+
+/// Init's kept states and pruned failures in Init's order, each with its place there: how many
+/// distinct states Init generated before it. A model that gives no places lists its kept
+/// states first
+pub fn items<P: Spec>() -> Vec<(u32, Item)> {
+    let (kept, pruned) = (P::init().len(), P::meta().init_pruned.len());
+    let at = P::meta().init_at;
+    // the model ABI and the generator give a place for each, or none
+    debug_assert!(at.is_empty() || at.len() == kept + pruned);
+    let place = |k: usize| at.get(k).copied().unwrap_or(k as u32);
+    let mut v: Vec<(u32, Item)> = (0..kept).map(|i| (place(i), Item::Kept(i))).chain((0..pruned).map(|j| (place(kept + j), Item::Pruned(j)))).collect();
+    // stable, so a kept state and a pruned one never share a place, but a kept state that
+    // repeats an earlier one's place keeps its order
+    v.sort_by_key(|&(at, _)| at);
+    v
+}
+
+/// The first failure a search that stops at it meets in Init, `F` saying how it failed
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Stop<F> {
+    /// Its place in Init's order
+    pub at: u32,
+    /// The state that failed
+    pub item: Item,
+    /// How it failed
+    pub fail: F,
+}
+
+/// How an initial state fails a safety check
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Safety {
+    /// The error bit it sets: `ERR_INVARIANT`, or `ERR_ENCODING` for a sequence the
+    /// CONSTRAINT's state cut short
+    pub err: u64,
+    /// Its `invariants_hold` code, 0 for an encoding error
+    pub inv: u32,
+}
+
+/// How an initial state fails what a run with a liveness pass checks on it: TLC checks its
+/// invariants, then each PROPERTY's state-predicate conjuncts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Live {
+    Safety(Safety),
+    /// The PROPERTY's conjunct at this index of `live.init` is false
+    Property(usize),
+    /// Evaluating a PROPERTY's conjunct failed: the code `live_state` gives, 1 + its atom
+    Error(u32),
+}
+
+/// The safety failure, if any, a pruned initial state's code gives
+fn pruned_safety<P: Spec>(code: u32) -> Option<Safety> {
+    match PrunedFail::parse::<P>(code) {
+        PrunedFail::Invariant(inv) => Some(Safety { err: ERR_INVARIANT, inv }),
+        PrunedFail::Truncated => Some(Safety { err: ERR_ENCODING, inv: 0 }),
+        // the liveness pass's, which a safety search leaves
+        PrunedFail::Property { .. } => None,
+    }
+}
+
+/// The safety failure, if any, of a kept initial state
+fn kept_safety<P: Spec>(s: &P::St) -> Option<Safety> {
+    match P::invariants_hold(s) {
+        0 => None,
+        inv => Some(Safety { err: ERR_INVARIANT, inv }),
+    }
+}
+
+/// Checks Init's states in TLC's order, as a search that stops at the first failure does:
+/// each kept state's invariants the first time its fingerprint comes, each pruned state's
+/// failure as the model recorded it. Does each of Init's effects once the states generated
+/// before it are checked, as TLC does them while it generates the next; at a failure, a model
+/// with runtime operators halts, so nothing after it prints or writes a register. Else does
+/// the rest of Init's effects and records the registers the search starts with
+pub fn check<P: Spec>() -> Option<Stop<Safety>> {
+    let stop = walk::<P, _>(PrunedChecks::Checked, kept_safety::<P>, pruned_safety::<P>);
+    if stop.is_some() {
+        if P::meta().runtime.is_some() {
+            crate::rt::halt();
+        }
+    } else {
+        crate::rt::start_rest();
+        crate::rt::started();
+    }
+    stop
+}
+
+/// [`check`] with no effects, for a search that did Init's effects before it and checks the
+/// initial states again as it seeds its own set: the first failure in Init's order, which it
+/// stops at rather than at the lowest code. Pruned states count only when the search `checks`
+/// them
+pub fn first_failure<P: Spec>(checks: PrunedChecks) -> Option<Stop<Safety>> {
+    muted(|| walk::<P, _>(checks, kept_safety::<P>, pruned_safety::<P>))
+}
+
+/// Stops a search that does not check Init's states in TLC's order at the first failure
+/// there ([`first_failure`]), before it seeds its own set
+pub fn stop_first<P: Spec>(checks: PrunedChecks) -> Result<()> {
+    match first_failure::<P>(checks) {
+        Some(stop) => crate::generated::check::<P>(stop.fail.err, stop.fail.inv),
+        None => Ok(()),
+    }
+}
+
+/// [`first_failure`] for a run with a liveness pass, which checks each initial state's
+/// invariants and then the PROPERTIES' state-predicate conjuncts, in Init's order, as TLC
+/// does, and stops at the first that is false or fails to evaluate. An error in another
+/// atom is not one: TLC evaluates those once Init is checked
+pub fn first_live_failure<P: Spec>(checks: PrunedChecks) -> Option<Stop<Live>> {
+    let live = &P::meta().live;
+    let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
+    let kept = |s: &P::St| {
+        if let Some(f) = kept_safety::<P>(s) {
+            return Some(Live::Safety(f));
+        }
+        bits.fill(0);
+        let e = P::live_state(s, true, &mut bits);
+        if e != 0 && live.init.iter().any(|&(_, a)| a + 1 == e) {
+            return Some(Live::Error(e));
+        }
+        live.init.iter().position(|&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0).map(Live::Property)
+    };
+    let pruned = |code: u32| match PrunedFail::parse::<P>(code) {
+        PrunedFail::Property { k, error: None } => Some(Live::Property(k)),
+        // the conjunct's atom, as `live_state` names one that fails
+        PrunedFail::Property { k, error: Some(_) } => Some(Live::Error(live.init[k].1 + 1)),
+        PrunedFail::Invariant(_) | PrunedFail::Truncated => pruned_safety::<P>(code).map(Live::Safety),
+    };
+    muted(|| walk::<P, _>(checks, kept, pruned))
+}
+
+/// `f` with every effect muted, as a search that did Init's effects already checks again
+fn muted<T>(f: impl FnOnce() -> T) -> T {
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    let out = f();
+    crate::rt::mute(was);
+    out
+}
+
+/// The first of Init's states, in Init's order, that `kept` or `pruned` says fails, doing
+/// each of Init's effects once the states before it are checked
+fn walk<P: Spec, F>(checks: PrunedChecks, mut kept: impl FnMut(&P::St) -> Option<F>, mut pruned: impl FnMut(u32) -> Option<F>) -> Option<Stop<F>> {
+    let init = P::init();
+    let mut seen = HashSet::with_capacity(init.len());
+    for (at, item) in items::<P>() {
+        crate::rt::start_through(u64::from(at));
+        let fail = match item {
+            Item::Kept(i) => {
+                let s = &init[i];
+                // under a SYMMETRY or a VIEW TLC checks only the first state of its class
+                if !seen.insert(P::fingerprint(s)) {
+                    continue;
+                }
+                kept(s)
+            }
+            Item::Pruned(_) if checks == PrunedChecks::Unchecked => None,
+            Item::Pruned(j) => pruned(P::meta().init_pruned[j]),
+        };
+        if let Some(fail) = fail {
+            return Some(Stop { at, item, fail });
+        }
+    }
+    None
+}

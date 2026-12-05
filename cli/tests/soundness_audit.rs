@@ -34,3 +34,6 @@ mod symmetry_storage;
 
 #[path = "soundness_audit/continue_invariants.rs"]
 mod continue_invariants;
+
+#[path = "soundness_audit/init_order.rs"]
+mod init_order;

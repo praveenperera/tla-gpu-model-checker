@@ -1840,14 +1840,27 @@ pub enum InitFail {
     Property { at: usize, error: bool },
 }
 
+/// An initial state the CONSTRAINT prunes that fails a check TLC makes on it
+#[derive(Clone, Debug)]
+pub struct InitPruned {
+    pub fail: InitFail,
+    /// Its place in Init's order: how many distinct states Init generated before it
+    pub at: u32,
+    /// The state's values in layout order, for the counterexample trace
+    pub vals: Vec<CV>,
+}
+
 pub struct Model {
     pub layout: Layout,
     pub init: Vec<Vec<u64>>,
+    /// The place in Init's order of each of `init`'s states: how many distinct states Init
+    /// generated before it, which orders them with `init_pruned` and Init's effects as TLC
+    /// checks them
+    pub init_at: Vec<u32>,
     pub init_generated: usize,
-    /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them: which
-    /// check, and the state's values in layout order, for the counterexample trace. A state
+    /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them. A state
     /// failing several invariants has one entry for each, its first failure first
-    pub init_pruned: Vec<(InitFail, Vec<CV>)>,
+    pub init_pruned: Vec<InitPruned>,
     pub slots: Vec<Slot>,
     pub invariants: Invariants,
     /// The cfg's CONSTRAINT and ACTION_CONSTRAINT operators, in its order, each with its
@@ -3179,10 +3192,15 @@ fn compile_staged(
         .map_err(|m| init_failed("", m))?;
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
-    let mut start: Vec<rt::Start> = Vec::new();
+    let mut start: Vec<(u32, rt::Start)> = Vec::new();
     let mut started = BTreeSet::new();
     let mut init = Vec::new();
+    let mut init_at = Vec::new();
     let mut init_pruned = Vec::new();
+    // each distinct state Init generates, by its values as `init_generated` counts them, and
+    // its place in Init's order, which TLC checks the states in, running Init's effects
+    // between them
+    let mut placed: HashMap<Vec<String>, u32> = HashMap::new();
     // Init's branches can repeat a state, and Init is a set of states: kept once, in the
     // order first reached, so the search finds the same levels and a simulation picks each
     // initial state as often as any other
@@ -3206,10 +3224,13 @@ fn compile_staged(
             bail!("Init has a guard that is not constant");
         }
         let mut words = vec![0u64; lay.words];
+        // the branch's effects, and its CONSTRAINT's, run once TLC has checked the distinct
+        // states generated before it
+        let fx_at = placed.len() as u32;
         for x in b.effects.start() {
             if started.insert(x.id) {
                 g.rt.replay(x);
-                start.push(x.clone());
+                start.push((fx_at, x.clone()));
             }
         }
         let mut cx = Cx {
@@ -3254,6 +3275,13 @@ fn compile_staged(
             }
             continue;
         }
+        let key: Vec<String> = lay
+            .vars
+            .iter()
+            .map(|(n, _)| format!("{:?}", b.assigns.get(n)))
+            .collect();
+        let next_at = placed.len() as u32;
+        let at = *placed.entry(key).or_insert(next_at);
         let mut ok = true;
         for c in &cfg.constraints {
             // TLC stops at the first CONSTRAINT that is false, so the ones after it never fail
@@ -3271,7 +3299,7 @@ fn compile_staged(
         if let Some((c, _)) = cx.checks.first() {
             bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
         }
-        start.append(&mut cx.effects.take_start());
+        start.extend(cx.effects.take_start().into_iter().map(|x| (fx_at, x)));
         for (n, _) in &lay.vars {
             if !matches!(b.assigns.get(n), Some(V::C(_))) {
                 bail!("Init leaves {n} unassigned or not constant")
@@ -3353,7 +3381,11 @@ fn compile_staged(
                         _ => unreachable!("checked constant above"),
                     })
                     .collect();
-                init_pruned.extend(failed.into_iter().map(|f| (f, vals.clone())));
+                init_pruned.extend(failed.into_iter().map(|fail| InitPruned {
+                    fail,
+                    at,
+                    vals: vals.clone(),
+                }));
             }
             if init_inv_err {
                 // TLC stops Init at an initial state whose invariant or PROPERTY raises an
@@ -3413,6 +3445,7 @@ fn compile_staged(
                 kept_after_pruned_fail = true;
             }
             init.push(words);
+            init_at.push(at);
         }
     }
     // TLC never evaluates the branches from the one that raised its error
@@ -3430,7 +3463,7 @@ fn compile_staged(
     let init_brs: Vec<Cx> = init_brs.into_iter().filter(|b| !b.dead).collect();
     let init_sets = start
         .iter()
-        .any(|x| matches!(x.what, rt::StartKind::Set(..)));
+        .any(|(_, x)| matches!(x.what, rt::StartKind::Set(..)));
 
     // which invariants run TLC's operators on a successor, which its slot's checks of a pruned
     // successor cannot, and whether the CONSTRAINT or one of them does, so the residual
@@ -3914,7 +3947,7 @@ fn compile_staged(
     let ops = g.rt.ops();
     // a model that reads the registers as it runs starts from what the ASSUMEs set
     if !ops.is_empty() {
-        start.splice(0..0, g.rt.seeded());
+        start.splice(0..0, g.rt.seeded().into_iter().map(|x| (0, x)));
     }
     let rt = (!ops.is_empty() || !start.is_empty()).then(|| rt::RtModel {
         start,
@@ -4030,6 +4063,7 @@ fn compile_staged(
         interned,
         layout,
         init,
+        init_at,
         init_pruned,
         init_generated,
         slots,

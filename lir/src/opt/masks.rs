@@ -19,7 +19,8 @@
 //! place what the fields read at theirs. Neither form can panic, and the dead fields are left
 //! for [`super::simplify`]'s sweep
 
-use std::collections::HashMap;
+use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 
 use crate::analysis::index_in_bounds;
 use crate::interp::{self, Value};
@@ -144,6 +145,7 @@ pub(super) fn masked_tests(f: &mut Func) {
     let mut cx = Cx {
         stable,
         defs: HashMap::new(),
+        kept_whole: RefCell::new(HashSet::new()),
     };
     let mut body = std::mem::take(&mut f.body);
     cx.block(&mut body);
@@ -196,6 +198,10 @@ struct Cx {
     stable: Vec<bool>,
     /// The initializers, as rewritten, of the stable locals bound by a `let` so far
     defs: HashMap<u32, Expr>,
+    /// The locals whose chains a flatten has already left whole: each is read as one operand
+    /// from then on, so a chain that reaches one by many paths descends into it at most once in
+    /// the pass. Keeping a local whole is always sound, so the set need not be exact
+    kept_whole: RefCell<HashSet<u32>>,
 }
 
 impl Cx {
@@ -355,7 +361,8 @@ impl Cx {
     /// chains of tests and locals only, which read the same values where `e` is. `seen` holds
     /// the locals already flattened into `out`: their operands are there, and as each is pure
     /// and `op` is idempotent on Booleans, a second copy adds nothing, so a chain whose locals
-    /// share subchains costs its distinct operands, not its paths. False when the chain has
+    /// share subchains costs its distinct operands, not its paths, and a local left whole once is
+    /// not descended into again (`kept_whole`). False when the chain has
     /// more than [`MAX_LEAVES`] operands or flattened locals
     fn leaves(
         &self,
@@ -371,7 +378,7 @@ impl Cx {
                     && self.leaves(op, b, depth, seen, out);
             }
             ExprKind::Local(l) if seen.contains(&l.0) => return true,
-            ExprKind::Local(l) if depth < MAX_DEPTH => {
+            ExprKind::Local(l) if depth < MAX_DEPTH && !self.kept_whole.borrow().contains(&l.0) => {
                 if let Some(
                     def @ Expr {
                         kind: ExprKind::Binary(o, ..),
@@ -400,6 +407,7 @@ impl Cx {
                     }
                     // the local stays whole, so the operands under it are not in `out`
                     seen.truncate(mark);
+                    self.kept_whole.borrow_mut().insert(l.0);
                 }
             }
             _ => {}

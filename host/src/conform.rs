@@ -687,7 +687,7 @@ pub fn run<P: Spec>(args: &GenArgs, c: &ConformArgs) -> Result<Value> {
     // TLC's runtime as the search starts: the ASSUMEs' and Init's register writes done, their
     // prints muted, as conform reports only its verdict
     let _runtime = Runtime(crate::rt::mute(crate::rt::Mute::Prints));
-    rt_begin::<P>(1, false)?;
+    rt_begin::<P>(1, crate::generated::InitEffects::Upfront)?;
     if writes_registers::<P>() {
         notes.push("the model writes TLC's registers with TLCSet as it steps, so a register it reads holds what conform's own order of steps left there, which need not be the order of the system's or of TLC's search".to_string());
     }

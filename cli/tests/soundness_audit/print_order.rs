@@ -453,3 +453,254 @@ Small == x # 1
         }
     }
 }
+
+/// Two printing initial states that each Fan to one successor, whose invariants fail in
+/// opposite orders: Early on (1, 1), Late on (2, 1)
+const COMPACT_PRINT: &str = "---- MODULE CompactPrint ----
+EXTENDS Naturals, TLC
+VARIABLES x, y
+TypeOK == x \\in 1..2 /\\ y \\in 0..1
+Init == x \\in 1..2 /\\ y = 0
+Fan == y = 0 /\\ PrintT(<<\"fan\", x>>) /\\ y' = 1 /\\ UNCHANGED x
+Stay == y = 1 /\\ UNCHANGED <<x, y>>
+Next == Fan \\/ Stay
+Late == (x # 2 \\/ y # 1)
+Early == PrintT(<<\"inv\", x, y>>) /\\ (x # 1 \\/ y # 1)
+====
+";
+
+/// TLC (2026.11.28, `-workers 1`) stops on Early at (1, 1), the first successor it checks,
+/// with exit 12, having printed the initial states' invariants and the first Fan. The compact
+/// set and the spill tier check a level's successors once it is expanded, which would print
+/// the second Fan first and stop on Late, so on one worker they refuse a printing model, on
+/// request as at the memory budget
+#[test]
+fn explicit_compact_and_spill_refuse_a_printing_model_on_one_worker() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    std::fs::create_dir_all(&spill).expect("spill dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Late Early\nCHECK_DEADLOCK FALSE\n";
+    // every invariant holds, and TLC gives 6 generated, 4 distinct, depth 2
+    let ok = COMPACT_PRINT
+        .replace("CompactPrint", "CompactPrintOK")
+        .replace("Late == (x # 2 \\/ y # 1)\n", "")
+        .replace("Early ==", "Inv ==")
+        .replace(" /\\ (x # 1 \\/ y # 1)", "");
+    let compact = ["--compact", "65536", "--slots", "65536"];
+    let spilled = [
+        "--compact",
+        "65536",
+        "--slots",
+        "65536",
+        "--spill",
+        arg(&spill),
+        "--spill-ram",
+        "0",
+    ];
+    for b in BACKENDS {
+        let (spec, conf) = write_spec(dir.path(), "CompactPrint", COMPACT_PRINT, cfg);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Early", "{b}: {v}");
+        let trace: Vec<(i64, i64)> = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a trace: {v}"))
+            .iter()
+            .map(|s| {
+                (
+                    s["vars"]["x"].as_i64().expect("x"),
+                    s["vars"]["y"].as_i64().expect("y"),
+                )
+            })
+            .collect();
+        assert_eq!(trace, vec![(1, 0), (1, 1)], "{b}: {v}");
+        assert_eq!(
+            prints(&v),
+            [
+                "<<\"inv\", 1, 0>>",
+                "<<\"inv\", 2, 0>>",
+                "<<\"fan\", 1>>",
+                "<<\"inv\", 1, 1>>"
+            ],
+            "{b}: {v}"
+        );
+
+        let (code, v) = check(dir.path(), "CompactPrintOK", &ok, b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (4, 6, 2), "{b}: {v}");
+        assert_eq!(
+            prints(&v),
+            [
+                "<<\"inv\", 1, 0>>",
+                "<<\"inv\", 2, 0>>",
+                "<<\"fan\", 1>>",
+                "<<\"inv\", 1, 1>>",
+                "<<\"fan\", 2>>",
+                "<<\"inv\", 2, 1>>"
+            ],
+            "{b}: {v}"
+        );
+
+        for (name, tla) in [
+            ("CompactPrint", COMPACT_PRINT),
+            ("CompactPrintOK", ok.as_str()),
+        ] {
+            let cfg = if name == "CompactPrint" { cfg } else { CFG };
+            let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+            for extra in [&compact[..], &spilled[..]] {
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--threads",
+                    "1",
+                    "--json",
+                ];
+                args.extend_from_slice(extra);
+                let out = run(&args);
+                let (code, v) = (out.status.code(), json(&out));
+                assert_eq!(code, Some(1), "{name} {b} {extra:?}: {v}");
+                assert_eq!(v["result"], "stopped", "{name} {b} {extra:?}: {v}");
+                let msg = v["error"]["message"]
+                    .as_str()
+                    .unwrap_or_else(|| panic!("an error: {v}"));
+                assert!(
+                    msg.contains("Print or PrintT on one worker")
+                        && msg.contains("which --compact and --spill check out of TLC's order"),
+                    "{name} {b} {extra:?}: {v}"
+                );
+                assert!(prints(&v).is_empty(), "{name} {b} {extra:?}: {v}");
+            }
+        }
+    }
+}
+
+/// A, the first branch of Next, leads to x = 1, which the CONSTRAINT prunes and which fails
+/// Inv. TLC (2026.11.28, `-workers 1`) stops there with exit 12 and the trace x = 0, 1,
+/// having printed "A" but not "B", whose branch comes after
+#[test]
+fn a_pruned_failure_stops_the_prints_of_later_actions() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE PrunedNextPrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+A == x = 0 /\\ PrintT(\"A\") /\\ x' = 1
+B == x = 0 /\\ PrintT(\"B\") /\\ x' = 2
+Stay == x # 0 /\\ UNCHANGED x
+Next == A \\/ B \\/ Stay
+Small == x # 1
+Inv == x = 0
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let (spec, conf) = write_spec(dir.path(), "PrunedNextPrint", tla, cfg);
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        let xs: Vec<i64> = v["trace"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a trace: {v}"))
+            .iter()
+            .map(|s| s["vars"]["x"].as_i64().expect("x"))
+            .collect();
+        assert_eq!(xs, vec![0, 1], "{b}: {v}");
+        assert_eq!(prints(&v), ["\"A\""], "{b}: {v}");
+    }
+}
+
+/// One initial state fans out to 800 successors. On two workers under a 4 KiB budget the
+/// table grows to 256 slots and the search moves to the compact set and the spill tier in
+/// the middle of the level; TLC (2026.11.28) prints each of the 801 states' invariant once
+/// and counts 1601 generated, 801 distinct, depth 2, which the hand-off must keep
+#[test]
+fn a_mid_level_spill_checks_each_waiting_state_once() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let tla = "---- MODULE DuplicatePrint ----
+EXTENDS Naturals, TLC
+VARIABLE x
+TypeOK == x \\in 0..800
+Init == x = 0
+Fan == x = 0 /\\ x' \\in 1..800
+Stay == x # 0 /\\ UNCHANGED x
+Next == Fan \\/ Stay
+Inv == PrintT(<<\"inv\", x>>)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS TypeOK Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let _ = std::fs::remove_dir_all(&spill);
+        std::fs::create_dir_all(&spill).expect("spill dir");
+        let out = run_bfs_direct(
+            dir.path(),
+            "DuplicatePrint",
+            tla,
+            cfg,
+            b,
+            &[
+                "--threads",
+                "2",
+                "--auto-ram",
+                "4096",
+                "--auto-spill-dir",
+                arg(&spill),
+            ],
+        );
+        let stderr = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{b}: {stderr}");
+        assert!(
+            stderr.contains("moving to the compact set and spilling"),
+            "{b}: expected a spill:\n{stderr}"
+        );
+        let text = stdout(&out);
+        let mut got: Vec<&str> = text
+            .lines()
+            .filter_map(|l| l.strip_prefix("print: "))
+            .collect();
+        assert_eq!(got.len(), 801, "{b}: {text}");
+        got.sort_unstable();
+        got.dedup();
+        assert_eq!(got.len(), 801, "{b}: a state's invariant printed twice");
+        let summary: Value = text
+            .lines()
+            .last()
+            .and_then(|l| serde_json::from_str(l).ok())
+            .unwrap_or_else(|| panic!("summary JSON for {b}: {text}"));
+        assert_eq!(
+            (
+                summary["distinct"].as_u64(),
+                summary["generated_all"].as_u64(),
+                summary["depth"].as_u64()
+            ),
+            (Some(801), Some(1601), Some(2)),
+            "{b}: {summary}"
+        );
+    }
+}

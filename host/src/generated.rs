@@ -219,6 +219,10 @@ pub struct SpecMeta {
     /// Init's states the CONSTRAINT prunes that fail a check TLC still makes on them, one
     /// failure code each
     pub init_pruned: &'static [u32],
+    /// The place in Init's order of each of `init()`'s states, then of each `init_pruned`
+    /// entry: how many distinct states Init generated before its state. Empty for a model
+    /// that gives none, whose kept states come first ([`crate::init_order`])
+    pub init_at: &'static [u32],
     /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which GPU
     /// kernels built without `--cfg warpspec_gpu_pruned_checks` skip
     pub pruned_checks: bool,
@@ -322,14 +326,6 @@ impl PrunedFail {
         Self::Property { k, error }
     }
 
-    /// The invariant code, or 0 for anything else
-    pub(crate) fn invariant(self) -> u32 {
-        match self {
-            Self::Invariant(c) => c,
-            Self::Property { .. } | Self::Truncated => 0,
-        }
-    }
-
     /// Adds the failure to a safety sink's error bits and lowest invariant code; a PROPERTY
     /// conjunct is the liveness pass's, so the safety search leaves it
     pub(crate) fn fold_safety(self, err: &mut u64, inv: &mut u32) {
@@ -342,14 +338,6 @@ impl PrunedFail {
             Self::Property { .. } => {}
         }
     }
-}
-
-/// The lowest invariant code among Init's pruned states, or 0
-pub(crate) fn init_pruned_inv<P: Spec>() -> u32 {
-    P::meta().init_pruned
-        .iter()
-        .map(|&c| PrunedFail::parse::<P>(c).invariant())
-        .fold(0, first_failure)
 }
 
 /// Why a state failed the invariants, parsed from a nonzero `invariants_hold` code
@@ -595,7 +583,8 @@ pub(crate) const RUNTIME_OPERATORS: &str = "the model calls TLC's TLCGet, TLCSet
 /// Why a search that checks out of TLC's order refuses a model that writes registers
 pub(crate) const WRITES_REGISTERS: &str = "the model writes TLC's registers with TLCSet, so each successor's CONSTRAINT and invariants must be checked as Next generates it";
 
-/// Why an auto-sized search on one worker stops at its budget for a model that prints
+/// Why a search on one worker cannot move to the compact set or spill, at its budget or by
+/// `--compact`, for a model that prints
 const PRINTS_IN_ORDER: &str = "the model prints with Print or PrintT on one worker, so each successor's CONSTRAINT and invariants must be checked as Next generates it for its prints and first failure to be TLC's";
 
 /// Why a search on `threads` workers must check each successor as Next generates it, in TLC's
@@ -611,30 +600,48 @@ fn in_order<P: Spec>(threads: usize) -> Option<&'static str> {
     }
 }
 
+/// When a search does what the ASSUMEs set and Init printed and set ([`rt_begin`])
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum InitEffects {
+    /// All of it before the search, for one that computes all of Init before it checks a
+    /// state, as TLC's `-dfid` and `-simulate` do, or checks out of TLC's order
+    Upfront,
+    /// Each as it checks Init's states in TLC's order ([`crate::init_order`]), which does the
+    /// rest and records the registers once Init is checked
+    InOrder,
+    /// The register writes alone, before the search: a search resumed from a checkpoint
+    /// printed Init's lines before it, but still reads the registers the ASSUMEs set
+    Resumed,
+}
+
 /// Readies the checker's runtime (`crate::rt`) for a model that calls it, before its search:
-/// replays what the ASSUMEs set and Init printed and set, printing nothing again when the
-/// search resumes from a checkpoint, and gives the workers the search runs on, one when the model writes TLC's
-/// registers, which every state's expansion shares
-pub(crate) fn rt_begin<P: Spec>(threads: usize, recover: bool) -> Result<usize> {
+/// keeps what the ASSUMEs set and Init printed and set, and does it as `fx` says, and gives
+/// the workers the search runs on, one when the model writes TLC's registers, which every
+/// state's expansion shares
+pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize> {
     let Some(rt) = P::meta().runtime else {
         return Ok(threads);
     };
-    if recover && rt.one_worker {
+    if fx == InitEffects::Resumed && rt.one_worker {
         bail!("a checkpoint does not save TLC's registers, so a model that calls TLCSet cannot resume from one; rerun it from the start");
     }
     crate::rt::set_level(0);
     // a run in the same process, as the host API's tests make, starts with no register set
     crate::rt::begin();
-    // a resumed search printed Init's lines before its checkpoint, but still reads the
-    // registers the ASSUMEs set
-    if recover {
-        let was = crate::rt::mute(crate::rt::Mute::Prints);
-        (rt.start)();
-        crate::rt::mute(was);
-    } else {
-        (rt.start)();
+    crate::rt::record_start(rt.start);
+    match fx {
+        InitEffects::InOrder => {}
+        InitEffects::Upfront => {
+            crate::rt::start_rest();
+            crate::rt::started();
+        }
+        InitEffects::Resumed => {
+            let was = crate::rt::mute(crate::rt::Mute::Prints);
+            crate::rt::start_rest();
+            crate::rt::mute(was);
+            crate::rt::started();
+        }
     }
-    crate::rt::started();
     if rt.one_worker && threads > 1 {
         eprintln!("note: the model writes TLC's registers with TLCSet, so the search runs on one worker, as TLC's does");
         return Ok(1);
@@ -866,6 +873,7 @@ macro_rules! models {
                         pruned_property: $name::PRUNED_PROPERTY,
                         pruned_truncated: $name::PRUNED_TRUNCATED,
                         init_pruned: $name::INIT_PRUNED,
+                        init_at: $name::INIT_AT,
                         pruned_checks: $name::HAS_PRUNED_CHECKS,
                         live: $crate::generated::LiveMeta {
                             on: $name::live::ON,
@@ -1568,6 +1576,9 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         }
         None => {
             let mut tot = Totals::default();
+            // the level's filter checks the initial states in no fixed order, so Init's walk
+            // stops the run at the first failure in TLC's order first
+            crate::init_order::stop_first::<P>(trace::PrunedChecks::Checked)?;
             let mut seed = LevelSink::<P>::new(&level);
             for s in P::init() {
                 seed.emit(s);
@@ -1576,13 +1587,9 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC
             tot.gen_all += P::meta().init_generated;
             tot.gen_in += seed.gen_in;
-            // an initial state the CONSTRAINT prunes still has its invariants checked, as in TLC;
-            // a full level table stops the run after the filter, which checks the initial states
-            // the table kept, so a failed invariant among them still outranks it
-            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, {
-                let inv = init_pruned_inv::<P>();
-                (seed.err | if inv != 0 { ERR_INVARIANT } else { 0 }, inv)
-            })?;
+            // Init's walk checked the initial states the CONSTRAINT prunes; a full level table
+            // stops the run after the filter
+            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, (seed.err, 0))?;
             init_error::<P>()?;
             tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
             (tot, cur)
@@ -1785,6 +1792,8 @@ struct CpuSink<'a, P: Spec> {
     no_room: Option<&'static str>,
     next: Vec<P::St>,
     pending: Vec<P::St>,
+    /// Checked states the level's end found new that still found no room ([`Part::checked`])
+    checked: Vec<P::St>,
     gen_all: u64,
     gen_in: u64,
     added: u64,
@@ -1808,12 +1817,31 @@ impl<'a, P: Spec> CpuSink<'a, P> {
             (Some(_), _) => OnFull::Wait,
         };
         let probes = if matches!(on_full, OnFull::Stop) { MAX_PROBE } else { AUTO_PROBES };
-        Self { table, own: None, grows: 0, grow_s: 0.0, probes, on_full, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
+        Self { table, own: None, grows: 0, grow_s: 0.0, probes, on_full, no_room: None, next: Vec::new(), pending: Vec::new(), checked: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
     }
 
     /// Adds `s` to the table and, when it is new, to the next level
     #[inline(always)]
     fn admit(&mut self, s: &P::St) {
+        self.admit_as(s, Admit::Check);
+    }
+
+    /// Puts `s`, an initial state Init's walk checked in TLC's order ([`crate::init_order`]),
+    /// through the emit site without checking it again
+    fn seed(&mut self, s: &P::St) {
+        self.gen_in += 1;
+        self.admit_as(s, Admit::Seed);
+    }
+
+    /// Adds `s`, a waiting successor the level's end found new and checked, to the table and
+    /// the next level, without checking it again
+    fn admit_checked(&mut self, s: &P::St) {
+        self.admit_as(s, Admit::Checked);
+    }
+
+    /// [`CpuSink::admit`] for a state `how` says was or was not checked
+    #[inline(always)]
+    fn admit_as(&mut self, s: &P::St, how: Admit) {
         if halted::<P>() {
             return;
         }
@@ -1824,10 +1852,9 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                 0 => {}
                 1 => {
                     self.added += 1;
-                    let c = P::invariants_hold(s);
+                    let c = if how == Admit::Check { P::invariants_hold(s) } else { 0 };
                     if c != 0 {
-                        self.fail(ERR_INVARIANT);
-                        self.inv = first_failure(self.inv, c);
+                        self.fail_invariant(c);
                     }
 
                     self.next.push(*s);
@@ -1839,7 +1866,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                         // spill tier at the level's end, as its order is no promise
                         Err(_) if room.order.is_none() => {
                             self.on_full = OnFull::Wait;
-                            self.pending.push(*s);
+                            self.wait(s, how);
                         }
                         Err(why) => {
                             // the first failure is the one the run reports
@@ -1849,11 +1876,20 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                             self.fail(ERR_TABLE_FULL);
                         }
                     },
-                    OnFull::Wait => self.pending.push(*s),
+                    OnFull::Wait => self.wait(s, how),
                     OnFull::Stop => self.err |= ERR_TABLE_FULL,
                 },
             }
             return;
+        }
+    }
+
+    /// Leaves `s` waiting for room until the level's end: a state already checked waits as
+    /// one the level's end found new, so it is neither checked again nor dropped
+    fn wait(&mut self, s: &P::St, how: Admit) {
+        match how {
+            Admit::Check | Admit::Seed => self.pending.push(*s),
+            Admit::Checked => self.checked.push(*s),
         }
     }
 
@@ -1888,6 +1924,16 @@ impl<'a, P: Spec> CpuSink<'a, P> {
         }
         self.err |= bit;
     }
+
+    /// Records an invariant failing with `code`, on a kept successor or a pruned one alike;
+    /// once a search that keeps TLC's order has halted, no later failure counts
+    fn fail_invariant(&mut self, code: u32) {
+        if halted::<P>() {
+            return;
+        }
+        self.fail(ERR_INVARIANT);
+        self.inv = first_failure(self.inv, code);
+    }
 }
 
 impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
@@ -1904,9 +1950,27 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
         self.fail(ERR_ENCODING);
     }
 
+    // a pruned successor's failure stops a search that keeps TLC's order where Next generates
+    // it, as a kept one's does, so no later action prints or fails
     fn pruned(&mut self, code: u32) {
-        PrunedFail::parse::<P>(code).fold_safety(&mut self.err, &mut self.inv);
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Invariant(c) => self.fail_invariant(c),
+            PrunedFail::Truncated => self.fail(ERR_ENCODING),
+            PrunedFail::Property { .. } => {}
+        }
     }
+}
+
+/// How [`CpuSink::admit_as`] treats a state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Admit {
+    /// A successor: its invariants are checked once it is new, and it waits as pending
+    Check,
+    /// An initial state Init's walk checked: it waits as pending, to be told new at the
+    /// level's end
+    Seed,
+    /// A waiting successor the level's end found new and checked
+    Checked,
 }
 
 /// Whether a model with runtime operators has stopped its search at a failure
@@ -1924,11 +1988,15 @@ struct Part<St> {
     next: Vec<Vec<St>>,
     /// Successors the table had no room for, not yet known to be new
     pending: Vec<St>,
+    /// Waiting successors the level's end found new, each the first with its fingerprint,
+    /// whose invariants it checked: a growth admits them, and the spill tier takes them, with
+    /// no second check, so each new state's invariants run, and print, once
+    checked: Vec<St>,
 }
 
 impl<St> Default for Part<St> {
     fn default() -> Self {
-        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, next: Vec::new(), pending: Vec::new() }
+        Self { gen_all: 0, gen_in: 0, added: 0, err: 0, inv: 0, next: Vec::new(), pending: Vec::new(), checked: Vec::new() }
     }
 }
 
@@ -1944,6 +2012,7 @@ impl<St> Part<St> {
         }
 
         self.pending.extend(s.pending);
+        self.checked.extend(s.checked);
     }
 }
 
@@ -2085,7 +2154,14 @@ impl WithModel for CpuBfs<'_> {
             return traced::<P>(crate::explore::run::<P>(args, threads, diag, &live), t, trace::PrunedChecks::Checked, threads);
         }
 
-        let threads = rt_begin::<P>(threads, ck.recover.is_some())?;
+        // the plain search checks Init's states in TLC's order; the compact set and the spill
+        // tier do not, and take only a model whose order TLC does not fix (`in_order`)
+        let fx = match (ck.recover.is_some(), compact) {
+            (true, _) => InitEffects::Resumed,
+            (false, None) => InitEffects::InOrder,
+            (false, Some(_)) => InitEffects::Upfront,
+        };
+        let threads = rt_begin::<P>(threads, fx)?;
         if !args.skip_liveness && P::meta().live.on {
             // the generator refuses these, and a model library's `has_view` is checked here
             if P::meta().view {
@@ -2111,9 +2187,13 @@ impl WithModel for CpuBfs<'_> {
 
         let level = slots.unwrap_or(LEVEL_SLOTS);
         // the compact set checks a level's invariants once its expansion ends, so they would
-        // read registers its later states wrote, where TLC checks each successor as found
-        if compact.is_some() && writes_registers::<P>() {
-            bail!("{WRITES_REGISTERS}, which --compact and --spill check out of TLC's order; run without them");
+        // read registers its later states wrote, or print after the prints of Next they follow
+        // and fail out of TLC's order, where TLC checks each successor as found; the same rule
+        // stops an auto-sized search before it moves to the compact set
+        if compact.is_some()
+            && let Some(why) = in_order::<P>(threads)
+        {
+            bail!("{why}, which --compact and --spill check out of TLC's order; run without them");
         }
         match (compact, spill.config()?) {
             (Some(nb), Some(cfg)) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
@@ -2213,7 +2293,7 @@ impl WithModel for CpuContinue<'_> {
         if P::meta().view {
             bail!("--continue under the cfg's VIEW is not supported: it would step past an error evaluating the view, where TLC stops");
         }
-        let threads = rt_begin::<P>(threads, false)?;
+        let threads = rt_begin::<P>(threads, InitEffects::InOrder)?;
 
         crate::continue_check::run::<P>(args.inline, threads, slots, args.trace, args.deadlock::<P>())
     }
@@ -2243,7 +2323,7 @@ impl WithModel for CpuDfid<'_> {
         if writes_registers::<P>() {
             bail!("{WRITES_REGISTERS}, which --dfid checks once a state's successors are all found; run without --dfid");
         }
-        rt_begin::<P>(1, false)?;
+        rt_begin::<P>(1, InitEffects::Upfront)?;
 
         crate::dfid::run::<P>(args.inline, max_depth, !args.trace.no_trace, args.deadlock::<P>())
     }
@@ -2265,7 +2345,7 @@ impl WithModel for Simulate<'_> {
             bail!("--simulate under the cfg's VIEW is not supported: the model's initial states are deduplicated by view, so a walk could not start from every one");
         }
 
-        let threads = rt_begin::<P>(self.threads, false)?;
+        let threads = rt_begin::<P>(self.threads, InitEffects::Upfront)?;
         crate::simulate::run::<P>(self.args, threads, self.sim)
     }
 }
@@ -2316,14 +2396,13 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // Init's states the CONSTRAINT rejects still count as generated, as in TLC, even
             // when it rejects them all
             tot.gen_all += P::meta().init_generated;
-            let init = P::init().to_vec();
-            // with every initial state pruned no level is expanded, so the invariants the
-            // pruned ones fail stop the run here
-            if init.is_empty() {
-                let code = init_pruned_inv::<P>();
-                check::<P>(if code != 0 { ERR_INVARIANT } else { 0 }, code)?;
+            // TLC checks each initial state, kept or pruned, as Init generates it, between
+            // Init's prints, and stops at the first that fails; the seed level then admits
+            // them unchecked
+            if let Some(stop) = crate::init_order::check::<P>() {
+                check::<P>(stop.fail.err, stop.fail.inv)?;
             }
-            (vec![init], true)
+            (vec![P::init().to_vec()], true)
         }
     };
     let mut paused = false;
@@ -2358,14 +2437,6 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
 
         let chunks: Vec<(usize, usize)> = cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(CHUNK).map(move |a| (g, a))).collect();
         let mut part = Part::<P::St>::default();
-        // an initial state the CONSTRAINT prunes still has its invariants checked, as in TLC
-        if seed {
-            let code = init_pruned_inv::<P>();
-            if code != 0 {
-                part.err |= ERR_INVARIANT;
-                part.inv = first_failure(part.inv, code);
-            }
-        }
         let mut from = 0;
         loop {
             // a finished level reports its errors before the table grows or spills, counting the
@@ -2374,15 +2445,18 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // an invariant that state holds, and TLC checks only the state it keeps; the next
             // level grows the table first if it needs to
             if from == chunks.len() {
-                for s in table.lacks::<P>(&part.pending, threads) {
-                    let code = P::invariants_hold(s);
+                let waiting = std::mem::take(&mut part.pending);
+                for s in table.lacks::<P>(&waiting, threads) {
+                    // Init's walk checked the initial states
+                    let code = if seed { 0 } else { P::invariants_hold(s) };
                     if code != 0 {
                         part.err |= ERR_INVARIANT;
                         part.inv = first_failure(part.inv, code);
                     }
+                    part.checked.push(*s);
                 }
 
-                if part.pending.is_empty() || part.err != 0 {
+                if part.checked.is_empty() || part.err != 0 {
                     break;
                 }
             }
@@ -2395,14 +2469,14 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             if let Some(a) = auto.filter(|_| !stops) {
                 let cap = table.0.len() as u64;
                 // the level being expanded stays in memory until it ends
-                let frontier = (width + part.added + part.pending.len() as u64) * st_bytes;
+                let frontier = (width + part.added + (part.pending.len() + part.checked.len()) as u64) * st_bytes;
                 // the old table stays until the doubled one holds its keys, and slot_of takes at
                 // most 2^32 slots
                 let can_grow = 3 * cap * 8 + frontier <= a.ram && cap * 2 <= MAX_AUTO_SLOTS;
                 let fill = (cap as f64 * if can_grow { GROW_LOAD } else { FULL_LOAD }) as u64;
                 let held = tot.distinct + part.added;
                 let over = cap * 8 + frontier >= a.ram;
-                let need = held >= fill || !part.pending.is_empty();
+                let need = held >= fill || !part.pending.is_empty() || !part.checked.is_empty();
                 if over || (need && !can_grow) {
                     let why = if over { "the fingerprint table and frontier reached" } else { "the fingerprint table can grow no further within" };
                     // the compact set checks the invariants of states whose view it already
@@ -2417,7 +2491,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
                     let at = chunks.get(from).copied().unwrap_or((cur.len(), 0));
                     let acc = crate::spill::Counts { gen_all: part.gen_all, gen_in: part.gen_in, expand: crate::spill::Faults { err: part.err, inv: part.inv }, ..Default::default() };
-                    let r = crate::spill::Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending, acc, deadlock };
+                    let r = crate::spill::Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending, checked: part.checked, acc, deadlock };
                     let mut x = extra(&table, grows, grow_s);
                     x["auto"]["spilled"] = json!(true);
                     x["auto"]["spill_depth"] = json!(r.tot.depth);
@@ -2438,6 +2512,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
                     for s in std::mem::take(&mut part.pending) {
                         sink.admit(&s);
                     }
+                    for s in std::mem::take(&mut part.checked) {
+                        sink.admit_checked(&s);
+                    }
                     part.take(sink);
                     continue;
                 }
@@ -2454,8 +2531,9 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             let room = auto.map(|a| Room { ram: a.ram, frontier: (width + part.added + part.pending.len() as u64) * st_bytes, st_bytes, order: in_order::<P>(threads) });
             let (sinks, at) = if seed {
                 // Init's states go in on one thread, in the order Init lists them, so under a
-                // SYMMETRY the member of an orbit the search keeps is the one TLC keeps, the first
-                expand_from::<P, _>(&table, room, level, from, 1, trip, |sink, s| sink.emit(s))
+                // SYMMETRY the member of an orbit the search keeps is the one TLC keeps, the
+                // first; Init's walk checked them
+                expand_from::<P, _>(&table, room, level, from, 1, trip, |sink, s| sink.seed(s))
             } else {
                 expand_from::<P, _>(&table, room, level, from, threads, trip, |sink, s| {
                     if P::successors(s, inline, sink) == 0 && deadlock {
@@ -2561,16 +2639,17 @@ pub mod gpu {
     /// has verified it
     pub(crate) const PRUNED_CHECKS: bool = matches!(trace::PrunedChecks::GPU, trace::PrunedChecks::Checked);
 
-    /// `check` over a launch's stats, with Init's pruned failures folded in: no kernel sees
-    /// a pruned initial state, since the generated model decides those when it is generated
+    /// `check` over a launch's stats. No kernel sees a pruned initial state, since the
+    /// generated model decides those when it is generated: Init's walk stops the run at the
+    /// first of Init's failures before the seed ([`seed_checks`])
     fn check_stats<P: Spec>(st: &[u64], deadlock: bool) -> Result<()> {
-        let pruned = if PRUNED_CHECKS {
-            init_pruned_inv::<P>()
-        } else {
-            0
-        };
-        let err = mask_deadlock(st[3], deadlock) | if pruned != 0 { ERR_INVARIANT } else { 0 };
-        check::<P>(err, first_failure(inv_code(st[4]), pruned))
+        check::<P>(mask_deadlock(st[3], deadlock), inv_code(st[4]))
+    }
+
+    /// Init's states in TLC's order, before the kernels seed them, stopping at the first
+    /// failure, kept or pruned, as TLC does rather than at the lowest code
+    fn seed_checks<P: Spec>() -> Result<()> {
+        crate::init_order::stop_first::<P>(if PRUNED_CHECKS { trace::PrunedChecks::Checked } else { trace::PrunedChecks::Unchecked })
     }
 
     pub(crate) fn cfg(threads: u64) -> LaunchConfig {
@@ -2634,6 +2713,7 @@ pub mod gpu {
         let filter_fn = module.load_function(&format!("{}_filter", P::meta().name))?;
         let insert_fn = module.load_function(&format!("{}_vinsert", P::meta().name))?;
         let init = P::init();
+        seed_checks::<P>()?;
         if init.len() as u64 > frontier.min(cands) {
             bail!("frontier or candidate buffer smaller than Init");
         }
@@ -2750,6 +2830,7 @@ pub mod gpu {
         let seed_fn = module.load_function(&format!("{}_seed", P::meta().name))?;
         let expand_fn = module.load_function(&format!("{}_expand{}", P::meta().name, if inline { "_inline" } else { "" }))?;
         let init = P::init();
+        seed_checks::<P>()?;
         if init.len() as u64 > frontier {
             bail!("frontier smaller than Init");
         }
