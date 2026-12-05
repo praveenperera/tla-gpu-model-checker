@@ -1844,7 +1844,7 @@ pub enum InitFail {
 #[derive(Clone, Debug)]
 pub struct InitPruned {
     pub fail: InitFail,
-    /// Its place in Init's order: how many distinct states Init generated before it
+    /// Its place in Init's order: how many initial states Init generated before it
     pub at: u32,
     /// The state's values in layout order, for the counterexample trace
     pub vals: Vec<CV>,
@@ -3197,10 +3197,10 @@ fn compile_staged(
     let mut init = Vec::new();
     let mut init_at = Vec::new();
     let mut init_pruned = Vec::new();
-    // each distinct state Init generates, by its values as `init_generated` counts them, and
-    // its place in Init's order, which TLC checks the states in, running Init's effects
-    // between them
-    let mut placed: HashMap<Vec<String>, u32> = HashMap::new();
+    // monotonic count of states Init has emitted so far (including equal states from
+    // separate branches, as TLC increments its generated count for every Init emission), which
+    // gives each kept state, pruned failure and Init effect its place in Init's order
+    let mut emitted: u64 = 0;
     // Init's branches can repeat a state, and Init is a set of states: kept once, in the
     // order first reached, so the search finds the same levels and a simulation picks each
     // initial state as often as any other
@@ -3224,9 +3224,9 @@ fn compile_staged(
             bail!("Init has a guard that is not constant");
         }
         let mut words = vec![0u64; lay.words];
-        // the branch's effects, and its CONSTRAINT's, run once TLC has checked the distinct
-        // states generated before it
-        let fx_at = placed.len() as u32;
+        // the branch's effects, and its CONSTRAINT's, run once TLC has checked the states
+        // emitted before it
+        let fx_at = emitted.min(u32::MAX as u64) as u32;
         for x in b.effects.start() {
             if started.insert(x.id) {
                 g.rt.replay(x);
@@ -3275,13 +3275,8 @@ fn compile_staged(
             }
             continue;
         }
-        let key: Vec<String> = lay
-            .vars
-            .iter()
-            .map(|(n, _)| format!("{:?}", b.assigns.get(n)))
-            .collect();
-        let next_at = placed.len() as u32;
-        let at = *placed.entry(key).or_insert(next_at);
+        let at = emitted.min(u32::MAX as u64) as u32;
+        emitted = emitted.saturating_add(1);
         let mut ok = true;
         for c in &cfg.constraints {
             // TLC stops at the first CONSTRAINT that is false, so the ones after it never fail
@@ -3970,19 +3965,9 @@ fn compile_staged(
         ));
     }
 
-    // TLC counts the distinct initial states as generated (ModelChecker.java sets the count
-    // to its fingerprint set's size after Init), while Init's branches can repeat a state, as
-    // the disjuncts of a P => Q that both hold do
-    let init_generated = init_brs
-        .iter()
-        .map(|b| {
-            lay.vars
-                .iter()
-                .map(|(n, _)| format!("{:?}", b.assigns.get(n)))
-                .collect::<Vec<_>>()
-        })
-        .collect::<BTreeSet<_>>()
-        .len();
+    // TLC counts every state Init emits as generated, including equal states emitted by
+    // separate branches, before deduplicating into the fingerprint set
+    let init_generated = usize::try_from(emitted).unwrap_or(usize::MAX);
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
@@ -6058,7 +6043,9 @@ mod tests {
         )
         .expect("InitDup generates");
         std::fs::remove_dir_all(&dir).unwrap();
-        assert_eq!((model.init.len(), model.init_generated), (3, 3));
+        // TLC reports "4 states generated, with 3 of them distinct" on InitDup: Init keeps each
+        // distinct state once while counting every generated initial state
+        assert_eq!((model.init.len(), model.init_generated), (3, 4));
         assert_eq!(
             model
                 .init

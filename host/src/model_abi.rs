@@ -329,7 +329,7 @@ pub struct ModelVTable {
     /// model cannot name one
     pub overflow_site: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
     /// Version 11: the place in Init's order of each state `init` emits, then of each
-    /// `pruned.init_codes` entry: how many distinct states Init generated before its state.
+    /// `pruned.init_codes` entry: how many initial states Init generated before its state.
     /// The effects `runtime.start` does carry their place as their number, the `fx` of
     /// `reg_set` and `pr_begin`: each follows the checks of the states placed before it. Empty
     /// (len 0) when the model gives none, whose kept states then come first and its effects

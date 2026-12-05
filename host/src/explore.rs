@@ -565,8 +565,8 @@ fn search<P: Spec>(
 
     // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
     // first that fails
-    if let Some(stop) = crate::init_order::first_failure::<P>(PrunedChecks::Checked) {
-        (err, inv) = (stop.fail.err, stop.fail.inv);
+    let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked);
+    if init_stop.is_some() {
         dump.stopped = true;
     }
 
@@ -587,7 +587,9 @@ fn search<P: Spec>(
         c.init(P::meta().init_generated, tot.distinct);
     }
 
-    if let Err(e) = check::<P>(err, inv) {
+    if let Some(stop) = init_stop
+        && let Err(e) = crate::generated::check_init::<P>(stop)
+    {
         return Ok(Ended::Spec(e));
     }
     // where the plain search stops on an error evaluating an initial state's VIEW

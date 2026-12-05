@@ -26,7 +26,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, VecDeque};
 use std::io::Write as _;
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicI64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, Ordering};
 
 /// What a driver reads about a model that runs TLC's runtime operators
 #[derive(Clone, Copy, Debug)]
@@ -45,6 +45,11 @@ static MUTED: AtomicU8 = AtomicU8::new(Mute::Off as u8);
 static REGS: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
 /// The registers as the search started, once Init had set them
 static START: Mutex<BTreeMap<i64, i64>> = Mutex::new(BTreeMap::new());
+/// Init's effects [`record_start`] kept, preserved so a replay from Init can step through them
+/// again in Init's order even when Init halted on a failure
+static INIT_EFFECTS: Mutex<Vec<(u64, Effect)>> = Mutex::new(Vec::new());
+/// Whether this run applies Init's effects in Init's order rather than upfront before checking
+static INIT_IN_ORDER: AtomicBool = AtomicBool::new(false);
 /// Init's effects [`record_start`] kept and the search has yet to do, in order, each with its
 /// place in Init's order
 static PENDING: Mutex<VecDeque<(u64, Effect)>> = Mutex::new(VecDeque::new());
@@ -145,8 +150,17 @@ fn regs() -> std::sync::MutexGuard<'static, BTreeMap<i64, i64>> {
 /// [`replay_from_start`]
 pub fn begin() {
     regs().clear();
+    START.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clear();
     PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    INIT_IN_ORDER.store(false, Ordering::Relaxed);
     mute(Mute::Off);
+}
+
+/// Records whether the search runs Init's effects in Init's order (`start_through`), so
+/// [`replay_from_init`] replays them from the beginning of Init rather than restoring `START`
+pub fn set_init_in_order(in_order: bool) {
+    INIT_IN_ORDER.store(in_order, Ordering::Relaxed);
 }
 
 /// Records the registers as the search starts, after the model's start ran
@@ -158,6 +172,20 @@ pub fn started() {
 /// order with register writes on ([`Mute::Prints`])
 pub fn replay_from_start() {
     *regs() = START.lock().unwrap_or_else(|e| e.into_inner()).clone();
+}
+
+/// Puts the registers back to the beginning of a trace replay: before Init's effects when the
+/// search applied them in Init's order (reloading [`PENDING`] so `start_through` steps through
+/// them again), else at `START`
+pub fn replay_from_init() {
+    if INIT_IN_ORDER.load(Ordering::Relaxed) {
+        regs().clear();
+        let saved = INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()).clone();
+        *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = saved.into();
+    } else {
+        replay_from_start();
+        PENDING.lock().unwrap_or_else(|e| e.into_inner()).clear();
+    }
 }
 
 /// The registers now, to put back with [`restore`]
@@ -263,6 +291,7 @@ pub fn record_start(start: fn()) {
     RECORDING.with(|r| *r.borrow_mut() = Some(Vec::new()));
     start();
     let done = RECORDING.with(|r| r.borrow_mut().take()).unwrap_or_default();
+    *INIT_EFFECTS.lock().unwrap_or_else(|e| e.into_inner()) = done.clone();
     *PENDING.lock().unwrap_or_else(|e| e.into_inner()) = done.into();
 }
 

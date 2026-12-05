@@ -276,3 +276,302 @@ Prop == Bad /\\ []<>(x # 1)
         }
     }
 }
+
+/// P1-1: Init sets a TLC register that the invariant reads; the initial invariant violation
+/// must keep its counterexample trace `[x = 0]` instead of failing trace replay
+#[test]
+fn initial_invariant_failure_keeps_trace_when_init_sets_register() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE RegisterTrace ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0 /\\ TLCSet(0, 1)
+Next == UNCHANGED x
+Inv == TLCGet(0) = 0
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "RegisterTrace", tla, cfg, b, &[]);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(xs(&v), vec![0], "{b}: {v}");
+    }
+}
+
+/// P1-2: initial-state PROPERTY predicates evaluate in cfg order before ordinary temporal
+/// atoms: an earlier false initial predicate beats a later erroring initial predicate
+/// (`PropOrder`, TLC exit 13), and an erroring temporal atom never falsely trips a true
+/// initial predicate (`UnseenAtomError`, TLC evaluation error)
+#[test]
+fn initial_property_checks_follow_cfg_order_before_temporal_atoms() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    std::fs::create_dir_all(&spill).expect("spill dir");
+
+    let prop_order = "---- MODULE PropOrder ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+A == x = 1
+Bad == 1 \\div x = 1
+P == A /\\ []<>(x = 0)
+Q == Bad /\\ []<>(x = 0)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nPROPERTIES P Q\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+            let (code, v) = check(dir.path(), "PropOrder", prop_order, cfg, b, extra);
+            assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
+            assert_eq!(v["violation"]["kind"], "initial", "{b} {extra:?}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            assert_eq!(xs(&v), vec![0], "{b} {extra:?}: {v}");
+        }
+    }
+
+    let unseen = "---- MODULE UnseenAtomError ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == UNCHANGED x
+P == []<>(1 \\div x = 0)
+Q == (x = 0) /\\ []<>(x = 0)
+====
+";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+            let (code, v) = check(dir.path(), "UnseenAtomError", unseen, cfg, b, extra);
+            assert_eq!(code, Some(76), "{b} {extra:?}: {v}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["error"]["invariant"], "P: state predicate 0",
+                "{b} {extra:?}: {v}"
+            );
+            assert!(v["violation"].is_null(), "{b} {extra:?}: {v}");
+        }
+    }
+}
+
+/// P1-3: both pruned (`PropPruned`) and kept (`PropCounts`) initial property violations return
+/// the 1-state counterexample `[x = 0]`, in JSON and in `warpspec tlc`
+#[test]
+fn pruned_and_kept_initial_property_violations_include_traces() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    std::fs::create_dir_all(&spill).expect("spill dir");
+
+    let prop_pruned = "---- MODULE PropPruned ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..2
+Next == UNCHANGED x
+Keep == x # 0
+P == (x # 0) /\\ []<>(x = 2)
+====
+";
+    let cfg_pruned = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
+    let (spec, conf) = write_spec(dir.path(), "PropPruned", prop_pruned, cfg_pruned);
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+            let (code, v) = check(dir.path(), "PropPruned", prop_pruned, cfg_pruned, b, extra);
+            assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
+            assert_eq!(v["violation"]["kind"], "initial", "{b} {extra:?}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            assert_eq!(xs(&v), vec![0], "{b} {extra:?}: {v}");
+            assert_eq!(v["trace"][0]["pruned"], true, "{b} {extra:?}: {v}");
+        }
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", b)
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(13), "{b} tlc:\n{text}");
+        assert!(
+            text.contains("Error: Property P is violated by the initial state:\nx = 0"),
+            "{b} tlc:\n{text}"
+        );
+    }
+
+    let prop_counts = "---- MODULE PropCounts ----
+EXTENDS Integers
+VARIABLE x
+Init == x \\in 0..2
+Next == UNCHANGED x
+P == (x # 0) /\\ []<>(x = 2)
+====
+";
+    let cfg_counts = "INIT Init\nNEXT Next\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+            let (code, v) = check(dir.path(), "PropCounts", prop_counts, cfg_counts, b, extra);
+            assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
+            assert_eq!(v["violation"]["kind"], "initial", "{b} {extra:?}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            assert_eq!(xs(&v), vec![0], "{b} {extra:?}: {v}");
+        }
+    }
+}
+
+/// P1-4: duplicate Init disjuncts count every emission in Init's generated count and cutoff
+/// position, matching TLC on `DuplicateFatal` (`--continue`), `PrunedDuplicateSuccess`, and
+/// `PrunedDuplicate` (`--continue`)
+#[test]
+fn duplicate_initial_emissions_preserve_tlc_counts_and_cutoffs() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    std::fs::create_dir_all(&spill).expect("spill dir");
+
+    // DuplicateFatal: TLC -continue exits 75 with 3 generated, 2 distinct, depth 1
+    let dup_fatal = "---- MODULE DuplicateFatal ----
+EXTENDS Integers
+VARIABLE x
+Init == \\/ x = 0
+        \\/ x = 0
+        \\/ x = 1
+Next == UNCHANGED x
+Inv == IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE
+====
+";
+    let cfg_fatal = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (spec_f, conf_f) = write_spec(dir.path(), "DuplicateFatal", dup_fatal, cfg_fatal);
+    for b in BACKENDS {
+        let (code, v) = check(
+            dir.path(),
+            "DuplicateFatal",
+            dup_fatal,
+            cfg_fatal,
+            b,
+            &["--continue"],
+        );
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(counts(&v), (2, 3, 1), "{b}: {v}");
+        assert_eq!(xs(&v), vec![1], "{b}: {v}");
+
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "tlc",
+                "-workers",
+                "1",
+                "-continue",
+                "-config",
+                arg(&conf_f),
+                arg(&spec_f),
+            ])
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", b)
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(75), "{b} tlc:\n{text}");
+        assert!(
+            text.contains("3 states generated, 2 distinct states found, 2 states left on queue."),
+            "{b} tlc:\n{text}"
+        );
+    }
+
+    // PrunedDuplicateSuccess: TLC exits 0 with 4 generated, 1 distinct, depth 1
+    let pruned_ok = "---- MODULE PrunedDuplicateSuccess ----
+EXTENDS Integers
+VARIABLE x
+Init == \\/ x = 0
+        \\/ x = 0
+        \\/ x = 1
+Next == UNCHANGED x
+Keep == x = 1
+====
+";
+    let cfg_ok = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        for extra in [
+            &[][..],
+            &["--compact", "65536", "--slots", "65536"][..],
+            &[
+                "--compact",
+                "65536",
+                "--slots",
+                "65536",
+                "--spill",
+                arg(&spill),
+                "--spill-ram",
+                "0",
+            ][..],
+        ] {
+            let (code, v) = check(
+                dir.path(),
+                "PrunedDuplicateSuccess",
+                pruned_ok,
+                cfg_ok,
+                b,
+                extra,
+            );
+            assert_eq!(code, Some(0), "{b} {extra:?}: {v}");
+            assert_eq!(counts(&v), (1, 4, 1), "{b} {extra:?}: {v}");
+        }
+    }
+
+    // PrunedDuplicate: TLC -continue counts 4 generated, 1 distinct, prints "second", and
+    // reports Inv violated twice on x = 0
+    let pruned_dup = "---- MODULE PrunedDuplicate ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == \\/ x = 0
+        \\/ x = 0 /\\ PrintT(\"second\")
+        \\/ x = 1
+Next == UNCHANGED x
+Keep == x # 0
+Inv == x # 0
+====
+";
+    let cfg_dup = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let (spec_d, conf_d) = write_spec(dir.path(), "PrunedDuplicate", pruned_dup, cfg_dup);
+    for b in BACKENDS {
+        let (code, v) = check(
+            dir.path(),
+            "PrunedDuplicate",
+            pruned_dup,
+            cfg_dup,
+            b,
+            &["--continue"],
+        );
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(counts(&v), (1, 4, 1), "{b}: {v}");
+        assert_eq!(v["violations"][0]["name"], "Inv", "{b}: {v}");
+        assert_eq!(v["violations"][0]["states"], 2, "{b}: {v}");
+        assert_eq!(xs(&v), vec![0], "{b}: {v}");
+        assert_eq!(prints(&v), vec!["\"second\""], "{b}: {v}");
+
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "tlc",
+                "-workers",
+                "1",
+                "-continue",
+                "-config",
+                arg(&conf_d),
+                arg(&spec_d),
+            ])
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", b)
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(0), "{b} tlc:\n{text}");
+        assert!(
+            text.contains("4 states generated, 1 distinct states found, 0 states left on queue."),
+            "{b} tlc:\n{text}"
+        );
+    }
+}

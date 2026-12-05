@@ -166,6 +166,7 @@ struct Fns {
     filter: Function,
     vinsert: Function,
     fingerprints: Function,
+    tr_eval: Function,
 }
 
 /// One device and the model's kernels on it
@@ -250,6 +251,7 @@ impl Gpu {
             filter: f("ws_filter")?,
             vinsert: f("ws_vinsert")?,
             fingerprints: f("ws_fingerprints")?,
+            tr_eval: f("ws_tr_eval")?,
         };
         let sms = u32::try_from(dev.multiprocessors()).unwrap_or(1).max(1);
         // the functions keep the module loaded
@@ -260,6 +262,41 @@ impl Gpu {
             flags: if opts.deadlock { FLAG_DEADLOCK } else { 0 },
             wide: sms.saturating_mul(BLOCKS_PER_SM),
         })
+    }
+
+    /// Evaluates `fingerprint` and `invariants_hold` on each state of `init` via `ws_tr_eval`
+    pub(crate) fn eval_init(&self, init: &[u64]) -> R<(Vec<u64>, Vec<u32>)> {
+        let n = init.len() / self.w.max(1);
+        if n == 0 {
+            return Ok((Vec::new(), Vec::new()));
+        }
+        let mut cur = self.alloc(n as u64, self.w)?;
+        cur.upload(init)?;
+        let fp = self.alloc(n as u64, 1)?;
+        let code = self.alloc(n.div_ceil(2) as u64, 1)?;
+        // SAFETY: ws_tr_eval(cur, n, fp, code), all 8 bytes; buffers match `n`
+        unsafe {
+            self.dev.launch(
+                &self.fns.tr_eval,
+                grid(n as u64),
+                BLOCK,
+                &[
+                    Arg::Buf(&cur),
+                    Arg::U64(n as u64),
+                    Arg::Buf(&fp),
+                    Arg::Buf(&code),
+                ],
+            )
+        }?;
+        self.dev.synchronize()?;
+        let fps = fp.download_prefix(n)?;
+        let raw = code.download_prefix(n.div_ceil(2))?;
+        let codes = raw
+            .iter()
+            .flat_map(|&w| [w as u32, (w >> 32) as u32])
+            .take(n)
+            .collect();
+        Ok((fps, codes))
     }
 
     pub(crate) fn alloc(&self, n: u64, words: usize) -> R<Buffer> {
@@ -552,6 +589,23 @@ fn stopped(err: u64, inv: u64) -> Option<Stop> {
         err,
         inv: inv_code(inv),
     })
+}
+
+/// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),
+/// keeping any non-spec capacity bits intact
+pub(crate) fn resolve_init_stop(gpu: &Gpu, m: &crate::ModelMeta, stop: Stop) -> R<Stop> {
+    if stop.err & (ERR_INVARIANT | ERR_ENCODING) == 0 {
+        return Ok(stop);
+    }
+    let (fps, codes) = gpu.eval_init(&m.init)?;
+    if let Some(first) = m.first_init_failure(&codes, Some(&fps)) {
+        let other = stop.err & !(ERR_INVARIANT | ERR_ENCODING);
+        return Ok(Stop {
+            err: other | first.stop.err,
+            inv: first.stop.inv,
+        });
+    }
+    Ok(stop)
 }
 
 /// Searches the model `kernels` were compiled from with them, on CUDA device `opts.device`
@@ -952,8 +1006,9 @@ fn plain(
             }
             Next::Refill => {
                 if !p.grow_table(grown_slots(p.slots, p.max_slots), st[2])? {
-                    let r = stopped_at(m, &c, &st, device, setup_s, start, per_level, &p, growth);
-                    return Ok(r);
+                    return stopped_at(
+                        gpu, m, &c, &st, device, setup_s, start, per_level, &p, growth,
+                    );
                 }
                 // the level runs again from the counters it started with; the states it
                 // added stay added, in the table and in the next frontier
@@ -963,6 +1018,7 @@ fn plain(
             Next::Restart => {
                 // the frontier-full stop, should the GPU have no memory for larger frontiers
                 let full = stopped_at(
+                    gpu,
                     m,
                     &c,
                     &st,
@@ -972,7 +1028,7 @@ fn plain(
                     per_level.clone(),
                     &p,
                     growth.clone(),
-                );
+                )?;
                 let (slots, from, max_frontier) =
                     ((p.slots, p.max_slots), p.frontier, p.max_frontier);
                 let to = grown_frontier(from, max_frontier);
@@ -991,8 +1047,9 @@ fn plain(
                 continue;
             }
             Next::Done => {
-                let r = stopped_at(m, &c, &st, device, setup_s, start, per_level, &p, growth);
-                return Ok(r);
+                return stopped_at(
+                    gpu, m, &c, &st, device, setup_s, start, per_level, &p, growth,
+                );
             }
         }
         let ms = t_grow.elapsed().as_secs_f64() * 1e3;
@@ -1013,6 +1070,7 @@ fn plain(
 /// counts, the stop its error bits make, and its growth in the report
 #[allow(clippy::too_many_arguments)]
 fn stopped_at(
+    gpu: &Gpu,
     m: &crate::ModelMeta,
     c: &[u64],
     st: &[u64],
@@ -1022,7 +1080,7 @@ fn stopped_at(
     per_level: Vec<Value>,
     p: &Plain,
     growth: Growth,
-) -> Searched {
+) -> R<Searched> {
     let tot = Totals {
         // the seed kernel counts no generated states; Init's count comes from the model
         gen_all: st[0] + m.init_generated,
@@ -1031,19 +1089,15 @@ fn stopped_at(
         depth: c[CTL_DEPTH],
         widest: c[CTL_WIDEST],
     };
+    let stop = match stopped(st[3], st[4]) {
+        Some(s) if c[CTL_DEPTH] == 0 => Some(resolve_init_stop(gpu, m, s)?),
+        other => other,
+    };
     let extra = json!({
         "slots": p.slots, "frontier": p.frontier, "table_grows": growth.table,
         "frontier_grows": growth.frontier, "frontier_restarts": growth.restarts,
     });
-    finish(
-        tot,
-        stopped(st[3], st[4]),
-        device,
-        setup_s,
-        start,
-        per_level,
-        extra,
-    )
+    Ok(finish(tot, stop, device, setup_s, start, per_level, extra))
 }
 
 /// The three-phase search over the compact set: per level, expand `cur` into `cand` through
@@ -1153,6 +1207,11 @@ fn compact(
         let st = stats.download_prefix(5)?;
         let f = fstats.download_prefix(4)?;
         if let Some(stop) = stopped(st[3] | f[3], st[4]) {
+            let stop = if tot.depth == 0 {
+                resolve_init_stop(gpu, m, stop)?
+            } else {
+                stop
+            };
             tot.gen_all = st[0] + m.init_generated;
             tot.gen_in = st[1];
             tot.distinct = distinct;

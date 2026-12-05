@@ -9,7 +9,7 @@ use serde_json::{Value, json};
 
 use std::collections::VecDeque;
 
-use crate::runtime::{Arg, Batch, Buffer, Gpu, InFlight};
+use crate::runtime::{Arg, Batch, Buffer, Gpu, InFlight, Library};
 use crate::{Model, Stop};
 
 /// How to size and run a search
@@ -194,6 +194,54 @@ pub(crate) fn init_pruned_stop(m: &crate::ModelMeta) -> Stop {
     m.pruned
         .codes()
         .map_or(Stop { err: 0, inv: 0 }, |c| c.init_failure())
+}
+
+/// Resolves a seed-level stop to the first failing initial state in Init's order (`init_at`),
+/// keeping any non-spec capacity bits intact
+pub(crate) fn resolve_init_stop(
+    gpu: &Gpu,
+    lib: &Library,
+    m: &crate::ModelMeta,
+    stop: Stop,
+) -> Result<Stop> {
+    if stop.err & (ERR_INVARIANT | ERR_ENCODING) == 0 {
+        return Ok(stop);
+    }
+    let n = m.init_states();
+    let (fps, codes) = if n == 0 {
+        (Vec::new(), Vec::new())
+    } else {
+        let eval = gpu.kernel(lib, "ws_init_eval")?;
+        let cur = gpu.buffer(state_bytes(n as u64, m.words)?, "Init's states")?;
+        // SAFETY: nothing is queued on `cur`
+        unsafe { cur.slice_mut::<u64>(m.init.len()).copy_from_slice(&m.init) };
+        let fp = gpu.buffer(n * 8, "Init fingerprints")?;
+        let code = gpu.buffer(n * 4, "Init invariant codes")?;
+        let count = n as u64;
+        let mut b = gpu.batch()?;
+        b.dispatch(
+            &eval,
+            &[
+                Arg::Buf(&cur),
+                Arg::Buf(&fp),
+                Arg::Buf(&code),
+                Arg::Bytes(bytes_of(&count)),
+            ],
+            count,
+            eval.max_threads().min(256),
+        );
+        b.finish()?;
+        // SAFETY: the dispatch finished
+        unsafe { (fp.slice::<u64>(n).to_vec(), code.slice::<u32>(n).to_vec()) }
+    };
+    if let Some(first) = m.first_init_failure(&codes, Some(&fps)) {
+        let other = stop.err & !(ERR_INVARIANT | ERR_ENCODING);
+        return Ok(Stop {
+            err: other | first.stop.err,
+            inv: first.stop.inv,
+        });
+    }
+    Ok(stop)
 }
 
 /// The models whose kernels check what TLC checks: one lowered without its checks on pruned
@@ -486,10 +534,13 @@ pub fn run(model: &Model, opts: &Options) -> Result<Outcome> {
         depth: u64::from(c[CTL_DEPTH]),
         widest: u64::from(c[CTL_WIDEST]),
     };
-    let stop = (st.err != 0).then_some(Stop {
+    let stop = match (st.err != 0).then_some(Stop {
         err: st.err,
         inv: st.inv,
-    });
+    }) {
+        Some(s) if tot.depth == 0 => Some(resolve_init_stop(&gpu, &lib, &model.meta, s)?),
+        other => other,
+    };
 
     Ok(Outcome {
         totals: tot,
@@ -550,6 +601,7 @@ ulong fingerprint(thread const State& st) { return (st[0] + 1) * 0x9e3779b97f4a7
                 liveness: None,
                 runtime: None,
                 pruned: Default::default(),
+                init_at: Vec::new(),
                 symmetry: false,
                 int_bits: 64,
             },

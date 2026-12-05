@@ -24,7 +24,7 @@ pub enum Item {
 }
 
 /// Init's kept states and pruned failures in Init's order, each with its place there: how many
-/// distinct states Init generated before it. A model that gives no places lists its kept
+/// initial states Init generated before it. A model that gives no places lists its kept
 /// states first
 pub fn items<P: Spec>() -> Vec<(u32, Item)> {
     let (kept, pruned) = (P::init().len(), P::meta().init_pruned.len());
@@ -116,11 +116,39 @@ pub fn first_failure<P: Spec>(checks: PrunedChecks) -> Option<Stop<Safety>> {
     muted(|| walk::<P, _>(checks, kept_safety::<P>, pruned_safety::<P>))
 }
 
+/// Outcome of checking a state's initial-state PROPERTY conjuncts in cfg order against the
+/// `bits` and 1-based error code `err` returned by `live_state`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitPropCheck {
+    /// Every initial-state conjunct evaluated to true
+    Holds,
+    /// Conjunct `k` evaluated to false before any earlier error
+    Violated(usize),
+    /// Evaluating an initial-state conjunct raised an error at 1-based atom code `err`, or an
+    /// earlier atom erred before this conjunct could be evaluated
+    Error(u32),
+}
+
+/// Checks `init_props` in cfg order using `live_state`'s output `bits` and 1-based error code
+/// `err`. `live_state` evaluates state atoms in ascending index order and stops at the first
+/// error `err`, so an atom `a` was evaluated without error iff `err == 0 || a + 1 < err`
+pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> InitPropCheck {
+    for (k, &(_, a)) in init_props.iter().enumerate() {
+        if err != 0 && a + 1 >= err {
+            return InitPropCheck::Error(err);
+        }
+        if (bits[a as usize / 64] >> (a % 64)) & 1 == 0 {
+            return InitPropCheck::Violated(k);
+        }
+    }
+    InitPropCheck::Holds
+}
+
 /// Stops a search that does not check Init's states in TLC's order at the first failure
 /// there ([`first_failure`]), before it seeds its own set
 pub fn stop_first<P: Spec>(checks: PrunedChecks) -> Result<()> {
     match first_failure::<P>(checks) {
-        Some(stop) => crate::generated::check::<P>(stop.fail.err, stop.fail.inv),
+        Some(stop) => crate::generated::check_init::<P>(stop),
         None => Ok(()),
     }
 }
@@ -136,12 +164,16 @@ pub fn first_live_failure<P: Spec>(checks: PrunedChecks) -> Option<Stop<Live>> {
         if let Some(f) = kept_safety::<P>(s) {
             return Some(Live::Safety(f));
         }
+        if live.init.is_empty() {
+            return None;
+        }
         bits.fill(0);
         let e = P::live_state(s, true, &mut bits);
-        if e != 0 && live.init.iter().any(|&(_, a)| a + 1 == e) {
-            return Some(Live::Error(e));
+        match check_init_props(live.init, &bits, e) {
+            InitPropCheck::Holds => None,
+            InitPropCheck::Violated(k) => Some(Live::Property(k)),
+            InitPropCheck::Error(code) => Some(Live::Error(code)),
         }
-        live.init.iter().position(|&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0).map(Live::Property)
     };
     let pruned = |code: u32| match PrunedFail::parse::<P>(code) {
         PrunedFail::Property { k, error: None } => Some(Live::Property(k)),

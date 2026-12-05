@@ -449,3 +449,61 @@ fn launch_parameter_counts_are_the_kernels() {
         }
     }
 }
+
+/// The CUDA liveness pass checks initial invariants and initial-state PROPERTY predicates in
+/// Init's generation order (`init_at`), matching TLC on PropOrder, UnseenAtomError, PropPruned,
+/// and InitOrderLive (on warpspec-ptx's host simulator)
+#[test]
+fn init_order_and_initial_properties_match_tlc() {
+    let run_fixture = |name: &str| {
+        let path =
+            Path::new(env!("CARGO_MANIFEST_DIR")).join(format!("../ptx/fixtures/live/{name}.rs"));
+        let src = std::fs::read_to_string(&path).expect("read fixture");
+        let model = lowered(name, &src);
+        let m = warpspec_lir::lower(&src).expect("the module");
+        let prog = Program::live(&m, Target::new(89).expect("sm_89"))
+            .unwrap_or_else(|e| panic!("{name}: {e}"));
+        let sim = Sim(RefCell::new(prog.machine()));
+        let opts = Options {
+            states: model.meta.init_states().max(4) as u64,
+            edges: 16,
+            deadlock: model.meta.check_deadlock,
+            device: 0,
+        };
+        live::run(&sim, &model, &opts).unwrap_or_else(|e| panic!("{name}: {e}"))
+    };
+
+    // PropOrder: P's false initial predicate beats Q's later erroring initial predicate
+    assert_eq!(
+        run_fixture("prop_order").verdict,
+        Verdict::PropertyViolated {
+            kind: live::PropertyKind::Initial,
+            property: "P".into(),
+        }
+    );
+
+    // UnseenAtomError: P's erroring temporal atom does not falsely trip Q's true init predicate
+    assert_eq!(
+        run_fixture("unseen_atom_error").verdict,
+        Verdict::AtomError("P: state predicate 0".into())
+    );
+
+    // PropPruned: CUDA liveness refuses models whose CONSTRAINT prunes states checked against
+    // PROPERTIES, routing them to the CPU liveness pass instead
+    let prop_pruned = std::fs::read_to_string(
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/live/prop_pruned.rs"),
+    )
+    .expect("read prop_pruned");
+    let err = warpspec_lir::lower_model(&prop_pruned, "prop_pruned", Dialect::Cuda)
+        .expect_err("GPU lowering refuses pruned property checks");
+    assert_eq!(err.kind, warpspec_lir::gpu::Kind::PrunedChecks);
+
+    // InitOrderLive: x = 0 fails B (code 2) before x = 1 fails A (code 1)
+    assert_eq!(
+        run_fixture("init_order_live").verdict,
+        Verdict::Stopped(warpspec_cuda::Stop {
+            err: warpspec_cuda::search::ERR_INVARIANT,
+            inv: 2,
+        })
+    );
+}

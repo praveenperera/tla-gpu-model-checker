@@ -879,7 +879,7 @@ pub const FAULT_ASSERT: u32 = 3;
             .map(u32::to_string)
             .collect()
     };
-    writeln!(o, "/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:\n/// how many distinct states Init generated before its state, so the run checks them, and runs\n/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the\n/// places are the states' own indices\npub const INIT_AT: &[u32] = &[{}];\n", init_at.join(", ")).unwrap();
+    writeln!(o, "/// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:\n/// how many initial states Init generated before its state, so the run checks them, and runs\n/// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the\n/// places are the states' own indices\npub const INIT_AT: &[u32] = &[{}];\n", init_at.join(", ")).unwrap();
     // the test gpu::oxide_pruned_checks makes: a `pruned_<k>` function or a pruned initial state
     let pruned_checks = m.slots.iter().any(|s| s.pruned.is_some()) || !m.init_pruned.is_empty();
     writeln!(o, "/// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks: a slot with a\n/// `pruned` check or an `INIT_PRUNED` state\npub const HAS_PRUNED_CHECKS: bool = {pruned_checks};\n").unwrap();

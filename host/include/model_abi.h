@@ -247,7 +247,7 @@ typedef struct {
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
     /* version 11: the place in Init's order of each state init emits, then of each
-       pruned->init_codes entry (how many distinct states Init generated before it); the
+       pruned->init_codes entry (how many initial states Init generated before it); the
        effects runtime->start does pass their place as fx. Empty (len 0) when the model gives
        none, whose kept states then come first and its effects before them */
     ws_u32_slice init_at;

@@ -20,9 +20,9 @@ use serde_json::{Value, json};
 
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, mask_deadlock, summary,
+    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, check_init, mask_deadlock, summary,
 };
-use crate::init_order::Live;
+use crate::init_order::{Live, Stop};
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
 
@@ -513,6 +513,7 @@ pub fn run<P: Spec, D: Dev>(
     mode: &str,
     caps: &LiveCaps,
     slots: u64,
+    decode: bool,
     deadlock: bool,
     device: Value,
 ) -> Result<Value> {
@@ -547,9 +548,22 @@ pub fn run<P: Spec, D: Dev>(
     // fails to evaluate; the host has them, so it checks them here
     if let Some(stop) = crate::init_order::first_live_failure::<P>(checks) {
         match stop.fail {
-            Live::Safety(f) => check::<P>(f.err, f.inv)?,
+            Live::Safety(f) => check_init::<P>(Stop { at: stop.at, item: stop.item, fail: f })?,
             Live::Error(code) => atom_error::<P>(0, u64::from(code), true)?,
-            Live::Property(k) => return Ok(report(&tot, violation("initial", P::meta().live.init[k].0), 0, None)),
+            Live::Property(k) => {
+                let name = P::meta().live.init[k].0;
+                let mut out = report(&tot, violation("initial", name), 0, None);
+                if decode {
+                    match crate::trace::render_initial_property::<P>(name, stop.item) {
+                        Ok(r) => {
+                            eprint!("{}", r.text);
+                            out["trace"] = r.json;
+                        }
+                        Err(e) => eprintln!("no counterexample trace: {e}"),
+                    }
+                }
+                return Ok(out);
+            }
         }
     }
     // Init's walk found no failure, which the device's checks of the kept states agree with
@@ -1288,6 +1302,7 @@ pub fn cpu<P: Spec>(
     threads: usize,
     slots: u64,
     caps: &LiveCaps,
+    decode: bool,
     deadlock: bool,
 ) -> Result<Value> {
     let mut dev = CpuDev::<P>::new(threads, inline, slots, caps)?;
@@ -1296,6 +1311,7 @@ pub fn cpu<P: Spec>(
         "cpu-coloring-liveness",
         caps,
         slots,
+        decode,
         deadlock,
         json!("cpu"),
     )
@@ -1315,7 +1331,7 @@ pub fn cross<P: Spec>(
 ) -> Result<Value> {
     // the coloring pass refuses a SYMMETRY with temporal PROPERTIES, so the mode is moot
     let a = crate::liveness::run::<P>(inline, threads, decode, deadlock, live, Default::default());
-    let b = cpu::<P>(inline, threads, slots, caps, deadlock);
+    let b = cpu::<P>(inline, threads, slots, caps, false, deadlock);
     const SAME: [&str; 8] = [
         "status",
         "kind",
@@ -1729,7 +1745,7 @@ pub mod gpu {
 
     /// `gen-gpu-bfs --liveness-engine coloring`; `generated::gpu_liveness` has refused the
     /// arguments it cannot run
-    pub fn run<P: Spec>(ptx: Ptx, slots: u64, caps: &LiveCaps, deadlock: bool) -> Result<Value> {
+    pub fn run<P: Spec>(ptx: Ptx, slots: u64, caps: &LiveCaps, decode: bool, deadlock: bool) -> Result<Value> {
         let t_setup = Instant::now();
         let ctx = CudaContext::new(0)?;
         let mut dev = GpuDev::<P>::new(&ctx, ptx, slots, caps)?;
@@ -1740,6 +1756,7 @@ pub mod gpu {
             "gpu-coloring-liveness",
             caps,
             slots,
+            decode,
             deadlock,
             json!(ctx.name()?),
         )?;
@@ -1804,6 +1821,21 @@ mod tests {
             agree::<live_counter_init::Params>(1),
             failed("property_violated", "StartsHigh", 1, 1)
         );
+        // coloring renders the initial-property counterexample trace when decode is enabled
+        let v = cpu::<live_counter_init::Params>(
+            false,
+            1,
+            1 << 16,
+            &CAPS,
+            true,
+            live_counter_init::Params::meta().check_deadlock,
+        )
+        .unwrap();
+        assert_eq!(v["status"], json!("property_violated"));
+        assert_eq!(v["kind"], json!("initial"));
+        assert_eq!(v["property"], json!("StartsHigh"));
+        assert_eq!(v["trace"][0]["action"], json!("Initial predicate"));
+        assert_eq!(v["trace"][0]["vars"]["x"], json!(0));
         // strong fairness holds only once the toggling cycle is pruned
         assert_eq!(agree::<live_strong::Params>(1), ok(3, 4));
         assert_eq!(
@@ -1965,7 +1997,7 @@ mod tests {
     /// that holds the graph
     fn lasso_of<P: Spec>() -> (CpuDev<P>, Tableau, Lasso) {
         let mut dev = CpuDev::<P>::new(1, false, 1 << 16, &CAPS).unwrap();
-        let v = run::<P, _>(&mut dev, "test", &CAPS, 1 << 16, true, json!("cpu")).unwrap();
+        let v = run::<P, _>(&mut dev, "test", &CAPS, 1 << 16, false, true, json!("cpu")).unwrap();
         assert_eq!(v["status"], json!("liveness_violated"));
         let t = Tableau::of(&P::meta().live.checks[0]);
         let (n, m, ni) = (dev.d.n_states, dev.d.n_edges, dev.d.n_init);

@@ -1146,8 +1146,25 @@ impl<'a> Live<'a> {
         for (_, k) in &self.actions {
             used_sp.insert(*k);
         }
-        let st_map: BTreeMap<usize, usize> =
-            used_st.iter().enumerate().map(|(i, &k)| (k, i)).collect();
+        // order initial-predicate atoms first in cfg order so live_state never stops on an
+        // ordinary temporal atom before every initial predicate has been evaluated
+        let mut ordered_st = Vec::with_capacity(used_st.len());
+        let mut seen_st = BTreeSet::new();
+        for (_, k) in &self.inits {
+            if seen_st.insert(*k) {
+                ordered_st.push(*k);
+            }
+        }
+        for &k in &used_st {
+            if seen_st.insert(k) {
+                ordered_st.push(k);
+            }
+        }
+        let st_map: BTreeMap<usize, usize> = ordered_st
+            .iter()
+            .enumerate()
+            .map(|(i, &k)| (k, i))
+            .collect();
         let sp_map: BTreeMap<usize, usize> =
             used_sp.iter().enumerate().map(|(i, &k)| (k, i)).collect();
         let st_re: Vec<Result<usize, bool>> = (0..self.state.len())
@@ -1175,7 +1192,7 @@ impl<'a> Live<'a> {
             let f = f.fold(&st_re, &sp_re);
             checks.push((name.clone(), tableau(&f)?));
         }
-        let mut names: Vec<String> = used_st
+        let mut names: Vec<String> = ordered_st
             .iter()
             .map(|&k| self.state[k].label.clone())
             .collect();
@@ -1220,7 +1237,7 @@ impl<'a> Live<'a> {
         }
         let lc = LiveCode {
             state_stmts,
-            state: used_st.iter().map(|&k| state[k].clone()).collect(),
+            state: ordered_st.iter().map(|&k| state[k].clone()).collect(),
             step: used_sp.iter().map(|&k| step[k].clone()).collect(),
             names,
             fair,
@@ -1235,7 +1252,7 @@ impl<'a> Live<'a> {
                 .map(|(n, k)| (n.clone(), sp_map[k]))
                 .collect(),
             checks,
-            init_only: used_st.iter().map(|k| !graph_st.contains(k)).collect(),
+            init_only: ordered_st.iter().map(|k| !graph_st.contains(k)).collect(),
             real_only: used_sp
                 .iter()
                 .map(|&k| matches!(self.step[k].kind, AtomKind::Implied(_)))

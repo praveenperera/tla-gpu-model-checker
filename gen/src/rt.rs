@@ -289,7 +289,7 @@ pub fn names(ops: &[RtOp]) -> String {
 #[derive(Clone, Debug, Default)]
 pub struct RtModel {
     /// What Init and the CONSTRAINT on its states printed and set, in order, each with how
-    /// many distinct states Init generated before it, whose checks TLC runs first
+    /// many initial states Init generated before it, whose checks TLC runs first
     pub start: Vec<(u32, Start)>,
     /// The search must run on one worker, as registers written as it runs are shared
     pub one_worker: bool,

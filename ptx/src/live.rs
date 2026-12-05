@@ -946,8 +946,13 @@ impl Rec<'_, '_> {
                         let ec = b
                             .call(ATOMS_FN, Some(Class::B32), args)
                             .expect("a return register");
-                        let ea = at32(b, ie, t);
+                        // store (state atom error, invariant code) per initial state so the host
+                        // can report the first failing check in Init's order
+                        let t2 = b.op2(Op2::Shl, It::U64, t, 1u64);
+                        let ea = at32(b, ie, t2);
                         st32_plain(b, ea, ec);
+                        let ca = b.op2(Op2::Add, It::U64, ea, 4u64);
+                        st32_plain(b, ca, c);
                     },
                 )
             },

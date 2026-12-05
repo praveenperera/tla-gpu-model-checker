@@ -613,6 +613,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     let mut first_at = Vec::new();
     let mut pruned_at = Vec::new();
     for (at, item) in crate::init_order::items::<P>() {
+        crate::rt::start_through(u64::from(at));
         match item {
             crate::init_order::Item::Kept(k) => {
                 let s = &P::init()[k];
@@ -629,6 +630,7 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             crate::init_order::Item::Pruned(j) => pruned_at.push((P::meta().init_pruned[j], j, at)),
         }
     }
+    crate::rt::start_rest();
 
     levels.push(first);
     let mut total = levels[0].len() as u64;
@@ -755,6 +757,7 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
     let mut seen = FpSet::default();
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
+    crate::rt::start_rest();
     let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).map(|s| (*s, usize::MAX)).collect();
     let mut d = 0u64;
     while !level.is_empty() {
@@ -1328,11 +1331,14 @@ pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Re
     Ok(Rendered { text, json: Value::Array(steps) })
 }
 
-/// The initial state `state` that falsifies the state-predicate conjunct of PROPERTY
-/// `property`, as TLC prints it inside its message, and its one-state trace
-pub fn render_initial_property<P: Spec>(property: &str, state: &P::St) -> Result<Rendered> {
+/// The initial state `item` (kept or pruned) that falsifies the state-predicate conjunct of
+/// PROPERTY `property`, as TLC prints it inside its message, and its one-state trace
+pub fn render_initial_property<P: Spec>(property: &str, item: crate::init_order::Item) -> Result<Rendered> {
     crate::progress::pause();
-    let shown = Shown::Kept(state);
+    let shown = match item {
+        crate::init_order::Item::Kept(i) => Shown::Kept(&P::init()[i]),
+        crate::init_order::Item::Pruned(j) => Shown::Init(j),
+    };
     let text = format!(
         "Error: Property {property} is violated by the initial state:\n{}\n\n",
         shown.text::<P>()?

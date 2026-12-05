@@ -42,6 +42,10 @@ pub struct ModelMeta {
     /// the lowered code makes them; [`Pruned::None`] for a model without any, and absent then
     #[serde(default, skip_serializing_if = "Pruned::is_none")]
     pub pruned: Pruned,
+    /// The place in Init's order of each kept initial state, then each entry of `pruned`'s
+    /// `init`; empty when the places are the entries' own indices
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub init_at: Vec<u32>,
 }
 
 /// The checks a model makes on the states CONSTRAINT or ACTION_CONSTRAINT prunes, as the
@@ -112,6 +116,24 @@ impl PrunedCodes {
         } else {
             PrunedFail::Property
         }
+    }
+
+    /// For a code where [`PrunedCodes::parse`] returned [`PrunedFail::Property`], returns
+    /// `(init_index, is_error)`: the 0-based index into [`LiveMeta::init`] and whether the
+    /// property failed with an evaluation or encoding error rather than evaluating false
+    pub fn parse_property(
+        &self,
+        code: u32,
+        inv_eval_error: u32,
+        inv_overflow: u32,
+    ) -> Option<(usize, bool)> {
+        if code == 0 || (self.truncated != 0 && code == self.truncated) || code & self.property == 0
+        {
+            return None;
+        }
+        let err_mask = inv_eval_error | inv_overflow;
+        let idx = (code & !(self.property | err_mask)).checked_sub(1)? as usize;
+        Some((idx, code & err_mask != 0))
     }
 
     /// What Init's pruned states fail, as a search folds them into its first level: error bits
@@ -272,6 +294,51 @@ impl LiveMeta {
             .and_then(|i| self.atom_names.get(i as usize))
             .map_or("?", String::as_str)
     }
+
+    /// Checks [`LiveMeta::init`] in cfg order against `bits` and `live_state`'s 1-based error
+    /// `err` (0 when every atom evaluated). Relies on the generator placing initial-state
+    /// property atoms first in cfg order so an error stops before later atoms, while an error
+    /// in an ordinary temporal atom never masks a satisfied initial predicate
+    pub fn check_init_props(&self, bits: &[u64], err: u32) -> InitPropCheck {
+        for (k, &(_, atom)) in self.init.iter().enumerate() {
+            if err != 0 && err == atom + 1 {
+                return InitPropCheck::Error(err);
+            }
+            let word = (atom / 64) as usize;
+            let bit = atom % 64;
+            let holds = bits.get(word).is_some_and(|w| (w >> bit) & 1 != 0);
+            if !holds {
+                return InitPropCheck::Violated(k);
+            }
+        }
+        InitPropCheck::Holds
+    }
+}
+
+/// The result of checking a model's initial-state PROPERTY predicates on one state
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitPropCheck {
+    Holds,
+    /// The predicate at this index into [`LiveMeta::init`] evaluated false
+    Violated(usize),
+    /// Evaluating the state atom at this 1-based code raised an error before any earlier
+    /// initial-state predicate evaluated false
+    Error(u32),
+}
+
+/// One initial state the generator kept or pruned: its index in `init` or `pruned`'s `init`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InitItem {
+    Kept(usize),
+    Pruned(usize),
+}
+
+/// The first initial state that fails an invariant or encoding check, in Init's order
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct InitStop {
+    pub at: u32,
+    pub item: InitItem,
+    pub stop: Stop,
 }
 
 /// Why a search stopped before exhausting the state space: the kernels' error bits, and the
@@ -330,6 +397,7 @@ impl ModelMeta {
                     cursor_words: crate::traced::cursor_words(module),
                 }),
             },
+            init_at: m.init_at.clone(),
         }
     }
 
@@ -368,6 +436,86 @@ impl ModelMeta {
 
     pub fn init_states(&self) -> usize {
         self.init.len() / self.words.max(1)
+    }
+
+    /// Init's kept and pruned states in TLC's generation order (`init_at`), preserving ties in
+    /// slice order
+    pub fn init_items(&self) -> Vec<(u32, InitItem)> {
+        let kept = self.init_states();
+        let pruned = self.pruned.codes().map_or(0, |c| c.init.len());
+        let mut order = Vec::with_capacity(kept + pruned);
+        for i in 0..kept {
+            let at = self.init_at.get(i).copied().unwrap_or(i as u32);
+            order.push((at, InitItem::Kept(i)));
+        }
+        for j in 0..pruned {
+            let at = self
+                .init_at
+                .get(kept + j)
+                .copied()
+                .unwrap_or((kept + j) as u32);
+            order.push((at, InitItem::Pruned(j)));
+        }
+        order.sort_by_key(|&(at, _)| at);
+        order
+    }
+
+    /// The first initial state, kept or pruned, that fails an invariant or encoding check in
+    /// Init's order. When `kept_fps` is given, a kept state whose fingerprint an earlier kept
+    /// state already took is skipped, matching TLC's `SYMMETRY` / duplicate-fingerprint
+    /// deduplication
+    pub fn first_init_failure(
+        &self,
+        kept_codes: &[u32],
+        kept_fps: Option<&[u64]>,
+    ) -> Option<InitStop> {
+        let mut seen = kept_fps.map(|fps| std::collections::HashSet::with_capacity(fps.len()));
+        let pruned = self.pruned.codes();
+        for (at, item) in self.init_items() {
+            match item {
+                InitItem::Kept(i) => {
+                    if let (Some(fps), Some(seen)) = (kept_fps, seen.as_mut())
+                        && let Some(&fp) = fps.get(i)
+                        && !seen.insert(fp)
+                    {
+                        continue;
+                    }
+                    let c = kept_codes.get(i).copied().unwrap_or(0);
+                    if c != 0 {
+                        return Some(InitStop {
+                            at,
+                            item,
+                            stop: Stop { err: 1, inv: c },
+                        });
+                    }
+                }
+                InitItem::Pruned(j) => {
+                    let Some(p) = pruned else { continue };
+                    let c = p.init.get(j).copied().unwrap_or(0);
+                    if c == 0 {
+                        continue;
+                    }
+                    match p.parse(c) {
+                        PrunedFail::Invariant(code) => {
+                            return Some(InitStop {
+                                at,
+                                item,
+                                stop: Stop { err: 1, inv: code },
+                            });
+                        }
+                        PrunedFail::Truncated => {
+                            return Some(InitStop {
+                                at,
+                                item,
+                                stop: Stop { err: 4, inv: 0 },
+                            });
+                        }
+                        PrunedFail::Property => {}
+                    }
+                }
+            }
+        }
+        None
     }
 
     /// The failure an `invariants_hold` code names, as host/src/generated.rs `InvFailure::parse`
@@ -426,6 +574,7 @@ mod tests {
             liveness: None,
             runtime: None,
             pruned: Pruned::None,
+            init_at: Vec::new(),
             symmetry: false,
             int_bits: 64,
         }
@@ -526,5 +675,97 @@ mod tests {
             }),
             "checker error: encoding overflow in invariant Safe"
         );
+    }
+
+    #[test]
+    fn first_init_failure_follows_init_at_order_and_dedups_fingerprints() {
+        let mut m = meta();
+        m.init = vec![0, 1];
+        m.init_generated = 2;
+        // state 0 fails inv 2, state 1 fails inv 1 -> state 0 (inv 2) wins in Init order
+        assert_eq!(
+            m.first_init_failure(&[2, 1], Some(&[10, 20])),
+            Some(InitStop {
+                at: 0,
+                item: InitItem::Kept(0),
+                stop: Stop { err: 1, inv: 2 },
+            })
+        );
+        // SYMMETRY orbit dedup: state 0 (fp 10) passes, state 1 (duplicate fp 10) is skipped
+        // even though it breaks inv 1, and state 2 (fp 30) fails inv 2
+        m.init = vec![0, 1, 2];
+        assert_eq!(
+            m.first_init_failure(&[0, 1, 2], Some(&[10, 10, 30])),
+            Some(InitStop {
+                at: 2,
+                item: InitItem::Kept(2),
+                stop: Stop { err: 1, inv: 2 },
+            })
+        );
+        // pruned state at init_at = 0 failing inv 2 beats kept state at init_at = 1 failing inv 1
+        let pruned_codes = PrunedCodes {
+            init: vec![2],
+            property: 1 << 28,
+            truncated: 1 << 27,
+            cursor_words: 1,
+        };
+        m.init = vec![1, 2];
+        m.pruned = Pruned::Checked(pruned_codes.clone());
+        m.init_at = vec![1, 2, 0];
+        assert_eq!(
+            m.first_init_failure(&[1, 0], Some(&[11, 22])),
+            Some(InitStop {
+                at: 0,
+                item: InitItem::Pruned(0),
+                stop: Stop { err: 1, inv: 2 },
+            })
+        );
+        // pruned property codes parse index and error bit, and are ignored by first_init_failure
+        assert_eq!(
+            pruned_codes.parse_property((1 << 28) | 2, m.inv_eval_error, m.inv_overflow),
+            Some((1, false))
+        );
+        assert_eq!(
+            pruned_codes.parse_property(
+                (1 << 28) | m.inv_eval_error | 1,
+                m.inv_eval_error,
+                m.inv_overflow
+            ),
+            Some((0, true))
+        );
+        m.pruned = Pruned::Checked(PrunedCodes {
+            init: vec![(1 << 28) | 1, 1 << 27],
+            ..pruned_codes
+        });
+        m.init_at = vec![2, 3, 0, 1];
+        assert_eq!(
+            m.first_init_failure(&[1, 0], Some(&[11, 22])),
+            Some(InitStop {
+                at: 1,
+                item: InitItem::Pruned(1),
+                stop: Stop { err: 4, inv: 0 },
+            })
+        );
+    }
+
+    #[test]
+    fn check_init_props_respects_cfg_order_and_ignores_unrelated_atom_errors() {
+        let live = LiveMeta {
+            state_atoms: 3,
+            step_atoms: 0,
+            atom_names: vec!["P: init".into(), "Q: init".into(), "R: temporal".into()],
+            fair: Vec::new(),
+            init: vec![("P".into(), 0), ("Q".into(), 1)],
+            action: Vec::new(),
+            checks: Vec::new(),
+        };
+        // PropOrder: atom 0 false, atom 1 errored -> Violated(0) beats Error(2)
+        assert_eq!(live.check_init_props(&[0], 2), InitPropCheck::Violated(0));
+        // atom 0 true, atom 1 errored -> Error(2)
+        assert_eq!(live.check_init_props(&[1], 2), InitPropCheck::Error(2));
+        // UnseenAtomError: both init atoms true, ordinary temporal atom 2 errored -> Holds
+        assert_eq!(live.check_init_props(&[0b11], 3), InitPropCheck::Holds);
+        // error on first init atom -> Error(1)
+        assert_eq!(live.check_init_props(&[0], 1), InitPropCheck::Error(1));
     }
 }

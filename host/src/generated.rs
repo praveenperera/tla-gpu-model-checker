@@ -220,7 +220,7 @@ pub struct SpecMeta {
     /// failure code each
     pub init_pruned: &'static [u32],
     /// The place in Init's order of each of `init()`'s states, then of each `init_pruned`
-    /// entry: how many distinct states Init generated before its state. Empty for a model
+    /// entry: how many initial states Init generated before its state. Empty for a model
     /// that gives none, whose kept states come first ([`crate::init_order`])
     pub init_at: &'static [u32],
     /// Whether CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which GPU
@@ -448,6 +448,10 @@ pub struct Stopped {
     /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
     /// an error computing the initial states (exit 75) rather than evaluating the invariant
     pub initial: bool,
+    /// When Init's ordered walk stopped the run, the initial state (kept or pruned) that failed,
+    /// so trace rendering builds its one-state trace directly without re-running the check under
+    /// replay registers
+    pub init_item: Option<crate::init_order::Item>,
 }
 
 impl std::fmt::Display for Stopped {
@@ -474,12 +478,29 @@ pub(crate) fn fails_initially<P: Spec>(threads: usize, code: u32) -> bool {
     exploring_again::<P, _>(threads, |_| {
         crate::rt::set_thread_level(None);
         crate::rt::set_level(0);
-        P::meta().init_pruned.contains(&code)
-            || P::init().iter().any(|s| {
-                let mut hit = false;
-                P::invariant_failures(s, &mut |c| hit |= c == code);
-                hit
-            })
+        let mut seen = std::collections::HashSet::with_capacity(P::init().len());
+        for (at, item) in crate::init_order::items::<P>() {
+            crate::rt::start_through(u64::from(at));
+            match item {
+                crate::init_order::Item::Kept(i) => {
+                    let s = &P::init()[i];
+                    if !seen.insert(P::fingerprint(s)) {
+                        continue;
+                    }
+                    let mut hit = false;
+                    P::invariant_failures(s, &mut |c| hit |= c == code);
+                    if hit {
+                        return true;
+                    }
+                }
+                crate::init_order::Item::Pruned(j) => {
+                    if P::meta().init_pruned[j] == code {
+                        return true;
+                    }
+                }
+            }
+        }
+        false
     })
 }
 
@@ -493,9 +514,29 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, init_item: None }))
         }
         None => check_err(err),
+    }
+}
+
+/// [`check`] for a failure found by Init's ordered walk, preserving the failing initial state
+/// so trace rendering decodes it directly even when Init halted after writing registers
+pub(crate) fn check_init<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>) -> Result<()> {
+    match Cause::of::<P>(stop.fail.err, stop.fail.inv)? {
+        Some(cause) => {
+            let beside = if matches!(cause, Cause::Invariant { .. }) { stop.fail.err & ERR_ENCODING } else { 0 };
+            Err(Report::new(Stopped {
+                cause,
+                other: (stop.fail.err & !SPEC_ERRORS) | beside,
+                trace: None,
+                fault: None,
+                summary: None,
+                initial: true,
+                init_item: Some(stop.item),
+            }))
+        }
+        None => check_err(stop.fail.err),
     }
 }
 
@@ -628,6 +669,7 @@ pub(crate) fn rt_begin<P: Spec>(threads: usize, fx: InitEffects) -> Result<usize
     crate::rt::set_level(0);
     // a run in the same process, as the host API's tests make, starts with no register set
     crate::rt::begin();
+    crate::rt::set_init_in_order(matches!(fx, InitEffects::InOrder));
     crate::rt::record_start(rt.start);
     match fx {
         InitEffects::InOrder => {}
@@ -657,7 +699,7 @@ pub(crate) fn exploring_again<P: Spec, T>(threads: usize, f: impl FnOnce(usize) 
     let writes = writes_registers::<P>();
     let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
     if writes {
-        crate::rt::replay_from_start();
+        crate::rt::replay_from_init();
     }
     let r = f(if writes { 1 } else { threads });
     crate::rt::mute(was);
@@ -679,7 +721,9 @@ pub(crate) fn traced<P: Spec>(
     // running while its states are explored again
     crate::progress::pause();
     let mut stop = e.downcast::<Stopped>()?;
-    if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause {
+    if !stop.initial
+        && let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause
+    {
         stop.initial = fails_initially::<P>(threads, code);
     }
     let inv = match stop.cause {
@@ -687,7 +731,28 @@ pub(crate) fn traced<P: Spec>(
         _ => None,
     };
     if !t.no_trace {
-        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit));
+        let found = if let Some(item) = stop.init_item
+            && matches!(stop.cause, Cause::Invariant { .. })
+        {
+            if t.trace_limit == 0 {
+                Err(eyre!(
+                    "the trace search reached its --trace-limit of 0 states; raise --trace-limit or pass --no-trace"
+                ))
+            } else {
+                Ok(match item {
+                    crate::init_order::Item::Kept(i) => trace::Path {
+                        target: stop.cause.target(),
+                        states: vec![P::init()[i]],
+                        slots: Vec::new(),
+                        end: Some(0),
+                        pruned: None,
+                    },
+                    crate::init_order::Item::Pruned(j) => trace::pruned_init(stop.cause.target(), j),
+                })
+            }
+        } else {
+            exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit))
+        };
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),
@@ -2224,7 +2289,7 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
         Some(match args.liveness_engine {
             LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l, args.symmetry_liveness)),
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
-            LiveEngine::Coloring => crate::fair::cpu::<P>(inline, threads, slots, caps, deadlock),
+            LiveEngine::Coloring => crate::fair::cpu::<P>(inline, threads, slots, caps, decode, deadlock),
             LiveEngine::Cross => live().and_then(|l| crate::fair::cross::<P>(inline, threads, slots, caps, decode, deadlock, &l)),
         })
     } else {
@@ -2400,7 +2465,7 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             // Init's prints, and stops at the first that fails; the seed level then admits
             // them unchecked
             if let Some(stop) = crate::init_order::check::<P>() {
-                check::<P>(stop.fail.err, stop.fail.inv)?;
+                check_init::<P>(stop)?;
             }
             (vec![P::init().to_vec()], true)
         }
@@ -2621,7 +2686,7 @@ pub mod gpu {
     fn gpu_live<P: Spec>(args: &GenArgs, slots: u64) -> Option<Result<Value>> {
         if P::LIVE {
             let name = P::meta().name;
-            Some(ptx_with(&format!("{name}_lexpand"), name).and_then(|ptx| crate::fair::gpu::run::<P>(ptx, slots, &args.live_caps, args.deadlock::<P>())))
+            Some(ptx_with(&format!("{name}_lexpand"), name).and_then(|ptx| crate::fair::gpu::run::<P>(ptx, slots, &args.live_caps, !args.trace.no_trace, args.deadlock::<P>())))
         } else {
             None
         }

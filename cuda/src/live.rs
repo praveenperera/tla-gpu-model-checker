@@ -28,7 +28,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::meta::{Check, Fair, LiveMeta};
+use warpspec_lir::meta::{Check, Fair, InitItem, InitPropCheck, LiveMeta, PrunedFail};
 use warpspec_ptx::live::{
     self as abi, ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL, F_CYCLIC, HERE, NEED_ACCEPT,
     NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, P_ACTIVE, P_AGAIN, P_CHANGED, P_CUR,
@@ -552,6 +552,8 @@ struct Run<'a, D: Device> {
     n: u32,
     m: u32,
     n_init: u32,
+    /// For each kept state in `model.meta.init`, its deduplicated id in `0..n_init`
+    kept_id: Vec<usize>,
     /// Every BFS level, and the bands the fixed points visit
     levels: Vec<Band>,
     bands: Vec<Band>,
@@ -740,16 +742,22 @@ impl<D: Device> Run<'_, D> {
     }
 }
 
-/// Words per state of Init's distinct states, in Init's order
-fn distinct_init(model: &Model) -> Vec<&[u64]> {
+/// Words per state of Init's distinct states in Init's order, and for each kept initial state
+/// its deduplicated id in `0..distinct.len()`
+fn distinct_init(model: &Model) -> (Vec<&[u64]>, Vec<usize>) {
     let w = model.meta.words.max(1);
-    let mut seen = HashSet::new();
-    model
-        .meta
-        .init
-        .chunks(w)
-        .filter(|s| seen.insert(*s))
-        .collect()
+    let mut seen: HashMap<&[u64], usize> = HashMap::new();
+    let mut distinct = Vec::new();
+    let mut ids = Vec::with_capacity(model.meta.init_states());
+    for s in model.meta.init.chunks(w) {
+        let id = *seen.entry(s).or_insert_with(|| {
+            let id = distinct.len();
+            distinct.push(s);
+            id
+        });
+        ids.push(id);
+    }
+    (distinct, ids)
 }
 
 /// Bytes of `n` entries of `words` u64s; None when they overflow
@@ -768,7 +776,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
     let t_setup = Instant::now();
     let w = model.meta.words as u64;
     let (sw, ew) = (live.state_words() as u64, live.step_words() as u64);
-    let init = distinct_init(model);
+    let (init, kept_id) = distinct_init(model);
     let n_init = init.len() as u64;
     let cap_states = opts.states.max(n_init);
     let k_max = live
@@ -847,7 +855,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
         dst: alloc(words32(total_edges))?,
         ebits: alloc(total_edges * ew)?,
         ctl: alloc(R_WORDS as u64)?,
-        init_err: alloc(words32(n_init))?,
+        init_err: alloc(words32(n_init * 2))?,
         slots,
         cap_states,
         cap_edges: opts.edges,
@@ -862,6 +870,7 @@ pub fn run<D: Device>(dev: &D, model: &Model, opts: &Options) -> R<Outcome> {
         n: 0,
         m: 0,
         n_init: n_init as u32,
+        kept_id,
         levels: Vec::new(),
         bands: Vec::new(),
         launches: 0,
@@ -996,28 +1005,112 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
     let n_init = u64::from(run.n_init);
     run.rec(abi::SEED, 0, n_init, Arg::Buf(&run.init_err))?;
     let c = run.ctl()?;
-    // an invariant's failure comes before an atom's, as TLC checks invariants first
+    // capacity or duplicate-fingerprint errors abort before reading per-state Init arrays
+    {
+        let err = c[R_ERR];
+        if err & FULL == ERR_TABLE_FULL {
+            return Err(LiveError::TableFull { slots });
+        }
+        if err & FULL != 0 {
+            return Err(checker(format!(
+                "the liveness recording outgrew the safety search's sizes (error bits {err:#x})"
+            )));
+        }
+        if err & ERR_INIT != 0 {
+            return Err(checker("two initial states share a fingerprint"));
+        }
+    }
+    tot.distinct = c[R_STATES];
+    let init_err = run.u32s(&run.init_err, 0, n_init * 2)?;
+    let sw = live.state_words();
+    let init_bits = if !live.init.is_empty() && n_init > 0 {
+        run.dev.download(&run.sbits, 0, n_init * sw as u64)?
+    } else {
+        Vec::new()
+    };
+    // walk kept and pruned initial states in Init's generation order (`init_at`), checking
+    // invariants and then initial-state PROPERTY predicates on each state as TLC does
+    let mut seen_ids = HashSet::with_capacity(n_init as usize);
+    let pruned = meta.pruned.codes();
+    for (_, item) in meta.init_items() {
+        match item {
+            InitItem::Kept(i) => {
+                let Some(&id) = run.kept_id.get(i) else {
+                    continue;
+                };
+                if !seen_ids.insert(id) {
+                    continue;
+                }
+                let inv = init_err[2 * id + 1];
+                if inv != 0 {
+                    return Ok(Some(Verdict::Stopped(Stop {
+                        err: ERR_INVARIANT,
+                        inv,
+                    })));
+                }
+                if !live.init.is_empty() {
+                    let bits = &init_bits[id * sw..(id + 1) * sw];
+                    match live.check_init_props(bits, init_err[2 * id]) {
+                        InitPropCheck::Holds => {}
+                        InitPropCheck::Violated(k) => {
+                            return Ok(Some(Verdict::PropertyViolated {
+                                kind: PropertyKind::Initial,
+                                property: live.init[k].0.clone(),
+                            }));
+                        }
+                        InitPropCheck::Error(e) => {
+                            return Ok(Some(atom(0, u64::from(e))));
+                        }
+                    }
+                }
+            }
+            InitItem::Pruned(j) => {
+                let Some(p) = pruned else { continue };
+                let code = p.init.get(j).copied().unwrap_or(0);
+                if code == 0 {
+                    continue;
+                }
+                match p.parse(code) {
+                    PrunedFail::Invariant(inv) => {
+                        return Ok(Some(Verdict::Stopped(Stop {
+                            err: ERR_INVARIANT,
+                            inv,
+                        })));
+                    }
+                    PrunedFail::Truncated => {
+                        return Ok(Some(Verdict::Stopped(Stop {
+                            err: ERR_ENCODING,
+                            inv: 0,
+                        })));
+                    }
+                    PrunedFail::Property => {
+                        if let Some((k, is_err)) =
+                            p.parse_property(code, meta.inv_eval_error, meta.inv_overflow)
+                        {
+                            if is_err {
+                                let a = live.init.get(k).map_or(0, |&(_, a)| a + 1);
+                                return Ok(Some(atom(0, u64::from(a))));
+                            }
+                            if let Some((name, _)) = live.init.get(k) {
+                                return Ok(Some(Verdict::PropertyViolated {
+                                    kind: PropertyKind::Initial,
+                                    property: name.clone(),
+                                }));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
     if let Some(v) = stop(&c)? {
         return Ok(Some(v));
     }
-    tot.distinct = c[R_STATES];
-    let init_err = run.u32s(&run.init_err, 0, n_init)?;
-    if let Some(&e) = init_err.iter().find(|&&e| e != 0) {
+    if let Some(e) = (0..n_init as usize)
+        .map(|id| init_err[2 * id])
+        .find(|&e| e != 0)
+    {
         return Ok(Some(atom(0, u64::from(e))));
-    }
-    // TLC checks a property's state-predicate conjuncts on the initial states, in their order,
-    // before it explores any
-    if !live.init.is_empty() {
-        let sw = live.state_words() as u64;
-        let bits = run.dev.download(&run.sbits, 0, n_init * sw)?;
-        for s in bits.chunks(sw as usize) {
-            if let Some((name, _)) = live.init.iter().find(|(_, a)| !bit(s, *a)) {
-                return Ok(Some(Verdict::PropertyViolated {
-                    kind: PropertyKind::Initial,
-                    property: name.clone(),
-                }));
-            }
-        }
     }
 
     let (mut lo, mut hi) = (0u64, c[R_STATES]);

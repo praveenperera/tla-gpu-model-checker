@@ -872,7 +872,7 @@ pub struct Meta {
     #[serde(default)]
     pub init_pruned: Vec<u32>,
     /// The place in Init's order of each of `init`'s states, then of each `init_pruned` entry:
-    /// how many distinct states Init generated before its state. Empty when they are the
+    /// how many initial states Init generated before its state. Empty when they are the
     /// kept states' own indices with none pruned, and for a model from a generator before it,
     /// whose kept states come first
     #[serde(default)]

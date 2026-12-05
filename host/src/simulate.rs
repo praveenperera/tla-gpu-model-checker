@@ -561,49 +561,37 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         })
     };
 
-    // TLC checks every initial state before it walks from any, so a failing one stops the run
-    // whatever the seed, the CONSTRAINT's pruned ones included
+    // TLC checks every initial state in Init's order before it walks from any, so a failing
+    // one stops the run whatever the seed, the CONSTRAINT's pruned ones included
     crate::rt::set_thread_level(Some(0));
-    let (mut code, mut bad) = P::init().iter().fold((0, None), |(code, bad), s| {
-        let c = P::invariants_hold(s);
-        if c != 0 && first_failure(code, c) != code { (c, Some((vec![*s], End::Kept))) } else { (code, bad) }
-    });
-    for (j, &p) in P::meta().init_pruned.iter().enumerate() {
-        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(p)
-            && first_failure(code, c) != code
-        {
-            (code, bad) = (c, Some((Vec::new(), End::PrunedInit(j))));
-        }
-    }
-    if let Some((states, end)) = bad {
-        let f = Failure { trace_id: 0, fault: Fault::Safety { err: ERR_INVARIANT, code }, states, end, regs: Vec::new() };
-        return finish::<P>(f, traced, summary(&Tally::default(), None));
-    }
-
-    // so are the state predicates of the PROPERTIES, as the search checks them (TLC's
-    // simulator does not), the CONSTRAINT's pruned initial states included
+    let item_end = |item: crate::init_order::Item| match item {
+        crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
+        crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
+    };
     if props && !live.init.is_empty() {
-        let mut bits = vec![0; live.state_atoms.div_ceil(64).max(1)];
-        let mut bad = None;
-        for s in P::init() {
-            bits.fill(0);
-            liveness::atom_error::<P>(0, P::live_state(s, true, &mut bits), false)?;
-            if let Some(k) = live.init.iter().position(|&(_, a)| !bit(&bits, a)) {
-                bad = Some((k, vec![*s], End::Kept));
-                break;
-            }
-        }
-        if bad.is_none() {
-            bad = P::meta().init_pruned.iter().enumerate().find_map(|(j, &c)| match PrunedFail::parse::<P>(c) {
-                // the generator refuses a conjunct that is not a constant boolean here, so this one is false
-                PrunedFail::Property { k, .. } => Some((k, Vec::new(), End::PrunedInit(j))),
-                PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
-            });
-        }
-        if let Some((k, states, end)) = bad {
-            let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states, end, regs: Vec::new() };
+        if let Some(stop) = crate::init_order::first_live_failure::<P>(trace::PrunedChecks::Checked) {
+            let (states, end) = item_end(stop.item);
+            let fault = match stop.fail {
+                crate::init_order::Live::Safety(f) => Fault::Safety { err: f.err, code: f.inv },
+                crate::init_order::Live::Error(code) => {
+                    liveness::atom_error::<P>(0, code, false)?;
+                    unreachable!("nonzero atom error always bails")
+                }
+                crate::init_order::Live::Property(k) => Fault::Property(PropertyKind::Initial, k),
+            };
+            let f = Failure { trace_id: 0, fault, states, end, regs: Vec::new() };
             return finish::<P>(f, traced, summary(&Tally::default(), None));
         }
+    } else if let Some(stop) = crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked) {
+        let (states, end) = item_end(stop.item);
+        let f = Failure {
+            trace_id: 0,
+            fault: Fault::Safety { err: stop.fail.err, code: stop.fail.inv },
+            states,
+            end,
+            regs: Vec::new(),
+        };
+        return finish::<P>(f, traced, summary(&Tally::default(), None));
     }
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
@@ -749,7 +737,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
     };
 
     // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, init_item: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

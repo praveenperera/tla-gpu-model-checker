@@ -32,10 +32,10 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error,
+    Fault, GenSink, PrunedFail, Spec, check, check_init, first_failure, init_error,
     summary,
 };
-use crate::init_order::{Item, Live};
+use crate::init_order::{Live, Stop};
 use crate::trace::{self, Lasso, PrunedChecks, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 use index::{FpMap, Index};
@@ -713,7 +713,7 @@ fn explore<P: Spec>(
     // fails to evaluate
     if safety && let Some(stop) = crate::init_order::first_live_failure::<P>(PrunedChecks::Checked) {
         match stop.fail {
-            Live::Safety(f) => check::<P>(f.err, f.inv)?,
+            Live::Safety(f) => check_init::<P>(Stop { at: stop.at, item: stop.item, fail: f })?,
             Live::Error(code) => atom_error::<P>(0, code, true)?,
             Live::Property(k) => {
                 let name = P::meta().live.init[k].0;
@@ -724,10 +724,9 @@ fn explore<P: Spec>(
                     lasso: None,
                 };
                 let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
-                // a kept state is the trace, as TLC prints it and dumps it; the generator
-                // refuses a conjunct of a pruned one that is not a constant boolean, so it shows none
-                if let (Some(text), Item::Kept(i)) = (text, stop.item) {
-                    match render_initial_property::<P>(name, &P::init()[i]) {
+                // render both kept and pruned initial states, as TLC prints the failing state
+                if let Some(text) = text {
+                    match render_initial_property::<P>(name, stop.item) {
                         Ok(r) => {
                             *text = Some(r.text);
                             out["trace"] = r.json;
