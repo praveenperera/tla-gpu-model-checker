@@ -700,6 +700,9 @@ impl Invocation {
             no_trace: false,
             trace_limit: None,
             continue_search: self.continue_search,
+            // TLC's own integers and sequences need no layout, so an overflow of the inferred
+            // one widens it as `warpspec check` does
+            auto_widen: true,
             cache_dir: None,
             no_cache: false,
             build_only: false,
@@ -1304,7 +1307,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         // -continue reports an initial state's failure as Init finds it, before its total
         if let Verdict::Violations { found, .. } = verdict {
             for f in found.tlc_reported().into_iter().filter(|f| at_init(f)) {
-                found_failure(out, f, dfid, &draft.notes);
+                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
         if let (false, Some(init)) = (
@@ -1377,7 +1380,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         Verdict::Violations { found, .. } => {
             let init = searched && !dfid && draft.mode != Mode::Simulate;
             for f in found.tlc_reported().into_iter().filter(|f| !(init && at_init(f))) {
-                found_failure(out, f, dfid, &draft.notes);
+                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
             // TLC's -continue claims no error once the search ends past its violations
             if verdict.continued_exit_code() == 0 && draft.mode != Mode::Simulate {
@@ -1408,7 +1411,14 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
             Class::Info,
             report::describe(verdict),
         )),
-        v => failure(out, v, draft.trace_text.as_deref(), dfid, &draft.notes),
+        v => failure(
+            out,
+            v,
+            draft.trace_text.as_deref(),
+            dfid,
+            report.overflow_cause(),
+            &draft.notes,
+        ),
     }
     // TLC prints its own PrintT line for each counterexample file it wrote
     for w in &draft.trace_dumps {
@@ -1649,12 +1659,19 @@ fn at_init(f: &Found) -> bool {
 }
 
 /// TLC's messages for one of `-continue`'s failures, and why it has no trace when it has none
-fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
+fn found_failure(
+    out: &mut Lines,
+    f: &Found,
+    dfid: bool,
+    cause: Option<&crate::widen::Cause>,
+    notes: &[String],
+) {
     failure(
         out,
         &f.failure.verdict(),
         f.trace_text.as_deref(),
         dfid,
+        cause,
         notes,
     );
     if let Some(e) = &f.trace_error {
@@ -1668,7 +1685,14 @@ fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
 
 /// TLC's messages for one failure: what failed, then the counterexample in `trace_text`, the
 /// runner's TLC-format trace, when there is one
-fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, notes: &[String]) {
+fn failure(
+    out: &mut Lines,
+    v: &Verdict,
+    trace_text: Option<&str>,
+    dfid: bool,
+    cause: Option<&crate::widen::Cause>,
+    notes: &[String],
+) {
     let steps = trace_text.map(steps).unwrap_or_default();
     // the state a runner prints inside its message when an initial state fails
     let initial = trace_text
@@ -1831,7 +1855,7 @@ fn failure(out: &mut Lines, v: &Verdict, trace_text: Option<&str>, dfid: bool, n
                     error(CODE_GENERAL, text)
                 }
             };
-            if let Some(h) = report::eval_hint(e, notes) {
+            if let Some(h) = report::eval_hint(e, cause, notes) {
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
