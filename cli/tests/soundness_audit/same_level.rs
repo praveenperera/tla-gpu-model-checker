@@ -273,3 +273,57 @@ fn an_error_tlc_meets_later_in_the_level_leaves_its_violation() {
         }
     }
 }
+
+/// First breaks B (code 2), Second breaks A (code 1), and Crash raises Assert(FALSE) in the
+/// same level. TLC exits 12 for B with trace x = 0 -> 1 through First; the search's lowest
+/// invariant code is A, so settling the mixed-failure level must replace both the cause and
+/// the trace endpoint with B across exact, compact, spill and --no-trace
+#[test]
+fn first_invariant_in_tlc_order_wins_over_lower_code_beside_error() {
+    let tla = "---- MODULE MultiInv ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+First == x = 0 /\\ x' = 1
+Second == x = 0 /\\ x' = 2
+Crash == x = 0 /\\ Assert(FALSE, \"boom\") /\\ x' = 3
+Next == First \\/ Second \\/ Crash
+A == x # 2
+B == x # 1
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\nCHECK_DEADLOCK FALSE\n";
+    let modes: [(&str, &[&str]); 4] = [
+        ("exact", &[]),
+        ("compact", &["--compact", "16"]),
+        (
+            "spill",
+            &[
+                "--compact",
+                "16",
+                "--slots",
+                "64",
+                "--spill",
+                "SPILL",
+                "--spill-ram",
+                "0",
+            ],
+        ),
+        ("no-trace", &["--no-trace"]),
+    ];
+    for b in BACKENDS {
+        for (label, mode) in modes {
+            let at = format!("{b} {label}");
+            let (code, v) = check_beside("MultiInv", tla, cfg, b, mode);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
+            assert_eq!(v["auto_widen"], Value::Null, "{at}: {v}");
+            if label == "no-trace" {
+                assert_eq!(v["trace"], Value::Null, "{at}: {v}");
+            } else {
+                assert_eq!(xs(&v), [0, 1], "{at}: {v}");
+                assert_eq!(v["trace"][1]["action"], "First", "{at}: {v}");
+            }
+        }
+    }
+}

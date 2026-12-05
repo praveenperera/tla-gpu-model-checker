@@ -239,11 +239,24 @@ impl Hasher for FpHasher {
 
 type FpSet = HashSet<u64, BuildHasherDefault<FpHasher>>;
 
+/// Where the first failed invariant in a level sits, so trace reconstruction leads to that
+/// exact state rather than another state failing the same invariant
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum InvariantEnd {
+    /// A new kept successor with fingerprint `fp` at depth `depth`
+    Kept { depth: usize, fp: u64 },
+    /// A pruned successor of state `parent` at depth `parent_depth`
+    Pruned { parent_depth: usize, parent: usize },
+}
+
 /// What stopped the run, which the trace leads to
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Target {
     /// A state whose `invariants_hold` code is this nonzero code
     Invariant(u32),
+    /// A specific failing state or pruned successor whose invariant code is `code`, chosen
+    /// by ordered replay when a level also overflows or fails to evaluate
+    InvariantAt { code: u32, end: InvariantEnd },
     /// A state Next generates no successor from
     Deadlock,
     /// A state one of whose successors holds a value outside the state encoding
@@ -647,13 +660,27 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             // the run reports a deadlock only when the level's successors hold every invariant,
             // so a deadlocked state in this level already ends the path
             for (t, end) in targets.iter().zip(ends.iter_mut()) {
-                let at = match t {
-                    Target::Deadlock if dead => level.chunks.iter().find_map(|o| o.dead),
-                    Target::Overflow if overflow => level.chunks.iter().find_map(|o| o.over),
-                    _ => None,
-                };
-                if let (None, Some(i)) = (*end, at) {
-                    *end = Some(End::Kept(d, i));
+                match (*end, t) {
+                    (None, Target::Deadlock) if dead => {
+                        if let Some(i) = level.chunks.iter().find_map(|o| o.dead) {
+                            *end = Some(End::Kept(d, i));
+                        }
+                    }
+                    (None, Target::Overflow) if overflow => {
+                        if let Some(i) = level.chunks.iter().find_map(|o| o.over) {
+                            *end = Some(End::Kept(d, i));
+                        }
+                    }
+                    (
+                        None,
+                        Target::InvariantAt {
+                            code,
+                            end: InvariantEnd::Pruned { parent_depth, parent },
+                        },
+                    ) if *parent_depth == d && *parent < levels[d].len() => {
+                        *end = Some(End::PrunedOf(d, *parent, *code));
+                    }
+                    _ => {}
                 }
             }
 
@@ -666,12 +693,22 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             }
 
             let pruned_at: Vec<(u32, usize)> = want_pruned.iter().filter_map(|&w| level.chunks.iter().find_map(|o| o.pruned.iter().find(|&&(c, _)| c == w).copied())).collect();
-            let (mut next, mut failing) = (Vec::new(), Vec::new());
+            let want_kept_at = targets.iter().zip(&ends).any(|(t, e)| {
+                matches!(
+                    (t, e),
+                    (Target::InvariantAt { end: InvariantEnd::Kept { depth, .. }, .. }, None)
+                        if *depth == d + 1
+                )
+            });
+            let (mut next, mut failing, mut next_fps) = (Vec::new(), Vec::new(), Vec::new());
             for o in level.chunks {
                 for (t, fp, code, parent) in o.kids {
                     if seen.insert(fp) {
                         if code != 0 {
                             failing.push((code, next.len()));
+                        }
+                        if want_kept_at {
+                            next_fps.push((fp, next.len()));
                         }
 
                         next.push((t, parent));
@@ -696,6 +733,15 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             }
 
             hit(&mut ends, d + 1, &failing);
+            if want_kept_at {
+                for (t, end) in targets.iter().zip(ends.iter_mut()) {
+                    if let (None, Target::InvariantAt { end: InvariantEnd::Kept { depth, fp }, .. }) = (*end, t)
+                        && *depth == d + 1
+                    {
+                        *end = next_fps.iter().find(|(f, _)| f == fp).map(|&(_, i)| End::Kept(d + 1, i));
+                    }
+                }
+            }
         }
     };
 
@@ -757,8 +803,8 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
 /// build its successors
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum LevelFirst {
-    /// A new successor that fails an invariant
-    Invariant,
+    /// A new successor that fails an invariant with `code` at `end`
+    Invariant { code: u32, end: InvariantEnd },
     /// An error TLC raises too, such as a false Assert, which every layout raises
     Error,
     /// A value outside the state encoding, which a wider layout may hold and TLC carries on
@@ -769,7 +815,8 @@ pub enum LevelFirst {
 /// The first failure one state's expansion meets, in the order its slots build
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Met {
-    Invariant,
+    KeptInvariant { code: u32, fp: u64 },
+    PrunedInvariant { code: u32 },
     Fault,
     /// A failure the level's ranking does not weigh here, such as a PROPERTY conjunct a
     /// pruned step fails, or a sequence a pruned successor cut short
@@ -800,8 +847,11 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
     fn emit(&mut self, t: &P::St) {
         let fp = P::fingerprint(t);
         let new = !self.seen.contains(&fp) && self.here.insert(fp);
-        if new && P::invariants_hold(t) != 0 {
-            self.meet(Met::Invariant);
+        if new {
+            let code = P::invariants_hold(t);
+            if code != 0 {
+                self.meet(Met::KeptInvariant { code, fp });
+            }
         }
     }
 
@@ -815,7 +865,7 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
             return;
         }
         self.meet(match crate::generated::PrunedFail::parse::<P>(code) {
-            crate::generated::PrunedFail::Invariant(_) => Met::Invariant,
+            crate::generated::PrunedFail::Invariant(code) => Met::PrunedInvariant { code },
             _ => Met::Other,
         });
     }
@@ -851,7 +901,18 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
                 P::successors(s, false, &mut first);
                 match first.met {
                     None => {}
-                    Some(Met::Invariant) => return Some(LevelFirst::Invariant),
+                    Some(Met::KeptInvariant { code, fp }) => {
+                        return Some(LevelFirst::Invariant {
+                            code,
+                            end: InvariantEnd::Kept { depth: d as usize + 1, fp },
+                        });
+                    }
+                    Some(Met::PrunedInvariant { code }) => {
+                        return Some(LevelFirst::Invariant {
+                            code,
+                            end: InvariantEnd::Pruned { parent_depth: d as usize, parent: i },
+                        });
+                    }
                     Some(Met::Other) => return Some(LevelFirst::Unsettled),
                     Some(Met::Fault) => {
                         restore();
@@ -1191,10 +1252,10 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
                 OverflowAction::Unnamed => ("encoding overflow", None, format!("Error: Encoding overflow computing a successor of state {n}")),
             }
         }
-        (Target::Invariant(_), Some(InvFailure::Violated(n))) => ("invariant", Some(n), format!("Error: Invariant {n} is violated")),
-        (Target::Invariant(_), Some(InvFailure::EvalError(n))) => ("invariant evaluation error", Some(n), format!("Error: Evaluating invariant {n} failed")),
-        (Target::Invariant(_), Some(InvFailure::Overflow(n))) => ("invariant encoding overflow", Some(n), format!("Error: Encoding overflow evaluating invariant {n}")),
-        (Target::Invariant(c), None) => bail!("invariant code {c:#x} with no failure to name"),
+        (Target::Invariant(_) | Target::InvariantAt { .. }, Some(InvFailure::Violated(n))) => ("invariant", Some(n), format!("Error: Invariant {n} is violated")),
+        (Target::Invariant(_) | Target::InvariantAt { .. }, Some(InvFailure::EvalError(n))) => ("invariant evaluation error", Some(n), format!("Error: Evaluating invariant {n} failed")),
+        (Target::Invariant(_) | Target::InvariantAt { .. }, Some(InvFailure::Overflow(n))) => ("invariant encoding overflow", Some(n), format!("Error: Encoding overflow evaluating invariant {n}")),
+        (Target::Invariant(c) | Target::InvariantAt { code: c, .. }, None) => bail!("invariant code {c:#x} with no failure to name"),
         (Target::Property(PropertyKind::Initial, n), _) => ("initial property", Some(n), format!("Error: Property {n} is violated")),
         (Target::Property(PropertyKind::Action, n), _) => ("action property", Some(n), format!("Error: Action property {n} is violated")),
     };
@@ -1650,7 +1711,7 @@ pub(crate) mod tests {
 
     fn fails<P: Spec>(s: &P::St, target: Target) -> bool {
         match target {
-            Target::Invariant(_) => P::invariants_hold(s) != 0,
+            Target::Invariant(_) | Target::InvariantAt { .. } => P::invariants_hold(s) != 0,
             Target::Deadlock => successors_of::<P>(s).0 == 0,
             Target::Overflow => {
                 let mut c = Collect::new();
@@ -1718,7 +1779,7 @@ pub(crate) mod tests {
         let (last, rest) = path.states.split_last().unwrap();
         assert!(rest.iter().all(|s| !fails::<P>(s, target)));
         match target {
-            Target::Invariant(code) => assert_eq!(P::invariants_hold(last), code),
+            Target::Invariant(code) | Target::InvariantAt { code, .. } => assert_eq!(P::invariants_hold(last), code),
             Target::Deadlock => assert_eq!(successors_of::<P>(last).0, 0),
             Target::Overflow => assert!(fails::<P>(last, target)),
             Target::Property(..) => unreachable!("no search looks for a property's state"),
@@ -2115,5 +2176,170 @@ pub(crate) mod tests {
         assert_eq!(reconstruct::<D>(target, PrunedChecks::Checked, 2, through).unwrap().states.len(), 7);
         let e = reconstruct::<D>(target, PrunedChecks::Checked, 2, through - 1).unwrap_err().to_string();
         assert!(e.contains("--trace-limit"), "{e}");
+    }
+
+    #[test]
+    fn level_first_keeps_first_invariant_identity_and_endpoint() {
+        use crate::generated::{Cause, InvFailure, LiveMeta, ModelCode, SpecMeta, Stopped, TraceArgs, traced};
+
+        struct MultiInv;
+
+        static INIT: [[u64; 1]; 1] = [[0]];
+        static META: SpecMeta = SpecMeta {
+            name: "MultiInv",
+            code: ModelCode::Generated(b"MultiInv"),
+            check_deadlock: false,
+            symmetry: false,
+            init_generated: 1,
+            init_error: None,
+            view: false,
+            invariant_names: &["A", "B"],
+            inv_eval_error: 1 << 31,
+            inv_overflow: 1 << 30,
+            var_names: &["x"],
+            slot_names: &["First", "Second", "Crash"],
+            pruned_property: 1 << 29,
+            pruned_truncated: 1 << 28,
+            init_pruned: &[],
+            pruned_checks: false,
+            live: LiveMeta {
+                on: false,
+                state_atoms: 0,
+                step_atoms: 0,
+                atom_names: &[],
+                fair: &[],
+                init: &[],
+                action: &[],
+                checks: &[],
+            },
+            intern: None,
+            runtime: None,
+            labels_each_copy: true,
+        };
+
+        impl Spec for MultiInv {
+            const W: usize = 1;
+            const LIVE: bool = false;
+            type St = [u64; 1];
+            fn meta() -> &'static SpecMeta {
+                &META
+            }
+            fn init() -> &'static [Self::St] {
+                &INIT
+            }
+            fn load(w: &[u64]) -> Self::St {
+                [w[0]]
+            }
+            fn successors<K: GenSink<Self::St>>(s: &Self::St, _: bool, sink: &mut K) -> u32 {
+                if s[0] != 0 {
+                    return 0;
+                }
+                // First -> x=1 (fails B, code 2), Second -> x=2 (fails A, code 1), Crash -> Assert
+                sink.emit(&[1]);
+                sink.emit(&[2]);
+                sink.overflow();
+                2
+            }
+            fn invariants_hold(s: &Self::St) -> u32 {
+                match s[0] {
+                    2 => 1, // A
+                    1 => 2, // B
+                    _ => 0,
+                }
+            }
+            fn fingerprint(s: &Self::St) -> u64 {
+                s[0].wrapping_mul(0x9e37_79b9_7f4a_7c15) ^ 1
+            }
+            fn slot_of(fp: u64, cap: u64) -> u64 {
+                fp % cap
+            }
+            fn live_state(_: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_step(_: &Self::St, _: &Self::St, _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn step_fault(_: &Self::St, _: &Self::St) -> u32 {
+                0
+            }
+            fn decode_var(s: &Self::St, _: usize) -> Result<Val> {
+                Ok(Val::Int(s[0] as i64))
+            }
+            fn fmt_var(s: &Self::St, _: usize, out: &mut String) -> Result<()> {
+                use std::fmt::Write;
+                write!(out, "{}", s[0])?;
+                Ok(())
+            }
+            fn traced_successors(s: &Self::St, f: &mut dyn FnMut(u32, &Self::St)) {
+                if s[0] == 0 {
+                    f(0, &[1]);
+                    f(1, &[2]);
+                }
+            }
+            fn traced_pruned(_: &Self::St, _: &mut dyn FnMut(u32, u32, &[u64])) {}
+            fn decode_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn decode_init_pruned_var(_: usize, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_pruned_var(_: &Self::St, _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn overflow_action(s: &Self::St, _: PrunedChecks) -> Option<OverflowAction> {
+                (s[0] == 0).then_some(OverflowAction::Slot {
+                    slot: 2,
+                    fault: Fault::Assert,
+                    site: None,
+                })
+            }
+        }
+
+        let got = level_first::<MultiInv>(1, PrunedChecks::Checked);
+        assert_eq!(
+            got,
+            Some(LevelFirst::Invariant {
+                code: 2,
+                end: InvariantEnd::Kept {
+                    depth: 1,
+                    fp: MultiInv::fingerprint(&[1]),
+                },
+            })
+        );
+
+        // search combined failures by lowest invariant code (A, code 1) beside ERR_ENCODING;
+        // settlement replaces both the cause and the trace endpoint with B (code 2) at x = 1
+        for no_trace in [false, true] {
+            let initial_stop = Stopped {
+                cause: Cause::Invariant { code: 1, failure: InvFailure::Violated("A") },
+                other: crate::ERR_ENCODING,
+                trace: None,
+                fault: None,
+                summary: None,
+                initial: false,
+            };
+            let err = traced::<MultiInv>(
+                Err(color_eyre::Report::new(initial_stop)),
+                TraceArgs { trace: !no_trace, no_trace, trace_limit: 1024 },
+                PrunedChecks::Checked,
+                1,
+            )
+            .unwrap_err();
+            let stop = err.downcast::<Stopped>().expect("a Stopped report");
+            assert_eq!(stop.cause, Cause::Invariant { code: 2, failure: InvFailure::Violated("B") });
+            assert_eq!(stop.other & crate::ERR_ENCODING, 0);
+            if no_trace {
+                assert!(stop.trace.is_none());
+            } else {
+                let rendered = stop.trace.expect("a trace");
+                assert_eq!(rendered.json["violation"], json!({"kind": "invariant", "name": "B"}));
+                let xs: Vec<i64> = rendered.json["trace"].as_array().unwrap().iter().map(|s| s["vars"]["x"].as_i64().unwrap()).collect();
+                assert_eq!(xs, [0, 1]);
+                assert_eq!(rendered.json["trace"][1]["action"], "First");
+            }
+        }
     }
 }

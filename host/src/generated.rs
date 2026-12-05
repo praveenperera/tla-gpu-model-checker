@@ -659,12 +659,18 @@ pub(crate) fn traced<P: Spec>(
     if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause {
         stop.initial = fails_initially::<P>(threads, code);
     }
+    let mut trace_target = None;
     // an overflow beside a failed invariant is settled with a wider layout, which may hold
     // the successor that left the encoding; an error TLC raises fails in every layout, so the
     // first of the two TLC meets in the level is its verdict
     if matches!(stop.cause, Cause::Invariant { .. }) && stop.other & ERR_ENCODING != 0 {
         match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks)) {
-            Some(trace::LevelFirst::Invariant) => stop.other &= !ERR_ENCODING,
+            Some(trace::LevelFirst::Invariant { code, end }) => {
+                stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
+                stop.other &= !ERR_ENCODING;
+                stop.initial = false;
+                trace_target = Some(trace::Target::InvariantAt { code, end });
+            }
             Some(trace::LevelFirst::Error) => {
                 stop.cause = Cause::Overflow;
                 stop.other &= !ERR_ENCODING;
@@ -678,7 +684,8 @@ pub(crate) fn traced<P: Spec>(
         _ => None,
     };
     if !t.no_trace {
-        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(stop.cause.target(), checks, threads, t.trace_limit));
+        let target = trace_target.unwrap_or_else(|| stop.cause.target());
+        let found = exploring_again::<P, _>(threads, |threads| trace::reconstruct::<P>(target, checks, threads, t.trace_limit));
         match found.and_then(|p| trace::render::<P>(&p, inv, checks)) {
             Ok(r) => stop.trace = Some(r),
             Err(e) => eprintln!("no counterexample trace: {e}"),

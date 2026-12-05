@@ -101,6 +101,12 @@ impl Found {
             ));
         }
         let same = |v: &Verdict| same_failure(v, &cpu.verdict);
+        // a GPU level carries only its lowest failed invariant code; when that level also
+        // overflowed or errored in Next, the CPU settles it in TLC's order and may meet a
+        // higher-numbered invariant first
+        let settled_inv = self.level.iter().any(is_invariant_failure)
+            && self.level.iter().any(is_next_failure)
+            && is_invariant_failure(&cpu.verdict);
         let (verdict, found) = if same(&self.verdict) {
             // the CPU's, which names the action of an overflow in Next and carries the lasso
             // it printed, with the GPU search's counts and timings
@@ -108,7 +114,7 @@ impl Found {
                 cpu.verdict.clone().with_stats_of(&self.verdict),
                 format!("the {gpu} {run} found the violation"),
             )
-        } else if self.level.iter().any(same) {
+        } else if self.level.iter().any(same) || settled_inv {
             (
                 cpu.verdict.clone().with_stats_of(&self.verdict),
                 format!(
@@ -144,20 +150,33 @@ impl Found {
     }
 }
 
+/// Whether `v` is an overflow or evaluation error computing a successor in Next
+fn is_next_failure(v: &Verdict) -> bool {
+    matches!(
+        v,
+        Verdict::Error(
+            EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::Next { .. }
+        )
+    )
+}
+
+/// Whether `v` is an invariant failure (violated, evaluation error, or encoding overflow)
+fn is_invariant_failure(v: &Verdict) -> bool {
+    matches!(
+        v,
+        Verdict::Violated { .. }
+            | Verdict::Error(
+                EvalError::Invariant(_) | EvalError::EncodingOverflow(OverflowSite::Invariant(_))
+            )
+    )
+}
+
 /// Whether the CPU runner's verdict `cpu` is the failure `gpu` the search reported: the same,
 /// but for the action of an overflow in Next, which only the CPU runner's trace names, and
 /// the counts and lasso a PROPERTY's violation carries, which are each run's own
 fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
     // the GPU reports any error computing a successor as an overflow, which the CPU's trace
     // tells apart from a false Assert or another error TLC raises
-    let next = |v: &Verdict| {
-        matches!(
-            v,
-            Verdict::Error(
-                EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::Next { .. }
-            )
-        )
-    };
     match (gpu, cpu) {
         (
             Verdict::LivenessViolated { property: a, .. },
@@ -175,7 +194,10 @@ fn same_failure(gpu: &Verdict, cpu: &Verdict) -> bool {
                 ..
             },
         ) => (ka, a) == (kb, b),
-        _ => (next(gpu) && next(cpu)) || format!("{gpu:?}") == format!("{cpu:?}"),
+        _ => {
+            (is_next_failure(gpu) && is_next_failure(cpu))
+                || format!("{gpu:?}") == format!("{cpu:?}")
+        }
     }
 }
 
@@ -1166,6 +1188,51 @@ mod tests {
         );
 
         let err = found().settle(&cpu).expect_err("the level had no deadlock");
+        assert!(err.message.contains("disagree"), "{}", err.message);
+    }
+
+    #[test]
+    fn a_mixed_level_gpu_handoff_accepts_the_first_invariant_the_cpu_settled() {
+        let gpu_stderr = "Error: \n   0: checker error: invariant violated: A, encoding overflow\n";
+        let cpu = parse_runner(
+            false,
+            r#"{"trace":[{"x":0},{"x":1}]}"#,
+            "Error: \n   0: checker error: invariant violated: B\n",
+        );
+        for gpu in [Gpu::Cuda, Gpu::Metal] {
+            let mixed = Found {
+                gpu,
+                verdict: Verdict::Violated {
+                    property: "A".into(),
+                },
+                level: level_failures(gpu_stderr),
+                replay: None,
+            };
+            let (v, notes) = mixed.settle(&cpu).expect("CPU settled the first invariant");
+            assert!(
+                matches!(v, Verdict::Violated { ref property } if property == "B"),
+                "{gpu:?}: {v:?}"
+            );
+            assert!(
+                notes[0].contains("met this failure first"),
+                "{gpu:?}: {notes:?}"
+            );
+        }
+
+        // without a same-level overflow, a different invariant is still a disagreement
+        let plain = Found {
+            gpu: Gpu::Cuda,
+            verdict: Verdict::Violated {
+                property: "A".into(),
+            },
+            level: vec![Verdict::Violated {
+                property: "A".into(),
+            }],
+            replay: None,
+        };
+        let err = plain
+            .settle(&cpu)
+            .expect_err("no same-level overflow to settle");
         assert!(err.message.contains("disagree"), "{}", err.message);
     }
 

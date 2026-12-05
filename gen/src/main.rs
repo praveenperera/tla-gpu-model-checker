@@ -4906,11 +4906,15 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
 /// main thread's 8 MiB; the pages are only reserved until touched
 pub(crate) const GEN_STACK: usize = 1 << 30;
 
-/// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG or each
-/// other
+/// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG, `--io-replay`
+/// or each other
 fn refuse_shared_outputs(args: &Args) -> Result<()> {
     with_outputs(args, |outputs| {
-        distinct_outputs(&[("SPEC", &args.spec), ("CFG", &args.cfg)], outputs)
+        let mut inputs: Vec<(&str, &Path)> = vec![("SPEC", &args.spec), ("CFG", &args.cfg)];
+        if let Some(p) = args.io_replay.as_deref() {
+            inputs.push(("--io-replay", p));
+        }
+        distinct_outputs(&inputs, outputs)
     })
 }
 
@@ -4920,6 +4924,7 @@ fn refuse_shared_outputs(args: &Args) -> Result<()> {
 fn refuse_shared_meta(args: &Args, meta: &Path) -> Result<()> {
     with_outputs(args, |outputs| {
         let read = [
+            ("--io-replay", &args.io_replay),
             ("--explain-error", &args.explain_error),
             ("--eval-postcondition", &args.eval_postcondition),
             ("--eval-alias", &args.eval_alias),

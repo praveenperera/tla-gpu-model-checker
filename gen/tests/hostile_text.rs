@@ -169,18 +169,29 @@ fn a_meta_record_never_overwrites_an_input_or_the_model() {
         ),
         ("Grid.cfg", "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n"),
         ("model.rs", "// the model an earlier run wrote\n"),
+        (
+            "replay.json",
+            "{\"files\":{},\"ran\":{},\"seen\":{},\"probed\":{}}\n",
+        ),
     ];
-    let cases = [
-        ("Grid.tla", "SPEC"),
-        ("./Grid.cfg", "CFG"),
-        ("model.rs", "OUT"),
+    let cases: [(&str, &str, &[&str]); 4] = [
+        ("Grid.tla", "SPEC", &[]),
+        ("./Grid.cfg", "CFG", &[]),
+        ("model.rs", "OUT", &[]),
+        (
+            "replay.json",
+            "--io-replay",
+            &["--io-replay", "replay.json"],
+        ),
     ];
-    for (meta, owner) in cases {
+    for (meta, owner, extra) in cases {
         for (name, text) in files {
             std::fs::write(dir.join(name), text).unwrap();
         }
+        let mut args = vec!["--meta-out", meta, "Grid.tla", "Grid.cfg", "model.rs"];
+        args.extend_from_slice(extra);
         let out = Command::new(env!("CARGO_BIN_EXE_tla-gpu-gen"))
-            .args(["--meta-out", meta, "Grid.tla", "Grid.cfg", "model.rs"])
+            .args(&args)
             .current_dir(&dir)
             .output()
             .unwrap();
