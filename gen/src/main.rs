@@ -2660,6 +2660,7 @@ fn new_gen<'a>(
         sparse: Default::default(),
         startup: Vec::new(),
         tlc_ints: false,
+        has_view: cfg.view.is_some(),
     }
 }
 

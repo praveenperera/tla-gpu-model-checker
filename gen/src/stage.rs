@@ -203,6 +203,34 @@ impl Kind {
     }
 }
 
+/// A filter-free TLC lazy set tree carried on `Cx` for a variable assigned before
+/// fingerprinting (`Init`, `Next`, `ENABLED`)
+#[derive(Clone, Debug)]
+pub enum AssignedHeld {
+    Built(V),
+    Lazy(V),
+    Normalized(V),
+    Cup(Box<AssignedHeld>, Box<AssignedHeld>),
+    Cap(Box<AssignedHeld>, Box<AssignedHeld>),
+    Diff(Box<AssignedHeld>, Box<AssignedHeld>),
+    Product(Vec<AssignedHeld>),
+}
+
+/// How TLC holds a variable's set while the state is still being built (before fingerprinting)
+#[derive(Clone, Debug)]
+pub enum AssignedSet {
+    /// Assigned a `Reducible` set (`SetEnumValue` or `IntervalValue`)
+    Built,
+    /// Assigned a non-`Reducible` flat set (no repeats, no lazy filters)
+    LazyFlat,
+    /// Assigned an already-fingerprinted set (sorted, no repeats, unknown `Reducible` class)
+    Normalized,
+    /// Assigned a structured lazy set tree, not yet read
+    Held(Rc<AssignedHeld>),
+    /// Assigned an opaque or already-read set whose TLC form is unknown
+    Opaque,
+}
+
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
 #[derive(Clone, Default)]
 pub struct Cx {
@@ -211,6 +239,8 @@ pub struct Cx {
     pub src: Option<&'static str>,
     /// primed variables assigned so far (in Init: the variables themselves)
     pub assigns: BTreeMap<String, V>,
+    /// How TLC holds each set assigned in this walk before the state is fingerprinted
+    pub assigned_sets: BTreeMap<String, AssignedSet>,
     pub init: bool,
     /// Each check as `!(guard) || (ok)`: it must hold when the guard does. Raise them with
     /// `Gen::check`, which merges checks of one condition into one with the guards OR-ed
@@ -325,6 +355,17 @@ pub struct Cx {
     /// Inside a runtime loop: the code of a number for the iteration, which each effect's
     /// number is mixed with so every iteration's effect is its own (`rt::fx_at`)
     pub fx_salt: Option<String>,
+}
+
+impl Cx {
+    /// Downgrades a tracked lazy set on `v` when `v` is read as a value, since TLC may
+    /// convert and cache it (`SetCupValue.convertAndCache`)
+    pub(crate) fn invalidate_held(&mut self, v: &str) {
+        if matches!(self.assigned_sets.get(v), Some(AssignedSet::Held(_))) {
+            self.assigned_sets
+                .insert(v.to_string(), AssignedSet::Opaque);
+        }
+    }
 }
 
 /// The overflow site a failed check of kind `k` leaves in `t[0]`: its entry in the site
@@ -497,13 +538,13 @@ pub fn bind<'a>(env: &Env<'a>, name: &str, b: Bind<'a>) -> Env<'a> {
 }
 
 /// The id of a scope's innermost frame, 0 for the top level
-fn frame_id(env: &Env<'_>) -> u64 {
+pub(crate) fn frame_id(env: &Env<'_>) -> u64 {
     env.as_ref().map_or(0, |f| f.id)
 }
 
 /// The id of the scope an operator with this body runs in, skipping the frame `call_rec`
 /// adds at each call to bind a recursive LET operator to itself, so every call shares it
-fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
+pub(crate) fn op_scope_id(body: &Ast, env: &Env<'_>) -> u64 {
     match env {
         Some(f) if matches!(&f.b, Bind::Op(_, _, b, _) if std::ptr::eq(*b, body)) => {
             frame_id(&f.up)
@@ -640,6 +681,9 @@ pub struct Gen<'a> {
     /// reached, so one no guard precedes is checked as the model runs instead of stopping
     /// generation
     pub tlc_ints: bool,
+    /// Whether the cfg sets a `VIEW`, so state variables omitted from it may remain
+    /// unfingerprinted in TLC
+    pub has_view: bool,
 }
 
 /// TLC's text for an operation whose result leaves its 32-bit integers, as its
@@ -682,7 +726,7 @@ type StopRows = Rc<Vec<(Vec<usize>, Vec<usize>)>>;
 /// Staging unrolls every call, so recursion must bottom out on generation-time values;
 /// this many nested calls means it recurses on a runtime value and never will. The
 /// generator thread's stack (`GEN_STACK` in main.rs) is sized to reach it
-const MAX_CALL_DEPTH: u32 = 4096;
+pub(crate) const MAX_CALL_DEPTH: u32 = 4096;
 /// What the refusal of a RECURSIVE operator that neither lowers to a loop nor unrolls says
 /// after the operator's name, so the generator can add where the spec defines it
 pub const RUNTIME_RECURSION: &str = "RECURSIVE over a runtime value";
@@ -4649,7 +4693,7 @@ impl<'a> Gen<'a> {
 
     /// Runs `f` with the checks it records guarded by `cs` (or by its negation when `taken`
     /// is false), so converting the arm an IF does not take cannot fail the state
-    fn under<T>(cx: &mut Cx, cs: &str, taken: bool, f: impl FnOnce(&mut Cx) -> T) -> T {
+    pub(crate) fn under<T>(cx: &mut Cx, cs: &str, taken: bool, f: impl FnOnce(&mut Cx) -> T) -> T {
         cx.conds.push(if taken {
             cs.to_string()
         } else {
@@ -7904,6 +7948,7 @@ impl<'a> Gen<'a> {
         self.state_reads.set(self.state_reads.get() + 1);
         if cx.primed {
             cx.used_prime = true;
+            cx.invalidate_held(v);
             return cx
                 .assigns
                 .get(v)
@@ -7911,6 +7956,7 @@ impl<'a> Gen<'a> {
                 .ok_or_else(|| format!("{v}' read before it is assigned"));
         }
         if cx.init {
+            cx.invalidate_held(v);
             return cx
                 .assigns
                 .get(v)
@@ -8474,6 +8520,7 @@ impl<'a> Gen<'a> {
             // a read of the state the ENABLED is trying, which no memo may outlive
             self.state_reads.set(self.state_reads.get() + 1);
             cx.used_prime = true;
+            cx.invalidate_held(n);
             return cx
                 .assigns
                 .get(n)
@@ -9059,7 +9106,7 @@ impl<'a> Gen<'a> {
     }
 
     /// The operator `n` names in scope
-    fn op_named(&self, env: &Env<'a>, n: &str) -> Option<Bind<'a>> {
+    pub(crate) fn op_named(&self, env: &Env<'a>, n: &str) -> Option<Bind<'a>> {
         match lookup(env, n) {
             Some(b @ Bind::Op(..)) => return Some(b.clone()),
             Some(_) => return None,
@@ -10441,7 +10488,7 @@ impl<'a> Gen<'a> {
     /// enumerates the filter, through the singletons, but a membership test evaluates P only on
     /// the members of the set tested, so P must also be a constant Boolean that raises nothing
     /// on each member of Y
-    fn subset_filter(
+    pub(crate) fn subset_filter(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
@@ -11971,6 +12018,7 @@ impl<'a> Gen<'a> {
                     if let Some(seen) = &mut cx.primed_seen {
                         seen.insert(v.clone());
                     }
+                    cx.invalidate_held(v);
                     cx.assigns
                         .get(v)
                         .cloned()
@@ -11997,6 +12045,7 @@ impl<'a> Gen<'a> {
                 for v in vars {
                     cx.used_prime = true;
                     self.state_reads.set(self.state_reads.get() + 1);
+                    cx.invalidate_held(&v);
                     let new = cx
                         .assigns
                         .get(&v)

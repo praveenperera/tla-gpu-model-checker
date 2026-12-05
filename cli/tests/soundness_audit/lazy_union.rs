@@ -1,11 +1,11 @@
-//! Enumerating a union TLC leaves unbuilt: `a \cup b` is a built, sorted set only when both
-//! operands are written out, mapped or ranges (Tool.java OPCODE_cup reduces only a
-//! SetEnumValue or IntervalValue). Otherwise `x' \in a \cup b` walks a SetCupValue, `a`
-//! then `b` with repeats, and each repeat is one more generated successor. The generator
-//! once counted each member once. It once also evaluated each operand a second time to
-//! list it, which reran its effects, and it lost the repeats of a union a call, IF, filter
-//! or difference returns. A union a definition shares, which TLC builds only once a use
-//! compares or counts it, and one whose order depends on a variable's set are refused
+//! Enumerating a union or lazy filter TLC leaves unbuilt: `a \cup b` is a built, sorted set
+//! only when both operands are written out, mapped or ranges (`Tool.java` `OPCODE_cup`
+//! reduces only `SetEnumValue` or `IntervalValue`). Otherwise `x' \in a \cup b` walks a
+//! `SetCupValue`, built operand first then lazy, repeats kept, and each repeat is one more
+//! generated successor. A filter over a non-Reducible set stays a `SetPredValue`, running its
+//! predicate lazily on demand after sibling union operands and interleaved with each member's
+//! continuation, while membership/intersection/difference test only the candidate at hand.
+//! Unknown, recursive, or opaque set forms refuse cleanly instead of losing repeats or order
 
 use crate::harness::{counts, json, run};
 use crate::support::{BACKENDS, arg, write_spec};
@@ -14,7 +14,46 @@ fn spec(name: &str, vars: &str, defs: &str) -> String {
     format!("---- MODULE {name} ----\nEXTENDS Naturals\nVARIABLES {vars}\n{defs}\n====\n")
 }
 
-/// TLC 2026.11.28's generated and distinct counts
+fn spec_tlc(name: &str, vars: &str, defs: &str) -> String {
+    format!("---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLES {vars}\n{defs}\n====\n")
+}
+
+/// The storage modes a check runs under: exact, `--compact` and `--spill`, the spill
+/// directory under `dir`
+fn modes(dir: &std::path::Path, name: &str) -> [Vec<String>; 3] {
+    let spill = dir.join(format!("spill-{name}"));
+    let compact = ["--compact", "16", "--skip-liveness"].map(String::from);
+    let mut spilled: Vec<String> = ["--compact", "16", "--slots", "64", "--spill"]
+        .map(String::from)
+        .to_vec();
+    spilled.push(arg(&spill).to_string());
+    spilled.extend(["--spill-ram", "0", "--skip-liveness"].map(String::from));
+    [Vec::new(), compact.to_vec(), spilled]
+}
+
+/// `tla`/`cfg` checked on `backend` with extra arguments `extra`, as JSON
+fn check(
+    tla: &std::path::Path,
+    cfg: &std::path::Path,
+    backend: &str,
+    extra: &[String],
+) -> (Option<i32>, serde_json::Value) {
+    let mut args = vec![
+        "check",
+        arg(tla),
+        arg(cfg),
+        "--cpu",
+        "--cpu-backend",
+        backend,
+        "--json",
+    ];
+    args.extend(extra.iter().map(String::as_str));
+    let out = run(&args);
+    (out.status.code(), json(&out))
+}
+
+/// TLC 2026.11.28's generated and distinct counts across both CPU backends and all three
+/// storage modes
 #[test]
 fn an_unbuilt_union_counts_its_repeats_as_tlc_does() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -34,8 +73,8 @@ fn an_unbuilt_union_counts_its_repeats_as_tlc_does() {
             "CupBuilt",
             spec(
                 "CupBuilt",
-                "x, s",
-                "Init == x = <<0,0>> /\\ s = {<<1,1>>, <<2,1>>}\nNext == x = <<0,0>> /\\ x' \\in s \\cup {<<1,1>>} /\\ UNCHANGED s",
+                "x",
+                "Init == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in {<<1,1>>, <<2,1>>} \\cup {<<1,1>>}",
             ),
             (3, 3, 2),
         ),
@@ -48,29 +87,19 @@ fn an_unbuilt_union_counts_its_repeats_as_tlc_does() {
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
         for backend in BACKENDS {
-            let out = run(&[
-                "check",
-                arg(&tla),
-                arg(&cfg),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ]);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(0), "{name} {backend}: {v}");
-            assert_eq!(counts(&v), want, "{name} {backend}: {v}");
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
+            }
         }
     }
 }
 
-/// TLC generates 5 here, as nothing compares S before Next enumerates it, but 4 once an
-/// invariant counts it first: warpspec cannot follow that, so it stops with exit 1. The
-/// same holds for Init and for a shared union nested inside another union. A variable's set
-/// beside a set of tuples is refused too, in a search for a witness or not: TLC puts it
-/// first only where the run holds it built, which decides the trace and which error a
-/// witness search meets first (TLC 2026.11.28 meets `<<5,5>>` first in `NestedWitness` and
-/// stops with exit 75; a variable holding a set of tuples would put it last)
+/// Shared unbuilt unions, unions with a state variable (whose `Reducible` class is known only
+/// at run time, even beside a built literal such as `s \cup {<<1,1>>}`), and opaque set
+/// expressions (fresh function application or non-built recursive calls) are refused with
+/// exit 1 rather than silently dropping repeats or changing operand order
 #[test]
 fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -111,6 +140,16 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
             ),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         ),
+        // even beside a built literal, a state variable may hold a non-Reducible set at run time
+        (
+            "CupVarBesideBuilt",
+            spec(
+                "CupVarBesideBuilt",
+                "x, s",
+                "Init == x = <<0,0>> /\\ s = ((1..2) \\X (1..1))\nNext == x = <<0,0>> /\\ x' \\in s \\cup {<<1,1>>} /\\ UNCHANGED s",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
         (
             "CupVarDynamic",
             spec(
@@ -120,7 +159,6 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
             ),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         ),
-        // the variable's set sits inside an inner union the outer one encloses
         (
             "NestedWitness",
             spec(
@@ -139,22 +177,54 @@ fn a_shared_or_ambiguous_unbuilt_union_is_refused() {
             ),
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         ),
+        (
+            "FcnUnion",
+            spec(
+                "FcnUnion",
+                "x",
+                "Init == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in ([k \\in {1} |-> {<<1,1>>} \\cup ((1..1) \\X (1..1))])[1]",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "FunctionWitness",
+            spec(
+                "FunctionWitness",
+                "x",
+                "Init == x = <<0,0>>\nNext == UNCHANGED x\nInv == ENABLED (x' \\in ([k \\in {1} |-> {<<5,5>>} \\cup ((0..0) \\X (0..0))])[1] /\\ IF x' = <<0,0>> THEN TRUE ELSE <<TRUE>>[5])",
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "RecurUnion",
+            spec(
+                "RecurUnion",
+                "x",
+                "RECURSIVE U(_)\nU(n) == IF n = 0 THEN {<<1,1>>} \\cup ((1..1) \\X (1..1)) ELSE U(n - 1)\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in U(1)",
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        ),
+        (
+            "RecursiveWitness",
+            spec(
+                "RecursiveWitness",
+                "x",
+                "RECURSIVE U(_)\nU(n) == IF n = 0 THEN {<<5,5>>} \\cup ((0..0) \\X (0..0)) ELSE U(n - 1)\nInit == x = <<0,0>>\nNext == UNCHANGED x\nInv == ENABLED (x' \\in U(1) /\\ IF x' = <<0,0>> THEN TRUE ELSE <<TRUE>>[5])",
+            ),
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+        ),
     ];
     for (name, tla, cfg_src) in cases {
         let (tla, cfg) = write_spec(dir.path(), name, &tla, cfg_src);
         for backend in BACKENDS {
-            let out = run(&[
-                "check",
-                arg(&tla),
-                arg(&cfg),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ]);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(1), "{name} {backend}: {v}");
-            assert_eq!(v["error"]["kind"], "generation", "{name} {backend}: {v}");
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(1), "{name} mode {i} {backend}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "generation",
+                    "{name} mode {i} {backend}: {v}"
+                );
+            }
         }
     }
 }
@@ -211,39 +281,11 @@ fn init_over_an_unbuilt_union_matches_tlc_across_storage_modes() {
             &tla,
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
-        let spill = dir.path().join(format!("spill-{name}"));
-        let spill = arg(&spill).to_string();
-        let modes: [&[&str]; 3] = [
-            &[],
-            &["--compact", "16", "--skip-liveness"],
-            &[
-                "--compact",
-                "16",
-                "--slots",
-                "64",
-                "--spill",
-                &spill,
-                "--spill-ram",
-                "0",
-                "--skip-liveness",
-            ],
-        ];
         for backend in BACKENDS {
-            for (i, mode) in modes.iter().enumerate() {
-                let mut args = vec![
-                    "check",
-                    arg(&tla),
-                    arg(&cfg),
-                    "--cpu",
-                    "--cpu-backend",
-                    backend,
-                    "--json",
-                ];
-                args.extend_from_slice(mode);
-                let out = run(&args);
-                let v = json(&out);
-                assert_eq!(out.status.code(), Some(0), "{name} {backend} mode {i}: {v}");
-                assert_eq!(counts(&v), want, "{name} {backend} mode {i}: {v}");
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
             }
         }
     }
@@ -251,12 +293,12 @@ fn init_over_an_unbuilt_union_matches_tlc_across_storage_modes() {
 
 /// TLC's OPCODE_cup puts a built right operand before a lazy left operand (`val2.cup(val1)`),
 /// so ENABLED over `((0..0) \X (0..0)) \cup {<<5,5>>,<<6,6>>}` tries `<<5,5>>` first and
-/// raises TLC's evaluation error (exit 75). Checked against TLC 2026.11.28
+/// raises TLC's evaluation error (exit 75). Checked against TLC 2026.11.28 across both CPU
+/// backends and all three storage modes
 #[test]
 fn enabled_over_an_unbuilt_union_follows_tlc_operand_order() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let cases = [
-        // (Lazy, Built) -> Built {<<5,5>>, <<6,6>>} first -> hits <<TRUE>>[5] -> exit 75
         (
             "EnCupSwapErr",
             spec(
@@ -267,7 +309,6 @@ fn enabled_over_an_unbuilt_union_follows_tlc_operand_order() {
             75,
             None,
         ),
-        // (Built, Lazy) -> Built {<<0,0>>, <<6,6>>} first -> witness <<0,0>> -> exit 0
         (
             "EnCupBuiltFirstHit",
             spec(
@@ -278,7 +319,6 @@ fn enabled_over_an_unbuilt_union_follows_tlc_operand_order() {
             0,
             Some((1, 2, 1)),
         ),
-        // (Lazy, Lazy) -> left (0..0) \X (0..0) first -> witness <<0,0>> -> exit 0
         (
             "EnCupLazyLazyHit",
             spec(
@@ -289,7 +329,6 @@ fn enabled_over_an_unbuilt_union_follows_tlc_operand_order() {
             0,
             Some((1, 2, 1)),
         ),
-        // nested: (Lazy, Built) puts {<<3,3>>} before ({<<1,1>>} \cup ((2..2) \X (2..2))) -> exit 75
         (
             "EnCupNestedSwapErr",
             spec(
@@ -309,71 +348,29 @@ fn enabled_over_an_unbuilt_union_follows_tlc_operand_order() {
             "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
         );
         for backend in BACKENDS {
-            let out = run(&[
-                "check",
-                arg(&tla),
-                arg(&cfg),
-                "--cpu",
-                "--cpu-backend",
-                backend,
-                "--json",
-            ]);
-            let v = json(&out);
-            assert_eq!(out.status.code(), Some(want_exit), "{name} {backend}: {v}");
-            if let Some(want) = want_counts {
-                assert_eq!(counts(&v), want, "{name} {backend}: {v}");
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(want_exit), "{name} mode {i} {backend}: {v}");
+                if let Some(want) = want_counts {
+                    assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
+                }
             }
         }
     }
 }
 
-/// The storage modes a check runs under: exact, `--compact` and `--spill`, the spill
-/// directory under `dir`
-fn modes(dir: &std::path::Path, name: &str) -> [Vec<String>; 3] {
-    let spill = dir.join(format!("spill-{name}"));
-    let compact = ["--compact", "16", "--skip-liveness"].map(String::from);
-    let mut spilled: Vec<String> = ["--compact", "16", "--slots", "64", "--spill"]
-        .map(String::from)
-        .to_vec();
-    spilled.push(arg(&spill).to_string());
-    spilled.extend(["--spill-ram", "0", "--skip-liveness"].map(String::from));
-    [Vec::new(), compact.to_vec(), spilled]
-}
-
-/// `name` checked on `backend` with the extra arguments `extra`, as JSON
-fn check(
-    tla: &std::path::Path,
-    cfg: &std::path::Path,
-    backend: &str,
-    extra: &[String],
-) -> (Option<i32>, serde_json::Value) {
-    let mut args = vec![
-        "check",
-        arg(tla),
-        arg(cfg),
-        "--cpu",
-        "--cpu-backend",
-        backend,
-        "--json",
-    ];
-    args.extend(extra.iter().map(String::as_str));
-    let out = run(&args);
-    (out.status.code(), json(&out))
-}
-
 /// TLC evaluates each operand of a union once: the left one reads register 0 before the
-/// right one writes it, so `Init` holds `<<0,0>>` and `<<1,0>>`. Evaluating an operand
-/// again after the other wrote the register once listed `<<1,0>>` twice, which passed an
-/// invariant TLC fails and dropped the state a guard keeps. TLC 2026.11.28: exit 12 with
-/// `x = <<0,0>>`, and 2 generated, 1 distinct. A model that writes a register stops under
-/// `--compact` and `--spill`, which check invariants apart from Next
+/// right one writes it, so `Init` holds `<<0,0>>` and `<<1,0>>`. TLC 2026.11.28: exit 12 with
+/// `x = <<0,0>>`, and 2 generated, 1 distinct
 #[test]
 fn a_union_operand_is_evaluated_once() {
     let dir = tempfile::tempdir().expect("a temp dir");
     let defs = "ASSUME TLCSet(0, 0)\nInit == x \\in {<<TLCGet(0),0>>} \\cup (((IF TLCSet(0,1) THEN 1 ELSE 2)..1) \\X (0..0))";
     let module = |name: &str, init: &str, inv: &str| {
-        format!(
-            "---- MODULE {name} ----\nEXTENDS Naturals, TLC\nVARIABLES x\n{defs}{init}\n{inv}Next == UNCHANGED x\n====\n"
+        spec_tlc(
+            name,
+            "x",
+            &format!("{defs}{init}\n{inv}Next == UNCHANGED x"),
         )
     };
     let (tla, cfg) = write_spec(
@@ -410,9 +407,8 @@ fn a_union_operand_is_evaluated_once() {
 }
 
 /// `R(0)` is a call whose body is a set written out, which TLC builds, so OPCODE_cup puts it
-/// before the set of tuples to its left and Init meets `<<0,0>>` first. A call once counted
-/// as a set of unknown form, listed left operand first, which reported `<<5,5>>`. TLC
-/// 2026.11.28: exit 12 with `x = <<0,0>>`
+/// before the set of tuples to its left and Init meets `<<0,0>>` first. TLC 2026.11.28: exit
+/// 12 with `x = <<0,0>>`
 #[test]
 fn a_called_built_operand_comes_first_in_every_storage_mode() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -439,17 +435,22 @@ fn a_called_built_operand_comes_first_in_every_storage_mode() {
 }
 
 /// A union TLC leaves unbuilt keeps its repeats when a call returns it, an IF takes it, or a
-/// filter or difference wraps it (SetCupValue, SetPredValue and SetDiffValue enumerate their
-/// set's members as it yields them): `<<1,1>>` is in both operands, so each Next makes two
-/// successors of it. TLC 2026.11.28: 3 generated, 2 distinct, depth 2, and for the call in
-/// Init, 7 generated, 3 distinct, depth 1
+/// filter, difference, or Cartesian product wraps it, and through partial assignments in the
+/// same Init, Next, or ENABLED walk. Checked against TLC 2026.11.28 across both CPU backends
+/// and all three storage modes
 #[test]
 fn a_wrapped_unbuilt_union_keeps_its_repeats() {
     let dir = tempfile::tempdir().expect("a temp dir");
+    let same = "{<<1,1>>} \\cup ((1..1) \\X (1..1))";
     let next = |set: &str| format!("Init == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in {set}");
+    let mut deep = same.to_string();
+    for _ in 0..65 {
+        deep = format!("(IF x = <<0,0>> THEN {deep} ELSE {{}})");
+    }
     let cases = [
         (
             "UnionCall",
+            "x",
             format!(
                 "S(k) == {{<<k,k>>}} \\cup ((k..k) \\X (k..k))\n{}",
                 next("S(1)")
@@ -458,31 +459,62 @@ fn a_wrapped_unbuilt_union_keeps_its_repeats() {
         ),
         (
             "UnionIf",
+            "x",
             next("(IF x = <<0,0>> THEN {<<1,1>>} \\cup ((1..1) \\X (1..1)) ELSE {})"),
             (2, 3, 2),
         ),
         (
             "UnionFiltered",
+            "x",
             next("{t \\in {<<1,1>>} \\cup ((1..1) \\X (1..1)) : TRUE}"),
             (2, 3, 2),
         ),
         (
             "UnionDiff",
+            "x",
             next("(({<<1,1>>} \\cup ((1..1) \\X (1..1))) \\ {<<3,3>>})"),
             (2, 3, 2),
         ),
         (
             "OrderInit",
+            "x",
             "S(k) == {<<k,k>>,<<3,3>>} \\cup ((1..2) \\X (1..1))\nInit == x \\in S(1)\nNext == UNCHANGED x"
                 .to_string(),
             (3, 7, 1),
         ),
+        (
+            "ProductUnion",
+            "x",
+            format!(
+                "Init == x = <<<<0,0>>,<<0,0>>>>\nNext == x = <<<<0,0>>,<<0,0>>>> /\\ x' \\in (({same}) \\X {{<<0,0>>}})"
+            ),
+            (2, 3, 2),
+        ),
+        ("DeepUnion", "x", next(&deep), (2, 3, 2)),
+        (
+            "UnknownInit",
+            "x, s",
+            format!("Init == /\\ s = ({same})\n        /\\ x \\in s \\cup {{<<1,1>>}}\nNext == UNCHANGED <<x,s>>"),
+            (1, 4, 1),
+        ),
+        (
+            "UnknownPrimed",
+            "x, s",
+            format!("Init == x = <<0,0>> /\\ s = {{}}\nNext == /\\ x = <<0,0>>\n        /\\ s' = ({same})\n        /\\ x' \\in s' \\cup {{<<1,1>>}}"),
+            (2, 4, 2),
+        ),
+        (
+            "VariableDirect",
+            "x, s",
+            format!("Init == x = <<0,0>> /\\ s = ({same})\nNext == x = <<0,0>> /\\ x' \\in s /\\ UNCHANGED s"),
+            (2, 2, 2),
+        ),
     ];
-    for (name, defs, want) in cases {
+    for (name, vars, defs, want) in cases {
         let (tla, cfg) = write_spec(
             dir.path(),
             name,
-            &spec(name, "x", &defs),
+            &spec(name, vars, &defs),
             "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
         );
         for backend in BACKENDS {
@@ -491,6 +523,199 @@ fn a_wrapped_unbuilt_union_keeps_its_repeats() {
                 assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
                 assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
             }
+        }
+    }
+
+    // PartialWitness: s' assigned an unbuilt union in ENABLED yields <<5,5>> first -> exit 75
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "PartialWitness",
+        &spec(
+            "PartialWitness",
+            "x, s",
+            "Init == x = <<0,0>> /\\ s = {}\nNext == UNCHANGED <<x,s>>\nInv == ENABLED (/\\ s' = ({<<5,5>>} \\cup ((0..0) \\X (0..0))) /\\ x' \\in s' /\\ IF x' = <<0,0>> THEN TRUE ELSE <<TRUE>>[5])",
+        ),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), "PartialWitness").iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            assert_eq!(code, Some(75), "PartialWitness mode {i} {backend}: {v}");
+        }
+    }
+}
+
+/// Lazy filters (`SetPredValue`) evaluate predicates on demand after sibling union operands,
+/// interleaved with each member's continuation, stopping at the first witness in `ENABLED`,
+/// and testing only candidate members in `\cap` and `\`. Checked against TLC 2026.11.28
+#[test]
+fn lazy_filters_evaluate_on_demand_like_tlc() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cup = "{<<0,0>>} \\cup ((1..1) \\X (1..1))";
+    let lazy_filter = format!("{{t \\in {cup} : IF t = <<0,0>> THEN TRUE ELSE <<TRUE>>[5]}}");
+
+    // FilterReadsRightWrite: right union operand sets reg 0 to 1 before lazy filter runs -> exit 12
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FilterReadsRightWrite",
+        &spec_tlc(
+            "FilterReadsRightWrite",
+            "x",
+            &format!(
+                "ASSUME TLCSet(0,0)\nInit == x \\in ({{t \\in {cup} : TLCGet(0) = 1}} \\cup {{<<IF TLCSet(0,1) THEN 2 ELSE 3,2>>}})\nNext == UNCHANGED x\nInv == x = <<2,2>>"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), "FilterReadsRightWrite")
+            .iter()
+            .enumerate()
+        {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            if i > 0 {
+                assert_eq!(code, Some(1), "mode {i} {backend}: {v}");
+                continue;
+            }
+            assert_eq!(code, Some(12), "{backend}: {v}");
+            assert_eq!(v["trace"][0]["tla"]["x"], "<<0, 0>>", "{backend}: {v}");
+        }
+    }
+
+    // FilterInterleaves: continuation sets reg 0 to 1 after <<0,0>>, so <<1,1>> is rejected
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FilterInterleaves",
+        &spec_tlc(
+            "FilterInterleaves",
+            "x",
+            &format!(
+                "ASSUME TLCSet(0,0)\nInit == /\\ x \\in {{t \\in {cup} : TLCGet(0) = 0}}\n        /\\ TLCSet(0,1)\nNext == UNCHANGED x"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), "FilterInterleaves").iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            if i > 0 {
+                assert_eq!(code, Some(1), "mode {i} {backend}: {v}");
+                continue;
+            }
+            assert_eq!(code, Some(0), "{backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+        }
+    }
+
+    // FilterWitness: ENABLED stops at <<0,0>> without testing <<1,1>>
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FilterWitness",
+        &spec(
+            "FilterWitness",
+            "x",
+            &format!(
+                "Init == x = <<0,0>>\nNext == UNCHANGED x\nInv == ENABLED (x' \\in {lazy_filter})"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), "FilterWitness").iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            assert_eq!(code, Some(0), "FilterWitness mode {i} {backend}: {v}");
+            assert_eq!(
+                counts(&v),
+                (1, 2, 1),
+                "FilterWitness mode {i} {backend}: {v}"
+            );
+        }
+    }
+
+    // FilterRightMember: built \cap lazy_filter tests only <<0,0>> in the filter
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FilterRightMember",
+        &spec(
+            "FilterRightMember",
+            "x",
+            &format!(
+                "Init == x = <<9,9>>\nNext == x = <<9,9>> /\\ x' \\in ({{<<0,0>>}} \\cap {lazy_filter})"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), "FilterRightMember").iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            assert_eq!(code, Some(0), "FilterRightMember mode {i} {backend}: {v}");
+            assert_eq!(
+                counts(&v),
+                (2, 2, 2),
+                "FilterRightMember mode {i} {backend}: {v}"
+            );
+        }
+    }
+}
+
+/// Repeated operator calls through constant or non-constant `IF` branches stay linear via
+/// constant-condition pruning (`RepeatedCalls23`, `RepeatedCalls28`) and operator-form
+/// memoization (`RepeatedCallsMemo28`, where `y = 0` is not syntactically constant so both
+/// arms are analyzed)
+#[test]
+fn repeated_operator_calls_do_not_blow_up_set_form_analysis() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for n in [23usize, 28] {
+        let name = format!("RepeatedCalls{n}");
+        let mut defs = vec!["F0(k) == {<<k,k>>}".to_string()];
+        for i in 1..=n {
+            defs.push(format!(
+                "F{i}(k) == IF TRUE THEN F{}(k) ELSE F{}(k)",
+                i - 1,
+                i - 1
+            ));
+        }
+        defs.push("Init == x = <<0,0>>".to_string());
+        defs.push(format!("Next == x = <<0,0>> /\\ x' \\in F{n}(1)"));
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            &name,
+            &spec(&name, "x", &defs.join("\n")),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), &name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                assert_eq!(counts(&v), (2, 2, 2), "{name} mode {i} {backend}: {v}");
+            }
+        }
+    }
+
+    // `y = 0` is not syntactically constant, so shape analysis walks both arms of all 28 IFs
+    // and relies on memoization to stay linear rather than visiting 2^28 call paths
+    let name = "RepeatedCallsMemo28";
+    let mut defs = vec!["F0(k) == {<<k,k>>}".to_string()];
+    for i in 1..=28 {
+        defs.push(format!(
+            "F{i}(k) == IF y = 0 THEN F{}(k) ELSE F{}(k)",
+            i - 1,
+            i - 1
+        ));
+    }
+    defs.push("Init == y = 0 /\\ x \\in F28(1)".to_string());
+    defs.push("Next == UNCHANGED <<x, y>>".to_string());
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        name,
+        &spec(name, "x, y", &defs.join("\n")),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+            let (code, v) = check(&tla, &cfg, backend, mode);
+            assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+            assert_eq!(counts(&v), (1, 2, 1), "{name} mode {i} {backend}: {v}");
         }
     }
 }

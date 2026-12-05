@@ -1,85 +1,415 @@
 //! `v' \in S` as TLC enumerates `S`: it evaluates `S` once, then walks the enumerator of the
-//! value it got. A set it builds (a SetEnumValue or IntervalValue) yields its members
-//! sorted, each once. A union it leaves unbuilt (a SetCupValue) yields its operands'
-//! members in turn, repeats kept, and each repeat is one more successor. A filter,
-//! difference or intersection of an unbuilt union keeps its repeats too.
+//! value it got. A set it builds (a SetEnumValue or IntervalValue, `Reducible`) yields its
+//! members sorted, each once. A union it leaves unbuilt (a SetCupValue) yields its operands'
+//! members in turn, repeats kept, and each repeat is one more successor. A filter over a
+//! non-Reducible set stays a `SetPredValue`, evaluating its predicate lazily only when
+//! enumeration or `member` asks for that candidate — after sibling union operands and
+//! interleaved with each member's action continuation.
 //!
-//! The value the generator stages for `S` keeps none of that, so `Gen::held` evaluates `S`
-//! once, operand by operand, and carries how TLC holds each part with the value it staged.
-//! It never evaluates an operand twice: a second evaluation would rerun its effects and
-//! read registers another operand has since written
+//! `Gen::held` evaluates `S` once, operand by operand, preserving TLC's lazy set tree (`Held`)
+//! instead of flattening or eagerly filtering it. Static shape analysis (`Gen::set_shape`)
+//! keeps uncertainty explicit (`Opaque`, `Normalized`), memoizes operator calls, and skips
+//! unreachable arms of constant conditions.
 
-use super::{Cx, Env, Gen, V};
-use crate::cv::{CV, R};
-use crate::stage::{Bind, bind, lookup};
+use super::{Cont, Cx, Env, Gen, V};
+use crate::cv::{CV, EVAL_ERROR, R, Sym};
+use crate::stage::{
+    AssignedHeld, AssignedSet, Bind, Kind, SetX, bind, is_const, lookup, op_scope_id,
+};
+use std::collections::HashMap;
+use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound};
 
-/// The nesting of definitions `Gen::set_form` and `Gen::shapes` look through before they
-/// stop and call a set's form unknown
+/// The nesting depth `Gen::set_shape` looks through before returning `SetShape::Opaque`
 const MAX_FORM_DEPTH: u32 = 64;
 
-/// How TLC holds a set, as far as the spec's text decides it (`Gen::set_form`)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum SetForm {
-    /// A SetEnumValue or IntervalValue (Tool.java's `Reducible`), enumerated sorted, each
-    /// member once
-    Built,
-    /// A set TLC never builds to enumerate it, such as a set of tuples or a union with one
-    Lazy,
-    /// Either, as only the run decides, such as a variable's set
-    Unknown,
+/// How TLC holds and enumerates a set expression, statically inferred before staging.
+/// Uncertainty is explicit (`Normalized` / `Opaque`), never collapsed to a flat form
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum SetShape {
+    /// A `Reducible` set (`SetEnumValue` or `IntervalValue`) whose construction needs no lazy
+    /// walk: `ev_branch` produces its members sorted, each once
+    BuiltFlat,
+    /// A `Reducible` set whose construction involves a lazy filter or structured set in an
+    /// operand (such as `{a} \cap {t \in cup : P(t)}`): `held` walks it so membership tests
+    /// only candidates
+    BuiltWalk,
+    /// A non-`Reducible` set proven to yield each member once in value order with no lazy
+    /// filter predicates (such as a product, funcset, recset or SUBSET of clean sets)
+    LazyFlat,
+    /// A non-`Reducible` set that `held` walks (unbuilt union, lazy filter, or product/cap/diff
+    /// over one)
+    LazyWalk,
+    /// A set already normalized by TLC's state fingerprinting (sorted, each member once, no
+    /// lazy filters), whose `Reducible` class is known only at run time
+    Normalized,
+    /// An `IF` or `CASE` whose arms are all walkable sets (`Built*`, `Lazy*`, `Normalized`,
+    /// `BranchWalk`) with differing shapes, so `held` forks on its condition before combining
+    BranchWalk,
+    /// An `IF` or `CASE` with at least one `Opaque` or `NotSet` arm: `assign_member` still
+    /// walks it (so dead arms or deep IF chains stay accurate), while `assign_eq` stages it
+    /// with `ev_branch` directly
+    OpaqueBranch,
+    /// Definitely not a set literal (number, string, boolean, tuple, record, function, lambda)
+    NotSet,
+    /// Unknown or unfingerprinted set form (depth limit, recursive call not proven built,
+    /// fresh function application, opaque expression): cannot prove order or repeats
+    Opaque,
 }
 
-/// A set TLC evaluated once, held as TLC holds it, which decides the order its enumerator
-/// meets the members in and whether one repeats
-#[derive(Clone, Debug)]
-enum Held {
-    /// A SetEnumValue or IntervalValue: sorted, each member once, and put before the other
-    /// operand of a union that is not one (Tool.java OPCODE_cup, `val2.cup(val1)`)
+impl SetShape {
+    /// Whether evaluating this set must go through `Gen::held` rather than `held_whole`
+    fn needs_walk(self) -> bool {
+        matches!(
+            self,
+            SetShape::BuiltWalk
+                | SetShape::LazyWalk
+                | SetShape::BranchWalk
+                | SetShape::OpaqueBranch
+                | SetShape::Opaque
+        )
+    }
+
+    /// Whether this set is known `Reducible` (`BuiltFlat` or `BuiltWalk`)
+    fn is_built(self) -> bool {
+        matches!(self, SetShape::BuiltFlat | SetShape::BuiltWalk)
+    }
+
+    /// Whether this set is known non-`Reducible` (`LazyFlat` or `LazyWalk`)
+    fn is_lazy(self) -> bool {
+        matches!(self, SetShape::LazyFlat | SetShape::LazyWalk)
+    }
+
+    /// Whether this set is proven flat (no lazy filters, no repeats, no unwalked branches)
+    fn is_clean_flat(self) -> bool {
+        matches!(
+            self,
+            SetShape::BuiltFlat | SetShape::LazyFlat | SetShape::Normalized
+        )
+    }
+}
+
+/// What a value parameter of a user operator carries in static shape analysis
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+enum ArgVal {
+    Bool(bool),
+    Shape(SetShape),
+}
+
+/// Key for memoizing operator shape analysis across repeated calls
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct MemoKey {
+    body: usize,
+    scope: u64,
+    args: Vec<ArgVal>,
+}
+
+/// Persistent parameter-shape environment layered over `Env` during shape analysis
+#[derive(Clone)]
+struct FormFrame {
+    name: String,
+    val: ArgVal,
+    up: FormEnv,
+}
+
+type FormEnv = Option<Rc<FormFrame>>;
+
+fn fbind(env: &FormEnv, name: &str, val: ArgVal) -> FormEnv {
+    Some(Rc::new(FormFrame {
+        name: name.to_string(),
+        val,
+        up: env.clone(),
+    }))
+}
+
+fn flookup(env: &FormEnv, name: &str) -> Option<ArgVal> {
+    let mut cur = env.as_ref();
+    while let Some(f) = cur {
+        if f.name == name {
+            return Some(f.val);
+        }
+        cur = f.up.as_ref();
+    }
+    None
+}
+
+/// Shared state for one `Gen::set_shape` call: memo table, active call stack for cycle
+/// detection, and whether an active recursive operator is being checked inductively for `BuiltFlat`
+struct FormCtx<'b> {
+    br: &'b Cx,
+    memo: HashMap<MemoKey, SetShape>,
+    active: Vec<MemoKey>,
+    /// Name of a recursive operator being checked inductively under the assumption it returns
+    /// `BuiltFlat`, with its body pointer
+    assume_built_rec: Option<usize>,
+    /// Set when a sub-walk hit `MAX_FORM_DEPTH` or a cycle, so intermediate results are not
+    /// cached globally as depth-independent
+    tainted: bool,
+}
+
+/// A set TLC evaluated once, held as TLC's lazy value tree (`SetEnumValue`/`IntervalValue`,
+/// `SetCupValue`, `SetCapValue`, `SetDiffValue`, `SetPredValue`, `SetOfTuplesValue`)
+#[derive(Clone)]
+pub(crate) enum Held<'a> {
+    /// A `SetEnumValue` or `IntervalValue` (`Reducible`): sorted, each member once, placed
+    /// before a non-Reducible operand of `\cup` (`Tool.java` `OPCODE_cup`, `val2.cup(val1)`)
     Built(V),
-    /// A set TLC holds unbuilt whose enumerator meets each member once, such as a set of
-    /// tuples, in value order
+    /// A non-`Reducible` set proven to yield each member once in value order with no lazy
+    /// filter predicates (product, funcset, recset, SUBSET of clean sets)
     Lazy(V),
-    /// A set TLC holds unbuilt whose enumerator may meet a member more than once: a
-    /// SetCupValue, or a filter, difference or intersection of one. Its members in the order
-    /// the enumerator meets them, each with the condition that it meets it there
-    Listed(Vec<(CV, V)>),
-    /// A set whose class only the run decides, such as a variable's: TLC meets a member of
-    /// such a set once, whatever its class, but where it goes in a union is not known
-    Unknown(V),
+    /// An already-fingerprinted set (sorted, each member once, no lazy filters) whose
+    /// `Reducible` class is known only at run time
+    Normalized(V),
+    /// `SetCupValue(a, b)`: enumerates `a` then `b` keeping repeats; `member` short-circuits
+    Cup(Box<Held<'a>>, Box<Held<'a>>),
+    /// `SetCapValue(a, b)`: enumerates `a` and tests `b.member` lazily; `member` short-circuits
+    Cap(Box<Held<'a>>, Box<Held<'a>>),
+    /// `SetDiffValue(a, b)`: enumerates `a` and tests `!b.member` lazily; `member` short-circuits
+    Diff(Box<Held<'a>>, Box<Held<'a>>),
+    /// `SetPredValue`: `{bound \in base : pred}` over a non-Reducible `base`, testing `pred`
+    /// lazily only when enumeration or `member` requests a candidate
+    Filter {
+        base: Box<Held<'a>>,
+        env: Env<'a>,
+        bound: &'a Bound,
+        pred: &'a Ast,
+    },
+    /// `SetOfTuplesValue`: `s_1 \X ... \X s_n` where at least one factor is structured
+    /// (without lazy filters)
+    Product(Vec<Held<'a>>),
 }
 
-/// One branch `Gen::held` leaves: the branch, and the set it holds there, or None where
-/// evaluating the set ended the branch at TLC's error
-type Walked = (Cx, Option<Held>);
+impl<'a> Held<'a> {
+    /// Whether this tree contains any unevaluated lazy `SetPredValue`
+    fn has_filter(&self) -> bool {
+        match self {
+            Held::Built(_) | Held::Lazy(_) | Held::Normalized(_) => false,
+            Held::Filter { .. } => true,
+            Held::Cup(a, b) | Held::Cap(a, b) | Held::Diff(a, b) => {
+                a.has_filter() || b.has_filter()
+            }
+            Held::Product(ps) => ps.iter().any(Held::has_filter),
+        }
+    }
+
+    /// Converts a filter-free `Held` into an owned `AssignedHeld` stored on `Cx`
+    fn to_assigned(&self) -> Option<AssignedHeld> {
+        Some(match self {
+            Held::Built(v) => AssignedHeld::Built(v.clone()),
+            Held::Lazy(v) => AssignedHeld::Lazy(v.clone()),
+            Held::Normalized(v) => AssignedHeld::Normalized(v.clone()),
+            Held::Cup(a, b) => {
+                AssignedHeld::Cup(Box::new(a.to_assigned()?), Box::new(b.to_assigned()?))
+            }
+            Held::Cap(a, b) => {
+                AssignedHeld::Cap(Box::new(a.to_assigned()?), Box::new(b.to_assigned()?))
+            }
+            Held::Diff(a, b) => {
+                AssignedHeld::Diff(Box::new(a.to_assigned()?), Box::new(b.to_assigned()?))
+            }
+            Held::Product(ps) => AssignedHeld::Product(
+                ps.iter()
+                    .map(Held::to_assigned)
+                    .collect::<Option<Vec<_>>>()?,
+            ),
+            Held::Filter { .. } => return None,
+        })
+    }
+
+    /// Reconstructs a `Held` from an `AssignedHeld` stored on `Cx`
+    fn from_assigned(h: &AssignedHeld) -> Self {
+        match h {
+            AssignedHeld::Built(v) => Held::Built(v.clone()),
+            AssignedHeld::Lazy(v) => Held::Lazy(v.clone()),
+            AssignedHeld::Normalized(v) => Held::Normalized(v.clone()),
+            AssignedHeld::Cup(a, b) => Held::Cup(
+                Box::new(Self::from_assigned(a)),
+                Box::new(Self::from_assigned(b)),
+            ),
+            AssignedHeld::Cap(a, b) => Held::Cap(
+                Box::new(Self::from_assigned(a)),
+                Box::new(Self::from_assigned(b)),
+            ),
+            AssignedHeld::Diff(a, b) => Held::Diff(
+                Box::new(Self::from_assigned(a)),
+                Box::new(Self::from_assigned(b)),
+            ),
+            AssignedHeld::Product(ps) => {
+                Held::Product(ps.iter().map(Self::from_assigned).collect())
+            }
+        }
+    }
+}
+
+/// One branch `Gen::held` leaves: the branch and its `Held` set, or `None` where evaluating
+/// the set ended the branch at TLC's error
+type Walked<'a> = (Cx, Option<Held<'a>>);
 
 impl<'a> Gen<'a> {
-    /// `v' \in rhs`, one branch per member TLC's enumerator yields, in its order
-    pub(super) fn assign_member(&self, br: Cx, v: &str, env: &Env<'a>, rhs: &'a Ast) -> R<Vec<Cx>> {
+    /// `v = rhs` (in Init) or `v' = rhs` (in Next/ENABLED), tracking how TLC holds the assigned
+    /// set in `br.assigned_sets` so a later membership in the same walk preserves its unbuilt
+    /// unions and operand order
+    pub(super) fn assign_eq(
+        &self,
+        br: Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
+        let shape = self.set_shape(&br, env, rhs);
+        match shape {
+            SetShape::BuiltFlat
+            | SetShape::LazyFlat
+            | SetShape::Normalized
+            | SetShape::NotSet
+            | SetShape::OpaqueBranch
+            | SetShape::Opaque => {
+                let mut b = br;
+                let ty = self.var_ty(v);
+                let staged =
+                    crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs));
+                let Some(val) = staged? else {
+                    return Ok(vec![b]);
+                };
+                let aset = match shape {
+                    SetShape::BuiltFlat => AssignedSet::Built,
+                    SetShape::LazyFlat => AssignedSet::LazyFlat,
+                    SetShape::Normalized => AssignedSet::Normalized,
+                    _ => AssignedSet::Opaque,
+                };
+                b.assigned_sets.insert(v.to_string(), aset);
+                b.assigns.insert(v.to_string(), val);
+                self.run_cont(b, cont)
+            }
+            SetShape::BuiltWalk | SetShape::LazyWalk | SetShape::BranchWalk => {
+                let ty = self.var_ty(v);
+                let mut out = Vec::new();
+                for (mut b, held) in self.held(br, env, rhs)? {
+                    let Some(h) = held else {
+                        out.push(b);
+                        continue;
+                    };
+                    let mark = (b.checks.len(), b.err_at.len());
+                    let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
+                    let val = crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &h));
+                    if h.has_filter()
+                        && (val.is_err()
+                            || b.checks.len() != mark.0
+                            || b.err_at.len() != mark.1
+                            || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before)
+                    {
+                        return Err(
+                            "assigning a lazy filter whose predicate raises errors or runs TLC runtime operators to a state variable is not supported"
+                                .into(),
+                        );
+                    }
+                    let val = match val {
+                        Ok(val) => val,
+                        Err(m) => {
+                            self.fail_branch(&mut b, mark, m)?;
+                            out.push(b);
+                            continue;
+                        }
+                    };
+                    let aset = match &h {
+                        Held::Built(_) => AssignedSet::Built,
+                        Held::Lazy(_) => AssignedSet::LazyFlat,
+                        Held::Normalized(_) => AssignedSet::Normalized,
+                        _ => match h.to_assigned() {
+                            Some(ah) => AssignedSet::Held(Rc::new(ah)),
+                            None => AssignedSet::Opaque,
+                        },
+                    };
+                    b.assigned_sets.insert(v.to_string(), aset);
+                    b.assigns.insert(v.to_string(), val);
+                    out.extend(self.run_cont(b, cont)?);
+                }
+                Ok(out)
+            }
+        }
+    }
+
+    /// `v' \in rhs`, one branch per member TLC's enumerator yields, in its order, running `cont`
+    /// after each member before pulling the next from any lazy filter
+    pub(super) fn assign_member(
+        &self,
+        br: Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
+        let elem_form = self.elem_assigned_set(&br, env, rhs, 0);
         let mut out = Vec::new();
         for (b, held) in self.held(br, env, rhs)? {
             match held {
                 None => out.push(b),
-                Some(Held::Listed(ms)) => out.extend(self.assign_listed(b, v, ms)?),
-                Some(Held::Built(s)) => out.extend(self.assign_value(b, v, s, true)?),
-                Some(Held::Lazy(s) | Held::Unknown(s)) => {
-                    out.extend(self.assign_value(b, v, s, false)?)
-                }
+                Some(h) => out.extend(self.assign_held(b, v, &h, &elem_form, cont)?),
             }
         }
         Ok(out)
     }
 
-    /// `v' \in s` for a staged set `s` TLC meets each member of once: in value order, which
-    /// is TLC's order for a set it built (`built`) and for a set of tuples, functions,
-    /// records or subsets
-    fn assign_value(&self, mut b0: Cx, v: &str, s: V, built: bool) -> R<Vec<Cx>> {
+    /// Enumerates `h` into `v`, running `cont` depth-first for each yielded member
+    fn assign_held(
+        &self,
+        b0: Cx,
+        v: &str,
+        h: &Held<'a>,
+        elem_form: &AssignedSet,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
+        match h {
+            Held::Built(s) => self.assign_value(b0, v, s.clone(), true, elem_form, cont),
+            Held::Lazy(s) => self.assign_value(b0, v, s.clone(), false, elem_form, cont),
+            Held::Normalized(s) => self.assign_value(b0, v, s.clone(), true, elem_form, cont),
+            _ => {
+                let mut produced = Vec::new();
+                let mut any_member = false;
+                let res = self.walk_held(b0.clone(), h, &mut |mut b, m| {
+                    any_member = true;
+                    b.label.push(format!("{v}'={m}"));
+                    b.assigned_sets.insert(v.to_string(), elem_form.clone());
+                    b.assigns.insert(v.to_string(), V::C(m));
+                    self.run_cont(b, cont)
+                })?;
+                produced.extend(res);
+                // as for an \E, an empty set keeps any errors or effects raised computing it
+                if !any_member && produced.is_empty() {
+                    let dead: Vec<Cx> =
+                        self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
+                    return self.run_cont_all(dead, cont);
+                }
+                Ok(produced)
+            }
+        }
+    }
+
+    /// `v' \in s` for a staged set `s` TLC meets each member of once: in value order, which is
+    /// TLC's order for a built or fingerprinted set (`sorted`) and for a clean lazy set
+    fn assign_value(
+        &self,
+        mut b0: Cx,
+        v: &str,
+        s: V,
+        sorted: bool,
+        elem_form: &AssignedSet,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
         if let V::H(h) = &s {
-            return self.assign_h_member(b0, v, h);
+            let mut brs = self.assign_h_member(b0, v, h)?;
+            for b in &mut brs {
+                b.assigned_sets.insert(v.to_string(), elem_form.clone());
+            }
+            return self.run_cont_all(brs, cont);
         }
         let mark = (b0.checks.len(), b0.err_at.len());
-        if let Some(out) = self.pick_sparse(&mut b0, v, &s)? {
-            return Ok(out);
+        if let Some(mut out) = self.pick_sparse(&mut b0, v, &s)? {
+            for b in &mut out {
+                b.assigned_sets.insert(v.to_string(), elem_form.clone());
+            }
+            return self.run_cont_all(out, cont);
         }
         let mut dom = match self.domain_of(&mut b0, &s) {
             Ok(d) => d,
@@ -88,39 +418,298 @@ impl<'a> Gen<'a> {
                 return Ok(vec![b0]);
             }
         };
-        // a search for a witness meets the members in TLC's order
-        if built && b0.witness {
+        if sorted && b0.witness {
             dom = Self::tlc_sorted(dom);
         }
-        self.assign_listed(b0, v, dom)
-    }
-
-    /// `v' \in S` for the members `dom` of `S` in the order TLC's enumerator yields them,
-    /// each with the condition that it yields it there
-    fn assign_listed(&self, b0: Cx, v: &str, dom: Vec<(CV, V)>) -> R<Vec<Cx>> {
-        // as for an \E, an empty set keeps the errors raised computing it
         if dom.is_empty() {
-            return Ok(self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect());
+            let dead: Vec<Cx> = self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
+            return self.run_cont_all(dead, cont);
         }
         let mut out = Vec::new();
         for (x, g) in dom {
             let Some(mut b) = self.guard(b0.clone(), g)? else {
                 continue;
             };
+            if b.dead {
+                out.push(b);
+                continue;
+            }
             b.label.push(format!("{v}'={x}"));
+            b.assigned_sets.insert(v.to_string(), elem_form.clone());
             b.assigns.insert(v.to_string(), V::C(x));
-            out.push(b);
+            out.extend(self.run_cont(b, cont)?);
         }
         Ok(out)
     }
 
+    /// Streams each member of `h` lazily in TLC's exact enumeration order, invoking `on_member`
+    /// for each member as soon as it is accepted so continuations and register writes
+    /// interleave with subsequent lazy filter predicates
+    fn walk_held(
+        &self,
+        mut b0: Cx,
+        h: &Held<'a>,
+        on_member: &mut dyn FnMut(Cx, CV) -> R<Vec<Cx>>,
+    ) -> R<Vec<Cx>> {
+        match h {
+            Held::Built(v) | Held::Normalized(v) => {
+                let mark = (b0.checks.len(), b0.err_at.len());
+                let dom = match self.domain_of(&mut b0, v) {
+                    Ok(d) => Self::tlc_sorted(d),
+                    Err(m) => {
+                        self.fail_branch(&mut b0, mark, m)?;
+                        return Ok(vec![b0]);
+                    }
+                };
+                let mut out = Vec::new();
+                for (m, g) in dom {
+                    let Some(b) = self.guard(b0.clone(), g)? else {
+                        continue;
+                    };
+                    if b.dead {
+                        out.push(b);
+                        continue;
+                    }
+                    out.extend(on_member(b, m)?);
+                }
+                Ok(out)
+            }
+            Held::Lazy(v) => {
+                let mark = (b0.checks.len(), b0.err_at.len());
+                let dom = match self.domain_of(&mut b0, v) {
+                    Ok(d) => d,
+                    Err(m) => {
+                        self.fail_branch(&mut b0, mark, m)?;
+                        return Ok(vec![b0]);
+                    }
+                };
+                let mut out = Vec::new();
+                for (m, g) in dom {
+                    let Some(b) = self.guard(b0.clone(), g)? else {
+                        continue;
+                    };
+                    if b.dead {
+                        out.push(b);
+                        continue;
+                    }
+                    out.extend(on_member(b, m)?);
+                }
+                Ok(out)
+            }
+            Held::Cup(a, b) => {
+                let mut out = self.walk_held(b0.clone(), a, on_member)?;
+                out.extend(self.walk_held(b0, b, on_member)?);
+                Ok(out)
+            }
+            Held::Filter {
+                base,
+                env,
+                bound,
+                pred,
+            } => self.walk_held(b0, base, &mut |mut b, m| {
+                let mark = (b.checks.len(), b.err_at.len());
+                let env2 = match self.bound_to(env, bound, &m) {
+                    Ok(e) => e,
+                    Err(err) => {
+                        self.fail_branch(&mut b, mark, err)?;
+                        return Ok(vec![b]);
+                    }
+                };
+                let outer = std::mem::replace(&mut b.used_prime, false);
+                let Some(p) = self.ev_branch(&mut b, &env2, pred)? else {
+                    b.used_prime |= outer;
+                    return Ok(vec![b]);
+                };
+                if !matches!(p, V::C(CV::Bool(_)) | V::B(_)) {
+                    let err = crate::cv::eval_error(format!(
+                        "Evaluating predicate of set filter yielded non-Boolean value: {p:?}"
+                    ));
+                    self.fail_branch(&mut b, mark, err)?;
+                    b.used_prime |= outer;
+                    return Ok(vec![b]);
+                }
+                let Some(mut b) = self.guard(b, p)? else {
+                    return Ok(Vec::new());
+                };
+                b.used_prime |= outer;
+                if b.dead {
+                    return Ok(vec![b]);
+                }
+                on_member(b, m)
+            }),
+            Held::Cap(a, b_set) => self.walk_held(b0, a, &mut |mut b, m| {
+                let mark = (b.checks.len(), b.err_at.len());
+                let outer = std::mem::replace(&mut b.used_prime, false);
+                let hit = match self.held_member(&mut b, &m, &V::C(CV::Bool(true)), b_set) {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.fail_branch(&mut b, mark, err)?;
+                        b.used_prime |= outer;
+                        return Ok(vec![b]);
+                    }
+                };
+                let Some(mut b) = self.guard(b, hit)? else {
+                    return Ok(Vec::new());
+                };
+                b.used_prime |= outer;
+                if b.dead {
+                    return Ok(vec![b]);
+                }
+                on_member(b, m)
+            }),
+            Held::Diff(a, b_set) => self.walk_held(b0, a, &mut |mut b, m| {
+                let mark = (b.checks.len(), b.err_at.len());
+                let outer = std::mem::replace(&mut b.used_prime, false);
+                let miss = match self
+                    .held_member(&mut b, &m, &V::C(CV::Bool(true)), b_set)
+                    .and_then(|hit| self.not(&mut b, hit))
+                {
+                    Ok(v) => v,
+                    Err(err) => {
+                        self.fail_branch(&mut b, mark, err)?;
+                        b.used_prime |= outer;
+                        return Ok(vec![b]);
+                    }
+                };
+                let Some(mut b) = self.guard(b, miss)? else {
+                    return Ok(Vec::new());
+                };
+                b.used_prime |= outer;
+                if b.dead {
+                    return Ok(vec![b]);
+                }
+                on_member(b, m)
+            }),
+            Held::Product(ps) => {
+                let mut acc = Vec::with_capacity(ps.len());
+                self.walk_product(b0, ps, &mut acc, on_member)
+            }
+        }
+    }
+
+    /// Walks Cartesian product factors `ps` in TLC's odometer order (last factor varies fastest)
+    fn walk_product(
+        &self,
+        b0: Cx,
+        ps: &[Held<'a>],
+        acc: &mut Vec<CV>,
+        on_member: &mut dyn FnMut(Cx, CV) -> R<Vec<Cx>>,
+    ) -> R<Vec<Cx>> {
+        let Some((first, rest)) = ps.split_first() else {
+            return on_member(b0, CV::Tup(acc.clone()));
+        };
+        self.walk_held(b0, first, &mut |b, m| {
+            acc.push(m);
+            let r = self.walk_product(b, rest, acc, on_member);
+            acc.pop();
+            r
+        })
+    }
+
+    /// Tests `m \in h` lazily under reachability condition `reach`, matching TLC's short-circuit
+    /// `member()` methods (`SetCupValue`, `SetCapValue`, `SetDiffValue`, `SetPredValue`,
+    /// `SetOfTuplesValue`) so a lazy filter predicate runs only when `m` is in its base set
+    fn held_member(&self, cx: &mut Cx, m: &CV, reach: &V, h: &Held<'a>) -> R<V> {
+        if matches!(reach, V::C(CV::Bool(false))) {
+            return Ok(V::C(CV::Bool(false)));
+        }
+        match h {
+            Held::Built(v) | Held::Lazy(v) | Held::Normalized(v) => self.mem_under(cx, reach, m, v),
+            Held::Cup(a, b) => {
+                let in_a = self.held_member(cx, m, reach, a)?;
+                if matches!(in_a, V::C(CV::Bool(true))) {
+                    return Ok(V::C(CV::Bool(true)));
+                }
+                let not_a = self.not(cx, in_a.clone())?;
+                let reach_b = self.and(cx, reach.clone(), not_a)?;
+                let in_b = self.held_member(cx, m, &reach_b, b)?;
+                self.or(cx, in_a, in_b)
+            }
+            Held::Cap(a, b) => {
+                let in_a = self.held_member(cx, m, reach, a)?;
+                if matches!(in_a, V::C(CV::Bool(false))) {
+                    return Ok(V::C(CV::Bool(false)));
+                }
+                let reach_b = self.and(cx, reach.clone(), in_a.clone())?;
+                let in_b = self.held_member(cx, m, &reach_b, b)?;
+                self.and(cx, in_a, in_b)
+            }
+            Held::Diff(a, b) => {
+                let in_a = self.held_member(cx, m, reach, a)?;
+                if matches!(in_a, V::C(CV::Bool(false))) {
+                    return Ok(V::C(CV::Bool(false)));
+                }
+                let reach_b = self.and(cx, reach.clone(), in_a.clone())?;
+                let in_b = self.held_member(cx, m, &reach_b, b)?;
+                let not_b = self.not(cx, in_b)?;
+                self.and(cx, in_a, not_b)
+            }
+            Held::Filter {
+                base,
+                env,
+                bound,
+                pred,
+            } => {
+                let in_base = self.held_member(cx, m, reach, base)?;
+                if matches!(in_base, V::C(CV::Bool(false))) {
+                    return Ok(V::C(CV::Bool(false)));
+                }
+                let reach_p = self.and(cx, reach.clone(), in_base.clone())?;
+                let env2 = match self.bound_to(env, bound, m) {
+                    Ok(e) => e,
+                    Err(err) if err.starts_with(EVAL_ERROR) => match &reach_p {
+                        V::C(CV::Bool(false)) => return Ok(V::C(CV::Bool(false))),
+                        V::B(c) => {
+                            let ok = self.not(cx, V::B(c.clone()))?;
+                            let V::B(ok_c) = ok else { unreachable!() };
+                            self.check(cx, ok_c, Kind::Error);
+                            return Ok(V::C(CV::Bool(false)));
+                        }
+                        _ => return Err(err),
+                    },
+                    Err(err) => return Err(err),
+                };
+                let Some(p) = self.member_ev(cx, &env2, &reach_p, pred)? else {
+                    return Ok(V::C(CV::Bool(false)));
+                };
+                self.and(cx, in_base, p)
+            }
+            Held::Product(ps) => {
+                let CV::Tup(xs) = m else {
+                    return Ok(V::C(CV::Bool(false)));
+                };
+                if xs.len() != ps.len() {
+                    return Ok(V::C(CV::Bool(false)));
+                }
+                let mut acc = V::C(CV::Bool(true));
+                for (x, p) in xs.iter().zip(ps) {
+                    let cur_reach = self.and(cx, reach.clone(), acc.clone())?;
+                    let hit = self.held_member(cx, x, &cur_reach, p)?;
+                    acc = self.and(cx, acc, hit)?;
+                    if matches!(acc, V::C(CV::Bool(false))) {
+                        return Ok(V::C(CV::Bool(false)));
+                    }
+                }
+                Ok(acc)
+            }
+        }
+    }
+
+    /// Tests `m \in v` under reachability condition `reach`
+    fn mem_under(&self, cx: &mut Cx, reach: &V, m: &CV, v: &V) -> R<V> {
+        match reach {
+            V::C(CV::Bool(false)) => Ok(V::C(CV::Bool(false))),
+            V::B(c) => Self::under(cx, c, true, |cx| self.mem(cx, &V::C(m.clone()), v)),
+            _ => self.mem(cx, &V::C(m.clone()), v),
+        }
+    }
+
     /// The set `s` evaluated once in branch `br`, held as TLC holds it: one branch for each
-    /// arm an IF whose condition only the run decides may take. A part of `s` whose
-    /// enumeration its staged value cannot give is walked by its parts, each evaluated once
-    /// in TLC's order; any other part is evaluated as a whole
-    fn held(&self, br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Vec<Walked>> {
-        if !self.shapes(env, s, 0) {
-            return self.held_whole(br, env, s).map(|w| vec![w]);
+    /// arm an IF or CASE whose condition only the run decides may take
+    fn held(&self, br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Vec<Walked<'a>>> {
+        let shape = self.set_shape(&br, env, s);
+        if !shape.needs_walk() {
+            return self.held_whole(br, env, s, shape).map(|w| vec![w]);
         }
         match s {
             Ast::Bin(op @ ("\\cup" | "\\cap"), a, b) => {
@@ -148,22 +737,38 @@ impl<'a> Gen<'a> {
             }
             Ast::Bin("\\", a, b) => {
                 let mut out = Vec::new();
-                for (mut cx, x) in self.held(br, env, a)? {
+                for (cx, x) in self.held(br, env, a)? {
                     let Some(x) = x else {
                         out.push((cx, None));
                         continue;
                     };
-                    let Some(y) = self.ev_branch(&mut cx, env, b)? else {
-                        out.push((cx, None));
-                        continue;
-                    };
-                    let mark = (cx.checks.len(), cx.err_at.len());
-                    let r = self.held_diff(&mut cx, x, y);
-                    out.push(self.settle(cx, mark, r)?);
+                    for (mut cx, y) in self.held(cx, env, b)? {
+                        let Some(y) = y else {
+                            out.push((cx, None));
+                            continue;
+                        };
+                        let mark = (cx.checks.len(), cx.err_at.len());
+                        let r = self.held_diff(&mut cx, x.clone(), y);
+                        out.push(self.settle(cx, mark, r)?);
+                    }
                 }
                 Ok(out)
             }
             Ast::SetFilter(bound, pred) => {
+                // a large constant SUBSET filter whose predicate is pure still uses subset_filter
+                if matches!(bound.set, Ast::Prefix("SUBSET", _)) {
+                    let mut probe = br.clone();
+                    let (res, used_rt) = self.rt.probe(|| {
+                        let mark = (probe.checks.len(), probe.err_at.len());
+                        let v = self.subset_filter(&mut probe, env, bound, pred);
+                        (v, probe.checks.len() == mark.0 && probe.err_at.len() == mark.1)
+                    });
+                    if !used_rt && let (Ok(Some(_)), true) = res {
+                        let mut b = br;
+                        let v = self.subset_filter(&mut b, env, bound, pred)?.unwrap();
+                        return Ok(vec![(b, Some(Held::Lazy(v)))]);
+                    }
+                }
                 let mut out = Vec::new();
                 for (mut cx, x) in self.held(br, env, &bound.set)? {
                     let Some(x) = x else {
@@ -171,16 +776,31 @@ impl<'a> Gen<'a> {
                         continue;
                     };
                     let mark = (cx.checks.len(), cx.err_at.len());
-                    let r = self.held_filter(&mut cx, env, bound, pred, x);
+                    let r = self.held_filter(&mut cx, env, s, bound, pred, x);
                     out.push(self.settle(cx, mark, r)?);
                 }
                 Ok(out)
             }
+            Ast::Product(ps) => self.held_product(br, env, ps),
             Ast::If(c, a, b) => self.held_if(br, env, c, a, b),
+            Ast::Case(arms, other) => self.held_case(br, env, arms, other),
             Ast::Let(defs, body) => self.held(br, &self.bind_let(env, defs), body),
             Ast::Apply(n, args) => {
                 let Some((body, e2)) = self.called(env, n, args) else {
-                    return Err(format!("{n}: no operator body to enumerate a union through"));
+                    // preserve specific generation errors (such as Java overrides) before
+                    // falling back to the generic set-form refusal
+                    let (ev_res, _) = self.rt.probe(|| {
+                        let mut probe = br.clone();
+                        self.ev(&mut probe, env, s)
+                    });
+                    if let Err(m) = ev_res
+                        && !m.starts_with(EVAL_ERROR)
+                    {
+                        return Err(m);
+                    }
+                    return Err(format!(
+                        "{n}: cannot determine TLC's enumeration order and duplicate multiplicity through this operator call"
+                    ));
                 };
                 self.nested(n, || {
                     self.rt.enter(n);
@@ -189,22 +809,127 @@ impl<'a> Gen<'a> {
                     r
                 })
             }
-            // TLC evaluates a definition, LET or argument once and shares the value between
-            // its uses, so one that compares, counts or fingerprints it builds the union for
-            // the others (SetCupValue.convertAndCache)
-            Ast::Ident(n) => Err(format!(
-                "a union TLC may leave unbuilt, named by {n}, whose uses share it: TLC enumerates it left operand first with repeats until a use compares or counts it, and sorted, each member once, after"
-            )),
+            Ast::Prime(inner) => match inner.as_ref() {
+                Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => {
+                    self.held_assigned_var(br, v)
+                }
+                _ => {
+                    let mut b = br;
+                    let was = b.primed;
+                    b.primed = true;
+                    let mut out = self.held(b, env, inner)?;
+                    for (cx, _) in &mut out {
+                        cx.primed = was;
+                    }
+                    Ok(out)
+                }
+            },
+            Ast::Ident(n) => {
+                // a variable assigned earlier in this Init/Next/ENABLED walk carries its Held
+                if lookup(env, n).is_none() && self.is_var(n) && (br.init || br.primed) {
+                    return self.held_assigned_var(br, n);
+                }
+                if lookup(env, n).is_none() && self.is_var(n) {
+                    return Err(format!(
+                        "enumerating state variable {n} where TLC's normalization cannot be guaranteed (under VIEW or \\cdot)"
+                    ));
+                }
+                // TLC evaluates a definition, LET or argument once and shares the value between
+                // its uses, so one that compares, counts or fingerprints it builds the union for
+                // the others (SetCupValue.convertAndCache)
+                Err(format!(
+                    "a set TLC may hold unbuilt or lazy, named by {n}, whose uses share it: TLC enumerates an unbuilt union with repeats until a use compares or counts it, and sorted, each member once, after"
+                ))
+            }
             _ => Err(
-                "a union TLC may leave unbuilt, inside an expression whose enumeration warpspec does not follow"
+                "cannot prove TLC's enumeration order and duplicate multiplicity for this set expression"
                     .into(),
             ),
         }
     }
 
-    /// `held` of an operator's body `s`, with the branch's fresh variables narrowed to the
-    /// body's scope as `Gen::ev` narrows them, and restored in every branch it leaves
-    fn held_scoped(&self, mut br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Vec<Walked>> {
+    /// Reads a variable assigned earlier in this same `Init`, `Next`, or `ENABLED` walk,
+    /// consuming its tracked `Held` once (subsequent uses see `Opaque` since TLC shares the
+    /// value and may have converted/cached it)
+    fn held_assigned_var(&self, mut br: Cx, v: &str) -> R<Vec<Walked<'a>>> {
+        if !br.assigns.contains_key(v) {
+            return Err(format!("{v} read before it is assigned"));
+        }
+        match br.assigned_sets.get(v).cloned() {
+            Some(AssignedSet::Held(ah)) => {
+                br.used_prime |= !br.init;
+                // consume once so a second reference in the same walk does not ignore sharing
+                br.assigned_sets.insert(v.to_string(), AssignedSet::Opaque);
+                let h = Held::from_assigned(&ah);
+                Ok(vec![(br, Some(h))])
+            }
+            Some(AssignedSet::Built) => {
+                br.used_prime |= !br.init;
+                let val = br.assigns.get(v).cloned().unwrap();
+                Ok(vec![(br, Some(Held::Built(val)))])
+            }
+            Some(AssignedSet::LazyFlat) => {
+                br.used_prime |= !br.init;
+                let val = br.assigns.get(v).cloned().unwrap();
+                Ok(vec![(br, Some(Held::Lazy(val)))])
+            }
+            Some(AssignedSet::Normalized) => {
+                br.used_prime |= !br.init;
+                let val = br.assigns.get(v).cloned().unwrap();
+                Ok(vec![(br, Some(Held::Normalized(val)))])
+            }
+            Some(AssignedSet::Opaque) | None => {
+                // a non-set constant still raises TLC's evaluation error rather than refusing
+                if let Some(val) = br.assigns.get(v).cloned()
+                    && matches!(&val, V::C(c) if !matches!(c, CV::Set(_) | CV::Sym(_)))
+                {
+                    br.used_prime |= !br.init;
+                    return Ok(vec![(br, Some(Held::Built(val)))]);
+                }
+                Err(format!(
+                    "enumerating partially-assigned variable {v} whose unbuilt set form or sharing cannot be proven"
+                ))
+            }
+        }
+    }
+
+    /// `held` of `s_1 \X ... \X s_n`, evaluating each factor once left to right
+    fn held_product(&self, br: Cx, env: &Env<'a>, ps: &'a [Ast]) -> R<Vec<Walked<'a>>> {
+        let mut states: Vec<(Cx, Option<Vec<Held<'a>>>)> =
+            vec![(br, Some(Vec::with_capacity(ps.len())))];
+        for p in ps {
+            let mut next = Vec::new();
+            for (cx, parts) in states {
+                let Some(parts) = parts else {
+                    next.push((cx, None));
+                    continue;
+                };
+                for (cx2, h) in self.held(cx, env, p)? {
+                    let Some(h) = h else {
+                        next.push((cx2, None));
+                        continue;
+                    };
+                    if h.has_filter() {
+                        return Err(
+                            "a Cartesian product with a lazy filter factor is not supported: TLC checks emptiness and resets factor enumerators across iterations"
+                                .into(),
+                        );
+                    }
+                    let mut p2 = parts.clone();
+                    p2.push(h);
+                    next.push((cx2, Some(p2)));
+                }
+            }
+            states = next;
+        }
+        Ok(states
+            .into_iter()
+            .map(|(cx, parts)| (cx, parts.map(Held::Product)))
+            .collect())
+    }
+
+    /// `held` of an operator's body `s`, narrowing and restoring `fresh`
+    fn held_scoped(&self, mut br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Vec<Walked<'a>>> {
         if br.fresh.is_none() {
             return self.held(br, env, s);
         }
@@ -217,23 +942,29 @@ impl<'a> Gen<'a> {
         Ok(out)
     }
 
-    /// The set `s`, which holds no part whose enumeration its staged value cannot give,
-    /// evaluated as a whole
-    fn held_whole(&self, mut br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Walked> {
+    /// Evaluates a flat set `s` as a whole, tagging it with its proven TLC form
+    fn held_whole(&self, mut br: Cx, env: &Env<'a>, s: &'a Ast, shape: SetShape) -> R<Walked<'a>> {
         let Some(v) = self.ev_branch(&mut br, env, s)? else {
             return Ok((br, None));
         };
-        let held = match self.set_form(env, s) {
-            SetForm::Built => Held::Built(v),
-            SetForm::Lazy => Held::Lazy(v),
-            SetForm::Unknown => Held::Unknown(v),
+        let held = match shape {
+            SetShape::BuiltFlat | SetShape::NotSet => Held::Built(v),
+            SetShape::LazyFlat => Held::Lazy(v),
+            SetShape::Normalized => Held::Normalized(v),
+            _ => unreachable!("walk shapes do not enter held_whole"),
         };
         Ok((br, Some(held)))
     }
 
-    /// IF `c` THEN `a` ELSE `b` as a set: the condition evaluated once, then the arm it
-    /// takes, one branch for each where only the run decides it
-    fn held_if(&self, br: Cx, env: &Env<'a>, c: &'a Ast, a: &'a Ast, b: &'a Ast) -> R<Vec<Walked>> {
+    /// IF `c` THEN `a` ELSE `b` as a set: evaluates `c` once, then walks the arm(s) taken
+    fn held_if(
+        &self,
+        br: Cx,
+        env: &Env<'a>,
+        c: &'a Ast,
+        a: &'a Ast,
+        b: &'a Ast,
+    ) -> R<Vec<Walked<'a>>> {
         let mut b0 = br;
         let outer = std::mem::replace(&mut b0.used_prime, false);
         let (cv, seen) = self.ev_watching(&mut b0, env, c)?;
@@ -272,9 +1003,56 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The result `r` of combining sets in branch `cx`, which staged since `mark`; TLC's
-    /// error there ends the branch (`fail_branch`)
-    fn settle(&self, mut cx: Cx, mark: (usize, usize), r: R<Held>) -> R<Walked> {
+    /// CASE as a set: evaluates conditions in order and walks each live arm
+    fn held_case(
+        &self,
+        br: Cx,
+        env: &Env<'a>,
+        arms: &'a [(Ast, Ast)],
+        other: &'a Option<Box<Ast>>,
+    ) -> R<Vec<Walked<'a>>> {
+        let mut out = Vec::new();
+        let mut rest = Some(br);
+        for (c, x) in arms {
+            let Some(mut b0) = rest.take() else { break };
+            let outer = std::mem::replace(&mut b0.used_prime, false);
+            let Some(cv) = self.ev_branch(&mut b0, env, c)? else {
+                b0.used_prime |= outer;
+                out.push((b0, None));
+                return Ok(out);
+            };
+            let used = b0.used_prime;
+            if let Some(mut b) = self.guard(b0.clone(), cv.clone())?
+                && !b.dead
+            {
+                b.used_prime = used || outer;
+                out.extend(self.held(b, env, x)?);
+            }
+            let ncv = self.not(&mut b0, cv)?;
+            b0.used_prime = used;
+            rest = self.guard(b0, ncv)?.filter(|b| !b.dead).map(|mut b| {
+                b.used_prime = used || outer;
+                b
+            });
+        }
+        match (rest, other) {
+            (Some(b), Some(o)) => out.extend(self.held(b, env, o)?),
+            (Some(mut b), None) => {
+                let mark = (b.checks.len(), b.err_at.len());
+                self.fail_branch(
+                    &mut b,
+                    mark,
+                    crate::cv::eval_error("CASE had no true arm".into()),
+                )?;
+                out.push((b, None));
+            }
+            (None, _) => {}
+        }
+        Ok(out)
+    }
+
+    /// Settles `r` in branch `cx`: TLC's evaluation errors end the branch, generation errors fail
+    fn settle(&self, mut cx: Cx, mark: (usize, usize), r: R<Held<'a>>) -> R<Walked<'a>> {
         match r {
             Ok(h) => Ok((cx, Some(h))),
             Err(m) => {
@@ -284,27 +1062,62 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// The members of `h` in the order TLC's enumerator yields them
-    fn members_of(&self, cx: &mut Cx, h: Held) -> R<Vec<(CV, V)>> {
+    /// Materializes `h` into a staged `V` (used when storing an assigned set in `Cx::assigns`)
+    fn held_value(&self, cx: &mut Cx, h: &Held<'a>) -> R<V> {
         match h {
-            Held::Built(v) => Ok(Self::tlc_sorted(self.domain_of(cx, &v)?)),
-            Held::Lazy(v) => self.domain_of(cx, &v),
-            Held::Listed(ms) => Ok(ms),
-            Held::Unknown(_) => {
-                Err("listing a set whose class only the run decides, in TLC's order".into())
+            Held::Built(v) | Held::Lazy(v) | Held::Normalized(v) => Ok(v.clone()),
+            Held::Cup(a, b) => {
+                let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
+                self.set_op(cx, "\\cup", va, vb)
+            }
+            Held::Cap(a, b) => {
+                let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
+                self.set_op(cx, "\\cap", va, vb)
+            }
+            Held::Diff(a, b) => {
+                let (va, vb) = (self.held_value(cx, a)?, self.held_value(cx, b)?);
+                self.set_op(cx, "\\", va, vb)
+            }
+            Held::Product(ps) => {
+                let mut vs = Vec::with_capacity(ps.len());
+                for p in ps {
+                    vs.push(self.held_value(cx, p)?);
+                }
+                if vs.iter().all(is_const) {
+                    Ok(V::C(CV::Sym(Box::new(Sym::Product(
+                        vs.into_iter()
+                            .map(|v| if let V::C(c) = v { c } else { unreachable!() })
+                            .collect(),
+                    )))))
+                } else {
+                    Ok(V::X(Box::new(SetX::Product(vs))))
+                }
+            }
+            Held::Filter {
+                base,
+                env,
+                bound,
+                pred,
+            } => {
+                let bv = self.held_value(cx, base)?;
+                let ms = self.domain_of(cx, &bv)?;
+                let mut kept = Vec::new();
+                for (m, g) in ms {
+                    let env2 = self.bound_to(env, bound, &m)?;
+                    let Some(p) = self.member_ev(cx, &env2, &g, pred)? else {
+                        continue;
+                    };
+                    let g = self.and(cx, g, p)?;
+                    if !matches!(g, V::C(CV::Bool(false))) {
+                        kept.push((m, g));
+                    }
+                }
+                self.members_set(cx, kept)
             }
         }
     }
 
-    /// The staged value of `h`
-    fn value(&self, cx: &mut Cx, h: Held) -> R<V> {
-        match h {
-            Held::Built(v) | Held::Lazy(v) | Held::Unknown(v) => Ok(v),
-            Held::Listed(ms) => self.members_set(cx, ms),
-        }
-    }
-
-    /// The set of the members `ms`, each in it where its condition holds
+    /// The set of members `ms`, each in it where its condition holds
     fn members_set(&self, cx: &mut Cx, ms: Vec<(CV, V)>) -> R<V> {
         if ms.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(_)))) {
             return Ok(V::C(CV::set(
@@ -317,130 +1130,176 @@ impl<'a> Gen<'a> {
         self.dom_to_set(cx, ms)
     }
 
-    /// `x \cup y` as Tool.java OPCODE_cup holds it: built when both are built, else a
-    /// SetCupValue that meets a built operand's members first and keeps repeats
-    fn held_cup(&self, cx: &mut Cx, x: Held, y: Held) -> R<Held> {
-        use Held::{Built, Unknown};
-        Ok(match (x, y) {
-            (Built(a), Built(b)) => Built(self.set_op(cx, "\\cup", a, b)?),
-            // TLC meets each member once, whatever the class, but where it goes depends on it
-            (a @ (Built(_) | Unknown(_)), b @ (Built(_) | Unknown(_))) => {
-                if cx.witness {
-                    return Err(
-                        "a union of a set TLC may hold built or unbuilt, which only the run decides, in a search for a witness: TLC meets a built union's members sorted and an unbuilt one's left operand first"
-                            .into(),
-                    );
-                }
-                let (a, b) = (self.value(cx, a)?, self.value(cx, b)?);
-                Unknown(self.set_op(cx, "\\cup", a, b)?)
-            }
-            (Unknown(_), _) | (_, Unknown(_)) => {
-                return Err(
-                    "a union of a set TLC holds unbuilt and a set whose class only the run decides: TLC meets a built operand's members first and an unbuilt one's after, repeats kept"
-                        .into(),
-                );
-            }
-            (a @ Built(_), b) | (b, a @ Built(_)) => {
-                let mut ms = self.members_of(cx, a)?;
-                ms.extend(self.members_of(cx, b)?);
-                Held::Listed(ms)
-            }
-            (a, b) => {
-                let mut ms = self.members_of(cx, a)?;
-                ms.extend(self.members_of(cx, b)?);
-                Held::Listed(ms)
-            }
-        })
+    /// `x \cup y` as `Tool.java` `OPCODE_cup` holds it: built when both are built, else a
+    /// `SetCupValue` placing a built operand first (without enumerating either operand yet)
+    fn held_cup(&self, cx: &mut Cx, x: Held<'a>, y: Held<'a>) -> R<Held<'a>> {
+        use Held::{Built, Normalized};
+        match (x, y) {
+            (Built(a), Built(b)) => Ok(Built(self.set_op(cx, "\\cup", a, b)?)),
+            (Normalized(_), _) | (_, Normalized(_)) => Err(
+                "a union with a set whose TLC representation (built or lazy) is decided only at run time: TLC merges two built sets without repeats and puts a built operand before an unbuilt one, keeping repeats"
+                    .into(),
+            ),
+            (a @ Built(_), b) | (b, a @ Built(_)) => Ok(Held::Cup(Box::new(a), Box::new(b))),
+            (a, b) => Ok(Held::Cup(Box::new(a), Box::new(b))),
+        }
     }
 
-    /// `x \cap y` as Tool.java OPCODE_cap holds it: built when either is built, else a
-    /// SetCapValue that meets the members of `x` that are in `y`, repeats kept
-    fn held_cap(&self, cx: &mut Cx, x: Held, y: Held) -> R<Held> {
-        use Held::{Built, Listed, Unknown};
-        Ok(match (x, y) {
-            (Built(a), b) | (b, Built(a)) => {
-                let b = self.value(cx, b)?;
-                Built(self.set_op(cx, "\\cap", a, b)?)
-            }
-            (Listed(_), Unknown(_)) => {
-                return Err(
-                    "an intersection of a union TLC holds unbuilt and a set whose class only the run decides: TLC meets the union's repeats only where the other set is unbuilt"
-                        .into(),
-                );
-            }
-            (a @ Unknown(_), b) | (a, b @ Unknown(_)) => {
-                let (a, b) = (self.value(cx, a)?, self.value(cx, b)?);
-                Unknown(self.set_op(cx, "\\cap", a, b)?)
-            }
-            (a, b) => {
-                let b = self.value(cx, b)?;
-                let mut ms = Vec::new();
-                for (m, g) in self.members_of(cx, a)? {
-                    let hit = self.mem(cx, &V::C(m.clone()), &b)?;
-                    let g = self.and(cx, g, hit)?;
-                    if !matches!(g, V::C(CV::Bool(false))) {
-                        ms.push((m, g));
+    /// `x \cap y` as `Tool.java` `OPCODE_cap` holds it: built when either is built (testing
+    /// `other.member(elem)` on each element of the built set without enumerating `other`),
+    /// else a lazy `SetCapValue(x, y)`
+    fn held_cap(&self, cx: &mut Cx, x: Held<'a>, y: Held<'a>) -> R<Held<'a>> {
+        use Held::{Built, Lazy, Normalized};
+        match (x, y) {
+            (Built(a), Built(b) | Lazy(b) | Normalized(b))
+            | (Lazy(b) | Normalized(b), Built(a)) => Ok(Built(self.set_op(cx, "\\cap", a, b)?)),
+            (Built(a), other) | (other, Built(a)) => {
+                // TLC's Reducible.cap iterates only `a`'s members and calls `other.member(m)`
+                let dom = Self::tlc_sorted(self.domain_of(cx, &a)?);
+                let mut kept = Vec::new();
+                for (m, g) in dom {
+                    let hit = self.held_member(cx, &m, &g, &other)?;
+                    let ok = self.and(cx, g, hit)?;
+                    if !matches!(ok, V::C(CV::Bool(false))) {
+                        kept.push((m, ok));
                     }
                 }
-                Listed(ms)
+                Ok(Built(self.members_set(cx, kept)?))
             }
-        })
+            (Normalized(a), Normalized(b)) => Ok(Normalized(self.set_op(cx, "\\cap", a, b)?)),
+            (Normalized(_), _) | (_, Normalized(_)) => Err(
+                "an intersection of a set whose TLC representation is known only at run time and an unbuilt set: TLC preserves repeats only when neither operand is built"
+                    .into(),
+            ),
+            (a, b) => Ok(Held::Cap(Box::new(a), Box::new(b))),
+        }
     }
 
-    /// `x \ y` as Tool.java OPCODE_setdiff holds it: built when `x` is, else a SetDiffValue
-    /// that meets the members of `x` outside `y`, repeats kept
-    fn held_diff(&self, cx: &mut Cx, x: Held, y: V) -> R<Held> {
-        Ok(match x {
-            Held::Built(a) => Held::Built(self.set_op(cx, "\\", a, y)?),
-            Held::Lazy(a) => Held::Lazy(self.set_op(cx, "\\", a, y)?),
-            Held::Unknown(a) => Held::Unknown(self.set_op(cx, "\\", a, y)?),
-            Held::Listed(ms) => {
-                let mut out = Vec::new();
-                for (m, g) in ms {
-                    let hit = self.mem(cx, &V::C(m.clone()), &y)?;
+    /// `x \ y` as `Tool.java` `OPCODE_setdiff` holds it: built when `x` is built (testing
+    /// `!y.member(elem)` on each member of `x` without enumerating `y`), else a lazy
+    /// `SetDiffValue(x, y)`
+    fn held_diff(&self, cx: &mut Cx, x: Held<'a>, y: Held<'a>) -> R<Held<'a>> {
+        use Held::{Built, Lazy, Normalized};
+        match (x, y) {
+            (Built(a), Built(b) | Lazy(b) | Normalized(b)) => {
+                Ok(Built(self.set_op(cx, "\\", a, b)?))
+            }
+            (Built(a), other) => {
+                let dom = Self::tlc_sorted(self.domain_of(cx, &a)?);
+                let mut kept = Vec::new();
+                for (m, g) in dom {
+                    let hit = self.held_member(cx, &m, &g, &other)?;
                     let miss = self.not(cx, hit)?;
-                    let g = self.and(cx, g, miss)?;
-                    if !matches!(g, V::C(CV::Bool(false))) {
-                        out.push((m, g));
+                    let ok = self.and(cx, g, miss)?;
+                    if !matches!(ok, V::C(CV::Bool(false))) {
+                        kept.push((m, ok));
                     }
                 }
-                Held::Listed(out)
+                Ok(Built(self.members_set(cx, kept)?))
             }
-        })
+            (Lazy(a), Built(b) | Lazy(b) | Normalized(b)) => {
+                Ok(Lazy(self.set_op(cx, "\\", a, b)?))
+            }
+            (Normalized(a), Built(b) | Lazy(b) | Normalized(b)) => {
+                Ok(Normalized(self.set_op(cx, "\\", a, b)?))
+            }
+            (Normalized(_), _) => Err(
+                "a set difference whose left operand's TLC representation is known only at run time and whose right operand is a lazy filter or unbuilt set"
+                    .into(),
+            ),
+            (a, b) => Ok(Held::Diff(Box::new(a), Box::new(b))),
+        }
     }
 
-    /// `{bound \in x : pred}` as Tool.java OPCODE_sso holds it: built when `x` is, else a
-    /// SetPredValue that tests each member its set's enumerator meets, repeats kept
+    /// `{bound \in x : pred}` as `Tool.java` `OPCODE_sso` holds it: eagerly builds a
+    /// `SetEnumValue` when `x` is `Built`, and leaves a lazy `Held::Filter` (`SetPredValue`)
+    /// when `x` is non-`Built`
     fn held_filter(
         &self,
         cx: &mut Cx,
         env: &Env<'a>,
+        whole: &'a Ast,
         bound: &'a Bound,
         pred: &'a Ast,
-        x: Held,
-    ) -> R<Held> {
-        let built = matches!(x, Held::Built(_));
-        let unknown = matches!(x, Held::Unknown(_));
-        let ms = match x {
-            Held::Unknown(v) => self.domain_of(cx, &v)?,
-            x => self.members_of(cx, x)?,
-        };
-        let mut kept = Vec::new();
-        for (m, g) in ms {
-            let env2 = self.bound_to(env, bound, &m)?;
-            let Some(p) = self.member_ev(cx, &env2, &g, pred)? else {
-                continue;
-            };
-            let g = self.and(cx, g, p)?;
-            if !matches!(g, V::C(CV::Bool(false))) {
-                kept.push((m, g));
+        x: Held<'a>,
+    ) -> R<Held<'a>> {
+        match x {
+            Held::Built(v) => {
+                if matches!(v, V::Sparse(..) | V::H(..)) {
+                    return Ok(Held::Built(self.ev(cx, env, whole)?));
+                }
+                let ms = Self::tlc_sorted(self.domain_of(cx, &v)?);
+                let mut kept = Vec::new();
+                for (m, g) in ms {
+                    let env2 = self.bound_to(env, bound, &m)?;
+                    let Some(p) = self.member_ev(cx, &env2, &g, pred)? else {
+                        continue;
+                    };
+                    let g = self.and(cx, g, p)?;
+                    if !matches!(g, V::C(CV::Bool(false))) {
+                        kept.push((m, g));
+                    }
+                }
+                Ok(Held::Built(self.members_set(cx, kept)?))
             }
+            Held::Normalized(v) => {
+                // a fingerprinted set may be Reducible (eager filter) or non-Reducible (lazy
+                // filter) at run time; both agree only when the predicate has no errors or effects
+                let mark = (cx.checks.len(), cx.err_at.len());
+                let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
+                let out_v = if matches!(v, V::Sparse(..) | V::H(..)) {
+                    self.ev(cx, env, whole)?
+                } else {
+                    let ms = Self::tlc_sorted(self.domain_of(cx, &v)?);
+                    let mut kept = Vec::new();
+                    for (m, g) in ms {
+                        let env2 = self.bound_to(env, bound, &m)?;
+                        let Some(p) = self.member_ev(cx, &env2, &g, pred)? else {
+                            return Err(
+                                "filtering a set whose TLC representation is known only at run time with a predicate that may raise an evaluation error: eager and lazy filters disagree on when the error runs"
+                                    .into(),
+                            );
+                        };
+                        let g = self.and(cx, g, p)?;
+                        if !matches!(g, V::C(CV::Bool(false))) {
+                            kept.push((m, g));
+                        }
+                    }
+                    self.members_set(cx, kept)?
+                };
+                if cx.checks.len() != mark.0
+                    || cx.err_at.len() != mark.1
+                    || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before
+                {
+                    return Err(
+                        "filtering a set whose TLC representation is known only at run time with a predicate that raises checks or touches TLC runtime operators"
+                            .into(),
+                    );
+                }
+                Ok(Held::Normalized(out_v))
+            }
+            Held::Lazy(V::Sparse(..) | V::H(..)) => {
+                let mark = (cx.checks.len(), cx.err_at.len());
+                let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
+                let out_v = self.ev(cx, env, whole)?;
+                if cx.checks.len() != mark.0
+                    || cx.err_at.len() != mark.1
+                    || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before
+                {
+                    return Err(
+                        "filtering an interned or sparse lazy set with a predicate that raises checks or touches TLC runtime operators"
+                            .into(),
+                    );
+                }
+                Ok(Held::Lazy(out_v))
+            }
+            base => Ok(Held::Filter {
+                base: Box::new(base),
+                env: env.clone(),
+                bound,
+                pred,
+            }),
         }
-        Ok(match (built, unknown) {
-            (true, _) => Held::Built(self.members_set(cx, kept)?),
-            (_, true) => Held::Unknown(self.members_set(cx, kept)?),
-            _ => Held::Listed(kept),
-        })
     }
 
     /// `env` with the names of `bound` bound to the member `m`, taken apart for a tuple
@@ -463,110 +1322,537 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether TLC's enumeration of the set `s` may differ from its staged value's members in
-    /// value order, each once: `s` holds a union TLC may leave unbuilt where its enumerator
-    /// reaches it, through definitions, calls, LETs, IFs, filters, differences and
-    /// intersections. Such a set is walked by its parts (`held`)
-    fn shapes(&self, env: &Env<'a>, s: &'a Ast, depth: u32) -> bool {
-        // a set TLC builds meets its members sorted, each once, whatever its parts
-        if depth > MAX_FORM_DEPTH || self.set_form_at(env, s, depth) == SetForm::Built {
+    /// Static TLC set-form classification, memoized across operator calls and pruning
+    /// unreachable arms of constant conditions
+    fn set_shape(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> SetShape {
+        let mut ctx = FormCtx {
+            br,
+            memo: HashMap::new(),
+            active: Vec::new(),
+            assume_built_rec: None,
+            tainted: false,
+        };
+        self.shape_at(&mut ctx, env, &None, s, 0)
+    }
+
+    /// Evaluates a syntactically constant boolean condition without side effects
+    fn const_bool(&self, env: &Env<'a>, fenv: &FormEnv, c: &'a Ast) -> Option<bool> {
+        match c {
+            Ast::Bool(b) => Some(*b),
+            Ast::Not(x) => self.const_bool(env, fenv, x).map(|b| !b),
+            Ast::Ident(n) => match flookup(fenv, n) {
+                Some(ArgVal::Bool(b)) => Some(b),
+                Some(_) => None,
+                None => match lookup(env, n) {
+                    Some(Bind::Val(V::C(CV::Bool(b)))) => Some(*b),
+                    Some(Bind::Lazy(a, e2)) => self.const_bool(e2, &None, a),
+                    _ => None,
+                },
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether `e` is derived purely from fingerprinted state variables or cfg constants
+    fn is_fingerprinted(&self, br: &Cx, env: &Env<'a>, e: &'a Ast, depth: u32) -> bool {
+        if depth > MAX_FORM_DEPTH {
             return false;
         }
         let d = depth + 1;
-        match s {
-            Ast::Bin("\\cup", ..) => true,
-            Ast::Bin("\\cap", a, b) => self.shapes(env, a, d) || self.shapes(env, b, d),
-            Ast::Bin("\\", a, _) => self.shapes(env, a, d),
-            Ast::SetFilter(bound, _) => self.shapes(env, &bound.set, d),
-            Ast::If(_, a, b) => self.shapes(env, a, d) || self.shapes(env, b, d),
-            Ast::Case(arms, other) => {
-                arms.iter().any(|(_, x)| self.shapes(env, x, d))
-                    || other.as_ref().is_some_and(|o| self.shapes(env, o, d))
-            }
-            Ast::Let(defs, body) => self.shapes(&self.bind_let(env, defs), body, d),
+        match e {
             Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.shapes(&e2.clone(), a, d),
+                Some(Bind::Lazy(a, e2)) => self.is_fingerprinted(br, e2, a, d),
                 Some(_) => false,
-                None if self.is_var(n) => false,
+                None if self.is_var(n) => {
+                    if br.init || br.primed {
+                        matches!(
+                            br.assigned_sets.get(n),
+                            Some(AssignedSet::Built | AssignedSet::Normalized)
+                        )
+                    } else {
+                        !br.cdot_second && !self.has_view
+                    }
+                }
+                None if self.consts.contains_key(n) => true,
                 None => self
                     .spec_def(n)
-                    .is_some_and(|def| self.shapes(&None, &def.body, d)),
+                    .is_some_and(|def| self.is_fingerprinted(br, &None, &def.body, d)),
             },
-            Ast::Apply(n, args) => match self.called(env, n, args) {
-                Some((body, e2)) => self.shapes(&e2, body, d),
-                None => false,
+            Ast::App(f, _) | Ast::Field(f, _) => self.is_fingerprinted(br, env, f, d),
+            Ast::Let(defs, body) => self.is_fingerprinted(br, &self.bind_let(env, defs), body, d),
+            Ast::If(c, a, b) => match c.as_ref() {
+                Ast::Bool(true) => self.is_fingerprinted(br, env, a, d),
+                Ast::Bool(false) => self.is_fingerprinted(br, env, b, d),
+                _ => self.is_fingerprinted(br, env, a, d) && self.is_fingerprinted(br, env, b, d),
             },
             _ => false,
         }
     }
 
+    /// What `AssignedSet` each member of `rhs` has when `v \in rhs` assigns `v`
+    fn elem_assigned_set(&self, br: &Cx, env: &Env<'a>, rhs: &'a Ast, depth: u32) -> AssignedSet {
+        if depth > MAX_FORM_DEPTH {
+            return AssignedSet::Opaque;
+        }
+        let d = depth + 1;
+        match rhs {
+            // every member of SUBSET T in TLC is a SetEnumValue
+            Ast::Prefix("SUBSET", _) => AssignedSet::Built,
+            Ast::SetEnum(xs) => {
+                if xs.is_empty() {
+                    return AssignedSet::Built;
+                }
+                let first = self.set_shape(br, env, &xs[0]);
+                if xs.iter().all(|x| self.set_shape(br, env, x) == first) {
+                    match first {
+                        SetShape::BuiltFlat => AssignedSet::Built,
+                        SetShape::LazyFlat => AssignedSet::LazyFlat,
+                        SetShape::Normalized => AssignedSet::Normalized,
+                        _ => AssignedSet::Opaque,
+                    }
+                } else {
+                    AssignedSet::Opaque
+                }
+            }
+            Ast::If(c, a, b) => match c.as_ref() {
+                Ast::Bool(true) => self.elem_assigned_set(br, env, a, d),
+                Ast::Bool(false) => self.elem_assigned_set(br, env, b, d),
+                _ => {
+                    let fa = self.elem_assigned_set(br, env, a, d);
+                    let fb = self.elem_assigned_set(br, env, b, d);
+                    match (fa, fb) {
+                        (AssignedSet::Built, AssignedSet::Built) => AssignedSet::Built,
+                        (AssignedSet::LazyFlat, AssignedSet::LazyFlat) => AssignedSet::LazyFlat,
+                        (AssignedSet::Normalized, AssignedSet::Normalized) => {
+                            AssignedSet::Normalized
+                        }
+                        _ => AssignedSet::Opaque,
+                    }
+                }
+            },
+            Ast::Let(defs, body) => self.elem_assigned_set(br, &self.bind_let(env, defs), body, d),
+            _ if self.is_fingerprinted(br, env, rhs, 0) => AssignedSet::Normalized,
+            _ => AssignedSet::Opaque,
+        }
+    }
+
+    fn join_arms(arms: &[SetShape]) -> SetShape {
+        use SetShape::*;
+        let Some(&first) = arms.first() else {
+            return Opaque;
+        };
+        if arms.iter().all(|&s| s == first) {
+            return first;
+        }
+        if arms.iter().all(|s| s.is_built()) {
+            return BuiltWalk;
+        }
+        if arms.iter().all(|s| s.is_lazy()) {
+            return LazyWalk;
+        }
+        if arms
+            .iter()
+            .any(|s| matches!(s, Opaque | OpaqueBranch | NotSet))
+        {
+            return OpaqueBranch;
+        }
+        BranchWalk
+    }
+
+    fn shape_at(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        s: &'a Ast,
+        depth: u32,
+    ) -> SetShape {
+        use SetShape::*;
+        if depth > MAX_FORM_DEPTH {
+            ctx.tainted = true;
+            return Opaque;
+        }
+        let d = depth + 1;
+        match s {
+            Ast::Num(_)
+            | Ast::Str(_)
+            | Ast::Bool(_)
+            | Ast::Tuple(_)
+            | Ast::Record(_)
+            | Ast::FuncCons(..)
+            | Ast::Lambda(..) => NotSet,
+            Ast::SetEnum(_) | Ast::Bin("..", ..) | Ast::SetMap(..) => BuiltFlat,
+            Ast::SetFilter(b, _) => match self.shape_at(ctx, env, fenv, &b.set, d) {
+                BuiltFlat => BuiltFlat,
+                BuiltWalk => BuiltWalk,
+                LazyFlat | LazyWalk => LazyWalk,
+                BranchWalk => BranchWalk,
+                Normalized => LazyWalk,
+                NotSet => NotSet,
+                Opaque | OpaqueBranch => Opaque,
+            },
+            Ast::Product(ps) => {
+                let mut any_walk = false;
+                for p in ps {
+                    match self.shape_at(ctx, env, fenv, p, d) {
+                        BuiltFlat | LazyFlat | Normalized => {}
+                        BuiltWalk | LazyWalk | BranchWalk => any_walk = true,
+                        NotSet | Opaque | OpaqueBranch => return Opaque,
+                    }
+                }
+                if any_walk { LazyWalk } else { LazyFlat }
+            }
+            Ast::FuncSet(dom, cod) => {
+                let sd = self.shape_at(ctx, env, fenv, dom, d);
+                let sc = self.shape_at(ctx, env, fenv, cod, d);
+                if sd.is_clean_flat() && sc.is_clean_flat() {
+                    LazyFlat
+                } else {
+                    Opaque
+                }
+            }
+            Ast::RecordSet(fs) => {
+                if fs
+                    .iter()
+                    .all(|(_, x)| self.shape_at(ctx, env, fenv, x, d).is_clean_flat())
+                {
+                    LazyFlat
+                } else {
+                    Opaque
+                }
+            }
+            Ast::Prefix("SUBSET", inner) => {
+                if self.shape_at(ctx, env, fenv, inner, d).is_clean_flat() {
+                    LazyFlat
+                } else {
+                    Opaque
+                }
+            }
+            Ast::Prefix("DOMAIN", f) => match f.as_ref() {
+                Ast::Record(_) | Ast::Tuple(_) => BuiltFlat,
+                Ast::FuncCons(bs, _)
+                    if bs
+                        .iter()
+                        .all(|b| self.shape_at(ctx, env, fenv, &b.set, d) == BuiltFlat) =>
+                {
+                    BuiltFlat
+                }
+                _ if self.is_fingerprinted(ctx.br, env, f, 0) => Normalized,
+                _ => Opaque,
+            },
+            Ast::Bin("\\cup", a, b) => {
+                let sa = self.shape_at(ctx, env, fenv, a, d);
+                let sb = self.shape_at(ctx, env, fenv, b, d);
+                match (sa, sb) {
+                    (BuiltFlat, BuiltFlat) => BuiltFlat,
+                    (BuiltFlat | BuiltWalk, BuiltFlat | BuiltWalk) => BuiltWalk,
+                    (BuiltFlat | BuiltWalk | LazyFlat | LazyWalk, LazyFlat | LazyWalk)
+                    | (LazyFlat | LazyWalk, BuiltFlat | BuiltWalk) => LazyWalk,
+                    (BranchWalk, x) | (x, BranchWalk)
+                        if !matches!(x, Opaque | OpaqueBranch | Normalized | NotSet) =>
+                    {
+                        BranchWalk
+                    }
+                    _ => Opaque,
+                }
+            }
+            Ast::Bin("\\cap", a, b) => {
+                let sa = self.shape_at(ctx, env, fenv, a, d);
+                let sb = self.shape_at(ctx, env, fenv, b, d);
+                match (sa, sb) {
+                    (BuiltFlat, BuiltFlat | LazyFlat | Normalized)
+                    | (LazyFlat | Normalized, BuiltFlat) => BuiltFlat,
+                    (BuiltFlat | BuiltWalk, BuiltWalk | LazyWalk | BranchWalk)
+                    | (BuiltWalk | LazyWalk | BranchWalk, BuiltFlat | BuiltWalk)
+                    | (BuiltWalk, LazyFlat | Normalized)
+                    | (LazyFlat | Normalized, BuiltWalk) => BuiltWalk,
+                    (LazyFlat, LazyFlat) => LazyFlat,
+                    (LazyFlat | LazyWalk, LazyWalk) | (LazyWalk, LazyFlat) => LazyWalk,
+                    (Normalized, Normalized) => Normalized,
+                    (BranchWalk, x) | (x, BranchWalk)
+                        if !matches!(x, Opaque | OpaqueBranch | NotSet) =>
+                    {
+                        BranchWalk
+                    }
+                    _ => Opaque,
+                }
+            }
+            Ast::Bin("\\", a, b) => {
+                let sa = self.shape_at(ctx, env, fenv, a, d);
+                let sb = self.shape_at(ctx, env, fenv, b, d);
+                match sb {
+                    Opaque | OpaqueBranch | NotSet => Opaque,
+                    BuiltFlat | LazyFlat | Normalized => sa,
+                    BuiltWalk | LazyWalk | BranchWalk => match sa {
+                        BuiltFlat | BuiltWalk => BuiltWalk,
+                        LazyFlat | LazyWalk => LazyWalk,
+                        BranchWalk => BranchWalk,
+                        _ => Opaque,
+                    },
+                }
+            }
+            Ast::If(c, a, b) => match self.const_bool(env, fenv, c) {
+                Some(true) => self.shape_at(ctx, env, fenv, a, d),
+                Some(false) => self.shape_at(ctx, env, fenv, b, d),
+                None => {
+                    let sa = self.shape_at(ctx, env, fenv, a, d);
+                    let sb = self.shape_at(ctx, env, fenv, b, d);
+                    Self::join_arms(&[sa, sb])
+                }
+            },
+            Ast::Case(arms, other) => {
+                let mut shapes = Vec::new();
+                let mut definite = false;
+                for (c, x) in arms {
+                    match self.const_bool(env, fenv, c) {
+                        Some(false) => continue,
+                        Some(true) => {
+                            shapes.push(self.shape_at(ctx, env, fenv, x, d));
+                            definite = true;
+                            break;
+                        }
+                        None => shapes.push(self.shape_at(ctx, env, fenv, x, d)),
+                    }
+                }
+                if !definite && let Some(o) = other {
+                    shapes.push(self.shape_at(ctx, env, fenv, o, d));
+                }
+                Self::join_arms(&shapes)
+            }
+            Ast::Let(defs, body) => {
+                let env2 = self.bind_let(env, defs);
+                self.shape_at(ctx, &env2, fenv, body, d)
+            }
+            Ast::Prime(inner) => match inner.as_ref() {
+                Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => {
+                    self.assigned_var_shape(ctx.br, v)
+                }
+                _ => Opaque,
+            },
+            Ast::Ident(n) => {
+                if let Some(av) = flookup(fenv, n) {
+                    return match av {
+                        ArgVal::Bool(_) => NotSet,
+                        ArgVal::Shape(sh) => sh,
+                    };
+                }
+                match lookup(env, n) {
+                    Some(Bind::Lazy(a, e2)) => self.shape_at(ctx, e2, &None, a, d),
+                    Some(Bind::Val(v)) => {
+                        if matches!(v, V::C(c) if !matches!(c, CV::Set(_) | CV::Sym(_))) {
+                            NotSet
+                        } else {
+                            Opaque
+                        }
+                    }
+                    Some(_) => Opaque,
+                    None if self.is_var(n) => {
+                        if ctx.br.init || ctx.br.primed {
+                            self.assigned_var_shape(ctx.br, n)
+                        } else if !ctx.br.cdot_second && !self.has_view {
+                            Normalized
+                        } else {
+                            Opaque
+                        }
+                    }
+                    None if n == "BOOLEAN" => BuiltFlat,
+                    None if matches!(n.as_str(), "Nat" | "Int" | "Real" | "STRING") => LazyFlat,
+                    None if matches!(self.consts.get(n), Some(CV::Set(_))) => BuiltFlat,
+                    None if self.consts.contains_key(n) => NotSet,
+                    None => match self.spec_def(n) {
+                        Some(def) => {
+                            let key = MemoKey {
+                                body: &def.body as *const Ast as usize,
+                                scope: 0,
+                                args: Vec::new(),
+                            };
+                            self.shape_memo(ctx, key, &None, &None, &def.body, d)
+                        }
+                        None => Opaque,
+                    },
+                }
+            }
+            Ast::Apply(n, args) => self.shape_apply(ctx, env, fenv, n, args, d),
+            Ast::App(f, _) => {
+                if self.is_fingerprinted(ctx.br, env, f, 0) {
+                    return Normalized;
+                }
+                if let Ast::FuncCons(_, body) = f.as_ref()
+                    && self.shape_at(ctx, env, fenv, body, d) == BuiltFlat
+                {
+                    return BuiltFlat;
+                }
+                if let Ast::Tuple(xs) = f.as_ref()
+                    && xs
+                        .iter()
+                        .all(|x| self.shape_at(ctx, env, fenv, x, d) == BuiltFlat)
+                {
+                    return BuiltFlat;
+                }
+                Opaque
+            }
+            Ast::Field(r, field) => {
+                if self.is_fingerprinted(ctx.br, env, r, 0) {
+                    return Normalized;
+                }
+                if let Ast::Record(fs) = r.as_ref()
+                    && let Some((_, x)) = fs.iter().find(|(k, _)| k == field)
+                    && self.shape_at(ctx, env, fenv, x, d) == BuiltFlat
+                {
+                    return BuiltFlat;
+                }
+                Opaque
+            }
+            Ast::Choose(bound, _) => match &bound.set {
+                Ast::Prefix("SUBSET", _) => BuiltFlat,
+                Ast::SetEnum(xs)
+                    if !xs.is_empty()
+                        && xs
+                            .iter()
+                            .all(|x| self.shape_at(ctx, env, fenv, x, d) == BuiltFlat) =>
+                {
+                    BuiltFlat
+                }
+                _ if self.is_fingerprinted(ctx.br, env, &bound.set, 0) => Normalized,
+                _ => Opaque,
+            },
+            _ => Opaque,
+        }
+    }
+
+    /// Shape of a variable assigned earlier in this same `Init` / `Next` / `ENABLED` walk
+    fn assigned_var_shape(&self, br: &Cx, v: &str) -> SetShape {
+        match br.assigned_sets.get(v) {
+            Some(AssignedSet::Built) => SetShape::BuiltFlat,
+            Some(AssignedSet::LazyFlat) => SetShape::LazyFlat,
+            Some(AssignedSet::Normalized) => SetShape::Normalized,
+            Some(AssignedSet::Held(_)) => SetShape::LazyWalk,
+            Some(AssignedSet::Opaque) | None => {
+                if matches!(br.assigns.get(v), Some(V::C(c)) if !matches!(c, CV::Set(_) | CV::Sym(_)))
+                {
+                    SetShape::NotSet
+                } else {
+                    SetShape::Opaque
+                }
+            }
+        }
+    }
+
+    /// Shape of `n(args)`, memoizing non-recursive user operators by `(body, scope, arg_vals)`
+    /// and checking recursive operators inductively for `BuiltFlat`
+    fn shape_apply(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        n: &'a str,
+        args: &'a [Ast],
+        depth: u32,
+    ) -> SetShape {
+        use SetShape::*;
+        let Some(Bind::Op(ps, ar, body, def_env)) = self.op_named(env, n) else {
+            return if n.strip_prefix(crate::stage::STANDARD).unwrap_or(n) == "Seq" {
+                LazyFlat
+            } else {
+                Opaque
+            };
+        };
+        if ps.len() != args.len() {
+            return Opaque;
+        }
+        let body_ptr = body as *const Ast as usize;
+        if ctx.assume_built_rec == Some(body_ptr) {
+            return BuiltFlat;
+        }
+        if self.is_recursive_name(env, n) {
+            // inductively check if every return path builds a BuiltFlat set assuming recursive
+            // calls return BuiltFlat (e.g. `R(n) == IF n = 0 THEN {} ELSE R(n-1) \cup {n}`)
+            let mut sub = FormCtx {
+                br: ctx.br,
+                memo: HashMap::new(),
+                active: Vec::new(),
+                assume_built_rec: Some(body_ptr),
+                tainted: false,
+            };
+            let mut sub_fenv = None;
+            for (p, a) in ps.iter().zip(args) {
+                let av = if let Some(b) = self.const_bool(env, fenv, a) {
+                    ArgVal::Bool(b)
+                } else {
+                    ArgVal::Shape(self.shape_at(ctx, env, fenv, a, depth))
+                };
+                sub_fenv = fbind(&sub_fenv, p, av);
+            }
+            return if self.shape_at(&mut sub, &def_env, &sub_fenv, body, depth) == BuiltFlat
+                && !sub.tainted
+            {
+                BuiltFlat
+            } else {
+                Opaque
+            };
+        }
+        // higher-order operator arguments cannot be keyed by ArgVal alone
+        let has_op_param = ar.is_some_and(|xs| xs.iter().any(|&k| k > 0));
+        if has_op_param {
+            return match self.called(env, n, args) {
+                Some((b, e2)) => self.shape_at(ctx, &e2, &None, b, depth),
+                None => Opaque,
+            };
+        }
+        let mut arg_vals = Vec::with_capacity(args.len());
+        let mut fenv2 = None;
+        for (p, a) in ps.iter().zip(args) {
+            let av = if let Some(b) = self.const_bool(env, fenv, a) {
+                ArgVal::Bool(b)
+            } else {
+                ArgVal::Shape(self.shape_at(ctx, env, fenv, a, depth))
+            };
+            arg_vals.push(av);
+            fenv2 = fbind(&fenv2, p, av);
+        }
+        let key = MemoKey {
+            body: body_ptr,
+            scope: op_scope_id(body, &def_env),
+            args: arg_vals,
+        };
+        self.shape_memo(ctx, key, &def_env, &fenv2, body, depth)
+    }
+
+    /// Evaluates `body` under `key` with cycle detection and memoization
+    fn shape_memo(
+        &self,
+        ctx: &mut FormCtx<'_>,
+        key: MemoKey,
+        env: &Env<'a>,
+        fenv: &FormEnv,
+        body: &'a Ast,
+        depth: u32,
+    ) -> SetShape {
+        if ctx.active.contains(&key) {
+            ctx.tainted = true;
+            return SetShape::Opaque;
+        }
+        if let Some(&cached) = ctx.memo.get(&key) {
+            return cached;
+        }
+        let outer_tainted = ctx.tainted;
+        ctx.tainted = false;
+        ctx.active.push(key.clone());
+        let res = self.shape_at(ctx, env, fenv, body, depth);
+        ctx.active.pop();
+        if !ctx.tainted {
+            ctx.memo.insert(key, res);
+        }
+        ctx.tainted |= outer_tainted;
+        res
+    }
+
     /// The body of the user operator call `n(args)` and the scope it sees, where it is no
-    /// recursive operator, whose calls take their arguments as values
+    /// recursive operator
     fn called(&self, env: &Env<'a>, n: &str, args: &'a [Ast]) -> Option<(&'a Ast, Env<'a>)> {
         if self.is_recursive_name(env, n) {
             return None;
         }
         self.user_call(env, n, args).ok().flatten()
-    }
-
-    /// How TLC holds the set `s` when it enumerates it (Tool.java eval): a set written out
-    /// or mapped, a range, a filter of one of those, and the union, intersection or
-    /// difference OPCODE_cup, OPCODE_cap and OPCODE_setdiff reduce from them are built
-    /// (SetEnumValue or IntervalValue, which enumerate sorted). A union with an operand that
-    /// is no such set stays a SetCupValue, and a set of tuples, functions, records or subsets
-    /// stays lazy. A call, LET or IF holds what its body or arm does, and a variable's or
-    /// bound name's set is known only at run time
-    pub(super) fn set_form(&self, env: &Env<'a>, s: &'a Ast) -> SetForm {
-        self.set_form_at(env, s, 0)
-    }
-
-    fn set_form_at(&self, env: &Env<'a>, s: &'a Ast, depth: u32) -> SetForm {
-        use SetForm::{Built, Lazy, Unknown};
-        if depth > MAX_FORM_DEPTH {
-            return Unknown;
-        }
-        let d = depth + 1;
-        match s {
-            Ast::SetEnum(_) | Ast::SetMap(..) | Ast::Bin("..", ..) => Built,
-            Ast::SetFilter(b, _) => self.set_form_at(env, &b.set, d),
-            Ast::Product(_) | Ast::FuncSet(..) | Ast::RecordSet(_) | Ast::Prefix("SUBSET", _) => {
-                Lazy
-            }
-            Ast::Bin("\\cup", a, b) => {
-                match (self.set_form_at(env, a, d), self.set_form_at(env, b, d)) {
-                    (Built, Built) => Built,
-                    (Lazy, _) | (_, Lazy) => Lazy,
-                    _ => Unknown,
-                }
-            }
-            Ast::Bin("\\cap", a, b) => {
-                match (self.set_form_at(env, a, d), self.set_form_at(env, b, d)) {
-                    (Built, _) | (_, Built) => Built,
-                    (Lazy, Lazy) => Lazy,
-                    _ => Unknown,
-                }
-            }
-            Ast::Bin("\\", a, _) => self.set_form_at(env, a, d),
-            Ast::If(_, a, b) => match (self.set_form_at(env, a, d), self.set_form_at(env, b, d)) {
-                (x, y) if x == y => x,
-                _ => Unknown,
-            },
-            Ast::Let(defs, body) => self.set_form_at(&self.bind_let(env, defs), body, d),
-            Ast::Apply(n, args) => match self.called(env, n, args) {
-                Some((body, e2)) => self.set_form_at(&e2, body, d),
-                None => Unknown,
-            },
-            Ast::Ident(n) => match lookup(env, n) {
-                Some(Bind::Lazy(a, e2)) => self.set_form_at(&e2.clone(), a, d),
-                Some(_) => Unknown,
-                None if self.is_var(n) => Unknown,
-                // a cfg set is a SetEnumValue
-                None if matches!(self.consts.get(n), Some(CV::Set(_))) => Built,
-                None => self
-                    .spec_def(n)
-                    .map_or(Unknown, |def| self.set_form_at(&None, &def.body, d)),
-            },
-            _ => Unknown,
-        }
     }
 }

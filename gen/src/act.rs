@@ -10,14 +10,35 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level, SetX, V, bind,
-    bound_before_enabled, is_fresh, lookup,
+    AssignedSet, Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level,
+    MAX_CALL_DEPTH, SetX, V, bind, bound_before_enabled, is_fresh, lookup,
 };
 use std::collections::BTreeSet;
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 
 mod listing;
+
+/// Continuation of an action walk (matching TLC's `ActionItemList`), so a lazy filter
+/// enumerates one member, runs the remaining conjuncts (and their register effects), and
+/// only then pulls the next member
+pub(super) enum Cont<'a> {
+    Done,
+    Conj(&'a Ast, Env<'a>, Rc<Cont<'a>>),
+    RestoreFresh(Fresh, Rc<Cont<'a>>),
+    RestoreDepth(u32, Rc<Cont<'a>>),
+}
+
+/// Whether `cont` still has conjuncts to run after the current step
+fn has_conj(mut cont: &Cont<'_>) -> bool {
+    loop {
+        match cont {
+            Cont::Done => return false,
+            Cont::Conj(..) => return true,
+            Cont::RestoreFresh(_, next) | Cont::RestoreDepth(_, next) => cont = next,
+        }
+    }
+}
 
 /// Above this many members, an action-level `\E` over a constant set in a model that holds
 /// interned values walks the set in one family slot rather than a slot per member
@@ -423,19 +444,55 @@ impl<'a> Gen<'a> {
         let e2 = bind(env, name, Bind::Val(value));
         Ok(Some((b0, e2)))
     }
-    /// `enumerate` for `e`, code a call or an argument enters, with the branch's fresh
+    /// Runs `cont` on branch `br` unless `br` already failed or is dead
+    pub(super) fn run_cont(&self, mut br: Cx, cont: &Rc<Cont<'a>>) -> R<Vec<Cx>> {
+        if br.failed.is_some() || br.dead {
+            return Ok(vec![br]);
+        }
+        match cont.as_ref() {
+            Cont::Done => Ok(vec![br]),
+            Cont::RestoreFresh(was, next) => {
+                br.fresh = was.clone();
+                self.run_cont(br, next)
+            }
+            Cont::RestoreDepth(was, next) => {
+                let cur = self.depth.replace(*was);
+                let r = self.run_cont(br, next);
+                self.depth.set(cur);
+                r
+            }
+            Cont::Conj(e, env, next) => self.enumerate_cont(e, env, br, next),
+        }
+    }
+
+    /// Runs `cont` on every branch in `brs` in order
+    pub(super) fn run_cont_all(&self, brs: Vec<Cx>, cont: &Rc<Cont<'a>>) -> R<Vec<Cx>> {
+        if matches!(cont.as_ref(), Cont::Done) {
+            return Ok(brs);
+        }
+        let mut out = Vec::new();
+        for b in brs {
+            out.extend(self.run_cont(b, cont)?);
+        }
+        Ok(out)
+    }
+
+    /// `enumerate_cont` for `e`, code a call or an argument enters, with the branch's fresh
     /// variables narrowed to those that still enclose it (`Gen::narrowed`)
-    fn enumerate_in(&self, e: &'a Ast, env: &Env<'a>, mut br: Cx) -> R<Vec<Cx>> {
+    fn enumerate_in_cont(
+        &self,
+        e: &'a Ast,
+        env: &Env<'a>,
+        mut br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
         if br.fresh.is_none() {
-            return self.enumerate(e, env, br);
+            return self.enumerate_cont(e, env, br, cont);
         }
         let was = br.fresh.clone();
         br.fresh = self.narrowed(&was, e);
-        let mut out = self.enumerate(e, env, br)?;
-        for b in &mut out {
-            b.fresh = was.clone();
-        }
-        Ok(out)
+        let next = Rc::new(Cont::RestoreFresh(was, cont.clone()));
+        self.enumerate_cont(e, env, br, &next)
     }
 
     /// `v' \in s` where `s` is a sparse set, whose members are known only at run time: one
@@ -463,73 +520,95 @@ impl<'a> Gen<'a> {
     }
 
     pub fn enumerate(&self, e: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+        self.enumerate_cont(e, env, br, &Rc::new(Cont::Done))
+    }
+
+    fn enumerate_cont(&self, e: &'a Ast, env: &Env<'a>, br: Cx, cont: &Rc<Cont<'a>>) -> R<Vec<Cx>> {
         // once Init has assigned every variable, TLC's getInitStates evaluates the rest
         // with eval (short-circuiting boolean guards, without branching or repeating states)
         if br.init && self.all_assigned(&br) {
-            return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
+            let Some(b) = self.guard_expr(br, env, e)? else {
+                return Ok(Vec::new());
+            };
+            return self.run_cont(b, cont);
         }
         // every arm with locals of its own is a method, so a recursive action's frames stay
         // small even unoptimized, where each local keeps its own stack slot
         if let Some(folded) = self.enumerate_folded(e, env, &br)? {
-            return Ok(folded);
+            return self.run_cont_all(folded, cont);
         }
         if matches!(e, Ast::Quant(..))
             && self.interned()
-            && let Some(brs) = self.enumerate_h_quant(e, env, &br)?
+            && let Some(brs) = self.enumerate_h_quant(e, env, &br, cont)?
         {
-            return Ok(brs);
+            return self.run_cont_all(brs, cont);
         }
         match e {
-            Ast::And(xs) => self.enumerate_and(xs, env, br),
-            Ast::Bin(op, a, b) if *op == CDOT && self.cdot => self.enumerate_cdot(a, b, env, br),
+            Ast::And(xs) => self.enumerate_and(xs, env, br, cont),
+            Ast::Bin(op, a, b) if *op == CDOT && self.cdot => {
+                let out = self.enumerate_cdot(a, b, env, br, cont)?;
+                self.run_cont_all(out, cont)
+            }
             Ast::Or(xs) => {
                 let mut out = Vec::new();
                 for x in xs {
-                    out.extend(self.enumerate(x, env, br.clone())?);
+                    out.extend(self.enumerate_cont(x, env, br.clone(), cont)?);
                 }
                 Ok(out)
             }
-            Ast::Quant(false, bounds, body) => self.enumerate_exists(bounds, body, env, br),
-            Ast::Quant(true, bounds, body) => self.enumerate_every(bounds, body, env, br),
-            Ast::If(c, a, b) => self.enumerate_if(br, env, c, a, Some(b)),
+            Ast::Quant(false, bounds, body) => self.enumerate_exists(bounds, body, env, br, cont),
+            Ast::Quant(true, bounds, body) => {
+                let out = self.enumerate_every(bounds, body, env, br)?;
+                self.run_cont_all(out, cont)
+            }
+            Ast::If(c, a, b) => self.enumerate_if(br, env, c, a, Some(b), cont),
             // TLC walks Q as an action where P holds, so a fork in Q is searched with the
             // conjuncts after it (Tool.java getNextStates and enabled, OPCODE_implies)
-            Ast::Bin("=>", p, q) => self.enumerate_if(br, env, p, q, None),
-            Ast::Case(arms, other) => self.enumerate_case(arms, other, env, br),
+            Ast::Bin("=>", p, q) => self.enumerate_if(br, env, p, q, None, cont),
+            Ast::Case(arms, other) => self.enumerate_case(arms, other, env, br, cont),
             Ast::Let(defs, body) => {
                 let env2 = self.bind_let(env, defs);
-                self.enumerate(body, &env2, br)
+                self.enumerate_cont(body, &env2, br, cont)
             }
-            Ast::Apply(n, args) => self.enumerate_call(e, n, args, env, br),
-            Ast::Ident(n) => self.enumerate_ident(e, n, env, br),
+            Ast::Apply(n, args) => self.enumerate_call(e, n, args, env, br, cont),
+            Ast::Ident(n) => self.enumerate_ident(e, n, env, br, cont),
             Ast::Bin("=", lhs, rhs) => {
                 if let Some(v) = self.target(&br, env, lhs)
                     && !br.assigns.contains_key(&v)
                 {
-                    let mut b = br;
-                    let ty = self.var_ty(&v);
-                    let staged =
-                        crate::stage::assigning(ty.as_ref(), || self.ev_branch(&mut b, env, rhs));
-                    let Some(val) = staged? else {
-                        return Ok(vec![b]);
-                    };
-                    b.assigns.insert(v, val);
-                    return Ok(vec![b]);
+                    return self.assign_eq(br, &v, env, rhs, cont);
                 }
-                self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
+                let Some(b) = self.guard_expr(br, env, e)? else {
+                    return Ok(Vec::new());
+                };
+                self.run_cont(b, cont)
             }
-            Ast::Bin("\\in", lhs, rhs) => self.enumerate_member(e, lhs, rhs, env, br),
-            Ast::Unchanged(x) => self.enumerate_unchanged(x, env, br),
-            Ast::Bool(true) => Ok(vec![br]),
-            Ast::Bool(false) => Ok(self.guard(br, V::C(CV::Bool(false)))?.into_iter().collect()),
+            Ast::Bin("\\in", lhs, rhs) => self.enumerate_member(e, lhs, rhs, env, br, cont),
+            Ast::Unchanged(x) => {
+                let out = self.enumerate_unchanged(x, env, br)?;
+                self.run_cont_all(out, cont)
+            }
+            Ast::Bool(true) => self.run_cont(br, cont),
+            Ast::Bool(false) => {
+                let out: Vec<Cx> = self.guard(br, V::C(CV::Bool(false)))?.into_iter().collect();
+                self.run_cont_all(out, cont)
+            }
             // ENABLED is a state predicate, so in an action it is a guard
             Ast::Temporal("ENABLED", _) => {
-                self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
+                let Some(b) = self.guard_expr(br, env, e)? else {
+                    return Ok(Vec::new());
+                };
+                self.run_cont(b, cont)
             }
             Ast::Temporal(..) | Ast::BoxAction(..) => {
                 Err("temporal operator inside an action".into())
             }
-            _ => self.guard_expr(br, env, e).map(|b| b.into_iter().collect()),
+            _ => {
+                let Some(b) = self.guard_expr(br, env, e)? else {
+                    return Ok(Vec::new());
+                };
+                self.run_cont(b, cont)
+            }
         }
     }
 
@@ -559,39 +638,40 @@ impl<'a> Gen<'a> {
         Ok(None)
     }
 
-    /// Each conjunct of `xs` in turn on every branch the ones before it leave
-    fn enumerate_and(&self, xs: &'a [Ast], env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
-        let outer = self.cont.get();
-        let mut br = br;
+    /// Each conjunct of `xs` in turn, depth-first through `cont` so lazy filter enumeration
+    /// interleaves with later conjuncts as TLC's `ActionItemList` does
+    fn enumerate_and(
+        &self,
+        xs: &'a [Ast],
+        env: &Env<'a>,
+        mut br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
+        let Some((first, rest)) = xs.split_first() else {
+            return self.run_cont(br, cont);
+        };
         br.act.fixed |= xs.len() > 1;
-        let mut brs = vec![br];
-        for (i, x) in xs.iter().enumerate() {
-            let mut next = Vec::new();
-            for b in brs {
-                if b.failed.is_some() || b.dead {
-                    next.push(b);
-                    continue;
-                }
-                self.cont.set(outer || i + 1 < xs.len());
-                let r = self.enumerate(x, env, b);
-                self.cont.set(outer);
-                next.extend(r?);
-            }
-            brs = next;
-            if brs.is_empty() {
-                break;
-            }
+        let mut next = cont.clone();
+        for x in rest.iter().rev() {
+            next = Rc::new(Cont::Conj(x, env.clone(), next));
         }
-        Ok(brs)
+        self.enumerate_cont(first, env, br, &next)
     }
 
     // TLC (with tlc2.tool.impl.Tool.cdot) collects A's successors, counting each as
     // generated, then takes B from each as the current state, starting again from the
     // assignments made before the composition (Tool.java getNextStatesApplSwitch)
-    fn enumerate_cdot(&self, a: &'a Ast, b: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+    fn enumerate_cdot(
+        &self,
+        a: &'a Ast,
+        b: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
         // TLC walks the conjuncts after the composition once after A and again after
         // B, from the intermediate state
-        if self.cont.get() {
+        if self.cont.get() || has_conj(cont) {
             return Err("\\cdot followed by more conjuncts".into());
         }
         if br.cdot_second || br.init {
@@ -601,6 +681,7 @@ impl<'a> Gen<'a> {
         br.no_family = true;
         br.act.fixed = true;
         let before = br.assigns.clone();
+        let before_sets = br.assigned_sets.clone();
         let mut out = Vec::new();
         for ab in self.enumerate(a, env, br)? {
             // TLC's count for a composition inside A differs from one per branch
@@ -617,6 +698,7 @@ impl<'a> Gen<'a> {
             out.push(ghost);
             let mut b0 = ab;
             let mid = std::mem::replace(&mut b0.assigns, before.clone());
+            b0.assigned_sets = before_sets.clone();
             b0.over = Some(Rc::new(mid));
             b0.cdot_second = true;
             b0.src = None;
@@ -634,6 +716,7 @@ impl<'a> Gen<'a> {
         body: &'a Ast,
         env: &Env<'a>,
         br: Cx,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
         // a body the loop cannot stage, or whose forks it would undercount, or that
         // hits a fatal evaluation error on one iteration, unrolls
@@ -646,7 +729,7 @@ impl<'a> Gen<'a> {
             && let Ok(out) = self.enumerate(body, &e2, b)
             && !out.iter().any(|b| b.collapsed || b.failed.is_some())
         {
-            return Ok(out);
+            return self.run_cont_all(out, cont);
         }
         let mut b0 = br;
         let mark = (b0.checks.len(), b0.err_at.len());
@@ -664,7 +747,8 @@ impl<'a> Gen<'a> {
         };
         // an empty domain makes the \E false, after any error computing it was raised
         if combos.is_empty() {
-            return Ok(self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect());
+            let out: Vec<Cx> = self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
+            return self.run_cont_all(out, cont);
         }
         let mut out = Vec::new();
         for (e2, g, lab) in combos {
@@ -679,7 +763,7 @@ impl<'a> Gen<'a> {
             b.label.extend(lab);
             // a domain known only at run time ends TLC's split of Next
             b.act.fixed |= !constant;
-            out.extend(self.enumerate(body, &e2, b)?);
+            out.extend(self.enumerate_cont(body, &e2, b, cont)?);
         }
         Ok(out)
     }
@@ -725,6 +809,7 @@ impl<'a> Gen<'a> {
         other: &'a Option<Box<Ast>>,
         env: &Env<'a>,
         br: Cx,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
         // TLC takes the first arm whose guard holds
         let mut out = Vec::new();
@@ -744,19 +829,19 @@ impl<'a> Gen<'a> {
             if let Some(b) = self.guard(b0.clone(), cv.clone())?
                 && !b.dead
             {
-                out.extend(self.enumerate(x, env, b)?);
+                out.extend(self.enumerate_cont(x, env, b, cont)?);
             }
             let ncv = self.not(&mut b0, cv)?;
             b0.used_prime = used;
             rest = self.guard(b0, ncv)?.filter(|b| !b.dead);
         }
         match (rest, other) {
-            (Some(b), Some(o)) => out.extend(self.enumerate(o, env, b)?),
+            (Some(b), Some(o)) => out.extend(self.enumerate_cont(o, env, b, cont)?),
             // no arm holds and there is no OTHER: TLC's error, a slot that stops the
             // run once the conditions' negations hold
             (Some(mut b), None) => {
                 self.check(&mut b, "false".into(), Kind::Error);
-                out.push(b);
+                out.extend(self.run_cont(b, cont)?);
             }
             (None, _) => {}
         }
@@ -771,6 +856,7 @@ impl<'a> Gen<'a> {
         args: &'a [Ast],
         env: &Env<'a>,
         br: Cx,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
         match self.user_call(env, n, args)? {
             Some((body, e2)) => {
@@ -793,7 +879,8 @@ impl<'a> Gen<'a> {
                     && self.is_primeless(e, env)
                     && self.is_forkless(e, env)
                 {
-                    return Ok(self.count_guard(b, env, e)?.into_iter().collect());
+                    let out: Vec<Cx> = self.count_guard(b, env, e)?.into_iter().collect();
+                    return self.run_cont_all(out, cont);
                 }
                 // TLC splits Next into a call only when its arguments are constants, and
                 // the slot is named `Op(a,b)` with their values, which a trace prints as
@@ -809,19 +896,40 @@ impl<'a> Gen<'a> {
                 }
                 self.note_action(&b);
                 b.label.push(format!("{n}({})", argl.join(", ")));
-                // a recursive operator's actions unroll only as deep as staging would
-                self.nested(n, || self.enumerate_in(body, &e2, b))
+                // a recursive operator's actions unroll only as deep as staging would;
+                // RestoreDepth ensures later conjuncts run at the outer call depth
+                let d = self.depth.get();
+                if d >= MAX_CALL_DEPTH {
+                    return self.nested(n, || Ok(Vec::new()));
+                }
+                self.depth.set(d + 1);
+                let next = Rc::new(Cont::RestoreDepth(d, cont.clone()));
+                let r = self.enumerate_in_cont(body, &e2, b, &next);
+                self.depth.set(d);
+                r
             }
-            None => self.guard_expr(br, env, e).map(|b| b.into_iter().collect()),
+            None => {
+                let Some(b) = self.guard_expr(br, env, e)? else {
+                    return Ok(Vec::new());
+                };
+                self.run_cont(b, cont)
+            }
         }
     }
 
     /// A name as an action: a LET or parameter's action, a definition's body, else a guard
-    fn enumerate_ident(&self, e: &'a Ast, n: &'a str, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+    fn enumerate_ident(
+        &self,
+        e: &'a Ast,
+        n: &'a str,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Vec<Cx>> {
         if let Some(Bind::Lazy(a, e2)) = lookup(env, n) {
             let e2 = e2.clone();
             if !bound_before_enabled(env, n, &br) {
-                return self.enumerate(a, &e2, br);
+                return self.enumerate_cont(a, &e2, br, cont);
             }
             // TLC substitutes into a LET or argument written outside the ENABLED before the
             // ENABLED sees it, primes included, so `LET d == A IN ENABLED d` and `B(A)` with
@@ -829,11 +937,8 @@ impl<'a> Gen<'a> {
             // stated there, or a LET written inside it, primes the instance's own variables
             let mut br = br;
             let was = br.fresh.take();
-            let mut out = self.enumerate(a, &e2, br)?;
-            for b in &mut out {
-                b.fresh = was.clone();
-            }
-            return Ok(out);
+            let next = Rc::new(Cont::RestoreFresh(was, cont.clone()));
+            return self.enumerate_cont(a, &e2, br, &next);
         }
         if lookup(env, n).is_none() && !self.is_var(n) && !self.consts.contains_key(n) {
             let n2 = self.subst.get(n).map(|s| s.as_str()).unwrap_or(n);
@@ -845,10 +950,21 @@ impl<'a> Gen<'a> {
                 b.label.push(n.to_string());
                 b.act.enter(n);
                 self.note_action(&b);
-                return self.nested(n, || self.enumerate(&d.body, &None, b));
+                let depth = self.depth.get();
+                if depth >= MAX_CALL_DEPTH {
+                    return self.nested(n, || Ok(Vec::new()));
+                }
+                self.depth.set(depth + 1);
+                let next = Rc::new(Cont::RestoreDepth(depth, cont.clone()));
+                let r = self.enumerate_cont(&d.body, &None, b, &next);
+                self.depth.set(depth);
+                return r;
             }
         }
-        self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
+        let Some(b) = self.guard_expr(br, env, e)? else {
+            return Ok(Vec::new());
+        };
+        self.run_cont(b, cont)
     }
 
     /// `lhs \\in rhs`: one fork per member when it assigns a primed variable, else a guard
@@ -859,13 +975,17 @@ impl<'a> Gen<'a> {
         rhs: &'a Ast,
         env: &Env<'a>,
         br: Cx,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
         if let Some(v) = self.target(&br, env, lhs)
             && !br.assigns.contains_key(&v)
         {
-            return self.assign_member(br, &v, env, rhs);
+            return self.assign_member(br, &v, env, rhs, cont);
         }
-        self.guard_expr(br, env, e).map(|b| b.into_iter().collect())
+        let Some(b) = self.guard_expr(br, env, e)? else {
+            return Ok(Vec::new());
+        };
+        self.run_cont(b, cont)
     }
 
     /// UNCHANGED `x`: assigns each variable not yet assigned and guards the others
@@ -874,13 +994,22 @@ impl<'a> Gen<'a> {
         let mut guards = Vec::new();
         let (mut vars, mut exprs) = (Vec::new(), Vec::new());
         self.unchanged_parts(env, x, &b.fresh, &mut vars, &mut exprs);
+        let unchanged_set = if !b.init && !b.cdot_second && !self.has_view {
+            AssignedSet::Normalized
+        } else {
+            AssignedSet::Opaque
+        };
         for v in vars {
             let old = self.read_old(&mut b, &v)?;
             match b.assigns.get(&v).cloned() {
                 None => {
+                    b.assigned_sets.insert(v.clone(), unchanged_set.clone());
                     b.assigns.insert(v, old);
                 }
-                Some(new) => guards.push(self.eq(&mut b, &new, &old)?),
+                Some(new) => {
+                    b.invalidate_held(&v);
+                    guards.push(self.eq(&mut b, &new, &old)?);
+                }
             }
         }
         // a state function that is no variable is compared once the variables are set
@@ -904,6 +1033,7 @@ impl<'a> Gen<'a> {
         c: &'a Ast,
         a: &'a Ast,
         b: Option<&'a Ast>,
+        cont: &Rc<Cont<'a>>,
     ) -> R<Vec<Cx>> {
         let mut b0 = br;
         b0.act.fixed = true;
@@ -916,16 +1046,16 @@ impl<'a> Gen<'a> {
             self.raise_folded_cuts(&mut b0, &seen);
         }
         let other = |b1: Cx| match b {
-            Some(b) => self.enumerate(b, env, b1),
-            None => Ok(vec![b1]),
+            Some(b) => self.enumerate_cont(b, env, b1, cont),
+            None => self.run_cont(b1, cont),
         };
         match cv {
-            V::C(CV::Bool(true)) => self.enumerate(a, env, b0),
+            V::C(CV::Bool(true)) => self.enumerate_cont(a, env, b0, cont),
             V::C(CV::Bool(false)) => other(b0),
             _ => {
                 let mut out = Vec::new();
                 if let Some(x) = self.guard(b0.clone(), cv.clone())? {
-                    out.extend(self.enumerate(a, env, x)?);
+                    out.extend(self.enumerate_cont(a, env, x, cont)?);
                 }
                 let used = b0.used_prime;
                 let mut b1 = b0;
@@ -960,7 +1090,13 @@ impl<'a> Gen<'a> {
     /// search for a witness, or once every variable is assigned (a liveness step atom). None
     /// when the quantifier is enumerated as usual. Apart from `enumerate` so the latter's
     /// frame stays small for deep recursion
-    fn enumerate_h_quant(&self, e: &'a Ast, env: &Env<'a>, br: &Cx) -> R<Option<Vec<Cx>>> {
+    fn enumerate_h_quant(
+        &self,
+        e: &'a Ast,
+        env: &Env<'a>,
+        br: &Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Option<Vec<Cx>>> {
         let Ast::Quant(all, bounds, body) = e else {
             return Ok(None);
         };
@@ -989,7 +1125,7 @@ impl<'a> Gen<'a> {
                 self.guard_expr(br.clone(), env, e)?.into_iter().collect(),
             ));
         }
-        if self.cont.get() {
+        if self.cont.get() || has_conj(cont) {
             return Err(
                 "ENABLED of an action whose \\E over a set of interned values assigns before more conjuncts"
                     .into(),
