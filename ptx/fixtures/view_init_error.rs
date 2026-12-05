@@ -10,7 +10,7 @@
 //! - steps: type inferred from Init and widened from Next (0..?)
 //! - x: no upper bound; encoded up to 31 (overflow is detected)
 //! - steps: no upper bound; encoded up to 31 (overflow is detected)
-//! - VIEW View: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which can differ from TLC's even with one worker: TLC orders strings by their first appearance in the spec, and several threads or the GPU fix no order
+//! - VIEW View: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's with one worker on the CPU but not with several threads or on the GPU, which fix no order
 //! - VIEW View: evaluating it on an initial state fails (evaluation error: applying a function outside its domain C(Set([Int(0), Int(1), Int(2), Int(3)])), or where its value fails), so the run stops there, as TLC does
 //!
 //! Layout, 1 words ([c] marks a bound from CONSTRAINT):
@@ -62,6 +62,23 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
+/// The site `trace::overflows` names for a pruned successor whose sequence its slot cut
+/// short, which no entry of the generator's `site:` table names; the host's TRUNCATED_SITE
+#[allow(dead_code)]
+const TRUNCATED_SITE: u64 = u64::MAX - 1;
+/// The site `trace::overflows` names for a build whose branch count passed MULT_MAX, which
+/// no check failed for, so `t[0]` holds no site; the host's FORK_SITE
+#[allow(dead_code)]
+const FORK_SITE: u64 = u64::MAX - 2;
+
+/// `fault`'s codes: a value outside the state encoding, an error TLC raises, a false Assert
+pub const FAULT_OVERFLOW: u32 = 1;
+pub const FAULT_EVAL: u32 = 2;
+pub const FAULT_ASSERT: u32 = 3;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -92,6 +109,9 @@ pub const INIT_GENERATED: u64 = 2;
 /// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of
 /// `INIT`, once `INIT` is checked
 pub const INIT_ERROR: bool = true;
+/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or
+/// empty where none does
+pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = true;
 
@@ -108,11 +128,11 @@ pub const HAS_PRUNED_CHECKS: bool = false;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        //
-        let v40: u64 = (s[0] >> 0) & 0x1f;
-        let v41: i64 = (v40 as i64) + 0;
-        let v42: bool = v41 < 5i64;
-        m[0] |= (((v42)) as u64) << 0;
+    //
+    let v40: u64 = (s[0] >> 0) & 0x1f;
+    let v41: i64 = (v40 as i64) + 0;
+    let v42: bool = v41 < 5i64;
+    m[0] |= (((v42)) as u64) << 0;
     }
     m
 }
@@ -128,13 +148,37 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v44: u64 = (s[0] >> 5) & 0x1f;
             let v45: i64 = (v44 as i64) + 0;
             let v46: i64 = v45.wrapping_add(1i64);
-            if !((v43 >= 0) && (v43 <= 31) && (v46 >= 0) && (v46 <= 31)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v43 >= 0) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v43 <= 31) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
+            if !(v46 >= 0) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v46 <= 31) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1f) | (((v43 - 0) as u64) << 0);
             t[0] = (t[0] & !0x3e0) | (((v46 - 0) as u64) << 5);
-            if !view_ok(t) { break 'b (1 << 2) | OVERFLOW; }
+            if !view_ok(t) { t[0] = NO_SITE; break 'b (1 << 2) | OVERFLOW; }
             (1 << 2) | BUILT
         },
         _ => OVERFLOW,
+    }
+}
+
+/// The `FAULT_*` code of the first check that stops the run as slot `k` builds its successor
+/// from `s`, as `build` does, which reports any of them as OVERFLOW; 0 when none does
+pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
+    match k {
+        0 => 'b: {
+            let v40: u64 = (s[0] >> 0) & 0x1f;
+            let v41: i64 = (v40 as i64) + 0;
+            let v43: i64 = v41.wrapping_add(1i64);
+            let v44: u64 = (s[0] >> 5) & 0x1f;
+            let v45: i64 = (v44 as i64) + 0;
+            let v46: i64 = v45.wrapping_add(1i64);
+            if !(v43 >= 0) { break 'b FAULT_OVERFLOW; }
+            if !(v43 <= 31) { break 'b FAULT_OVERFLOW; }
+            if !(v46 >= 0) { break 'b FAULT_OVERFLOW; }
+            if !(v46 <= 31) { break 'b FAULT_OVERFLOW; }
+            FAULT_OVERFLOW
+        },
+        _ => FAULT_OVERFLOW,
     }
 }
 
@@ -165,11 +209,12 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let r = build(s, &mut t, k);
             let c = r & 3;
             if c != DISABLED {
-                // one emit site; a slot whose fork TLC counts j times emits j times
-                let mut j = r >> 2;
+                let wide = r >> 2 == 0;
+                let mut j = if wide { 1 } else { r >> 2 };
+                // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+                n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
                 while j > 0 {
                     j -= 1;
-                    n += 1;
                     sink.generated();
                     if c == BUILT {
                         sink.emit(&t);
@@ -177,10 +222,12 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                         sink.overflow();
                     }
                 }
-                if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+                if wide {
+                    sink.overflow();
+                }
+                if S::PRUNED && c == CONSTRAINED {
                     let code = pruned(s, k, &[]);
-                    // once per generated copy, as TLC checks and reports each
-                    let mut j = r >> 2;
+                    let mut j = if wide { 1 } else { r >> 2 };
                     while code != 0 && j > 0 {
                         j -= 1;
                         sink.pruned(code);
@@ -193,43 +240,10 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
     n
 }
 
-/// `successors` with the emit code at every slot, the ablation
+/// `successors`: the model was generated without `--inline`, so it has no ablation
 #[inline(always)]
 pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
-    let m = enabled(s);
-    let mut n = 0u32;
-    if (m[0] >> 0) & 1 != 0 {
-        let mut t = *s;
-        let t = &mut t;
-        let r: u32 = 'b: {
-            let v40: u64 = (s[0] >> 0) & 0x1f;
-            let v41: i64 = (v40 as i64) + 0;
-            let v43: i64 = v41.wrapping_add(1i64);
-            let v44: u64 = (s[0] >> 5) & 0x1f;
-            let v45: i64 = (v44 as i64) + 0;
-            let v46: i64 = v45.wrapping_add(1i64);
-            if !((v43 >= 0) && (v43 <= 31) && (v46 >= 0) && (v46 <= 31)) { break 'b (1 << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0x1f) | (((v43 - 0) as u64) << 0);
-            t[0] = (t[0] & !0x3e0) | (((v46 - 0) as u64) << 5);
-            if !view_ok(t) { break 'b (1 << 2) | OVERFLOW; }
-            (1 << 2) | BUILT
-        };
-        let c = r & 3;
-        if c != DISABLED {
-            let mut j = r >> 2;
-            while j > 0 {
-                j -= 1;
-                n += 1;
-                sink.generated();
-                if c == BUILT {
-                    sink.emit(t);
-                } else if c == OVERFLOW {
-                    sink.overflow();
-                }
-            }
-        }
-    }
-    n
+    successors(s, p, sink)
 }
 
 /// Whether evaluating the cfg's VIEW on `s` raises no error TLC reports and gives a value its
@@ -261,7 +275,9 @@ pub const INV_EVAL_ERROR: u32 = 1 << 30;
 /// state encoding
 pub const INV_OVERFLOW: u32 = 1 << 29;
 /// Set in the code of a failed check on a pruned state (`Sink::pruned`, `INIT_PRUNED`) when it
-/// names a PROPERTY conjunct rather than an invariant
+/// names a PROPERTY conjunct rather than an invariant; then `INV_EVAL_ERROR` marks an error
+/// evaluating it that TLC raises, a false Assert with `INV_OVERFLOW` too, and `INV_OVERFLOW`
+/// alone a value outside the encoding
 pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
@@ -491,8 +507,8 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                if r & 3 == super::BUILT && r >> 2 > 0 {
-                    for _ in 0..r >> 2 { f(k, &t); }
+                if r & 3 == super::BUILT {
+                    for _ in 0..(r >> 2).max(1) { f(k, &t); }
                 }
             }
             w += 1;
@@ -512,7 +528,7 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                let code = if r & 3 == super::CONSTRAINED && r >> 2 > 0 { super::pruned(s, k, &[]) } else { 0 };
+                let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &[]) } else { 0 };
                 if code != 0 {
                     f(k, code, &[]);
                 }
@@ -553,9 +569,13 @@ pub mod trace {
         t.finish()
     }
 
-    /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// Every build whose action, from `s`, gives a value outside the state encoding or raises
+    /// an evaluation error, in the order `successors` makes them, a family's copy by copy, with
+    /// its slot, the `FAULT_*` code of the check that failed and the overflow site it left (0
+    /// for an error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count
+    /// past MULT_MAX); with `cuts`, also each pruned successor whose sequence its slot cut
+    /// short, as FAULT_OVERFLOW at TRUNCATED_SITE
+    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -565,8 +585,12 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {
+                    let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };
+                    let mut t = *s;
+                    f(k, super::fault(s, &mut t, k), site);
+                } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {
+                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);
                 }
             }
             w += 1;
@@ -602,6 +626,12 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
+    /// evaluating no other atom; returns as `state` on a state that is not initial
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
@@ -611,8 +641,17 @@ pub mod live {
         0
     }
 
+    /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
+    /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
+    pub fn step_fault(s: &State, t: &State) -> u32 {
+        0
+    }
+
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

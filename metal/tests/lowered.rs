@@ -226,7 +226,7 @@ fn gpu_trace_takes_tlc_actions() {
 fn init_error_stops_after_inits_level_through_a_growth() {
     let src = include_str!("fixtures/view_init_grow.rs");
     let low = warpspec_lir::lower_model(src, "view_init_grow", Dialect::Msl).expect("lowers");
-    assert!(low.meta.view && low.meta.init_error);
+    assert!(low.meta.view && low.meta.view_init_error);
     let model = Model {
         meta: low.meta,
         msl: low.code,

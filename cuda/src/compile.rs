@@ -293,23 +293,10 @@ pub fn compile_direct_program(
     cache: Option<&Path>,
 ) -> Result<Kernels, CompileError> {
     let start = Instant::now();
-    let target = Target::parse(arch).ok_or_else(|| {
-        CompileError::Direct(
-            Blocker::new(
-                Kind::Device,
-                format!(
-                    "the {} backend targets sm_{} and newer, not {arch}",
-                    warpspec_ptx::BACKEND,
-                    warpspec_ptx::MIN_SM
-                ),
-                "install NVRTC (`warpspec install-nvrtc`), or set WARPSPEC_ARCH if the GPU is not this arch",
-            )
-            .about(SubjectKind::Env, "WARPSPEC_ARCH"),
-        )
-    })?;
+    let target = target(arch)?;
     let agreed = format!(
         "words={} view={} init_error={}",
-        model.meta.words, model.meta.view, model.meta.init_error
+        model.meta.words, model.meta.view, model.meta.view_init_error
     );
     let which = match program {
         Program::Search => "search",
@@ -380,13 +367,31 @@ fn agrees(
             ),
         ));
     }
-    if (ir.view, ir.init_error) != (meta.view, meta.init_error) {
+    if (ir.view, ir.view_init_error) != (meta.view, meta.view_init_error) {
         return Err(Blocker::construct(
             warpspec_ptx::BACKEND,
             "the IR's VIEW and its metadata's disagree",
         ));
     }
     Ok(())
+}
+
+/// The direct PTX emitter's target for `arch`, or the blocker of an arch older than it
+pub(crate) fn target(arch: &str) -> Result<Target, CompileError> {
+    Target::parse(arch).ok_or_else(|| {
+        CompileError::Direct(
+            Blocker::new(
+                Kind::Device,
+                format!(
+                    "the {} backend targets sm_{} and newer, not {arch}",
+                    warpspec_ptx::BACKEND,
+                    warpspec_ptx::MIN_SM
+                ),
+                "install NVRTC (`warpspec install-nvrtc`), or set WARPSPEC_ARCH if the GPU is not this arch",
+            )
+            .about(SubjectKind::Env, "WARPSPEC_ARCH"),
+        )
+    })
 }
 
 /// The compute capability a target names, such as 120 for `sm_120`, `compute_120` or
@@ -406,7 +411,7 @@ type Cached = (Option<Vec<u8>>, Option<String>);
 /// The cached CUBIN and PTX under `key`, when there is at least one. An empty CUBIN, or PTX
 /// with no `.version` directive, as a full disk or another tool may leave, reads as absent,
 /// so the caller compiles again and renames a whole file over it
-fn read_cached(dir: &Path, key: &str) -> Option<Cached> {
+pub(crate) fn read_cached(dir: &Path, key: &str) -> Option<Cached> {
     let cubin = std::fs::read(dir.join(format!("{key}.cubin")))
         .ok()
         .filter(|c| !c.is_empty());
@@ -418,7 +423,7 @@ fn read_cached(dir: &Path, key: &str) -> Option<Cached> {
 
 /// Stores what NVRTC made under `key`; each file goes in under a temporary name and is
 /// renamed into place, so a concurrent check never reads half a file
-fn write_cached(
+pub(crate) fn write_cached(
     dir: &Path,
     key: &str,
     cubin: Option<&[u8]>,
@@ -554,7 +559,7 @@ mod tests {
         let rs = include_str!("../../ptx/fixtures/view_init_error.rs");
         let low = warpspec_lir::lower_model(rs, "view_init_error", warpspec_lir::Dialect::Cuda)
             .expect("the CUDA lowering takes a VIEW");
-        assert!(low.meta.view && low.meta.init_error);
+        assert!(low.meta.view && low.meta.view_init_error);
         let model = Model {
             meta: low.meta,
             cu: low.code,
@@ -578,7 +583,7 @@ mod tests {
         for (view, init_error) in [(true, false), (false, false)] {
             let mut other = model.clone();
             other.meta.view = view;
-            other.meta.init_error = init_error;
+            other.meta.view_init_error = init_error;
             match compile_direct(&other, rs, "sm_89", Some(dir.path())) {
                 Err(CompileError::Direct(b)) => {
                     assert!(b.reason.contains("VIEW"), "{b:?}")

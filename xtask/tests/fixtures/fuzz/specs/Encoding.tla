@@ -1,11 +1,13 @@
 ---- MODULE Encoding ----
-\* With no TypeOK, v's shape comes from Init alone, so the longer tuple Next builds is
-\* outside warpspec's encoding: TLC passes with 2 distinct states, warpspec stops with
-\* encoding_overflow, which must never count as TLC's verdict
+\* s's 101 elements of 10 bits fill the widest sequence carrier warpspec has, so
+\* Tail(Append(s, 0)) passes through a sequence no layout packs, however far the check
+\* widens: TLC passes with 1 distinct state, warpspec stops with encoding_overflow, which
+\* must never count as TLC's verdict
 EXTENDS Naturals, Sequences
-VARIABLE v
-Init == v = <<1>>
-Next == v = <<1>> /\ v' = <<1, 2>>
-Inv == TRUE
-Spec == Init /\ [][Next]_v
+VARIABLE s
+Init == s = [i \in 1..101 |-> 0]
+Next == s' = Tail(Append(s, 0))
+TypeOK == s \in Seq(0..1023)
+Cap == Len(s) <= 101
+Spec == Init /\ [][Next]_s
 ====

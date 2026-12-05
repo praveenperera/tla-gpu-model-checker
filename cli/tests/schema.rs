@@ -170,6 +170,10 @@ fn every_kind_of_report_matches_the_schema() {
         "ok",
     );
     assert!(diagnosed["coverage"].is_array() && diagnosed["dump_dot"].is_object());
+    assert_eq!(
+        diagnosed["coverage"][0]["location"],
+        "line 7, col 1 to line 7, col 4 of module LiveCounter"
+    );
 
     let dfid = check(
         &v,
@@ -197,6 +201,20 @@ fn every_kind_of_report_matches_the_schema() {
     );
     assert_eq!(aliased["alias"]["name"], "Derived");
 
+    // temporal PROPERTIES under SYMMETRY, over every state and over the orbits
+    for (flags, mode) in [
+        (&[][..], "unreduced"),
+        (&["--unsafe-symmetry-liveness"][..], "orbits"),
+    ] {
+        let sym = check(
+            &v,
+            &[&["specs/regress/SymEdges.tla", "--cpu"][..], flags].concat(),
+            if mode == "orbits" { 0 } else { 13 },
+            if mode == "orbits" { "ok" } else { "violation" },
+        );
+        assert_eq!(sym["symmetry_liveness"]["mode"], mode, "{sym:#}");
+    }
+
     let post = "cli/tests/specs/tlc/Post.tla";
     let held = check(
         &v,
@@ -221,10 +239,11 @@ fn every_kind_of_report_matches_the_schema() {
             "cli/tests/specs/ActionFail.cfg",
             "--cpu",
         ],
-        76,
+        14,
         "error",
     );
-    assert_eq!(eval["error"]["kind"], "evaluation");
+    assert_eq!(eval["error"]["kind"], "action_property_assert");
+    assert_eq!(eval["error"]["property"], "Prop");
     let assume = check(
         &v,
         &[
@@ -236,6 +255,65 @@ fn every_kind_of_report_matches_the_schema() {
         "error",
     );
     assert_eq!(assume["error"]["kind"], "assumption");
+    // an error computing the initial states, and one evaluating an invariant on an initial
+    // state, which TLC raises while it still computes them
+    let init = check(
+        &v,
+        &[
+            "specs/regress/InitTailEmpty.tla",
+            "specs/regress/InitTailEmpty.cfg",
+            "--cpu",
+        ],
+        75,
+        "error",
+    );
+    assert_eq!(init["error"]["kind"], "init_evaluation");
+    let init_inv = check(
+        &v,
+        &[
+            "specs/regress/InitInvariantError.tla",
+            "specs/regress/InitInvariantError.cfg",
+            "--cpu",
+        ],
+        75,
+        "error",
+    );
+    assert_eq!(init_inv["error"]["kind"], "evaluation");
+    assert_eq!(init_inv["error"]["invariant"], "Inv");
+
+    // TLC's errors computing a state: a false Assert, any other error, and either in a
+    // [][A]_v property, which names it
+    let errors = "cli/tests/specs/tlc/Errors.tla";
+    let tlc_cfg = |c: &str| format!("cli/tests/specs/tlc/{c}");
+    let asserted = check(
+        &v,
+        &[errors, &tlc_cfg("ErrorsNextAssert.cfg"), "--cpu"],
+        14,
+        "error",
+    );
+    assert_eq!(asserted["error"]["kind"], "assert");
+    let property = check(
+        &v,
+        &[errors, &tlc_cfg("ErrorsActionDiv.cfg"), "--cpu"],
+        255,
+        "error",
+    );
+    assert_eq!(property["error"]["kind"], "action_property_evaluation");
+    assert!(property["error"]["property"].is_string(), "{property:#}");
+    let init = check(
+        &v,
+        &[errors, &tlc_cfg("ErrorsInitDiv.cfg"), "--cpu"],
+        75,
+        "error",
+    );
+    assert_eq!(init["error"]["kind"], "init_evaluation");
+    let skipped = check(
+        &v,
+        &["specs/regress/GuardErr.tla", "--cpu", "--continue"],
+        75,
+        "error",
+    );
+    assert_eq!(skipped["violations"][0]["kind"], "next_evaluation");
 
     // TLC's integer errors under --tlc-ints carry fields of their own
     let ints = "cli/tests/specs/tlc_ints";
@@ -291,6 +369,34 @@ fn every_kind_of_report_matches_the_schema() {
         "built",
     );
     assert!(built["stats"].is_null());
+
+    // a check that widened its layout, one that stopped on the overflow unwidened, and one
+    // whose widening was refused, each naming its cause
+    let widened = check(&v, &["cli/tests/specs/WidenCount.tla", "--cpu"], 0, "ok");
+    assert_eq!(widened["auto_widen"]["steps"][0]["cause"]["kind"], "int");
+    assert!(pass["auto_widen"].is_null());
+    let overflow = check(
+        &v,
+        &["cli/tests/specs/WidenCount.tla", "--cpu", "--no-auto-widen"],
+        75,
+        "error",
+    );
+    assert_eq!(overflow["error"]["kind"], "encoding_overflow");
+    assert_eq!(overflow["error"]["cause"]["kind"], "int");
+    let cut = check(
+        &v,
+        &[
+            "cli/tests/specs/PrunedTruncatedWide.tla",
+            "--cpu",
+            "--no-auto-widen",
+        ],
+        75,
+        "error",
+    );
+    assert_eq!(cut["error"]["cause"]["kind"], "cut");
+    let refused = check(&v, &["cli/tests/specs/SeqLimit.tla", "--cpu"], 75, "error");
+    assert_eq!(refused["error"]["cause"]["kind"], "limit");
+    assert!(refused["auto_widen"]["refused"].is_string());
 
     let no_cfg = check(&v, &["missing/Nope.tla"], 151, "stopped");
     assert_eq!(no_cfg["error"]["kind"], "config");

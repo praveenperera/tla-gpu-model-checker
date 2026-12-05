@@ -55,16 +55,20 @@ The adapter replaces any `CHECK_DEADLOCK` line with `CHECK_DEADLOCK FALSE`, beca
 | deadlock | 11 | `counterexample` |
 | invariant or `[]P` property violated | 12 | `counterexample` |
 | temporal, initial-state or action property violated | 13 | `counterexample` |
-| an invariant whose evaluation failed | 76 | `fail` (spec_eval) |
+| a false `Assert` in an action or a `[][A]_v` property | 14 | `fail` |
+| an action whose evaluation failed (`next_evaluation`), or an error evaluating Init | 75 | `fail` |
+| an invariant whose evaluation failed | 76, or 75 on an initial state | `fail` (spec_eval) |
+| another error evaluating a `[][A]_v` property | 255 | `fail` |
 | `view_evaluation`: the cfg's VIEW failed to evaluate on an initial state | 75 | `fail` |
+| `init_evaluation`: computing the initial states, or a constant-level INVARIANT or PROPERTY, raised an error TLC raises too | 75 | `fail` |
 | a spec SANY rejects, or a cfg TLC rejects (`error.kind` `spec` or `config`) | 150 or 151 | `fail` |
-| `encoding_overflow`: a successor value outside the state encoding, or an action whose evaluation failed; or a generation stop on an initial value outside the encoding (`initial value N does not fit …`) | 5 | `crash`: never compared |
+| `encoding_overflow`: a successor value outside the state encoding, or a generation stop on an initial value outside the encoding (`initial value N does not fit …`) | 5 | `crash`: never compared |
 | refused: generation error, full table | 1 | `crash`: never compared |
 | generator crash: a generation stop whose message is a Rust panic, or none (`no error message`, as after a signal) | 3 | `crash`: never compared, reported as a `fault` |
 | warpspec fault: build failure, runner crash, unreadable output, or an exit status other than the one its report names (such as a signal after a complete report) | 3 | `crash`: never compared |
 | ran past the adapter's limit | 4 | `crash`: never compared |
 
-warpspec raises `encoding_overflow` both for a successor value outside its state encoding and for an action whose evaluation failed, and it does not tell the two apart. So an encoding stop is never passed on as a TLC failure, which FuzzTLA would compare with TLC's evaluation errors. `fuzz report` sorts it out from the tag line. An initial value outside the encoding is the same stop in the first state: Init produced the value, so the range or shape warpspec inferred is wrong, and filing it as a refusal would hide a wrong encoding (such as a range tightened from an invariant that Init already violates). `fuzz report` also reads an older adapter's `refused unsupported: initial value … does not fit …` tag this way.
+warpspec raises `encoding_overflow` only for a successor value outside its state encoding; an action whose evaluation failed is reported as TLC reports it (`next_evaluation`, or `assert` for a false `Assert`), and the adapter passes that on with TLC's exit code. `warpspec check` widens its layout and checks again when a successor's integer or sequence outgrows it ([Widening the layout](architecture.md#widening-the-layout)), so an encoding stop the adapter sees is one that outlasted `--int-bits 32` and `--seq-words 16` or that no wider layout holds. An encoding stop is never passed on as a TLC failure, which FuzzTLA would compare with TLC's evaluation errors. A report from an older warpspec, which raised `encoding_overflow` for a failed action too, is still filed as unconfirmed rather than as agreement. `fuzz report` sorts it out from the tag line. An initial value outside the encoding is the same stop in the first state: Init produced the value, so the range or shape warpspec inferred is wrong, and filing it as a refusal would hide a wrong encoding (such as a range tightened from an invariant that Init already violates). `fuzz report` also reads an older adapter's `refused unsupported: initial value … does not fit …` tag this way.
 
 FuzzTLA treats an exit status outside TLC's table as a crash and leaves that entry out of every comparison, so a refusal can never count as agreement. The adapter's first output line is a tag such as `warpspec-fuzz: refused unsupported: <message>` or `warpspec-fuzz: encoding: <message>`. FuzzTLA saves that line in the entry's `.stacktrace` file, and `fuzz report` reads it back.
 
@@ -124,6 +128,9 @@ cargo xtask fuzz diff --seed 7 --only 123 --keep-work --out /tmp/diff-7-123
 
 # only the zero-rustc CPU backend against the rustc runner
 cargo xtask fuzz diff --count 500 --checks jit --out /tmp/diff-backends
+
+# 100 specs from one adversarial family (override, symmetry, hostile-text, multiplicity)
+cargo xtask fuzz diff --template symmetry --count 100 --seed 7 --out /tmp/diff-sym
 ```
 
 `--warpspec` defaults to `~/.cache/tla-gpu/target-fuzz/release/warpspec`, and `--tla2tools` (or `TLA2TOOLS_JAR`) to `tools/tla2tools.jar` or the main checkout's. The seed names the campaign, and spec `i` is generated from the seed and `i` alone, so `--only i` reproduces it on any machine.
@@ -143,6 +150,19 @@ Each spec has one to three variables, one to three actions (some under `\E p \in
 
 The generator steers clear of evaluation errors, since TLC reports those as failures that warpspec reports as encoding stops, which are never compared. It avoids a zero divisor, an index outside a sequence or domain, a `CHOOSE` with no witness, and a field of the other variant. Every expression renders fully parenthesized, so TLA+ precedence never decides what a generated spec means. In most specs `TypeOK` widens each variable's range by 12 past `Bounds`. warpspec infers its encoding from `TypeOK`, and TLC checks invariants on a successor before the CONSTRAINT prunes it, so the wider `TypeOK` leaves room for the values an action computes past `Bounds`. In the rest `TypeOK` is tight and fails there itself.
 
+### Adversarial templates
+
+`--template` swaps the generator for one of four hand-shaped families (`xtask/src/fuzz/templates.rs`), each aimed at a bug class in AGENTS.md. They render straight to text, since they use syntax the typed generator never draws, and their mismatches shrink as text (see [Minimization](#minimization)).
+
+| Template | What it draws |
+|---|---|
+| `override` | functions built with `@@` and `:>` over integer, string or (one spec in 16) mixed integer and string keys, updated by `EXCEPT`, dropped keys and swaps, and compared with tuples, records and each other through `DOMAIN` |
+| `symmetry` | `SYMMETRY Permutations(Procs)` over two or three model values, with asymmetric invariants, a hand-off action and an optional CONSTRAINT. Half the specs list the model values out of their text order (`zb, ya`), so the orbit member TLC keeps depends on TLC's own order of them; those specs carry the `unordered_names` feature. The `dfid` check is skipped: TLC's `-dfid` takes successors in a random order, so which orbit member it keeps, and an asymmetric invariant's verdict, changes between TLC's own runs |
+| `hostile-text` | variables, operators, parameters and record fields named after Rust, CUDA and MSL keywords or generated helpers (`fn`, `self`, `match`, `kernel`, `sp_build_9_9`), and strings and comments holding quotes, backslashes, comment and raw-string syntax, `\t` and `\n` escapes and non-ASCII text, all of which reach generated code through `gen/src/text.rs` |
+| `multiplicity` | primeless `\E`, `\/`, `\A`, `IF` and `CASE` forks that make TLC generate one successor many times, most past 16 copies, beside nested and multi-path `EXCEPT`s, self-loops and duplicated primed branches |
+
+`--template random`, the default, is the typed generator above. Each template's spec `i` comes from the seed and `i` alone, like the random generator's.
+
 ### The checks
 
 | Check | Reference | warpspec | Compared |
@@ -150,6 +170,7 @@ The generator steers clear of evaluation errors, since TLC reports those as fail
 | `bfs` | TLC, `-workers 1` | `--cpu --threads 1 --cpu-backend rustc` | verdict; on a pass, distinct and generated states and depth; on a violation, the trace length and the invariant |
 | `threads` | warpspec `bfs` | `--threads 4` | verdict; on a pass, the counts |
 | `compact` | warpspec `bfs` | `--compact 2^14` | verdict, counts, trace length, invariant |
+| `spill` | warpspec `bfs` | `--compact 64 --spill DIR --spill-ram 0`: every state past 64 buckets goes to files | verdict, counts, trace length, invariant |
 | `continue` | TLC `-continue -deadlock` | `--continue --no-deadlock` | the counts, and every violated invariant with its shortest trace |
 | `dfid` | TLC `-dfid D`, D from 2 to 5 | `--dfid D` | verdict; on a pass, distinct and generated states |
 | `jit` | warpspec `bfs` | `--cpu-backend jit`: the model compiled by Cranelift, driving the host's search | verdict, counts, trace length, invariant |
@@ -179,6 +200,8 @@ Every mismatch is shrunk before it is written out (`xtask/src/fuzz/minimize.rs`)
 - replace a nondeterministic `Init` with one value
 - replace any subexpression with the plainest value of its type, or with a subexpression of its own of the same type that reads no name it would leave unbound
 - halve an integer literal
+
+A template's spec has no syntax tree, so it shrinks as `fuzz minimize` shrinks text (below), and a candidate counts only while TLC still parses it: dropping a line can leave the cfg naming a definition that is gone, which every warpspec run stops on as a fault.
 
 It stops when no shrink keeps the failure, or after `--minimize-budget` predicate runs (150 by default), each under `--minimize-timeout` (30 s), since a shrink that drops a bound can leave a search with no end.
 

@@ -109,6 +109,23 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
+/// The site `trace::overflows` names for a pruned successor whose sequence its slot cut
+/// short, which no entry of the generator's `site:` table names; the host's TRUNCATED_SITE
+#[allow(dead_code)]
+const TRUNCATED_SITE: u64 = u64::MAX - 1;
+/// The site `trace::overflows` names for a build whose branch count passed MULT_MAX, which
+/// no check failed for, so `t[0]` holds no site; the host's FORK_SITE
+#[allow(dead_code)]
+const FORK_SITE: u64 = u64::MAX - 2;
+
+/// `fault`'s codes: a value outside the state encoding, an error TLC raises, a false Assert
+pub const FAULT_OVERFLOW: u32 = 1;
+pub const FAULT_EVAL: u32 = 2;
+pub const FAULT_ASSERT: u32 = 3;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -132,1036 +149,1039 @@ pub unsafe fn store(p: *mut u64, s: &State) {
 
 /// Init's states that satisfy the CONSTRAINT
 pub const INIT: [State; 1024] = [
-    [0x49276f3cf3c],
-    [0x89276f3cf3c],
-    [0xc9276f3cf3c],
-    [0x109276f3cf3c],
-    [0x10049276f3cf3c],
-    [0x10089276f3cf3c],
-    [0x100c9276f3cf3c],
-    [0x10109276f3cf3c],
-    [0x8049276f3cf3c],
-    [0x8089276f3cf3c],
-    [0x80c9276f3cf3c],
-    [0x8109276f3cf3c],
-    [0x18049276f3cf3c],
-    [0x18089276f3cf3c],
-    [0x180c9276f3cf3c],
-    [0x18109276f3cf3c],
-    [0x4049276f3cf3c],
-    [0x4089276f3cf3c],
-    [0x40c9276f3cf3c],
-    [0x4109276f3cf3c],
-    [0x14049276f3cf3c],
-    [0x14089276f3cf3c],
-    [0x140c9276f3cf3c],
-    [0x14109276f3cf3c],
-    [0xc049276f3cf3c],
-    [0xc089276f3cf3c],
-    [0xc0c9276f3cf3c],
-    [0xc109276f3cf3c],
-    [0x1c049276f3cf3c],
-    [0x1c089276f3cf3c],
-    [0x1c0c9276f3cf3c],
-    [0x1c109276f3cf3c],
-    [0x2049276f3cf3c],
-    [0x2089276f3cf3c],
-    [0x20c9276f3cf3c],
-    [0x2109276f3cf3c],
-    [0x12049276f3cf3c],
-    [0x12089276f3cf3c],
-    [0x120c9276f3cf3c],
-    [0x12109276f3cf3c],
-    [0xa049276f3cf3c],
-    [0xa089276f3cf3c],
-    [0xa0c9276f3cf3c],
-    [0xa109276f3cf3c],
-    [0x1a049276f3cf3c],
-    [0x1a089276f3cf3c],
-    [0x1a0c9276f3cf3c],
-    [0x1a109276f3cf3c],
-    [0x6049276f3cf3c],
-    [0x6089276f3cf3c],
-    [0x60c9276f3cf3c],
-    [0x6109276f3cf3c],
-    [0x16049276f3cf3c],
-    [0x16089276f3cf3c],
-    [0x160c9276f3cf3c],
-    [0x16109276f3cf3c],
-    [0xe049276f3cf3c],
-    [0xe089276f3cf3c],
-    [0xe0c9276f3cf3c],
-    [0xe109276f3cf3c],
     [0x1e049276f3cf3c],
     [0x1e089276f3cf3c],
     [0x1e0c9276f3cf3c],
     [0x1e109276f3cf3c],
-    [0x1049276f3cf3c],
-    [0x1089276f3cf3c],
-    [0x10c9276f3cf3c],
-    [0x1109276f3cf3c],
-    [0x11049276f3cf3c],
-    [0x11089276f3cf3c],
-    [0x110c9276f3cf3c],
-    [0x11109276f3cf3c],
-    [0x9049276f3cf3c],
-    [0x9089276f3cf3c],
-    [0x90c9276f3cf3c],
-    [0x9109276f3cf3c],
-    [0x19049276f3cf3c],
-    [0x19089276f3cf3c],
-    [0x190c9276f3cf3c],
-    [0x19109276f3cf3c],
-    [0x5049276f3cf3c],
-    [0x5089276f3cf3c],
-    [0x50c9276f3cf3c],
-    [0x5109276f3cf3c],
-    [0x15049276f3cf3c],
-    [0x15089276f3cf3c],
-    [0x150c9276f3cf3c],
-    [0x15109276f3cf3c],
-    [0xd049276f3cf3c],
-    [0xd089276f3cf3c],
-    [0xd0c9276f3cf3c],
-    [0xd109276f3cf3c],
-    [0x1d049276f3cf3c],
-    [0x1d089276f3cf3c],
-    [0x1d0c9276f3cf3c],
-    [0x1d109276f3cf3c],
-    [0x3049276f3cf3c],
-    [0x3089276f3cf3c],
-    [0x30c9276f3cf3c],
-    [0x3109276f3cf3c],
-    [0x13049276f3cf3c],
-    [0x13089276f3cf3c],
-    [0x130c9276f3cf3c],
-    [0x13109276f3cf3c],
-    [0xb049276f3cf3c],
-    [0xb089276f3cf3c],
-    [0xb0c9276f3cf3c],
-    [0xb109276f3cf3c],
-    [0x1b049276f3cf3c],
-    [0x1b089276f3cf3c],
-    [0x1b0c9276f3cf3c],
-    [0x1b109276f3cf3c],
-    [0x7049276f3cf3c],
-    [0x7089276f3cf3c],
-    [0x70c9276f3cf3c],
-    [0x7109276f3cf3c],
-    [0x17049276f3cf3c],
-    [0x17089276f3cf3c],
-    [0x170c9276f3cf3c],
-    [0x17109276f3cf3c],
-    [0xf049276f3cf3c],
-    [0xf089276f3cf3c],
-    [0xf0c9276f3cf3c],
-    [0xf109276f3cf3c],
+    [0xe049276f3cf3c],
+    [0xe089276f3cf3c],
+    [0xe0c9276f3cf3c],
+    [0xe109276f3cf3c],
+    [0x16049276f3cf3c],
+    [0x16089276f3cf3c],
+    [0x160c9276f3cf3c],
+    [0x16109276f3cf3c],
+    [0x6049276f3cf3c],
+    [0x6089276f3cf3c],
+    [0x60c9276f3cf3c],
+    [0x6109276f3cf3c],
+    [0x1a049276f3cf3c],
+    [0x1a089276f3cf3c],
+    [0x1a0c9276f3cf3c],
+    [0x1a109276f3cf3c],
+    [0xa049276f3cf3c],
+    [0xa089276f3cf3c],
+    [0xa0c9276f3cf3c],
+    [0xa109276f3cf3c],
+    [0x12049276f3cf3c],
+    [0x12089276f3cf3c],
+    [0x120c9276f3cf3c],
+    [0x12109276f3cf3c],
+    [0x2049276f3cf3c],
+    [0x2089276f3cf3c],
+    [0x20c9276f3cf3c],
+    [0x2109276f3cf3c],
+    [0x1c049276f3cf3c],
+    [0x1c089276f3cf3c],
+    [0x1c0c9276f3cf3c],
+    [0x1c109276f3cf3c],
+    [0xc049276f3cf3c],
+    [0xc089276f3cf3c],
+    [0xc0c9276f3cf3c],
+    [0xc109276f3cf3c],
+    [0x14049276f3cf3c],
+    [0x14089276f3cf3c],
+    [0x140c9276f3cf3c],
+    [0x14109276f3cf3c],
+    [0x4049276f3cf3c],
+    [0x4089276f3cf3c],
+    [0x40c9276f3cf3c],
+    [0x4109276f3cf3c],
+    [0x18049276f3cf3c],
+    [0x18089276f3cf3c],
+    [0x180c9276f3cf3c],
+    [0x18109276f3cf3c],
+    [0x8049276f3cf3c],
+    [0x8089276f3cf3c],
+    [0x80c9276f3cf3c],
+    [0x8109276f3cf3c],
+    [0x10049276f3cf3c],
+    [0x10089276f3cf3c],
+    [0x100c9276f3cf3c],
+    [0x10109276f3cf3c],
+    [0x49276f3cf3c],
+    [0x89276f3cf3c],
+    [0xc9276f3cf3c],
+    [0x109276f3cf3c],
     [0x1f049276f3cf3c],
     [0x1f089276f3cf3c],
     [0x1f0c9276f3cf3c],
     [0x1f109276f3cf3c],
-    [0x849276f3cf3c],
-    [0x889276f3cf3c],
-    [0x8c9276f3cf3c],
-    [0x909276f3cf3c],
-    [0x10849276f3cf3c],
-    [0x10889276f3cf3c],
-    [0x108c9276f3cf3c],
-    [0x10909276f3cf3c],
-    [0x8849276f3cf3c],
-    [0x8889276f3cf3c],
-    [0x88c9276f3cf3c],
-    [0x8909276f3cf3c],
-    [0x18849276f3cf3c],
-    [0x18889276f3cf3c],
-    [0x188c9276f3cf3c],
-    [0x18909276f3cf3c],
-    [0x4849276f3cf3c],
-    [0x4889276f3cf3c],
-    [0x48c9276f3cf3c],
-    [0x4909276f3cf3c],
-    [0x14849276f3cf3c],
-    [0x14889276f3cf3c],
-    [0x148c9276f3cf3c],
-    [0x14909276f3cf3c],
-    [0xc849276f3cf3c],
-    [0xc889276f3cf3c],
-    [0xc8c9276f3cf3c],
-    [0xc909276f3cf3c],
-    [0x1c849276f3cf3c],
-    [0x1c889276f3cf3c],
-    [0x1c8c9276f3cf3c],
-    [0x1c909276f3cf3c],
-    [0x2849276f3cf3c],
-    [0x2889276f3cf3c],
-    [0x28c9276f3cf3c],
-    [0x2909276f3cf3c],
-    [0x12849276f3cf3c],
-    [0x12889276f3cf3c],
-    [0x128c9276f3cf3c],
-    [0x12909276f3cf3c],
-    [0xa849276f3cf3c],
-    [0xa889276f3cf3c],
-    [0xa8c9276f3cf3c],
-    [0xa909276f3cf3c],
-    [0x1a849276f3cf3c],
-    [0x1a889276f3cf3c],
-    [0x1a8c9276f3cf3c],
-    [0x1a909276f3cf3c],
-    [0x6849276f3cf3c],
-    [0x6889276f3cf3c],
-    [0x68c9276f3cf3c],
-    [0x6909276f3cf3c],
-    [0x16849276f3cf3c],
-    [0x16889276f3cf3c],
-    [0x168c9276f3cf3c],
-    [0x16909276f3cf3c],
-    [0xe849276f3cf3c],
-    [0xe889276f3cf3c],
-    [0xe8c9276f3cf3c],
-    [0xe909276f3cf3c],
+    [0xf049276f3cf3c],
+    [0xf089276f3cf3c],
+    [0xf0c9276f3cf3c],
+    [0xf109276f3cf3c],
+    [0x17049276f3cf3c],
+    [0x17089276f3cf3c],
+    [0x170c9276f3cf3c],
+    [0x17109276f3cf3c],
+    [0x7049276f3cf3c],
+    [0x7089276f3cf3c],
+    [0x70c9276f3cf3c],
+    [0x7109276f3cf3c],
+    [0x1b049276f3cf3c],
+    [0x1b089276f3cf3c],
+    [0x1b0c9276f3cf3c],
+    [0x1b109276f3cf3c],
+    [0xb049276f3cf3c],
+    [0xb089276f3cf3c],
+    [0xb0c9276f3cf3c],
+    [0xb109276f3cf3c],
+    [0x13049276f3cf3c],
+    [0x13089276f3cf3c],
+    [0x130c9276f3cf3c],
+    [0x13109276f3cf3c],
+    [0x3049276f3cf3c],
+    [0x3089276f3cf3c],
+    [0x30c9276f3cf3c],
+    [0x3109276f3cf3c],
+    [0x1d049276f3cf3c],
+    [0x1d089276f3cf3c],
+    [0x1d0c9276f3cf3c],
+    [0x1d109276f3cf3c],
+    [0xd049276f3cf3c],
+    [0xd089276f3cf3c],
+    [0xd0c9276f3cf3c],
+    [0xd109276f3cf3c],
+    [0x15049276f3cf3c],
+    [0x15089276f3cf3c],
+    [0x150c9276f3cf3c],
+    [0x15109276f3cf3c],
+    [0x5049276f3cf3c],
+    [0x5089276f3cf3c],
+    [0x50c9276f3cf3c],
+    [0x5109276f3cf3c],
+    [0x19049276f3cf3c],
+    [0x19089276f3cf3c],
+    [0x190c9276f3cf3c],
+    [0x19109276f3cf3c],
+    [0x9049276f3cf3c],
+    [0x9089276f3cf3c],
+    [0x90c9276f3cf3c],
+    [0x9109276f3cf3c],
+    [0x11049276f3cf3c],
+    [0x11089276f3cf3c],
+    [0x110c9276f3cf3c],
+    [0x11109276f3cf3c],
+    [0x1049276f3cf3c],
+    [0x1089276f3cf3c],
+    [0x10c9276f3cf3c],
+    [0x1109276f3cf3c],
     [0x1e849276f3cf3c],
     [0x1e889276f3cf3c],
     [0x1e8c9276f3cf3c],
     [0x1e909276f3cf3c],
-    [0x1849276f3cf3c],
-    [0x1889276f3cf3c],
-    [0x18c9276f3cf3c],
-    [0x1909276f3cf3c],
-    [0x11849276f3cf3c],
-    [0x11889276f3cf3c],
-    [0x118c9276f3cf3c],
-    [0x11909276f3cf3c],
-    [0x9849276f3cf3c],
-    [0x9889276f3cf3c],
-    [0x98c9276f3cf3c],
-    [0x9909276f3cf3c],
-    [0x19849276f3cf3c],
-    [0x19889276f3cf3c],
-    [0x198c9276f3cf3c],
-    [0x19909276f3cf3c],
-    [0x5849276f3cf3c],
-    [0x5889276f3cf3c],
-    [0x58c9276f3cf3c],
-    [0x5909276f3cf3c],
-    [0x15849276f3cf3c],
-    [0x15889276f3cf3c],
-    [0x158c9276f3cf3c],
-    [0x15909276f3cf3c],
-    [0xd849276f3cf3c],
-    [0xd889276f3cf3c],
-    [0xd8c9276f3cf3c],
-    [0xd909276f3cf3c],
-    [0x1d849276f3cf3c],
-    [0x1d889276f3cf3c],
-    [0x1d8c9276f3cf3c],
-    [0x1d909276f3cf3c],
-    [0x3849276f3cf3c],
-    [0x3889276f3cf3c],
-    [0x38c9276f3cf3c],
-    [0x3909276f3cf3c],
-    [0x13849276f3cf3c],
-    [0x13889276f3cf3c],
-    [0x138c9276f3cf3c],
-    [0x13909276f3cf3c],
-    [0xb849276f3cf3c],
-    [0xb889276f3cf3c],
-    [0xb8c9276f3cf3c],
-    [0xb909276f3cf3c],
-    [0x1b849276f3cf3c],
-    [0x1b889276f3cf3c],
-    [0x1b8c9276f3cf3c],
-    [0x1b909276f3cf3c],
-    [0x7849276f3cf3c],
-    [0x7889276f3cf3c],
-    [0x78c9276f3cf3c],
-    [0x7909276f3cf3c],
-    [0x17849276f3cf3c],
-    [0x17889276f3cf3c],
-    [0x178c9276f3cf3c],
-    [0x17909276f3cf3c],
-    [0xf849276f3cf3c],
-    [0xf889276f3cf3c],
-    [0xf8c9276f3cf3c],
-    [0xf909276f3cf3c],
+    [0xe849276f3cf3c],
+    [0xe889276f3cf3c],
+    [0xe8c9276f3cf3c],
+    [0xe909276f3cf3c],
+    [0x16849276f3cf3c],
+    [0x16889276f3cf3c],
+    [0x168c9276f3cf3c],
+    [0x16909276f3cf3c],
+    [0x6849276f3cf3c],
+    [0x6889276f3cf3c],
+    [0x68c9276f3cf3c],
+    [0x6909276f3cf3c],
+    [0x1a849276f3cf3c],
+    [0x1a889276f3cf3c],
+    [0x1a8c9276f3cf3c],
+    [0x1a909276f3cf3c],
+    [0xa849276f3cf3c],
+    [0xa889276f3cf3c],
+    [0xa8c9276f3cf3c],
+    [0xa909276f3cf3c],
+    [0x12849276f3cf3c],
+    [0x12889276f3cf3c],
+    [0x128c9276f3cf3c],
+    [0x12909276f3cf3c],
+    [0x2849276f3cf3c],
+    [0x2889276f3cf3c],
+    [0x28c9276f3cf3c],
+    [0x2909276f3cf3c],
+    [0x1c849276f3cf3c],
+    [0x1c889276f3cf3c],
+    [0x1c8c9276f3cf3c],
+    [0x1c909276f3cf3c],
+    [0xc849276f3cf3c],
+    [0xc889276f3cf3c],
+    [0xc8c9276f3cf3c],
+    [0xc909276f3cf3c],
+    [0x14849276f3cf3c],
+    [0x14889276f3cf3c],
+    [0x148c9276f3cf3c],
+    [0x14909276f3cf3c],
+    [0x4849276f3cf3c],
+    [0x4889276f3cf3c],
+    [0x48c9276f3cf3c],
+    [0x4909276f3cf3c],
+    [0x18849276f3cf3c],
+    [0x18889276f3cf3c],
+    [0x188c9276f3cf3c],
+    [0x18909276f3cf3c],
+    [0x8849276f3cf3c],
+    [0x8889276f3cf3c],
+    [0x88c9276f3cf3c],
+    [0x8909276f3cf3c],
+    [0x10849276f3cf3c],
+    [0x10889276f3cf3c],
+    [0x108c9276f3cf3c],
+    [0x10909276f3cf3c],
+    [0x849276f3cf3c],
+    [0x889276f3cf3c],
+    [0x8c9276f3cf3c],
+    [0x909276f3cf3c],
     [0x1f849276f3cf3c],
     [0x1f889276f3cf3c],
     [0x1f8c9276f3cf3c],
     [0x1f909276f3cf3c],
-    [0x449276f3cf3c],
-    [0x489276f3cf3c],
-    [0x4c9276f3cf3c],
-    [0x509276f3cf3c],
-    [0x10449276f3cf3c],
-    [0x10489276f3cf3c],
-    [0x104c9276f3cf3c],
-    [0x10509276f3cf3c],
-    [0x8449276f3cf3c],
-    [0x8489276f3cf3c],
-    [0x84c9276f3cf3c],
-    [0x8509276f3cf3c],
-    [0x18449276f3cf3c],
-    [0x18489276f3cf3c],
-    [0x184c9276f3cf3c],
-    [0x18509276f3cf3c],
-    [0x4449276f3cf3c],
-    [0x4489276f3cf3c],
-    [0x44c9276f3cf3c],
-    [0x4509276f3cf3c],
-    [0x14449276f3cf3c],
-    [0x14489276f3cf3c],
-    [0x144c9276f3cf3c],
-    [0x14509276f3cf3c],
-    [0xc449276f3cf3c],
-    [0xc489276f3cf3c],
-    [0xc4c9276f3cf3c],
-    [0xc509276f3cf3c],
-    [0x1c449276f3cf3c],
-    [0x1c489276f3cf3c],
-    [0x1c4c9276f3cf3c],
-    [0x1c509276f3cf3c],
-    [0x2449276f3cf3c],
-    [0x2489276f3cf3c],
-    [0x24c9276f3cf3c],
-    [0x2509276f3cf3c],
-    [0x12449276f3cf3c],
-    [0x12489276f3cf3c],
-    [0x124c9276f3cf3c],
-    [0x12509276f3cf3c],
-    [0xa449276f3cf3c],
-    [0xa489276f3cf3c],
-    [0xa4c9276f3cf3c],
-    [0xa509276f3cf3c],
-    [0x1a449276f3cf3c],
-    [0x1a489276f3cf3c],
-    [0x1a4c9276f3cf3c],
-    [0x1a509276f3cf3c],
-    [0x6449276f3cf3c],
-    [0x6489276f3cf3c],
-    [0x64c9276f3cf3c],
-    [0x6509276f3cf3c],
-    [0x16449276f3cf3c],
-    [0x16489276f3cf3c],
-    [0x164c9276f3cf3c],
-    [0x16509276f3cf3c],
-    [0xe449276f3cf3c],
-    [0xe489276f3cf3c],
-    [0xe4c9276f3cf3c],
-    [0xe509276f3cf3c],
+    [0xf849276f3cf3c],
+    [0xf889276f3cf3c],
+    [0xf8c9276f3cf3c],
+    [0xf909276f3cf3c],
+    [0x17849276f3cf3c],
+    [0x17889276f3cf3c],
+    [0x178c9276f3cf3c],
+    [0x17909276f3cf3c],
+    [0x7849276f3cf3c],
+    [0x7889276f3cf3c],
+    [0x78c9276f3cf3c],
+    [0x7909276f3cf3c],
+    [0x1b849276f3cf3c],
+    [0x1b889276f3cf3c],
+    [0x1b8c9276f3cf3c],
+    [0x1b909276f3cf3c],
+    [0xb849276f3cf3c],
+    [0xb889276f3cf3c],
+    [0xb8c9276f3cf3c],
+    [0xb909276f3cf3c],
+    [0x13849276f3cf3c],
+    [0x13889276f3cf3c],
+    [0x138c9276f3cf3c],
+    [0x13909276f3cf3c],
+    [0x3849276f3cf3c],
+    [0x3889276f3cf3c],
+    [0x38c9276f3cf3c],
+    [0x3909276f3cf3c],
+    [0x1d849276f3cf3c],
+    [0x1d889276f3cf3c],
+    [0x1d8c9276f3cf3c],
+    [0x1d909276f3cf3c],
+    [0xd849276f3cf3c],
+    [0xd889276f3cf3c],
+    [0xd8c9276f3cf3c],
+    [0xd909276f3cf3c],
+    [0x15849276f3cf3c],
+    [0x15889276f3cf3c],
+    [0x158c9276f3cf3c],
+    [0x15909276f3cf3c],
+    [0x5849276f3cf3c],
+    [0x5889276f3cf3c],
+    [0x58c9276f3cf3c],
+    [0x5909276f3cf3c],
+    [0x19849276f3cf3c],
+    [0x19889276f3cf3c],
+    [0x198c9276f3cf3c],
+    [0x19909276f3cf3c],
+    [0x9849276f3cf3c],
+    [0x9889276f3cf3c],
+    [0x98c9276f3cf3c],
+    [0x9909276f3cf3c],
+    [0x11849276f3cf3c],
+    [0x11889276f3cf3c],
+    [0x118c9276f3cf3c],
+    [0x11909276f3cf3c],
+    [0x1849276f3cf3c],
+    [0x1889276f3cf3c],
+    [0x18c9276f3cf3c],
+    [0x1909276f3cf3c],
     [0x1e449276f3cf3c],
     [0x1e489276f3cf3c],
     [0x1e4c9276f3cf3c],
     [0x1e509276f3cf3c],
-    [0x1449276f3cf3c],
-    [0x1489276f3cf3c],
-    [0x14c9276f3cf3c],
-    [0x1509276f3cf3c],
-    [0x11449276f3cf3c],
-    [0x11489276f3cf3c],
-    [0x114c9276f3cf3c],
-    [0x11509276f3cf3c],
-    [0x9449276f3cf3c],
-    [0x9489276f3cf3c],
-    [0x94c9276f3cf3c],
-    [0x9509276f3cf3c],
-    [0x19449276f3cf3c],
-    [0x19489276f3cf3c],
-    [0x194c9276f3cf3c],
-    [0x19509276f3cf3c],
-    [0x5449276f3cf3c],
-    [0x5489276f3cf3c],
-    [0x54c9276f3cf3c],
-    [0x5509276f3cf3c],
-    [0x15449276f3cf3c],
-    [0x15489276f3cf3c],
-    [0x154c9276f3cf3c],
-    [0x15509276f3cf3c],
-    [0xd449276f3cf3c],
-    [0xd489276f3cf3c],
-    [0xd4c9276f3cf3c],
-    [0xd509276f3cf3c],
-    [0x1d449276f3cf3c],
-    [0x1d489276f3cf3c],
-    [0x1d4c9276f3cf3c],
-    [0x1d509276f3cf3c],
-    [0x3449276f3cf3c],
-    [0x3489276f3cf3c],
-    [0x34c9276f3cf3c],
-    [0x3509276f3cf3c],
-    [0x13449276f3cf3c],
-    [0x13489276f3cf3c],
-    [0x134c9276f3cf3c],
-    [0x13509276f3cf3c],
-    [0xb449276f3cf3c],
-    [0xb489276f3cf3c],
-    [0xb4c9276f3cf3c],
-    [0xb509276f3cf3c],
-    [0x1b449276f3cf3c],
-    [0x1b489276f3cf3c],
-    [0x1b4c9276f3cf3c],
-    [0x1b509276f3cf3c],
-    [0x7449276f3cf3c],
-    [0x7489276f3cf3c],
-    [0x74c9276f3cf3c],
-    [0x7509276f3cf3c],
-    [0x17449276f3cf3c],
-    [0x17489276f3cf3c],
-    [0x174c9276f3cf3c],
-    [0x17509276f3cf3c],
-    [0xf449276f3cf3c],
-    [0xf489276f3cf3c],
-    [0xf4c9276f3cf3c],
-    [0xf509276f3cf3c],
+    [0xe449276f3cf3c],
+    [0xe489276f3cf3c],
+    [0xe4c9276f3cf3c],
+    [0xe509276f3cf3c],
+    [0x16449276f3cf3c],
+    [0x16489276f3cf3c],
+    [0x164c9276f3cf3c],
+    [0x16509276f3cf3c],
+    [0x6449276f3cf3c],
+    [0x6489276f3cf3c],
+    [0x64c9276f3cf3c],
+    [0x6509276f3cf3c],
+    [0x1a449276f3cf3c],
+    [0x1a489276f3cf3c],
+    [0x1a4c9276f3cf3c],
+    [0x1a509276f3cf3c],
+    [0xa449276f3cf3c],
+    [0xa489276f3cf3c],
+    [0xa4c9276f3cf3c],
+    [0xa509276f3cf3c],
+    [0x12449276f3cf3c],
+    [0x12489276f3cf3c],
+    [0x124c9276f3cf3c],
+    [0x12509276f3cf3c],
+    [0x2449276f3cf3c],
+    [0x2489276f3cf3c],
+    [0x24c9276f3cf3c],
+    [0x2509276f3cf3c],
+    [0x1c449276f3cf3c],
+    [0x1c489276f3cf3c],
+    [0x1c4c9276f3cf3c],
+    [0x1c509276f3cf3c],
+    [0xc449276f3cf3c],
+    [0xc489276f3cf3c],
+    [0xc4c9276f3cf3c],
+    [0xc509276f3cf3c],
+    [0x14449276f3cf3c],
+    [0x14489276f3cf3c],
+    [0x144c9276f3cf3c],
+    [0x14509276f3cf3c],
+    [0x4449276f3cf3c],
+    [0x4489276f3cf3c],
+    [0x44c9276f3cf3c],
+    [0x4509276f3cf3c],
+    [0x18449276f3cf3c],
+    [0x18489276f3cf3c],
+    [0x184c9276f3cf3c],
+    [0x18509276f3cf3c],
+    [0x8449276f3cf3c],
+    [0x8489276f3cf3c],
+    [0x84c9276f3cf3c],
+    [0x8509276f3cf3c],
+    [0x10449276f3cf3c],
+    [0x10489276f3cf3c],
+    [0x104c9276f3cf3c],
+    [0x10509276f3cf3c],
+    [0x449276f3cf3c],
+    [0x489276f3cf3c],
+    [0x4c9276f3cf3c],
+    [0x509276f3cf3c],
     [0x1f449276f3cf3c],
     [0x1f489276f3cf3c],
     [0x1f4c9276f3cf3c],
     [0x1f509276f3cf3c],
-    [0xc49276f3cf3c],
-    [0xc89276f3cf3c],
-    [0xcc9276f3cf3c],
-    [0xd09276f3cf3c],
-    [0x10c49276f3cf3c],
-    [0x10c89276f3cf3c],
-    [0x10cc9276f3cf3c],
-    [0x10d09276f3cf3c],
-    [0x8c49276f3cf3c],
-    [0x8c89276f3cf3c],
-    [0x8cc9276f3cf3c],
-    [0x8d09276f3cf3c],
-    [0x18c49276f3cf3c],
-    [0x18c89276f3cf3c],
-    [0x18cc9276f3cf3c],
-    [0x18d09276f3cf3c],
-    [0x4c49276f3cf3c],
-    [0x4c89276f3cf3c],
-    [0x4cc9276f3cf3c],
-    [0x4d09276f3cf3c],
-    [0x14c49276f3cf3c],
-    [0x14c89276f3cf3c],
-    [0x14cc9276f3cf3c],
-    [0x14d09276f3cf3c],
-    [0xcc49276f3cf3c],
-    [0xcc89276f3cf3c],
-    [0xccc9276f3cf3c],
-    [0xcd09276f3cf3c],
-    [0x1cc49276f3cf3c],
-    [0x1cc89276f3cf3c],
-    [0x1ccc9276f3cf3c],
-    [0x1cd09276f3cf3c],
-    [0x2c49276f3cf3c],
-    [0x2c89276f3cf3c],
-    [0x2cc9276f3cf3c],
-    [0x2d09276f3cf3c],
-    [0x12c49276f3cf3c],
-    [0x12c89276f3cf3c],
-    [0x12cc9276f3cf3c],
-    [0x12d09276f3cf3c],
-    [0xac49276f3cf3c],
-    [0xac89276f3cf3c],
-    [0xacc9276f3cf3c],
-    [0xad09276f3cf3c],
-    [0x1ac49276f3cf3c],
-    [0x1ac89276f3cf3c],
-    [0x1acc9276f3cf3c],
-    [0x1ad09276f3cf3c],
-    [0x6c49276f3cf3c],
-    [0x6c89276f3cf3c],
-    [0x6cc9276f3cf3c],
-    [0x6d09276f3cf3c],
-    [0x16c49276f3cf3c],
-    [0x16c89276f3cf3c],
-    [0x16cc9276f3cf3c],
-    [0x16d09276f3cf3c],
-    [0xec49276f3cf3c],
-    [0xec89276f3cf3c],
-    [0xecc9276f3cf3c],
-    [0xed09276f3cf3c],
+    [0xf449276f3cf3c],
+    [0xf489276f3cf3c],
+    [0xf4c9276f3cf3c],
+    [0xf509276f3cf3c],
+    [0x17449276f3cf3c],
+    [0x17489276f3cf3c],
+    [0x174c9276f3cf3c],
+    [0x17509276f3cf3c],
+    [0x7449276f3cf3c],
+    [0x7489276f3cf3c],
+    [0x74c9276f3cf3c],
+    [0x7509276f3cf3c],
+    [0x1b449276f3cf3c],
+    [0x1b489276f3cf3c],
+    [0x1b4c9276f3cf3c],
+    [0x1b509276f3cf3c],
+    [0xb449276f3cf3c],
+    [0xb489276f3cf3c],
+    [0xb4c9276f3cf3c],
+    [0xb509276f3cf3c],
+    [0x13449276f3cf3c],
+    [0x13489276f3cf3c],
+    [0x134c9276f3cf3c],
+    [0x13509276f3cf3c],
+    [0x3449276f3cf3c],
+    [0x3489276f3cf3c],
+    [0x34c9276f3cf3c],
+    [0x3509276f3cf3c],
+    [0x1d449276f3cf3c],
+    [0x1d489276f3cf3c],
+    [0x1d4c9276f3cf3c],
+    [0x1d509276f3cf3c],
+    [0xd449276f3cf3c],
+    [0xd489276f3cf3c],
+    [0xd4c9276f3cf3c],
+    [0xd509276f3cf3c],
+    [0x15449276f3cf3c],
+    [0x15489276f3cf3c],
+    [0x154c9276f3cf3c],
+    [0x15509276f3cf3c],
+    [0x5449276f3cf3c],
+    [0x5489276f3cf3c],
+    [0x54c9276f3cf3c],
+    [0x5509276f3cf3c],
+    [0x19449276f3cf3c],
+    [0x19489276f3cf3c],
+    [0x194c9276f3cf3c],
+    [0x19509276f3cf3c],
+    [0x9449276f3cf3c],
+    [0x9489276f3cf3c],
+    [0x94c9276f3cf3c],
+    [0x9509276f3cf3c],
+    [0x11449276f3cf3c],
+    [0x11489276f3cf3c],
+    [0x114c9276f3cf3c],
+    [0x11509276f3cf3c],
+    [0x1449276f3cf3c],
+    [0x1489276f3cf3c],
+    [0x14c9276f3cf3c],
+    [0x1509276f3cf3c],
     [0x1ec49276f3cf3c],
     [0x1ec89276f3cf3c],
     [0x1ecc9276f3cf3c],
     [0x1ed09276f3cf3c],
-    [0x1c49276f3cf3c],
-    [0x1c89276f3cf3c],
-    [0x1cc9276f3cf3c],
-    [0x1d09276f3cf3c],
-    [0x11c49276f3cf3c],
-    [0x11c89276f3cf3c],
-    [0x11cc9276f3cf3c],
-    [0x11d09276f3cf3c],
-    [0x9c49276f3cf3c],
-    [0x9c89276f3cf3c],
-    [0x9cc9276f3cf3c],
-    [0x9d09276f3cf3c],
-    [0x19c49276f3cf3c],
-    [0x19c89276f3cf3c],
-    [0x19cc9276f3cf3c],
-    [0x19d09276f3cf3c],
-    [0x5c49276f3cf3c],
-    [0x5c89276f3cf3c],
-    [0x5cc9276f3cf3c],
-    [0x5d09276f3cf3c],
-    [0x15c49276f3cf3c],
-    [0x15c89276f3cf3c],
-    [0x15cc9276f3cf3c],
-    [0x15d09276f3cf3c],
-    [0xdc49276f3cf3c],
-    [0xdc89276f3cf3c],
-    [0xdcc9276f3cf3c],
-    [0xdd09276f3cf3c],
-    [0x1dc49276f3cf3c],
-    [0x1dc89276f3cf3c],
-    [0x1dcc9276f3cf3c],
-    [0x1dd09276f3cf3c],
-    [0x3c49276f3cf3c],
-    [0x3c89276f3cf3c],
-    [0x3cc9276f3cf3c],
-    [0x3d09276f3cf3c],
-    [0x13c49276f3cf3c],
-    [0x13c89276f3cf3c],
-    [0x13cc9276f3cf3c],
-    [0x13d09276f3cf3c],
-    [0xbc49276f3cf3c],
-    [0xbc89276f3cf3c],
-    [0xbcc9276f3cf3c],
-    [0xbd09276f3cf3c],
-    [0x1bc49276f3cf3c],
-    [0x1bc89276f3cf3c],
-    [0x1bcc9276f3cf3c],
-    [0x1bd09276f3cf3c],
-    [0x7c49276f3cf3c],
-    [0x7c89276f3cf3c],
-    [0x7cc9276f3cf3c],
-    [0x7d09276f3cf3c],
-    [0x17c49276f3cf3c],
-    [0x17c89276f3cf3c],
-    [0x17cc9276f3cf3c],
-    [0x17d09276f3cf3c],
-    [0xfc49276f3cf3c],
-    [0xfc89276f3cf3c],
-    [0xfcc9276f3cf3c],
-    [0xfd09276f3cf3c],
+    [0xec49276f3cf3c],
+    [0xec89276f3cf3c],
+    [0xecc9276f3cf3c],
+    [0xed09276f3cf3c],
+    [0x16c49276f3cf3c],
+    [0x16c89276f3cf3c],
+    [0x16cc9276f3cf3c],
+    [0x16d09276f3cf3c],
+    [0x6c49276f3cf3c],
+    [0x6c89276f3cf3c],
+    [0x6cc9276f3cf3c],
+    [0x6d09276f3cf3c],
+    [0x1ac49276f3cf3c],
+    [0x1ac89276f3cf3c],
+    [0x1acc9276f3cf3c],
+    [0x1ad09276f3cf3c],
+    [0xac49276f3cf3c],
+    [0xac89276f3cf3c],
+    [0xacc9276f3cf3c],
+    [0xad09276f3cf3c],
+    [0x12c49276f3cf3c],
+    [0x12c89276f3cf3c],
+    [0x12cc9276f3cf3c],
+    [0x12d09276f3cf3c],
+    [0x2c49276f3cf3c],
+    [0x2c89276f3cf3c],
+    [0x2cc9276f3cf3c],
+    [0x2d09276f3cf3c],
+    [0x1cc49276f3cf3c],
+    [0x1cc89276f3cf3c],
+    [0x1ccc9276f3cf3c],
+    [0x1cd09276f3cf3c],
+    [0xcc49276f3cf3c],
+    [0xcc89276f3cf3c],
+    [0xccc9276f3cf3c],
+    [0xcd09276f3cf3c],
+    [0x14c49276f3cf3c],
+    [0x14c89276f3cf3c],
+    [0x14cc9276f3cf3c],
+    [0x14d09276f3cf3c],
+    [0x4c49276f3cf3c],
+    [0x4c89276f3cf3c],
+    [0x4cc9276f3cf3c],
+    [0x4d09276f3cf3c],
+    [0x18c49276f3cf3c],
+    [0x18c89276f3cf3c],
+    [0x18cc9276f3cf3c],
+    [0x18d09276f3cf3c],
+    [0x8c49276f3cf3c],
+    [0x8c89276f3cf3c],
+    [0x8cc9276f3cf3c],
+    [0x8d09276f3cf3c],
+    [0x10c49276f3cf3c],
+    [0x10c89276f3cf3c],
+    [0x10cc9276f3cf3c],
+    [0x10d09276f3cf3c],
+    [0xc49276f3cf3c],
+    [0xc89276f3cf3c],
+    [0xcc9276f3cf3c],
+    [0xd09276f3cf3c],
     [0x1fc49276f3cf3c],
     [0x1fc89276f3cf3c],
     [0x1fcc9276f3cf3c],
     [0x1fd09276f3cf3c],
-    [0x249276f3cf3c],
-    [0x289276f3cf3c],
-    [0x2c9276f3cf3c],
-    [0x309276f3cf3c],
-    [0x10249276f3cf3c],
-    [0x10289276f3cf3c],
-    [0x102c9276f3cf3c],
-    [0x10309276f3cf3c],
-    [0x8249276f3cf3c],
-    [0x8289276f3cf3c],
-    [0x82c9276f3cf3c],
-    [0x8309276f3cf3c],
-    [0x18249276f3cf3c],
-    [0x18289276f3cf3c],
-    [0x182c9276f3cf3c],
-    [0x18309276f3cf3c],
-    [0x4249276f3cf3c],
-    [0x4289276f3cf3c],
-    [0x42c9276f3cf3c],
-    [0x4309276f3cf3c],
-    [0x14249276f3cf3c],
-    [0x14289276f3cf3c],
-    [0x142c9276f3cf3c],
-    [0x14309276f3cf3c],
-    [0xc249276f3cf3c],
-    [0xc289276f3cf3c],
-    [0xc2c9276f3cf3c],
-    [0xc309276f3cf3c],
-    [0x1c249276f3cf3c],
-    [0x1c289276f3cf3c],
-    [0x1c2c9276f3cf3c],
-    [0x1c309276f3cf3c],
-    [0x2249276f3cf3c],
-    [0x2289276f3cf3c],
-    [0x22c9276f3cf3c],
-    [0x2309276f3cf3c],
-    [0x12249276f3cf3c],
-    [0x12289276f3cf3c],
-    [0x122c9276f3cf3c],
-    [0x12309276f3cf3c],
-    [0xa249276f3cf3c],
-    [0xa289276f3cf3c],
-    [0xa2c9276f3cf3c],
-    [0xa309276f3cf3c],
-    [0x1a249276f3cf3c],
-    [0x1a289276f3cf3c],
-    [0x1a2c9276f3cf3c],
-    [0x1a309276f3cf3c],
-    [0x6249276f3cf3c],
-    [0x6289276f3cf3c],
-    [0x62c9276f3cf3c],
-    [0x6309276f3cf3c],
-    [0x16249276f3cf3c],
-    [0x16289276f3cf3c],
-    [0x162c9276f3cf3c],
-    [0x16309276f3cf3c],
-    [0xe249276f3cf3c],
-    [0xe289276f3cf3c],
-    [0xe2c9276f3cf3c],
-    [0xe309276f3cf3c],
+    [0xfc49276f3cf3c],
+    [0xfc89276f3cf3c],
+    [0xfcc9276f3cf3c],
+    [0xfd09276f3cf3c],
+    [0x17c49276f3cf3c],
+    [0x17c89276f3cf3c],
+    [0x17cc9276f3cf3c],
+    [0x17d09276f3cf3c],
+    [0x7c49276f3cf3c],
+    [0x7c89276f3cf3c],
+    [0x7cc9276f3cf3c],
+    [0x7d09276f3cf3c],
+    [0x1bc49276f3cf3c],
+    [0x1bc89276f3cf3c],
+    [0x1bcc9276f3cf3c],
+    [0x1bd09276f3cf3c],
+    [0xbc49276f3cf3c],
+    [0xbc89276f3cf3c],
+    [0xbcc9276f3cf3c],
+    [0xbd09276f3cf3c],
+    [0x13c49276f3cf3c],
+    [0x13c89276f3cf3c],
+    [0x13cc9276f3cf3c],
+    [0x13d09276f3cf3c],
+    [0x3c49276f3cf3c],
+    [0x3c89276f3cf3c],
+    [0x3cc9276f3cf3c],
+    [0x3d09276f3cf3c],
+    [0x1dc49276f3cf3c],
+    [0x1dc89276f3cf3c],
+    [0x1dcc9276f3cf3c],
+    [0x1dd09276f3cf3c],
+    [0xdc49276f3cf3c],
+    [0xdc89276f3cf3c],
+    [0xdcc9276f3cf3c],
+    [0xdd09276f3cf3c],
+    [0x15c49276f3cf3c],
+    [0x15c89276f3cf3c],
+    [0x15cc9276f3cf3c],
+    [0x15d09276f3cf3c],
+    [0x5c49276f3cf3c],
+    [0x5c89276f3cf3c],
+    [0x5cc9276f3cf3c],
+    [0x5d09276f3cf3c],
+    [0x19c49276f3cf3c],
+    [0x19c89276f3cf3c],
+    [0x19cc9276f3cf3c],
+    [0x19d09276f3cf3c],
+    [0x9c49276f3cf3c],
+    [0x9c89276f3cf3c],
+    [0x9cc9276f3cf3c],
+    [0x9d09276f3cf3c],
+    [0x11c49276f3cf3c],
+    [0x11c89276f3cf3c],
+    [0x11cc9276f3cf3c],
+    [0x11d09276f3cf3c],
+    [0x1c49276f3cf3c],
+    [0x1c89276f3cf3c],
+    [0x1cc9276f3cf3c],
+    [0x1d09276f3cf3c],
     [0x1e249276f3cf3c],
     [0x1e289276f3cf3c],
     [0x1e2c9276f3cf3c],
     [0x1e309276f3cf3c],
-    [0x1249276f3cf3c],
-    [0x1289276f3cf3c],
-    [0x12c9276f3cf3c],
-    [0x1309276f3cf3c],
-    [0x11249276f3cf3c],
-    [0x11289276f3cf3c],
-    [0x112c9276f3cf3c],
-    [0x11309276f3cf3c],
-    [0x9249276f3cf3c],
-    [0x9289276f3cf3c],
-    [0x92c9276f3cf3c],
-    [0x9309276f3cf3c],
-    [0x19249276f3cf3c],
-    [0x19289276f3cf3c],
-    [0x192c9276f3cf3c],
-    [0x19309276f3cf3c],
-    [0x5249276f3cf3c],
-    [0x5289276f3cf3c],
-    [0x52c9276f3cf3c],
-    [0x5309276f3cf3c],
-    [0x15249276f3cf3c],
-    [0x15289276f3cf3c],
-    [0x152c9276f3cf3c],
-    [0x15309276f3cf3c],
-    [0xd249276f3cf3c],
-    [0xd289276f3cf3c],
-    [0xd2c9276f3cf3c],
-    [0xd309276f3cf3c],
-    [0x1d249276f3cf3c],
-    [0x1d289276f3cf3c],
-    [0x1d2c9276f3cf3c],
-    [0x1d309276f3cf3c],
-    [0x3249276f3cf3c],
-    [0x3289276f3cf3c],
-    [0x32c9276f3cf3c],
-    [0x3309276f3cf3c],
-    [0x13249276f3cf3c],
-    [0x13289276f3cf3c],
-    [0x132c9276f3cf3c],
-    [0x13309276f3cf3c],
-    [0xb249276f3cf3c],
-    [0xb289276f3cf3c],
-    [0xb2c9276f3cf3c],
-    [0xb309276f3cf3c],
-    [0x1b249276f3cf3c],
-    [0x1b289276f3cf3c],
-    [0x1b2c9276f3cf3c],
-    [0x1b309276f3cf3c],
-    [0x7249276f3cf3c],
-    [0x7289276f3cf3c],
-    [0x72c9276f3cf3c],
-    [0x7309276f3cf3c],
-    [0x17249276f3cf3c],
-    [0x17289276f3cf3c],
-    [0x172c9276f3cf3c],
-    [0x17309276f3cf3c],
-    [0xf249276f3cf3c],
-    [0xf289276f3cf3c],
-    [0xf2c9276f3cf3c],
-    [0xf309276f3cf3c],
+    [0xe249276f3cf3c],
+    [0xe289276f3cf3c],
+    [0xe2c9276f3cf3c],
+    [0xe309276f3cf3c],
+    [0x16249276f3cf3c],
+    [0x16289276f3cf3c],
+    [0x162c9276f3cf3c],
+    [0x16309276f3cf3c],
+    [0x6249276f3cf3c],
+    [0x6289276f3cf3c],
+    [0x62c9276f3cf3c],
+    [0x6309276f3cf3c],
+    [0x1a249276f3cf3c],
+    [0x1a289276f3cf3c],
+    [0x1a2c9276f3cf3c],
+    [0x1a309276f3cf3c],
+    [0xa249276f3cf3c],
+    [0xa289276f3cf3c],
+    [0xa2c9276f3cf3c],
+    [0xa309276f3cf3c],
+    [0x12249276f3cf3c],
+    [0x12289276f3cf3c],
+    [0x122c9276f3cf3c],
+    [0x12309276f3cf3c],
+    [0x2249276f3cf3c],
+    [0x2289276f3cf3c],
+    [0x22c9276f3cf3c],
+    [0x2309276f3cf3c],
+    [0x1c249276f3cf3c],
+    [0x1c289276f3cf3c],
+    [0x1c2c9276f3cf3c],
+    [0x1c309276f3cf3c],
+    [0xc249276f3cf3c],
+    [0xc289276f3cf3c],
+    [0xc2c9276f3cf3c],
+    [0xc309276f3cf3c],
+    [0x14249276f3cf3c],
+    [0x14289276f3cf3c],
+    [0x142c9276f3cf3c],
+    [0x14309276f3cf3c],
+    [0x4249276f3cf3c],
+    [0x4289276f3cf3c],
+    [0x42c9276f3cf3c],
+    [0x4309276f3cf3c],
+    [0x18249276f3cf3c],
+    [0x18289276f3cf3c],
+    [0x182c9276f3cf3c],
+    [0x18309276f3cf3c],
+    [0x8249276f3cf3c],
+    [0x8289276f3cf3c],
+    [0x82c9276f3cf3c],
+    [0x8309276f3cf3c],
+    [0x10249276f3cf3c],
+    [0x10289276f3cf3c],
+    [0x102c9276f3cf3c],
+    [0x10309276f3cf3c],
+    [0x249276f3cf3c],
+    [0x289276f3cf3c],
+    [0x2c9276f3cf3c],
+    [0x309276f3cf3c],
     [0x1f249276f3cf3c],
     [0x1f289276f3cf3c],
     [0x1f2c9276f3cf3c],
     [0x1f309276f3cf3c],
-    [0xa49276f3cf3c],
-    [0xa89276f3cf3c],
-    [0xac9276f3cf3c],
-    [0xb09276f3cf3c],
-    [0x10a49276f3cf3c],
-    [0x10a89276f3cf3c],
-    [0x10ac9276f3cf3c],
-    [0x10b09276f3cf3c],
-    [0x8a49276f3cf3c],
-    [0x8a89276f3cf3c],
-    [0x8ac9276f3cf3c],
-    [0x8b09276f3cf3c],
-    [0x18a49276f3cf3c],
-    [0x18a89276f3cf3c],
-    [0x18ac9276f3cf3c],
-    [0x18b09276f3cf3c],
-    [0x4a49276f3cf3c],
-    [0x4a89276f3cf3c],
-    [0x4ac9276f3cf3c],
-    [0x4b09276f3cf3c],
-    [0x14a49276f3cf3c],
-    [0x14a89276f3cf3c],
-    [0x14ac9276f3cf3c],
-    [0x14b09276f3cf3c],
-    [0xca49276f3cf3c],
-    [0xca89276f3cf3c],
-    [0xcac9276f3cf3c],
-    [0xcb09276f3cf3c],
-    [0x1ca49276f3cf3c],
-    [0x1ca89276f3cf3c],
-    [0x1cac9276f3cf3c],
-    [0x1cb09276f3cf3c],
-    [0x2a49276f3cf3c],
-    [0x2a89276f3cf3c],
-    [0x2ac9276f3cf3c],
-    [0x2b09276f3cf3c],
-    [0x12a49276f3cf3c],
-    [0x12a89276f3cf3c],
-    [0x12ac9276f3cf3c],
-    [0x12b09276f3cf3c],
-    [0xaa49276f3cf3c],
-    [0xaa89276f3cf3c],
-    [0xaac9276f3cf3c],
-    [0xab09276f3cf3c],
-    [0x1aa49276f3cf3c],
-    [0x1aa89276f3cf3c],
-    [0x1aac9276f3cf3c],
-    [0x1ab09276f3cf3c],
-    [0x6a49276f3cf3c],
-    [0x6a89276f3cf3c],
-    [0x6ac9276f3cf3c],
-    [0x6b09276f3cf3c],
-    [0x16a49276f3cf3c],
-    [0x16a89276f3cf3c],
-    [0x16ac9276f3cf3c],
-    [0x16b09276f3cf3c],
-    [0xea49276f3cf3c],
-    [0xea89276f3cf3c],
-    [0xeac9276f3cf3c],
-    [0xeb09276f3cf3c],
+    [0xf249276f3cf3c],
+    [0xf289276f3cf3c],
+    [0xf2c9276f3cf3c],
+    [0xf309276f3cf3c],
+    [0x17249276f3cf3c],
+    [0x17289276f3cf3c],
+    [0x172c9276f3cf3c],
+    [0x17309276f3cf3c],
+    [0x7249276f3cf3c],
+    [0x7289276f3cf3c],
+    [0x72c9276f3cf3c],
+    [0x7309276f3cf3c],
+    [0x1b249276f3cf3c],
+    [0x1b289276f3cf3c],
+    [0x1b2c9276f3cf3c],
+    [0x1b309276f3cf3c],
+    [0xb249276f3cf3c],
+    [0xb289276f3cf3c],
+    [0xb2c9276f3cf3c],
+    [0xb309276f3cf3c],
+    [0x13249276f3cf3c],
+    [0x13289276f3cf3c],
+    [0x132c9276f3cf3c],
+    [0x13309276f3cf3c],
+    [0x3249276f3cf3c],
+    [0x3289276f3cf3c],
+    [0x32c9276f3cf3c],
+    [0x3309276f3cf3c],
+    [0x1d249276f3cf3c],
+    [0x1d289276f3cf3c],
+    [0x1d2c9276f3cf3c],
+    [0x1d309276f3cf3c],
+    [0xd249276f3cf3c],
+    [0xd289276f3cf3c],
+    [0xd2c9276f3cf3c],
+    [0xd309276f3cf3c],
+    [0x15249276f3cf3c],
+    [0x15289276f3cf3c],
+    [0x152c9276f3cf3c],
+    [0x15309276f3cf3c],
+    [0x5249276f3cf3c],
+    [0x5289276f3cf3c],
+    [0x52c9276f3cf3c],
+    [0x5309276f3cf3c],
+    [0x19249276f3cf3c],
+    [0x19289276f3cf3c],
+    [0x192c9276f3cf3c],
+    [0x19309276f3cf3c],
+    [0x9249276f3cf3c],
+    [0x9289276f3cf3c],
+    [0x92c9276f3cf3c],
+    [0x9309276f3cf3c],
+    [0x11249276f3cf3c],
+    [0x11289276f3cf3c],
+    [0x112c9276f3cf3c],
+    [0x11309276f3cf3c],
+    [0x1249276f3cf3c],
+    [0x1289276f3cf3c],
+    [0x12c9276f3cf3c],
+    [0x1309276f3cf3c],
     [0x1ea49276f3cf3c],
     [0x1ea89276f3cf3c],
     [0x1eac9276f3cf3c],
     [0x1eb09276f3cf3c],
-    [0x1a49276f3cf3c],
-    [0x1a89276f3cf3c],
-    [0x1ac9276f3cf3c],
-    [0x1b09276f3cf3c],
-    [0x11a49276f3cf3c],
-    [0x11a89276f3cf3c],
-    [0x11ac9276f3cf3c],
-    [0x11b09276f3cf3c],
-    [0x9a49276f3cf3c],
-    [0x9a89276f3cf3c],
-    [0x9ac9276f3cf3c],
-    [0x9b09276f3cf3c],
-    [0x19a49276f3cf3c],
-    [0x19a89276f3cf3c],
-    [0x19ac9276f3cf3c],
-    [0x19b09276f3cf3c],
-    [0x5a49276f3cf3c],
-    [0x5a89276f3cf3c],
-    [0x5ac9276f3cf3c],
-    [0x5b09276f3cf3c],
-    [0x15a49276f3cf3c],
-    [0x15a89276f3cf3c],
-    [0x15ac9276f3cf3c],
-    [0x15b09276f3cf3c],
-    [0xda49276f3cf3c],
-    [0xda89276f3cf3c],
-    [0xdac9276f3cf3c],
-    [0xdb09276f3cf3c],
-    [0x1da49276f3cf3c],
-    [0x1da89276f3cf3c],
-    [0x1dac9276f3cf3c],
-    [0x1db09276f3cf3c],
-    [0x3a49276f3cf3c],
-    [0x3a89276f3cf3c],
-    [0x3ac9276f3cf3c],
-    [0x3b09276f3cf3c],
-    [0x13a49276f3cf3c],
-    [0x13a89276f3cf3c],
-    [0x13ac9276f3cf3c],
-    [0x13b09276f3cf3c],
-    [0xba49276f3cf3c],
-    [0xba89276f3cf3c],
-    [0xbac9276f3cf3c],
-    [0xbb09276f3cf3c],
-    [0x1ba49276f3cf3c],
-    [0x1ba89276f3cf3c],
-    [0x1bac9276f3cf3c],
-    [0x1bb09276f3cf3c],
-    [0x7a49276f3cf3c],
-    [0x7a89276f3cf3c],
-    [0x7ac9276f3cf3c],
-    [0x7b09276f3cf3c],
-    [0x17a49276f3cf3c],
-    [0x17a89276f3cf3c],
-    [0x17ac9276f3cf3c],
-    [0x17b09276f3cf3c],
-    [0xfa49276f3cf3c],
-    [0xfa89276f3cf3c],
-    [0xfac9276f3cf3c],
-    [0xfb09276f3cf3c],
+    [0xea49276f3cf3c],
+    [0xea89276f3cf3c],
+    [0xeac9276f3cf3c],
+    [0xeb09276f3cf3c],
+    [0x16a49276f3cf3c],
+    [0x16a89276f3cf3c],
+    [0x16ac9276f3cf3c],
+    [0x16b09276f3cf3c],
+    [0x6a49276f3cf3c],
+    [0x6a89276f3cf3c],
+    [0x6ac9276f3cf3c],
+    [0x6b09276f3cf3c],
+    [0x1aa49276f3cf3c],
+    [0x1aa89276f3cf3c],
+    [0x1aac9276f3cf3c],
+    [0x1ab09276f3cf3c],
+    [0xaa49276f3cf3c],
+    [0xaa89276f3cf3c],
+    [0xaac9276f3cf3c],
+    [0xab09276f3cf3c],
+    [0x12a49276f3cf3c],
+    [0x12a89276f3cf3c],
+    [0x12ac9276f3cf3c],
+    [0x12b09276f3cf3c],
+    [0x2a49276f3cf3c],
+    [0x2a89276f3cf3c],
+    [0x2ac9276f3cf3c],
+    [0x2b09276f3cf3c],
+    [0x1ca49276f3cf3c],
+    [0x1ca89276f3cf3c],
+    [0x1cac9276f3cf3c],
+    [0x1cb09276f3cf3c],
+    [0xca49276f3cf3c],
+    [0xca89276f3cf3c],
+    [0xcac9276f3cf3c],
+    [0xcb09276f3cf3c],
+    [0x14a49276f3cf3c],
+    [0x14a89276f3cf3c],
+    [0x14ac9276f3cf3c],
+    [0x14b09276f3cf3c],
+    [0x4a49276f3cf3c],
+    [0x4a89276f3cf3c],
+    [0x4ac9276f3cf3c],
+    [0x4b09276f3cf3c],
+    [0x18a49276f3cf3c],
+    [0x18a89276f3cf3c],
+    [0x18ac9276f3cf3c],
+    [0x18b09276f3cf3c],
+    [0x8a49276f3cf3c],
+    [0x8a89276f3cf3c],
+    [0x8ac9276f3cf3c],
+    [0x8b09276f3cf3c],
+    [0x10a49276f3cf3c],
+    [0x10a89276f3cf3c],
+    [0x10ac9276f3cf3c],
+    [0x10b09276f3cf3c],
+    [0xa49276f3cf3c],
+    [0xa89276f3cf3c],
+    [0xac9276f3cf3c],
+    [0xb09276f3cf3c],
     [0x1fa49276f3cf3c],
     [0x1fa89276f3cf3c],
     [0x1fac9276f3cf3c],
     [0x1fb09276f3cf3c],
-    [0x649276f3cf3c],
-    [0x689276f3cf3c],
-    [0x6c9276f3cf3c],
-    [0x709276f3cf3c],
-    [0x10649276f3cf3c],
-    [0x10689276f3cf3c],
-    [0x106c9276f3cf3c],
-    [0x10709276f3cf3c],
-    [0x8649276f3cf3c],
-    [0x8689276f3cf3c],
-    [0x86c9276f3cf3c],
-    [0x8709276f3cf3c],
-    [0x18649276f3cf3c],
-    [0x18689276f3cf3c],
-    [0x186c9276f3cf3c],
-    [0x18709276f3cf3c],
-    [0x4649276f3cf3c],
-    [0x4689276f3cf3c],
-    [0x46c9276f3cf3c],
-    [0x4709276f3cf3c],
-    [0x14649276f3cf3c],
-    [0x14689276f3cf3c],
-    [0x146c9276f3cf3c],
-    [0x14709276f3cf3c],
-    [0xc649276f3cf3c],
-    [0xc689276f3cf3c],
-    [0xc6c9276f3cf3c],
-    [0xc709276f3cf3c],
-    [0x1c649276f3cf3c],
-    [0x1c689276f3cf3c],
-    [0x1c6c9276f3cf3c],
-    [0x1c709276f3cf3c],
-    [0x2649276f3cf3c],
-    [0x2689276f3cf3c],
-    [0x26c9276f3cf3c],
-    [0x2709276f3cf3c],
-    [0x12649276f3cf3c],
-    [0x12689276f3cf3c],
-    [0x126c9276f3cf3c],
-    [0x12709276f3cf3c],
-    [0xa649276f3cf3c],
-    [0xa689276f3cf3c],
-    [0xa6c9276f3cf3c],
-    [0xa709276f3cf3c],
-    [0x1a649276f3cf3c],
-    [0x1a689276f3cf3c],
-    [0x1a6c9276f3cf3c],
-    [0x1a709276f3cf3c],
-    [0x6649276f3cf3c],
-    [0x6689276f3cf3c],
-    [0x66c9276f3cf3c],
-    [0x6709276f3cf3c],
-    [0x16649276f3cf3c],
-    [0x16689276f3cf3c],
-    [0x166c9276f3cf3c],
-    [0x16709276f3cf3c],
-    [0xe649276f3cf3c],
-    [0xe689276f3cf3c],
-    [0xe6c9276f3cf3c],
-    [0xe709276f3cf3c],
+    [0xfa49276f3cf3c],
+    [0xfa89276f3cf3c],
+    [0xfac9276f3cf3c],
+    [0xfb09276f3cf3c],
+    [0x17a49276f3cf3c],
+    [0x17a89276f3cf3c],
+    [0x17ac9276f3cf3c],
+    [0x17b09276f3cf3c],
+    [0x7a49276f3cf3c],
+    [0x7a89276f3cf3c],
+    [0x7ac9276f3cf3c],
+    [0x7b09276f3cf3c],
+    [0x1ba49276f3cf3c],
+    [0x1ba89276f3cf3c],
+    [0x1bac9276f3cf3c],
+    [0x1bb09276f3cf3c],
+    [0xba49276f3cf3c],
+    [0xba89276f3cf3c],
+    [0xbac9276f3cf3c],
+    [0xbb09276f3cf3c],
+    [0x13a49276f3cf3c],
+    [0x13a89276f3cf3c],
+    [0x13ac9276f3cf3c],
+    [0x13b09276f3cf3c],
+    [0x3a49276f3cf3c],
+    [0x3a89276f3cf3c],
+    [0x3ac9276f3cf3c],
+    [0x3b09276f3cf3c],
+    [0x1da49276f3cf3c],
+    [0x1da89276f3cf3c],
+    [0x1dac9276f3cf3c],
+    [0x1db09276f3cf3c],
+    [0xda49276f3cf3c],
+    [0xda89276f3cf3c],
+    [0xdac9276f3cf3c],
+    [0xdb09276f3cf3c],
+    [0x15a49276f3cf3c],
+    [0x15a89276f3cf3c],
+    [0x15ac9276f3cf3c],
+    [0x15b09276f3cf3c],
+    [0x5a49276f3cf3c],
+    [0x5a89276f3cf3c],
+    [0x5ac9276f3cf3c],
+    [0x5b09276f3cf3c],
+    [0x19a49276f3cf3c],
+    [0x19a89276f3cf3c],
+    [0x19ac9276f3cf3c],
+    [0x19b09276f3cf3c],
+    [0x9a49276f3cf3c],
+    [0x9a89276f3cf3c],
+    [0x9ac9276f3cf3c],
+    [0x9b09276f3cf3c],
+    [0x11a49276f3cf3c],
+    [0x11a89276f3cf3c],
+    [0x11ac9276f3cf3c],
+    [0x11b09276f3cf3c],
+    [0x1a49276f3cf3c],
+    [0x1a89276f3cf3c],
+    [0x1ac9276f3cf3c],
+    [0x1b09276f3cf3c],
     [0x1e649276f3cf3c],
     [0x1e689276f3cf3c],
     [0x1e6c9276f3cf3c],
     [0x1e709276f3cf3c],
-    [0x1649276f3cf3c],
-    [0x1689276f3cf3c],
-    [0x16c9276f3cf3c],
-    [0x1709276f3cf3c],
-    [0x11649276f3cf3c],
-    [0x11689276f3cf3c],
-    [0x116c9276f3cf3c],
-    [0x11709276f3cf3c],
-    [0x9649276f3cf3c],
-    [0x9689276f3cf3c],
-    [0x96c9276f3cf3c],
-    [0x9709276f3cf3c],
-    [0x19649276f3cf3c],
-    [0x19689276f3cf3c],
-    [0x196c9276f3cf3c],
-    [0x19709276f3cf3c],
-    [0x5649276f3cf3c],
-    [0x5689276f3cf3c],
-    [0x56c9276f3cf3c],
-    [0x5709276f3cf3c],
-    [0x15649276f3cf3c],
-    [0x15689276f3cf3c],
-    [0x156c9276f3cf3c],
-    [0x15709276f3cf3c],
-    [0xd649276f3cf3c],
-    [0xd689276f3cf3c],
-    [0xd6c9276f3cf3c],
-    [0xd709276f3cf3c],
-    [0x1d649276f3cf3c],
-    [0x1d689276f3cf3c],
-    [0x1d6c9276f3cf3c],
-    [0x1d709276f3cf3c],
-    [0x3649276f3cf3c],
-    [0x3689276f3cf3c],
-    [0x36c9276f3cf3c],
-    [0x3709276f3cf3c],
-    [0x13649276f3cf3c],
-    [0x13689276f3cf3c],
-    [0x136c9276f3cf3c],
-    [0x13709276f3cf3c],
-    [0xb649276f3cf3c],
-    [0xb689276f3cf3c],
-    [0xb6c9276f3cf3c],
-    [0xb709276f3cf3c],
-    [0x1b649276f3cf3c],
-    [0x1b689276f3cf3c],
-    [0x1b6c9276f3cf3c],
-    [0x1b709276f3cf3c],
-    [0x7649276f3cf3c],
-    [0x7689276f3cf3c],
-    [0x76c9276f3cf3c],
-    [0x7709276f3cf3c],
-    [0x17649276f3cf3c],
-    [0x17689276f3cf3c],
-    [0x176c9276f3cf3c],
-    [0x17709276f3cf3c],
-    [0xf649276f3cf3c],
-    [0xf689276f3cf3c],
-    [0xf6c9276f3cf3c],
-    [0xf709276f3cf3c],
+    [0xe649276f3cf3c],
+    [0xe689276f3cf3c],
+    [0xe6c9276f3cf3c],
+    [0xe709276f3cf3c],
+    [0x16649276f3cf3c],
+    [0x16689276f3cf3c],
+    [0x166c9276f3cf3c],
+    [0x16709276f3cf3c],
+    [0x6649276f3cf3c],
+    [0x6689276f3cf3c],
+    [0x66c9276f3cf3c],
+    [0x6709276f3cf3c],
+    [0x1a649276f3cf3c],
+    [0x1a689276f3cf3c],
+    [0x1a6c9276f3cf3c],
+    [0x1a709276f3cf3c],
+    [0xa649276f3cf3c],
+    [0xa689276f3cf3c],
+    [0xa6c9276f3cf3c],
+    [0xa709276f3cf3c],
+    [0x12649276f3cf3c],
+    [0x12689276f3cf3c],
+    [0x126c9276f3cf3c],
+    [0x12709276f3cf3c],
+    [0x2649276f3cf3c],
+    [0x2689276f3cf3c],
+    [0x26c9276f3cf3c],
+    [0x2709276f3cf3c],
+    [0x1c649276f3cf3c],
+    [0x1c689276f3cf3c],
+    [0x1c6c9276f3cf3c],
+    [0x1c709276f3cf3c],
+    [0xc649276f3cf3c],
+    [0xc689276f3cf3c],
+    [0xc6c9276f3cf3c],
+    [0xc709276f3cf3c],
+    [0x14649276f3cf3c],
+    [0x14689276f3cf3c],
+    [0x146c9276f3cf3c],
+    [0x14709276f3cf3c],
+    [0x4649276f3cf3c],
+    [0x4689276f3cf3c],
+    [0x46c9276f3cf3c],
+    [0x4709276f3cf3c],
+    [0x18649276f3cf3c],
+    [0x18689276f3cf3c],
+    [0x186c9276f3cf3c],
+    [0x18709276f3cf3c],
+    [0x8649276f3cf3c],
+    [0x8689276f3cf3c],
+    [0x86c9276f3cf3c],
+    [0x8709276f3cf3c],
+    [0x10649276f3cf3c],
+    [0x10689276f3cf3c],
+    [0x106c9276f3cf3c],
+    [0x10709276f3cf3c],
+    [0x649276f3cf3c],
+    [0x689276f3cf3c],
+    [0x6c9276f3cf3c],
+    [0x709276f3cf3c],
     [0x1f649276f3cf3c],
     [0x1f689276f3cf3c],
     [0x1f6c9276f3cf3c],
     [0x1f709276f3cf3c],
-    [0xe49276f3cf3c],
-    [0xe89276f3cf3c],
-    [0xec9276f3cf3c],
-    [0xf09276f3cf3c],
-    [0x10e49276f3cf3c],
-    [0x10e89276f3cf3c],
-    [0x10ec9276f3cf3c],
-    [0x10f09276f3cf3c],
-    [0x8e49276f3cf3c],
-    [0x8e89276f3cf3c],
-    [0x8ec9276f3cf3c],
-    [0x8f09276f3cf3c],
-    [0x18e49276f3cf3c],
-    [0x18e89276f3cf3c],
-    [0x18ec9276f3cf3c],
-    [0x18f09276f3cf3c],
-    [0x4e49276f3cf3c],
-    [0x4e89276f3cf3c],
-    [0x4ec9276f3cf3c],
-    [0x4f09276f3cf3c],
-    [0x14e49276f3cf3c],
-    [0x14e89276f3cf3c],
-    [0x14ec9276f3cf3c],
-    [0x14f09276f3cf3c],
-    [0xce49276f3cf3c],
-    [0xce89276f3cf3c],
-    [0xcec9276f3cf3c],
-    [0xcf09276f3cf3c],
-    [0x1ce49276f3cf3c],
-    [0x1ce89276f3cf3c],
-    [0x1cec9276f3cf3c],
-    [0x1cf09276f3cf3c],
-    [0x2e49276f3cf3c],
-    [0x2e89276f3cf3c],
-    [0x2ec9276f3cf3c],
-    [0x2f09276f3cf3c],
-    [0x12e49276f3cf3c],
-    [0x12e89276f3cf3c],
-    [0x12ec9276f3cf3c],
-    [0x12f09276f3cf3c],
-    [0xae49276f3cf3c],
-    [0xae89276f3cf3c],
-    [0xaec9276f3cf3c],
-    [0xaf09276f3cf3c],
-    [0x1ae49276f3cf3c],
-    [0x1ae89276f3cf3c],
-    [0x1aec9276f3cf3c],
-    [0x1af09276f3cf3c],
-    [0x6e49276f3cf3c],
-    [0x6e89276f3cf3c],
-    [0x6ec9276f3cf3c],
-    [0x6f09276f3cf3c],
-    [0x16e49276f3cf3c],
-    [0x16e89276f3cf3c],
-    [0x16ec9276f3cf3c],
-    [0x16f09276f3cf3c],
-    [0xee49276f3cf3c],
-    [0xee89276f3cf3c],
-    [0xeec9276f3cf3c],
-    [0xef09276f3cf3c],
+    [0xf649276f3cf3c],
+    [0xf689276f3cf3c],
+    [0xf6c9276f3cf3c],
+    [0xf709276f3cf3c],
+    [0x17649276f3cf3c],
+    [0x17689276f3cf3c],
+    [0x176c9276f3cf3c],
+    [0x17709276f3cf3c],
+    [0x7649276f3cf3c],
+    [0x7689276f3cf3c],
+    [0x76c9276f3cf3c],
+    [0x7709276f3cf3c],
+    [0x1b649276f3cf3c],
+    [0x1b689276f3cf3c],
+    [0x1b6c9276f3cf3c],
+    [0x1b709276f3cf3c],
+    [0xb649276f3cf3c],
+    [0xb689276f3cf3c],
+    [0xb6c9276f3cf3c],
+    [0xb709276f3cf3c],
+    [0x13649276f3cf3c],
+    [0x13689276f3cf3c],
+    [0x136c9276f3cf3c],
+    [0x13709276f3cf3c],
+    [0x3649276f3cf3c],
+    [0x3689276f3cf3c],
+    [0x36c9276f3cf3c],
+    [0x3709276f3cf3c],
+    [0x1d649276f3cf3c],
+    [0x1d689276f3cf3c],
+    [0x1d6c9276f3cf3c],
+    [0x1d709276f3cf3c],
+    [0xd649276f3cf3c],
+    [0xd689276f3cf3c],
+    [0xd6c9276f3cf3c],
+    [0xd709276f3cf3c],
+    [0x15649276f3cf3c],
+    [0x15689276f3cf3c],
+    [0x156c9276f3cf3c],
+    [0x15709276f3cf3c],
+    [0x5649276f3cf3c],
+    [0x5689276f3cf3c],
+    [0x56c9276f3cf3c],
+    [0x5709276f3cf3c],
+    [0x19649276f3cf3c],
+    [0x19689276f3cf3c],
+    [0x196c9276f3cf3c],
+    [0x19709276f3cf3c],
+    [0x9649276f3cf3c],
+    [0x9689276f3cf3c],
+    [0x96c9276f3cf3c],
+    [0x9709276f3cf3c],
+    [0x11649276f3cf3c],
+    [0x11689276f3cf3c],
+    [0x116c9276f3cf3c],
+    [0x11709276f3cf3c],
+    [0x1649276f3cf3c],
+    [0x1689276f3cf3c],
+    [0x16c9276f3cf3c],
+    [0x1709276f3cf3c],
     [0x1ee49276f3cf3c],
     [0x1ee89276f3cf3c],
     [0x1eec9276f3cf3c],
     [0x1ef09276f3cf3c],
-    [0x1e49276f3cf3c],
-    [0x1e89276f3cf3c],
-    [0x1ec9276f3cf3c],
-    [0x1f09276f3cf3c],
-    [0x11e49276f3cf3c],
-    [0x11e89276f3cf3c],
-    [0x11ec9276f3cf3c],
-    [0x11f09276f3cf3c],
-    [0x9e49276f3cf3c],
-    [0x9e89276f3cf3c],
-    [0x9ec9276f3cf3c],
-    [0x9f09276f3cf3c],
-    [0x19e49276f3cf3c],
-    [0x19e89276f3cf3c],
-    [0x19ec9276f3cf3c],
-    [0x19f09276f3cf3c],
-    [0x5e49276f3cf3c],
-    [0x5e89276f3cf3c],
-    [0x5ec9276f3cf3c],
-    [0x5f09276f3cf3c],
-    [0x15e49276f3cf3c],
-    [0x15e89276f3cf3c],
-    [0x15ec9276f3cf3c],
-    [0x15f09276f3cf3c],
-    [0xde49276f3cf3c],
-    [0xde89276f3cf3c],
-    [0xdec9276f3cf3c],
-    [0xdf09276f3cf3c],
-    [0x1de49276f3cf3c],
-    [0x1de89276f3cf3c],
-    [0x1dec9276f3cf3c],
-    [0x1df09276f3cf3c],
-    [0x3e49276f3cf3c],
-    [0x3e89276f3cf3c],
-    [0x3ec9276f3cf3c],
-    [0x3f09276f3cf3c],
-    [0x13e49276f3cf3c],
-    [0x13e89276f3cf3c],
-    [0x13ec9276f3cf3c],
-    [0x13f09276f3cf3c],
-    [0xbe49276f3cf3c],
-    [0xbe89276f3cf3c],
-    [0xbec9276f3cf3c],
-    [0xbf09276f3cf3c],
-    [0x1be49276f3cf3c],
-    [0x1be89276f3cf3c],
-    [0x1bec9276f3cf3c],
-    [0x1bf09276f3cf3c],
-    [0x7e49276f3cf3c],
-    [0x7e89276f3cf3c],
-    [0x7ec9276f3cf3c],
-    [0x7f09276f3cf3c],
-    [0x17e49276f3cf3c],
-    [0x17e89276f3cf3c],
-    [0x17ec9276f3cf3c],
-    [0x17f09276f3cf3c],
-    [0xfe49276f3cf3c],
-    [0xfe89276f3cf3c],
-    [0xfec9276f3cf3c],
-    [0xff09276f3cf3c],
+    [0xee49276f3cf3c],
+    [0xee89276f3cf3c],
+    [0xeec9276f3cf3c],
+    [0xef09276f3cf3c],
+    [0x16e49276f3cf3c],
+    [0x16e89276f3cf3c],
+    [0x16ec9276f3cf3c],
+    [0x16f09276f3cf3c],
+    [0x6e49276f3cf3c],
+    [0x6e89276f3cf3c],
+    [0x6ec9276f3cf3c],
+    [0x6f09276f3cf3c],
+    [0x1ae49276f3cf3c],
+    [0x1ae89276f3cf3c],
+    [0x1aec9276f3cf3c],
+    [0x1af09276f3cf3c],
+    [0xae49276f3cf3c],
+    [0xae89276f3cf3c],
+    [0xaec9276f3cf3c],
+    [0xaf09276f3cf3c],
+    [0x12e49276f3cf3c],
+    [0x12e89276f3cf3c],
+    [0x12ec9276f3cf3c],
+    [0x12f09276f3cf3c],
+    [0x2e49276f3cf3c],
+    [0x2e89276f3cf3c],
+    [0x2ec9276f3cf3c],
+    [0x2f09276f3cf3c],
+    [0x1ce49276f3cf3c],
+    [0x1ce89276f3cf3c],
+    [0x1cec9276f3cf3c],
+    [0x1cf09276f3cf3c],
+    [0xce49276f3cf3c],
+    [0xce89276f3cf3c],
+    [0xcec9276f3cf3c],
+    [0xcf09276f3cf3c],
+    [0x14e49276f3cf3c],
+    [0x14e89276f3cf3c],
+    [0x14ec9276f3cf3c],
+    [0x14f09276f3cf3c],
+    [0x4e49276f3cf3c],
+    [0x4e89276f3cf3c],
+    [0x4ec9276f3cf3c],
+    [0x4f09276f3cf3c],
+    [0x18e49276f3cf3c],
+    [0x18e89276f3cf3c],
+    [0x18ec9276f3cf3c],
+    [0x18f09276f3cf3c],
+    [0x8e49276f3cf3c],
+    [0x8e89276f3cf3c],
+    [0x8ec9276f3cf3c],
+    [0x8f09276f3cf3c],
+    [0x10e49276f3cf3c],
+    [0x10e89276f3cf3c],
+    [0x10ec9276f3cf3c],
+    [0x10f09276f3cf3c],
+    [0xe49276f3cf3c],
+    [0xe89276f3cf3c],
+    [0xec9276f3cf3c],
+    [0xf09276f3cf3c],
     [0x1fe49276f3cf3c],
     [0x1fe89276f3cf3c],
     [0x1fec9276f3cf3c],
     [0x1ff09276f3cf3c],
+    [0xfe49276f3cf3c],
+    [0xfe89276f3cf3c],
+    [0xfec9276f3cf3c],
+    [0xff09276f3cf3c],
+    [0x17e49276f3cf3c],
+    [0x17e89276f3cf3c],
+    [0x17ec9276f3cf3c],
+    [0x17f09276f3cf3c],
+    [0x7e49276f3cf3c],
+    [0x7e89276f3cf3c],
+    [0x7ec9276f3cf3c],
+    [0x7f09276f3cf3c],
+    [0x1be49276f3cf3c],
+    [0x1be89276f3cf3c],
+    [0x1bec9276f3cf3c],
+    [0x1bf09276f3cf3c],
+    [0xbe49276f3cf3c],
+    [0xbe89276f3cf3c],
+    [0xbec9276f3cf3c],
+    [0xbf09276f3cf3c],
+    [0x13e49276f3cf3c],
+    [0x13e89276f3cf3c],
+    [0x13ec9276f3cf3c],
+    [0x13f09276f3cf3c],
+    [0x3e49276f3cf3c],
+    [0x3e89276f3cf3c],
+    [0x3ec9276f3cf3c],
+    [0x3f09276f3cf3c],
+    [0x1de49276f3cf3c],
+    [0x1de89276f3cf3c],
+    [0x1dec9276f3cf3c],
+    [0x1df09276f3cf3c],
+    [0xde49276f3cf3c],
+    [0xde89276f3cf3c],
+    [0xdec9276f3cf3c],
+    [0xdf09276f3cf3c],
+    [0x15e49276f3cf3c],
+    [0x15e89276f3cf3c],
+    [0x15ec9276f3cf3c],
+    [0x15f09276f3cf3c],
+    [0x5e49276f3cf3c],
+    [0x5e89276f3cf3c],
+    [0x5ec9276f3cf3c],
+    [0x5f09276f3cf3c],
+    [0x19e49276f3cf3c],
+    [0x19e89276f3cf3c],
+    [0x19ec9276f3cf3c],
+    [0x19f09276f3cf3c],
+    [0x9e49276f3cf3c],
+    [0x9e89276f3cf3c],
+    [0x9ec9276f3cf3c],
+    [0x9f09276f3cf3c],
+    [0x11e49276f3cf3c],
+    [0x11e89276f3cf3c],
+    [0x11ec9276f3cf3c],
+    [0x11f09276f3cf3c],
+    [0x1e49276f3cf3c],
+    [0x1e89276f3cf3c],
+    [0x1ec9276f3cf3c],
+    [0x1f09276f3cf3c],
 ];
 /// Init's states as TLC counts them generated, before the CONSTRAINT
 pub const INIT_GENERATED: u64 = 1024;
 /// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of
 /// `INIT`, once `INIT` is checked
 pub const INIT_ERROR: bool = false;
+/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or
+/// empty where none does
+pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
@@ -1178,181 +1198,99 @@ pub const HAS_PRUNED_CHECKS: bool = true;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        // Next System InitiateProbe
-        let v0: u64 = (s[0] >> 53) & 0x1;
-        let v1: u64 = (s[0] >> 42) & 0x7;
-        let v2: i64 = (v1 as i64) + -1;
-        let v3: u64 = (s[0] >> 24) & 0x3f;
-        let v4: i64 = (v3 as i64) + -54;
-        let v5: bool = v2 == 0i64;
-        let v6: bool = v0 == 0;
-        let v7: i64 = if v6 { 1i64 } else { 0i64 };
-        let v8: u64 = (s[0] >> 49) & 0x1;
-        let v12: bool = v8 == 0;
-        let v13: i64 = if v12 { 1i64 } else { 0i64 };
-        let v14: i64 = v7.wrapping_add(v13);
-        let v15: u64 = (s[0] >> 0) & 0x3f;
-        let v16: i64 = (v15 as i64) + -60;
-        let v23: i64 = v16.wrapping_add(v4);
-        let v24: bool = 0i64 < v23;
-        let v25: i64 = if v24 { 1i64 } else { 0i64 };
-        let v26: i64 = v14.wrapping_add(v25);
-        let v27: bool = 0i64 < v26;
-        m[0] |= (((v5) && (v27)) as u64) << 0;
-    }
-    {
-        // Next System i=1 PassToken(1)
-        let v46: u64 = (s[0] >> 46) & 0x1;
-        let v47: bool = v46 != 0;
-        let v52: bool = !v47;
-        let v54: u64 = (s[0] >> 42) & 0x7;
-        let v55: i64 = (v54 as i64) + -1;
-        let v58: bool = v55 == 1i64;
-        m[0] |= (((v52) && (v58)) as u64) << 1;
-    }
-    {
-        // Next System i=2 PassToken(2)
-        let v87: u64 = (s[0] >> 47) & 0x1;
-        let v88: bool = v87 != 0;
-        let v91: bool = !v88;
-        let v93: u64 = (s[0] >> 42) & 0x7;
-        let v94: i64 = (v93 as i64) + -1;
-        let v97: bool = v94 == 2i64;
-        m[0] |= (((v91) && (v97)) as u64) << 2;
-    }
-    {
-        // Next System i=3 PassToken(3)
-        let v128: u64 = (s[0] >> 48) & 0x1;
-        let v129: bool = v128 != 0;
-        let v130: bool = !v129;
-        let v132: u64 = (s[0] >> 42) & 0x7;
-        let v133: i64 = (v132 as i64) + -1;
-        let v136: bool = v133 == 3i64;
-        m[0] |= (((v130) && (v136)) as u64) << 3;
-    }
-    {
-        // Next Environment i=0 SendMsg(0) j=1
-        let v161: u64 = (s[0] >> 45) & 0x1;
-        let v162: bool = v161 != 0;
-        m[0] |= (((v162)) as u64) << 4;
-    }
-    {
-        // Next Environment i=0 SendMsg(0) j=2
-        let v161: u64 = (s[0] >> 45) & 0x1;
-        let v162: bool = v161 != 0;
-        m[0] |= (((v162)) as u64) << 5;
-    }
-    {
-        // Next Environment i=0 SendMsg(0) j=3
-        let v161: u64 = (s[0] >> 45) & 0x1;
-        let v162: bool = v161 != 0;
-        m[0] |= (((v162)) as u64) << 6;
-    }
-    {
-        // Next Environment i=0 RecvMsg(0)
-        let v232: u64 = (s[0] >> 30) & 0x7;
-        let v233: i64 = (v232 as i64) + -1;
-        let v240: bool = 0i64 < v233;
-        m[0] |= (((v240)) as u64) << 7;
-    }
-    {
-        // Next Environment i=0 Deactivate(0)
-        let v268: u64 = (s[0] >> 45) & 0x1;
-        let v269: bool = v268 != 0;
-        m[0] |= (((v269)) as u64) << 8;
-    }
-    {
-        // Next Environment i=1 SendMsg(1) j=0
-        let v303: u64 = (s[0] >> 46) & 0x1;
-        let v304: bool = v303 != 0;
-        m[0] |= (((v304)) as u64) << 9;
-    }
-    {
-        // Next Environment i=1 SendMsg(1) j=2
-        let v303: u64 = (s[0] >> 46) & 0x1;
-        let v304: bool = v303 != 0;
-        m[0] |= (((v304)) as u64) << 10;
-    }
-    {
-        // Next Environment i=1 SendMsg(1) j=3
-        let v303: u64 = (s[0] >> 46) & 0x1;
-        let v304: bool = v303 != 0;
-        m[0] |= (((v304)) as u64) << 11;
-    }
-    {
-        // Next Environment i=1 RecvMsg(1)
-        let v374: u64 = (s[0] >> 33) & 0x7;
-        let v375: i64 = (v374 as i64) + -1;
-        let v380: bool = 0i64 < v375;
-        m[0] |= (((v380)) as u64) << 12;
-    }
-    {
-        // Next Environment i=1 Deactivate(1)
-        let v410: u64 = (s[0] >> 46) & 0x1;
-        let v411: bool = v410 != 0;
-        m[0] |= (((v411)) as u64) << 13;
-    }
-    {
-        // Next Environment i=2 SendMsg(2) j=0
-        let v445: u64 = (s[0] >> 47) & 0x1;
-        let v446: bool = v445 != 0;
-        m[0] |= (((v446)) as u64) << 14;
-    }
-    {
-        // Next Environment i=2 SendMsg(2) j=1
-        let v445: u64 = (s[0] >> 47) & 0x1;
-        let v446: bool = v445 != 0;
-        m[0] |= (((v446)) as u64) << 15;
-    }
-    {
-        // Next Environment i=2 SendMsg(2) j=3
-        let v445: u64 = (s[0] >> 47) & 0x1;
-        let v446: bool = v445 != 0;
-        m[0] |= (((v446)) as u64) << 16;
-    }
-    {
-        // Next Environment i=2 RecvMsg(2)
-        let v516: u64 = (s[0] >> 36) & 0x7;
-        let v517: i64 = (v516 as i64) + -1;
-        let v520: bool = 0i64 < v517;
-        m[0] |= (((v520)) as u64) << 17;
-    }
-    {
-        // Next Environment i=2 Deactivate(2)
-        let v552: u64 = (s[0] >> 47) & 0x1;
-        let v553: bool = v552 != 0;
-        m[0] |= (((v553)) as u64) << 18;
-    }
-    {
-        // Next Environment i=3 SendMsg(3) j=0
-        let v587: u64 = (s[0] >> 48) & 0x1;
-        let v588: bool = v587 != 0;
-        m[0] |= (((v588)) as u64) << 19;
-    }
-    {
-        // Next Environment i=3 SendMsg(3) j=1
-        let v587: u64 = (s[0] >> 48) & 0x1;
-        let v588: bool = v587 != 0;
-        m[0] |= (((v588)) as u64) << 20;
-    }
-    {
-        // Next Environment i=3 SendMsg(3) j=2
-        let v587: u64 = (s[0] >> 48) & 0x1;
-        let v588: bool = v587 != 0;
-        m[0] |= (((v588)) as u64) << 21;
-    }
-    {
-        // Next Environment i=3 RecvMsg(3)
-        let v658: u64 = (s[0] >> 39) & 0x7;
-        let v659: i64 = (v658 as i64) + -1;
-        let v660: bool = 0i64 < v659;
-        m[0] |= (((v660)) as u64) << 22;
-    }
-    {
-        // Next Environment i=3 Deactivate(3)
-        let v694: u64 = (s[0] >> 48) & 0x1;
-        let v695: bool = v694 != 0;
-        m[0] |= (((v695)) as u64) << 23;
+    // Next System InitiateProbe
+    let v0: u64 = (s[0] >> 53) & 0x1;
+    let v1: u64 = (s[0] >> 42) & 0x7;
+    let v2: i64 = (v1 as i64) + -1;
+    let v3: u64 = (s[0] >> 24) & 0x3f;
+    let v4: i64 = (v3 as i64) + -54;
+    let v5: bool = v2 == 0i64;
+    let v6: bool = v0 == 0;
+    let v7: i64 = if v6 { 1i64 } else { 0i64 };
+    let v8: u64 = (s[0] >> 49) & 0x1;
+    let v12: bool = v8 == 0;
+    let v13: i64 = if v12 { 1i64 } else { 0i64 };
+    let v14: i64 = v7 + v13;
+    let v15: u64 = (s[0] >> 0) & 0x3f;
+    let v16: i64 = (v15 as i64) + -60;
+    let v23: i64 = v16.wrapping_add(v4);
+    let v24: bool = 0i64 < v23;
+    let v25: i64 = if v24 { 1i64 } else { 0i64 };
+    let v26: i64 = v14 + v25;
+    let v27: bool = 0i64 < v26;
+    m[0] |= (((v5) && (v27)) as u64) << 0;
+    // Next System i=1 PassToken(1)
+    let v46: u64 = (s[0] >> 46) & 0x1;
+    let v47: bool = v46 != 0;
+    let v52: bool = !v47;
+    let v58: bool = v2 == 1i64;
+    m[0] |= (((v52) && (v58)) as u64) << 1;
+    // Next System i=2 PassToken(2)
+    let v87: u64 = (s[0] >> 47) & 0x1;
+    let v88: bool = v87 != 0;
+    let v91: bool = !v88;
+    let v97: bool = v2 == 2i64;
+    m[0] |= (((v91) && (v97)) as u64) << 2;
+    // Next System i=3 PassToken(3)
+    let v128: u64 = (s[0] >> 48) & 0x1;
+    let v129: bool = v128 != 0;
+    let v130: bool = !v129;
+    let v136: bool = v2 == 3i64;
+    m[0] |= (((v130) && (v136)) as u64) << 3;
+    // Next Environment i=0 SendMsg(0) j=1
+    let v161: u64 = (s[0] >> 45) & 0x1;
+    let v162: bool = v161 != 0;
+    m[0] |= (((v162)) as u64) << 4;
+    // Next Environment i=0 SendMsg(0) j=2
+    m[0] |= (((v162)) as u64) << 5;
+    // Next Environment i=0 SendMsg(0) j=3
+    m[0] |= (((v162)) as u64) << 6;
+    // Next Environment i=0 RecvMsg(0)
+    let v232: u64 = (s[0] >> 30) & 0x7;
+    let v233: i64 = (v232 as i64) + -1;
+    let v240: bool = 0i64 < v233;
+    m[0] |= (((v240)) as u64) << 7;
+    // Next Environment i=0 Deactivate(0)
+    m[0] |= (((v162)) as u64) << 8;
+    // Next Environment i=1 SendMsg(1) j=0
+    m[0] |= (((v47)) as u64) << 9;
+    // Next Environment i=1 SendMsg(1) j=2
+    m[0] |= (((v47)) as u64) << 10;
+    // Next Environment i=1 SendMsg(1) j=3
+    m[0] |= (((v47)) as u64) << 11;
+    // Next Environment i=1 RecvMsg(1)
+    let v374: u64 = (s[0] >> 33) & 0x7;
+    let v375: i64 = (v374 as i64) + -1;
+    let v380: bool = 0i64 < v375;
+    m[0] |= (((v380)) as u64) << 12;
+    // Next Environment i=1 Deactivate(1)
+    m[0] |= (((v47)) as u64) << 13;
+    // Next Environment i=2 SendMsg(2) j=0
+    m[0] |= (((v88)) as u64) << 14;
+    // Next Environment i=2 SendMsg(2) j=1
+    m[0] |= (((v88)) as u64) << 15;
+    // Next Environment i=2 SendMsg(2) j=3
+    m[0] |= (((v88)) as u64) << 16;
+    // Next Environment i=2 RecvMsg(2)
+    let v516: u64 = (s[0] >> 36) & 0x7;
+    let v517: i64 = (v516 as i64) + -1;
+    let v520: bool = 0i64 < v517;
+    m[0] |= (((v520)) as u64) << 17;
+    // Next Environment i=2 Deactivate(2)
+    m[0] |= (((v88)) as u64) << 18;
+    // Next Environment i=3 SendMsg(3) j=0
+    m[0] |= (((v129)) as u64) << 19;
+    // Next Environment i=3 SendMsg(3) j=1
+    m[0] |= (((v129)) as u64) << 20;
+    // Next Environment i=3 SendMsg(3) j=2
+    m[0] |= (((v129)) as u64) << 21;
+    // Next Environment i=3 RecvMsg(3)
+    let v658: u64 = (s[0] >> 39) & 0x7;
+    let v659: i64 = (v658 as i64) + -1;
+    let v660: bool = 0i64 < v659;
+    m[0] |= (((v660)) as u64) << 22;
+    // Next Environment i=3 Deactivate(3)
+    m[0] |= (((v129)) as u64) << 23;
     }
     m
 }
@@ -1370,14 +1308,16 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v8: u64 = (s[0] >> 49) & 0x1;
             let v12: bool = v8 == 0;
             let v13: i64 = if v12 { 1i64 } else { 0i64 };
-            let v14: i64 = v7.wrapping_add(v13);
+            let v14: i64 = v7 + v13;
             let v15: u64 = (s[0] >> 0) & 0x3f;
             let v16: i64 = (v15 as i64) + -60;
             let v23: i64 = v16.wrapping_add(v4);
             let v24: bool = 0i64 < v23;
             let v25: i64 = if v24 { 1i64 } else { 0i64 };
-            let v26: i64 = v14.wrapping_add(v25);
-            let k: u32 = ((v26) as u32);
+            let v26: i64 = v14 + v25;
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v26) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
             t[0] = (t[0] & !0x2000000000000) | (1u64 << 49);
             t[0] = (t[0] & !0x20000000000000) | (1u64 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (4u64 << 42);
@@ -1398,7 +1338,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v73: bool = v70 == 0;
             let v74: u64 = if v73 { 0u64 } else { v53 };
             if !((v68 <= 9)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v59 >= -1) && (v59 <= 3) && (v68 >= -54)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v59 >= -1) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v59 <= 3) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v68 >= -54) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x4000000000000) | (1u64 << 50);
             t[0] = (t[0] & !0x20000000000000) | (v74 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (((v59 - -1) as u64) << 42);
@@ -1419,7 +1361,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v112: bool = v110 == 0;
             let v113: u64 = if v112 { 0u64 } else { v92 };
             if !((v107 <= 9)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v98 >= -1) && (v98 <= 3) && (v107 >= -54)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v98 >= -1) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v98 <= 3) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v107 >= -54) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x8000000000000) | (1u64 << 51);
             t[0] = (t[0] & !0x20000000000000) | (v113 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (((v98 - -1) as u64) << 42);
@@ -1440,7 +1384,9 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v151: bool = v150 == 0;
             let v152: u64 = if v151 { 0u64 } else { v131 };
             if !((v146 <= 9)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v137 >= -1) && (v137 <= 3) && (v146 >= -54)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v137 >= -1) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v137 <= 3) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v146 >= -54) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x10000000000000) | (1u64 << 52);
             t[0] = (t[0] & !0x20000000000000) | (v152 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (((v137 - -1) as u64) << 42);
@@ -1455,7 +1401,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v181: i64 = (v180 as i64) + -1;
             let v186: i64 = v181.wrapping_add(1i64);
             if !((v177 <= 3) && (v186 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v177 >= -60) && (v186 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v177 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v186 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v177 - -60) as u64) << 0);
             t[0] = (t[0] & !0xe00000000) | (((v186 - -1) as u64) << 33);
             (1 << 2) | BUILT
@@ -1468,7 +1415,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v192: i64 = (v191 as i64) + -1;
             let v195: i64 = v192.wrapping_add(1i64);
             if !((v177 <= 3) && (v195 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v177 >= -60) && (v195 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v177 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v195 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v177 - -60) as u64) << 0);
             t[0] = (t[0] & !0x7000000000) | (((v195 - -1) as u64) << 36);
             (1 << 2) | BUILT
@@ -1481,7 +1429,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v203: i64 = (v202 as i64) + -1;
             let v204: i64 = v203.wrapping_add(1i64);
             if !((v177 <= 3) && (v204 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v177 >= -60) && (v204 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v177 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v204 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v177 - -60) as u64) << 0);
             t[0] = (t[0] & !0x38000000000) | (((v204 - -1) as u64) << 39);
             (1 << 2) | BUILT
@@ -1494,7 +1443,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v243: i64 = (v242 as i64) + -60;
             let v250: i64 = v243.wrapping_sub(1i64);
             if !((v250 <= 3) && (v241 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v250 >= -60) && (v241 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v250 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v241 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x200000000000) | (1u64 << 45);
             t[0] = (t[0] & !0x2000000000000) | (0u64 << 49);
             t[0] = (t[0] & !0x3f) | (((v250 - -60) as u64) << 0);
@@ -1513,7 +1463,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v319: i64 = (v318 as i64) + -1;
             let v326: i64 = v319.wrapping_add(1i64);
             if !((v317 <= 3) && (v326 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v317 >= -60) && (v326 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v317 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v326 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v317 - -60) as u64) << 6);
             t[0] = (t[0] & !0x1c0000000) | (((v326 - -1) as u64) << 30);
             (1 << 2) | BUILT
@@ -1526,7 +1477,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v332: i64 = (v331 as i64) + -1;
             let v335: i64 = v332.wrapping_add(1i64);
             if !((v317 <= 3) && (v335 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v317 >= -60) && (v335 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v317 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v335 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v317 - -60) as u64) << 6);
             t[0] = (t[0] & !0x7000000000) | (((v335 - -1) as u64) << 36);
             (1 << 2) | BUILT
@@ -1539,7 +1491,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v343: i64 = (v342 as i64) + -1;
             let v344: i64 = v343.wrapping_add(1i64);
             if !((v317 <= 3) && (v344 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v317 >= -60) && (v344 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v317 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v344 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v317 - -60) as u64) << 6);
             t[0] = (t[0] & !0x38000000000) | (((v344 - -1) as u64) << 39);
             (1 << 2) | BUILT
@@ -1552,7 +1505,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v385: i64 = (v384 as i64) + -60;
             let v390: i64 = v385.wrapping_sub(1i64);
             if !((v390 <= 3) && (v381 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v390 >= -60) && (v381 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v390 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v381 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x400000000000) | (1u64 << 46);
             t[0] = (t[0] & !0x4000000000000) | (0u64 << 50);
             t[0] = (t[0] & !0xfc0) | (((v390 - -60) as u64) << 6);
@@ -1571,7 +1525,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v459: i64 = (v458 as i64) + -1;
             let v466: i64 = v459.wrapping_add(1i64);
             if !((v457 <= 3) && (v466 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v457 >= -60) && (v466 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v457 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v466 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v457 - -60) as u64) << 12);
             t[0] = (t[0] & !0x1c0000000) | (((v466 - -1) as u64) << 30);
             (1 << 2) | BUILT
@@ -1584,7 +1539,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v470: i64 = (v469 as i64) + -1;
             let v475: i64 = v470.wrapping_add(1i64);
             if !((v457 <= 3) && (v475 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v457 >= -60) && (v475 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v457 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v475 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v457 - -60) as u64) << 12);
             t[0] = (t[0] & !0xe00000000) | (((v475 - -1) as u64) << 33);
             (1 << 2) | BUILT
@@ -1597,7 +1553,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v483: i64 = (v482 as i64) + -1;
             let v484: i64 = v483.wrapping_add(1i64);
             if !((v457 <= 3) && (v484 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v457 >= -60) && (v484 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v457 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v484 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v457 - -60) as u64) << 12);
             t[0] = (t[0] & !0x38000000000) | (((v484 - -1) as u64) << 39);
             (1 << 2) | BUILT
@@ -1610,7 +1567,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v527: i64 = (v526 as i64) + -60;
             let v530: i64 = v527.wrapping_sub(1i64);
             if !((v530 <= 3) && (v521 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v530 >= -60) && (v521 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v530 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v521 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x800000000000) | (1u64 << 47);
             t[0] = (t[0] & !0x8000000000000) | (0u64 << 51);
             t[0] = (t[0] & !0x3f000) | (((v530 - -60) as u64) << 12);
@@ -1629,7 +1587,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v599: i64 = (v598 as i64) + -1;
             let v606: i64 = v599.wrapping_add(1i64);
             if !((v597 <= 3) && (v606 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v597 >= -60) && (v606 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v597 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v606 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0000) | (((v597 - -60) as u64) << 18);
             t[0] = (t[0] & !0x1c0000000) | (((v606 - -1) as u64) << 30);
             (1 << 2) | BUILT
@@ -1642,7 +1601,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v610: i64 = (v609 as i64) + -1;
             let v615: i64 = v610.wrapping_add(1i64);
             if !((v597 <= 3) && (v615 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v597 >= -60) && (v615 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v597 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v615 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0000) | (((v597 - -60) as u64) << 18);
             t[0] = (t[0] & !0xe00000000) | (((v615 - -1) as u64) << 33);
             (1 << 2) | BUILT
@@ -1655,7 +1615,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v621: i64 = (v620 as i64) + -1;
             let v624: i64 = v621.wrapping_add(1i64);
             if !((v597 <= 3) && (v624 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v597 >= -60) && (v624 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v597 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v624 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0000) | (((v597 - -60) as u64) << 18);
             t[0] = (t[0] & !0x7000000000) | (((v624 - -1) as u64) << 36);
             (1 << 2) | BUILT
@@ -1668,7 +1629,8 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v669: i64 = (v668 as i64) + -60;
             let v670: i64 = v669.wrapping_sub(1i64);
             if !((v670 <= 3) && (v661 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v670 >= -60) && (v661 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v670 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v661 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1000000000000) | (1u64 << 48);
             t[0] = (t[0] & !0x10000000000000) | (0u64 << 52);
             t[0] = (t[0] & !0xfc0000) | (((v670 - -60) as u64) << 18);
@@ -1680,6 +1642,293 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             (1 << 2) | BUILT
         },
         _ => OVERFLOW,
+    }
+}
+
+/// The `FAULT_*` code of the first check that stops the run as slot `k` builds its successor
+/// from `s`, as `build` does, which reports any of them as OVERFLOW; 0 when none does
+pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
+    match k {
+        0 => 'b: {
+            let v0: u64 = (s[0] >> 53) & 0x1;
+            let v3: u64 = (s[0] >> 24) & 0x3f;
+            let v4: i64 = (v3 as i64) + -54;
+            let v6: bool = v0 == 0;
+            let v7: i64 = if v6 { 1i64 } else { 0i64 };
+            let v8: u64 = (s[0] >> 49) & 0x1;
+            let v12: bool = v8 == 0;
+            let v13: i64 = if v12 { 1i64 } else { 0i64 };
+            let v14: i64 = v7 + v13;
+            let v15: u64 = (s[0] >> 0) & 0x3f;
+            let v16: i64 = (v15 as i64) + -60;
+            let v23: i64 = v16.wrapping_add(v4);
+            let v24: bool = 0i64 < v23;
+            let v25: i64 = if v24 { 1i64 } else { 0i64 };
+            let v26: i64 = v14 + v25;
+            0
+        },
+        1 => 'b: {
+            let v53: u64 = (s[0] >> 53) & 0x1;
+            let v54: u64 = (s[0] >> 42) & 0x7;
+            let v55: i64 = (v54 as i64) + -1;
+            let v56: u64 = (s[0] >> 24) & 0x3f;
+            let v57: i64 = (v56 as i64) + -54;
+            let v59: i64 = v55.wrapping_sub(1i64);
+            let v62: u64 = (s[0] >> 6) & 0x3f;
+            let v63: i64 = (v62 as i64) + -60;
+            let v68: i64 = v57.wrapping_add(v63);
+            let v70: u64 = (s[0] >> 50) & 0x1;
+            let v73: bool = v70 == 0;
+            let v74: u64 = if v73 { 0u64 } else { v53 };
+            if !((v68 <= 9)) { break 'b 0; }
+            if !(v59 >= -1) { break 'b FAULT_OVERFLOW; }
+            if !(v59 <= 3) { break 'b FAULT_OVERFLOW; }
+            if !(v68 >= -54) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        2 => 'b: {
+            let v92: u64 = (s[0] >> 53) & 0x1;
+            let v93: u64 = (s[0] >> 42) & 0x7;
+            let v94: i64 = (v93 as i64) + -1;
+            let v95: u64 = (s[0] >> 24) & 0x3f;
+            let v96: i64 = (v95 as i64) + -54;
+            let v98: i64 = v94.wrapping_sub(1i64);
+            let v103: u64 = (s[0] >> 12) & 0x3f;
+            let v104: i64 = (v103 as i64) + -60;
+            let v107: i64 = v96.wrapping_add(v104);
+            let v110: u64 = (s[0] >> 51) & 0x1;
+            let v112: bool = v110 == 0;
+            let v113: u64 = if v112 { 0u64 } else { v92 };
+            if !((v107 <= 9)) { break 'b 0; }
+            if !(v98 >= -1) { break 'b FAULT_OVERFLOW; }
+            if !(v98 <= 3) { break 'b FAULT_OVERFLOW; }
+            if !(v107 >= -54) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        3 => 'b: {
+            let v131: u64 = (s[0] >> 53) & 0x1;
+            let v132: u64 = (s[0] >> 42) & 0x7;
+            let v133: i64 = (v132 as i64) + -1;
+            let v134: u64 = (s[0] >> 24) & 0x3f;
+            let v135: i64 = (v134 as i64) + -54;
+            let v137: i64 = v133.wrapping_sub(1i64);
+            let v144: u64 = (s[0] >> 18) & 0x3f;
+            let v145: i64 = (v144 as i64) + -60;
+            let v146: i64 = v135.wrapping_add(v145);
+            let v150: u64 = (s[0] >> 52) & 0x1;
+            let v151: bool = v150 == 0;
+            let v152: u64 = if v151 { 0u64 } else { v131 };
+            if !((v146 <= 9)) { break 'b 0; }
+            if !(v137 >= -1) { break 'b FAULT_OVERFLOW; }
+            if !(v137 <= 3) { break 'b FAULT_OVERFLOW; }
+            if !(v146 >= -54) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        4 => 'b: {
+            let v169: u64 = (s[0] >> 0) & 0x3f;
+            let v170: i64 = (v169 as i64) + -60;
+            let v177: i64 = v170.wrapping_add(1i64);
+            let v180: u64 = (s[0] >> 33) & 0x7;
+            let v181: i64 = (v180 as i64) + -1;
+            let v186: i64 = v181.wrapping_add(1i64);
+            if !((v177 <= 3) && (v186 <= 3)) { break 'b 0; }
+            if !(v177 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v186 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        5 => 'b: {
+            let v169: u64 = (s[0] >> 0) & 0x3f;
+            let v170: i64 = (v169 as i64) + -60;
+            let v177: i64 = v170.wrapping_add(1i64);
+            let v191: u64 = (s[0] >> 36) & 0x7;
+            let v192: i64 = (v191 as i64) + -1;
+            let v195: i64 = v192.wrapping_add(1i64);
+            if !((v177 <= 3) && (v195 <= 3)) { break 'b 0; }
+            if !(v177 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v195 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        6 => 'b: {
+            let v169: u64 = (s[0] >> 0) & 0x3f;
+            let v170: i64 = (v169 as i64) + -60;
+            let v177: i64 = v170.wrapping_add(1i64);
+            let v202: u64 = (s[0] >> 39) & 0x7;
+            let v203: i64 = (v202 as i64) + -1;
+            let v204: i64 = v203.wrapping_add(1i64);
+            if !((v177 <= 3) && (v204 <= 3)) { break 'b 0; }
+            if !(v177 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v204 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        7 => 'b: {
+            let v232: u64 = (s[0] >> 30) & 0x7;
+            let v233: i64 = (v232 as i64) + -1;
+            let v241: i64 = v233.wrapping_sub(1i64);
+            let v242: u64 = (s[0] >> 0) & 0x3f;
+            let v243: i64 = (v242 as i64) + -60;
+            let v250: i64 = v243.wrapping_sub(1i64);
+            if !((v250 <= 3) && (v241 <= 3)) { break 'b 0; }
+            if !(v250 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v241 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        8 => 'b: {
+            0
+        },
+        9 => 'b: {
+            let v311: u64 = (s[0] >> 6) & 0x3f;
+            let v312: i64 = (v311 as i64) + -60;
+            let v317: i64 = v312.wrapping_add(1i64);
+            let v318: u64 = (s[0] >> 30) & 0x7;
+            let v319: i64 = (v318 as i64) + -1;
+            let v326: i64 = v319.wrapping_add(1i64);
+            if !((v317 <= 3) && (v326 <= 3)) { break 'b 0; }
+            if !(v317 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v326 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        10 => 'b: {
+            let v311: u64 = (s[0] >> 6) & 0x3f;
+            let v312: i64 = (v311 as i64) + -60;
+            let v317: i64 = v312.wrapping_add(1i64);
+            let v331: u64 = (s[0] >> 36) & 0x7;
+            let v332: i64 = (v331 as i64) + -1;
+            let v335: i64 = v332.wrapping_add(1i64);
+            if !((v317 <= 3) && (v335 <= 3)) { break 'b 0; }
+            if !(v317 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v335 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        11 => 'b: {
+            let v311: u64 = (s[0] >> 6) & 0x3f;
+            let v312: i64 = (v311 as i64) + -60;
+            let v317: i64 = v312.wrapping_add(1i64);
+            let v342: u64 = (s[0] >> 39) & 0x7;
+            let v343: i64 = (v342 as i64) + -1;
+            let v344: i64 = v343.wrapping_add(1i64);
+            if !((v317 <= 3) && (v344 <= 3)) { break 'b 0; }
+            if !(v317 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v344 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        12 => 'b: {
+            let v374: u64 = (s[0] >> 33) & 0x7;
+            let v375: i64 = (v374 as i64) + -1;
+            let v381: i64 = v375.wrapping_sub(1i64);
+            let v384: u64 = (s[0] >> 6) & 0x3f;
+            let v385: i64 = (v384 as i64) + -60;
+            let v390: i64 = v385.wrapping_sub(1i64);
+            if !((v390 <= 3) && (v381 <= 3)) { break 'b 0; }
+            if !(v390 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v381 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        13 => 'b: {
+            0
+        },
+        14 => 'b: {
+            let v453: u64 = (s[0] >> 12) & 0x3f;
+            let v454: i64 = (v453 as i64) + -60;
+            let v457: i64 = v454.wrapping_add(1i64);
+            let v458: u64 = (s[0] >> 30) & 0x7;
+            let v459: i64 = (v458 as i64) + -1;
+            let v466: i64 = v459.wrapping_add(1i64);
+            if !((v457 <= 3) && (v466 <= 3)) { break 'b 0; }
+            if !(v457 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v466 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        15 => 'b: {
+            let v453: u64 = (s[0] >> 12) & 0x3f;
+            let v454: i64 = (v453 as i64) + -60;
+            let v457: i64 = v454.wrapping_add(1i64);
+            let v469: u64 = (s[0] >> 33) & 0x7;
+            let v470: i64 = (v469 as i64) + -1;
+            let v475: i64 = v470.wrapping_add(1i64);
+            if !((v457 <= 3) && (v475 <= 3)) { break 'b 0; }
+            if !(v457 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v475 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        16 => 'b: {
+            let v453: u64 = (s[0] >> 12) & 0x3f;
+            let v454: i64 = (v453 as i64) + -60;
+            let v457: i64 = v454.wrapping_add(1i64);
+            let v482: u64 = (s[0] >> 39) & 0x7;
+            let v483: i64 = (v482 as i64) + -1;
+            let v484: i64 = v483.wrapping_add(1i64);
+            if !((v457 <= 3) && (v484 <= 3)) { break 'b 0; }
+            if !(v457 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v484 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        17 => 'b: {
+            let v516: u64 = (s[0] >> 36) & 0x7;
+            let v517: i64 = (v516 as i64) + -1;
+            let v521: i64 = v517.wrapping_sub(1i64);
+            let v526: u64 = (s[0] >> 12) & 0x3f;
+            let v527: i64 = (v526 as i64) + -60;
+            let v530: i64 = v527.wrapping_sub(1i64);
+            if !((v530 <= 3) && (v521 <= 3)) { break 'b 0; }
+            if !(v530 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v521 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        18 => 'b: {
+            0
+        },
+        19 => 'b: {
+            let v595: u64 = (s[0] >> 18) & 0x3f;
+            let v596: i64 = (v595 as i64) + -60;
+            let v597: i64 = v596.wrapping_add(1i64);
+            let v598: u64 = (s[0] >> 30) & 0x7;
+            let v599: i64 = (v598 as i64) + -1;
+            let v606: i64 = v599.wrapping_add(1i64);
+            if !((v597 <= 3) && (v606 <= 3)) { break 'b 0; }
+            if !(v597 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v606 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        20 => 'b: {
+            let v595: u64 = (s[0] >> 18) & 0x3f;
+            let v596: i64 = (v595 as i64) + -60;
+            let v597: i64 = v596.wrapping_add(1i64);
+            let v609: u64 = (s[0] >> 33) & 0x7;
+            let v610: i64 = (v609 as i64) + -1;
+            let v615: i64 = v610.wrapping_add(1i64);
+            if !((v597 <= 3) && (v615 <= 3)) { break 'b 0; }
+            if !(v597 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v615 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        21 => 'b: {
+            let v595: u64 = (s[0] >> 18) & 0x3f;
+            let v596: i64 = (v595 as i64) + -60;
+            let v597: i64 = v596.wrapping_add(1i64);
+            let v620: u64 = (s[0] >> 36) & 0x7;
+            let v621: i64 = (v620 as i64) + -1;
+            let v624: i64 = v621.wrapping_add(1i64);
+            if !((v597 <= 3) && (v624 <= 3)) { break 'b 0; }
+            if !(v597 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v624 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        22 => 'b: {
+            let v658: u64 = (s[0] >> 39) & 0x7;
+            let v659: i64 = (v658 as i64) + -1;
+            let v661: i64 = v659.wrapping_sub(1i64);
+            let v668: u64 = (s[0] >> 18) & 0x3f;
+            let v669: i64 = (v668 as i64) + -60;
+            let v670: i64 = v669.wrapping_sub(1i64);
+            if !((v670 <= 3) && (v661 <= 3)) { break 'b 0; }
+            if !(v670 >= -60) { break 'b FAULT_OVERFLOW; }
+            if !(v661 >= -1) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        23 => 'b: {
+            0
+        },
+        _ => FAULT_OVERFLOW,
     }
 }
 
@@ -5012,11 +5261,12 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let r = build(s, &mut t, k);
             let c = r & 3;
             if c != DISABLED {
-                // one emit site; a slot whose fork TLC counts j times emits j times
-                let mut j = r >> 2;
+                let wide = r >> 2 == 0;
+                let mut j = if wide { 1 } else { r >> 2 };
+                // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+                n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
                 while j > 0 {
                     j -= 1;
-                    n += 1;
                     sink.generated();
                     if c == BUILT {
                         sink.emit(&t);
@@ -5024,10 +5274,12 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                         sink.overflow();
                     }
                 }
-                if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+                if wide {
+                    sink.overflow();
+                }
+                if S::PRUNED && c == CONSTRAINED {
                     let code = pruned(s, k, &[]);
-                    // once per generated copy, as TLC checks and reports each
-                    let mut j = r >> 2;
+                    let mut j = if wide { 1 } else { r >> 2 };
                     while code != 0 && j > 0 {
                         j -= 1;
                         sink.pruned(code);
@@ -5057,14 +5309,16 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v8: u64 = (s[0] >> 49) & 0x1;
             let v12: bool = v8 == 0;
             let v13: i64 = if v12 { 1i64 } else { 0i64 };
-            let v14: i64 = v7.wrapping_add(v13);
+            let v14: i64 = v7 + v13;
             let v15: u64 = (s[0] >> 0) & 0x3f;
             let v16: i64 = (v15 as i64) + -60;
             let v23: i64 = v16.wrapping_add(v4);
             let v24: bool = 0i64 < v23;
             let v25: i64 = if v24 { 1i64 } else { 0i64 };
-            let v26: i64 = v14.wrapping_add(v25);
-            let k: u32 = ((v26) as u32);
+            let v26: i64 = v14 + v25;
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v26) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
             t[0] = (t[0] & !0x2000000000000) | (1u64 << 49);
             t[0] = (t[0] & !0x20000000000000) | (1u64 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (4u64 << 42);
@@ -5073,16 +5327,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5103,7 +5362,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v73: bool = v70 == 0;
             let v74: u64 = if v73 { 0u64 } else { v53 };
             if !((v68 <= 9)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v59 >= -1) && (v59 <= 3) && (v68 >= -54)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v59 >= -1) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v59 <= 3) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v68 >= -54) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x4000000000000) | (1u64 << 50);
             t[0] = (t[0] & !0x20000000000000) | (v74 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (((v59 - -1) as u64) << 42);
@@ -5112,10 +5373,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5123,10 +5386,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_1(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5151,7 +5416,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v112: bool = v110 == 0;
             let v113: u64 = if v112 { 0u64 } else { v92 };
             if !((v107 <= 9)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v98 >= -1) && (v98 <= 3) && (v107 >= -54)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v98 >= -1) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v98 <= 3) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v107 >= -54) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x8000000000000) | (1u64 << 51);
             t[0] = (t[0] & !0x20000000000000) | (v113 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (((v98 - -1) as u64) << 42);
@@ -5160,10 +5427,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5171,10 +5440,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_2(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5199,7 +5470,9 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v151: bool = v150 == 0;
             let v152: u64 = if v151 { 0u64 } else { v131 };
             if !((v146 <= 9)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v137 >= -1) && (v137 <= 3) && (v146 >= -54)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v137 >= -1) { t[0] = 2; break 'b (1 << 2) | OVERFLOW; }
+            if !(v137 <= 3) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
+            if !(v146 >= -54) { t[0] = 4; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x10000000000000) | (1u64 << 52);
             t[0] = (t[0] & !0x20000000000000) | (v152 << 53);
             t[0] = (t[0] & !0x1c0000000000) | (((v137 - -1) as u64) << 42);
@@ -5208,10 +5481,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5219,10 +5494,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_3(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5241,17 +5518,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v181: i64 = (v180 as i64) + -1;
             let v186: i64 = v181.wrapping_add(1i64);
             if !((v177 <= 3) && (v186 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v177 >= -60) && (v186 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v177 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v186 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v177 - -60) as u64) << 0);
             t[0] = (t[0] & !0xe00000000) | (((v186 - -1) as u64) << 33);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5259,10 +5539,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_4(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5281,17 +5563,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v192: i64 = (v191 as i64) + -1;
             let v195: i64 = v192.wrapping_add(1i64);
             if !((v177 <= 3) && (v195 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v177 >= -60) && (v195 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v177 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v195 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v177 - -60) as u64) << 0);
             t[0] = (t[0] & !0x7000000000) | (((v195 - -1) as u64) << 36);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5299,10 +5584,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_5(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5321,17 +5608,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v203: i64 = (v202 as i64) + -1;
             let v204: i64 = v203.wrapping_add(1i64);
             if !((v177 <= 3) && (v204 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v177 >= -60) && (v204 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v177 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v204 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f) | (((v177 - -60) as u64) << 0);
             t[0] = (t[0] & !0x38000000000) | (((v204 - -1) as u64) << 39);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5339,10 +5629,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_6(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5361,7 +5653,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v243: i64 = (v242 as i64) + -60;
             let v250: i64 = v243.wrapping_sub(1i64);
             if !((v250 <= 3) && (v241 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v250 >= -60) && (v241 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v250 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v241 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x200000000000) | (1u64 << 45);
             t[0] = (t[0] & !0x2000000000000) | (0u64 << 49);
             t[0] = (t[0] & !0x3f) | (((v250 - -60) as u64) << 0);
@@ -5370,10 +5663,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5381,10 +5676,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_7(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5401,16 +5698,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5425,17 +5727,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v319: i64 = (v318 as i64) + -1;
             let v326: i64 = v319.wrapping_add(1i64);
             if !((v317 <= 3) && (v326 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v317 >= -60) && (v326 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v317 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v326 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v317 - -60) as u64) << 6);
             t[0] = (t[0] & !0x1c0000000) | (((v326 - -1) as u64) << 30);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5443,10 +5748,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_9(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5465,17 +5772,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v332: i64 = (v331 as i64) + -1;
             let v335: i64 = v332.wrapping_add(1i64);
             if !((v317 <= 3) && (v335 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v317 >= -60) && (v335 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v317 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v335 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v317 - -60) as u64) << 6);
             t[0] = (t[0] & !0x7000000000) | (((v335 - -1) as u64) << 36);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5483,10 +5793,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_10(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5505,17 +5817,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v343: i64 = (v342 as i64) + -1;
             let v344: i64 = v343.wrapping_add(1i64);
             if !((v317 <= 3) && (v344 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v317 >= -60) && (v344 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v317 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v344 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0) | (((v317 - -60) as u64) << 6);
             t[0] = (t[0] & !0x38000000000) | (((v344 - -1) as u64) << 39);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5523,10 +5838,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_11(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5545,7 +5862,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v385: i64 = (v384 as i64) + -60;
             let v390: i64 = v385.wrapping_sub(1i64);
             if !((v390 <= 3) && (v381 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v390 >= -60) && (v381 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v390 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v381 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x400000000000) | (1u64 << 46);
             t[0] = (t[0] & !0x4000000000000) | (0u64 << 50);
             t[0] = (t[0] & !0xfc0) | (((v390 - -60) as u64) << 6);
@@ -5554,10 +5872,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5565,10 +5885,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_12(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5585,16 +5907,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5609,17 +5936,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v459: i64 = (v458 as i64) + -1;
             let v466: i64 = v459.wrapping_add(1i64);
             if !((v457 <= 3) && (v466 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v457 >= -60) && (v466 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v457 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v466 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v457 - -60) as u64) << 12);
             t[0] = (t[0] & !0x1c0000000) | (((v466 - -1) as u64) << 30);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5627,10 +5957,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_14(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5649,17 +5981,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v470: i64 = (v469 as i64) + -1;
             let v475: i64 = v470.wrapping_add(1i64);
             if !((v457 <= 3) && (v475 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v457 >= -60) && (v475 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v457 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v475 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v457 - -60) as u64) << 12);
             t[0] = (t[0] & !0xe00000000) | (((v475 - -1) as u64) << 33);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5667,10 +6002,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_15(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5689,17 +6026,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v483: i64 = (v482 as i64) + -1;
             let v484: i64 = v483.wrapping_add(1i64);
             if !((v457 <= 3) && (v484 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v457 >= -60) && (v484 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v457 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v484 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x3f000) | (((v457 - -60) as u64) << 12);
             t[0] = (t[0] & !0x38000000000) | (((v484 - -1) as u64) << 39);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5707,10 +6047,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_16(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5729,7 +6071,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v527: i64 = (v526 as i64) + -60;
             let v530: i64 = v527.wrapping_sub(1i64);
             if !((v530 <= 3) && (v521 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v530 >= -60) && (v521 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v530 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v521 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x800000000000) | (1u64 << 47);
             t[0] = (t[0] & !0x8000000000000) | (0u64 << 51);
             t[0] = (t[0] & !0x3f000) | (((v530 - -60) as u64) << 12);
@@ -5738,10 +6081,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5749,10 +6094,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_17(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5769,16 +6116,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5793,17 +6145,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v599: i64 = (v598 as i64) + -1;
             let v606: i64 = v599.wrapping_add(1i64);
             if !((v597 <= 3) && (v606 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v597 >= -60) && (v606 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v597 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v606 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0000) | (((v597 - -60) as u64) << 18);
             t[0] = (t[0] & !0x1c0000000) | (((v606 - -1) as u64) << 30);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5811,10 +6166,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_19(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5833,17 +6190,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v610: i64 = (v609 as i64) + -1;
             let v615: i64 = v610.wrapping_add(1i64);
             if !((v597 <= 3) && (v615 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v597 >= -60) && (v615 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v597 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v615 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0000) | (((v597 - -60) as u64) << 18);
             t[0] = (t[0] & !0xe00000000) | (((v615 - -1) as u64) << 33);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5851,10 +6211,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_20(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5873,17 +6235,20 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v621: i64 = (v620 as i64) + -1;
             let v624: i64 = v621.wrapping_add(1i64);
             if !((v597 <= 3) && (v624 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v597 >= -60) && (v624 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v597 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v624 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0xfc0000) | (((v597 - -60) as u64) << 18);
             t[0] = (t[0] & !0x7000000000) | (((v624 - -1) as u64) << 36);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5891,10 +6256,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_21(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5913,7 +6280,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v669: i64 = (v668 as i64) + -60;
             let v670: i64 = v669.wrapping_sub(1i64);
             if !((v670 <= 3) && (v661 <= 3)) { break 'b (1 << 2) | CONSTRAINED; }
-            if !((v670 >= -60) && (v661 >= -1)) { break 'b (1 << 2) | OVERFLOW; }
+            if !(v670 >= -60) { t[0] = 5; break 'b (1 << 2) | OVERFLOW; }
+            if !(v661 >= -1) { t[0] = 6; break 'b (1 << 2) | OVERFLOW; }
             t[0] = (t[0] & !0x1000000000000) | (1u64 << 48);
             t[0] = (t[0] & !0x10000000000000) | (0u64 << 52);
             t[0] = (t[0] & !0xfc0000) | (((v670 - -60) as u64) << 18);
@@ -5922,10 +6290,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5933,10 +6303,12 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
-            if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+            if wide {
+                sink.overflow();
+            }
+            if S::PRUNED && c == CONSTRAINED {
                 let code = pruned_22(s, &[]);
-                // once per generated copy, as TLC checks and reports each
-                let mut j = r >> 2;
+                let mut j = if wide { 1 } else { r >> 2 };
                 while code != 0 && j > 0 {
                     j -= 1;
                     sink.pruned(code);
@@ -5953,16 +6325,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5979,7 +6356,9 @@ pub const INV_EVAL_ERROR: u32 = 1 << 30;
 /// state encoding
 pub const INV_OVERFLOW: u32 = 1 << 29;
 /// Set in the code of a failed check on a pruned state (`Sink::pruned`, `INIT_PRUNED`) when it
-/// names a PROPERTY conjunct rather than an invariant
+/// names a PROPERTY conjunct rather than an invariant; then `INV_EVAL_ERROR` marks an error
+/// evaluating it that TLC raises, a false Assert with `INV_OVERFLOW` too, and `INV_OVERFLOW`
+/// alone a value outside the encoding
 pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
@@ -6556,8 +6935,8 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                if r & 3 == super::BUILT && r >> 2 > 0 {
-                    for _ in 0..r >> 2 { f(k, &t); }
+                if r & 3 == super::BUILT {
+                    for _ in 0..(r >> 2).max(1) { f(k, &t); }
                 }
             }
             w += 1;
@@ -6577,7 +6956,7 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                let code = if r & 3 == super::CONSTRAINED && r >> 2 > 0 { super::pruned(s, k, &[]) } else { 0 };
+                let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &[]) } else { 0 };
                 if code != 0 {
                     f(k, code, &[]);
                 }
@@ -7466,9 +7845,13 @@ pub mod trace {
         t.finish()
     }
 
-    /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// Every build whose action, from `s`, gives a value outside the state encoding or raises
+    /// an evaluation error, in the order `successors` makes them, a family's copy by copy, with
+    /// its slot, the `FAULT_*` code of the check that failed and the overflow site it left (0
+    /// for an error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count
+    /// past MULT_MAX); with `cuts`, also each pruned successor whose sequence its slot cut
+    /// short, as FAULT_OVERFLOW at TRUNCATED_SITE
+    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -7478,8 +7861,12 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {
+                    let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };
+                    let mut t = *s;
+                    f(k, super::fault(s, &mut t, k), site);
+                } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {
+                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);
                 }
             }
             w += 1;
@@ -7515,6 +7902,12 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
+    /// evaluating no other atom; returns as `state` on a state that is not initial
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
@@ -7524,8 +7917,17 @@ pub mod live {
         0
     }
 
+    /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
+    /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
+    pub fn step_fault(s: &State, t: &State) -> u32 {
+        0
+    }
+
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

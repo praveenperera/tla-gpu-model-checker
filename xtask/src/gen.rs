@@ -256,6 +256,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         &[],
     ),
     m(
+        "trace_wideseq",
+        "regress",
+        "TraceWideSeq.tla",
+        "TraceWideSeq.cfg",
+        &[],
+    ),
+    m(
         "trace_twoinv",
         "regress",
         "TraceTwoInv.tla",
@@ -274,6 +281,13 @@ pub const GEN_MODELS: &[GenModel] = &[
         "regress",
         "TraceOverflow.tla",
         "TraceOverflow.cfg",
+        &[],
+    ),
+    m(
+        "trace_familycut",
+        "regress",
+        "FamilyCut.tla",
+        "FamilyCut.cfg",
         &[],
     ),
     m(
@@ -520,6 +534,27 @@ pub const GEN_MODELS: &[GenModel] = &[
         "ViewEvalErrorInitInv.cfg",
         &[],
     ),
+    m(
+        "sym_sparse",
+        "regress",
+        "SymSparse.tla",
+        "SymSparse.cfg",
+        &[],
+    ),
+    m(
+        "sym_wide_seq",
+        "regress",
+        "SymWideSeq.tla",
+        "SymWideSeq.cfg",
+        &[],
+    ),
+    m(
+        "sym_wide_split",
+        "regress",
+        "SymWideSplit.tla",
+        "SymWideSplit.cfg",
+        &[],
+    ),
 ];
 
 /// Builds tla-gpu-gen from `root/gen` into `target` and returns the binary
@@ -567,8 +602,11 @@ pub fn models(root: &Path, opts: &ModelsOpts) -> Result<bool> {
     let mut failed = false;
     for g in GEN_MODELS {
         let mut cmd = Command::new(&bin);
+        // the committed models keep the `--inline` ablation, which the kernels' expand_inline
+        // and the hand-versus-generated benchmarks run
         cmd.args([g.spec, g.cfg])
             .arg(out.join(format!("{}.rs", g.name)))
+            .arg("--inline")
             .args(g.extra)
             .current_dir(root.join("specs").join(g.dir));
         let (status, log) = merged_now(&mut cmd)?;

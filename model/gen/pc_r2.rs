@@ -51,34 +51,34 @@
 //! - 17: PCNext Decide Send([type |-> "Abort"])
 //! - 18: PCNext acc=a1 Phase1b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
 //! - 19: PCNext acc=a1 Phase1b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
-//! - 20: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-//! - 21: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-//! - 22: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-//! - 23: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-//! - 24: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-//! - 25: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-//! - 26: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-//! - 27: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 20: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+//! - 21: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+//! - 22: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+//! - 23: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+//! - 24: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 25: PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+//! - 26: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 27: PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
 //! - 28: PCNext acc=a2 Phase1b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
 //! - 29: PCNext acc=a2 Phase1b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
-//! - 30: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-//! - 31: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-//! - 32: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-//! - 33: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-//! - 34: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-//! - 35: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-//! - 36: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-//! - 37: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 30: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+//! - 31: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+//! - 32: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+//! - 33: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+//! - 34: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 35: PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+//! - 36: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 37: PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
 //! - 38: PCNext acc=a3 Phase1b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
 //! - 39: PCNext acc=a3 Phase1b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
-//! - 40: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-//! - 41: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-//! - 42: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-//! - 43: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-//! - 44: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-//! - 45: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-//! - 46: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-//! - 47: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 40: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+//! - 41: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+//! - 42: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+//! - 43: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+//! - 44: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 45: PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+//! - 46: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+//! - 47: PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
 #![allow(dead_code, unused_parens, unused_variables, unused_labels, unused_mut, clippy::all)]
 
 /// Words per state
@@ -122,6 +122,23 @@ const BUILT: u32 = 0;
 const CONSTRAINED: u32 = 1;
 const DISABLED: u32 = 2;
 const OVERFLOW: u32 = 3;
+/// No failed check: a slot that stops the run leaves its check's overflow site in `t[0]`,
+/// 0 for an error TLC raises
+#[allow(dead_code)]
+const NO_SITE: u64 = u64::MAX;
+/// The site `trace::overflows` names for a pruned successor whose sequence its slot cut
+/// short, which no entry of the generator's `site:` table names; the host's TRUNCATED_SITE
+#[allow(dead_code)]
+const TRUNCATED_SITE: u64 = u64::MAX - 1;
+/// The site `trace::overflows` names for a build whose branch count passed MULT_MAX, which
+/// no check failed for, so `t[0]` holds no site; the host's FORK_SITE
+#[allow(dead_code)]
+const FORK_SITE: u64 = u64::MAX - 2;
+
+/// `fault`'s codes: a value outside the state encoding, an error TLC raises, a false Assert
+pub const FAULT_OVERFLOW: u32 = 1;
+pub const FAULT_EVAL: u32 = 2;
+pub const FAULT_ASSERT: u32 = 3;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -154,6 +171,9 @@ pub const INIT_GENERATED: u64 = 1;
 /// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of
 /// `INIT`, once `INIT` is checked
 pub const INIT_ERROR: bool = false;
+/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or
+/// empty where none does
+pub const INIT_EVAL_ERROR: &str = "";
 /// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several
 pub const VIEW: bool = false;
 
@@ -170,490 +190,279 @@ pub const HAS_PRUNED_CHECKS: bool = false;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-        // PCNext rm=r1 RMPrepare(r1) Send([bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"])
-        let v0: u64 = (s[2] >> 16) & 0x3;
-        let v2: bool = v0 == 3;
-        m[0] |= (((v2)) as u64) << 0;
-    }
-    {
-        // PCNext rm=r1 RMChooseToAbort(r1) Send([bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"])
-        let v39: u64 = (s[2] >> 16) & 0x3;
-        let v41: bool = v39 == 3;
-        m[0] |= (((v41)) as u64) << 1;
-    }
-    {
-        // PCNext rm=r1 RMRcvCommitMsg(r1)
-        let v78: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v81: bool = (v78 >> 1) & 1 != 0;
-        m[0] |= (((v81)) as u64) << 2;
-    }
-    {
-        // PCNext rm=r1 RMRcvAbortMsg(r1)
-        let v114: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v117: bool = (v114 >> 0) & 1 != 0;
-        m[0] |= (((v117)) as u64) << 3;
-    }
-    {
-        // PCNext rm=r2 RMPrepare(r2) Send([bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"])
-        let v151: u64 = (s[2] >> 18) & 0x3;
-        let v152: bool = v151 == 3;
-        m[0] |= (((v152)) as u64) << 4;
-    }
-    {
-        // PCNext rm=r2 RMChooseToAbort(r2) Send([bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"])
-        let v190: u64 = (s[2] >> 18) & 0x3;
-        let v191: bool = v190 == 3;
-        m[0] |= (((v191)) as u64) << 5;
-    }
-    {
-        // PCNext rm=r2 RMRcvCommitMsg(r2)
-        let v228: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v231: bool = (v228 >> 1) & 1 != 0;
-        m[0] |= (((v231)) as u64) << 6;
-    }
-    {
-        // PCNext rm=r2 RMRcvAbortMsg(r2)
-        let v264: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v267: bool = (v264 >> 0) & 1 != 0;
-        m[0] |= (((v267)) as u64) << 7;
-    }
-    {
-        // PCNext bal=1 rm=r1 Phase1a(1, r1) Send([bal |-> 1, ins |-> r1, type |-> "phase1a"])
-        m[0] |= ((true) as u64) << 8;
-    }
-    {
-        // PCNext bal=1 rm=r1 Phase2a(1, r1) MS={a1, a2} Send(_)
-        let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-        let v623: bool = ((v338 & 0x300u64) != 0);
-        let v624: bool = !v623;
-        let v625: u64 = (v338 & 0x8038038000000000u64);
-        let v626: u64 = (v339 & 0x3803803803u64);
-        let v645: i64 = ((v625 & 0x8038038000000000u64).count_ones() as i64) + ((v626 & 0x3u64).count_ones() as i64);
-        let v646: i64 = ((v626 & 0x3803803800u64).count_ones() as i64);
-        let v647: i64 = v645.wrapping_mul(v646);
-        let v648: bool = 0i64 < v647;
-        m[0] |= (((v624) && (v648)) as u64) << 9;
-    }
-    {
-        // PCNext bal=1 rm=r1 Phase2a(1, r1) MS={a1, a3} Send(_)
-        let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-        let v340: u64 = (s[2] >> 0) & 0xffff;
-        let v623: bool = ((v338 & 0x300u64) != 0);
-        let v624: bool = !v623;
-        let v1312: u64 = (v338 & 0x8038038000000000u64);
-        let v1313: u64 = (v339 & 0x3803800000000003u64);
-        let v1314: u64 = (v340 & 0x380u64);
-        let v1333: i64 = ((v1312 & 0x8038038000000000u64).count_ones() as i64) + ((v1313 & 0x3u64).count_ones() as i64);
-        let v1334: i64 = ((v1313 & 0x3803800000000000u64).count_ones() as i64) + ((v1314 & 0x380u64).count_ones() as i64);
-        let v1335: i64 = v1333.wrapping_mul(v1334);
-        let v1336: bool = 0i64 < v1335;
-        m[0] |= (((v624) && (v1336)) as u64) << 10;
-    }
-    {
-        // PCNext bal=1 rm=r1 Phase2a(1, r1) MS={a2, a3} Send(_)
-        let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-        let v340: u64 = (s[2] >> 0) & 0xffff;
-        let v623: bool = ((v338 & 0x300u64) != 0);
-        let v624: bool = !v623;
-        let v2000: u64 = (v339 & 0x3803803803803800u64);
-        let v2001: u64 = (v340 & 0x380u64);
-        let v2020: i64 = ((v2000 & 0x3803803800u64).count_ones() as i64);
-        let v2021: i64 = ((v2000 & 0x3803800000000000u64).count_ones() as i64) + ((v2001 & 0x380u64).count_ones() as i64);
-        let v2022: i64 = v2020.wrapping_mul(v2021);
-        let v2023: bool = 0i64 < v2022;
-        m[0] |= (((v624) && (v2023)) as u64) << 11;
-    }
-    {
-        // PCNext bal=1 rm=r2 Phase1a(1, r2) Send([bal |-> 1, ins |-> r2, type |-> "phase1a"])
-        m[0] |= ((true) as u64) << 12;
-    }
-    {
-        // PCNext bal=1 rm=r2 Phase2a(1, r2) MS={a1, a2} Send(_)
-        let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-        let v3104: bool = ((v2821 & 0xc00u64) != 0);
-        let v3105: bool = !v3104;
-        let v3106: u64 = (v2821 & 0xe00e00000000000u64);
-        let v3107: u64 = (v2822 & 0xe00e00e00e0u64);
-        let v3126: i64 = ((v3106 & 0xe00e00000000000u64).count_ones() as i64) + ((v3107 & 0xe0u64).count_ones() as i64);
-        let v3127: i64 = ((v3107 & 0xe00e00e0000u64).count_ones() as i64);
-        let v3128: i64 = v3126.wrapping_mul(v3127);
-        let v3129: bool = 0i64 < v3128;
-        m[0] |= (((v3105) && (v3129)) as u64) << 13;
-    }
-    {
-        // PCNext bal=1 rm=r2 Phase2a(1, r2) MS={a1, a3} Send(_)
-        let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-        let v2823: u64 = (s[2] >> 0) & 0xffff;
-        let v3104: bool = ((v2821 & 0xc00u64) != 0);
-        let v3105: bool = !v3104;
-        let v3793: u64 = (v2821 & 0xe00e00000000000u64);
-        let v3794: u64 = (v2822 & 0xe00000000000e0u64);
-        let v3795: u64 = (v2823 & 0xe00eu64);
-        let v3814: i64 = ((v3793 & 0xe00e00000000000u64).count_ones() as i64) + ((v3794 & 0xe0u64).count_ones() as i64);
-        let v3815: i64 = ((v3794 & 0xe0000000000000u64).count_ones() as i64) + ((v3795 & 0xe00eu64).count_ones() as i64);
-        let v3816: i64 = v3814.wrapping_mul(v3815);
-        let v3817: bool = 0i64 < v3816;
-        m[0] |= (((v3105) && (v3817)) as u64) << 14;
-    }
-    {
-        // PCNext bal=1 rm=r2 Phase2a(1, r2) MS={a2, a3} Send(_)
-        let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-        let v2823: u64 = (s[2] >> 0) & 0xffff;
-        let v3104: bool = ((v2821 & 0xc00u64) != 0);
-        let v3105: bool = !v3104;
-        let v4481: u64 = (v2822 & 0xe00e00e00e0000u64);
-        let v4482: u64 = (v2823 & 0xe00eu64);
-        let v4501: i64 = ((v4481 & 0xe00e00e0000u64).count_ones() as i64);
-        let v4502: i64 = ((v4481 & 0xe0000000000000u64).count_ones() as i64) + ((v4482 & 0xe00eu64).count_ones() as i64);
-        let v4503: i64 = v4501.wrapping_mul(v4502);
-        let v4504: bool = 0i64 < v4503;
-        m[0] |= (((v3105) && (v4504)) as u64) << 15;
-    }
-    {
-        // PCNext Decide Send([type |-> "Commit"])
-        let v5264: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5267: bool = (v5264 >> 13) & 1 != 0;
-        let v5268: i64 = if v5267 { 1i64 } else { 0i64 };
-        let v5269: bool = (v5264 >> 21) & 1 != 0;
-        let v5270: i64 = if v5269 { 1i64 } else { 0i64 };
-        let v5271: i64 = v5268.wrapping_mul(v5270);
-        let v5272: bool = (v5264 >> 29) & 1 != 0;
-        let v5273: i64 = if v5272 { 1i64 } else { 0i64 };
-        let v5274: i64 = v5268.wrapping_mul(v5273);
-        let v5275: i64 = v5271.wrapping_add(v5274);
-        let v5276: i64 = v5270.wrapping_mul(v5273);
-        let v5277: i64 = v5275.wrapping_add(v5276);
-        let v5278: bool = (v5264 >> 17) & 1 != 0;
-        let v5279: i64 = if v5278 { 1i64 } else { 0i64 };
-        let v5280: bool = (v5264 >> 25) & 1 != 0;
-        let v5281: i64 = if v5280 { 1i64 } else { 0i64 };
-        let v5282: i64 = v5279.wrapping_mul(v5281);
-        let v5283: i64 = v5277.wrapping_add(v5282);
-        let v5284: bool = (v5264 >> 33) & 1 != 0;
-        let v5285: i64 = if v5284 { 1i64 } else { 0i64 };
-        let v5286: i64 = v5279.wrapping_mul(v5285);
-        let v5287: i64 = v5283.wrapping_add(v5286);
-        let v5288: i64 = v5281.wrapping_mul(v5285);
-        let v5289: i64 = v5287.wrapping_add(v5288);
-        let v5290: bool = (v5264 >> 15) & 1 != 0;
-        let v5291: i64 = if v5290 { 1i64 } else { 0i64 };
-        let v5292: bool = (v5264 >> 23) & 1 != 0;
-        let v5293: i64 = if v5292 { 1i64 } else { 0i64 };
-        let v5294: i64 = v5291.wrapping_mul(v5293);
-        let v5295: bool = (v5264 >> 31) & 1 != 0;
-        let v5296: i64 = if v5295 { 1i64 } else { 0i64 };
-        let v5297: i64 = v5291.wrapping_mul(v5296);
-        let v5298: i64 = v5294.wrapping_add(v5297);
-        let v5299: i64 = v5293.wrapping_mul(v5296);
-        let v5300: i64 = v5298.wrapping_add(v5299);
-        let v5301: bool = (v5264 >> 19) & 1 != 0;
-        let v5302: i64 = if v5301 { 1i64 } else { 0i64 };
-        let v5303: bool = (v5264 >> 27) & 1 != 0;
-        let v5304: i64 = if v5303 { 1i64 } else { 0i64 };
-        let v5305: i64 = v5302.wrapping_mul(v5304);
-        let v5306: i64 = v5300.wrapping_add(v5305);
-        let v5307: bool = (v5264 >> 35) & 1 != 0;
-        let v5308: i64 = if v5307 { 1i64 } else { 0i64 };
-        let v5309: i64 = v5302.wrapping_mul(v5308);
-        let v5310: i64 = v5306.wrapping_add(v5309);
-        let v5311: i64 = v5304.wrapping_mul(v5308);
-        let v5312: i64 = v5310.wrapping_add(v5311);
-        let v5313: i64 = v5289.wrapping_mul(v5312);
-        let v5314: bool = 0i64 < v5313;
-        m[0] |= (((v5314)) as u64) << 16;
-    }
-    {
-        // PCNext Decide Send([type |-> "Abort"])
-        let v5318: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5321: bool = (v5318 >> 12) & 1 != 0;
-        let v5322: i64 = if v5321 { 1i64 } else { 0i64 };
-        let v5323: bool = (v5318 >> 20) & 1 != 0;
-        let v5324: i64 = if v5323 { 1i64 } else { 0i64 };
-        let v5325: i64 = v5322.wrapping_mul(v5324);
-        let v5326: bool = (v5318 >> 28) & 1 != 0;
-        let v5327: i64 = if v5326 { 1i64 } else { 0i64 };
-        let v5328: i64 = v5322.wrapping_mul(v5327);
-        let v5329: i64 = v5325.wrapping_add(v5328);
-        let v5330: i64 = v5324.wrapping_mul(v5327);
-        let v5331: i64 = v5329.wrapping_add(v5330);
-        let v5332: bool = (v5318 >> 16) & 1 != 0;
-        let v5333: i64 = if v5332 { 1i64 } else { 0i64 };
-        let v5334: bool = (v5318 >> 24) & 1 != 0;
-        let v5335: i64 = if v5334 { 1i64 } else { 0i64 };
-        let v5336: i64 = v5333.wrapping_mul(v5335);
-        let v5337: i64 = v5331.wrapping_add(v5336);
-        let v5338: bool = (v5318 >> 32) & 1 != 0;
-        let v5339: i64 = if v5338 { 1i64 } else { 0i64 };
-        let v5340: i64 = v5333.wrapping_mul(v5339);
-        let v5341: i64 = v5337.wrapping_add(v5340);
-        let v5342: i64 = v5335.wrapping_mul(v5339);
-        let v5343: i64 = v5341.wrapping_add(v5342);
-        let v5344: bool = (v5318 >> 14) & 1 != 0;
-        let v5345: i64 = if v5344 { 1i64 } else { 0i64 };
-        let v5346: bool = (v5318 >> 22) & 1 != 0;
-        let v5347: i64 = if v5346 { 1i64 } else { 0i64 };
-        let v5348: i64 = v5345.wrapping_mul(v5347);
-        let v5349: bool = (v5318 >> 30) & 1 != 0;
-        let v5350: i64 = if v5349 { 1i64 } else { 0i64 };
-        let v5351: i64 = v5345.wrapping_mul(v5350);
-        let v5352: i64 = v5348.wrapping_add(v5351);
-        let v5353: i64 = v5347.wrapping_mul(v5350);
-        let v5354: i64 = v5352.wrapping_add(v5353);
-        let v5355: bool = (v5318 >> 18) & 1 != 0;
-        let v5356: i64 = if v5355 { 1i64 } else { 0i64 };
-        let v5357: bool = (v5318 >> 26) & 1 != 0;
-        let v5358: i64 = if v5357 { 1i64 } else { 0i64 };
-        let v5359: i64 = v5356.wrapping_mul(v5358);
-        let v5360: i64 = v5354.wrapping_add(v5359);
-        let v5361: bool = (v5318 >> 34) & 1 != 0;
-        let v5362: i64 = if v5361 { 1i64 } else { 0i64 };
-        let v5363: i64 = v5356.wrapping_mul(v5362);
-        let v5364: i64 = v5360.wrapping_add(v5363);
-        let v5365: i64 = v5358.wrapping_mul(v5362);
-        let v5366: i64 = v5364.wrapping_add(v5365);
-        let v5367: i64 = v5343.wrapping_add(v5366);
-        let v5368: bool = 0i64 < v5367;
-        m[0] |= (((v5368)) as u64) << 17;
-    }
-    {
-        // PCNext acc=a1 Phase1b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
-        let v5439: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5444: bool = (v5439 >> 2) & 1 != 0;
-        let v5588: u64 = (s[2] >> 44) & 0x1;
-        let v5589: i64 = (v5588 as i64) + 0;
-        let v5616: bool = v5589 < 1i64;
-        m[0] |= (((v5444) && (v5616)) as u64) << 18;
-    }
-    {
-        // PCNext acc=a1 Phase1b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
-        let v5439: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5445: bool = (v5439 >> 3) & 1 != 0;
-        let v5664: u64 = (s[2] >> 47) & 0x1;
-        let v5665: i64 = (v5664 as i64) + 0;
-        let v5677: bool = v5665 < 1i64;
-        m[0] |= (((v5445) && (v5677)) as u64) << 19;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5718: bool = (v5711 >> 4) & 1 != 0;
-        let v5860: u64 = (s[2] >> 44) & 0x1;
-        let v5861: i64 = (v5860 as i64) + 0;
-        let v5888: bool = v5861 <= 0i64;
-        m[0] |= (((v5718) && (v5888)) as u64) << 20;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5719: bool = (v5711 >> 5) & 1 != 0;
-        let v5894: u64 = (s[2] >> 44) & 0x1;
-        let v5895: i64 = (v5894 as i64) + 0;
-        let v5922: bool = v5895 <= 0i64;
-        m[0] |= (((v5719) && (v5922)) as u64) << 21;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5720: bool = (v5711 >> 6) & 1 != 0;
-        let v5943: u64 = (s[2] >> 47) & 0x1;
-        let v5944: i64 = (v5943 as i64) + 0;
-        let v5956: bool = v5944 <= 0i64;
-        m[0] |= (((v5720) && (v5956)) as u64) << 22;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5721: bool = (v5711 >> 7) & 1 != 0;
-        let v5977: u64 = (s[2] >> 47) & 0x1;
-        let v5978: i64 = (v5977 as i64) + 0;
-        let v5990: bool = v5978 <= 0i64;
-        m[0] |= (((v5721) && (v5990)) as u64) << 23;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5722: bool = (v5711 >> 8) & 1 != 0;
-        m[0] |= (((v5722)) as u64) << 24;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5723: bool = (v5711 >> 9) & 1 != 0;
-        m[0] |= (((v5723)) as u64) << 25;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5724: bool = (v5711 >> 10) & 1 != 0;
-        m[0] |= (((v5724)) as u64) << 26;
-    }
-    {
-        // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-        let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v5725: bool = (v5711 >> 11) & 1 != 0;
-        m[0] |= (((v5725)) as u64) << 27;
-    }
-    {
-        // PCNext acc=a2 Phase1b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
-        let v6145: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6150: bool = (v6145 >> 2) & 1 != 0;
-        let v6299: u64 = (s[2] >> 45) & 0x1;
-        let v6300: i64 = (v6299 as i64) + 0;
-        let v6322: bool = v6300 < 1i64;
-        m[0] |= (((v6150) && (v6322)) as u64) << 28;
-    }
-    {
-        // PCNext acc=a2 Phase1b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
-        let v6145: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6151: bool = (v6145 >> 3) & 1 != 0;
-        let v6374: u64 = (s[2] >> 48) & 0x1;
-        let v6375: i64 = (v6374 as i64) + 0;
-        let v6382: bool = v6375 < 1i64;
-        m[0] |= (((v6151) && (v6382)) as u64) << 29;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6422: bool = (v6415 >> 4) & 1 != 0;
-        let v6569: u64 = (s[2] >> 45) & 0x1;
-        let v6570: i64 = (v6569 as i64) + 0;
-        let v6592: bool = v6570 <= 0i64;
-        m[0] |= (((v6422) && (v6592)) as u64) << 30;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6423: bool = (v6415 >> 5) & 1 != 0;
-        let v6603: u64 = (s[2] >> 45) & 0x1;
-        let v6604: i64 = (v6603 as i64) + 0;
-        let v6626: bool = v6604 <= 0i64;
-        m[0] |= (((v6423) && (v6626)) as u64) << 31;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6424: bool = (v6415 >> 6) & 1 != 0;
-        let v6652: u64 = (s[2] >> 48) & 0x1;
-        let v6653: i64 = (v6652 as i64) + 0;
-        let v6660: bool = v6653 <= 0i64;
-        m[0] |= (((v6424) && (v6660)) as u64) << 32;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6425: bool = (v6415 >> 7) & 1 != 0;
-        let v6686: u64 = (s[2] >> 48) & 0x1;
-        let v6687: i64 = (v6686 as i64) + 0;
-        let v6694: bool = v6687 <= 0i64;
-        m[0] |= (((v6425) && (v6694)) as u64) << 33;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6426: bool = (v6415 >> 8) & 1 != 0;
-        m[0] |= (((v6426)) as u64) << 34;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6427: bool = (v6415 >> 9) & 1 != 0;
-        m[0] |= (((v6427)) as u64) << 35;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6428: bool = (v6415 >> 10) & 1 != 0;
-        m[0] |= (((v6428)) as u64) << 36;
-    }
-    {
-        // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-        let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6429: bool = (v6415 >> 11) & 1 != 0;
-        m[0] |= (((v6429)) as u64) << 37;
-    }
-    {
-        // PCNext acc=a3 Phase1b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
-        let v6849: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6854: bool = (v6849 >> 2) & 1 != 0;
-        let v7008: u64 = (s[2] >> 46) & 0x1;
-        let v7009: i64 = (v7008 as i64) + 0;
-        let v7026: bool = v7009 < 1i64;
-        m[0] |= (((v6854) && (v7026)) as u64) << 38;
-    }
-    {
-        // PCNext acc=a3 Phase1b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
-        let v6849: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v6855: bool = (v6849 >> 3) & 1 != 0;
-        let v7084: u64 = (s[2] >> 49) & 0x1;
-        let v7085: i64 = (v7084 as i64) + 0;
-        let v7087: bool = v7085 < 1i64;
-        m[0] |= (((v6855) && (v7087)) as u64) << 39;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7128: bool = (v7121 >> 4) & 1 != 0;
-        let v7280: u64 = (s[2] >> 46) & 0x1;
-        let v7281: i64 = (v7280 as i64) + 0;
-        let v7298: bool = v7281 <= 0i64;
-        m[0] |= (((v7128) && (v7298)) as u64) << 40;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7129: bool = (v7121 >> 5) & 1 != 0;
-        let v7314: u64 = (s[2] >> 46) & 0x1;
-        let v7315: i64 = (v7314 as i64) + 0;
-        let v7332: bool = v7315 <= 0i64;
-        m[0] |= (((v7129) && (v7332)) as u64) << 41;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7130: bool = (v7121 >> 6) & 1 != 0;
-        let v7363: u64 = (s[2] >> 49) & 0x1;
-        let v7364: i64 = (v7363 as i64) + 0;
-        let v7366: bool = v7364 <= 0i64;
-        m[0] |= (((v7130) && (v7366)) as u64) << 42;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7131: bool = (v7121 >> 7) & 1 != 0;
-        let v7397: u64 = (s[2] >> 49) & 0x1;
-        let v7398: i64 = (v7397 as i64) + 0;
-        let v7400: bool = v7398 <= 0i64;
-        m[0] |= (((v7131) && (v7400)) as u64) << 43;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7132: bool = (v7121 >> 8) & 1 != 0;
-        m[0] |= (((v7132)) as u64) << 44;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7133: bool = (v7121 >> 9) & 1 != 0;
-        m[0] |= (((v7133)) as u64) << 45;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7134: bool = (v7121 >> 10) & 1 != 0;
-        m[0] |= (((v7134)) as u64) << 46;
-    }
-    {
-        // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
-        let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-        let v7135: bool = (v7121 >> 11) & 1 != 0;
-        m[0] |= (((v7135)) as u64) << 47;
+    // PCNext rm=r1 RMPrepare(r1) Send([bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"])
+    let v0: u64 = (s[2] >> 16) & 0x3;
+    let v2: bool = v0 == 3;
+    m[0] |= (((v2)) as u64) << 0;
+    // PCNext rm=r1 RMChooseToAbort(r1) Send([bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"])
+    m[0] |= (((v2)) as u64) << 1;
+    // PCNext rm=r1 RMRcvCommitMsg(r1)
+    let v78: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+    let v81: bool = (v78 >> 1) & 1 != 0;
+    m[0] |= (((v81)) as u64) << 2;
+    // PCNext rm=r1 RMRcvAbortMsg(r1)
+    let v117: bool = (v78 >> 0) & 1 != 0;
+    m[0] |= (((v117)) as u64) << 3;
+    // PCNext rm=r2 RMPrepare(r2) Send([bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"])
+    let v151: u64 = (s[2] >> 18) & 0x3;
+    let v152: bool = v151 == 3;
+    m[0] |= (((v152)) as u64) << 4;
+    // PCNext rm=r2 RMChooseToAbort(r2) Send([bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"])
+    m[0] |= (((v152)) as u64) << 5;
+    // PCNext rm=r2 RMRcvCommitMsg(r2)
+    m[0] |= (((v81)) as u64) << 6;
+    // PCNext rm=r2 RMRcvAbortMsg(r2)
+    m[0] |= (((v117)) as u64) << 7;
+    // PCNext bal=1 rm=r1 Phase1a(1, r1) Send([bal |-> 1, ins |-> r1, type |-> "phase1a"])
+    m[0] |= ((true) as u64) << 8;
+    // PCNext bal=1 rm=r1 Phase2a(1, r1) MS={a1, a2} Send(_)
+    let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+    let v625: bool = ((v78 & 0x300u64) != 0);
+    let v626: bool = !v625;
+    let v627: u64 = (v78 & 0x8038038000000000u64);
+    let v628: u64 = (v339 & 0x3803803803u64);
+    let v647: i64 = ((v627 & 0x8038038000000000u64).count_ones() as i64) + ((v628 & 0x3u64).count_ones() as i64);
+    let v648: i64 = ((v628 & 0x3803803800u64).count_ones() as i64);
+    let v649: i64 = v647 * v648;
+    let v650: bool = 0i64 < v649;
+    m[0] |= (((v626) && (v650)) as u64) << 9;
+    // PCNext bal=1 rm=r1 Phase2a(1, r1) MS={a1, a3} Send(_)
+    let v340: u64 = (s[2] >> 0) & 0xffff;
+    let v1116: u64 = (v339 & 0x3803800000000003u64);
+    let v1117: u64 = (v340 & 0x380u64);
+    let v1136: i64 = ((v627 & 0x8038038000000000u64).count_ones() as i64) + ((v1116 & 0x3u64).count_ones() as i64);
+    let v1137: i64 = ((v1116 & 0x3803800000000000u64).count_ones() as i64) + ((v1117 & 0x380u64).count_ones() as i64);
+    let v1138: i64 = v1136 * v1137;
+    let v1139: bool = 0i64 < v1138;
+    m[0] |= (((v626) && (v1139)) as u64) << 10;
+    // PCNext bal=1 rm=r1 Phase2a(1, r1) MS={a2, a3} Send(_)
+    let v1604: u64 = (v339 & 0x3803803803803800u64);
+    let v1624: i64 = ((v1604 & 0x3803803800u64).count_ones() as i64);
+    let v1625: i64 = ((v1604 & 0x3803800000000000u64).count_ones() as i64) + ((v1117 & 0x380u64).count_ones() as i64);
+    let v1626: i64 = v1624 * v1625;
+    let v1627: bool = 0i64 < v1626;
+    m[0] |= (((v626) && (v1627)) as u64) << 11;
+    // PCNext bal=1 rm=r2 Phase1a(1, r2) Send([bal |-> 1, ins |-> r2, type |-> "phase1a"])
+    m[0] |= ((true) as u64) << 12;
+    // PCNext bal=1 rm=r2 Phase2a(1, r2) MS={a1, a2} Send(_)
+    let v2509: bool = ((v78 & 0xc00u64) != 0);
+    let v2510: bool = !v2509;
+    let v2511: u64 = (v78 & 0xe00e00000000000u64);
+    let v2512: u64 = (v339 & 0xe00e00e00e0u64);
+    let v2531: i64 = ((v2511 & 0xe00e00000000000u64).count_ones() as i64) + ((v2512 & 0xe0u64).count_ones() as i64);
+    let v2532: i64 = ((v2512 & 0xe00e00e0000u64).count_ones() as i64);
+    let v2533: i64 = v2531 * v2532;
+    let v2534: bool = 0i64 < v2533;
+    m[0] |= (((v2510) && (v2534)) as u64) << 13;
+    // PCNext bal=1 rm=r2 Phase2a(1, r2) MS={a1, a3} Send(_)
+    let v3000: u64 = (v339 & 0xe00000000000e0u64);
+    let v3001: u64 = (v340 & 0xe00eu64);
+    let v3020: i64 = ((v2511 & 0xe00e00000000000u64).count_ones() as i64) + ((v3000 & 0xe0u64).count_ones() as i64);
+    let v3021: i64 = ((v3000 & 0xe0000000000000u64).count_ones() as i64) + ((v3001 & 0xe00eu64).count_ones() as i64);
+    let v3022: i64 = v3020 * v3021;
+    let v3023: bool = 0i64 < v3022;
+    m[0] |= (((v2510) && (v3023)) as u64) << 14;
+    // PCNext bal=1 rm=r2 Phase2a(1, r2) MS={a2, a3} Send(_)
+    let v3488: u64 = (v339 & 0xe00e00e00e0000u64);
+    let v3508: i64 = ((v3488 & 0xe00e00e0000u64).count_ones() as i64);
+    let v3509: i64 = ((v3488 & 0xe0000000000000u64).count_ones() as i64) + ((v3001 & 0xe00eu64).count_ones() as i64);
+    let v3510: i64 = v3508 * v3509;
+    let v3511: bool = 0i64 < v3510;
+    m[0] |= (((v2510) && (v3511)) as u64) << 15;
+    // PCNext Decide Send([type |-> "Commit"])
+    let v4075: bool = (v78 >> 13) & 1 != 0;
+    let v4076: i64 = if v4075 { 1i64 } else { 0i64 };
+    let v4077: bool = (v78 >> 21) & 1 != 0;
+    let v4078: i64 = if v4077 { 1i64 } else { 0i64 };
+    let v4079: i64 = v4076 * v4078;
+    let v4080: bool = (v78 >> 17) & 1 != 0;
+    let v4081: i64 = if v4080 { 1i64 } else { 0i64 };
+    let v4082: bool = (v78 >> 25) & 1 != 0;
+    let v4083: i64 = if v4082 { 1i64 } else { 0i64 };
+    let v4084: i64 = v4081 * v4083;
+    let v4085: i64 = v4079 + v4084;
+    let v4086: bool = (v78 >> 29) & 1 != 0;
+    let v4087: i64 = if v4086 { 1i64 } else { 0i64 };
+    let v4088: i64 = v4076 * v4087;
+    let v4089: i64 = v4085 + v4088;
+    let v4090: bool = (v78 >> 33) & 1 != 0;
+    let v4091: i64 = if v4090 { 1i64 } else { 0i64 };
+    let v4092: i64 = v4081 * v4091;
+    let v4093: i64 = v4089 + v4092;
+    let v4094: i64 = v4078 * v4087;
+    let v4095: i64 = v4093 + v4094;
+    let v4096: i64 = v4083 * v4091;
+    let v4097: i64 = v4095 + v4096;
+    let v4098: bool = (v78 >> 15) & 1 != 0;
+    let v4099: i64 = if v4098 { 1i64 } else { 0i64 };
+    let v4100: bool = (v78 >> 23) & 1 != 0;
+    let v4101: i64 = if v4100 { 1i64 } else { 0i64 };
+    let v4102: i64 = v4099 * v4101;
+    let v4103: bool = (v78 >> 19) & 1 != 0;
+    let v4104: i64 = if v4103 { 1i64 } else { 0i64 };
+    let v4105: bool = (v78 >> 27) & 1 != 0;
+    let v4106: i64 = if v4105 { 1i64 } else { 0i64 };
+    let v4107: i64 = v4104 * v4106;
+    let v4108: i64 = v4102 + v4107;
+    let v4109: bool = (v78 >> 31) & 1 != 0;
+    let v4110: i64 = if v4109 { 1i64 } else { 0i64 };
+    let v4111: i64 = v4099 * v4110;
+    let v4112: i64 = v4108 + v4111;
+    let v4113: bool = (v78 >> 35) & 1 != 0;
+    let v4114: i64 = if v4113 { 1i64 } else { 0i64 };
+    let v4115: i64 = v4104 * v4114;
+    let v4116: i64 = v4112 + v4115;
+    let v4117: i64 = v4101 * v4110;
+    let v4118: i64 = v4116 + v4117;
+    let v4119: i64 = v4106 * v4114;
+    let v4120: i64 = v4118 + v4119;
+    let v4121: i64 = v4097 * v4120;
+    let v4122: bool = 0i64 < v4121;
+    m[0] |= (((v4122)) as u64) << 16;
+    // PCNext Decide Send([type |-> "Abort"])
+    let v4129: bool = (v78 >> 12) & 1 != 0;
+    let v4130: i64 = if v4129 { 1i64 } else { 0i64 };
+    let v4131: bool = (v78 >> 20) & 1 != 0;
+    let v4132: i64 = if v4131 { 1i64 } else { 0i64 };
+    let v4133: i64 = v4130 * v4132;
+    let v4134: bool = (v78 >> 16) & 1 != 0;
+    let v4135: i64 = if v4134 { 1i64 } else { 0i64 };
+    let v4136: bool = (v78 >> 24) & 1 != 0;
+    let v4137: i64 = if v4136 { 1i64 } else { 0i64 };
+    let v4138: i64 = v4135 * v4137;
+    let v4139: i64 = v4133 + v4138;
+    let v4140: bool = (v78 >> 28) & 1 != 0;
+    let v4141: i64 = if v4140 { 1i64 } else { 0i64 };
+    let v4142: i64 = v4130 * v4141;
+    let v4143: i64 = v4139 + v4142;
+    let v4144: bool = (v78 >> 32) & 1 != 0;
+    let v4145: i64 = if v4144 { 1i64 } else { 0i64 };
+    let v4146: i64 = v4135 * v4145;
+    let v4147: i64 = v4143 + v4146;
+    let v4148: i64 = v4132 * v4141;
+    let v4149: i64 = v4147 + v4148;
+    let v4150: i64 = v4137 * v4145;
+    let v4151: i64 = v4149 + v4150;
+    let v4152: bool = (v78 >> 14) & 1 != 0;
+    let v4153: i64 = if v4152 { 1i64 } else { 0i64 };
+    let v4154: bool = (v78 >> 22) & 1 != 0;
+    let v4155: i64 = if v4154 { 1i64 } else { 0i64 };
+    let v4156: i64 = v4153 * v4155;
+    let v4157: bool = (v78 >> 18) & 1 != 0;
+    let v4158: i64 = if v4157 { 1i64 } else { 0i64 };
+    let v4159: bool = (v78 >> 26) & 1 != 0;
+    let v4160: i64 = if v4159 { 1i64 } else { 0i64 };
+    let v4161: i64 = v4158 * v4160;
+    let v4162: i64 = v4156 + v4161;
+    let v4163: bool = (v78 >> 30) & 1 != 0;
+    let v4164: i64 = if v4163 { 1i64 } else { 0i64 };
+    let v4165: i64 = v4153 * v4164;
+    let v4166: i64 = v4162 + v4165;
+    let v4167: bool = (v78 >> 34) & 1 != 0;
+    let v4168: i64 = if v4167 { 1i64 } else { 0i64 };
+    let v4169: i64 = v4158 * v4168;
+    let v4170: i64 = v4166 + v4169;
+    let v4171: i64 = v4155 * v4164;
+    let v4172: i64 = v4170 + v4171;
+    let v4173: i64 = v4160 * v4168;
+    let v4174: i64 = v4172 + v4173;
+    let v4175: i64 = v4151 + v4174;
+    let v4176: bool = 0i64 < v4175;
+    m[0] |= (((v4176)) as u64) << 17;
+    // PCNext acc=a1 Phase1b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
+    let v4252: bool = (v78 >> 2) & 1 != 0;
+    let v4396: u64 = (s[2] >> 44) & 0x1;
+    let v4397: i64 = (v4396 as i64) + 0;
+    let v4424: bool = v4397 < 1i64;
+    m[0] |= (((v4252) && (v4424)) as u64) << 18;
+    // PCNext acc=a1 Phase1b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
+    let v4253: bool = (v78 >> 3) & 1 != 0;
+    let v4472: u64 = (s[2] >> 47) & 0x1;
+    let v4473: i64 = (v4472 as i64) + 0;
+    let v4485: bool = v4473 < 1i64;
+    m[0] |= (((v4253) && (v4485)) as u64) << 19;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+    let v4527: bool = (v78 >> 5) & 1 != 0;
+    let v4696: bool = v4397 <= 0i64;
+    m[0] |= (((v4527) && (v4696)) as u64) << 20;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+    let v4526: bool = (v78 >> 4) & 1 != 0;
+    m[0] |= (((v4526) && (v4696)) as u64) << 21;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+    let v4531: bool = (v78 >> 9) & 1 != 0;
+    m[0] |= (((v4531)) as u64) << 22;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+    let v4530: bool = (v78 >> 8) & 1 != 0;
+    m[0] |= (((v4530)) as u64) << 23;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+    let v4529: bool = (v78 >> 7) & 1 != 0;
+    let v4830: bool = v4473 <= 0i64;
+    m[0] |= (((v4529) && (v4830)) as u64) << 24;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+    let v4528: bool = (v78 >> 6) & 1 != 0;
+    m[0] |= (((v4528) && (v4830)) as u64) << 25;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+    let v4533: bool = (v78 >> 11) & 1 != 0;
+    m[0] |= (((v4533)) as u64) << 26;
+    // PCNext acc=a1 Phase2b(a1) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a1, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+    let v4532: bool = (v78 >> 10) & 1 != 0;
+    m[0] |= (((v4532)) as u64) << 27;
+    // PCNext acc=a2 Phase1b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
+    let v5107: u64 = (s[2] >> 45) & 0x1;
+    let v5108: i64 = (v5107 as i64) + 0;
+    let v5130: bool = v5108 < 1i64;
+    m[0] |= (((v4252) && (v5130)) as u64) << 28;
+    // PCNext acc=a2 Phase1b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
+    let v5182: u64 = (s[2] >> 48) & 0x1;
+    let v5183: i64 = (v5182 as i64) + 0;
+    let v5190: bool = v5183 < 1i64;
+    m[0] |= (((v4253) && (v5190)) as u64) << 29;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+    let v5400: bool = v5108 <= 0i64;
+    m[0] |= (((v4527) && (v5400)) as u64) << 30;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4526) && (v5400)) as u64) << 31;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+    m[0] |= (((v4531)) as u64) << 32;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4530)) as u64) << 33;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+    let v5534: bool = v5183 <= 0i64;
+    m[0] |= (((v4529) && (v5534)) as u64) << 34;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4528) && (v5534)) as u64) << 35;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+    m[0] |= (((v4533)) as u64) << 36;
+    // PCNext acc=a2 Phase2b(a2) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a2, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4532)) as u64) << 37;
+    // PCNext acc=a3 Phase1b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase1a"] Send(_)
+    let v5816: u64 = (s[2] >> 46) & 0x1;
+    let v5817: i64 = (v5816 as i64) + 0;
+    let v5834: bool = v5817 < 1i64;
+    m[0] |= (((v4252) && (v5834)) as u64) << 38;
+    // PCNext acc=a3 Phase1b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase1a"] Send(_)
+    let v5892: u64 = (s[2] >> 49) & 0x1;
+    let v5893: i64 = (v5892 as i64) + 0;
+    let v5895: bool = v5893 < 1i64;
+    m[0] |= (((v4253) && (v5895)) as u64) << 39;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+    let v6106: bool = v5817 <= 0i64;
+    m[0] |= (((v4527) && (v6106)) as u64) << 40;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4526) && (v6106)) as u64) << 41;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "prepared"])
+    m[0] |= (((v4531)) as u64) << 42;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r1, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r1, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4530)) as u64) << 43;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+    let v6240: bool = v5893 <= 0i64;
+    m[0] |= (((v4529) && (v6240)) as u64) << 44;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 0, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 0, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4528) && (v6240)) as u64) << 45;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "prepared"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "prepared"])
+    m[0] |= (((v4533)) as u64) << 46;
+    // PCNext acc=a3 Phase2b(a3) m=[bal |-> 1, ins |-> r2, type |-> "phase2a", val |-> "aborted"] Send([acc |-> a3, bal |-> 1, ins |-> r2, type |-> "phase2b", val |-> "aborted"])
+    m[0] |= (((v4532)) as u64) << 47;
     }
     m
 }
@@ -746,1719 +555,3445 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
             let v340: u64 = (s[2] >> 0) & 0xffff;
-            let v625: u64 = (v338 & 0x8038038000000000u64);
-            let v626: u64 = (v339 & 0x3803803803u64);
-            let v627: bool = (v625 >> 39) & 1 != 0;
-            let v628: bool = (v625 >> 40) & 1 != 0;
-            let v629: bool = (v625 >> 41) & 1 != 0;
-            let v630: bool = (v625 >> 51) & 1 != 0;
-            let v631: bool = (v625 >> 52) & 1 != 0;
-            let v632: bool = (v625 >> 53) & 1 != 0;
-            let v633: bool = (v625 >> 63) & 1 != 0;
-            let v634: bool = (v626 >> 0) & 1 != 0;
-            let v635: bool = (v626 >> 1) & 1 != 0;
-            let v636: bool = (v626 >> 11) & 1 != 0;
-            let v637: bool = (v626 >> 12) & 1 != 0;
-            let v638: bool = (v626 >> 13) & 1 != 0;
-            let v639: bool = (v626 >> 23) & 1 != 0;
-            let v640: bool = (v626 >> 24) & 1 != 0;
-            let v641: bool = (v626 >> 25) & 1 != 0;
-            let v642: bool = (v626 >> 35) & 1 != 0;
-            let v643: bool = (v626 >> 36) & 1 != 0;
-            let v644: bool = (v626 >> 37) & 1 != 0;
-            let v645: i64 = ((v625 & 0x8038038000000000u64).count_ones() as i64) + ((v626 & 0x3u64).count_ones() as i64);
-            let v646: i64 = ((v626 & 0x3803803800u64).count_ones() as i64);
-            let v647: i64 = v645.wrapping_mul(v646);
-            let v977: bool = ((v625 & 0x38000000000u64) != 0) || ((v626 & 0x3800u64) != 0);
-            let v978: bool = ((v625 & 0x38000000000000u64) != 0) || ((v626 & 0x3800000u64) != 0);
-            let v979: bool = ((v625 & 0x8000000000000000u64) != 0) || ((v626 & 0x3800000003u64) != 0);
-            let v980: u64 = ((v977 as u64) << 0) | ((v978 as u64) << 1) | ((v979 as u64) << 2);
-            let v981: bool = (v980 == 0x7u64);
-            let v982: u64 = 0x7u64 & !v980;
-            let v983: bool = (v982 == 0x0u64);
-            let v984: bool = !v983;
-            let v985: bool = !v984;
-            let v986: bool = v981;
-            let v987: u64 = 0x6u64 & !v980;
-            let v988: bool = (v987 == 0x0u64);
-            let v989: bool = !v988;
-            let v990: bool = !v989;
-            let v991: bool = v981 && v983;
-            let v992: u64 = 0x4u64 & !v980;
-            let v993: bool = (v992 == 0x0u64);
-            let v994: bool = !v993;
-            let v995: bool = !v994;
-            let v996: bool = v981 && v983 && v988;
-            let v997: bool = (v980 == 0x6u64);
-            let v999: bool = v997;
-            let v1000: bool = v991 | v999;
-            let v1002: bool = v997 && v988;
-            let v1003: bool = v996 | v1002;
-            let v1004: bool = (v980 == 0x5u64);
-            let v1005: u64 = 0x5u64 & !v980;
-            let v1006: bool = (v1005 == 0x0u64);
-            let v1007: bool = !v1006;
-            let v1008: bool = !v1007;
-            let v1009: bool = v1004;
-            let v1011: bool = v1004 && v1006;
-            let v1012: bool = v1003 | v1011;
-            let v1014: bool = (v980 == 0x4u64);
-            let v1016: bool = v1014;
-            let v1017: bool = v1012 | v1016;
-            let v1018: bool = (v980 == 0x3u64);
-            let v1019: u64 = 0x3u64 & !v980;
-            let v1020: bool = (v1019 == 0x0u64);
-            let v1021: bool = !v1020;
-            let v1022: bool = !v1021;
-            let v1023: bool = v1018;
-            let v1024: u64 = 0x2u64 & !v980;
-            let v1025: bool = (v1024 == 0x0u64);
-            let v1026: bool = !v1025;
-            let v1027: bool = !v1026;
-            let v1028: bool = v1018 && v1020;
-            let v1029: i64 = if v1018 { 0i64 } else { 1i64 };
-            let v1030: bool = (v980 == 0x2u64);
-            let v1032: bool = v1030;
-            let v1033: bool = v1028 | v1032;
-            let v1034: i64 = if v1030 { 0i64 } else { v1029 };
-            let v1035: bool = (v980 == 0x1u64);
-            let v1036: u64 = 0x1u64 & !v980;
-            let v1037: bool = (v1036 == 0x0u64);
-            let v1038: bool = !v1037;
-            let v1039: bool = !v1038;
-            let v1040: bool = v1035;
-            let v1041: i64 = if v1035 { (-1i64) } else { v1034 };
-            let v1042: bool = (v980 == 0x0u64);
-            let v1043: i64 = if v1042 { (-1i64) } else { v1041 };
-            let v1044: bool = v1043 == (-1i64);
-            let v1052: bool = (-1i64) == v1043;
-            let v1053: bool = v627 & v1052;
-            let v1063: bool = v628 & v1052;
-            let v1074: bool = v629 & v1052;
-            let v1085: bool = 0i64 == v1043;
-            let v1086: bool = v630 & v1085;
-            let v1097: bool = v631 & v1085;
-            let v1108: bool = v632 & v1085;
-            let v1119: bool = 1i64 == v1043;
-            let v1120: bool = v633 & v1119;
-            let v1131: bool = v634 & v1119;
-            let v1142: bool = v635 & v1119;
-            let v1153: bool = v636 & v1052;
-            let v1164: bool = v637 & v1052;
-            let v1175: bool = v638 & v1052;
-            let v1186: bool = v639 & v1085;
-            let v1197: bool = v640 & v1085;
-            let v1208: bool = v641 & v1085;
-            let v1219: bool = v642 & v1119;
-            let v1230: bool = v643 & v1119;
-            let v1241: bool = v644 & v1119;
-            let v1244: bool = v1053 | v1063;
-            let v1245: bool = v1244 | v1074;
-            let v1246: bool = v1245 | v1086;
-            let v1247: bool = v1246 | v1097;
-            let v1248: bool = v1247 | v1108;
-            let v1249: bool = v1248 | v1120;
-            let v1250: bool = v1249 | v1131;
-            let v1251: bool = v1250 | v1142;
-            let v1252: bool = v1251 | v1153;
-            let v1253: bool = v1252 | v1164;
-            let v1254: bool = v1253 | v1175;
-            let v1255: bool = v1254 | v1186;
-            let v1256: bool = v1255 | v1197;
-            let v1257: bool = v1256 | v1208;
-            let v1258: bool = v1257 | v1219;
-            let v1259: bool = v1258 | v1230;
-            let v1260: bool = v1259 | v1241;
-            let v1261: bool = !v1044;
-            let v1262: u64 = if v1230 { 0u64 } else { 1u64 };
-            let v1263: u64 = if v1262 == 0 { 1u64 } else { if v1262 == 1 { 2u64 } else { u64::MAX } };
-            let v1264: u64 = if v1219 { 0u64 } else { v1263 };
-            let v1266: u64 = if v1208 { 2u64 } else { v1264 };
-            let v1268: u64 = if v1197 { 1u64 } else { v1266 };
-            let v1270: u64 = if v1186 { 0u64 } else { v1268 };
-            let v1272: u64 = if v1175 { 2u64 } else { v1270 };
-            let v1274: u64 = if v1164 { 1u64 } else { v1272 };
-            let v1276: u64 = if v1153 { 0u64 } else { v1274 };
-            let v1279: u64 = if v1142 { 2u64 } else { v1276 };
-            let v1282: u64 = if v1131 { 1u64 } else { v1279 };
-            let v1285: u64 = if v1120 { 0u64 } else { v1282 };
-            let v1288: u64 = if v1108 { 2u64 } else { v1285 };
-            let v1291: u64 = if v1097 { 1u64 } else { v1288 };
-            let v1294: u64 = if v1086 { 0u64 } else { v1291 };
-            let v1297: u64 = if v1074 { 2u64 } else { v1294 };
-            let v1300: u64 = if v1063 { 1u64 } else { v1297 };
-            let v1303: u64 = if v1053 { 0u64 } else { v1300 };
-            let v1304: u64 = if v1044 { 0u64 } else { v1303 };
-            let v1305: bool = v1304 == 0;
-            let v1306: bool = v1304 == 2;
-            let v1307: bool = v1305 | v1306;
-            let v1308: u64 = ((v1305 as u64) << 8) | ((v1306 as u64) << 9);
-            let v1309: u64 = v338 | v1308;
-            let v1310: u64 = v339 | 0u64;
-            let v1311: u64 = v340 | 0u64;
-            let k: u32 = ((v647) as u32);
-            if !((!v986 || (v985)) && (!v1000 || (v990)) && (!v1017 || (v995)) && (!v1009 || (v1008)) && (!v1023 || (v1022)) && (!v1033 || (v1027)) && (!v1040 || (v1039)) && (!v1261 || (v1260))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1261 || (v1263 != u64::MAX)) && (v1307)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v1309 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v1310 << 0);
-            t[2] = (t[2] & !0xffff) | (v1311 << 0);
+            let v627: u64 = (v338 & 0x8038038000000000u64);
+            let v628: u64 = (v339 & 0x3803803803u64);
+            let v629: bool = (v627 >> 39) & 1 != 0;
+            let v630: bool = (v627 >> 40) & 1 != 0;
+            let v631: bool = (v627 >> 41) & 1 != 0;
+            let v632: bool = (v627 >> 51) & 1 != 0;
+            let v633: bool = (v627 >> 52) & 1 != 0;
+            let v634: bool = (v627 >> 53) & 1 != 0;
+            let v635: bool = (v627 >> 63) & 1 != 0;
+            let v636: bool = (v628 >> 0) & 1 != 0;
+            let v637: bool = (v628 >> 1) & 1 != 0;
+            let v638: bool = (v628 >> 11) & 1 != 0;
+            let v639: bool = (v628 >> 12) & 1 != 0;
+            let v640: bool = (v628 >> 13) & 1 != 0;
+            let v641: bool = (v628 >> 23) & 1 != 0;
+            let v642: bool = (v628 >> 24) & 1 != 0;
+            let v643: bool = (v628 >> 25) & 1 != 0;
+            let v644: bool = (v628 >> 35) & 1 != 0;
+            let v645: bool = (v628 >> 36) & 1 != 0;
+            let v646: bool = (v628 >> 37) & 1 != 0;
+            let v647: i64 = ((v627 & 0x8038038000000000u64).count_ones() as i64) + ((v628 & 0x3u64).count_ones() as i64);
+            let v648: i64 = ((v628 & 0x3803803800u64).count_ones() as i64);
+            let v649: i64 = v647 * v648;
+            let v877: bool = ((v627 & 0x38000000000u64) != 0) || ((v628 & 0x3800u64) != 0);
+            let v878: bool = ((v627 & 0x38000000000000u64) != 0) || ((v628 & 0x3800000u64) != 0);
+            let v879: bool = ((v627 & 0x8000000000000000u64) != 0) || ((v628 & 0x3800000003u64) != 0);
+            let v880: u64 = ((v877 as u64) << 0) | ((v878 as u64) << 1) | ((v879 as u64) << 2);
+            let v882: bool = (v880 == 0x7u64);
+            let v883: u64 = 0x7u64 & !v880;
+            let v884: bool = (v883 == 0x0u64);
+            let v885: bool = !v884;
+            let v886: bool = !v885;
+            let v887: bool = v882;
+            let v888: u64 = 0x6u64 & !v880;
+            let v889: bool = (v888 == 0x0u64);
+            let v890: bool = !v889;
+            let v891: bool = !v890;
+            let v892: bool = v882 && v884;
+            let v893: u64 = 0x4u64 & !v880;
+            let v894: bool = (v893 == 0x0u64);
+            let v895: bool = !v894;
+            let v896: bool = !v895;
+            let v897: bool = v882 && v884 && v889;
+            let v898: bool = (!(v891)) | (v889 && !(v896));
+            let v900: bool = (v880 == 0x6u64);
+            let v902: bool = v900;
+            let v903: bool = (v880 == 0x5u64);
+            let v904: u64 = 0x5u64 & !v880;
+            let v905: bool = (v904 == 0x0u64);
+            let v906: bool = !v905;
+            let v907: bool = !v906;
+            let v908: bool = v903;
+            let v910: bool = v903 && v905;
+            let v911: bool = v897 | v910;
+            let v914: bool = (v880 == 0x4u64);
+            let v916: bool = v914;
+            let v917: bool = v911 | v916;
+            let v918: bool = (v880 == 0x3u64);
+            let v919: u64 = 0x3u64 & !v880;
+            let v920: bool = (v919 == 0x0u64);
+            let v921: bool = !v920;
+            let v922: bool = !v921;
+            let v923: bool = v918;
+            let v924: u64 = 0x2u64 & !v880;
+            let v925: bool = (v924 == 0x0u64);
+            let v926: bool = !v925;
+            let v927: bool = !v926;
+            let v928: bool = v918 && v920;
+            let v930: i64 = if v918 { 0i64 } else { 1i64 };
+            let v931: bool = (v880 == 0x2u64);
+            let v933: bool = v931;
+            let v934: bool = v928 | v933;
+            let v935: i64 = if v931 { 0i64 } else { v930 };
+            let v936: bool = (v880 == 0x1u64);
+            let v937: u64 = 0x1u64 & !v880;
+            let v938: bool = (v937 == 0x0u64);
+            let v939: bool = !v938;
+            let v940: bool = !v939;
+            let v941: bool = v936;
+            let v942: i64 = if v936 { (-1i64) } else { v935 };
+            let v943: bool = (v880 == 0x0u64);
+            let v944: i64 = if v943 { (-1i64) } else { v942 };
+            let v946: bool = v944 == (-1i64);
+            let v947: bool = (-1i64) == v944;
+            let v948: bool = v631 & v947;
+            let v952: bool = v640 & v947;
+            let v957: bool = v629 & v947;
+            let v962: bool = v638 & v947;
+            let v967: bool = v630 & v947;
+            let v972: bool = v639 & v947;
+            let v977: bool = 0i64 == v944;
+            let v978: bool = v634 & v977;
+            let v983: bool = v643 & v977;
+            let v988: bool = v632 & v977;
+            let v993: bool = v641 & v977;
+            let v998: bool = v633 & v977;
+            let v1003: bool = v642 & v977;
+            let v1008: bool = 1i64 == v944;
+            let v1009: bool = v637 & v1008;
+            let v1014: bool = v646 & v1008;
+            let v1019: bool = v635 & v1008;
+            let v1024: bool = v644 & v1008;
+            let v1029: bool = v636 & v1008;
+            let v1034: bool = v645 & v1008;
+            let v1037: bool = v948 | v952;
+            let v1038: bool = v1037 | v957;
+            let v1039: bool = v1038 | v962;
+            let v1040: bool = v1039 | v967;
+            let v1041: bool = v1040 | v972;
+            let v1042: bool = v1041 | v978;
+            let v1043: bool = v1042 | v983;
+            let v1044: bool = v1043 | v988;
+            let v1045: bool = v1044 | v993;
+            let v1046: bool = v1045 | v998;
+            let v1047: bool = v1046 | v1003;
+            let v1048: bool = v1047 | v1009;
+            let v1049: bool = v1048 | v1014;
+            let v1050: bool = v1049 | v1019;
+            let v1051: bool = v1050 | v1024;
+            let v1052: bool = v1051 | v1029;
+            let v1053: bool = v1052 | v1034;
+            let v1054: bool = !v946;
+            let v1057: u64 = if v1024 { 0u64 } else { 1u64 };
+            let v1059: u64 = if v1019 { 0u64 } else { v1057 };
+            let v1061: u64 = if v1059 <= 1 { (v1059) } else { u64::MAX };
+            let v1062: u64 = if v1014 { 2u64 } else { v1061 };
+            let v1064: u64 = if v1009 { 2u64 } else { v1062 };
+            let v1067: u64 = if v1003 { 1u64 } else { v1064 };
+            let v1070: u64 = if v998 { 1u64 } else { v1067 };
+            let v1073: u64 = if v993 { 0u64 } else { v1070 };
+            let v1076: u64 = if v988 { 0u64 } else { v1073 };
+            let v1079: u64 = if v983 { 2u64 } else { v1076 };
+            let v1082: u64 = if v978 { 2u64 } else { v1079 };
+            let v1085: u64 = if v972 { 1u64 } else { v1082 };
+            let v1088: u64 = if v967 { 1u64 } else { v1085 };
+            let v1091: u64 = if v962 { 0u64 } else { v1088 };
+            let v1094: u64 = if v957 { 0u64 } else { v1091 };
+            let v1097: u64 = if v952 { 2u64 } else { v1094 };
+            let v1100: u64 = if v948 { 2u64 } else { v1097 };
+            let v1101: u64 = if v946 { 0u64 } else { v1100 };
+            let v1103: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v1104: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v1105: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v1106: bool = v1101 == 0;
+            let v1107: bool = v1101 == 1;
+            let v1108: bool = v1106 | v1107;
+            let v1109: bool = v1101 == 2;
+            let v1110: bool = v1108 | v1109;
+            let v1111: u64 = ((v1106 as u64) << 8) | ((v1107 as u64) << 9) | ((v1109 as u64) << 10);
+            let v1112: u64 = v1103 | v1111;
+            let v1113: u64 = v1104 | 0u64;
+            let v1114: u64 = v1105 | 0u64;
+            let v6360: u64 = (v1112 & 0x1ffu64) | ((v1112 & 0xfffffffffffffc00u64) >> 1) | ((v1113 & 0x1u64) << 63);
+            let v6361: u64 = ((v1113 & 0xfffffffffffffffeu64) >> 1) | ((v1114 & 0x1u64) << 63);
+            let v6362: u64 = ((v1114 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v649) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v887 || (v886)) && (!v892 || (v891)) && (!v917 || (v896)) && (!v902 || (!v898)) && (!v908 || (v907)) && (!v923 || (v922)) && (!v934 || (v927)) && (!v941 || (v940)) && (!v1054 || (v1053))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1054 || (v1061 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1110) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v1112 >> 9) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6360 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6361 << 0);
+            t[2] = (t[2] & !0xffff) | (v6362 << 0);
             (k << 2) | BUILT
         },
         10 => 'b: {
             let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
             let v340: u64 = (s[2] >> 0) & 0xffff;
-            let v1312: u64 = (v338 & 0x8038038000000000u64);
-            let v1313: u64 = (v339 & 0x3803800000000003u64);
-            let v1314: u64 = (v340 & 0x380u64);
-            let v1315: bool = (v1312 >> 39) & 1 != 0;
-            let v1316: bool = (v1312 >> 40) & 1 != 0;
-            let v1317: bool = (v1312 >> 41) & 1 != 0;
-            let v1318: bool = (v1312 >> 51) & 1 != 0;
-            let v1319: bool = (v1312 >> 52) & 1 != 0;
-            let v1320: bool = (v1312 >> 53) & 1 != 0;
-            let v1321: bool = (v1312 >> 63) & 1 != 0;
-            let v1322: bool = (v1313 >> 0) & 1 != 0;
-            let v1323: bool = (v1313 >> 1) & 1 != 0;
-            let v1324: bool = (v1313 >> 47) & 1 != 0;
-            let v1325: bool = (v1313 >> 48) & 1 != 0;
-            let v1326: bool = (v1313 >> 49) & 1 != 0;
-            let v1327: bool = (v1313 >> 59) & 1 != 0;
-            let v1328: bool = (v1313 >> 60) & 1 != 0;
-            let v1329: bool = (v1313 >> 61) & 1 != 0;
-            let v1330: bool = (v1314 >> 7) & 1 != 0;
-            let v1331: bool = (v1314 >> 8) & 1 != 0;
-            let v1332: bool = (v1314 >> 9) & 1 != 0;
-            let v1333: i64 = ((v1312 & 0x8038038000000000u64).count_ones() as i64) + ((v1313 & 0x3u64).count_ones() as i64);
-            let v1334: i64 = ((v1313 & 0x3803800000000000u64).count_ones() as i64) + ((v1314 & 0x380u64).count_ones() as i64);
-            let v1335: i64 = v1333.wrapping_mul(v1334);
-            let v1665: bool = ((v1312 & 0x38000000000u64) != 0) || ((v1313 & 0x3800000000000u64) != 0);
-            let v1666: bool = ((v1312 & 0x38000000000000u64) != 0) || ((v1313 & 0x3800000000000000u64) != 0);
-            let v1667: bool = ((v1312 & 0x8000000000000000u64) != 0) || ((v1313 & 0x3u64) != 0) || ((v1314 & 0x380u64) != 0);
-            let v1668: u64 = ((v1665 as u64) << 0) | ((v1666 as u64) << 1) | ((v1667 as u64) << 2);
-            let v1669: bool = (v1668 == 0x7u64);
-            let v1670: u64 = 0x7u64 & !v1668;
-            let v1671: bool = (v1670 == 0x0u64);
-            let v1672: bool = !v1671;
-            let v1673: bool = !v1672;
-            let v1674: bool = v1669;
-            let v1675: u64 = 0x6u64 & !v1668;
-            let v1676: bool = (v1675 == 0x0u64);
-            let v1677: bool = !v1676;
-            let v1678: bool = !v1677;
-            let v1679: bool = v1669 && v1671;
-            let v1680: u64 = 0x4u64 & !v1668;
-            let v1681: bool = (v1680 == 0x0u64);
-            let v1682: bool = !v1681;
-            let v1683: bool = !v1682;
-            let v1684: bool = v1669 && v1671 && v1676;
-            let v1685: bool = (v1668 == 0x6u64);
-            let v1687: bool = v1685;
-            let v1688: bool = v1679 | v1687;
-            let v1690: bool = v1685 && v1676;
-            let v1691: bool = v1684 | v1690;
-            let v1692: bool = (v1668 == 0x5u64);
-            let v1693: u64 = 0x5u64 & !v1668;
-            let v1694: bool = (v1693 == 0x0u64);
-            let v1695: bool = !v1694;
-            let v1696: bool = !v1695;
-            let v1697: bool = v1692;
-            let v1699: bool = v1692 && v1694;
-            let v1700: bool = v1691 | v1699;
-            let v1702: bool = (v1668 == 0x4u64);
-            let v1704: bool = v1702;
-            let v1705: bool = v1700 | v1704;
-            let v1706: bool = (v1668 == 0x3u64);
-            let v1707: u64 = 0x3u64 & !v1668;
-            let v1708: bool = (v1707 == 0x0u64);
-            let v1709: bool = !v1708;
-            let v1710: bool = !v1709;
-            let v1711: bool = v1706;
-            let v1712: u64 = 0x2u64 & !v1668;
-            let v1713: bool = (v1712 == 0x0u64);
-            let v1714: bool = !v1713;
-            let v1715: bool = !v1714;
-            let v1716: bool = v1706 && v1708;
-            let v1717: i64 = if v1706 { 0i64 } else { 1i64 };
-            let v1718: bool = (v1668 == 0x2u64);
-            let v1720: bool = v1718;
-            let v1721: bool = v1716 | v1720;
-            let v1722: i64 = if v1718 { 0i64 } else { v1717 };
-            let v1723: bool = (v1668 == 0x1u64);
-            let v1724: u64 = 0x1u64 & !v1668;
-            let v1725: bool = (v1724 == 0x0u64);
-            let v1726: bool = !v1725;
-            let v1727: bool = !v1726;
-            let v1728: bool = v1723;
-            let v1729: i64 = if v1723 { (-1i64) } else { v1722 };
-            let v1730: bool = (v1668 == 0x0u64);
-            let v1731: i64 = if v1730 { (-1i64) } else { v1729 };
-            let v1732: bool = v1731 == (-1i64);
-            let v1740: bool = (-1i64) == v1731;
-            let v1741: bool = v1315 & v1740;
-            let v1751: bool = v1316 & v1740;
-            let v1762: bool = v1317 & v1740;
-            let v1773: bool = 0i64 == v1731;
-            let v1774: bool = v1318 & v1773;
-            let v1785: bool = v1319 & v1773;
-            let v1796: bool = v1320 & v1773;
-            let v1807: bool = 1i64 == v1731;
-            let v1808: bool = v1321 & v1807;
-            let v1819: bool = v1322 & v1807;
-            let v1830: bool = v1323 & v1807;
-            let v1841: bool = v1324 & v1740;
-            let v1852: bool = v1325 & v1740;
-            let v1863: bool = v1326 & v1740;
-            let v1874: bool = v1327 & v1773;
-            let v1885: bool = v1328 & v1773;
-            let v1896: bool = v1329 & v1773;
-            let v1907: bool = v1330 & v1807;
-            let v1918: bool = v1331 & v1807;
-            let v1929: bool = v1332 & v1807;
-            let v1932: bool = v1741 | v1751;
-            let v1933: bool = v1932 | v1762;
-            let v1934: bool = v1933 | v1774;
-            let v1935: bool = v1934 | v1785;
-            let v1936: bool = v1935 | v1796;
-            let v1937: bool = v1936 | v1808;
-            let v1938: bool = v1937 | v1819;
-            let v1939: bool = v1938 | v1830;
-            let v1940: bool = v1939 | v1841;
-            let v1941: bool = v1940 | v1852;
-            let v1942: bool = v1941 | v1863;
-            let v1943: bool = v1942 | v1874;
-            let v1944: bool = v1943 | v1885;
-            let v1945: bool = v1944 | v1896;
-            let v1946: bool = v1945 | v1907;
-            let v1947: bool = v1946 | v1918;
-            let v1948: bool = v1947 | v1929;
-            let v1949: bool = !v1732;
-            let v1950: u64 = if v1918 { 0u64 } else { 1u64 };
-            let v1951: u64 = if v1950 == 0 { 1u64 } else { if v1950 == 1 { 2u64 } else { u64::MAX } };
-            let v1952: u64 = if v1907 { 0u64 } else { v1951 };
-            let v1954: u64 = if v1896 { 2u64 } else { v1952 };
-            let v1956: u64 = if v1885 { 1u64 } else { v1954 };
-            let v1958: u64 = if v1874 { 0u64 } else { v1956 };
-            let v1960: u64 = if v1863 { 2u64 } else { v1958 };
-            let v1962: u64 = if v1852 { 1u64 } else { v1960 };
-            let v1964: u64 = if v1841 { 0u64 } else { v1962 };
-            let v1967: u64 = if v1830 { 2u64 } else { v1964 };
-            let v1970: u64 = if v1819 { 1u64 } else { v1967 };
-            let v1973: u64 = if v1808 { 0u64 } else { v1970 };
-            let v1976: u64 = if v1796 { 2u64 } else { v1973 };
-            let v1979: u64 = if v1785 { 1u64 } else { v1976 };
-            let v1982: u64 = if v1774 { 0u64 } else { v1979 };
-            let v1985: u64 = if v1762 { 2u64 } else { v1982 };
-            let v1988: u64 = if v1751 { 1u64 } else { v1985 };
-            let v1991: u64 = if v1741 { 0u64 } else { v1988 };
-            let v1992: u64 = if v1732 { 0u64 } else { v1991 };
-            let v1993: bool = v1992 == 0;
-            let v1994: bool = v1992 == 2;
-            let v1995: bool = v1993 | v1994;
-            let v1996: u64 = ((v1993 as u64) << 8) | ((v1994 as u64) << 9);
-            let v1997: u64 = v338 | v1996;
-            let v1998: u64 = v339 | 0u64;
-            let v1999: u64 = v340 | 0u64;
-            let k: u32 = ((v1335) as u32);
-            if !((!v1674 || (v1673)) && (!v1688 || (v1678)) && (!v1705 || (v1683)) && (!v1697 || (v1696)) && (!v1711 || (v1710)) && (!v1721 || (v1715)) && (!v1728 || (v1727)) && (!v1949 || (v1948))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1949 || (v1951 != u64::MAX)) && (v1995)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v1997 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v1998 << 0);
-            t[2] = (t[2] & !0xffff) | (v1999 << 0);
+            let v1115: u64 = (v338 & 0x8038038000000000u64);
+            let v1116: u64 = (v339 & 0x3803800000000003u64);
+            let v1117: u64 = (v340 & 0x380u64);
+            let v1118: bool = (v1115 >> 39) & 1 != 0;
+            let v1119: bool = (v1115 >> 40) & 1 != 0;
+            let v1120: bool = (v1115 >> 41) & 1 != 0;
+            let v1121: bool = (v1115 >> 51) & 1 != 0;
+            let v1122: bool = (v1115 >> 52) & 1 != 0;
+            let v1123: bool = (v1115 >> 53) & 1 != 0;
+            let v1124: bool = (v1115 >> 63) & 1 != 0;
+            let v1125: bool = (v1116 >> 0) & 1 != 0;
+            let v1126: bool = (v1116 >> 1) & 1 != 0;
+            let v1127: bool = (v1116 >> 47) & 1 != 0;
+            let v1128: bool = (v1116 >> 48) & 1 != 0;
+            let v1129: bool = (v1116 >> 49) & 1 != 0;
+            let v1130: bool = (v1116 >> 59) & 1 != 0;
+            let v1131: bool = (v1116 >> 60) & 1 != 0;
+            let v1132: bool = (v1116 >> 61) & 1 != 0;
+            let v1133: bool = (v1117 >> 7) & 1 != 0;
+            let v1134: bool = (v1117 >> 8) & 1 != 0;
+            let v1135: bool = (v1117 >> 9) & 1 != 0;
+            let v1136: i64 = ((v1115 & 0x8038038000000000u64).count_ones() as i64) + ((v1116 & 0x3u64).count_ones() as i64);
+            let v1137: i64 = ((v1116 & 0x3803800000000000u64).count_ones() as i64) + ((v1117 & 0x380u64).count_ones() as i64);
+            let v1138: i64 = v1136 * v1137;
+            let v1366: bool = ((v1115 & 0x38000000000u64) != 0) || ((v1116 & 0x3800000000000u64) != 0);
+            let v1367: bool = ((v1115 & 0x38000000000000u64) != 0) || ((v1116 & 0x3800000000000000u64) != 0);
+            let v1368: bool = ((v1115 & 0x8000000000000000u64) != 0) || ((v1116 & 0x3u64) != 0) || ((v1117 & 0x380u64) != 0);
+            let v1369: u64 = ((v1366 as u64) << 0) | ((v1367 as u64) << 1) | ((v1368 as u64) << 2);
+            let v1371: bool = (v1369 == 0x7u64);
+            let v1372: u64 = 0x7u64 & !v1369;
+            let v1373: bool = (v1372 == 0x0u64);
+            let v1374: bool = !v1373;
+            let v1375: bool = !v1374;
+            let v1376: bool = v1371;
+            let v1377: u64 = 0x6u64 & !v1369;
+            let v1378: bool = (v1377 == 0x0u64);
+            let v1379: bool = !v1378;
+            let v1380: bool = !v1379;
+            let v1381: bool = v1371 && v1373;
+            let v1382: u64 = 0x4u64 & !v1369;
+            let v1383: bool = (v1382 == 0x0u64);
+            let v1384: bool = !v1383;
+            let v1385: bool = !v1384;
+            let v1386: bool = v1371 && v1373 && v1378;
+            let v1387: bool = (!(v1380)) | (v1378 && !(v1385));
+            let v1389: bool = (v1369 == 0x6u64);
+            let v1391: bool = v1389;
+            let v1392: bool = (v1369 == 0x5u64);
+            let v1393: u64 = 0x5u64 & !v1369;
+            let v1394: bool = (v1393 == 0x0u64);
+            let v1395: bool = !v1394;
+            let v1396: bool = !v1395;
+            let v1397: bool = v1392;
+            let v1399: bool = v1392 && v1394;
+            let v1400: bool = v1386 | v1399;
+            let v1403: bool = (v1369 == 0x4u64);
+            let v1405: bool = v1403;
+            let v1406: bool = v1400 | v1405;
+            let v1407: bool = (v1369 == 0x3u64);
+            let v1408: u64 = 0x3u64 & !v1369;
+            let v1409: bool = (v1408 == 0x0u64);
+            let v1410: bool = !v1409;
+            let v1411: bool = !v1410;
+            let v1412: bool = v1407;
+            let v1413: u64 = 0x2u64 & !v1369;
+            let v1414: bool = (v1413 == 0x0u64);
+            let v1415: bool = !v1414;
+            let v1416: bool = !v1415;
+            let v1417: bool = v1407 && v1409;
+            let v1419: i64 = if v1407 { 0i64 } else { 1i64 };
+            let v1420: bool = (v1369 == 0x2u64);
+            let v1422: bool = v1420;
+            let v1423: bool = v1417 | v1422;
+            let v1424: i64 = if v1420 { 0i64 } else { v1419 };
+            let v1425: bool = (v1369 == 0x1u64);
+            let v1426: u64 = 0x1u64 & !v1369;
+            let v1427: bool = (v1426 == 0x0u64);
+            let v1428: bool = !v1427;
+            let v1429: bool = !v1428;
+            let v1430: bool = v1425;
+            let v1431: i64 = if v1425 { (-1i64) } else { v1424 };
+            let v1432: bool = (v1369 == 0x0u64);
+            let v1433: i64 = if v1432 { (-1i64) } else { v1431 };
+            let v1435: bool = v1433 == (-1i64);
+            let v1436: bool = (-1i64) == v1433;
+            let v1437: bool = v1120 & v1436;
+            let v1441: bool = v1129 & v1436;
+            let v1446: bool = v1118 & v1436;
+            let v1451: bool = v1127 & v1436;
+            let v1456: bool = v1119 & v1436;
+            let v1461: bool = v1128 & v1436;
+            let v1466: bool = 0i64 == v1433;
+            let v1467: bool = v1123 & v1466;
+            let v1472: bool = v1132 & v1466;
+            let v1477: bool = v1121 & v1466;
+            let v1482: bool = v1130 & v1466;
+            let v1487: bool = v1122 & v1466;
+            let v1492: bool = v1131 & v1466;
+            let v1497: bool = 1i64 == v1433;
+            let v1498: bool = v1126 & v1497;
+            let v1503: bool = v1135 & v1497;
+            let v1508: bool = v1124 & v1497;
+            let v1513: bool = v1133 & v1497;
+            let v1518: bool = v1125 & v1497;
+            let v1523: bool = v1134 & v1497;
+            let v1526: bool = v1437 | v1441;
+            let v1527: bool = v1526 | v1446;
+            let v1528: bool = v1527 | v1451;
+            let v1529: bool = v1528 | v1456;
+            let v1530: bool = v1529 | v1461;
+            let v1531: bool = v1530 | v1467;
+            let v1532: bool = v1531 | v1472;
+            let v1533: bool = v1532 | v1477;
+            let v1534: bool = v1533 | v1482;
+            let v1535: bool = v1534 | v1487;
+            let v1536: bool = v1535 | v1492;
+            let v1537: bool = v1536 | v1498;
+            let v1538: bool = v1537 | v1503;
+            let v1539: bool = v1538 | v1508;
+            let v1540: bool = v1539 | v1513;
+            let v1541: bool = v1540 | v1518;
+            let v1542: bool = v1541 | v1523;
+            let v1543: bool = !v1435;
+            let v1546: u64 = if v1513 { 0u64 } else { 1u64 };
+            let v1548: u64 = if v1508 { 0u64 } else { v1546 };
+            let v1550: u64 = if v1548 <= 1 { (v1548) } else { u64::MAX };
+            let v1551: u64 = if v1503 { 2u64 } else { v1550 };
+            let v1553: u64 = if v1498 { 2u64 } else { v1551 };
+            let v1556: u64 = if v1492 { 1u64 } else { v1553 };
+            let v1559: u64 = if v1487 { 1u64 } else { v1556 };
+            let v1562: u64 = if v1482 { 0u64 } else { v1559 };
+            let v1565: u64 = if v1477 { 0u64 } else { v1562 };
+            let v1568: u64 = if v1472 { 2u64 } else { v1565 };
+            let v1571: u64 = if v1467 { 2u64 } else { v1568 };
+            let v1574: u64 = if v1461 { 1u64 } else { v1571 };
+            let v1577: u64 = if v1456 { 1u64 } else { v1574 };
+            let v1580: u64 = if v1451 { 0u64 } else { v1577 };
+            let v1583: u64 = if v1446 { 0u64 } else { v1580 };
+            let v1586: u64 = if v1441 { 2u64 } else { v1583 };
+            let v1589: u64 = if v1437 { 2u64 } else { v1586 };
+            let v1590: u64 = if v1435 { 0u64 } else { v1589 };
+            let v1592: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v1593: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v1594: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v1595: bool = v1590 == 0;
+            let v1596: bool = v1590 == 1;
+            let v1597: bool = v1595 | v1596;
+            let v1598: bool = v1590 == 2;
+            let v1599: bool = v1597 | v1598;
+            let v1600: u64 = ((v1595 as u64) << 8) | ((v1596 as u64) << 9) | ((v1598 as u64) << 10);
+            let v1601: u64 = v1592 | v1600;
+            let v1602: u64 = v1593 | 0u64;
+            let v1603: u64 = v1594 | 0u64;
+            let v6363: u64 = (v1601 & 0x1ffu64) | ((v1601 & 0xfffffffffffffc00u64) >> 1) | ((v1602 & 0x1u64) << 63);
+            let v6364: u64 = ((v1602 & 0xfffffffffffffffeu64) >> 1) | ((v1603 & 0x1u64) << 63);
+            let v6365: u64 = ((v1603 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v1138) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v1376 || (v1375)) && (!v1381 || (v1380)) && (!v1406 || (v1385)) && (!v1391 || (!v1387)) && (!v1397 || (v1396)) && (!v1412 || (v1411)) && (!v1423 || (v1416)) && (!v1430 || (v1429)) && (!v1543 || (v1542))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1543 || (v1550 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1599) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v1601 >> 9) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6363 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6364 << 0);
+            t[2] = (t[2] & !0xffff) | (v6365 << 0);
             (k << 2) | BUILT
         },
         11 => 'b: {
             let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
             let v340: u64 = (s[2] >> 0) & 0xffff;
-            let v2000: u64 = (v339 & 0x3803803803803800u64);
-            let v2001: u64 = (v340 & 0x380u64);
-            let v2002: bool = (v2000 >> 11) & 1 != 0;
-            let v2003: bool = (v2000 >> 12) & 1 != 0;
-            let v2004: bool = (v2000 >> 13) & 1 != 0;
-            let v2005: bool = (v2000 >> 23) & 1 != 0;
-            let v2006: bool = (v2000 >> 24) & 1 != 0;
-            let v2007: bool = (v2000 >> 25) & 1 != 0;
-            let v2008: bool = (v2000 >> 35) & 1 != 0;
-            let v2009: bool = (v2000 >> 36) & 1 != 0;
-            let v2010: bool = (v2000 >> 37) & 1 != 0;
-            let v2011: bool = (v2000 >> 47) & 1 != 0;
-            let v2012: bool = (v2000 >> 48) & 1 != 0;
-            let v2013: bool = (v2000 >> 49) & 1 != 0;
-            let v2014: bool = (v2000 >> 59) & 1 != 0;
-            let v2015: bool = (v2000 >> 60) & 1 != 0;
-            let v2016: bool = (v2000 >> 61) & 1 != 0;
-            let v2017: bool = (v2001 >> 7) & 1 != 0;
-            let v2018: bool = (v2001 >> 8) & 1 != 0;
-            let v2019: bool = (v2001 >> 9) & 1 != 0;
-            let v2020: i64 = ((v2000 & 0x3803803800u64).count_ones() as i64);
-            let v2021: i64 = ((v2000 & 0x3803800000000000u64).count_ones() as i64) + ((v2001 & 0x380u64).count_ones() as i64);
-            let v2022: i64 = v2020.wrapping_mul(v2021);
-            let v2352: bool = ((v2000 & 0x3800000003800u64) != 0);
-            let v2353: bool = ((v2000 & 0x3800000003800000u64) != 0);
-            let v2354: bool = ((v2000 & 0x3800000000u64) != 0) || ((v2001 & 0x380u64) != 0);
-            let v2355: u64 = ((v2352 as u64) << 0) | ((v2353 as u64) << 1) | ((v2354 as u64) << 2);
-            let v2356: bool = (v2355 == 0x7u64);
-            let v2357: u64 = 0x7u64 & !v2355;
-            let v2358: bool = (v2357 == 0x0u64);
-            let v2359: bool = !v2358;
-            let v2360: bool = !v2359;
-            let v2361: bool = v2356;
-            let v2362: u64 = 0x6u64 & !v2355;
-            let v2363: bool = (v2362 == 0x0u64);
-            let v2364: bool = !v2363;
-            let v2365: bool = !v2364;
-            let v2366: bool = v2356 && v2358;
-            let v2367: u64 = 0x4u64 & !v2355;
-            let v2368: bool = (v2367 == 0x0u64);
-            let v2369: bool = !v2368;
-            let v2370: bool = !v2369;
-            let v2371: bool = v2356 && v2358 && v2363;
-            let v2372: bool = (v2355 == 0x6u64);
-            let v2374: bool = v2372;
-            let v2375: bool = v2366 | v2374;
-            let v2377: bool = v2372 && v2363;
-            let v2378: bool = v2371 | v2377;
-            let v2379: bool = (v2355 == 0x5u64);
-            let v2380: u64 = 0x5u64 & !v2355;
-            let v2381: bool = (v2380 == 0x0u64);
-            let v2382: bool = !v2381;
-            let v2383: bool = !v2382;
-            let v2384: bool = v2379;
-            let v2386: bool = v2379 && v2381;
-            let v2387: bool = v2378 | v2386;
-            let v2389: bool = (v2355 == 0x4u64);
-            let v2391: bool = v2389;
-            let v2392: bool = v2387 | v2391;
-            let v2393: bool = (v2355 == 0x3u64);
-            let v2394: u64 = 0x3u64 & !v2355;
-            let v2395: bool = (v2394 == 0x0u64);
-            let v2396: bool = !v2395;
-            let v2397: bool = !v2396;
-            let v2398: bool = v2393;
-            let v2399: u64 = 0x2u64 & !v2355;
-            let v2400: bool = (v2399 == 0x0u64);
-            let v2401: bool = !v2400;
-            let v2402: bool = !v2401;
-            let v2403: bool = v2393 && v2395;
-            let v2404: i64 = if v2393 { 0i64 } else { 1i64 };
-            let v2405: bool = (v2355 == 0x2u64);
-            let v2407: bool = v2405;
-            let v2408: bool = v2403 | v2407;
-            let v2409: i64 = if v2405 { 0i64 } else { v2404 };
-            let v2410: bool = (v2355 == 0x1u64);
-            let v2411: u64 = 0x1u64 & !v2355;
-            let v2412: bool = (v2411 == 0x0u64);
-            let v2413: bool = !v2412;
-            let v2414: bool = !v2413;
-            let v2415: bool = v2410;
-            let v2416: i64 = if v2410 { (-1i64) } else { v2409 };
-            let v2417: bool = (v2355 == 0x0u64);
-            let v2418: i64 = if v2417 { (-1i64) } else { v2416 };
-            let v2419: bool = v2418 == (-1i64);
-            let v2427: bool = (-1i64) == v2418;
-            let v2428: bool = v2002 & v2427;
-            let v2438: bool = v2003 & v2427;
-            let v2449: bool = v2004 & v2427;
-            let v2460: bool = 0i64 == v2418;
-            let v2461: bool = v2005 & v2460;
-            let v2472: bool = v2006 & v2460;
-            let v2483: bool = v2007 & v2460;
-            let v2494: bool = 1i64 == v2418;
-            let v2495: bool = v2008 & v2494;
-            let v2506: bool = v2009 & v2494;
-            let v2517: bool = v2010 & v2494;
-            let v2528: bool = v2011 & v2427;
-            let v2539: bool = v2012 & v2427;
-            let v2550: bool = v2013 & v2427;
-            let v2561: bool = v2014 & v2460;
-            let v2572: bool = v2015 & v2460;
-            let v2583: bool = v2016 & v2460;
-            let v2594: bool = v2017 & v2494;
-            let v2605: bool = v2018 & v2494;
-            let v2616: bool = v2019 & v2494;
-            let v2619: bool = v2428 | v2438;
-            let v2620: bool = v2619 | v2449;
-            let v2621: bool = v2620 | v2461;
-            let v2622: bool = v2621 | v2472;
-            let v2623: bool = v2622 | v2483;
-            let v2624: bool = v2623 | v2495;
-            let v2625: bool = v2624 | v2506;
-            let v2626: bool = v2625 | v2517;
-            let v2627: bool = v2626 | v2528;
-            let v2628: bool = v2627 | v2539;
-            let v2629: bool = v2628 | v2550;
-            let v2630: bool = v2629 | v2561;
-            let v2631: bool = v2630 | v2572;
-            let v2632: bool = v2631 | v2583;
-            let v2633: bool = v2632 | v2594;
-            let v2634: bool = v2633 | v2605;
-            let v2635: bool = v2634 | v2616;
-            let v2636: bool = !v2419;
-            let v2637: u64 = if v2605 { 0u64 } else { 1u64 };
-            let v2638: u64 = if v2637 == 0 { 1u64 } else { if v2637 == 1 { 2u64 } else { u64::MAX } };
-            let v2639: u64 = if v2594 { 0u64 } else { v2638 };
-            let v2641: u64 = if v2583 { 2u64 } else { v2639 };
-            let v2643: u64 = if v2572 { 1u64 } else { v2641 };
-            let v2645: u64 = if v2561 { 0u64 } else { v2643 };
-            let v2647: u64 = if v2550 { 2u64 } else { v2645 };
-            let v2649: u64 = if v2539 { 1u64 } else { v2647 };
-            let v2651: u64 = if v2528 { 0u64 } else { v2649 };
-            let v2654: u64 = if v2517 { 2u64 } else { v2651 };
-            let v2657: u64 = if v2506 { 1u64 } else { v2654 };
-            let v2660: u64 = if v2495 { 0u64 } else { v2657 };
-            let v2663: u64 = if v2483 { 2u64 } else { v2660 };
-            let v2666: u64 = if v2472 { 1u64 } else { v2663 };
-            let v2669: u64 = if v2461 { 0u64 } else { v2666 };
-            let v2672: u64 = if v2449 { 2u64 } else { v2669 };
-            let v2675: u64 = if v2438 { 1u64 } else { v2672 };
-            let v2678: u64 = if v2428 { 0u64 } else { v2675 };
-            let v2679: u64 = if v2419 { 0u64 } else { v2678 };
-            let v2680: bool = v2679 == 0;
-            let v2681: bool = v2679 == 2;
-            let v2682: bool = v2680 | v2681;
-            let v2683: u64 = ((v2680 as u64) << 8) | ((v2681 as u64) << 9);
-            let v2684: u64 = v338 | v2683;
-            let v2685: u64 = v339 | 0u64;
-            let v2686: u64 = v340 | 0u64;
-            let k: u32 = ((v2022) as u32);
-            if !((!v2361 || (v2360)) && (!v2375 || (v2365)) && (!v2392 || (v2370)) && (!v2384 || (v2383)) && (!v2398 || (v2397)) && (!v2408 || (v2402)) && (!v2415 || (v2414)) && (!v2636 || (v2635))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v2636 || (v2638 != u64::MAX)) && (v2682)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v2684 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v2685 << 0);
-            t[2] = (t[2] & !0xffff) | (v2686 << 0);
+            let v1604: u64 = (v339 & 0x3803803803803800u64);
+            let v1605: u64 = (v340 & 0x380u64);
+            let v1606: bool = (v1604 >> 11) & 1 != 0;
+            let v1607: bool = (v1604 >> 12) & 1 != 0;
+            let v1608: bool = (v1604 >> 13) & 1 != 0;
+            let v1609: bool = (v1604 >> 23) & 1 != 0;
+            let v1610: bool = (v1604 >> 24) & 1 != 0;
+            let v1611: bool = (v1604 >> 25) & 1 != 0;
+            let v1612: bool = (v1604 >> 35) & 1 != 0;
+            let v1613: bool = (v1604 >> 36) & 1 != 0;
+            let v1614: bool = (v1604 >> 37) & 1 != 0;
+            let v1615: bool = (v1604 >> 47) & 1 != 0;
+            let v1616: bool = (v1604 >> 48) & 1 != 0;
+            let v1617: bool = (v1604 >> 49) & 1 != 0;
+            let v1618: bool = (v1604 >> 59) & 1 != 0;
+            let v1619: bool = (v1604 >> 60) & 1 != 0;
+            let v1620: bool = (v1604 >> 61) & 1 != 0;
+            let v1621: bool = (v1605 >> 7) & 1 != 0;
+            let v1622: bool = (v1605 >> 8) & 1 != 0;
+            let v1623: bool = (v1605 >> 9) & 1 != 0;
+            let v1624: i64 = ((v1604 & 0x3803803800u64).count_ones() as i64);
+            let v1625: i64 = ((v1604 & 0x3803800000000000u64).count_ones() as i64) + ((v1605 & 0x380u64).count_ones() as i64);
+            let v1626: i64 = v1624 * v1625;
+            let v1854: bool = ((v1604 & 0x3800000003800u64) != 0);
+            let v1855: bool = ((v1604 & 0x3800000003800000u64) != 0);
+            let v1856: bool = ((v1604 & 0x3800000000u64) != 0) || ((v1605 & 0x380u64) != 0);
+            let v1857: u64 = ((v1854 as u64) << 0) | ((v1855 as u64) << 1) | ((v1856 as u64) << 2);
+            let v1859: bool = (v1857 == 0x7u64);
+            let v1860: u64 = 0x7u64 & !v1857;
+            let v1861: bool = (v1860 == 0x0u64);
+            let v1862: bool = !v1861;
+            let v1863: bool = !v1862;
+            let v1864: bool = v1859;
+            let v1865: u64 = 0x6u64 & !v1857;
+            let v1866: bool = (v1865 == 0x0u64);
+            let v1867: bool = !v1866;
+            let v1868: bool = !v1867;
+            let v1869: bool = v1859 && v1861;
+            let v1870: u64 = 0x4u64 & !v1857;
+            let v1871: bool = (v1870 == 0x0u64);
+            let v1872: bool = !v1871;
+            let v1873: bool = !v1872;
+            let v1874: bool = v1859 && v1861 && v1866;
+            let v1875: bool = (!(v1868)) | (v1866 && !(v1873));
+            let v1877: bool = (v1857 == 0x6u64);
+            let v1879: bool = v1877;
+            let v1880: bool = (v1857 == 0x5u64);
+            let v1881: u64 = 0x5u64 & !v1857;
+            let v1882: bool = (v1881 == 0x0u64);
+            let v1883: bool = !v1882;
+            let v1884: bool = !v1883;
+            let v1885: bool = v1880;
+            let v1887: bool = v1880 && v1882;
+            let v1888: bool = v1874 | v1887;
+            let v1891: bool = (v1857 == 0x4u64);
+            let v1893: bool = v1891;
+            let v1894: bool = v1888 | v1893;
+            let v1895: bool = (v1857 == 0x3u64);
+            let v1896: u64 = 0x3u64 & !v1857;
+            let v1897: bool = (v1896 == 0x0u64);
+            let v1898: bool = !v1897;
+            let v1899: bool = !v1898;
+            let v1900: bool = v1895;
+            let v1901: u64 = 0x2u64 & !v1857;
+            let v1902: bool = (v1901 == 0x0u64);
+            let v1903: bool = !v1902;
+            let v1904: bool = !v1903;
+            let v1905: bool = v1895 && v1897;
+            let v1907: i64 = if v1895 { 0i64 } else { 1i64 };
+            let v1908: bool = (v1857 == 0x2u64);
+            let v1910: bool = v1908;
+            let v1911: bool = v1905 | v1910;
+            let v1912: i64 = if v1908 { 0i64 } else { v1907 };
+            let v1913: bool = (v1857 == 0x1u64);
+            let v1914: u64 = 0x1u64 & !v1857;
+            let v1915: bool = (v1914 == 0x0u64);
+            let v1916: bool = !v1915;
+            let v1917: bool = !v1916;
+            let v1918: bool = v1913;
+            let v1919: i64 = if v1913 { (-1i64) } else { v1912 };
+            let v1920: bool = (v1857 == 0x0u64);
+            let v1921: i64 = if v1920 { (-1i64) } else { v1919 };
+            let v1923: bool = v1921 == (-1i64);
+            let v1924: bool = (-1i64) == v1921;
+            let v1925: bool = v1608 & v1924;
+            let v1929: bool = v1617 & v1924;
+            let v1934: bool = v1606 & v1924;
+            let v1939: bool = v1615 & v1924;
+            let v1944: bool = v1607 & v1924;
+            let v1949: bool = v1616 & v1924;
+            let v1954: bool = 0i64 == v1921;
+            let v1955: bool = v1611 & v1954;
+            let v1960: bool = v1620 & v1954;
+            let v1965: bool = v1609 & v1954;
+            let v1970: bool = v1618 & v1954;
+            let v1975: bool = v1610 & v1954;
+            let v1980: bool = v1619 & v1954;
+            let v1985: bool = 1i64 == v1921;
+            let v1986: bool = v1614 & v1985;
+            let v1991: bool = v1623 & v1985;
+            let v1996: bool = v1612 & v1985;
+            let v2001: bool = v1621 & v1985;
+            let v2006: bool = v1613 & v1985;
+            let v2011: bool = v1622 & v1985;
+            let v2014: bool = v1925 | v1929;
+            let v2015: bool = v2014 | v1934;
+            let v2016: bool = v2015 | v1939;
+            let v2017: bool = v2016 | v1944;
+            let v2018: bool = v2017 | v1949;
+            let v2019: bool = v2018 | v1955;
+            let v2020: bool = v2019 | v1960;
+            let v2021: bool = v2020 | v1965;
+            let v2022: bool = v2021 | v1970;
+            let v2023: bool = v2022 | v1975;
+            let v2024: bool = v2023 | v1980;
+            let v2025: bool = v2024 | v1986;
+            let v2026: bool = v2025 | v1991;
+            let v2027: bool = v2026 | v1996;
+            let v2028: bool = v2027 | v2001;
+            let v2029: bool = v2028 | v2006;
+            let v2030: bool = v2029 | v2011;
+            let v2031: bool = !v1923;
+            let v2034: u64 = if v2001 { 0u64 } else { 1u64 };
+            let v2036: u64 = if v1996 { 0u64 } else { v2034 };
+            let v2038: u64 = if v2036 <= 1 { (v2036) } else { u64::MAX };
+            let v2039: u64 = if v1991 { 2u64 } else { v2038 };
+            let v2041: u64 = if v1986 { 2u64 } else { v2039 };
+            let v2044: u64 = if v1980 { 1u64 } else { v2041 };
+            let v2047: u64 = if v1975 { 1u64 } else { v2044 };
+            let v2050: u64 = if v1970 { 0u64 } else { v2047 };
+            let v2053: u64 = if v1965 { 0u64 } else { v2050 };
+            let v2056: u64 = if v1960 { 2u64 } else { v2053 };
+            let v2059: u64 = if v1955 { 2u64 } else { v2056 };
+            let v2062: u64 = if v1949 { 1u64 } else { v2059 };
+            let v2065: u64 = if v1944 { 1u64 } else { v2062 };
+            let v2068: u64 = if v1939 { 0u64 } else { v2065 };
+            let v2071: u64 = if v1934 { 0u64 } else { v2068 };
+            let v2074: u64 = if v1929 { 2u64 } else { v2071 };
+            let v2077: u64 = if v1925 { 2u64 } else { v2074 };
+            let v2078: u64 = if v1923 { 0u64 } else { v2077 };
+            let v2080: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v2081: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v2082: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v2083: bool = v2078 == 0;
+            let v2084: bool = v2078 == 1;
+            let v2085: bool = v2083 | v2084;
+            let v2086: bool = v2078 == 2;
+            let v2087: bool = v2085 | v2086;
+            let v2088: u64 = ((v2083 as u64) << 8) | ((v2084 as u64) << 9) | ((v2086 as u64) << 10);
+            let v2089: u64 = v2080 | v2088;
+            let v2090: u64 = v2081 | 0u64;
+            let v2091: u64 = v2082 | 0u64;
+            let v6366: u64 = (v2089 & 0x1ffu64) | ((v2089 & 0xfffffffffffffc00u64) >> 1) | ((v2090 & 0x1u64) << 63);
+            let v6367: u64 = ((v2090 & 0xfffffffffffffffeu64) >> 1) | ((v2091 & 0x1u64) << 63);
+            let v6368: u64 = ((v2091 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v1626) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v1864 || (v1863)) && (!v1869 || (v1868)) && (!v1894 || (v1873)) && (!v1879 || (!v1875)) && (!v1885 || (v1884)) && (!v1900 || (v1899)) && (!v1911 || (v1904)) && (!v1918 || (v1917)) && (!v2031 || (v2030))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v2031 || (v2038 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v2087) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v2089 >> 9) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6366 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6367 << 0);
+            t[2] = (t[2] & !0xffff) | (v6368 << 0);
             (k << 2) | BUILT
         },
         12 => 'b: {
-            let v2783: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2784: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2785: u64 = (s[2] >> 0) & 0xffff;
-            let v2786: u64 = v2783 | 0x8u64;
-            let v2787: u64 = v2784 | 0x0u64;
-            let v2788: u64 = v2785 | 0x0u64;
-            t[0] = (t[0] & !0xffffffffffffffff) | (v2786 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v2787 << 0);
-            t[2] = (t[2] & !0xffff) | (v2788 << 0);
+            let v2188: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2189: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2190: u64 = (s[2] >> 0) & 0xffff;
+            let v2191: u64 = v2188 | 0x8u64;
+            let v2192: u64 = v2189 | 0x0u64;
+            let v2193: u64 = v2190 | 0x0u64;
+            t[0] = (t[0] & !0xffffffffffffffff) | (v2191 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v2192 << 0);
+            t[2] = (t[2] & !0xffff) | (v2193 << 0);
             (1 << 2) | BUILT
         },
         13 => 'b: {
-            let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2823: u64 = (s[2] >> 0) & 0xffff;
-            let v3106: u64 = (v2821 & 0xe00e00000000000u64);
-            let v3107: u64 = (v2822 & 0xe00e00e00e0u64);
-            let v3108: bool = (v3106 >> 45) & 1 != 0;
-            let v3109: bool = (v3106 >> 46) & 1 != 0;
-            let v3110: bool = (v3106 >> 47) & 1 != 0;
-            let v3111: bool = (v3106 >> 57) & 1 != 0;
-            let v3112: bool = (v3106 >> 58) & 1 != 0;
-            let v3113: bool = (v3106 >> 59) & 1 != 0;
-            let v3114: bool = (v3107 >> 5) & 1 != 0;
-            let v3115: bool = (v3107 >> 6) & 1 != 0;
-            let v3116: bool = (v3107 >> 7) & 1 != 0;
-            let v3117: bool = (v3107 >> 17) & 1 != 0;
-            let v3118: bool = (v3107 >> 18) & 1 != 0;
-            let v3119: bool = (v3107 >> 19) & 1 != 0;
-            let v3120: bool = (v3107 >> 29) & 1 != 0;
-            let v3121: bool = (v3107 >> 30) & 1 != 0;
-            let v3122: bool = (v3107 >> 31) & 1 != 0;
-            let v3123: bool = (v3107 >> 41) & 1 != 0;
-            let v3124: bool = (v3107 >> 42) & 1 != 0;
-            let v3125: bool = (v3107 >> 43) & 1 != 0;
-            let v3126: i64 = ((v3106 & 0xe00e00000000000u64).count_ones() as i64) + ((v3107 & 0xe0u64).count_ones() as i64);
-            let v3127: i64 = ((v3107 & 0xe00e00e0000u64).count_ones() as i64);
-            let v3128: i64 = v3126.wrapping_mul(v3127);
-            let v3458: bool = ((v3106 & 0xe00000000000u64) != 0) || ((v3107 & 0xe0000u64) != 0);
-            let v3459: bool = ((v3106 & 0xe00000000000000u64) != 0) || ((v3107 & 0xe0000000u64) != 0);
-            let v3460: bool = ((v3107 & 0xe00000000e0u64) != 0);
-            let v3461: u64 = ((v3458 as u64) << 0) | ((v3459 as u64) << 1) | ((v3460 as u64) << 2);
-            let v3462: bool = (v3461 == 0x7u64);
-            let v3463: u64 = 0x7u64 & !v3461;
-            let v3464: bool = (v3463 == 0x0u64);
-            let v3465: bool = !v3464;
-            let v3466: bool = !v3465;
-            let v3467: bool = v3462;
-            let v3468: u64 = 0x6u64 & !v3461;
-            let v3469: bool = (v3468 == 0x0u64);
-            let v3470: bool = !v3469;
-            let v3471: bool = !v3470;
-            let v3472: bool = v3462 && v3464;
-            let v3473: u64 = 0x4u64 & !v3461;
-            let v3474: bool = (v3473 == 0x0u64);
-            let v3475: bool = !v3474;
-            let v3476: bool = !v3475;
-            let v3477: bool = v3462 && v3464 && v3469;
-            let v3478: bool = (v3461 == 0x6u64);
-            let v3480: bool = v3478;
-            let v3481: bool = v3472 | v3480;
-            let v3483: bool = v3478 && v3469;
-            let v3484: bool = v3477 | v3483;
-            let v3485: bool = (v3461 == 0x5u64);
-            let v3486: u64 = 0x5u64 & !v3461;
-            let v3487: bool = (v3486 == 0x0u64);
-            let v3488: bool = !v3487;
-            let v3489: bool = !v3488;
-            let v3490: bool = v3485;
-            let v3492: bool = v3485 && v3487;
-            let v3493: bool = v3484 | v3492;
-            let v3495: bool = (v3461 == 0x4u64);
-            let v3497: bool = v3495;
-            let v3498: bool = v3493 | v3497;
-            let v3499: bool = (v3461 == 0x3u64);
-            let v3500: u64 = 0x3u64 & !v3461;
-            let v3501: bool = (v3500 == 0x0u64);
-            let v3502: bool = !v3501;
-            let v3503: bool = !v3502;
-            let v3504: bool = v3499;
-            let v3505: u64 = 0x2u64 & !v3461;
-            let v3506: bool = (v3505 == 0x0u64);
-            let v3507: bool = !v3506;
-            let v3508: bool = !v3507;
-            let v3509: bool = v3499 && v3501;
-            let v3510: i64 = if v3499 { 0i64 } else { 1i64 };
-            let v3511: bool = (v3461 == 0x2u64);
-            let v3513: bool = v3511;
-            let v3514: bool = v3509 | v3513;
-            let v3515: i64 = if v3511 { 0i64 } else { v3510 };
-            let v3516: bool = (v3461 == 0x1u64);
-            let v3517: u64 = 0x1u64 & !v3461;
-            let v3518: bool = (v3517 == 0x0u64);
-            let v3519: bool = !v3518;
-            let v3520: bool = !v3519;
-            let v3521: bool = v3516;
-            let v3522: i64 = if v3516 { (-1i64) } else { v3515 };
-            let v3523: bool = (v3461 == 0x0u64);
-            let v3524: i64 = if v3523 { (-1i64) } else { v3522 };
-            let v3525: bool = v3524 == (-1i64);
-            let v3533: bool = (-1i64) == v3524;
-            let v3534: bool = v3108 & v3533;
-            let v3544: bool = v3109 & v3533;
-            let v3555: bool = v3110 & v3533;
-            let v3566: bool = 0i64 == v3524;
-            let v3567: bool = v3111 & v3566;
-            let v3578: bool = v3112 & v3566;
-            let v3589: bool = v3113 & v3566;
-            let v3600: bool = 1i64 == v3524;
-            let v3601: bool = v3114 & v3600;
-            let v3612: bool = v3115 & v3600;
-            let v3623: bool = v3116 & v3600;
-            let v3634: bool = v3117 & v3533;
-            let v3645: bool = v3118 & v3533;
-            let v3656: bool = v3119 & v3533;
-            let v3667: bool = v3120 & v3566;
-            let v3678: bool = v3121 & v3566;
-            let v3689: bool = v3122 & v3566;
-            let v3700: bool = v3123 & v3600;
-            let v3711: bool = v3124 & v3600;
-            let v3722: bool = v3125 & v3600;
-            let v3725: bool = v3534 | v3544;
-            let v3726: bool = v3725 | v3555;
-            let v3727: bool = v3726 | v3567;
-            let v3728: bool = v3727 | v3578;
-            let v3729: bool = v3728 | v3589;
-            let v3730: bool = v3729 | v3601;
-            let v3731: bool = v3730 | v3612;
-            let v3732: bool = v3731 | v3623;
-            let v3733: bool = v3732 | v3634;
-            let v3734: bool = v3733 | v3645;
-            let v3735: bool = v3734 | v3656;
-            let v3736: bool = v3735 | v3667;
-            let v3737: bool = v3736 | v3678;
-            let v3738: bool = v3737 | v3689;
-            let v3739: bool = v3738 | v3700;
-            let v3740: bool = v3739 | v3711;
-            let v3741: bool = v3740 | v3722;
-            let v3742: bool = !v3525;
-            let v3743: u64 = if v3711 { 0u64 } else { 1u64 };
-            let v3744: u64 = if v3743 == 0 { 1u64 } else { if v3743 == 1 { 2u64 } else { u64::MAX } };
-            let v3745: u64 = if v3700 { 0u64 } else { v3744 };
-            let v3747: u64 = if v3689 { 2u64 } else { v3745 };
-            let v3749: u64 = if v3678 { 1u64 } else { v3747 };
-            let v3751: u64 = if v3667 { 0u64 } else { v3749 };
-            let v3753: u64 = if v3656 { 2u64 } else { v3751 };
-            let v3755: u64 = if v3645 { 1u64 } else { v3753 };
-            let v3757: u64 = if v3634 { 0u64 } else { v3755 };
-            let v3760: u64 = if v3623 { 2u64 } else { v3757 };
-            let v3763: u64 = if v3612 { 1u64 } else { v3760 };
-            let v3766: u64 = if v3601 { 0u64 } else { v3763 };
-            let v3769: u64 = if v3589 { 2u64 } else { v3766 };
-            let v3772: u64 = if v3578 { 1u64 } else { v3769 };
-            let v3775: u64 = if v3567 { 0u64 } else { v3772 };
-            let v3778: u64 = if v3555 { 2u64 } else { v3775 };
-            let v3781: u64 = if v3544 { 1u64 } else { v3778 };
-            let v3784: u64 = if v3534 { 0u64 } else { v3781 };
-            let v3785: u64 = if v3525 { 0u64 } else { v3784 };
-            let v3786: bool = v3785 == 0;
-            let v3787: bool = v3785 == 2;
-            let v3788: bool = v3786 | v3787;
-            let v3789: u64 = ((v3786 as u64) << 10) | ((v3787 as u64) << 11);
-            let v3790: u64 = v2821 | v3789;
-            let v3791: u64 = v2822 | 0u64;
-            let v3792: u64 = v2823 | 0u64;
-            let k: u32 = ((v3128) as u32);
-            if !((!v3467 || (v3466)) && (!v3481 || (v3471)) && (!v3498 || (v3476)) && (!v3490 || (v3489)) && (!v3504 || (v3503)) && (!v3514 || (v3508)) && (!v3521 || (v3520)) && (!v3742 || (v3741))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v3742 || (v3744 != u64::MAX)) && (v3788)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v3790 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v3791 << 0);
-            t[2] = (t[2] & !0xffff) | (v3792 << 0);
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v2511: u64 = (v2226 & 0xe00e00000000000u64);
+            let v2512: u64 = (v2227 & 0xe00e00e00e0u64);
+            let v2513: bool = (v2511 >> 45) & 1 != 0;
+            let v2514: bool = (v2511 >> 46) & 1 != 0;
+            let v2515: bool = (v2511 >> 47) & 1 != 0;
+            let v2516: bool = (v2511 >> 57) & 1 != 0;
+            let v2517: bool = (v2511 >> 58) & 1 != 0;
+            let v2518: bool = (v2511 >> 59) & 1 != 0;
+            let v2519: bool = (v2512 >> 5) & 1 != 0;
+            let v2520: bool = (v2512 >> 6) & 1 != 0;
+            let v2521: bool = (v2512 >> 7) & 1 != 0;
+            let v2522: bool = (v2512 >> 17) & 1 != 0;
+            let v2523: bool = (v2512 >> 18) & 1 != 0;
+            let v2524: bool = (v2512 >> 19) & 1 != 0;
+            let v2525: bool = (v2512 >> 29) & 1 != 0;
+            let v2526: bool = (v2512 >> 30) & 1 != 0;
+            let v2527: bool = (v2512 >> 31) & 1 != 0;
+            let v2528: bool = (v2512 >> 41) & 1 != 0;
+            let v2529: bool = (v2512 >> 42) & 1 != 0;
+            let v2530: bool = (v2512 >> 43) & 1 != 0;
+            let v2531: i64 = ((v2511 & 0xe00e00000000000u64).count_ones() as i64) + ((v2512 & 0xe0u64).count_ones() as i64);
+            let v2532: i64 = ((v2512 & 0xe00e00e0000u64).count_ones() as i64);
+            let v2533: i64 = v2531 * v2532;
+            let v2761: bool = ((v2511 & 0xe00000000000u64) != 0) || ((v2512 & 0xe0000u64) != 0);
+            let v2762: bool = ((v2511 & 0xe00000000000000u64) != 0) || ((v2512 & 0xe0000000u64) != 0);
+            let v2763: bool = ((v2512 & 0xe00000000e0u64) != 0);
+            let v2764: u64 = ((v2761 as u64) << 0) | ((v2762 as u64) << 1) | ((v2763 as u64) << 2);
+            let v2766: bool = (v2764 == 0x7u64);
+            let v2767: u64 = 0x7u64 & !v2764;
+            let v2768: bool = (v2767 == 0x0u64);
+            let v2769: bool = !v2768;
+            let v2770: bool = !v2769;
+            let v2771: bool = v2766;
+            let v2772: u64 = 0x6u64 & !v2764;
+            let v2773: bool = (v2772 == 0x0u64);
+            let v2774: bool = !v2773;
+            let v2775: bool = !v2774;
+            let v2776: bool = v2766 && v2768;
+            let v2777: u64 = 0x4u64 & !v2764;
+            let v2778: bool = (v2777 == 0x0u64);
+            let v2779: bool = !v2778;
+            let v2780: bool = !v2779;
+            let v2781: bool = v2766 && v2768 && v2773;
+            let v2782: bool = (!(v2775)) | (v2773 && !(v2780));
+            let v2784: bool = (v2764 == 0x6u64);
+            let v2786: bool = v2784;
+            let v2787: bool = (v2764 == 0x5u64);
+            let v2788: u64 = 0x5u64 & !v2764;
+            let v2789: bool = (v2788 == 0x0u64);
+            let v2790: bool = !v2789;
+            let v2791: bool = !v2790;
+            let v2792: bool = v2787;
+            let v2794: bool = v2787 && v2789;
+            let v2795: bool = v2781 | v2794;
+            let v2798: bool = (v2764 == 0x4u64);
+            let v2800: bool = v2798;
+            let v2801: bool = v2795 | v2800;
+            let v2802: bool = (v2764 == 0x3u64);
+            let v2803: u64 = 0x3u64 & !v2764;
+            let v2804: bool = (v2803 == 0x0u64);
+            let v2805: bool = !v2804;
+            let v2806: bool = !v2805;
+            let v2807: bool = v2802;
+            let v2808: u64 = 0x2u64 & !v2764;
+            let v2809: bool = (v2808 == 0x0u64);
+            let v2810: bool = !v2809;
+            let v2811: bool = !v2810;
+            let v2812: bool = v2802 && v2804;
+            let v2814: i64 = if v2802 { 0i64 } else { 1i64 };
+            let v2815: bool = (v2764 == 0x2u64);
+            let v2817: bool = v2815;
+            let v2818: bool = v2812 | v2817;
+            let v2819: i64 = if v2815 { 0i64 } else { v2814 };
+            let v2820: bool = (v2764 == 0x1u64);
+            let v2821: u64 = 0x1u64 & !v2764;
+            let v2822: bool = (v2821 == 0x0u64);
+            let v2823: bool = !v2822;
+            let v2824: bool = !v2823;
+            let v2825: bool = v2820;
+            let v2826: i64 = if v2820 { (-1i64) } else { v2819 };
+            let v2827: bool = (v2764 == 0x0u64);
+            let v2828: i64 = if v2827 { (-1i64) } else { v2826 };
+            let v2830: bool = v2828 == (-1i64);
+            let v2831: bool = (-1i64) == v2828;
+            let v2832: bool = v2515 & v2831;
+            let v2836: bool = v2524 & v2831;
+            let v2841: bool = v2513 & v2831;
+            let v2846: bool = v2522 & v2831;
+            let v2851: bool = v2514 & v2831;
+            let v2856: bool = v2523 & v2831;
+            let v2861: bool = 0i64 == v2828;
+            let v2862: bool = v2518 & v2861;
+            let v2867: bool = v2527 & v2861;
+            let v2872: bool = v2516 & v2861;
+            let v2877: bool = v2525 & v2861;
+            let v2882: bool = v2517 & v2861;
+            let v2887: bool = v2526 & v2861;
+            let v2892: bool = 1i64 == v2828;
+            let v2893: bool = v2521 & v2892;
+            let v2898: bool = v2530 & v2892;
+            let v2903: bool = v2519 & v2892;
+            let v2908: bool = v2528 & v2892;
+            let v2913: bool = v2520 & v2892;
+            let v2918: bool = v2529 & v2892;
+            let v2921: bool = v2832 | v2836;
+            let v2922: bool = v2921 | v2841;
+            let v2923: bool = v2922 | v2846;
+            let v2924: bool = v2923 | v2851;
+            let v2925: bool = v2924 | v2856;
+            let v2926: bool = v2925 | v2862;
+            let v2927: bool = v2926 | v2867;
+            let v2928: bool = v2927 | v2872;
+            let v2929: bool = v2928 | v2877;
+            let v2930: bool = v2929 | v2882;
+            let v2931: bool = v2930 | v2887;
+            let v2932: bool = v2931 | v2893;
+            let v2933: bool = v2932 | v2898;
+            let v2934: bool = v2933 | v2903;
+            let v2935: bool = v2934 | v2908;
+            let v2936: bool = v2935 | v2913;
+            let v2937: bool = v2936 | v2918;
+            let v2938: bool = !v2830;
+            let v2941: u64 = if v2908 { 0u64 } else { 1u64 };
+            let v2943: u64 = if v2903 { 0u64 } else { v2941 };
+            let v2945: u64 = if v2943 <= 1 { (v2943) } else { u64::MAX };
+            let v2946: u64 = if v2898 { 2u64 } else { v2945 };
+            let v2948: u64 = if v2893 { 2u64 } else { v2946 };
+            let v2951: u64 = if v2887 { 1u64 } else { v2948 };
+            let v2954: u64 = if v2882 { 1u64 } else { v2951 };
+            let v2957: u64 = if v2877 { 0u64 } else { v2954 };
+            let v2960: u64 = if v2872 { 0u64 } else { v2957 };
+            let v2963: u64 = if v2867 { 2u64 } else { v2960 };
+            let v2966: u64 = if v2862 { 2u64 } else { v2963 };
+            let v2969: u64 = if v2856 { 1u64 } else { v2966 };
+            let v2972: u64 = if v2851 { 1u64 } else { v2969 };
+            let v2975: u64 = if v2846 { 0u64 } else { v2972 };
+            let v2978: u64 = if v2841 { 0u64 } else { v2975 };
+            let v2981: u64 = if v2836 { 2u64 } else { v2978 };
+            let v2984: u64 = if v2832 { 2u64 } else { v2981 };
+            let v2985: u64 = if v2830 { 0u64 } else { v2984 };
+            let v2987: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v2988: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v2989: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v2990: bool = v2985 == 0;
+            let v2991: bool = v2985 == 1;
+            let v2992: bool = v2990 | v2991;
+            let v2993: bool = v2985 == 2;
+            let v2994: bool = v2992 | v2993;
+            let v2995: u64 = ((v2990 as u64) << 10) | ((v2991 as u64) << 11) | ((v2993 as u64) << 12);
+            let v2996: u64 = v2987 | v2995;
+            let v2997: u64 = v2988 | 0u64;
+            let v2998: u64 = v2989 | 0u64;
+            let v6369: u64 = (v2996 & 0x7ffu64) | ((v2996 & 0xfffffffffffff000u64) >> 1) | ((v2997 & 0x1u64) << 63);
+            let v6370: u64 = ((v2997 & 0xfffffffffffffffeu64) >> 1) | ((v2998 & 0x1u64) << 63);
+            let v6371: u64 = ((v2998 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v2533) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v2771 || (v2770)) && (!v2776 || (v2775)) && (!v2801 || (v2780)) && (!v2786 || (!v2782)) && (!v2792 || (v2791)) && (!v2807 || (v2806)) && (!v2818 || (v2811)) && (!v2825 || (v2824)) && (!v2938 || (v2937))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v2938 || (v2945 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v2994) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v2996 >> 11) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6369 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6370 << 0);
+            t[2] = (t[2] & !0xffff) | (v6371 << 0);
             (k << 2) | BUILT
         },
         14 => 'b: {
-            let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2823: u64 = (s[2] >> 0) & 0xffff;
-            let v3793: u64 = (v2821 & 0xe00e00000000000u64);
-            let v3794: u64 = (v2822 & 0xe00000000000e0u64);
-            let v3795: u64 = (v2823 & 0xe00eu64);
-            let v3796: bool = (v3793 >> 45) & 1 != 0;
-            let v3797: bool = (v3793 >> 46) & 1 != 0;
-            let v3798: bool = (v3793 >> 47) & 1 != 0;
-            let v3799: bool = (v3793 >> 57) & 1 != 0;
-            let v3800: bool = (v3793 >> 58) & 1 != 0;
-            let v3801: bool = (v3793 >> 59) & 1 != 0;
-            let v3802: bool = (v3794 >> 5) & 1 != 0;
-            let v3803: bool = (v3794 >> 6) & 1 != 0;
-            let v3804: bool = (v3794 >> 7) & 1 != 0;
-            let v3805: bool = (v3794 >> 53) & 1 != 0;
-            let v3806: bool = (v3794 >> 54) & 1 != 0;
-            let v3807: bool = (v3794 >> 55) & 1 != 0;
-            let v3808: bool = (v3795 >> 1) & 1 != 0;
-            let v3809: bool = (v3795 >> 2) & 1 != 0;
-            let v3810: bool = (v3795 >> 3) & 1 != 0;
-            let v3811: bool = (v3795 >> 13) & 1 != 0;
-            let v3812: bool = (v3795 >> 14) & 1 != 0;
-            let v3813: bool = (v3795 >> 15) & 1 != 0;
-            let v3814: i64 = ((v3793 & 0xe00e00000000000u64).count_ones() as i64) + ((v3794 & 0xe0u64).count_ones() as i64);
-            let v3815: i64 = ((v3794 & 0xe0000000000000u64).count_ones() as i64) + ((v3795 & 0xe00eu64).count_ones() as i64);
-            let v3816: i64 = v3814.wrapping_mul(v3815);
-            let v4146: bool = ((v3793 & 0xe00000000000u64) != 0) || ((v3794 & 0xe0000000000000u64) != 0);
-            let v4147: bool = ((v3793 & 0xe00000000000000u64) != 0) || ((v3795 & 0xeu64) != 0);
-            let v4148: bool = ((v3794 & 0xe0u64) != 0) || ((v3795 & 0xe000u64) != 0);
-            let v4149: u64 = ((v4146 as u64) << 0) | ((v4147 as u64) << 1) | ((v4148 as u64) << 2);
-            let v4150: bool = (v4149 == 0x7u64);
-            let v4151: u64 = 0x7u64 & !v4149;
-            let v4152: bool = (v4151 == 0x0u64);
-            let v4153: bool = !v4152;
-            let v4154: bool = !v4153;
-            let v4155: bool = v4150;
-            let v4156: u64 = 0x6u64 & !v4149;
-            let v4157: bool = (v4156 == 0x0u64);
-            let v4158: bool = !v4157;
-            let v4159: bool = !v4158;
-            let v4160: bool = v4150 && v4152;
-            let v4161: u64 = 0x4u64 & !v4149;
-            let v4162: bool = (v4161 == 0x0u64);
-            let v4163: bool = !v4162;
-            let v4164: bool = !v4163;
-            let v4165: bool = v4150 && v4152 && v4157;
-            let v4166: bool = (v4149 == 0x6u64);
-            let v4168: bool = v4166;
-            let v4169: bool = v4160 | v4168;
-            let v4171: bool = v4166 && v4157;
-            let v4172: bool = v4165 | v4171;
-            let v4173: bool = (v4149 == 0x5u64);
-            let v4174: u64 = 0x5u64 & !v4149;
-            let v4175: bool = (v4174 == 0x0u64);
-            let v4176: bool = !v4175;
-            let v4177: bool = !v4176;
-            let v4178: bool = v4173;
-            let v4180: bool = v4173 && v4175;
-            let v4181: bool = v4172 | v4180;
-            let v4183: bool = (v4149 == 0x4u64);
-            let v4185: bool = v4183;
-            let v4186: bool = v4181 | v4185;
-            let v4187: bool = (v4149 == 0x3u64);
-            let v4188: u64 = 0x3u64 & !v4149;
-            let v4189: bool = (v4188 == 0x0u64);
-            let v4190: bool = !v4189;
-            let v4191: bool = !v4190;
-            let v4192: bool = v4187;
-            let v4193: u64 = 0x2u64 & !v4149;
-            let v4194: bool = (v4193 == 0x0u64);
-            let v4195: bool = !v4194;
-            let v4196: bool = !v4195;
-            let v4197: bool = v4187 && v4189;
-            let v4198: i64 = if v4187 { 0i64 } else { 1i64 };
-            let v4199: bool = (v4149 == 0x2u64);
-            let v4201: bool = v4199;
-            let v4202: bool = v4197 | v4201;
-            let v4203: i64 = if v4199 { 0i64 } else { v4198 };
-            let v4204: bool = (v4149 == 0x1u64);
-            let v4205: u64 = 0x1u64 & !v4149;
-            let v4206: bool = (v4205 == 0x0u64);
-            let v4207: bool = !v4206;
-            let v4208: bool = !v4207;
-            let v4209: bool = v4204;
-            let v4210: i64 = if v4204 { (-1i64) } else { v4203 };
-            let v4211: bool = (v4149 == 0x0u64);
-            let v4212: i64 = if v4211 { (-1i64) } else { v4210 };
-            let v4213: bool = v4212 == (-1i64);
-            let v4221: bool = (-1i64) == v4212;
-            let v4222: bool = v3796 & v4221;
-            let v4232: bool = v3797 & v4221;
-            let v4243: bool = v3798 & v4221;
-            let v4254: bool = 0i64 == v4212;
-            let v4255: bool = v3799 & v4254;
-            let v4266: bool = v3800 & v4254;
-            let v4277: bool = v3801 & v4254;
-            let v4288: bool = 1i64 == v4212;
-            let v4289: bool = v3802 & v4288;
-            let v4300: bool = v3803 & v4288;
-            let v4311: bool = v3804 & v4288;
-            let v4322: bool = v3805 & v4221;
-            let v4333: bool = v3806 & v4221;
-            let v4344: bool = v3807 & v4221;
-            let v4355: bool = v3808 & v4254;
-            let v4366: bool = v3809 & v4254;
-            let v4377: bool = v3810 & v4254;
-            let v4388: bool = v3811 & v4288;
-            let v4399: bool = v3812 & v4288;
-            let v4410: bool = v3813 & v4288;
-            let v4413: bool = v4222 | v4232;
-            let v4414: bool = v4413 | v4243;
-            let v4415: bool = v4414 | v4255;
-            let v4416: bool = v4415 | v4266;
-            let v4417: bool = v4416 | v4277;
-            let v4418: bool = v4417 | v4289;
-            let v4419: bool = v4418 | v4300;
-            let v4420: bool = v4419 | v4311;
-            let v4421: bool = v4420 | v4322;
-            let v4422: bool = v4421 | v4333;
-            let v4423: bool = v4422 | v4344;
-            let v4424: bool = v4423 | v4355;
-            let v4425: bool = v4424 | v4366;
-            let v4426: bool = v4425 | v4377;
-            let v4427: bool = v4426 | v4388;
-            let v4428: bool = v4427 | v4399;
-            let v4429: bool = v4428 | v4410;
-            let v4430: bool = !v4213;
-            let v4431: u64 = if v4399 { 0u64 } else { 1u64 };
-            let v4432: u64 = if v4431 == 0 { 1u64 } else { if v4431 == 1 { 2u64 } else { u64::MAX } };
-            let v4433: u64 = if v4388 { 0u64 } else { v4432 };
-            let v4435: u64 = if v4377 { 2u64 } else { v4433 };
-            let v4437: u64 = if v4366 { 1u64 } else { v4435 };
-            let v4439: u64 = if v4355 { 0u64 } else { v4437 };
-            let v4441: u64 = if v4344 { 2u64 } else { v4439 };
-            let v4443: u64 = if v4333 { 1u64 } else { v4441 };
-            let v4445: u64 = if v4322 { 0u64 } else { v4443 };
-            let v4448: u64 = if v4311 { 2u64 } else { v4445 };
-            let v4451: u64 = if v4300 { 1u64 } else { v4448 };
-            let v4454: u64 = if v4289 { 0u64 } else { v4451 };
-            let v4457: u64 = if v4277 { 2u64 } else { v4454 };
-            let v4460: u64 = if v4266 { 1u64 } else { v4457 };
-            let v4463: u64 = if v4255 { 0u64 } else { v4460 };
-            let v4466: u64 = if v4243 { 2u64 } else { v4463 };
-            let v4469: u64 = if v4232 { 1u64 } else { v4466 };
-            let v4472: u64 = if v4222 { 0u64 } else { v4469 };
-            let v4473: u64 = if v4213 { 0u64 } else { v4472 };
-            let v4474: bool = v4473 == 0;
-            let v4475: bool = v4473 == 2;
-            let v4476: bool = v4474 | v4475;
-            let v4477: u64 = ((v4474 as u64) << 10) | ((v4475 as u64) << 11);
-            let v4478: u64 = v2821 | v4477;
-            let v4479: u64 = v2822 | 0u64;
-            let v4480: u64 = v2823 | 0u64;
-            let k: u32 = ((v3816) as u32);
-            if !((!v4155 || (v4154)) && (!v4169 || (v4159)) && (!v4186 || (v4164)) && (!v4178 || (v4177)) && (!v4192 || (v4191)) && (!v4202 || (v4196)) && (!v4209 || (v4208)) && (!v4430 || (v4429))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v4430 || (v4432 != u64::MAX)) && (v4476)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v4478 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v4479 << 0);
-            t[2] = (t[2] & !0xffff) | (v4480 << 0);
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v2999: u64 = (v2226 & 0xe00e00000000000u64);
+            let v3000: u64 = (v2227 & 0xe00000000000e0u64);
+            let v3001: u64 = (v2228 & 0xe00eu64);
+            let v3002: bool = (v2999 >> 45) & 1 != 0;
+            let v3003: bool = (v2999 >> 46) & 1 != 0;
+            let v3004: bool = (v2999 >> 47) & 1 != 0;
+            let v3005: bool = (v2999 >> 57) & 1 != 0;
+            let v3006: bool = (v2999 >> 58) & 1 != 0;
+            let v3007: bool = (v2999 >> 59) & 1 != 0;
+            let v3008: bool = (v3000 >> 5) & 1 != 0;
+            let v3009: bool = (v3000 >> 6) & 1 != 0;
+            let v3010: bool = (v3000 >> 7) & 1 != 0;
+            let v3011: bool = (v3000 >> 53) & 1 != 0;
+            let v3012: bool = (v3000 >> 54) & 1 != 0;
+            let v3013: bool = (v3000 >> 55) & 1 != 0;
+            let v3014: bool = (v3001 >> 1) & 1 != 0;
+            let v3015: bool = (v3001 >> 2) & 1 != 0;
+            let v3016: bool = (v3001 >> 3) & 1 != 0;
+            let v3017: bool = (v3001 >> 13) & 1 != 0;
+            let v3018: bool = (v3001 >> 14) & 1 != 0;
+            let v3019: bool = (v3001 >> 15) & 1 != 0;
+            let v3020: i64 = ((v2999 & 0xe00e00000000000u64).count_ones() as i64) + ((v3000 & 0xe0u64).count_ones() as i64);
+            let v3021: i64 = ((v3000 & 0xe0000000000000u64).count_ones() as i64) + ((v3001 & 0xe00eu64).count_ones() as i64);
+            let v3022: i64 = v3020 * v3021;
+            let v3250: bool = ((v2999 & 0xe00000000000u64) != 0) || ((v3000 & 0xe0000000000000u64) != 0);
+            let v3251: bool = ((v2999 & 0xe00000000000000u64) != 0) || ((v3001 & 0xeu64) != 0);
+            let v3252: bool = ((v3000 & 0xe0u64) != 0) || ((v3001 & 0xe000u64) != 0);
+            let v3253: u64 = ((v3250 as u64) << 0) | ((v3251 as u64) << 1) | ((v3252 as u64) << 2);
+            let v3255: bool = (v3253 == 0x7u64);
+            let v3256: u64 = 0x7u64 & !v3253;
+            let v3257: bool = (v3256 == 0x0u64);
+            let v3258: bool = !v3257;
+            let v3259: bool = !v3258;
+            let v3260: bool = v3255;
+            let v3261: u64 = 0x6u64 & !v3253;
+            let v3262: bool = (v3261 == 0x0u64);
+            let v3263: bool = !v3262;
+            let v3264: bool = !v3263;
+            let v3265: bool = v3255 && v3257;
+            let v3266: u64 = 0x4u64 & !v3253;
+            let v3267: bool = (v3266 == 0x0u64);
+            let v3268: bool = !v3267;
+            let v3269: bool = !v3268;
+            let v3270: bool = v3255 && v3257 && v3262;
+            let v3271: bool = (!(v3264)) | (v3262 && !(v3269));
+            let v3273: bool = (v3253 == 0x6u64);
+            let v3275: bool = v3273;
+            let v3276: bool = (v3253 == 0x5u64);
+            let v3277: u64 = 0x5u64 & !v3253;
+            let v3278: bool = (v3277 == 0x0u64);
+            let v3279: bool = !v3278;
+            let v3280: bool = !v3279;
+            let v3281: bool = v3276;
+            let v3283: bool = v3276 && v3278;
+            let v3284: bool = v3270 | v3283;
+            let v3287: bool = (v3253 == 0x4u64);
+            let v3289: bool = v3287;
+            let v3290: bool = v3284 | v3289;
+            let v3291: bool = (v3253 == 0x3u64);
+            let v3292: u64 = 0x3u64 & !v3253;
+            let v3293: bool = (v3292 == 0x0u64);
+            let v3294: bool = !v3293;
+            let v3295: bool = !v3294;
+            let v3296: bool = v3291;
+            let v3297: u64 = 0x2u64 & !v3253;
+            let v3298: bool = (v3297 == 0x0u64);
+            let v3299: bool = !v3298;
+            let v3300: bool = !v3299;
+            let v3301: bool = v3291 && v3293;
+            let v3303: i64 = if v3291 { 0i64 } else { 1i64 };
+            let v3304: bool = (v3253 == 0x2u64);
+            let v3306: bool = v3304;
+            let v3307: bool = v3301 | v3306;
+            let v3308: i64 = if v3304 { 0i64 } else { v3303 };
+            let v3309: bool = (v3253 == 0x1u64);
+            let v3310: u64 = 0x1u64 & !v3253;
+            let v3311: bool = (v3310 == 0x0u64);
+            let v3312: bool = !v3311;
+            let v3313: bool = !v3312;
+            let v3314: bool = v3309;
+            let v3315: i64 = if v3309 { (-1i64) } else { v3308 };
+            let v3316: bool = (v3253 == 0x0u64);
+            let v3317: i64 = if v3316 { (-1i64) } else { v3315 };
+            let v3319: bool = v3317 == (-1i64);
+            let v3320: bool = (-1i64) == v3317;
+            let v3321: bool = v3004 & v3320;
+            let v3325: bool = v3013 & v3320;
+            let v3330: bool = v3002 & v3320;
+            let v3335: bool = v3011 & v3320;
+            let v3340: bool = v3003 & v3320;
+            let v3345: bool = v3012 & v3320;
+            let v3350: bool = 0i64 == v3317;
+            let v3351: bool = v3007 & v3350;
+            let v3356: bool = v3016 & v3350;
+            let v3361: bool = v3005 & v3350;
+            let v3366: bool = v3014 & v3350;
+            let v3371: bool = v3006 & v3350;
+            let v3376: bool = v3015 & v3350;
+            let v3381: bool = 1i64 == v3317;
+            let v3382: bool = v3010 & v3381;
+            let v3387: bool = v3019 & v3381;
+            let v3392: bool = v3008 & v3381;
+            let v3397: bool = v3017 & v3381;
+            let v3402: bool = v3009 & v3381;
+            let v3407: bool = v3018 & v3381;
+            let v3410: bool = v3321 | v3325;
+            let v3411: bool = v3410 | v3330;
+            let v3412: bool = v3411 | v3335;
+            let v3413: bool = v3412 | v3340;
+            let v3414: bool = v3413 | v3345;
+            let v3415: bool = v3414 | v3351;
+            let v3416: bool = v3415 | v3356;
+            let v3417: bool = v3416 | v3361;
+            let v3418: bool = v3417 | v3366;
+            let v3419: bool = v3418 | v3371;
+            let v3420: bool = v3419 | v3376;
+            let v3421: bool = v3420 | v3382;
+            let v3422: bool = v3421 | v3387;
+            let v3423: bool = v3422 | v3392;
+            let v3424: bool = v3423 | v3397;
+            let v3425: bool = v3424 | v3402;
+            let v3426: bool = v3425 | v3407;
+            let v3427: bool = !v3319;
+            let v3430: u64 = if v3397 { 0u64 } else { 1u64 };
+            let v3432: u64 = if v3392 { 0u64 } else { v3430 };
+            let v3434: u64 = if v3432 <= 1 { (v3432) } else { u64::MAX };
+            let v3435: u64 = if v3387 { 2u64 } else { v3434 };
+            let v3437: u64 = if v3382 { 2u64 } else { v3435 };
+            let v3440: u64 = if v3376 { 1u64 } else { v3437 };
+            let v3443: u64 = if v3371 { 1u64 } else { v3440 };
+            let v3446: u64 = if v3366 { 0u64 } else { v3443 };
+            let v3449: u64 = if v3361 { 0u64 } else { v3446 };
+            let v3452: u64 = if v3356 { 2u64 } else { v3449 };
+            let v3455: u64 = if v3351 { 2u64 } else { v3452 };
+            let v3458: u64 = if v3345 { 1u64 } else { v3455 };
+            let v3461: u64 = if v3340 { 1u64 } else { v3458 };
+            let v3464: u64 = if v3335 { 0u64 } else { v3461 };
+            let v3467: u64 = if v3330 { 0u64 } else { v3464 };
+            let v3470: u64 = if v3325 { 2u64 } else { v3467 };
+            let v3473: u64 = if v3321 { 2u64 } else { v3470 };
+            let v3474: u64 = if v3319 { 0u64 } else { v3473 };
+            let v3476: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v3477: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v3478: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v3479: bool = v3474 == 0;
+            let v3480: bool = v3474 == 1;
+            let v3481: bool = v3479 | v3480;
+            let v3482: bool = v3474 == 2;
+            let v3483: bool = v3481 | v3482;
+            let v3484: u64 = ((v3479 as u64) << 10) | ((v3480 as u64) << 11) | ((v3482 as u64) << 12);
+            let v3485: u64 = v3476 | v3484;
+            let v3486: u64 = v3477 | 0u64;
+            let v3487: u64 = v3478 | 0u64;
+            let v6372: u64 = (v3485 & 0x7ffu64) | ((v3485 & 0xfffffffffffff000u64) >> 1) | ((v3486 & 0x1u64) << 63);
+            let v6373: u64 = ((v3486 & 0xfffffffffffffffeu64) >> 1) | ((v3487 & 0x1u64) << 63);
+            let v6374: u64 = ((v3487 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v3022) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v3260 || (v3259)) && (!v3265 || (v3264)) && (!v3290 || (v3269)) && (!v3275 || (!v3271)) && (!v3281 || (v3280)) && (!v3296 || (v3295)) && (!v3307 || (v3300)) && (!v3314 || (v3313)) && (!v3427 || (v3426))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v3427 || (v3434 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v3483) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v3485 >> 11) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6372 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6373 << 0);
+            t[2] = (t[2] & !0xffff) | (v6374 << 0);
             (k << 2) | BUILT
         },
         15 => 'b: {
-            let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2823: u64 = (s[2] >> 0) & 0xffff;
-            let v4481: u64 = (v2822 & 0xe00e00e00e0000u64);
-            let v4482: u64 = (v2823 & 0xe00eu64);
-            let v4483: bool = (v4481 >> 17) & 1 != 0;
-            let v4484: bool = (v4481 >> 18) & 1 != 0;
-            let v4485: bool = (v4481 >> 19) & 1 != 0;
-            let v4486: bool = (v4481 >> 29) & 1 != 0;
-            let v4487: bool = (v4481 >> 30) & 1 != 0;
-            let v4488: bool = (v4481 >> 31) & 1 != 0;
-            let v4489: bool = (v4481 >> 41) & 1 != 0;
-            let v4490: bool = (v4481 >> 42) & 1 != 0;
-            let v4491: bool = (v4481 >> 43) & 1 != 0;
-            let v4492: bool = (v4481 >> 53) & 1 != 0;
-            let v4493: bool = (v4481 >> 54) & 1 != 0;
-            let v4494: bool = (v4481 >> 55) & 1 != 0;
-            let v4495: bool = (v4482 >> 1) & 1 != 0;
-            let v4496: bool = (v4482 >> 2) & 1 != 0;
-            let v4497: bool = (v4482 >> 3) & 1 != 0;
-            let v4498: bool = (v4482 >> 13) & 1 != 0;
-            let v4499: bool = (v4482 >> 14) & 1 != 0;
-            let v4500: bool = (v4482 >> 15) & 1 != 0;
-            let v4501: i64 = ((v4481 & 0xe00e00e0000u64).count_ones() as i64);
-            let v4502: i64 = ((v4481 & 0xe0000000000000u64).count_ones() as i64) + ((v4482 & 0xe00eu64).count_ones() as i64);
-            let v4503: i64 = v4501.wrapping_mul(v4502);
-            let v4833: bool = ((v4481 & 0xe00000000e0000u64) != 0);
-            let v4834: bool = ((v4481 & 0xe0000000u64) != 0) || ((v4482 & 0xeu64) != 0);
-            let v4835: bool = ((v4481 & 0xe0000000000u64) != 0) || ((v4482 & 0xe000u64) != 0);
-            let v4836: u64 = ((v4833 as u64) << 0) | ((v4834 as u64) << 1) | ((v4835 as u64) << 2);
-            let v4837: bool = (v4836 == 0x7u64);
-            let v4838: u64 = 0x7u64 & !v4836;
-            let v4839: bool = (v4838 == 0x0u64);
-            let v4840: bool = !v4839;
-            let v4841: bool = !v4840;
-            let v4842: bool = v4837;
-            let v4843: u64 = 0x6u64 & !v4836;
-            let v4844: bool = (v4843 == 0x0u64);
-            let v4845: bool = !v4844;
-            let v4846: bool = !v4845;
-            let v4847: bool = v4837 && v4839;
-            let v4848: u64 = 0x4u64 & !v4836;
-            let v4849: bool = (v4848 == 0x0u64);
-            let v4850: bool = !v4849;
-            let v4851: bool = !v4850;
-            let v4852: bool = v4837 && v4839 && v4844;
-            let v4853: bool = (v4836 == 0x6u64);
-            let v4855: bool = v4853;
-            let v4856: bool = v4847 | v4855;
-            let v4858: bool = v4853 && v4844;
-            let v4859: bool = v4852 | v4858;
-            let v4860: bool = (v4836 == 0x5u64);
-            let v4861: u64 = 0x5u64 & !v4836;
-            let v4862: bool = (v4861 == 0x0u64);
-            let v4863: bool = !v4862;
-            let v4864: bool = !v4863;
-            let v4865: bool = v4860;
-            let v4867: bool = v4860 && v4862;
-            let v4868: bool = v4859 | v4867;
-            let v4870: bool = (v4836 == 0x4u64);
-            let v4872: bool = v4870;
-            let v4873: bool = v4868 | v4872;
-            let v4874: bool = (v4836 == 0x3u64);
-            let v4875: u64 = 0x3u64 & !v4836;
-            let v4876: bool = (v4875 == 0x0u64);
-            let v4877: bool = !v4876;
-            let v4878: bool = !v4877;
-            let v4879: bool = v4874;
-            let v4880: u64 = 0x2u64 & !v4836;
-            let v4881: bool = (v4880 == 0x0u64);
-            let v4882: bool = !v4881;
-            let v4883: bool = !v4882;
-            let v4884: bool = v4874 && v4876;
-            let v4885: i64 = if v4874 { 0i64 } else { 1i64 };
-            let v4886: bool = (v4836 == 0x2u64);
-            let v4888: bool = v4886;
-            let v4889: bool = v4884 | v4888;
-            let v4890: i64 = if v4886 { 0i64 } else { v4885 };
-            let v4891: bool = (v4836 == 0x1u64);
-            let v4892: u64 = 0x1u64 & !v4836;
-            let v4893: bool = (v4892 == 0x0u64);
-            let v4894: bool = !v4893;
-            let v4895: bool = !v4894;
-            let v4896: bool = v4891;
-            let v4897: i64 = if v4891 { (-1i64) } else { v4890 };
-            let v4898: bool = (v4836 == 0x0u64);
-            let v4899: i64 = if v4898 { (-1i64) } else { v4897 };
-            let v4900: bool = v4899 == (-1i64);
-            let v4908: bool = (-1i64) == v4899;
-            let v4909: bool = v4483 & v4908;
-            let v4919: bool = v4484 & v4908;
-            let v4930: bool = v4485 & v4908;
-            let v4941: bool = 0i64 == v4899;
-            let v4942: bool = v4486 & v4941;
-            let v4953: bool = v4487 & v4941;
-            let v4964: bool = v4488 & v4941;
-            let v4975: bool = 1i64 == v4899;
-            let v4976: bool = v4489 & v4975;
-            let v4987: bool = v4490 & v4975;
-            let v4998: bool = v4491 & v4975;
-            let v5009: bool = v4492 & v4908;
-            let v5020: bool = v4493 & v4908;
-            let v5031: bool = v4494 & v4908;
-            let v5042: bool = v4495 & v4941;
-            let v5053: bool = v4496 & v4941;
-            let v5064: bool = v4497 & v4941;
-            let v5075: bool = v4498 & v4975;
-            let v5086: bool = v4499 & v4975;
-            let v5097: bool = v4500 & v4975;
-            let v5100: bool = v4909 | v4919;
-            let v5101: bool = v5100 | v4930;
-            let v5102: bool = v5101 | v4942;
-            let v5103: bool = v5102 | v4953;
-            let v5104: bool = v5103 | v4964;
-            let v5105: bool = v5104 | v4976;
-            let v5106: bool = v5105 | v4987;
-            let v5107: bool = v5106 | v4998;
-            let v5108: bool = v5107 | v5009;
-            let v5109: bool = v5108 | v5020;
-            let v5110: bool = v5109 | v5031;
-            let v5111: bool = v5110 | v5042;
-            let v5112: bool = v5111 | v5053;
-            let v5113: bool = v5112 | v5064;
-            let v5114: bool = v5113 | v5075;
-            let v5115: bool = v5114 | v5086;
-            let v5116: bool = v5115 | v5097;
-            let v5117: bool = !v4900;
-            let v5118: u64 = if v5086 { 0u64 } else { 1u64 };
-            let v5119: u64 = if v5118 == 0 { 1u64 } else { if v5118 == 1 { 2u64 } else { u64::MAX } };
-            let v5120: u64 = if v5075 { 0u64 } else { v5119 };
-            let v5122: u64 = if v5064 { 2u64 } else { v5120 };
-            let v5124: u64 = if v5053 { 1u64 } else { v5122 };
-            let v5126: u64 = if v5042 { 0u64 } else { v5124 };
-            let v5128: u64 = if v5031 { 2u64 } else { v5126 };
-            let v5130: u64 = if v5020 { 1u64 } else { v5128 };
-            let v5132: u64 = if v5009 { 0u64 } else { v5130 };
-            let v5135: u64 = if v4998 { 2u64 } else { v5132 };
-            let v5138: u64 = if v4987 { 1u64 } else { v5135 };
-            let v5141: u64 = if v4976 { 0u64 } else { v5138 };
-            let v5144: u64 = if v4964 { 2u64 } else { v5141 };
-            let v5147: u64 = if v4953 { 1u64 } else { v5144 };
-            let v5150: u64 = if v4942 { 0u64 } else { v5147 };
-            let v5153: u64 = if v4930 { 2u64 } else { v5150 };
-            let v5156: u64 = if v4919 { 1u64 } else { v5153 };
-            let v5159: u64 = if v4909 { 0u64 } else { v5156 };
-            let v5160: u64 = if v4900 { 0u64 } else { v5159 };
-            let v5161: bool = v5160 == 0;
-            let v5162: bool = v5160 == 2;
-            let v5163: bool = v5161 | v5162;
-            let v5164: u64 = ((v5161 as u64) << 10) | ((v5162 as u64) << 11);
-            let v5165: u64 = v2821 | v5164;
-            let v5166: u64 = v2822 | 0u64;
-            let v5167: u64 = v2823 | 0u64;
-            let k: u32 = ((v4503) as u32);
-            if !((!v4842 || (v4841)) && (!v4856 || (v4846)) && (!v4873 || (v4851)) && (!v4865 || (v4864)) && (!v4879 || (v4878)) && (!v4889 || (v4883)) && (!v4896 || (v4895)) && (!v5117 || (v5116))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v5117 || (v5119 != u64::MAX)) && (v5163)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5165 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5166 << 0);
-            t[2] = (t[2] & !0xffff) | (v5167 << 0);
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v3488: u64 = (v2227 & 0xe00e00e00e0000u64);
+            let v3489: u64 = (v2228 & 0xe00eu64);
+            let v3490: bool = (v3488 >> 17) & 1 != 0;
+            let v3491: bool = (v3488 >> 18) & 1 != 0;
+            let v3492: bool = (v3488 >> 19) & 1 != 0;
+            let v3493: bool = (v3488 >> 29) & 1 != 0;
+            let v3494: bool = (v3488 >> 30) & 1 != 0;
+            let v3495: bool = (v3488 >> 31) & 1 != 0;
+            let v3496: bool = (v3488 >> 41) & 1 != 0;
+            let v3497: bool = (v3488 >> 42) & 1 != 0;
+            let v3498: bool = (v3488 >> 43) & 1 != 0;
+            let v3499: bool = (v3488 >> 53) & 1 != 0;
+            let v3500: bool = (v3488 >> 54) & 1 != 0;
+            let v3501: bool = (v3488 >> 55) & 1 != 0;
+            let v3502: bool = (v3489 >> 1) & 1 != 0;
+            let v3503: bool = (v3489 >> 2) & 1 != 0;
+            let v3504: bool = (v3489 >> 3) & 1 != 0;
+            let v3505: bool = (v3489 >> 13) & 1 != 0;
+            let v3506: bool = (v3489 >> 14) & 1 != 0;
+            let v3507: bool = (v3489 >> 15) & 1 != 0;
+            let v3508: i64 = ((v3488 & 0xe00e00e0000u64).count_ones() as i64);
+            let v3509: i64 = ((v3488 & 0xe0000000000000u64).count_ones() as i64) + ((v3489 & 0xe00eu64).count_ones() as i64);
+            let v3510: i64 = v3508 * v3509;
+            let v3738: bool = ((v3488 & 0xe00000000e0000u64) != 0);
+            let v3739: bool = ((v3488 & 0xe0000000u64) != 0) || ((v3489 & 0xeu64) != 0);
+            let v3740: bool = ((v3488 & 0xe0000000000u64) != 0) || ((v3489 & 0xe000u64) != 0);
+            let v3741: u64 = ((v3738 as u64) << 0) | ((v3739 as u64) << 1) | ((v3740 as u64) << 2);
+            let v3743: bool = (v3741 == 0x7u64);
+            let v3744: u64 = 0x7u64 & !v3741;
+            let v3745: bool = (v3744 == 0x0u64);
+            let v3746: bool = !v3745;
+            let v3747: bool = !v3746;
+            let v3748: bool = v3743;
+            let v3749: u64 = 0x6u64 & !v3741;
+            let v3750: bool = (v3749 == 0x0u64);
+            let v3751: bool = !v3750;
+            let v3752: bool = !v3751;
+            let v3753: bool = v3743 && v3745;
+            let v3754: u64 = 0x4u64 & !v3741;
+            let v3755: bool = (v3754 == 0x0u64);
+            let v3756: bool = !v3755;
+            let v3757: bool = !v3756;
+            let v3758: bool = v3743 && v3745 && v3750;
+            let v3759: bool = (!(v3752)) | (v3750 && !(v3757));
+            let v3761: bool = (v3741 == 0x6u64);
+            let v3763: bool = v3761;
+            let v3764: bool = (v3741 == 0x5u64);
+            let v3765: u64 = 0x5u64 & !v3741;
+            let v3766: bool = (v3765 == 0x0u64);
+            let v3767: bool = !v3766;
+            let v3768: bool = !v3767;
+            let v3769: bool = v3764;
+            let v3771: bool = v3764 && v3766;
+            let v3772: bool = v3758 | v3771;
+            let v3775: bool = (v3741 == 0x4u64);
+            let v3777: bool = v3775;
+            let v3778: bool = v3772 | v3777;
+            let v3779: bool = (v3741 == 0x3u64);
+            let v3780: u64 = 0x3u64 & !v3741;
+            let v3781: bool = (v3780 == 0x0u64);
+            let v3782: bool = !v3781;
+            let v3783: bool = !v3782;
+            let v3784: bool = v3779;
+            let v3785: u64 = 0x2u64 & !v3741;
+            let v3786: bool = (v3785 == 0x0u64);
+            let v3787: bool = !v3786;
+            let v3788: bool = !v3787;
+            let v3789: bool = v3779 && v3781;
+            let v3791: i64 = if v3779 { 0i64 } else { 1i64 };
+            let v3792: bool = (v3741 == 0x2u64);
+            let v3794: bool = v3792;
+            let v3795: bool = v3789 | v3794;
+            let v3796: i64 = if v3792 { 0i64 } else { v3791 };
+            let v3797: bool = (v3741 == 0x1u64);
+            let v3798: u64 = 0x1u64 & !v3741;
+            let v3799: bool = (v3798 == 0x0u64);
+            let v3800: bool = !v3799;
+            let v3801: bool = !v3800;
+            let v3802: bool = v3797;
+            let v3803: i64 = if v3797 { (-1i64) } else { v3796 };
+            let v3804: bool = (v3741 == 0x0u64);
+            let v3805: i64 = if v3804 { (-1i64) } else { v3803 };
+            let v3807: bool = v3805 == (-1i64);
+            let v3808: bool = (-1i64) == v3805;
+            let v3809: bool = v3492 & v3808;
+            let v3813: bool = v3501 & v3808;
+            let v3818: bool = v3490 & v3808;
+            let v3823: bool = v3499 & v3808;
+            let v3828: bool = v3491 & v3808;
+            let v3833: bool = v3500 & v3808;
+            let v3838: bool = 0i64 == v3805;
+            let v3839: bool = v3495 & v3838;
+            let v3844: bool = v3504 & v3838;
+            let v3849: bool = v3493 & v3838;
+            let v3854: bool = v3502 & v3838;
+            let v3859: bool = v3494 & v3838;
+            let v3864: bool = v3503 & v3838;
+            let v3869: bool = 1i64 == v3805;
+            let v3870: bool = v3498 & v3869;
+            let v3875: bool = v3507 & v3869;
+            let v3880: bool = v3496 & v3869;
+            let v3885: bool = v3505 & v3869;
+            let v3890: bool = v3497 & v3869;
+            let v3895: bool = v3506 & v3869;
+            let v3898: bool = v3809 | v3813;
+            let v3899: bool = v3898 | v3818;
+            let v3900: bool = v3899 | v3823;
+            let v3901: bool = v3900 | v3828;
+            let v3902: bool = v3901 | v3833;
+            let v3903: bool = v3902 | v3839;
+            let v3904: bool = v3903 | v3844;
+            let v3905: bool = v3904 | v3849;
+            let v3906: bool = v3905 | v3854;
+            let v3907: bool = v3906 | v3859;
+            let v3908: bool = v3907 | v3864;
+            let v3909: bool = v3908 | v3870;
+            let v3910: bool = v3909 | v3875;
+            let v3911: bool = v3910 | v3880;
+            let v3912: bool = v3911 | v3885;
+            let v3913: bool = v3912 | v3890;
+            let v3914: bool = v3913 | v3895;
+            let v3915: bool = !v3807;
+            let v3918: u64 = if v3885 { 0u64 } else { 1u64 };
+            let v3920: u64 = if v3880 { 0u64 } else { v3918 };
+            let v3922: u64 = if v3920 <= 1 { (v3920) } else { u64::MAX };
+            let v3923: u64 = if v3875 { 2u64 } else { v3922 };
+            let v3925: u64 = if v3870 { 2u64 } else { v3923 };
+            let v3928: u64 = if v3864 { 1u64 } else { v3925 };
+            let v3931: u64 = if v3859 { 1u64 } else { v3928 };
+            let v3934: u64 = if v3854 { 0u64 } else { v3931 };
+            let v3937: u64 = if v3849 { 0u64 } else { v3934 };
+            let v3940: u64 = if v3844 { 2u64 } else { v3937 };
+            let v3943: u64 = if v3839 { 2u64 } else { v3940 };
+            let v3946: u64 = if v3833 { 1u64 } else { v3943 };
+            let v3949: u64 = if v3828 { 1u64 } else { v3946 };
+            let v3952: u64 = if v3823 { 0u64 } else { v3949 };
+            let v3955: u64 = if v3818 { 0u64 } else { v3952 };
+            let v3958: u64 = if v3813 { 2u64 } else { v3955 };
+            let v3961: u64 = if v3809 { 2u64 } else { v3958 };
+            let v3962: u64 = if v3807 { 0u64 } else { v3961 };
+            let v3964: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v3965: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v3966: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v3967: bool = v3962 == 0;
+            let v3968: bool = v3962 == 1;
+            let v3969: bool = v3967 | v3968;
+            let v3970: bool = v3962 == 2;
+            let v3971: bool = v3969 | v3970;
+            let v3972: u64 = ((v3967 as u64) << 10) | ((v3968 as u64) << 11) | ((v3970 as u64) << 12);
+            let v3973: u64 = v3964 | v3972;
+            let v3974: u64 = v3965 | 0u64;
+            let v3975: u64 = v3966 | 0u64;
+            let v6375: u64 = (v3973 & 0x7ffu64) | ((v3973 & 0xfffffffffffff000u64) >> 1) | ((v3974 & 0x1u64) << 63);
+            let v6376: u64 = ((v3974 & 0xfffffffffffffffeu64) >> 1) | ((v3975 & 0x1u64) << 63);
+            let v6377: u64 = ((v3975 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v3510) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v3748 || (v3747)) && (!v3753 || (v3752)) && (!v3778 || (v3757)) && (!v3763 || (!v3759)) && (!v3769 || (v3768)) && (!v3784 || (v3783)) && (!v3795 || (v3788)) && (!v3802 || (v3801)) && (!v3915 || (v3914))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v3915 || (v3922 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v3971) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v3973 >> 11) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6375 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6376 << 0);
+            t[2] = (t[2] & !0xffff) | (v6377 << 0);
             (k << 2) | BUILT
         },
         16 => 'b: {
-            let v5264: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5265: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5266: u64 = (s[2] >> 0) & 0xffff;
-            let v5267: bool = (v5264 >> 13) & 1 != 0;
-            let v5268: i64 = if v5267 { 1i64 } else { 0i64 };
-            let v5269: bool = (v5264 >> 21) & 1 != 0;
-            let v5270: i64 = if v5269 { 1i64 } else { 0i64 };
-            let v5271: i64 = v5268.wrapping_mul(v5270);
-            let v5272: bool = (v5264 >> 29) & 1 != 0;
-            let v5273: i64 = if v5272 { 1i64 } else { 0i64 };
-            let v5274: i64 = v5268.wrapping_mul(v5273);
-            let v5275: i64 = v5271.wrapping_add(v5274);
-            let v5276: i64 = v5270.wrapping_mul(v5273);
-            let v5277: i64 = v5275.wrapping_add(v5276);
-            let v5278: bool = (v5264 >> 17) & 1 != 0;
-            let v5279: i64 = if v5278 { 1i64 } else { 0i64 };
-            let v5280: bool = (v5264 >> 25) & 1 != 0;
-            let v5281: i64 = if v5280 { 1i64 } else { 0i64 };
-            let v5282: i64 = v5279.wrapping_mul(v5281);
-            let v5283: i64 = v5277.wrapping_add(v5282);
-            let v5284: bool = (v5264 >> 33) & 1 != 0;
-            let v5285: i64 = if v5284 { 1i64 } else { 0i64 };
-            let v5286: i64 = v5279.wrapping_mul(v5285);
-            let v5287: i64 = v5283.wrapping_add(v5286);
-            let v5288: i64 = v5281.wrapping_mul(v5285);
-            let v5289: i64 = v5287.wrapping_add(v5288);
-            let v5290: bool = (v5264 >> 15) & 1 != 0;
-            let v5291: i64 = if v5290 { 1i64 } else { 0i64 };
-            let v5292: bool = (v5264 >> 23) & 1 != 0;
-            let v5293: i64 = if v5292 { 1i64 } else { 0i64 };
-            let v5294: i64 = v5291.wrapping_mul(v5293);
-            let v5295: bool = (v5264 >> 31) & 1 != 0;
-            let v5296: i64 = if v5295 { 1i64 } else { 0i64 };
-            let v5297: i64 = v5291.wrapping_mul(v5296);
-            let v5298: i64 = v5294.wrapping_add(v5297);
-            let v5299: i64 = v5293.wrapping_mul(v5296);
-            let v5300: i64 = v5298.wrapping_add(v5299);
-            let v5301: bool = (v5264 >> 19) & 1 != 0;
-            let v5302: i64 = if v5301 { 1i64 } else { 0i64 };
-            let v5303: bool = (v5264 >> 27) & 1 != 0;
-            let v5304: i64 = if v5303 { 1i64 } else { 0i64 };
-            let v5305: i64 = v5302.wrapping_mul(v5304);
-            let v5306: i64 = v5300.wrapping_add(v5305);
-            let v5307: bool = (v5264 >> 35) & 1 != 0;
-            let v5308: i64 = if v5307 { 1i64 } else { 0i64 };
-            let v5309: i64 = v5302.wrapping_mul(v5308);
-            let v5310: i64 = v5306.wrapping_add(v5309);
-            let v5311: i64 = v5304.wrapping_mul(v5308);
-            let v5312: i64 = v5310.wrapping_add(v5311);
-            let v5313: i64 = v5289.wrapping_mul(v5312);
-            let v5315: u64 = v5264 | 0x2u64;
-            let v5316: u64 = v5265 | 0x0u64;
-            let v5317: u64 = v5266 | 0x0u64;
-            let k: u32 = ((v5313) as u32);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5315 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5316 << 0);
-            t[2] = (t[2] & !0xffff) | (v5317 << 0);
+            let v4072: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4073: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4074: u64 = (s[2] >> 0) & 0xffff;
+            let v4075: bool = (v4072 >> 13) & 1 != 0;
+            let v4076: i64 = if v4075 { 1i64 } else { 0i64 };
+            let v4077: bool = (v4072 >> 21) & 1 != 0;
+            let v4078: i64 = if v4077 { 1i64 } else { 0i64 };
+            let v4079: i64 = v4076 * v4078;
+            let v4080: bool = (v4072 >> 17) & 1 != 0;
+            let v4081: i64 = if v4080 { 1i64 } else { 0i64 };
+            let v4082: bool = (v4072 >> 25) & 1 != 0;
+            let v4083: i64 = if v4082 { 1i64 } else { 0i64 };
+            let v4084: i64 = v4081 * v4083;
+            let v4085: i64 = v4079 + v4084;
+            let v4086: bool = (v4072 >> 29) & 1 != 0;
+            let v4087: i64 = if v4086 { 1i64 } else { 0i64 };
+            let v4088: i64 = v4076 * v4087;
+            let v4089: i64 = v4085 + v4088;
+            let v4090: bool = (v4072 >> 33) & 1 != 0;
+            let v4091: i64 = if v4090 { 1i64 } else { 0i64 };
+            let v4092: i64 = v4081 * v4091;
+            let v4093: i64 = v4089 + v4092;
+            let v4094: i64 = v4078 * v4087;
+            let v4095: i64 = v4093 + v4094;
+            let v4096: i64 = v4083 * v4091;
+            let v4097: i64 = v4095 + v4096;
+            let v4098: bool = (v4072 >> 15) & 1 != 0;
+            let v4099: i64 = if v4098 { 1i64 } else { 0i64 };
+            let v4100: bool = (v4072 >> 23) & 1 != 0;
+            let v4101: i64 = if v4100 { 1i64 } else { 0i64 };
+            let v4102: i64 = v4099 * v4101;
+            let v4103: bool = (v4072 >> 19) & 1 != 0;
+            let v4104: i64 = if v4103 { 1i64 } else { 0i64 };
+            let v4105: bool = (v4072 >> 27) & 1 != 0;
+            let v4106: i64 = if v4105 { 1i64 } else { 0i64 };
+            let v4107: i64 = v4104 * v4106;
+            let v4108: i64 = v4102 + v4107;
+            let v4109: bool = (v4072 >> 31) & 1 != 0;
+            let v4110: i64 = if v4109 { 1i64 } else { 0i64 };
+            let v4111: i64 = v4099 * v4110;
+            let v4112: i64 = v4108 + v4111;
+            let v4113: bool = (v4072 >> 35) & 1 != 0;
+            let v4114: i64 = if v4113 { 1i64 } else { 0i64 };
+            let v4115: i64 = v4104 * v4114;
+            let v4116: i64 = v4112 + v4115;
+            let v4117: i64 = v4101 * v4110;
+            let v4118: i64 = v4116 + v4117;
+            let v4119: i64 = v4106 * v4114;
+            let v4120: i64 = v4118 + v4119;
+            let v4121: i64 = v4097 * v4120;
+            let v4123: u64 = v4072 | 0x2u64;
+            let v4124: u64 = v4073 | 0x0u64;
+            let v4125: u64 = v4074 | 0x0u64;
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v4121) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4123 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4124 << 0);
+            t[2] = (t[2] & !0xffff) | (v4125 << 0);
             (k << 2) | BUILT
         },
         17 => 'b: {
-            let v5318: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5319: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5320: u64 = (s[2] >> 0) & 0xffff;
-            let v5321: bool = (v5318 >> 12) & 1 != 0;
-            let v5322: i64 = if v5321 { 1i64 } else { 0i64 };
-            let v5323: bool = (v5318 >> 20) & 1 != 0;
-            let v5324: i64 = if v5323 { 1i64 } else { 0i64 };
-            let v5325: i64 = v5322.wrapping_mul(v5324);
-            let v5326: bool = (v5318 >> 28) & 1 != 0;
-            let v5327: i64 = if v5326 { 1i64 } else { 0i64 };
-            let v5328: i64 = v5322.wrapping_mul(v5327);
-            let v5329: i64 = v5325.wrapping_add(v5328);
-            let v5330: i64 = v5324.wrapping_mul(v5327);
-            let v5331: i64 = v5329.wrapping_add(v5330);
-            let v5332: bool = (v5318 >> 16) & 1 != 0;
-            let v5333: i64 = if v5332 { 1i64 } else { 0i64 };
-            let v5334: bool = (v5318 >> 24) & 1 != 0;
-            let v5335: i64 = if v5334 { 1i64 } else { 0i64 };
-            let v5336: i64 = v5333.wrapping_mul(v5335);
-            let v5337: i64 = v5331.wrapping_add(v5336);
-            let v5338: bool = (v5318 >> 32) & 1 != 0;
-            let v5339: i64 = if v5338 { 1i64 } else { 0i64 };
-            let v5340: i64 = v5333.wrapping_mul(v5339);
-            let v5341: i64 = v5337.wrapping_add(v5340);
-            let v5342: i64 = v5335.wrapping_mul(v5339);
-            let v5343: i64 = v5341.wrapping_add(v5342);
-            let v5344: bool = (v5318 >> 14) & 1 != 0;
-            let v5345: i64 = if v5344 { 1i64 } else { 0i64 };
-            let v5346: bool = (v5318 >> 22) & 1 != 0;
-            let v5347: i64 = if v5346 { 1i64 } else { 0i64 };
-            let v5348: i64 = v5345.wrapping_mul(v5347);
-            let v5349: bool = (v5318 >> 30) & 1 != 0;
-            let v5350: i64 = if v5349 { 1i64 } else { 0i64 };
-            let v5351: i64 = v5345.wrapping_mul(v5350);
-            let v5352: i64 = v5348.wrapping_add(v5351);
-            let v5353: i64 = v5347.wrapping_mul(v5350);
-            let v5354: i64 = v5352.wrapping_add(v5353);
-            let v5355: bool = (v5318 >> 18) & 1 != 0;
-            let v5356: i64 = if v5355 { 1i64 } else { 0i64 };
-            let v5357: bool = (v5318 >> 26) & 1 != 0;
-            let v5358: i64 = if v5357 { 1i64 } else { 0i64 };
-            let v5359: i64 = v5356.wrapping_mul(v5358);
-            let v5360: i64 = v5354.wrapping_add(v5359);
-            let v5361: bool = (v5318 >> 34) & 1 != 0;
-            let v5362: i64 = if v5361 { 1i64 } else { 0i64 };
-            let v5363: i64 = v5356.wrapping_mul(v5362);
-            let v5364: i64 = v5360.wrapping_add(v5363);
-            let v5365: i64 = v5358.wrapping_mul(v5362);
-            let v5366: i64 = v5364.wrapping_add(v5365);
-            let v5367: i64 = v5343.wrapping_add(v5366);
-            let v5369: u64 = v5318 | 0x1u64;
-            let v5370: u64 = v5319 | 0x0u64;
-            let v5371: u64 = v5320 | 0x0u64;
-            let k: u32 = ((v5367) as u32);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5369 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5370 << 0);
-            t[2] = (t[2] & !0xffff) | (v5371 << 0);
+            let v4126: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4127: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4128: u64 = (s[2] >> 0) & 0xffff;
+            let v4129: bool = (v4126 >> 12) & 1 != 0;
+            let v4130: i64 = if v4129 { 1i64 } else { 0i64 };
+            let v4131: bool = (v4126 >> 20) & 1 != 0;
+            let v4132: i64 = if v4131 { 1i64 } else { 0i64 };
+            let v4133: i64 = v4130 * v4132;
+            let v4134: bool = (v4126 >> 16) & 1 != 0;
+            let v4135: i64 = if v4134 { 1i64 } else { 0i64 };
+            let v4136: bool = (v4126 >> 24) & 1 != 0;
+            let v4137: i64 = if v4136 { 1i64 } else { 0i64 };
+            let v4138: i64 = v4135 * v4137;
+            let v4139: i64 = v4133 + v4138;
+            let v4140: bool = (v4126 >> 28) & 1 != 0;
+            let v4141: i64 = if v4140 { 1i64 } else { 0i64 };
+            let v4142: i64 = v4130 * v4141;
+            let v4143: i64 = v4139 + v4142;
+            let v4144: bool = (v4126 >> 32) & 1 != 0;
+            let v4145: i64 = if v4144 { 1i64 } else { 0i64 };
+            let v4146: i64 = v4135 * v4145;
+            let v4147: i64 = v4143 + v4146;
+            let v4148: i64 = v4132 * v4141;
+            let v4149: i64 = v4147 + v4148;
+            let v4150: i64 = v4137 * v4145;
+            let v4151: i64 = v4149 + v4150;
+            let v4152: bool = (v4126 >> 14) & 1 != 0;
+            let v4153: i64 = if v4152 { 1i64 } else { 0i64 };
+            let v4154: bool = (v4126 >> 22) & 1 != 0;
+            let v4155: i64 = if v4154 { 1i64 } else { 0i64 };
+            let v4156: i64 = v4153 * v4155;
+            let v4157: bool = (v4126 >> 18) & 1 != 0;
+            let v4158: i64 = if v4157 { 1i64 } else { 0i64 };
+            let v4159: bool = (v4126 >> 26) & 1 != 0;
+            let v4160: i64 = if v4159 { 1i64 } else { 0i64 };
+            let v4161: i64 = v4158 * v4160;
+            let v4162: i64 = v4156 + v4161;
+            let v4163: bool = (v4126 >> 30) & 1 != 0;
+            let v4164: i64 = if v4163 { 1i64 } else { 0i64 };
+            let v4165: i64 = v4153 * v4164;
+            let v4166: i64 = v4162 + v4165;
+            let v4167: bool = (v4126 >> 34) & 1 != 0;
+            let v4168: i64 = if v4167 { 1i64 } else { 0i64 };
+            let v4169: i64 = v4158 * v4168;
+            let v4170: i64 = v4166 + v4169;
+            let v4171: i64 = v4155 * v4164;
+            let v4172: i64 = v4170 + v4171;
+            let v4173: i64 = v4160 * v4168;
+            let v4174: i64 = v4172 + v4173;
+            let v4175: i64 = v4151 + v4174;
+            let v4177: u64 = v4126 | 0x1u64;
+            let v4178: u64 = v4127 | 0x0u64;
+            let v4179: u64 = v4128 | 0x0u64;
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v4175) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4177 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4178 << 0);
+            t[2] = (t[2] & !0xffff) | (v4179 << 0);
             (k << 2) | BUILT
         },
         18 => 'b: {
-            let v5439: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5440: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5441: u64 = (s[2] >> 0) & 0xffff;
-            let v5586: u64 = (s[2] >> 20) & 0x3;
-            let v5587: i64 = (v5586 as i64) + -1;
-            let v5590: u64 = (s[2] >> 22) & 0x3;
-            let v5617: bool = v5587 == (-1i64);
-            let v5618: bool = v5590 == 0;
-            let v5619: bool = v5617 & v5618;
-            let v5620: bool = v5590 == 1;
-            let v5621: bool = v5617 & v5620;
-            let v5622: bool = v5619 | v5621;
-            let v5623: bool = v5590 == 2;
-            let v5624: bool = v5617 & v5623;
-            let v5625: bool = v5622 | v5624;
-            let v5626: bool = v5587 == 0i64;
-            let v5627: bool = v5626 & v5618;
-            let v5628: bool = v5625 | v5627;
-            let v5629: bool = v5626 & v5620;
-            let v5630: bool = v5628 | v5629;
-            let v5631: bool = v5626 & v5623;
-            let v5632: bool = v5630 | v5631;
-            let v5633: bool = v5587 == 1i64;
-            let v5634: bool = v5633 & v5618;
-            let v5635: bool = v5632 | v5634;
-            let v5636: bool = v5633 & v5620;
-            let v5637: bool = v5635 | v5636;
-            let v5638: bool = v5633 & v5623;
-            let v5639: bool = v5637 | v5638;
-            let v5640: u64 = ((v5619 as u64) << 39) | ((v5621 as u64) << 40) | ((v5624 as u64) << 41) | ((v5627 as u64) << 51) | ((v5629 as u64) << 52) | ((v5631 as u64) << 53) | ((v5634 as u64) << 63);
-            let v5641: u64 = ((v5636 as u64) << 0) | ((v5638 as u64) << 1);
-            let v5642: u64 = v5439 | v5640;
-            let v5643: u64 = v5440 | v5641;
-            let v5644: u64 = v5441 | 0u64;
-            if !((v5639)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4247: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4248: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4249: u64 = (s[2] >> 0) & 0xffff;
+            let v4394: u64 = (s[2] >> 20) & 0x3;
+            let v4395: i64 = (v4394 as i64) + -1;
+            let v4398: u64 = (s[2] >> 22) & 0x3;
+            let v4425: bool = v4395 == (-1i64);
+            let v4426: bool = v4398 == 0;
+            let v4427: bool = v4425 & v4426;
+            let v4428: bool = v4398 == 1;
+            let v4429: bool = v4425 & v4428;
+            let v4430: bool = v4427 | v4429;
+            let v4431: bool = v4398 == 2;
+            let v4432: bool = v4425 & v4431;
+            let v4433: bool = v4430 | v4432;
+            let v4434: bool = v4395 == 0i64;
+            let v4435: bool = v4434 & v4426;
+            let v4436: bool = v4433 | v4435;
+            let v4437: bool = v4434 & v4428;
+            let v4438: bool = v4436 | v4437;
+            let v4439: bool = v4434 & v4431;
+            let v4440: bool = v4438 | v4439;
+            let v4441: bool = v4395 == 1i64;
+            let v4442: bool = v4441 & v4426;
+            let v4443: bool = v4440 | v4442;
+            let v4444: bool = v4441 & v4428;
+            let v4445: bool = v4443 | v4444;
+            let v4446: bool = v4441 & v4431;
+            let v4447: bool = v4445 | v4446;
+            let v4448: u64 = ((v4427 as u64) << 39) | ((v4429 as u64) << 40) | ((v4432 as u64) << 41) | ((v4435 as u64) << 51) | ((v4437 as u64) << 52) | ((v4439 as u64) << 53) | ((v4442 as u64) << 63);
+            let v4449: u64 = ((v4444 as u64) << 0) | ((v4446 as u64) << 1);
+            let v4450: u64 = v4247 | v4448;
+            let v4451: u64 = v4248 | v4449;
+            let v4452: u64 = v4249 | 0u64;
+            if !(v4447) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5642 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5643 << 0);
-            t[2] = (t[2] & !0xffff) | (v5644 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4450 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4451 << 0);
+            t[2] = (t[2] & !0xffff) | (v4452 << 0);
             (1 << 2) | BUILT
         },
         19 => 'b: {
-            let v5439: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5440: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5441: u64 = (s[2] >> 0) & 0xffff;
-            let v5662: u64 = (s[2] >> 32) & 0x3;
-            let v5663: i64 = (v5662 as i64) + -1;
-            let v5666: u64 = (s[2] >> 34) & 0x3;
-            let v5678: bool = v5663 == (-1i64);
-            let v5679: bool = v5666 == 0;
-            let v5680: bool = v5678 & v5679;
-            let v5681: bool = v5666 == 1;
-            let v5682: bool = v5678 & v5681;
-            let v5683: bool = v5680 | v5682;
-            let v5684: bool = v5666 == 2;
-            let v5685: bool = v5678 & v5684;
-            let v5686: bool = v5683 | v5685;
-            let v5687: bool = v5663 == 0i64;
-            let v5688: bool = v5687 & v5679;
-            let v5689: bool = v5686 | v5688;
-            let v5690: bool = v5687 & v5681;
-            let v5691: bool = v5689 | v5690;
-            let v5692: bool = v5687 & v5684;
-            let v5693: bool = v5691 | v5692;
-            let v5694: bool = v5663 == 1i64;
-            let v5695: bool = v5694 & v5679;
-            let v5696: bool = v5693 | v5695;
-            let v5697: bool = v5694 & v5681;
-            let v5698: bool = v5696 | v5697;
-            let v5699: bool = v5694 & v5684;
-            let v5700: bool = v5698 | v5699;
-            let v5701: u64 = ((v5680 as u64) << 45) | ((v5682 as u64) << 46) | ((v5685 as u64) << 47) | ((v5688 as u64) << 57) | ((v5690 as u64) << 58) | ((v5692 as u64) << 59);
-            let v5702: u64 = ((v5695 as u64) << 5) | ((v5697 as u64) << 6) | ((v5699 as u64) << 7);
-            let v5703: u64 = v5439 | v5701;
-            let v5704: u64 = v5440 | v5702;
-            let v5705: u64 = v5441 | 0u64;
-            if !((v5700)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4247: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4248: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4249: u64 = (s[2] >> 0) & 0xffff;
+            let v4470: u64 = (s[2] >> 32) & 0x3;
+            let v4471: i64 = (v4470 as i64) + -1;
+            let v4474: u64 = (s[2] >> 34) & 0x3;
+            let v4486: bool = v4471 == (-1i64);
+            let v4487: bool = v4474 == 0;
+            let v4488: bool = v4486 & v4487;
+            let v4489: bool = v4474 == 1;
+            let v4490: bool = v4486 & v4489;
+            let v4491: bool = v4488 | v4490;
+            let v4492: bool = v4474 == 2;
+            let v4493: bool = v4486 & v4492;
+            let v4494: bool = v4491 | v4493;
+            let v4495: bool = v4471 == 0i64;
+            let v4496: bool = v4495 & v4487;
+            let v4497: bool = v4494 | v4496;
+            let v4498: bool = v4495 & v4489;
+            let v4499: bool = v4497 | v4498;
+            let v4500: bool = v4495 & v4492;
+            let v4501: bool = v4499 | v4500;
+            let v4502: bool = v4471 == 1i64;
+            let v4503: bool = v4502 & v4487;
+            let v4504: bool = v4501 | v4503;
+            let v4505: bool = v4502 & v4489;
+            let v4506: bool = v4504 | v4505;
+            let v4507: bool = v4502 & v4492;
+            let v4508: bool = v4506 | v4507;
+            let v4509: u64 = ((v4488 as u64) << 45) | ((v4490 as u64) << 46) | ((v4493 as u64) << 47) | ((v4496 as u64) << 57) | ((v4498 as u64) << 58) | ((v4500 as u64) << 59);
+            let v4510: u64 = ((v4503 as u64) << 5) | ((v4505 as u64) << 6) | ((v4507 as u64) << 7);
+            let v4511: u64 = v4247 | v4509;
+            let v4512: u64 = v4248 | v4510;
+            let v4513: u64 = v4249 | 0u64;
+            if !(v4508) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5703 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5704 << 0);
-            t[2] = (t[2] & !0xffff) | (v5705 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4511 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4512 << 0);
+            t[2] = (t[2] & !0xffff) | (v4513 << 0);
             (1 << 2) | BUILT
         },
         20 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5889: u64 = v5711 | 0x1000u64;
-            let v5890: u64 = v5712 | 0x0u64;
-            let v5891: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4697: u64 = v4519 | 0x2000u64;
+            let v4698: u64 = v4520 | 0x0u64;
+            let v4699: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000) | (1u64 << 20);
             t[2] = (t[2] & !0x100000000000) | (0u64 << 44);
-            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5889 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5890 << 0);
-            t[2] = (t[2] & !0xffff) | (v5891 << 0);
+            t[2] = (t[2] & !0xc00000) | (2u64 << 22);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4697 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4698 << 0);
+            t[2] = (t[2] & !0xffff) | (v4699 << 0);
             (1 << 2) | BUILT
         },
         21 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5923: u64 = v5711 | 0x2000u64;
-            let v5924: u64 = v5712 | 0x0u64;
-            let v5925: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4731: u64 = v4519 | 0x1000u64;
+            let v4732: u64 = v4520 | 0x0u64;
+            let v4733: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000) | (1u64 << 20);
             t[2] = (t[2] & !0x100000000000) | (0u64 << 44);
-            t[2] = (t[2] & !0xc00000) | (2u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5923 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5924 << 0);
-            t[2] = (t[2] & !0xffff) | (v5925 << 0);
+            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4731 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4732 << 0);
+            t[2] = (t[2] & !0xffff) | (v4733 << 0);
             (1 << 2) | BUILT
         },
         22 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5957: u64 = v5711 | 0x4000u64;
-            let v5958: u64 = v5712 | 0x0u64;
-            let v5959: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
-            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
-            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5957 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5958 << 0);
-            t[2] = (t[2] & !0xffff) | (v5959 << 0);
-            (1 << 2) | BUILT
-        },
-        23 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5991: u64 = v5711 | 0x8000u64;
-            let v5992: u64 = v5712 | 0x0u64;
-            let v5993: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
-            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
-            t[2] = (t[2] & !0xc00000000) | (2u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5991 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5992 << 0);
-            t[2] = (t[2] & !0xffff) | (v5993 << 0);
-            (1 << 2) | BUILT
-        },
-        24 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6024: u64 = v5711 | 0x10000u64;
-            let v6025: u64 = v5712 | 0x0u64;
-            let v6026: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000) | (2u64 << 20);
-            t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
-            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6024 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6025 << 0);
-            t[2] = (t[2] & !0xffff) | (v6026 << 0);
-            (1 << 2) | BUILT
-        },
-        25 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6057: u64 = v5711 | 0x20000u64;
-            let v6058: u64 = v5712 | 0x0u64;
-            let v6059: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4764: u64 = v4519 | 0x20000u64;
+            let v4765: u64 = v4520 | 0x0u64;
+            let v4766: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000) | (2u64 << 20);
             t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
             t[2] = (t[2] & !0xc00000) | (2u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6057 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6058 << 0);
-            t[2] = (t[2] & !0xffff) | (v6059 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4764 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4765 << 0);
+            t[2] = (t[2] & !0xffff) | (v4766 << 0);
+            (1 << 2) | BUILT
+        },
+        23 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4797: u64 = v4519 | 0x10000u64;
+            let v4798: u64 = v4520 | 0x0u64;
+            let v4799: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000) | (2u64 << 20);
+            t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
+            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4797 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4798 << 0);
+            t[2] = (t[2] & !0xffff) | (v4799 << 0);
+            (1 << 2) | BUILT
+        },
+        24 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4831: u64 = v4519 | 0x8000u64;
+            let v4832: u64 = v4520 | 0x0u64;
+            let v4833: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
+            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
+            t[2] = (t[2] & !0xc00000000) | (2u64 << 34);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4831 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4832 << 0);
+            t[2] = (t[2] & !0xffff) | (v4833 << 0);
+            (1 << 2) | BUILT
+        },
+        25 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4865: u64 = v4519 | 0x4000u64;
+            let v4866: u64 = v4520 | 0x0u64;
+            let v4867: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
+            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
+            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4865 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4866 << 0);
+            t[2] = (t[2] & !0xffff) | (v4867 << 0);
             (1 << 2) | BUILT
         },
         26 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6090: u64 = v5711 | 0x40000u64;
-            let v6091: u64 = v5712 | 0x0u64;
-            let v6092: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000000) | (2u64 << 32);
-            t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
-            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6090 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6091 << 0);
-            t[2] = (t[2] & !0xffff) | (v6092 << 0);
-            (1 << 2) | BUILT
-        },
-        27 => 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6123: u64 = v5711 | 0x80000u64;
-            let v6124: u64 = v5712 | 0x0u64;
-            let v6125: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4898: u64 = v4519 | 0x80000u64;
+            let v4899: u64 = v4520 | 0x0u64;
+            let v4900: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000000) | (2u64 << 32);
             t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
             t[2] = (t[2] & !0xc00000000) | (2u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6123 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6124 << 0);
-            t[2] = (t[2] & !0xffff) | (v6125 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4898 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4899 << 0);
+            t[2] = (t[2] & !0xffff) | (v4900 << 0);
+            (1 << 2) | BUILT
+        },
+        27 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4931: u64 = v4519 | 0x40000u64;
+            let v4932: u64 = v4520 | 0x0u64;
+            let v4933: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000000) | (2u64 << 32);
+            t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
+            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4931 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4932 << 0);
+            t[2] = (t[2] & !0xffff) | (v4933 << 0);
             (1 << 2) | BUILT
         },
         28 => 'b: {
-            let v6145: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6146: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6147: u64 = (s[2] >> 0) & 0xffff;
-            let v6297: u64 = (s[2] >> 24) & 0x3;
-            let v6298: i64 = (v6297 as i64) + -1;
-            let v6301: u64 = (s[2] >> 26) & 0x3;
-            let v6323: bool = v6298 == (-1i64);
-            let v6324: bool = v6301 == 0;
-            let v6325: bool = v6323 & v6324;
-            let v6326: bool = v6301 == 1;
-            let v6327: bool = v6323 & v6326;
-            let v6328: bool = v6325 | v6327;
-            let v6329: bool = v6301 == 2;
-            let v6330: bool = v6323 & v6329;
-            let v6331: bool = v6328 | v6330;
-            let v6332: bool = v6298 == 0i64;
-            let v6333: bool = v6332 & v6324;
-            let v6334: bool = v6331 | v6333;
-            let v6335: bool = v6332 & v6326;
-            let v6336: bool = v6334 | v6335;
-            let v6337: bool = v6332 & v6329;
-            let v6338: bool = v6336 | v6337;
-            let v6339: bool = v6298 == 1i64;
-            let v6340: bool = v6339 & v6324;
-            let v6341: bool = v6338 | v6340;
-            let v6342: bool = v6339 & v6326;
-            let v6343: bool = v6341 | v6342;
-            let v6344: bool = v6339 & v6329;
-            let v6345: bool = v6343 | v6344;
-            let v6346: u64 = ((v6325 as u64) << 11) | ((v6327 as u64) << 12) | ((v6330 as u64) << 13) | ((v6333 as u64) << 23) | ((v6335 as u64) << 24) | ((v6337 as u64) << 25) | ((v6340 as u64) << 35) | ((v6342 as u64) << 36) | ((v6344 as u64) << 37);
-            let v6347: u64 = v6145 | 0u64;
-            let v6348: u64 = v6146 | v6346;
-            let v6349: u64 = v6147 | 0u64;
-            if !((v6345)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4953: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4954: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4955: u64 = (s[2] >> 0) & 0xffff;
+            let v5105: u64 = (s[2] >> 24) & 0x3;
+            let v5106: i64 = (v5105 as i64) + -1;
+            let v5109: u64 = (s[2] >> 26) & 0x3;
+            let v5131: bool = v5106 == (-1i64);
+            let v5132: bool = v5109 == 0;
+            let v5133: bool = v5131 & v5132;
+            let v5134: bool = v5109 == 1;
+            let v5135: bool = v5131 & v5134;
+            let v5136: bool = v5133 | v5135;
+            let v5137: bool = v5109 == 2;
+            let v5138: bool = v5131 & v5137;
+            let v5139: bool = v5136 | v5138;
+            let v5140: bool = v5106 == 0i64;
+            let v5141: bool = v5140 & v5132;
+            let v5142: bool = v5139 | v5141;
+            let v5143: bool = v5140 & v5134;
+            let v5144: bool = v5142 | v5143;
+            let v5145: bool = v5140 & v5137;
+            let v5146: bool = v5144 | v5145;
+            let v5147: bool = v5106 == 1i64;
+            let v5148: bool = v5147 & v5132;
+            let v5149: bool = v5146 | v5148;
+            let v5150: bool = v5147 & v5134;
+            let v5151: bool = v5149 | v5150;
+            let v5152: bool = v5147 & v5137;
+            let v5153: bool = v5151 | v5152;
+            let v5154: u64 = ((v5133 as u64) << 11) | ((v5135 as u64) << 12) | ((v5138 as u64) << 13) | ((v5141 as u64) << 23) | ((v5143 as u64) << 24) | ((v5145 as u64) << 25) | ((v5148 as u64) << 35) | ((v5150 as u64) << 36) | ((v5152 as u64) << 37);
+            let v5155: u64 = v4953 | 0u64;
+            let v5156: u64 = v4954 | v5154;
+            let v5157: u64 = v4955 | 0u64;
+            if !(v5153) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6347 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6348 << 0);
-            t[2] = (t[2] & !0xffff) | (v6349 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5155 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5156 << 0);
+            t[2] = (t[2] & !0xffff) | (v5157 << 0);
             (1 << 2) | BUILT
         },
         29 => 'b: {
-            let v6145: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6146: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6147: u64 = (s[2] >> 0) & 0xffff;
-            let v6372: u64 = (s[2] >> 36) & 0x3;
-            let v6373: i64 = (v6372 as i64) + -1;
-            let v6376: u64 = (s[2] >> 38) & 0x3;
-            let v6383: bool = v6373 == (-1i64);
-            let v6384: bool = v6376 == 0;
-            let v6385: bool = v6383 & v6384;
-            let v6386: bool = v6376 == 1;
-            let v6387: bool = v6383 & v6386;
-            let v6388: bool = v6385 | v6387;
-            let v6389: bool = v6376 == 2;
-            let v6390: bool = v6383 & v6389;
-            let v6391: bool = v6388 | v6390;
-            let v6392: bool = v6373 == 0i64;
-            let v6393: bool = v6392 & v6384;
-            let v6394: bool = v6391 | v6393;
-            let v6395: bool = v6392 & v6386;
-            let v6396: bool = v6394 | v6395;
-            let v6397: bool = v6392 & v6389;
-            let v6398: bool = v6396 | v6397;
-            let v6399: bool = v6373 == 1i64;
-            let v6400: bool = v6399 & v6384;
-            let v6401: bool = v6398 | v6400;
-            let v6402: bool = v6399 & v6386;
-            let v6403: bool = v6401 | v6402;
-            let v6404: bool = v6399 & v6389;
-            let v6405: bool = v6403 | v6404;
-            let v6406: u64 = ((v6385 as u64) << 17) | ((v6387 as u64) << 18) | ((v6390 as u64) << 19) | ((v6393 as u64) << 29) | ((v6395 as u64) << 30) | ((v6397 as u64) << 31) | ((v6400 as u64) << 41) | ((v6402 as u64) << 42) | ((v6404 as u64) << 43);
-            let v6407: u64 = v6145 | 0u64;
-            let v6408: u64 = v6146 | v6406;
-            let v6409: u64 = v6147 | 0u64;
-            if !((v6405)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4953: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4954: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4955: u64 = (s[2] >> 0) & 0xffff;
+            let v5180: u64 = (s[2] >> 36) & 0x3;
+            let v5181: i64 = (v5180 as i64) + -1;
+            let v5184: u64 = (s[2] >> 38) & 0x3;
+            let v5191: bool = v5181 == (-1i64);
+            let v5192: bool = v5184 == 0;
+            let v5193: bool = v5191 & v5192;
+            let v5194: bool = v5184 == 1;
+            let v5195: bool = v5191 & v5194;
+            let v5196: bool = v5193 | v5195;
+            let v5197: bool = v5184 == 2;
+            let v5198: bool = v5191 & v5197;
+            let v5199: bool = v5196 | v5198;
+            let v5200: bool = v5181 == 0i64;
+            let v5201: bool = v5200 & v5192;
+            let v5202: bool = v5199 | v5201;
+            let v5203: bool = v5200 & v5194;
+            let v5204: bool = v5202 | v5203;
+            let v5205: bool = v5200 & v5197;
+            let v5206: bool = v5204 | v5205;
+            let v5207: bool = v5181 == 1i64;
+            let v5208: bool = v5207 & v5192;
+            let v5209: bool = v5206 | v5208;
+            let v5210: bool = v5207 & v5194;
+            let v5211: bool = v5209 | v5210;
+            let v5212: bool = v5207 & v5197;
+            let v5213: bool = v5211 | v5212;
+            let v5214: u64 = ((v5193 as u64) << 17) | ((v5195 as u64) << 18) | ((v5198 as u64) << 19) | ((v5201 as u64) << 29) | ((v5203 as u64) << 30) | ((v5205 as u64) << 31) | ((v5208 as u64) << 41) | ((v5210 as u64) << 42) | ((v5212 as u64) << 43);
+            let v5215: u64 = v4953 | 0u64;
+            let v5216: u64 = v4954 | v5214;
+            let v5217: u64 = v4955 | 0u64;
+            if !(v5213) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6407 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6408 << 0);
-            t[2] = (t[2] & !0xffff) | (v6409 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5215 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5216 << 0);
+            t[2] = (t[2] & !0xffff) | (v5217 << 0);
             (1 << 2) | BUILT
         },
         30 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6593: u64 = v6415 | 0x100000u64;
-            let v6594: u64 = v6416 | 0x0u64;
-            let v6595: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5401: u64 = v5223 | 0x200000u64;
+            let v5402: u64 = v5224 | 0x0u64;
+            let v5403: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000) | (1u64 << 24);
             t[2] = (t[2] & !0x200000000000) | (0u64 << 45);
-            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6593 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6594 << 0);
-            t[2] = (t[2] & !0xffff) | (v6595 << 0);
+            t[2] = (t[2] & !0xc000000) | (2u64 << 26);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5401 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5402 << 0);
+            t[2] = (t[2] & !0xffff) | (v5403 << 0);
             (1 << 2) | BUILT
         },
         31 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6627: u64 = v6415 | 0x200000u64;
-            let v6628: u64 = v6416 | 0x0u64;
-            let v6629: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5435: u64 = v5223 | 0x100000u64;
+            let v5436: u64 = v5224 | 0x0u64;
+            let v5437: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000) | (1u64 << 24);
             t[2] = (t[2] & !0x200000000000) | (0u64 << 45);
-            t[2] = (t[2] & !0xc000000) | (2u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6627 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6628 << 0);
-            t[2] = (t[2] & !0xffff) | (v6629 << 0);
+            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5435 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5436 << 0);
+            t[2] = (t[2] & !0xffff) | (v5437 << 0);
             (1 << 2) | BUILT
         },
         32 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6661: u64 = v6415 | 0x400000u64;
-            let v6662: u64 = v6416 | 0x0u64;
-            let v6663: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
-            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
-            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6661 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6662 << 0);
-            t[2] = (t[2] & !0xffff) | (v6663 << 0);
-            (1 << 2) | BUILT
-        },
-        33 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6695: u64 = v6415 | 0x800000u64;
-            let v6696: u64 = v6416 | 0x0u64;
-            let v6697: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
-            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
-            t[2] = (t[2] & !0xc000000000) | (2u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6695 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6696 << 0);
-            t[2] = (t[2] & !0xffff) | (v6697 << 0);
-            (1 << 2) | BUILT
-        },
-        34 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6728: u64 = v6415 | 0x1000000u64;
-            let v6729: u64 = v6416 | 0x0u64;
-            let v6730: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000) | (2u64 << 24);
-            t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
-            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6728 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6729 << 0);
-            t[2] = (t[2] & !0xffff) | (v6730 << 0);
-            (1 << 2) | BUILT
-        },
-        35 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6761: u64 = v6415 | 0x2000000u64;
-            let v6762: u64 = v6416 | 0x0u64;
-            let v6763: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5468: u64 = v5223 | 0x2000000u64;
+            let v5469: u64 = v5224 | 0x0u64;
+            let v5470: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000) | (2u64 << 24);
             t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
             t[2] = (t[2] & !0xc000000) | (2u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6761 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6762 << 0);
-            t[2] = (t[2] & !0xffff) | (v6763 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5468 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5469 << 0);
+            t[2] = (t[2] & !0xffff) | (v5470 << 0);
+            (1 << 2) | BUILT
+        },
+        33 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5501: u64 = v5223 | 0x1000000u64;
+            let v5502: u64 = v5224 | 0x0u64;
+            let v5503: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000) | (2u64 << 24);
+            t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
+            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5501 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5502 << 0);
+            t[2] = (t[2] & !0xffff) | (v5503 << 0);
+            (1 << 2) | BUILT
+        },
+        34 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5535: u64 = v5223 | 0x800000u64;
+            let v5536: u64 = v5224 | 0x0u64;
+            let v5537: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
+            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
+            t[2] = (t[2] & !0xc000000000) | (2u64 << 38);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5535 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5536 << 0);
+            t[2] = (t[2] & !0xffff) | (v5537 << 0);
+            (1 << 2) | BUILT
+        },
+        35 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5569: u64 = v5223 | 0x400000u64;
+            let v5570: u64 = v5224 | 0x0u64;
+            let v5571: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
+            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
+            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5569 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5570 << 0);
+            t[2] = (t[2] & !0xffff) | (v5571 << 0);
             (1 << 2) | BUILT
         },
         36 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6794: u64 = v6415 | 0x4000000u64;
-            let v6795: u64 = v6416 | 0x0u64;
-            let v6796: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000000) | (2u64 << 36);
-            t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
-            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6794 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6795 << 0);
-            t[2] = (t[2] & !0xffff) | (v6796 << 0);
-            (1 << 2) | BUILT
-        },
-        37 => 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6827: u64 = v6415 | 0x8000000u64;
-            let v6828: u64 = v6416 | 0x0u64;
-            let v6829: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5602: u64 = v5223 | 0x8000000u64;
+            let v5603: u64 = v5224 | 0x0u64;
+            let v5604: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000000) | (2u64 << 36);
             t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
             t[2] = (t[2] & !0xc000000000) | (2u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6827 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6828 << 0);
-            t[2] = (t[2] & !0xffff) | (v6829 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5602 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5603 << 0);
+            t[2] = (t[2] & !0xffff) | (v5604 << 0);
+            (1 << 2) | BUILT
+        },
+        37 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5635: u64 = v5223 | 0x4000000u64;
+            let v5636: u64 = v5224 | 0x0u64;
+            let v5637: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000000) | (2u64 << 36);
+            t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
+            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5635 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5636 << 0);
+            t[2] = (t[2] & !0xffff) | (v5637 << 0);
             (1 << 2) | BUILT
         },
         38 => 'b: {
-            let v6849: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6850: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6851: u64 = (s[2] >> 0) & 0xffff;
-            let v7006: u64 = (s[2] >> 28) & 0x3;
-            let v7007: i64 = (v7006 as i64) + -1;
-            let v7010: u64 = (s[2] >> 30) & 0x3;
-            let v7027: bool = v7007 == (-1i64);
-            let v7028: bool = v7010 == 0;
-            let v7029: bool = v7027 & v7028;
-            let v7030: bool = v7010 == 1;
-            let v7031: bool = v7027 & v7030;
-            let v7032: bool = v7029 | v7031;
-            let v7033: bool = v7010 == 2;
-            let v7034: bool = v7027 & v7033;
-            let v7035: bool = v7032 | v7034;
-            let v7036: bool = v7007 == 0i64;
-            let v7037: bool = v7036 & v7028;
-            let v7038: bool = v7035 | v7037;
-            let v7039: bool = v7036 & v7030;
-            let v7040: bool = v7038 | v7039;
-            let v7041: bool = v7036 & v7033;
-            let v7042: bool = v7040 | v7041;
-            let v7043: bool = v7007 == 1i64;
-            let v7044: bool = v7043 & v7028;
-            let v7045: bool = v7042 | v7044;
-            let v7046: bool = v7043 & v7030;
-            let v7047: bool = v7045 | v7046;
-            let v7048: bool = v7043 & v7033;
-            let v7049: bool = v7047 | v7048;
-            let v7050: u64 = ((v7029 as u64) << 47) | ((v7031 as u64) << 48) | ((v7034 as u64) << 49) | ((v7037 as u64) << 59) | ((v7039 as u64) << 60) | ((v7041 as u64) << 61);
-            let v7051: u64 = ((v7044 as u64) << 7) | ((v7046 as u64) << 8) | ((v7048 as u64) << 9);
-            let v7052: u64 = v6849 | 0u64;
-            let v7053: u64 = v6850 | v7050;
-            let v7054: u64 = v6851 | v7051;
-            if !((v7049)) { break 'b (1 << 2) | OVERFLOW; }
+            let v5657: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5658: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5659: u64 = (s[2] >> 0) & 0xffff;
+            let v5814: u64 = (s[2] >> 28) & 0x3;
+            let v5815: i64 = (v5814 as i64) + -1;
+            let v5818: u64 = (s[2] >> 30) & 0x3;
+            let v5835: bool = v5815 == (-1i64);
+            let v5836: bool = v5818 == 0;
+            let v5837: bool = v5835 & v5836;
+            let v5838: bool = v5818 == 1;
+            let v5839: bool = v5835 & v5838;
+            let v5840: bool = v5837 | v5839;
+            let v5841: bool = v5818 == 2;
+            let v5842: bool = v5835 & v5841;
+            let v5843: bool = v5840 | v5842;
+            let v5844: bool = v5815 == 0i64;
+            let v5845: bool = v5844 & v5836;
+            let v5846: bool = v5843 | v5845;
+            let v5847: bool = v5844 & v5838;
+            let v5848: bool = v5846 | v5847;
+            let v5849: bool = v5844 & v5841;
+            let v5850: bool = v5848 | v5849;
+            let v5851: bool = v5815 == 1i64;
+            let v5852: bool = v5851 & v5836;
+            let v5853: bool = v5850 | v5852;
+            let v5854: bool = v5851 & v5838;
+            let v5855: bool = v5853 | v5854;
+            let v5856: bool = v5851 & v5841;
+            let v5857: bool = v5855 | v5856;
+            let v5858: u64 = ((v5837 as u64) << 47) | ((v5839 as u64) << 48) | ((v5842 as u64) << 49) | ((v5845 as u64) << 59) | ((v5847 as u64) << 60) | ((v5849 as u64) << 61);
+            let v5859: u64 = ((v5852 as u64) << 7) | ((v5854 as u64) << 8) | ((v5856 as u64) << 9);
+            let v5860: u64 = v5657 | 0u64;
+            let v5861: u64 = v5658 | v5858;
+            let v5862: u64 = v5659 | v5859;
+            if !(v5857) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7052 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7053 << 0);
-            t[2] = (t[2] & !0xffff) | (v7054 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5860 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5861 << 0);
+            t[2] = (t[2] & !0xffff) | (v5862 << 0);
             (1 << 2) | BUILT
         },
         39 => 'b: {
-            let v6849: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6850: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6851: u64 = (s[2] >> 0) & 0xffff;
-            let v7082: u64 = (s[2] >> 40) & 0x3;
-            let v7083: i64 = (v7082 as i64) + -1;
-            let v7086: u64 = (s[2] >> 42) & 0x3;
-            let v7088: bool = v7083 == (-1i64);
-            let v7089: bool = v7086 == 0;
-            let v7090: bool = v7088 & v7089;
-            let v7091: bool = v7086 == 1;
-            let v7092: bool = v7088 & v7091;
-            let v7093: bool = v7090 | v7092;
-            let v7094: bool = v7086 == 2;
-            let v7095: bool = v7088 & v7094;
-            let v7096: bool = v7093 | v7095;
-            let v7097: bool = v7083 == 0i64;
-            let v7098: bool = v7097 & v7089;
-            let v7099: bool = v7096 | v7098;
-            let v7100: bool = v7097 & v7091;
-            let v7101: bool = v7099 | v7100;
-            let v7102: bool = v7097 & v7094;
-            let v7103: bool = v7101 | v7102;
-            let v7104: bool = v7083 == 1i64;
-            let v7105: bool = v7104 & v7089;
-            let v7106: bool = v7103 | v7105;
-            let v7107: bool = v7104 & v7091;
-            let v7108: bool = v7106 | v7107;
-            let v7109: bool = v7104 & v7094;
-            let v7110: bool = v7108 | v7109;
-            let v7111: u64 = ((v7090 as u64) << 53) | ((v7092 as u64) << 54) | ((v7095 as u64) << 55);
-            let v7112: u64 = ((v7098 as u64) << 1) | ((v7100 as u64) << 2) | ((v7102 as u64) << 3) | ((v7105 as u64) << 13) | ((v7107 as u64) << 14) | ((v7109 as u64) << 15);
-            let v7113: u64 = v6849 | 0u64;
-            let v7114: u64 = v6850 | v7111;
-            let v7115: u64 = v6851 | v7112;
-            if !((v7110)) { break 'b (1 << 2) | OVERFLOW; }
+            let v5657: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5658: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5659: u64 = (s[2] >> 0) & 0xffff;
+            let v5890: u64 = (s[2] >> 40) & 0x3;
+            let v5891: i64 = (v5890 as i64) + -1;
+            let v5894: u64 = (s[2] >> 42) & 0x3;
+            let v5896: bool = v5891 == (-1i64);
+            let v5897: bool = v5894 == 0;
+            let v5898: bool = v5896 & v5897;
+            let v5899: bool = v5894 == 1;
+            let v5900: bool = v5896 & v5899;
+            let v5901: bool = v5898 | v5900;
+            let v5902: bool = v5894 == 2;
+            let v5903: bool = v5896 & v5902;
+            let v5904: bool = v5901 | v5903;
+            let v5905: bool = v5891 == 0i64;
+            let v5906: bool = v5905 & v5897;
+            let v5907: bool = v5904 | v5906;
+            let v5908: bool = v5905 & v5899;
+            let v5909: bool = v5907 | v5908;
+            let v5910: bool = v5905 & v5902;
+            let v5911: bool = v5909 | v5910;
+            let v5912: bool = v5891 == 1i64;
+            let v5913: bool = v5912 & v5897;
+            let v5914: bool = v5911 | v5913;
+            let v5915: bool = v5912 & v5899;
+            let v5916: bool = v5914 | v5915;
+            let v5917: bool = v5912 & v5902;
+            let v5918: bool = v5916 | v5917;
+            let v5919: u64 = ((v5898 as u64) << 53) | ((v5900 as u64) << 54) | ((v5903 as u64) << 55);
+            let v5920: u64 = ((v5906 as u64) << 1) | ((v5908 as u64) << 2) | ((v5910 as u64) << 3) | ((v5913 as u64) << 13) | ((v5915 as u64) << 14) | ((v5917 as u64) << 15);
+            let v5921: u64 = v5657 | 0u64;
+            let v5922: u64 = v5658 | v5919;
+            let v5923: u64 = v5659 | v5920;
+            if !(v5918) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7113 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7114 << 0);
-            t[2] = (t[2] & !0xffff) | (v7115 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5921 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5922 << 0);
+            t[2] = (t[2] & !0xffff) | (v5923 << 0);
             (1 << 2) | BUILT
         },
         40 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7299: u64 = v7121 | 0x10000000u64;
-            let v7300: u64 = v7122 | 0x0u64;
-            let v7301: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6107: u64 = v5929 | 0x20000000u64;
+            let v6108: u64 = v5930 | 0x0u64;
+            let v6109: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000) | (1u64 << 28);
             t[2] = (t[2] & !0x400000000000) | (0u64 << 46);
-            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7299 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7300 << 0);
-            t[2] = (t[2] & !0xffff) | (v7301 << 0);
+            t[2] = (t[2] & !0xc0000000) | (2u64 << 30);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6107 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6108 << 0);
+            t[2] = (t[2] & !0xffff) | (v6109 << 0);
             (1 << 2) | BUILT
         },
         41 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7333: u64 = v7121 | 0x20000000u64;
-            let v7334: u64 = v7122 | 0x0u64;
-            let v7335: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6141: u64 = v5929 | 0x10000000u64;
+            let v6142: u64 = v5930 | 0x0u64;
+            let v6143: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000) | (1u64 << 28);
             t[2] = (t[2] & !0x400000000000) | (0u64 << 46);
-            t[2] = (t[2] & !0xc0000000) | (2u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7333 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7334 << 0);
-            t[2] = (t[2] & !0xffff) | (v7335 << 0);
+            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6141 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6142 << 0);
+            t[2] = (t[2] & !0xffff) | (v6143 << 0);
             (1 << 2) | BUILT
         },
         42 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7367: u64 = v7121 | 0x40000000u64;
-            let v7368: u64 = v7122 | 0x0u64;
-            let v7369: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
-            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
-            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7367 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7368 << 0);
-            t[2] = (t[2] & !0xffff) | (v7369 << 0);
-            (1 << 2) | BUILT
-        },
-        43 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7401: u64 = v7121 | 0x80000000u64;
-            let v7402: u64 = v7122 | 0x0u64;
-            let v7403: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
-            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
-            t[2] = (t[2] & !0xc0000000000) | (2u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7401 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7402 << 0);
-            t[2] = (t[2] & !0xffff) | (v7403 << 0);
-            (1 << 2) | BUILT
-        },
-        44 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7434: u64 = v7121 | 0x100000000u64;
-            let v7435: u64 = v7122 | 0x0u64;
-            let v7436: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000) | (2u64 << 28);
-            t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
-            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7434 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7435 << 0);
-            t[2] = (t[2] & !0xffff) | (v7436 << 0);
-            (1 << 2) | BUILT
-        },
-        45 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7467: u64 = v7121 | 0x200000000u64;
-            let v7468: u64 = v7122 | 0x0u64;
-            let v7469: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6174: u64 = v5929 | 0x200000000u64;
+            let v6175: u64 = v5930 | 0x0u64;
+            let v6176: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000) | (2u64 << 28);
             t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
             t[2] = (t[2] & !0xc0000000) | (2u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7467 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7468 << 0);
-            t[2] = (t[2] & !0xffff) | (v7469 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6174 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6175 << 0);
+            t[2] = (t[2] & !0xffff) | (v6176 << 0);
+            (1 << 2) | BUILT
+        },
+        43 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6207: u64 = v5929 | 0x100000000u64;
+            let v6208: u64 = v5930 | 0x0u64;
+            let v6209: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000) | (2u64 << 28);
+            t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
+            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6207 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6208 << 0);
+            t[2] = (t[2] & !0xffff) | (v6209 << 0);
+            (1 << 2) | BUILT
+        },
+        44 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6241: u64 = v5929 | 0x80000000u64;
+            let v6242: u64 = v5930 | 0x0u64;
+            let v6243: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
+            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
+            t[2] = (t[2] & !0xc0000000000) | (2u64 << 42);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6241 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6242 << 0);
+            t[2] = (t[2] & !0xffff) | (v6243 << 0);
+            (1 << 2) | BUILT
+        },
+        45 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6275: u64 = v5929 | 0x40000000u64;
+            let v6276: u64 = v5930 | 0x0u64;
+            let v6277: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
+            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
+            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6275 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6276 << 0);
+            t[2] = (t[2] & !0xffff) | (v6277 << 0);
             (1 << 2) | BUILT
         },
         46 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7500: u64 = v7121 | 0x400000000u64;
-            let v7501: u64 = v7122 | 0x0u64;
-            let v7502: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000000) | (2u64 << 40);
-            t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
-            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7500 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7501 << 0);
-            t[2] = (t[2] & !0xffff) | (v7502 << 0);
-            (1 << 2) | BUILT
-        },
-        47 => 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7533: u64 = v7121 | 0x800000000u64;
-            let v7534: u64 = v7122 | 0x0u64;
-            let v7535: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6308: u64 = v5929 | 0x800000000u64;
+            let v6309: u64 = v5930 | 0x0u64;
+            let v6310: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000000) | (2u64 << 40);
             t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
             t[2] = (t[2] & !0xc0000000000) | (2u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7533 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7534 << 0);
-            t[2] = (t[2] & !0xffff) | (v7535 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6308 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6309 << 0);
+            t[2] = (t[2] & !0xffff) | (v6310 << 0);
+            (1 << 2) | BUILT
+        },
+        47 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6341: u64 = v5929 | 0x400000000u64;
+            let v6342: u64 = v5930 | 0x0u64;
+            let v6343: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000000) | (2u64 << 40);
+            t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
+            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6341 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6342 << 0);
+            t[2] = (t[2] & !0xffff) | (v6343 << 0);
             (1 << 2) | BUILT
         },
         _ => OVERFLOW,
+    }
+}
+
+/// The `FAULT_*` code of the first check that stops the run as slot `k` builds its successor
+/// from `s`, as `build` does, which reports any of them as OVERFLOW; 0 when none does
+pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
+    match k {
+        0 => 'b: {
+            let v3: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5: u64 = (s[2] >> 0) & 0xffff;
+            let v6: u64 = v3 | 0x20u64;
+            let v7: u64 = v4 | 0x0u64;
+            let v8: u64 = v5 | 0x0u64;
+            0
+        },
+        1 => 'b: {
+            let v42: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v43: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v44: u64 = (s[2] >> 0) & 0xffff;
+            let v45: u64 = v42 | 0x10u64;
+            let v46: u64 = v43 | 0x0u64;
+            let v47: u64 = v44 | 0x0u64;
+            0
+        },
+        2 => 'b: {
+            0
+        },
+        3 => 'b: {
+            0
+        },
+        4 => 'b: {
+            let v153: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v154: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v155: u64 = (s[2] >> 0) & 0xffff;
+            let v156: u64 = v153 | 0x80u64;
+            let v157: u64 = v154 | 0x0u64;
+            let v158: u64 = v155 | 0x0u64;
+            0
+        },
+        5 => 'b: {
+            let v192: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v193: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v194: u64 = (s[2] >> 0) & 0xffff;
+            let v195: u64 = v192 | 0x40u64;
+            let v196: u64 = v193 | 0x0u64;
+            let v197: u64 = v194 | 0x0u64;
+            0
+        },
+        6 => 'b: {
+            0
+        },
+        7 => 'b: {
+            0
+        },
+        8 => 'b: {
+            let v300: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v301: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v302: u64 = (s[2] >> 0) & 0xffff;
+            let v303: u64 = v300 | 0x4u64;
+            let v304: u64 = v301 | 0x0u64;
+            let v305: u64 = v302 | 0x0u64;
+            0
+        },
+        9 => 'b: {
+            let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v340: u64 = (s[2] >> 0) & 0xffff;
+            let v627: u64 = (v338 & 0x8038038000000000u64);
+            let v628: u64 = (v339 & 0x3803803803u64);
+            let v629: bool = (v627 >> 39) & 1 != 0;
+            let v630: bool = (v627 >> 40) & 1 != 0;
+            let v631: bool = (v627 >> 41) & 1 != 0;
+            let v632: bool = (v627 >> 51) & 1 != 0;
+            let v633: bool = (v627 >> 52) & 1 != 0;
+            let v634: bool = (v627 >> 53) & 1 != 0;
+            let v635: bool = (v627 >> 63) & 1 != 0;
+            let v636: bool = (v628 >> 0) & 1 != 0;
+            let v637: bool = (v628 >> 1) & 1 != 0;
+            let v638: bool = (v628 >> 11) & 1 != 0;
+            let v639: bool = (v628 >> 12) & 1 != 0;
+            let v640: bool = (v628 >> 13) & 1 != 0;
+            let v641: bool = (v628 >> 23) & 1 != 0;
+            let v642: bool = (v628 >> 24) & 1 != 0;
+            let v643: bool = (v628 >> 25) & 1 != 0;
+            let v644: bool = (v628 >> 35) & 1 != 0;
+            let v645: bool = (v628 >> 36) & 1 != 0;
+            let v646: bool = (v628 >> 37) & 1 != 0;
+            let v647: i64 = ((v627 & 0x8038038000000000u64).count_ones() as i64) + ((v628 & 0x3u64).count_ones() as i64);
+            let v648: i64 = ((v628 & 0x3803803800u64).count_ones() as i64);
+            let v649: i64 = v647 * v648;
+            let v877: bool = ((v627 & 0x38000000000u64) != 0) || ((v628 & 0x3800u64) != 0);
+            let v878: bool = ((v627 & 0x38000000000000u64) != 0) || ((v628 & 0x3800000u64) != 0);
+            let v879: bool = ((v627 & 0x8000000000000000u64) != 0) || ((v628 & 0x3800000003u64) != 0);
+            let v880: u64 = ((v877 as u64) << 0) | ((v878 as u64) << 1) | ((v879 as u64) << 2);
+            let v882: bool = (v880 == 0x7u64);
+            let v883: u64 = 0x7u64 & !v880;
+            let v884: bool = (v883 == 0x0u64);
+            let v885: bool = !v884;
+            let v886: bool = !v885;
+            let v887: bool = v882;
+            let v888: u64 = 0x6u64 & !v880;
+            let v889: bool = (v888 == 0x0u64);
+            let v890: bool = !v889;
+            let v891: bool = !v890;
+            let v892: bool = v882 && v884;
+            let v893: u64 = 0x4u64 & !v880;
+            let v894: bool = (v893 == 0x0u64);
+            let v895: bool = !v894;
+            let v896: bool = !v895;
+            let v897: bool = v882 && v884 && v889;
+            let v898: bool = (!(v891)) | (v889 && !(v896));
+            let v900: bool = (v880 == 0x6u64);
+            let v902: bool = v900;
+            let v903: bool = (v880 == 0x5u64);
+            let v904: u64 = 0x5u64 & !v880;
+            let v905: bool = (v904 == 0x0u64);
+            let v906: bool = !v905;
+            let v907: bool = !v906;
+            let v908: bool = v903;
+            let v910: bool = v903 && v905;
+            let v911: bool = v897 | v910;
+            let v914: bool = (v880 == 0x4u64);
+            let v916: bool = v914;
+            let v917: bool = v911 | v916;
+            let v918: bool = (v880 == 0x3u64);
+            let v919: u64 = 0x3u64 & !v880;
+            let v920: bool = (v919 == 0x0u64);
+            let v921: bool = !v920;
+            let v922: bool = !v921;
+            let v923: bool = v918;
+            let v924: u64 = 0x2u64 & !v880;
+            let v925: bool = (v924 == 0x0u64);
+            let v926: bool = !v925;
+            let v927: bool = !v926;
+            let v928: bool = v918 && v920;
+            let v930: i64 = if v918 { 0i64 } else { 1i64 };
+            let v931: bool = (v880 == 0x2u64);
+            let v933: bool = v931;
+            let v934: bool = v928 | v933;
+            let v935: i64 = if v931 { 0i64 } else { v930 };
+            let v936: bool = (v880 == 0x1u64);
+            let v937: u64 = 0x1u64 & !v880;
+            let v938: bool = (v937 == 0x0u64);
+            let v939: bool = !v938;
+            let v940: bool = !v939;
+            let v941: bool = v936;
+            let v942: i64 = if v936 { (-1i64) } else { v935 };
+            let v943: bool = (v880 == 0x0u64);
+            let v944: i64 = if v943 { (-1i64) } else { v942 };
+            let v946: bool = v944 == (-1i64);
+            let v947: bool = (-1i64) == v944;
+            let v948: bool = v631 & v947;
+            let v952: bool = v640 & v947;
+            let v957: bool = v629 & v947;
+            let v962: bool = v638 & v947;
+            let v967: bool = v630 & v947;
+            let v972: bool = v639 & v947;
+            let v977: bool = 0i64 == v944;
+            let v978: bool = v634 & v977;
+            let v983: bool = v643 & v977;
+            let v988: bool = v632 & v977;
+            let v993: bool = v641 & v977;
+            let v998: bool = v633 & v977;
+            let v1003: bool = v642 & v977;
+            let v1008: bool = 1i64 == v944;
+            let v1009: bool = v637 & v1008;
+            let v1014: bool = v646 & v1008;
+            let v1019: bool = v635 & v1008;
+            let v1024: bool = v644 & v1008;
+            let v1029: bool = v636 & v1008;
+            let v1034: bool = v645 & v1008;
+            let v1037: bool = v948 | v952;
+            let v1038: bool = v1037 | v957;
+            let v1039: bool = v1038 | v962;
+            let v1040: bool = v1039 | v967;
+            let v1041: bool = v1040 | v972;
+            let v1042: bool = v1041 | v978;
+            let v1043: bool = v1042 | v983;
+            let v1044: bool = v1043 | v988;
+            let v1045: bool = v1044 | v993;
+            let v1046: bool = v1045 | v998;
+            let v1047: bool = v1046 | v1003;
+            let v1048: bool = v1047 | v1009;
+            let v1049: bool = v1048 | v1014;
+            let v1050: bool = v1049 | v1019;
+            let v1051: bool = v1050 | v1024;
+            let v1052: bool = v1051 | v1029;
+            let v1053: bool = v1052 | v1034;
+            let v1054: bool = !v946;
+            let v1057: u64 = if v1024 { 0u64 } else { 1u64 };
+            let v1059: u64 = if v1019 { 0u64 } else { v1057 };
+            let v1061: u64 = if v1059 <= 1 { (v1059) } else { u64::MAX };
+            let v1062: u64 = if v1014 { 2u64 } else { v1061 };
+            let v1064: u64 = if v1009 { 2u64 } else { v1062 };
+            let v1067: u64 = if v1003 { 1u64 } else { v1064 };
+            let v1070: u64 = if v998 { 1u64 } else { v1067 };
+            let v1073: u64 = if v993 { 0u64 } else { v1070 };
+            let v1076: u64 = if v988 { 0u64 } else { v1073 };
+            let v1079: u64 = if v983 { 2u64 } else { v1076 };
+            let v1082: u64 = if v978 { 2u64 } else { v1079 };
+            let v1085: u64 = if v972 { 1u64 } else { v1082 };
+            let v1088: u64 = if v967 { 1u64 } else { v1085 };
+            let v1091: u64 = if v962 { 0u64 } else { v1088 };
+            let v1094: u64 = if v957 { 0u64 } else { v1091 };
+            let v1097: u64 = if v952 { 2u64 } else { v1094 };
+            let v1100: u64 = if v948 { 2u64 } else { v1097 };
+            let v1101: u64 = if v946 { 0u64 } else { v1100 };
+            let v1103: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v1104: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v1105: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v1106: bool = v1101 == 0;
+            let v1107: bool = v1101 == 1;
+            let v1108: bool = v1106 | v1107;
+            let v1109: bool = v1101 == 2;
+            let v1110: bool = v1108 | v1109;
+            let v1111: u64 = ((v1106 as u64) << 8) | ((v1107 as u64) << 9) | ((v1109 as u64) << 10);
+            let v1112: u64 = v1103 | v1111;
+            let v1113: u64 = v1104 | 0u64;
+            let v1114: u64 = v1105 | 0u64;
+            let v6360: u64 = (v1112 & 0x1ffu64) | ((v1112 & 0xfffffffffffffc00u64) >> 1) | ((v1113 & 0x1u64) << 63);
+            let v6361: u64 = ((v1113 & 0xfffffffffffffffeu64) >> 1) | ((v1114 & 0x1u64) << 63);
+            let v6362: u64 = ((v1114 & 0x1fffeu64) >> 1);
+            if !(!v887 || (v886)) { break 'b FAULT_EVAL; }
+            if !(!v892 || (v891)) { break 'b FAULT_EVAL; }
+            if !(!v917 || (v896)) { break 'b FAULT_EVAL; }
+            if !(!v902 || (!v898)) { break 'b FAULT_EVAL; }
+            if !(!v908 || (v907)) { break 'b FAULT_EVAL; }
+            if !(!v923 || (v922)) { break 'b FAULT_EVAL; }
+            if !(!v934 || (v927)) { break 'b FAULT_EVAL; }
+            if !(!v941 || (v940)) { break 'b FAULT_EVAL; }
+            if !(!v1054 || (v1053)) { break 'b FAULT_EVAL; }
+            if !(!v1054 || (v1061 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
+            if !(v1110) { break 'b FAULT_OVERFLOW; }
+            if !(((v1112 >> 9) & 1) == 0) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        10 => 'b: {
+            let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v340: u64 = (s[2] >> 0) & 0xffff;
+            let v1115: u64 = (v338 & 0x8038038000000000u64);
+            let v1116: u64 = (v339 & 0x3803800000000003u64);
+            let v1117: u64 = (v340 & 0x380u64);
+            let v1118: bool = (v1115 >> 39) & 1 != 0;
+            let v1119: bool = (v1115 >> 40) & 1 != 0;
+            let v1120: bool = (v1115 >> 41) & 1 != 0;
+            let v1121: bool = (v1115 >> 51) & 1 != 0;
+            let v1122: bool = (v1115 >> 52) & 1 != 0;
+            let v1123: bool = (v1115 >> 53) & 1 != 0;
+            let v1124: bool = (v1115 >> 63) & 1 != 0;
+            let v1125: bool = (v1116 >> 0) & 1 != 0;
+            let v1126: bool = (v1116 >> 1) & 1 != 0;
+            let v1127: bool = (v1116 >> 47) & 1 != 0;
+            let v1128: bool = (v1116 >> 48) & 1 != 0;
+            let v1129: bool = (v1116 >> 49) & 1 != 0;
+            let v1130: bool = (v1116 >> 59) & 1 != 0;
+            let v1131: bool = (v1116 >> 60) & 1 != 0;
+            let v1132: bool = (v1116 >> 61) & 1 != 0;
+            let v1133: bool = (v1117 >> 7) & 1 != 0;
+            let v1134: bool = (v1117 >> 8) & 1 != 0;
+            let v1135: bool = (v1117 >> 9) & 1 != 0;
+            let v1136: i64 = ((v1115 & 0x8038038000000000u64).count_ones() as i64) + ((v1116 & 0x3u64).count_ones() as i64);
+            let v1137: i64 = ((v1116 & 0x3803800000000000u64).count_ones() as i64) + ((v1117 & 0x380u64).count_ones() as i64);
+            let v1138: i64 = v1136 * v1137;
+            let v1366: bool = ((v1115 & 0x38000000000u64) != 0) || ((v1116 & 0x3800000000000u64) != 0);
+            let v1367: bool = ((v1115 & 0x38000000000000u64) != 0) || ((v1116 & 0x3800000000000000u64) != 0);
+            let v1368: bool = ((v1115 & 0x8000000000000000u64) != 0) || ((v1116 & 0x3u64) != 0) || ((v1117 & 0x380u64) != 0);
+            let v1369: u64 = ((v1366 as u64) << 0) | ((v1367 as u64) << 1) | ((v1368 as u64) << 2);
+            let v1371: bool = (v1369 == 0x7u64);
+            let v1372: u64 = 0x7u64 & !v1369;
+            let v1373: bool = (v1372 == 0x0u64);
+            let v1374: bool = !v1373;
+            let v1375: bool = !v1374;
+            let v1376: bool = v1371;
+            let v1377: u64 = 0x6u64 & !v1369;
+            let v1378: bool = (v1377 == 0x0u64);
+            let v1379: bool = !v1378;
+            let v1380: bool = !v1379;
+            let v1381: bool = v1371 && v1373;
+            let v1382: u64 = 0x4u64 & !v1369;
+            let v1383: bool = (v1382 == 0x0u64);
+            let v1384: bool = !v1383;
+            let v1385: bool = !v1384;
+            let v1386: bool = v1371 && v1373 && v1378;
+            let v1387: bool = (!(v1380)) | (v1378 && !(v1385));
+            let v1389: bool = (v1369 == 0x6u64);
+            let v1391: bool = v1389;
+            let v1392: bool = (v1369 == 0x5u64);
+            let v1393: u64 = 0x5u64 & !v1369;
+            let v1394: bool = (v1393 == 0x0u64);
+            let v1395: bool = !v1394;
+            let v1396: bool = !v1395;
+            let v1397: bool = v1392;
+            let v1399: bool = v1392 && v1394;
+            let v1400: bool = v1386 | v1399;
+            let v1403: bool = (v1369 == 0x4u64);
+            let v1405: bool = v1403;
+            let v1406: bool = v1400 | v1405;
+            let v1407: bool = (v1369 == 0x3u64);
+            let v1408: u64 = 0x3u64 & !v1369;
+            let v1409: bool = (v1408 == 0x0u64);
+            let v1410: bool = !v1409;
+            let v1411: bool = !v1410;
+            let v1412: bool = v1407;
+            let v1413: u64 = 0x2u64 & !v1369;
+            let v1414: bool = (v1413 == 0x0u64);
+            let v1415: bool = !v1414;
+            let v1416: bool = !v1415;
+            let v1417: bool = v1407 && v1409;
+            let v1419: i64 = if v1407 { 0i64 } else { 1i64 };
+            let v1420: bool = (v1369 == 0x2u64);
+            let v1422: bool = v1420;
+            let v1423: bool = v1417 | v1422;
+            let v1424: i64 = if v1420 { 0i64 } else { v1419 };
+            let v1425: bool = (v1369 == 0x1u64);
+            let v1426: u64 = 0x1u64 & !v1369;
+            let v1427: bool = (v1426 == 0x0u64);
+            let v1428: bool = !v1427;
+            let v1429: bool = !v1428;
+            let v1430: bool = v1425;
+            let v1431: i64 = if v1425 { (-1i64) } else { v1424 };
+            let v1432: bool = (v1369 == 0x0u64);
+            let v1433: i64 = if v1432 { (-1i64) } else { v1431 };
+            let v1435: bool = v1433 == (-1i64);
+            let v1436: bool = (-1i64) == v1433;
+            let v1437: bool = v1120 & v1436;
+            let v1441: bool = v1129 & v1436;
+            let v1446: bool = v1118 & v1436;
+            let v1451: bool = v1127 & v1436;
+            let v1456: bool = v1119 & v1436;
+            let v1461: bool = v1128 & v1436;
+            let v1466: bool = 0i64 == v1433;
+            let v1467: bool = v1123 & v1466;
+            let v1472: bool = v1132 & v1466;
+            let v1477: bool = v1121 & v1466;
+            let v1482: bool = v1130 & v1466;
+            let v1487: bool = v1122 & v1466;
+            let v1492: bool = v1131 & v1466;
+            let v1497: bool = 1i64 == v1433;
+            let v1498: bool = v1126 & v1497;
+            let v1503: bool = v1135 & v1497;
+            let v1508: bool = v1124 & v1497;
+            let v1513: bool = v1133 & v1497;
+            let v1518: bool = v1125 & v1497;
+            let v1523: bool = v1134 & v1497;
+            let v1526: bool = v1437 | v1441;
+            let v1527: bool = v1526 | v1446;
+            let v1528: bool = v1527 | v1451;
+            let v1529: bool = v1528 | v1456;
+            let v1530: bool = v1529 | v1461;
+            let v1531: bool = v1530 | v1467;
+            let v1532: bool = v1531 | v1472;
+            let v1533: bool = v1532 | v1477;
+            let v1534: bool = v1533 | v1482;
+            let v1535: bool = v1534 | v1487;
+            let v1536: bool = v1535 | v1492;
+            let v1537: bool = v1536 | v1498;
+            let v1538: bool = v1537 | v1503;
+            let v1539: bool = v1538 | v1508;
+            let v1540: bool = v1539 | v1513;
+            let v1541: bool = v1540 | v1518;
+            let v1542: bool = v1541 | v1523;
+            let v1543: bool = !v1435;
+            let v1546: u64 = if v1513 { 0u64 } else { 1u64 };
+            let v1548: u64 = if v1508 { 0u64 } else { v1546 };
+            let v1550: u64 = if v1548 <= 1 { (v1548) } else { u64::MAX };
+            let v1551: u64 = if v1503 { 2u64 } else { v1550 };
+            let v1553: u64 = if v1498 { 2u64 } else { v1551 };
+            let v1556: u64 = if v1492 { 1u64 } else { v1553 };
+            let v1559: u64 = if v1487 { 1u64 } else { v1556 };
+            let v1562: u64 = if v1482 { 0u64 } else { v1559 };
+            let v1565: u64 = if v1477 { 0u64 } else { v1562 };
+            let v1568: u64 = if v1472 { 2u64 } else { v1565 };
+            let v1571: u64 = if v1467 { 2u64 } else { v1568 };
+            let v1574: u64 = if v1461 { 1u64 } else { v1571 };
+            let v1577: u64 = if v1456 { 1u64 } else { v1574 };
+            let v1580: u64 = if v1451 { 0u64 } else { v1577 };
+            let v1583: u64 = if v1446 { 0u64 } else { v1580 };
+            let v1586: u64 = if v1441 { 2u64 } else { v1583 };
+            let v1589: u64 = if v1437 { 2u64 } else { v1586 };
+            let v1590: u64 = if v1435 { 0u64 } else { v1589 };
+            let v1592: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v1593: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v1594: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v1595: bool = v1590 == 0;
+            let v1596: bool = v1590 == 1;
+            let v1597: bool = v1595 | v1596;
+            let v1598: bool = v1590 == 2;
+            let v1599: bool = v1597 | v1598;
+            let v1600: u64 = ((v1595 as u64) << 8) | ((v1596 as u64) << 9) | ((v1598 as u64) << 10);
+            let v1601: u64 = v1592 | v1600;
+            let v1602: u64 = v1593 | 0u64;
+            let v1603: u64 = v1594 | 0u64;
+            let v6363: u64 = (v1601 & 0x1ffu64) | ((v1601 & 0xfffffffffffffc00u64) >> 1) | ((v1602 & 0x1u64) << 63);
+            let v6364: u64 = ((v1602 & 0xfffffffffffffffeu64) >> 1) | ((v1603 & 0x1u64) << 63);
+            let v6365: u64 = ((v1603 & 0x1fffeu64) >> 1);
+            if !(!v1376 || (v1375)) { break 'b FAULT_EVAL; }
+            if !(!v1381 || (v1380)) { break 'b FAULT_EVAL; }
+            if !(!v1406 || (v1385)) { break 'b FAULT_EVAL; }
+            if !(!v1391 || (!v1387)) { break 'b FAULT_EVAL; }
+            if !(!v1397 || (v1396)) { break 'b FAULT_EVAL; }
+            if !(!v1412 || (v1411)) { break 'b FAULT_EVAL; }
+            if !(!v1423 || (v1416)) { break 'b FAULT_EVAL; }
+            if !(!v1430 || (v1429)) { break 'b FAULT_EVAL; }
+            if !(!v1543 || (v1542)) { break 'b FAULT_EVAL; }
+            if !(!v1543 || (v1550 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
+            if !(v1599) { break 'b FAULT_OVERFLOW; }
+            if !(((v1601 >> 9) & 1) == 0) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        11 => 'b: {
+            let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v340: u64 = (s[2] >> 0) & 0xffff;
+            let v1604: u64 = (v339 & 0x3803803803803800u64);
+            let v1605: u64 = (v340 & 0x380u64);
+            let v1606: bool = (v1604 >> 11) & 1 != 0;
+            let v1607: bool = (v1604 >> 12) & 1 != 0;
+            let v1608: bool = (v1604 >> 13) & 1 != 0;
+            let v1609: bool = (v1604 >> 23) & 1 != 0;
+            let v1610: bool = (v1604 >> 24) & 1 != 0;
+            let v1611: bool = (v1604 >> 25) & 1 != 0;
+            let v1612: bool = (v1604 >> 35) & 1 != 0;
+            let v1613: bool = (v1604 >> 36) & 1 != 0;
+            let v1614: bool = (v1604 >> 37) & 1 != 0;
+            let v1615: bool = (v1604 >> 47) & 1 != 0;
+            let v1616: bool = (v1604 >> 48) & 1 != 0;
+            let v1617: bool = (v1604 >> 49) & 1 != 0;
+            let v1618: bool = (v1604 >> 59) & 1 != 0;
+            let v1619: bool = (v1604 >> 60) & 1 != 0;
+            let v1620: bool = (v1604 >> 61) & 1 != 0;
+            let v1621: bool = (v1605 >> 7) & 1 != 0;
+            let v1622: bool = (v1605 >> 8) & 1 != 0;
+            let v1623: bool = (v1605 >> 9) & 1 != 0;
+            let v1624: i64 = ((v1604 & 0x3803803800u64).count_ones() as i64);
+            let v1625: i64 = ((v1604 & 0x3803800000000000u64).count_ones() as i64) + ((v1605 & 0x380u64).count_ones() as i64);
+            let v1626: i64 = v1624 * v1625;
+            let v1854: bool = ((v1604 & 0x3800000003800u64) != 0);
+            let v1855: bool = ((v1604 & 0x3800000003800000u64) != 0);
+            let v1856: bool = ((v1604 & 0x3800000000u64) != 0) || ((v1605 & 0x380u64) != 0);
+            let v1857: u64 = ((v1854 as u64) << 0) | ((v1855 as u64) << 1) | ((v1856 as u64) << 2);
+            let v1859: bool = (v1857 == 0x7u64);
+            let v1860: u64 = 0x7u64 & !v1857;
+            let v1861: bool = (v1860 == 0x0u64);
+            let v1862: bool = !v1861;
+            let v1863: bool = !v1862;
+            let v1864: bool = v1859;
+            let v1865: u64 = 0x6u64 & !v1857;
+            let v1866: bool = (v1865 == 0x0u64);
+            let v1867: bool = !v1866;
+            let v1868: bool = !v1867;
+            let v1869: bool = v1859 && v1861;
+            let v1870: u64 = 0x4u64 & !v1857;
+            let v1871: bool = (v1870 == 0x0u64);
+            let v1872: bool = !v1871;
+            let v1873: bool = !v1872;
+            let v1874: bool = v1859 && v1861 && v1866;
+            let v1875: bool = (!(v1868)) | (v1866 && !(v1873));
+            let v1877: bool = (v1857 == 0x6u64);
+            let v1879: bool = v1877;
+            let v1880: bool = (v1857 == 0x5u64);
+            let v1881: u64 = 0x5u64 & !v1857;
+            let v1882: bool = (v1881 == 0x0u64);
+            let v1883: bool = !v1882;
+            let v1884: bool = !v1883;
+            let v1885: bool = v1880;
+            let v1887: bool = v1880 && v1882;
+            let v1888: bool = v1874 | v1887;
+            let v1891: bool = (v1857 == 0x4u64);
+            let v1893: bool = v1891;
+            let v1894: bool = v1888 | v1893;
+            let v1895: bool = (v1857 == 0x3u64);
+            let v1896: u64 = 0x3u64 & !v1857;
+            let v1897: bool = (v1896 == 0x0u64);
+            let v1898: bool = !v1897;
+            let v1899: bool = !v1898;
+            let v1900: bool = v1895;
+            let v1901: u64 = 0x2u64 & !v1857;
+            let v1902: bool = (v1901 == 0x0u64);
+            let v1903: bool = !v1902;
+            let v1904: bool = !v1903;
+            let v1905: bool = v1895 && v1897;
+            let v1907: i64 = if v1895 { 0i64 } else { 1i64 };
+            let v1908: bool = (v1857 == 0x2u64);
+            let v1910: bool = v1908;
+            let v1911: bool = v1905 | v1910;
+            let v1912: i64 = if v1908 { 0i64 } else { v1907 };
+            let v1913: bool = (v1857 == 0x1u64);
+            let v1914: u64 = 0x1u64 & !v1857;
+            let v1915: bool = (v1914 == 0x0u64);
+            let v1916: bool = !v1915;
+            let v1917: bool = !v1916;
+            let v1918: bool = v1913;
+            let v1919: i64 = if v1913 { (-1i64) } else { v1912 };
+            let v1920: bool = (v1857 == 0x0u64);
+            let v1921: i64 = if v1920 { (-1i64) } else { v1919 };
+            let v1923: bool = v1921 == (-1i64);
+            let v1924: bool = (-1i64) == v1921;
+            let v1925: bool = v1608 & v1924;
+            let v1929: bool = v1617 & v1924;
+            let v1934: bool = v1606 & v1924;
+            let v1939: bool = v1615 & v1924;
+            let v1944: bool = v1607 & v1924;
+            let v1949: bool = v1616 & v1924;
+            let v1954: bool = 0i64 == v1921;
+            let v1955: bool = v1611 & v1954;
+            let v1960: bool = v1620 & v1954;
+            let v1965: bool = v1609 & v1954;
+            let v1970: bool = v1618 & v1954;
+            let v1975: bool = v1610 & v1954;
+            let v1980: bool = v1619 & v1954;
+            let v1985: bool = 1i64 == v1921;
+            let v1986: bool = v1614 & v1985;
+            let v1991: bool = v1623 & v1985;
+            let v1996: bool = v1612 & v1985;
+            let v2001: bool = v1621 & v1985;
+            let v2006: bool = v1613 & v1985;
+            let v2011: bool = v1622 & v1985;
+            let v2014: bool = v1925 | v1929;
+            let v2015: bool = v2014 | v1934;
+            let v2016: bool = v2015 | v1939;
+            let v2017: bool = v2016 | v1944;
+            let v2018: bool = v2017 | v1949;
+            let v2019: bool = v2018 | v1955;
+            let v2020: bool = v2019 | v1960;
+            let v2021: bool = v2020 | v1965;
+            let v2022: bool = v2021 | v1970;
+            let v2023: bool = v2022 | v1975;
+            let v2024: bool = v2023 | v1980;
+            let v2025: bool = v2024 | v1986;
+            let v2026: bool = v2025 | v1991;
+            let v2027: bool = v2026 | v1996;
+            let v2028: bool = v2027 | v2001;
+            let v2029: bool = v2028 | v2006;
+            let v2030: bool = v2029 | v2011;
+            let v2031: bool = !v1923;
+            let v2034: u64 = if v2001 { 0u64 } else { 1u64 };
+            let v2036: u64 = if v1996 { 0u64 } else { v2034 };
+            let v2038: u64 = if v2036 <= 1 { (v2036) } else { u64::MAX };
+            let v2039: u64 = if v1991 { 2u64 } else { v2038 };
+            let v2041: u64 = if v1986 { 2u64 } else { v2039 };
+            let v2044: u64 = if v1980 { 1u64 } else { v2041 };
+            let v2047: u64 = if v1975 { 1u64 } else { v2044 };
+            let v2050: u64 = if v1970 { 0u64 } else { v2047 };
+            let v2053: u64 = if v1965 { 0u64 } else { v2050 };
+            let v2056: u64 = if v1960 { 2u64 } else { v2053 };
+            let v2059: u64 = if v1955 { 2u64 } else { v2056 };
+            let v2062: u64 = if v1949 { 1u64 } else { v2059 };
+            let v2065: u64 = if v1944 { 1u64 } else { v2062 };
+            let v2068: u64 = if v1939 { 0u64 } else { v2065 };
+            let v2071: u64 = if v1934 { 0u64 } else { v2068 };
+            let v2074: u64 = if v1929 { 2u64 } else { v2071 };
+            let v2077: u64 = if v1925 { 2u64 } else { v2074 };
+            let v2078: u64 = if v1923 { 0u64 } else { v2077 };
+            let v2080: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v2081: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v2082: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v2083: bool = v2078 == 0;
+            let v2084: bool = v2078 == 1;
+            let v2085: bool = v2083 | v2084;
+            let v2086: bool = v2078 == 2;
+            let v2087: bool = v2085 | v2086;
+            let v2088: u64 = ((v2083 as u64) << 8) | ((v2084 as u64) << 9) | ((v2086 as u64) << 10);
+            let v2089: u64 = v2080 | v2088;
+            let v2090: u64 = v2081 | 0u64;
+            let v2091: u64 = v2082 | 0u64;
+            let v6366: u64 = (v2089 & 0x1ffu64) | ((v2089 & 0xfffffffffffffc00u64) >> 1) | ((v2090 & 0x1u64) << 63);
+            let v6367: u64 = ((v2090 & 0xfffffffffffffffeu64) >> 1) | ((v2091 & 0x1u64) << 63);
+            let v6368: u64 = ((v2091 & 0x1fffeu64) >> 1);
+            if !(!v1864 || (v1863)) { break 'b FAULT_EVAL; }
+            if !(!v1869 || (v1868)) { break 'b FAULT_EVAL; }
+            if !(!v1894 || (v1873)) { break 'b FAULT_EVAL; }
+            if !(!v1879 || (!v1875)) { break 'b FAULT_EVAL; }
+            if !(!v1885 || (v1884)) { break 'b FAULT_EVAL; }
+            if !(!v1900 || (v1899)) { break 'b FAULT_EVAL; }
+            if !(!v1911 || (v1904)) { break 'b FAULT_EVAL; }
+            if !(!v1918 || (v1917)) { break 'b FAULT_EVAL; }
+            if !(!v2031 || (v2030)) { break 'b FAULT_EVAL; }
+            if !(!v2031 || (v2038 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
+            if !(v2087) { break 'b FAULT_OVERFLOW; }
+            if !(((v2089 >> 9) & 1) == 0) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        12 => 'b: {
+            let v2188: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2189: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2190: u64 = (s[2] >> 0) & 0xffff;
+            let v2191: u64 = v2188 | 0x8u64;
+            let v2192: u64 = v2189 | 0x0u64;
+            let v2193: u64 = v2190 | 0x0u64;
+            0
+        },
+        13 => 'b: {
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v2511: u64 = (v2226 & 0xe00e00000000000u64);
+            let v2512: u64 = (v2227 & 0xe00e00e00e0u64);
+            let v2513: bool = (v2511 >> 45) & 1 != 0;
+            let v2514: bool = (v2511 >> 46) & 1 != 0;
+            let v2515: bool = (v2511 >> 47) & 1 != 0;
+            let v2516: bool = (v2511 >> 57) & 1 != 0;
+            let v2517: bool = (v2511 >> 58) & 1 != 0;
+            let v2518: bool = (v2511 >> 59) & 1 != 0;
+            let v2519: bool = (v2512 >> 5) & 1 != 0;
+            let v2520: bool = (v2512 >> 6) & 1 != 0;
+            let v2521: bool = (v2512 >> 7) & 1 != 0;
+            let v2522: bool = (v2512 >> 17) & 1 != 0;
+            let v2523: bool = (v2512 >> 18) & 1 != 0;
+            let v2524: bool = (v2512 >> 19) & 1 != 0;
+            let v2525: bool = (v2512 >> 29) & 1 != 0;
+            let v2526: bool = (v2512 >> 30) & 1 != 0;
+            let v2527: bool = (v2512 >> 31) & 1 != 0;
+            let v2528: bool = (v2512 >> 41) & 1 != 0;
+            let v2529: bool = (v2512 >> 42) & 1 != 0;
+            let v2530: bool = (v2512 >> 43) & 1 != 0;
+            let v2531: i64 = ((v2511 & 0xe00e00000000000u64).count_ones() as i64) + ((v2512 & 0xe0u64).count_ones() as i64);
+            let v2532: i64 = ((v2512 & 0xe00e00e0000u64).count_ones() as i64);
+            let v2533: i64 = v2531 * v2532;
+            let v2761: bool = ((v2511 & 0xe00000000000u64) != 0) || ((v2512 & 0xe0000u64) != 0);
+            let v2762: bool = ((v2511 & 0xe00000000000000u64) != 0) || ((v2512 & 0xe0000000u64) != 0);
+            let v2763: bool = ((v2512 & 0xe00000000e0u64) != 0);
+            let v2764: u64 = ((v2761 as u64) << 0) | ((v2762 as u64) << 1) | ((v2763 as u64) << 2);
+            let v2766: bool = (v2764 == 0x7u64);
+            let v2767: u64 = 0x7u64 & !v2764;
+            let v2768: bool = (v2767 == 0x0u64);
+            let v2769: bool = !v2768;
+            let v2770: bool = !v2769;
+            let v2771: bool = v2766;
+            let v2772: u64 = 0x6u64 & !v2764;
+            let v2773: bool = (v2772 == 0x0u64);
+            let v2774: bool = !v2773;
+            let v2775: bool = !v2774;
+            let v2776: bool = v2766 && v2768;
+            let v2777: u64 = 0x4u64 & !v2764;
+            let v2778: bool = (v2777 == 0x0u64);
+            let v2779: bool = !v2778;
+            let v2780: bool = !v2779;
+            let v2781: bool = v2766 && v2768 && v2773;
+            let v2782: bool = (!(v2775)) | (v2773 && !(v2780));
+            let v2784: bool = (v2764 == 0x6u64);
+            let v2786: bool = v2784;
+            let v2787: bool = (v2764 == 0x5u64);
+            let v2788: u64 = 0x5u64 & !v2764;
+            let v2789: bool = (v2788 == 0x0u64);
+            let v2790: bool = !v2789;
+            let v2791: bool = !v2790;
+            let v2792: bool = v2787;
+            let v2794: bool = v2787 && v2789;
+            let v2795: bool = v2781 | v2794;
+            let v2798: bool = (v2764 == 0x4u64);
+            let v2800: bool = v2798;
+            let v2801: bool = v2795 | v2800;
+            let v2802: bool = (v2764 == 0x3u64);
+            let v2803: u64 = 0x3u64 & !v2764;
+            let v2804: bool = (v2803 == 0x0u64);
+            let v2805: bool = !v2804;
+            let v2806: bool = !v2805;
+            let v2807: bool = v2802;
+            let v2808: u64 = 0x2u64 & !v2764;
+            let v2809: bool = (v2808 == 0x0u64);
+            let v2810: bool = !v2809;
+            let v2811: bool = !v2810;
+            let v2812: bool = v2802 && v2804;
+            let v2814: i64 = if v2802 { 0i64 } else { 1i64 };
+            let v2815: bool = (v2764 == 0x2u64);
+            let v2817: bool = v2815;
+            let v2818: bool = v2812 | v2817;
+            let v2819: i64 = if v2815 { 0i64 } else { v2814 };
+            let v2820: bool = (v2764 == 0x1u64);
+            let v2821: u64 = 0x1u64 & !v2764;
+            let v2822: bool = (v2821 == 0x0u64);
+            let v2823: bool = !v2822;
+            let v2824: bool = !v2823;
+            let v2825: bool = v2820;
+            let v2826: i64 = if v2820 { (-1i64) } else { v2819 };
+            let v2827: bool = (v2764 == 0x0u64);
+            let v2828: i64 = if v2827 { (-1i64) } else { v2826 };
+            let v2830: bool = v2828 == (-1i64);
+            let v2831: bool = (-1i64) == v2828;
+            let v2832: bool = v2515 & v2831;
+            let v2836: bool = v2524 & v2831;
+            let v2841: bool = v2513 & v2831;
+            let v2846: bool = v2522 & v2831;
+            let v2851: bool = v2514 & v2831;
+            let v2856: bool = v2523 & v2831;
+            let v2861: bool = 0i64 == v2828;
+            let v2862: bool = v2518 & v2861;
+            let v2867: bool = v2527 & v2861;
+            let v2872: bool = v2516 & v2861;
+            let v2877: bool = v2525 & v2861;
+            let v2882: bool = v2517 & v2861;
+            let v2887: bool = v2526 & v2861;
+            let v2892: bool = 1i64 == v2828;
+            let v2893: bool = v2521 & v2892;
+            let v2898: bool = v2530 & v2892;
+            let v2903: bool = v2519 & v2892;
+            let v2908: bool = v2528 & v2892;
+            let v2913: bool = v2520 & v2892;
+            let v2918: bool = v2529 & v2892;
+            let v2921: bool = v2832 | v2836;
+            let v2922: bool = v2921 | v2841;
+            let v2923: bool = v2922 | v2846;
+            let v2924: bool = v2923 | v2851;
+            let v2925: bool = v2924 | v2856;
+            let v2926: bool = v2925 | v2862;
+            let v2927: bool = v2926 | v2867;
+            let v2928: bool = v2927 | v2872;
+            let v2929: bool = v2928 | v2877;
+            let v2930: bool = v2929 | v2882;
+            let v2931: bool = v2930 | v2887;
+            let v2932: bool = v2931 | v2893;
+            let v2933: bool = v2932 | v2898;
+            let v2934: bool = v2933 | v2903;
+            let v2935: bool = v2934 | v2908;
+            let v2936: bool = v2935 | v2913;
+            let v2937: bool = v2936 | v2918;
+            let v2938: bool = !v2830;
+            let v2941: u64 = if v2908 { 0u64 } else { 1u64 };
+            let v2943: u64 = if v2903 { 0u64 } else { v2941 };
+            let v2945: u64 = if v2943 <= 1 { (v2943) } else { u64::MAX };
+            let v2946: u64 = if v2898 { 2u64 } else { v2945 };
+            let v2948: u64 = if v2893 { 2u64 } else { v2946 };
+            let v2951: u64 = if v2887 { 1u64 } else { v2948 };
+            let v2954: u64 = if v2882 { 1u64 } else { v2951 };
+            let v2957: u64 = if v2877 { 0u64 } else { v2954 };
+            let v2960: u64 = if v2872 { 0u64 } else { v2957 };
+            let v2963: u64 = if v2867 { 2u64 } else { v2960 };
+            let v2966: u64 = if v2862 { 2u64 } else { v2963 };
+            let v2969: u64 = if v2856 { 1u64 } else { v2966 };
+            let v2972: u64 = if v2851 { 1u64 } else { v2969 };
+            let v2975: u64 = if v2846 { 0u64 } else { v2972 };
+            let v2978: u64 = if v2841 { 0u64 } else { v2975 };
+            let v2981: u64 = if v2836 { 2u64 } else { v2978 };
+            let v2984: u64 = if v2832 { 2u64 } else { v2981 };
+            let v2985: u64 = if v2830 { 0u64 } else { v2984 };
+            let v2987: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v2988: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v2989: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v2990: bool = v2985 == 0;
+            let v2991: bool = v2985 == 1;
+            let v2992: bool = v2990 | v2991;
+            let v2993: bool = v2985 == 2;
+            let v2994: bool = v2992 | v2993;
+            let v2995: u64 = ((v2990 as u64) << 10) | ((v2991 as u64) << 11) | ((v2993 as u64) << 12);
+            let v2996: u64 = v2987 | v2995;
+            let v2997: u64 = v2988 | 0u64;
+            let v2998: u64 = v2989 | 0u64;
+            let v6369: u64 = (v2996 & 0x7ffu64) | ((v2996 & 0xfffffffffffff000u64) >> 1) | ((v2997 & 0x1u64) << 63);
+            let v6370: u64 = ((v2997 & 0xfffffffffffffffeu64) >> 1) | ((v2998 & 0x1u64) << 63);
+            let v6371: u64 = ((v2998 & 0x1fffeu64) >> 1);
+            if !(!v2771 || (v2770)) { break 'b FAULT_EVAL; }
+            if !(!v2776 || (v2775)) { break 'b FAULT_EVAL; }
+            if !(!v2801 || (v2780)) { break 'b FAULT_EVAL; }
+            if !(!v2786 || (!v2782)) { break 'b FAULT_EVAL; }
+            if !(!v2792 || (v2791)) { break 'b FAULT_EVAL; }
+            if !(!v2807 || (v2806)) { break 'b FAULT_EVAL; }
+            if !(!v2818 || (v2811)) { break 'b FAULT_EVAL; }
+            if !(!v2825 || (v2824)) { break 'b FAULT_EVAL; }
+            if !(!v2938 || (v2937)) { break 'b FAULT_EVAL; }
+            if !(!v2938 || (v2945 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
+            if !(v2994) { break 'b FAULT_OVERFLOW; }
+            if !(((v2996 >> 11) & 1) == 0) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        14 => 'b: {
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v2999: u64 = (v2226 & 0xe00e00000000000u64);
+            let v3000: u64 = (v2227 & 0xe00000000000e0u64);
+            let v3001: u64 = (v2228 & 0xe00eu64);
+            let v3002: bool = (v2999 >> 45) & 1 != 0;
+            let v3003: bool = (v2999 >> 46) & 1 != 0;
+            let v3004: bool = (v2999 >> 47) & 1 != 0;
+            let v3005: bool = (v2999 >> 57) & 1 != 0;
+            let v3006: bool = (v2999 >> 58) & 1 != 0;
+            let v3007: bool = (v2999 >> 59) & 1 != 0;
+            let v3008: bool = (v3000 >> 5) & 1 != 0;
+            let v3009: bool = (v3000 >> 6) & 1 != 0;
+            let v3010: bool = (v3000 >> 7) & 1 != 0;
+            let v3011: bool = (v3000 >> 53) & 1 != 0;
+            let v3012: bool = (v3000 >> 54) & 1 != 0;
+            let v3013: bool = (v3000 >> 55) & 1 != 0;
+            let v3014: bool = (v3001 >> 1) & 1 != 0;
+            let v3015: bool = (v3001 >> 2) & 1 != 0;
+            let v3016: bool = (v3001 >> 3) & 1 != 0;
+            let v3017: bool = (v3001 >> 13) & 1 != 0;
+            let v3018: bool = (v3001 >> 14) & 1 != 0;
+            let v3019: bool = (v3001 >> 15) & 1 != 0;
+            let v3020: i64 = ((v2999 & 0xe00e00000000000u64).count_ones() as i64) + ((v3000 & 0xe0u64).count_ones() as i64);
+            let v3021: i64 = ((v3000 & 0xe0000000000000u64).count_ones() as i64) + ((v3001 & 0xe00eu64).count_ones() as i64);
+            let v3022: i64 = v3020 * v3021;
+            let v3250: bool = ((v2999 & 0xe00000000000u64) != 0) || ((v3000 & 0xe0000000000000u64) != 0);
+            let v3251: bool = ((v2999 & 0xe00000000000000u64) != 0) || ((v3001 & 0xeu64) != 0);
+            let v3252: bool = ((v3000 & 0xe0u64) != 0) || ((v3001 & 0xe000u64) != 0);
+            let v3253: u64 = ((v3250 as u64) << 0) | ((v3251 as u64) << 1) | ((v3252 as u64) << 2);
+            let v3255: bool = (v3253 == 0x7u64);
+            let v3256: u64 = 0x7u64 & !v3253;
+            let v3257: bool = (v3256 == 0x0u64);
+            let v3258: bool = !v3257;
+            let v3259: bool = !v3258;
+            let v3260: bool = v3255;
+            let v3261: u64 = 0x6u64 & !v3253;
+            let v3262: bool = (v3261 == 0x0u64);
+            let v3263: bool = !v3262;
+            let v3264: bool = !v3263;
+            let v3265: bool = v3255 && v3257;
+            let v3266: u64 = 0x4u64 & !v3253;
+            let v3267: bool = (v3266 == 0x0u64);
+            let v3268: bool = !v3267;
+            let v3269: bool = !v3268;
+            let v3270: bool = v3255 && v3257 && v3262;
+            let v3271: bool = (!(v3264)) | (v3262 && !(v3269));
+            let v3273: bool = (v3253 == 0x6u64);
+            let v3275: bool = v3273;
+            let v3276: bool = (v3253 == 0x5u64);
+            let v3277: u64 = 0x5u64 & !v3253;
+            let v3278: bool = (v3277 == 0x0u64);
+            let v3279: bool = !v3278;
+            let v3280: bool = !v3279;
+            let v3281: bool = v3276;
+            let v3283: bool = v3276 && v3278;
+            let v3284: bool = v3270 | v3283;
+            let v3287: bool = (v3253 == 0x4u64);
+            let v3289: bool = v3287;
+            let v3290: bool = v3284 | v3289;
+            let v3291: bool = (v3253 == 0x3u64);
+            let v3292: u64 = 0x3u64 & !v3253;
+            let v3293: bool = (v3292 == 0x0u64);
+            let v3294: bool = !v3293;
+            let v3295: bool = !v3294;
+            let v3296: bool = v3291;
+            let v3297: u64 = 0x2u64 & !v3253;
+            let v3298: bool = (v3297 == 0x0u64);
+            let v3299: bool = !v3298;
+            let v3300: bool = !v3299;
+            let v3301: bool = v3291 && v3293;
+            let v3303: i64 = if v3291 { 0i64 } else { 1i64 };
+            let v3304: bool = (v3253 == 0x2u64);
+            let v3306: bool = v3304;
+            let v3307: bool = v3301 | v3306;
+            let v3308: i64 = if v3304 { 0i64 } else { v3303 };
+            let v3309: bool = (v3253 == 0x1u64);
+            let v3310: u64 = 0x1u64 & !v3253;
+            let v3311: bool = (v3310 == 0x0u64);
+            let v3312: bool = !v3311;
+            let v3313: bool = !v3312;
+            let v3314: bool = v3309;
+            let v3315: i64 = if v3309 { (-1i64) } else { v3308 };
+            let v3316: bool = (v3253 == 0x0u64);
+            let v3317: i64 = if v3316 { (-1i64) } else { v3315 };
+            let v3319: bool = v3317 == (-1i64);
+            let v3320: bool = (-1i64) == v3317;
+            let v3321: bool = v3004 & v3320;
+            let v3325: bool = v3013 & v3320;
+            let v3330: bool = v3002 & v3320;
+            let v3335: bool = v3011 & v3320;
+            let v3340: bool = v3003 & v3320;
+            let v3345: bool = v3012 & v3320;
+            let v3350: bool = 0i64 == v3317;
+            let v3351: bool = v3007 & v3350;
+            let v3356: bool = v3016 & v3350;
+            let v3361: bool = v3005 & v3350;
+            let v3366: bool = v3014 & v3350;
+            let v3371: bool = v3006 & v3350;
+            let v3376: bool = v3015 & v3350;
+            let v3381: bool = 1i64 == v3317;
+            let v3382: bool = v3010 & v3381;
+            let v3387: bool = v3019 & v3381;
+            let v3392: bool = v3008 & v3381;
+            let v3397: bool = v3017 & v3381;
+            let v3402: bool = v3009 & v3381;
+            let v3407: bool = v3018 & v3381;
+            let v3410: bool = v3321 | v3325;
+            let v3411: bool = v3410 | v3330;
+            let v3412: bool = v3411 | v3335;
+            let v3413: bool = v3412 | v3340;
+            let v3414: bool = v3413 | v3345;
+            let v3415: bool = v3414 | v3351;
+            let v3416: bool = v3415 | v3356;
+            let v3417: bool = v3416 | v3361;
+            let v3418: bool = v3417 | v3366;
+            let v3419: bool = v3418 | v3371;
+            let v3420: bool = v3419 | v3376;
+            let v3421: bool = v3420 | v3382;
+            let v3422: bool = v3421 | v3387;
+            let v3423: bool = v3422 | v3392;
+            let v3424: bool = v3423 | v3397;
+            let v3425: bool = v3424 | v3402;
+            let v3426: bool = v3425 | v3407;
+            let v3427: bool = !v3319;
+            let v3430: u64 = if v3397 { 0u64 } else { 1u64 };
+            let v3432: u64 = if v3392 { 0u64 } else { v3430 };
+            let v3434: u64 = if v3432 <= 1 { (v3432) } else { u64::MAX };
+            let v3435: u64 = if v3387 { 2u64 } else { v3434 };
+            let v3437: u64 = if v3382 { 2u64 } else { v3435 };
+            let v3440: u64 = if v3376 { 1u64 } else { v3437 };
+            let v3443: u64 = if v3371 { 1u64 } else { v3440 };
+            let v3446: u64 = if v3366 { 0u64 } else { v3443 };
+            let v3449: u64 = if v3361 { 0u64 } else { v3446 };
+            let v3452: u64 = if v3356 { 2u64 } else { v3449 };
+            let v3455: u64 = if v3351 { 2u64 } else { v3452 };
+            let v3458: u64 = if v3345 { 1u64 } else { v3455 };
+            let v3461: u64 = if v3340 { 1u64 } else { v3458 };
+            let v3464: u64 = if v3335 { 0u64 } else { v3461 };
+            let v3467: u64 = if v3330 { 0u64 } else { v3464 };
+            let v3470: u64 = if v3325 { 2u64 } else { v3467 };
+            let v3473: u64 = if v3321 { 2u64 } else { v3470 };
+            let v3474: u64 = if v3319 { 0u64 } else { v3473 };
+            let v3476: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v3477: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v3478: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v3479: bool = v3474 == 0;
+            let v3480: bool = v3474 == 1;
+            let v3481: bool = v3479 | v3480;
+            let v3482: bool = v3474 == 2;
+            let v3483: bool = v3481 | v3482;
+            let v3484: u64 = ((v3479 as u64) << 10) | ((v3480 as u64) << 11) | ((v3482 as u64) << 12);
+            let v3485: u64 = v3476 | v3484;
+            let v3486: u64 = v3477 | 0u64;
+            let v3487: u64 = v3478 | 0u64;
+            let v6372: u64 = (v3485 & 0x7ffu64) | ((v3485 & 0xfffffffffffff000u64) >> 1) | ((v3486 & 0x1u64) << 63);
+            let v6373: u64 = ((v3486 & 0xfffffffffffffffeu64) >> 1) | ((v3487 & 0x1u64) << 63);
+            let v6374: u64 = ((v3487 & 0x1fffeu64) >> 1);
+            if !(!v3260 || (v3259)) { break 'b FAULT_EVAL; }
+            if !(!v3265 || (v3264)) { break 'b FAULT_EVAL; }
+            if !(!v3290 || (v3269)) { break 'b FAULT_EVAL; }
+            if !(!v3275 || (!v3271)) { break 'b FAULT_EVAL; }
+            if !(!v3281 || (v3280)) { break 'b FAULT_EVAL; }
+            if !(!v3296 || (v3295)) { break 'b FAULT_EVAL; }
+            if !(!v3307 || (v3300)) { break 'b FAULT_EVAL; }
+            if !(!v3314 || (v3313)) { break 'b FAULT_EVAL; }
+            if !(!v3427 || (v3426)) { break 'b FAULT_EVAL; }
+            if !(!v3427 || (v3434 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
+            if !(v3483) { break 'b FAULT_OVERFLOW; }
+            if !(((v3485 >> 11) & 1) == 0) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        15 => 'b: {
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v3488: u64 = (v2227 & 0xe00e00e00e0000u64);
+            let v3489: u64 = (v2228 & 0xe00eu64);
+            let v3490: bool = (v3488 >> 17) & 1 != 0;
+            let v3491: bool = (v3488 >> 18) & 1 != 0;
+            let v3492: bool = (v3488 >> 19) & 1 != 0;
+            let v3493: bool = (v3488 >> 29) & 1 != 0;
+            let v3494: bool = (v3488 >> 30) & 1 != 0;
+            let v3495: bool = (v3488 >> 31) & 1 != 0;
+            let v3496: bool = (v3488 >> 41) & 1 != 0;
+            let v3497: bool = (v3488 >> 42) & 1 != 0;
+            let v3498: bool = (v3488 >> 43) & 1 != 0;
+            let v3499: bool = (v3488 >> 53) & 1 != 0;
+            let v3500: bool = (v3488 >> 54) & 1 != 0;
+            let v3501: bool = (v3488 >> 55) & 1 != 0;
+            let v3502: bool = (v3489 >> 1) & 1 != 0;
+            let v3503: bool = (v3489 >> 2) & 1 != 0;
+            let v3504: bool = (v3489 >> 3) & 1 != 0;
+            let v3505: bool = (v3489 >> 13) & 1 != 0;
+            let v3506: bool = (v3489 >> 14) & 1 != 0;
+            let v3507: bool = (v3489 >> 15) & 1 != 0;
+            let v3508: i64 = ((v3488 & 0xe00e00e0000u64).count_ones() as i64);
+            let v3509: i64 = ((v3488 & 0xe0000000000000u64).count_ones() as i64) + ((v3489 & 0xe00eu64).count_ones() as i64);
+            let v3510: i64 = v3508 * v3509;
+            let v3738: bool = ((v3488 & 0xe00000000e0000u64) != 0);
+            let v3739: bool = ((v3488 & 0xe0000000u64) != 0) || ((v3489 & 0xeu64) != 0);
+            let v3740: bool = ((v3488 & 0xe0000000000u64) != 0) || ((v3489 & 0xe000u64) != 0);
+            let v3741: u64 = ((v3738 as u64) << 0) | ((v3739 as u64) << 1) | ((v3740 as u64) << 2);
+            let v3743: bool = (v3741 == 0x7u64);
+            let v3744: u64 = 0x7u64 & !v3741;
+            let v3745: bool = (v3744 == 0x0u64);
+            let v3746: bool = !v3745;
+            let v3747: bool = !v3746;
+            let v3748: bool = v3743;
+            let v3749: u64 = 0x6u64 & !v3741;
+            let v3750: bool = (v3749 == 0x0u64);
+            let v3751: bool = !v3750;
+            let v3752: bool = !v3751;
+            let v3753: bool = v3743 && v3745;
+            let v3754: u64 = 0x4u64 & !v3741;
+            let v3755: bool = (v3754 == 0x0u64);
+            let v3756: bool = !v3755;
+            let v3757: bool = !v3756;
+            let v3758: bool = v3743 && v3745 && v3750;
+            let v3759: bool = (!(v3752)) | (v3750 && !(v3757));
+            let v3761: bool = (v3741 == 0x6u64);
+            let v3763: bool = v3761;
+            let v3764: bool = (v3741 == 0x5u64);
+            let v3765: u64 = 0x5u64 & !v3741;
+            let v3766: bool = (v3765 == 0x0u64);
+            let v3767: bool = !v3766;
+            let v3768: bool = !v3767;
+            let v3769: bool = v3764;
+            let v3771: bool = v3764 && v3766;
+            let v3772: bool = v3758 | v3771;
+            let v3775: bool = (v3741 == 0x4u64);
+            let v3777: bool = v3775;
+            let v3778: bool = v3772 | v3777;
+            let v3779: bool = (v3741 == 0x3u64);
+            let v3780: u64 = 0x3u64 & !v3741;
+            let v3781: bool = (v3780 == 0x0u64);
+            let v3782: bool = !v3781;
+            let v3783: bool = !v3782;
+            let v3784: bool = v3779;
+            let v3785: u64 = 0x2u64 & !v3741;
+            let v3786: bool = (v3785 == 0x0u64);
+            let v3787: bool = !v3786;
+            let v3788: bool = !v3787;
+            let v3789: bool = v3779 && v3781;
+            let v3791: i64 = if v3779 { 0i64 } else { 1i64 };
+            let v3792: bool = (v3741 == 0x2u64);
+            let v3794: bool = v3792;
+            let v3795: bool = v3789 | v3794;
+            let v3796: i64 = if v3792 { 0i64 } else { v3791 };
+            let v3797: bool = (v3741 == 0x1u64);
+            let v3798: u64 = 0x1u64 & !v3741;
+            let v3799: bool = (v3798 == 0x0u64);
+            let v3800: bool = !v3799;
+            let v3801: bool = !v3800;
+            let v3802: bool = v3797;
+            let v3803: i64 = if v3797 { (-1i64) } else { v3796 };
+            let v3804: bool = (v3741 == 0x0u64);
+            let v3805: i64 = if v3804 { (-1i64) } else { v3803 };
+            let v3807: bool = v3805 == (-1i64);
+            let v3808: bool = (-1i64) == v3805;
+            let v3809: bool = v3492 & v3808;
+            let v3813: bool = v3501 & v3808;
+            let v3818: bool = v3490 & v3808;
+            let v3823: bool = v3499 & v3808;
+            let v3828: bool = v3491 & v3808;
+            let v3833: bool = v3500 & v3808;
+            let v3838: bool = 0i64 == v3805;
+            let v3839: bool = v3495 & v3838;
+            let v3844: bool = v3504 & v3838;
+            let v3849: bool = v3493 & v3838;
+            let v3854: bool = v3502 & v3838;
+            let v3859: bool = v3494 & v3838;
+            let v3864: bool = v3503 & v3838;
+            let v3869: bool = 1i64 == v3805;
+            let v3870: bool = v3498 & v3869;
+            let v3875: bool = v3507 & v3869;
+            let v3880: bool = v3496 & v3869;
+            let v3885: bool = v3505 & v3869;
+            let v3890: bool = v3497 & v3869;
+            let v3895: bool = v3506 & v3869;
+            let v3898: bool = v3809 | v3813;
+            let v3899: bool = v3898 | v3818;
+            let v3900: bool = v3899 | v3823;
+            let v3901: bool = v3900 | v3828;
+            let v3902: bool = v3901 | v3833;
+            let v3903: bool = v3902 | v3839;
+            let v3904: bool = v3903 | v3844;
+            let v3905: bool = v3904 | v3849;
+            let v3906: bool = v3905 | v3854;
+            let v3907: bool = v3906 | v3859;
+            let v3908: bool = v3907 | v3864;
+            let v3909: bool = v3908 | v3870;
+            let v3910: bool = v3909 | v3875;
+            let v3911: bool = v3910 | v3880;
+            let v3912: bool = v3911 | v3885;
+            let v3913: bool = v3912 | v3890;
+            let v3914: bool = v3913 | v3895;
+            let v3915: bool = !v3807;
+            let v3918: u64 = if v3885 { 0u64 } else { 1u64 };
+            let v3920: u64 = if v3880 { 0u64 } else { v3918 };
+            let v3922: u64 = if v3920 <= 1 { (v3920) } else { u64::MAX };
+            let v3923: u64 = if v3875 { 2u64 } else { v3922 };
+            let v3925: u64 = if v3870 { 2u64 } else { v3923 };
+            let v3928: u64 = if v3864 { 1u64 } else { v3925 };
+            let v3931: u64 = if v3859 { 1u64 } else { v3928 };
+            let v3934: u64 = if v3854 { 0u64 } else { v3931 };
+            let v3937: u64 = if v3849 { 0u64 } else { v3934 };
+            let v3940: u64 = if v3844 { 2u64 } else { v3937 };
+            let v3943: u64 = if v3839 { 2u64 } else { v3940 };
+            let v3946: u64 = if v3833 { 1u64 } else { v3943 };
+            let v3949: u64 = if v3828 { 1u64 } else { v3946 };
+            let v3952: u64 = if v3823 { 0u64 } else { v3949 };
+            let v3955: u64 = if v3818 { 0u64 } else { v3952 };
+            let v3958: u64 = if v3813 { 2u64 } else { v3955 };
+            let v3961: u64 = if v3809 { 2u64 } else { v3958 };
+            let v3962: u64 = if v3807 { 0u64 } else { v3961 };
+            let v3964: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v3965: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v3966: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v3967: bool = v3962 == 0;
+            let v3968: bool = v3962 == 1;
+            let v3969: bool = v3967 | v3968;
+            let v3970: bool = v3962 == 2;
+            let v3971: bool = v3969 | v3970;
+            let v3972: u64 = ((v3967 as u64) << 10) | ((v3968 as u64) << 11) | ((v3970 as u64) << 12);
+            let v3973: u64 = v3964 | v3972;
+            let v3974: u64 = v3965 | 0u64;
+            let v3975: u64 = v3966 | 0u64;
+            let v6375: u64 = (v3973 & 0x7ffu64) | ((v3973 & 0xfffffffffffff000u64) >> 1) | ((v3974 & 0x1u64) << 63);
+            let v6376: u64 = ((v3974 & 0xfffffffffffffffeu64) >> 1) | ((v3975 & 0x1u64) << 63);
+            let v6377: u64 = ((v3975 & 0x1fffeu64) >> 1);
+            if !(!v3748 || (v3747)) { break 'b FAULT_EVAL; }
+            if !(!v3753 || (v3752)) { break 'b FAULT_EVAL; }
+            if !(!v3778 || (v3757)) { break 'b FAULT_EVAL; }
+            if !(!v3763 || (!v3759)) { break 'b FAULT_EVAL; }
+            if !(!v3769 || (v3768)) { break 'b FAULT_EVAL; }
+            if !(!v3784 || (v3783)) { break 'b FAULT_EVAL; }
+            if !(!v3795 || (v3788)) { break 'b FAULT_EVAL; }
+            if !(!v3802 || (v3801)) { break 'b FAULT_EVAL; }
+            if !(!v3915 || (v3914)) { break 'b FAULT_EVAL; }
+            if !(!v3915 || (v3922 != u64::MAX)) { break 'b FAULT_OVERFLOW; }
+            if !(v3971) { break 'b FAULT_OVERFLOW; }
+            if !(((v3973 >> 11) & 1) == 0) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        16 => 'b: {
+            let v4072: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4073: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4074: u64 = (s[2] >> 0) & 0xffff;
+            let v4075: bool = (v4072 >> 13) & 1 != 0;
+            let v4076: i64 = if v4075 { 1i64 } else { 0i64 };
+            let v4077: bool = (v4072 >> 21) & 1 != 0;
+            let v4078: i64 = if v4077 { 1i64 } else { 0i64 };
+            let v4079: i64 = v4076 * v4078;
+            let v4080: bool = (v4072 >> 17) & 1 != 0;
+            let v4081: i64 = if v4080 { 1i64 } else { 0i64 };
+            let v4082: bool = (v4072 >> 25) & 1 != 0;
+            let v4083: i64 = if v4082 { 1i64 } else { 0i64 };
+            let v4084: i64 = v4081 * v4083;
+            let v4085: i64 = v4079 + v4084;
+            let v4086: bool = (v4072 >> 29) & 1 != 0;
+            let v4087: i64 = if v4086 { 1i64 } else { 0i64 };
+            let v4088: i64 = v4076 * v4087;
+            let v4089: i64 = v4085 + v4088;
+            let v4090: bool = (v4072 >> 33) & 1 != 0;
+            let v4091: i64 = if v4090 { 1i64 } else { 0i64 };
+            let v4092: i64 = v4081 * v4091;
+            let v4093: i64 = v4089 + v4092;
+            let v4094: i64 = v4078 * v4087;
+            let v4095: i64 = v4093 + v4094;
+            let v4096: i64 = v4083 * v4091;
+            let v4097: i64 = v4095 + v4096;
+            let v4098: bool = (v4072 >> 15) & 1 != 0;
+            let v4099: i64 = if v4098 { 1i64 } else { 0i64 };
+            let v4100: bool = (v4072 >> 23) & 1 != 0;
+            let v4101: i64 = if v4100 { 1i64 } else { 0i64 };
+            let v4102: i64 = v4099 * v4101;
+            let v4103: bool = (v4072 >> 19) & 1 != 0;
+            let v4104: i64 = if v4103 { 1i64 } else { 0i64 };
+            let v4105: bool = (v4072 >> 27) & 1 != 0;
+            let v4106: i64 = if v4105 { 1i64 } else { 0i64 };
+            let v4107: i64 = v4104 * v4106;
+            let v4108: i64 = v4102 + v4107;
+            let v4109: bool = (v4072 >> 31) & 1 != 0;
+            let v4110: i64 = if v4109 { 1i64 } else { 0i64 };
+            let v4111: i64 = v4099 * v4110;
+            let v4112: i64 = v4108 + v4111;
+            let v4113: bool = (v4072 >> 35) & 1 != 0;
+            let v4114: i64 = if v4113 { 1i64 } else { 0i64 };
+            let v4115: i64 = v4104 * v4114;
+            let v4116: i64 = v4112 + v4115;
+            let v4117: i64 = v4101 * v4110;
+            let v4118: i64 = v4116 + v4117;
+            let v4119: i64 = v4106 * v4114;
+            let v4120: i64 = v4118 + v4119;
+            let v4121: i64 = v4097 * v4120;
+            let v4123: u64 = v4072 | 0x2u64;
+            let v4124: u64 = v4073 | 0x0u64;
+            let v4125: u64 = v4074 | 0x0u64;
+            0
+        },
+        17 => 'b: {
+            let v4126: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4127: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4128: u64 = (s[2] >> 0) & 0xffff;
+            let v4129: bool = (v4126 >> 12) & 1 != 0;
+            let v4130: i64 = if v4129 { 1i64 } else { 0i64 };
+            let v4131: bool = (v4126 >> 20) & 1 != 0;
+            let v4132: i64 = if v4131 { 1i64 } else { 0i64 };
+            let v4133: i64 = v4130 * v4132;
+            let v4134: bool = (v4126 >> 16) & 1 != 0;
+            let v4135: i64 = if v4134 { 1i64 } else { 0i64 };
+            let v4136: bool = (v4126 >> 24) & 1 != 0;
+            let v4137: i64 = if v4136 { 1i64 } else { 0i64 };
+            let v4138: i64 = v4135 * v4137;
+            let v4139: i64 = v4133 + v4138;
+            let v4140: bool = (v4126 >> 28) & 1 != 0;
+            let v4141: i64 = if v4140 { 1i64 } else { 0i64 };
+            let v4142: i64 = v4130 * v4141;
+            let v4143: i64 = v4139 + v4142;
+            let v4144: bool = (v4126 >> 32) & 1 != 0;
+            let v4145: i64 = if v4144 { 1i64 } else { 0i64 };
+            let v4146: i64 = v4135 * v4145;
+            let v4147: i64 = v4143 + v4146;
+            let v4148: i64 = v4132 * v4141;
+            let v4149: i64 = v4147 + v4148;
+            let v4150: i64 = v4137 * v4145;
+            let v4151: i64 = v4149 + v4150;
+            let v4152: bool = (v4126 >> 14) & 1 != 0;
+            let v4153: i64 = if v4152 { 1i64 } else { 0i64 };
+            let v4154: bool = (v4126 >> 22) & 1 != 0;
+            let v4155: i64 = if v4154 { 1i64 } else { 0i64 };
+            let v4156: i64 = v4153 * v4155;
+            let v4157: bool = (v4126 >> 18) & 1 != 0;
+            let v4158: i64 = if v4157 { 1i64 } else { 0i64 };
+            let v4159: bool = (v4126 >> 26) & 1 != 0;
+            let v4160: i64 = if v4159 { 1i64 } else { 0i64 };
+            let v4161: i64 = v4158 * v4160;
+            let v4162: i64 = v4156 + v4161;
+            let v4163: bool = (v4126 >> 30) & 1 != 0;
+            let v4164: i64 = if v4163 { 1i64 } else { 0i64 };
+            let v4165: i64 = v4153 * v4164;
+            let v4166: i64 = v4162 + v4165;
+            let v4167: bool = (v4126 >> 34) & 1 != 0;
+            let v4168: i64 = if v4167 { 1i64 } else { 0i64 };
+            let v4169: i64 = v4158 * v4168;
+            let v4170: i64 = v4166 + v4169;
+            let v4171: i64 = v4155 * v4164;
+            let v4172: i64 = v4170 + v4171;
+            let v4173: i64 = v4160 * v4168;
+            let v4174: i64 = v4172 + v4173;
+            let v4175: i64 = v4151 + v4174;
+            let v4177: u64 = v4126 | 0x1u64;
+            let v4178: u64 = v4127 | 0x0u64;
+            let v4179: u64 = v4128 | 0x0u64;
+            0
+        },
+        18 => 'b: {
+            let v4247: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4248: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4249: u64 = (s[2] >> 0) & 0xffff;
+            let v4394: u64 = (s[2] >> 20) & 0x3;
+            let v4395: i64 = (v4394 as i64) + -1;
+            let v4398: u64 = (s[2] >> 22) & 0x3;
+            let v4425: bool = v4395 == (-1i64);
+            let v4426: bool = v4398 == 0;
+            let v4427: bool = v4425 & v4426;
+            let v4428: bool = v4398 == 1;
+            let v4429: bool = v4425 & v4428;
+            let v4430: bool = v4427 | v4429;
+            let v4431: bool = v4398 == 2;
+            let v4432: bool = v4425 & v4431;
+            let v4433: bool = v4430 | v4432;
+            let v4434: bool = v4395 == 0i64;
+            let v4435: bool = v4434 & v4426;
+            let v4436: bool = v4433 | v4435;
+            let v4437: bool = v4434 & v4428;
+            let v4438: bool = v4436 | v4437;
+            let v4439: bool = v4434 & v4431;
+            let v4440: bool = v4438 | v4439;
+            let v4441: bool = v4395 == 1i64;
+            let v4442: bool = v4441 & v4426;
+            let v4443: bool = v4440 | v4442;
+            let v4444: bool = v4441 & v4428;
+            let v4445: bool = v4443 | v4444;
+            let v4446: bool = v4441 & v4431;
+            let v4447: bool = v4445 | v4446;
+            let v4448: u64 = ((v4427 as u64) << 39) | ((v4429 as u64) << 40) | ((v4432 as u64) << 41) | ((v4435 as u64) << 51) | ((v4437 as u64) << 52) | ((v4439 as u64) << 53) | ((v4442 as u64) << 63);
+            let v4449: u64 = ((v4444 as u64) << 0) | ((v4446 as u64) << 1);
+            let v4450: u64 = v4247 | v4448;
+            let v4451: u64 = v4248 | v4449;
+            let v4452: u64 = v4249 | 0u64;
+            if !(v4447) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        19 => 'b: {
+            let v4247: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4248: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4249: u64 = (s[2] >> 0) & 0xffff;
+            let v4470: u64 = (s[2] >> 32) & 0x3;
+            let v4471: i64 = (v4470 as i64) + -1;
+            let v4474: u64 = (s[2] >> 34) & 0x3;
+            let v4486: bool = v4471 == (-1i64);
+            let v4487: bool = v4474 == 0;
+            let v4488: bool = v4486 & v4487;
+            let v4489: bool = v4474 == 1;
+            let v4490: bool = v4486 & v4489;
+            let v4491: bool = v4488 | v4490;
+            let v4492: bool = v4474 == 2;
+            let v4493: bool = v4486 & v4492;
+            let v4494: bool = v4491 | v4493;
+            let v4495: bool = v4471 == 0i64;
+            let v4496: bool = v4495 & v4487;
+            let v4497: bool = v4494 | v4496;
+            let v4498: bool = v4495 & v4489;
+            let v4499: bool = v4497 | v4498;
+            let v4500: bool = v4495 & v4492;
+            let v4501: bool = v4499 | v4500;
+            let v4502: bool = v4471 == 1i64;
+            let v4503: bool = v4502 & v4487;
+            let v4504: bool = v4501 | v4503;
+            let v4505: bool = v4502 & v4489;
+            let v4506: bool = v4504 | v4505;
+            let v4507: bool = v4502 & v4492;
+            let v4508: bool = v4506 | v4507;
+            let v4509: u64 = ((v4488 as u64) << 45) | ((v4490 as u64) << 46) | ((v4493 as u64) << 47) | ((v4496 as u64) << 57) | ((v4498 as u64) << 58) | ((v4500 as u64) << 59);
+            let v4510: u64 = ((v4503 as u64) << 5) | ((v4505 as u64) << 6) | ((v4507 as u64) << 7);
+            let v4511: u64 = v4247 | v4509;
+            let v4512: u64 = v4248 | v4510;
+            let v4513: u64 = v4249 | 0u64;
+            if !(v4508) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        20 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4697: u64 = v4519 | 0x2000u64;
+            let v4698: u64 = v4520 | 0x0u64;
+            let v4699: u64 = v4521 | 0x0u64;
+            0
+        },
+        21 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4731: u64 = v4519 | 0x1000u64;
+            let v4732: u64 = v4520 | 0x0u64;
+            let v4733: u64 = v4521 | 0x0u64;
+            0
+        },
+        22 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4764: u64 = v4519 | 0x20000u64;
+            let v4765: u64 = v4520 | 0x0u64;
+            let v4766: u64 = v4521 | 0x0u64;
+            0
+        },
+        23 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4797: u64 = v4519 | 0x10000u64;
+            let v4798: u64 = v4520 | 0x0u64;
+            let v4799: u64 = v4521 | 0x0u64;
+            0
+        },
+        24 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4831: u64 = v4519 | 0x8000u64;
+            let v4832: u64 = v4520 | 0x0u64;
+            let v4833: u64 = v4521 | 0x0u64;
+            0
+        },
+        25 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4865: u64 = v4519 | 0x4000u64;
+            let v4866: u64 = v4520 | 0x0u64;
+            let v4867: u64 = v4521 | 0x0u64;
+            0
+        },
+        26 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4898: u64 = v4519 | 0x80000u64;
+            let v4899: u64 = v4520 | 0x0u64;
+            let v4900: u64 = v4521 | 0x0u64;
+            0
+        },
+        27 => 'b: {
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4931: u64 = v4519 | 0x40000u64;
+            let v4932: u64 = v4520 | 0x0u64;
+            let v4933: u64 = v4521 | 0x0u64;
+            0
+        },
+        28 => 'b: {
+            let v4953: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4954: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4955: u64 = (s[2] >> 0) & 0xffff;
+            let v5105: u64 = (s[2] >> 24) & 0x3;
+            let v5106: i64 = (v5105 as i64) + -1;
+            let v5109: u64 = (s[2] >> 26) & 0x3;
+            let v5131: bool = v5106 == (-1i64);
+            let v5132: bool = v5109 == 0;
+            let v5133: bool = v5131 & v5132;
+            let v5134: bool = v5109 == 1;
+            let v5135: bool = v5131 & v5134;
+            let v5136: bool = v5133 | v5135;
+            let v5137: bool = v5109 == 2;
+            let v5138: bool = v5131 & v5137;
+            let v5139: bool = v5136 | v5138;
+            let v5140: bool = v5106 == 0i64;
+            let v5141: bool = v5140 & v5132;
+            let v5142: bool = v5139 | v5141;
+            let v5143: bool = v5140 & v5134;
+            let v5144: bool = v5142 | v5143;
+            let v5145: bool = v5140 & v5137;
+            let v5146: bool = v5144 | v5145;
+            let v5147: bool = v5106 == 1i64;
+            let v5148: bool = v5147 & v5132;
+            let v5149: bool = v5146 | v5148;
+            let v5150: bool = v5147 & v5134;
+            let v5151: bool = v5149 | v5150;
+            let v5152: bool = v5147 & v5137;
+            let v5153: bool = v5151 | v5152;
+            let v5154: u64 = ((v5133 as u64) << 11) | ((v5135 as u64) << 12) | ((v5138 as u64) << 13) | ((v5141 as u64) << 23) | ((v5143 as u64) << 24) | ((v5145 as u64) << 25) | ((v5148 as u64) << 35) | ((v5150 as u64) << 36) | ((v5152 as u64) << 37);
+            let v5155: u64 = v4953 | 0u64;
+            let v5156: u64 = v4954 | v5154;
+            let v5157: u64 = v4955 | 0u64;
+            if !(v5153) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        29 => 'b: {
+            let v4953: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4954: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4955: u64 = (s[2] >> 0) & 0xffff;
+            let v5180: u64 = (s[2] >> 36) & 0x3;
+            let v5181: i64 = (v5180 as i64) + -1;
+            let v5184: u64 = (s[2] >> 38) & 0x3;
+            let v5191: bool = v5181 == (-1i64);
+            let v5192: bool = v5184 == 0;
+            let v5193: bool = v5191 & v5192;
+            let v5194: bool = v5184 == 1;
+            let v5195: bool = v5191 & v5194;
+            let v5196: bool = v5193 | v5195;
+            let v5197: bool = v5184 == 2;
+            let v5198: bool = v5191 & v5197;
+            let v5199: bool = v5196 | v5198;
+            let v5200: bool = v5181 == 0i64;
+            let v5201: bool = v5200 & v5192;
+            let v5202: bool = v5199 | v5201;
+            let v5203: bool = v5200 & v5194;
+            let v5204: bool = v5202 | v5203;
+            let v5205: bool = v5200 & v5197;
+            let v5206: bool = v5204 | v5205;
+            let v5207: bool = v5181 == 1i64;
+            let v5208: bool = v5207 & v5192;
+            let v5209: bool = v5206 | v5208;
+            let v5210: bool = v5207 & v5194;
+            let v5211: bool = v5209 | v5210;
+            let v5212: bool = v5207 & v5197;
+            let v5213: bool = v5211 | v5212;
+            let v5214: u64 = ((v5193 as u64) << 17) | ((v5195 as u64) << 18) | ((v5198 as u64) << 19) | ((v5201 as u64) << 29) | ((v5203 as u64) << 30) | ((v5205 as u64) << 31) | ((v5208 as u64) << 41) | ((v5210 as u64) << 42) | ((v5212 as u64) << 43);
+            let v5215: u64 = v4953 | 0u64;
+            let v5216: u64 = v4954 | v5214;
+            let v5217: u64 = v4955 | 0u64;
+            if !(v5213) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        30 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5401: u64 = v5223 | 0x200000u64;
+            let v5402: u64 = v5224 | 0x0u64;
+            let v5403: u64 = v5225 | 0x0u64;
+            0
+        },
+        31 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5435: u64 = v5223 | 0x100000u64;
+            let v5436: u64 = v5224 | 0x0u64;
+            let v5437: u64 = v5225 | 0x0u64;
+            0
+        },
+        32 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5468: u64 = v5223 | 0x2000000u64;
+            let v5469: u64 = v5224 | 0x0u64;
+            let v5470: u64 = v5225 | 0x0u64;
+            0
+        },
+        33 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5501: u64 = v5223 | 0x1000000u64;
+            let v5502: u64 = v5224 | 0x0u64;
+            let v5503: u64 = v5225 | 0x0u64;
+            0
+        },
+        34 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5535: u64 = v5223 | 0x800000u64;
+            let v5536: u64 = v5224 | 0x0u64;
+            let v5537: u64 = v5225 | 0x0u64;
+            0
+        },
+        35 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5569: u64 = v5223 | 0x400000u64;
+            let v5570: u64 = v5224 | 0x0u64;
+            let v5571: u64 = v5225 | 0x0u64;
+            0
+        },
+        36 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5602: u64 = v5223 | 0x8000000u64;
+            let v5603: u64 = v5224 | 0x0u64;
+            let v5604: u64 = v5225 | 0x0u64;
+            0
+        },
+        37 => 'b: {
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5635: u64 = v5223 | 0x4000000u64;
+            let v5636: u64 = v5224 | 0x0u64;
+            let v5637: u64 = v5225 | 0x0u64;
+            0
+        },
+        38 => 'b: {
+            let v5657: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5658: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5659: u64 = (s[2] >> 0) & 0xffff;
+            let v5814: u64 = (s[2] >> 28) & 0x3;
+            let v5815: i64 = (v5814 as i64) + -1;
+            let v5818: u64 = (s[2] >> 30) & 0x3;
+            let v5835: bool = v5815 == (-1i64);
+            let v5836: bool = v5818 == 0;
+            let v5837: bool = v5835 & v5836;
+            let v5838: bool = v5818 == 1;
+            let v5839: bool = v5835 & v5838;
+            let v5840: bool = v5837 | v5839;
+            let v5841: bool = v5818 == 2;
+            let v5842: bool = v5835 & v5841;
+            let v5843: bool = v5840 | v5842;
+            let v5844: bool = v5815 == 0i64;
+            let v5845: bool = v5844 & v5836;
+            let v5846: bool = v5843 | v5845;
+            let v5847: bool = v5844 & v5838;
+            let v5848: bool = v5846 | v5847;
+            let v5849: bool = v5844 & v5841;
+            let v5850: bool = v5848 | v5849;
+            let v5851: bool = v5815 == 1i64;
+            let v5852: bool = v5851 & v5836;
+            let v5853: bool = v5850 | v5852;
+            let v5854: bool = v5851 & v5838;
+            let v5855: bool = v5853 | v5854;
+            let v5856: bool = v5851 & v5841;
+            let v5857: bool = v5855 | v5856;
+            let v5858: u64 = ((v5837 as u64) << 47) | ((v5839 as u64) << 48) | ((v5842 as u64) << 49) | ((v5845 as u64) << 59) | ((v5847 as u64) << 60) | ((v5849 as u64) << 61);
+            let v5859: u64 = ((v5852 as u64) << 7) | ((v5854 as u64) << 8) | ((v5856 as u64) << 9);
+            let v5860: u64 = v5657 | 0u64;
+            let v5861: u64 = v5658 | v5858;
+            let v5862: u64 = v5659 | v5859;
+            if !(v5857) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        39 => 'b: {
+            let v5657: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5658: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5659: u64 = (s[2] >> 0) & 0xffff;
+            let v5890: u64 = (s[2] >> 40) & 0x3;
+            let v5891: i64 = (v5890 as i64) + -1;
+            let v5894: u64 = (s[2] >> 42) & 0x3;
+            let v5896: bool = v5891 == (-1i64);
+            let v5897: bool = v5894 == 0;
+            let v5898: bool = v5896 & v5897;
+            let v5899: bool = v5894 == 1;
+            let v5900: bool = v5896 & v5899;
+            let v5901: bool = v5898 | v5900;
+            let v5902: bool = v5894 == 2;
+            let v5903: bool = v5896 & v5902;
+            let v5904: bool = v5901 | v5903;
+            let v5905: bool = v5891 == 0i64;
+            let v5906: bool = v5905 & v5897;
+            let v5907: bool = v5904 | v5906;
+            let v5908: bool = v5905 & v5899;
+            let v5909: bool = v5907 | v5908;
+            let v5910: bool = v5905 & v5902;
+            let v5911: bool = v5909 | v5910;
+            let v5912: bool = v5891 == 1i64;
+            let v5913: bool = v5912 & v5897;
+            let v5914: bool = v5911 | v5913;
+            let v5915: bool = v5912 & v5899;
+            let v5916: bool = v5914 | v5915;
+            let v5917: bool = v5912 & v5902;
+            let v5918: bool = v5916 | v5917;
+            let v5919: u64 = ((v5898 as u64) << 53) | ((v5900 as u64) << 54) | ((v5903 as u64) << 55);
+            let v5920: u64 = ((v5906 as u64) << 1) | ((v5908 as u64) << 2) | ((v5910 as u64) << 3) | ((v5913 as u64) << 13) | ((v5915 as u64) << 14) | ((v5917 as u64) << 15);
+            let v5921: u64 = v5657 | 0u64;
+            let v5922: u64 = v5658 | v5919;
+            let v5923: u64 = v5659 | v5920;
+            if !(v5918) { break 'b FAULT_OVERFLOW; }
+            0
+        },
+        40 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6107: u64 = v5929 | 0x20000000u64;
+            let v6108: u64 = v5930 | 0x0u64;
+            let v6109: u64 = v5931 | 0x0u64;
+            0
+        },
+        41 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6141: u64 = v5929 | 0x10000000u64;
+            let v6142: u64 = v5930 | 0x0u64;
+            let v6143: u64 = v5931 | 0x0u64;
+            0
+        },
+        42 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6174: u64 = v5929 | 0x200000000u64;
+            let v6175: u64 = v5930 | 0x0u64;
+            let v6176: u64 = v5931 | 0x0u64;
+            0
+        },
+        43 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6207: u64 = v5929 | 0x100000000u64;
+            let v6208: u64 = v5930 | 0x0u64;
+            let v6209: u64 = v5931 | 0x0u64;
+            0
+        },
+        44 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6241: u64 = v5929 | 0x80000000u64;
+            let v6242: u64 = v5930 | 0x0u64;
+            let v6243: u64 = v5931 | 0x0u64;
+            0
+        },
+        45 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6275: u64 = v5929 | 0x40000000u64;
+            let v6276: u64 = v5930 | 0x0u64;
+            let v6277: u64 = v5931 | 0x0u64;
+            0
+        },
+        46 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6308: u64 = v5929 | 0x800000000u64;
+            let v6309: u64 = v5930 | 0x0u64;
+            let v6310: u64 = v5931 | 0x0u64;
+            0
+        },
+        47 => 'b: {
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6341: u64 = v5929 | 0x400000000u64;
+            let v6342: u64 = v5930 | 0x0u64;
+            let v6343: u64 = v5931 | 0x0u64;
+            0
+        },
+        _ => FAULT_OVERFLOW,
     }
 }
 
@@ -2489,11 +4024,12 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let r = build(s, &mut t, k);
             let c = r & 3;
             if c != DISABLED {
-                // one emit site; a slot whose fork TLC counts j times emits j times
-                let mut j = r >> 2;
+                let wide = r >> 2 == 0;
+                let mut j = if wide { 1 } else { r >> 2 };
+                // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+                n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
                 while j > 0 {
                     j -= 1;
-                    n += 1;
                     sink.generated();
                     if c == BUILT {
                         sink.emit(&t);
@@ -2501,10 +4037,12 @@ pub fn successors<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                         sink.overflow();
                     }
                 }
-                if S::PRUNED && c == CONSTRAINED && r >> 2 > 0 {
+                if wide {
+                    sink.overflow();
+                }
+                if S::PRUNED && c == CONSTRAINED {
                     let code = pruned(s, k, &[]);
-                    // once per generated copy, as TLC checks and reports each
-                    let mut j = r >> 2;
+                    let mut j = if wide { 1 } else { r >> 2 };
                     while code != 0 && j > 0 {
                         j -= 1;
                         sink.pruned(code);
@@ -2540,16 +4078,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2571,16 +4114,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2593,16 +4141,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2615,16 +4168,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2646,16 +4204,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2677,16 +4240,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2699,16 +4267,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2721,16 +4294,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2751,16 +4329,21 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2771,176 +4354,190 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
             let v340: u64 = (s[2] >> 0) & 0xffff;
-            let v625: u64 = (v338 & 0x8038038000000000u64);
-            let v626: u64 = (v339 & 0x3803803803u64);
-            let v627: bool = (v625 >> 39) & 1 != 0;
-            let v628: bool = (v625 >> 40) & 1 != 0;
-            let v629: bool = (v625 >> 41) & 1 != 0;
-            let v630: bool = (v625 >> 51) & 1 != 0;
-            let v631: bool = (v625 >> 52) & 1 != 0;
-            let v632: bool = (v625 >> 53) & 1 != 0;
-            let v633: bool = (v625 >> 63) & 1 != 0;
-            let v634: bool = (v626 >> 0) & 1 != 0;
-            let v635: bool = (v626 >> 1) & 1 != 0;
-            let v636: bool = (v626 >> 11) & 1 != 0;
-            let v637: bool = (v626 >> 12) & 1 != 0;
-            let v638: bool = (v626 >> 13) & 1 != 0;
-            let v639: bool = (v626 >> 23) & 1 != 0;
-            let v640: bool = (v626 >> 24) & 1 != 0;
-            let v641: bool = (v626 >> 25) & 1 != 0;
-            let v642: bool = (v626 >> 35) & 1 != 0;
-            let v643: bool = (v626 >> 36) & 1 != 0;
-            let v644: bool = (v626 >> 37) & 1 != 0;
-            let v645: i64 = ((v625 & 0x8038038000000000u64).count_ones() as i64) + ((v626 & 0x3u64).count_ones() as i64);
-            let v646: i64 = ((v626 & 0x3803803800u64).count_ones() as i64);
-            let v647: i64 = v645.wrapping_mul(v646);
-            let v977: bool = ((v625 & 0x38000000000u64) != 0) || ((v626 & 0x3800u64) != 0);
-            let v978: bool = ((v625 & 0x38000000000000u64) != 0) || ((v626 & 0x3800000u64) != 0);
-            let v979: bool = ((v625 & 0x8000000000000000u64) != 0) || ((v626 & 0x3800000003u64) != 0);
-            let v980: u64 = ((v977 as u64) << 0) | ((v978 as u64) << 1) | ((v979 as u64) << 2);
-            let v981: bool = (v980 == 0x7u64);
-            let v982: u64 = 0x7u64 & !v980;
-            let v983: bool = (v982 == 0x0u64);
-            let v984: bool = !v983;
-            let v985: bool = !v984;
-            let v986: bool = v981;
-            let v987: u64 = 0x6u64 & !v980;
-            let v988: bool = (v987 == 0x0u64);
-            let v989: bool = !v988;
-            let v990: bool = !v989;
-            let v991: bool = v981 && v983;
-            let v992: u64 = 0x4u64 & !v980;
-            let v993: bool = (v992 == 0x0u64);
-            let v994: bool = !v993;
-            let v995: bool = !v994;
-            let v996: bool = v981 && v983 && v988;
-            let v997: bool = (v980 == 0x6u64);
-            let v999: bool = v997;
-            let v1000: bool = v991 | v999;
-            let v1002: bool = v997 && v988;
-            let v1003: bool = v996 | v1002;
-            let v1004: bool = (v980 == 0x5u64);
-            let v1005: u64 = 0x5u64 & !v980;
-            let v1006: bool = (v1005 == 0x0u64);
-            let v1007: bool = !v1006;
-            let v1008: bool = !v1007;
-            let v1009: bool = v1004;
-            let v1011: bool = v1004 && v1006;
-            let v1012: bool = v1003 | v1011;
-            let v1014: bool = (v980 == 0x4u64);
-            let v1016: bool = v1014;
-            let v1017: bool = v1012 | v1016;
-            let v1018: bool = (v980 == 0x3u64);
-            let v1019: u64 = 0x3u64 & !v980;
-            let v1020: bool = (v1019 == 0x0u64);
-            let v1021: bool = !v1020;
-            let v1022: bool = !v1021;
-            let v1023: bool = v1018;
-            let v1024: u64 = 0x2u64 & !v980;
-            let v1025: bool = (v1024 == 0x0u64);
-            let v1026: bool = !v1025;
-            let v1027: bool = !v1026;
-            let v1028: bool = v1018 && v1020;
-            let v1029: i64 = if v1018 { 0i64 } else { 1i64 };
-            let v1030: bool = (v980 == 0x2u64);
-            let v1032: bool = v1030;
-            let v1033: bool = v1028 | v1032;
-            let v1034: i64 = if v1030 { 0i64 } else { v1029 };
-            let v1035: bool = (v980 == 0x1u64);
-            let v1036: u64 = 0x1u64 & !v980;
-            let v1037: bool = (v1036 == 0x0u64);
-            let v1038: bool = !v1037;
-            let v1039: bool = !v1038;
-            let v1040: bool = v1035;
-            let v1041: i64 = if v1035 { (-1i64) } else { v1034 };
-            let v1042: bool = (v980 == 0x0u64);
-            let v1043: i64 = if v1042 { (-1i64) } else { v1041 };
-            let v1044: bool = v1043 == (-1i64);
-            let v1052: bool = (-1i64) == v1043;
-            let v1053: bool = v627 & v1052;
-            let v1063: bool = v628 & v1052;
-            let v1074: bool = v629 & v1052;
-            let v1085: bool = 0i64 == v1043;
-            let v1086: bool = v630 & v1085;
-            let v1097: bool = v631 & v1085;
-            let v1108: bool = v632 & v1085;
-            let v1119: bool = 1i64 == v1043;
-            let v1120: bool = v633 & v1119;
-            let v1131: bool = v634 & v1119;
-            let v1142: bool = v635 & v1119;
-            let v1153: bool = v636 & v1052;
-            let v1164: bool = v637 & v1052;
-            let v1175: bool = v638 & v1052;
-            let v1186: bool = v639 & v1085;
-            let v1197: bool = v640 & v1085;
-            let v1208: bool = v641 & v1085;
-            let v1219: bool = v642 & v1119;
-            let v1230: bool = v643 & v1119;
-            let v1241: bool = v644 & v1119;
-            let v1244: bool = v1053 | v1063;
-            let v1245: bool = v1244 | v1074;
-            let v1246: bool = v1245 | v1086;
-            let v1247: bool = v1246 | v1097;
-            let v1248: bool = v1247 | v1108;
-            let v1249: bool = v1248 | v1120;
-            let v1250: bool = v1249 | v1131;
-            let v1251: bool = v1250 | v1142;
-            let v1252: bool = v1251 | v1153;
-            let v1253: bool = v1252 | v1164;
-            let v1254: bool = v1253 | v1175;
-            let v1255: bool = v1254 | v1186;
-            let v1256: bool = v1255 | v1197;
-            let v1257: bool = v1256 | v1208;
-            let v1258: bool = v1257 | v1219;
-            let v1259: bool = v1258 | v1230;
-            let v1260: bool = v1259 | v1241;
-            let v1261: bool = !v1044;
-            let v1262: u64 = if v1230 { 0u64 } else { 1u64 };
-            let v1263: u64 = if v1262 == 0 { 1u64 } else { if v1262 == 1 { 2u64 } else { u64::MAX } };
-            let v1264: u64 = if v1219 { 0u64 } else { v1263 };
-            let v1266: u64 = if v1208 { 2u64 } else { v1264 };
-            let v1268: u64 = if v1197 { 1u64 } else { v1266 };
-            let v1270: u64 = if v1186 { 0u64 } else { v1268 };
-            let v1272: u64 = if v1175 { 2u64 } else { v1270 };
-            let v1274: u64 = if v1164 { 1u64 } else { v1272 };
-            let v1276: u64 = if v1153 { 0u64 } else { v1274 };
-            let v1279: u64 = if v1142 { 2u64 } else { v1276 };
-            let v1282: u64 = if v1131 { 1u64 } else { v1279 };
-            let v1285: u64 = if v1120 { 0u64 } else { v1282 };
-            let v1288: u64 = if v1108 { 2u64 } else { v1285 };
-            let v1291: u64 = if v1097 { 1u64 } else { v1288 };
-            let v1294: u64 = if v1086 { 0u64 } else { v1291 };
-            let v1297: u64 = if v1074 { 2u64 } else { v1294 };
-            let v1300: u64 = if v1063 { 1u64 } else { v1297 };
-            let v1303: u64 = if v1053 { 0u64 } else { v1300 };
-            let v1304: u64 = if v1044 { 0u64 } else { v1303 };
-            let v1305: bool = v1304 == 0;
-            let v1306: bool = v1304 == 2;
-            let v1307: bool = v1305 | v1306;
-            let v1308: u64 = ((v1305 as u64) << 8) | ((v1306 as u64) << 9);
-            let v1309: u64 = v338 | v1308;
-            let v1310: u64 = v339 | 0u64;
-            let v1311: u64 = v340 | 0u64;
-            let k: u32 = ((v647) as u32);
-            if !((!v986 || (v985)) && (!v1000 || (v990)) && (!v1017 || (v995)) && (!v1009 || (v1008)) && (!v1023 || (v1022)) && (!v1033 || (v1027)) && (!v1040 || (v1039)) && (!v1261 || (v1260))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1261 || (v1263 != u64::MAX)) && (v1307)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v1309 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v1310 << 0);
-            t[2] = (t[2] & !0xffff) | (v1311 << 0);
+            let v627: u64 = (v338 & 0x8038038000000000u64);
+            let v628: u64 = (v339 & 0x3803803803u64);
+            let v629: bool = (v627 >> 39) & 1 != 0;
+            let v630: bool = (v627 >> 40) & 1 != 0;
+            let v631: bool = (v627 >> 41) & 1 != 0;
+            let v632: bool = (v627 >> 51) & 1 != 0;
+            let v633: bool = (v627 >> 52) & 1 != 0;
+            let v634: bool = (v627 >> 53) & 1 != 0;
+            let v635: bool = (v627 >> 63) & 1 != 0;
+            let v636: bool = (v628 >> 0) & 1 != 0;
+            let v637: bool = (v628 >> 1) & 1 != 0;
+            let v638: bool = (v628 >> 11) & 1 != 0;
+            let v639: bool = (v628 >> 12) & 1 != 0;
+            let v640: bool = (v628 >> 13) & 1 != 0;
+            let v641: bool = (v628 >> 23) & 1 != 0;
+            let v642: bool = (v628 >> 24) & 1 != 0;
+            let v643: bool = (v628 >> 25) & 1 != 0;
+            let v644: bool = (v628 >> 35) & 1 != 0;
+            let v645: bool = (v628 >> 36) & 1 != 0;
+            let v646: bool = (v628 >> 37) & 1 != 0;
+            let v647: i64 = ((v627 & 0x8038038000000000u64).count_ones() as i64) + ((v628 & 0x3u64).count_ones() as i64);
+            let v648: i64 = ((v628 & 0x3803803800u64).count_ones() as i64);
+            let v649: i64 = v647 * v648;
+            let v877: bool = ((v627 & 0x38000000000u64) != 0) || ((v628 & 0x3800u64) != 0);
+            let v878: bool = ((v627 & 0x38000000000000u64) != 0) || ((v628 & 0x3800000u64) != 0);
+            let v879: bool = ((v627 & 0x8000000000000000u64) != 0) || ((v628 & 0x3800000003u64) != 0);
+            let v880: u64 = ((v877 as u64) << 0) | ((v878 as u64) << 1) | ((v879 as u64) << 2);
+            let v882: bool = (v880 == 0x7u64);
+            let v883: u64 = 0x7u64 & !v880;
+            let v884: bool = (v883 == 0x0u64);
+            let v885: bool = !v884;
+            let v886: bool = !v885;
+            let v887: bool = v882;
+            let v888: u64 = 0x6u64 & !v880;
+            let v889: bool = (v888 == 0x0u64);
+            let v890: bool = !v889;
+            let v891: bool = !v890;
+            let v892: bool = v882 && v884;
+            let v893: u64 = 0x4u64 & !v880;
+            let v894: bool = (v893 == 0x0u64);
+            let v895: bool = !v894;
+            let v896: bool = !v895;
+            let v897: bool = v882 && v884 && v889;
+            let v898: bool = (!(v891)) | (v889 && !(v896));
+            let v900: bool = (v880 == 0x6u64);
+            let v902: bool = v900;
+            let v903: bool = (v880 == 0x5u64);
+            let v904: u64 = 0x5u64 & !v880;
+            let v905: bool = (v904 == 0x0u64);
+            let v906: bool = !v905;
+            let v907: bool = !v906;
+            let v908: bool = v903;
+            let v910: bool = v903 && v905;
+            let v911: bool = v897 | v910;
+            let v914: bool = (v880 == 0x4u64);
+            let v916: bool = v914;
+            let v917: bool = v911 | v916;
+            let v918: bool = (v880 == 0x3u64);
+            let v919: u64 = 0x3u64 & !v880;
+            let v920: bool = (v919 == 0x0u64);
+            let v921: bool = !v920;
+            let v922: bool = !v921;
+            let v923: bool = v918;
+            let v924: u64 = 0x2u64 & !v880;
+            let v925: bool = (v924 == 0x0u64);
+            let v926: bool = !v925;
+            let v927: bool = !v926;
+            let v928: bool = v918 && v920;
+            let v930: i64 = if v918 { 0i64 } else { 1i64 };
+            let v931: bool = (v880 == 0x2u64);
+            let v933: bool = v931;
+            let v934: bool = v928 | v933;
+            let v935: i64 = if v931 { 0i64 } else { v930 };
+            let v936: bool = (v880 == 0x1u64);
+            let v937: u64 = 0x1u64 & !v880;
+            let v938: bool = (v937 == 0x0u64);
+            let v939: bool = !v938;
+            let v940: bool = !v939;
+            let v941: bool = v936;
+            let v942: i64 = if v936 { (-1i64) } else { v935 };
+            let v943: bool = (v880 == 0x0u64);
+            let v944: i64 = if v943 { (-1i64) } else { v942 };
+            let v946: bool = v944 == (-1i64);
+            let v947: bool = (-1i64) == v944;
+            let v948: bool = v631 & v947;
+            let v952: bool = v640 & v947;
+            let v957: bool = v629 & v947;
+            let v962: bool = v638 & v947;
+            let v967: bool = v630 & v947;
+            let v972: bool = v639 & v947;
+            let v977: bool = 0i64 == v944;
+            let v978: bool = v634 & v977;
+            let v983: bool = v643 & v977;
+            let v988: bool = v632 & v977;
+            let v993: bool = v641 & v977;
+            let v998: bool = v633 & v977;
+            let v1003: bool = v642 & v977;
+            let v1008: bool = 1i64 == v944;
+            let v1009: bool = v637 & v1008;
+            let v1014: bool = v646 & v1008;
+            let v1019: bool = v635 & v1008;
+            let v1024: bool = v644 & v1008;
+            let v1029: bool = v636 & v1008;
+            let v1034: bool = v645 & v1008;
+            let v1037: bool = v948 | v952;
+            let v1038: bool = v1037 | v957;
+            let v1039: bool = v1038 | v962;
+            let v1040: bool = v1039 | v967;
+            let v1041: bool = v1040 | v972;
+            let v1042: bool = v1041 | v978;
+            let v1043: bool = v1042 | v983;
+            let v1044: bool = v1043 | v988;
+            let v1045: bool = v1044 | v993;
+            let v1046: bool = v1045 | v998;
+            let v1047: bool = v1046 | v1003;
+            let v1048: bool = v1047 | v1009;
+            let v1049: bool = v1048 | v1014;
+            let v1050: bool = v1049 | v1019;
+            let v1051: bool = v1050 | v1024;
+            let v1052: bool = v1051 | v1029;
+            let v1053: bool = v1052 | v1034;
+            let v1054: bool = !v946;
+            let v1057: u64 = if v1024 { 0u64 } else { 1u64 };
+            let v1059: u64 = if v1019 { 0u64 } else { v1057 };
+            let v1061: u64 = if v1059 <= 1 { (v1059) } else { u64::MAX };
+            let v1062: u64 = if v1014 { 2u64 } else { v1061 };
+            let v1064: u64 = if v1009 { 2u64 } else { v1062 };
+            let v1067: u64 = if v1003 { 1u64 } else { v1064 };
+            let v1070: u64 = if v998 { 1u64 } else { v1067 };
+            let v1073: u64 = if v993 { 0u64 } else { v1070 };
+            let v1076: u64 = if v988 { 0u64 } else { v1073 };
+            let v1079: u64 = if v983 { 2u64 } else { v1076 };
+            let v1082: u64 = if v978 { 2u64 } else { v1079 };
+            let v1085: u64 = if v972 { 1u64 } else { v1082 };
+            let v1088: u64 = if v967 { 1u64 } else { v1085 };
+            let v1091: u64 = if v962 { 0u64 } else { v1088 };
+            let v1094: u64 = if v957 { 0u64 } else { v1091 };
+            let v1097: u64 = if v952 { 2u64 } else { v1094 };
+            let v1100: u64 = if v948 { 2u64 } else { v1097 };
+            let v1101: u64 = if v946 { 0u64 } else { v1100 };
+            let v1103: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v1104: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v1105: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v1106: bool = v1101 == 0;
+            let v1107: bool = v1101 == 1;
+            let v1108: bool = v1106 | v1107;
+            let v1109: bool = v1101 == 2;
+            let v1110: bool = v1108 | v1109;
+            let v1111: u64 = ((v1106 as u64) << 8) | ((v1107 as u64) << 9) | ((v1109 as u64) << 10);
+            let v1112: u64 = v1103 | v1111;
+            let v1113: u64 = v1104 | 0u64;
+            let v1114: u64 = v1105 | 0u64;
+            let v6360: u64 = (v1112 & 0x1ffu64) | ((v1112 & 0xfffffffffffffc00u64) >> 1) | ((v1113 & 0x1u64) << 63);
+            let v6361: u64 = ((v1113 & 0xfffffffffffffffeu64) >> 1) | ((v1114 & 0x1u64) << 63);
+            let v6362: u64 = ((v1114 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v649) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v887 || (v886)) && (!v892 || (v891)) && (!v917 || (v896)) && (!v902 || (!v898)) && (!v908 || (v907)) && (!v923 || (v922)) && (!v934 || (v927)) && (!v941 || (v940)) && (!v1054 || (v1053))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1054 || (v1061 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1110) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v1112 >> 9) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6360 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6361 << 0);
+            t[2] = (t[2] & !0xffff) | (v6362 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -2951,177 +4548,191 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
             let v340: u64 = (s[2] >> 0) & 0xffff;
-            let v1312: u64 = (v338 & 0x8038038000000000u64);
-            let v1313: u64 = (v339 & 0x3803800000000003u64);
-            let v1314: u64 = (v340 & 0x380u64);
-            let v1315: bool = (v1312 >> 39) & 1 != 0;
-            let v1316: bool = (v1312 >> 40) & 1 != 0;
-            let v1317: bool = (v1312 >> 41) & 1 != 0;
-            let v1318: bool = (v1312 >> 51) & 1 != 0;
-            let v1319: bool = (v1312 >> 52) & 1 != 0;
-            let v1320: bool = (v1312 >> 53) & 1 != 0;
-            let v1321: bool = (v1312 >> 63) & 1 != 0;
-            let v1322: bool = (v1313 >> 0) & 1 != 0;
-            let v1323: bool = (v1313 >> 1) & 1 != 0;
-            let v1324: bool = (v1313 >> 47) & 1 != 0;
-            let v1325: bool = (v1313 >> 48) & 1 != 0;
-            let v1326: bool = (v1313 >> 49) & 1 != 0;
-            let v1327: bool = (v1313 >> 59) & 1 != 0;
-            let v1328: bool = (v1313 >> 60) & 1 != 0;
-            let v1329: bool = (v1313 >> 61) & 1 != 0;
-            let v1330: bool = (v1314 >> 7) & 1 != 0;
-            let v1331: bool = (v1314 >> 8) & 1 != 0;
-            let v1332: bool = (v1314 >> 9) & 1 != 0;
-            let v1333: i64 = ((v1312 & 0x8038038000000000u64).count_ones() as i64) + ((v1313 & 0x3u64).count_ones() as i64);
-            let v1334: i64 = ((v1313 & 0x3803800000000000u64).count_ones() as i64) + ((v1314 & 0x380u64).count_ones() as i64);
-            let v1335: i64 = v1333.wrapping_mul(v1334);
-            let v1665: bool = ((v1312 & 0x38000000000u64) != 0) || ((v1313 & 0x3800000000000u64) != 0);
-            let v1666: bool = ((v1312 & 0x38000000000000u64) != 0) || ((v1313 & 0x3800000000000000u64) != 0);
-            let v1667: bool = ((v1312 & 0x8000000000000000u64) != 0) || ((v1313 & 0x3u64) != 0) || ((v1314 & 0x380u64) != 0);
-            let v1668: u64 = ((v1665 as u64) << 0) | ((v1666 as u64) << 1) | ((v1667 as u64) << 2);
-            let v1669: bool = (v1668 == 0x7u64);
-            let v1670: u64 = 0x7u64 & !v1668;
-            let v1671: bool = (v1670 == 0x0u64);
-            let v1672: bool = !v1671;
-            let v1673: bool = !v1672;
-            let v1674: bool = v1669;
-            let v1675: u64 = 0x6u64 & !v1668;
-            let v1676: bool = (v1675 == 0x0u64);
-            let v1677: bool = !v1676;
-            let v1678: bool = !v1677;
-            let v1679: bool = v1669 && v1671;
-            let v1680: u64 = 0x4u64 & !v1668;
-            let v1681: bool = (v1680 == 0x0u64);
-            let v1682: bool = !v1681;
-            let v1683: bool = !v1682;
-            let v1684: bool = v1669 && v1671 && v1676;
-            let v1685: bool = (v1668 == 0x6u64);
-            let v1687: bool = v1685;
-            let v1688: bool = v1679 | v1687;
-            let v1690: bool = v1685 && v1676;
-            let v1691: bool = v1684 | v1690;
-            let v1692: bool = (v1668 == 0x5u64);
-            let v1693: u64 = 0x5u64 & !v1668;
-            let v1694: bool = (v1693 == 0x0u64);
-            let v1695: bool = !v1694;
-            let v1696: bool = !v1695;
-            let v1697: bool = v1692;
-            let v1699: bool = v1692 && v1694;
-            let v1700: bool = v1691 | v1699;
-            let v1702: bool = (v1668 == 0x4u64);
-            let v1704: bool = v1702;
-            let v1705: bool = v1700 | v1704;
-            let v1706: bool = (v1668 == 0x3u64);
-            let v1707: u64 = 0x3u64 & !v1668;
-            let v1708: bool = (v1707 == 0x0u64);
-            let v1709: bool = !v1708;
-            let v1710: bool = !v1709;
-            let v1711: bool = v1706;
-            let v1712: u64 = 0x2u64 & !v1668;
-            let v1713: bool = (v1712 == 0x0u64);
-            let v1714: bool = !v1713;
-            let v1715: bool = !v1714;
-            let v1716: bool = v1706 && v1708;
-            let v1717: i64 = if v1706 { 0i64 } else { 1i64 };
-            let v1718: bool = (v1668 == 0x2u64);
-            let v1720: bool = v1718;
-            let v1721: bool = v1716 | v1720;
-            let v1722: i64 = if v1718 { 0i64 } else { v1717 };
-            let v1723: bool = (v1668 == 0x1u64);
-            let v1724: u64 = 0x1u64 & !v1668;
-            let v1725: bool = (v1724 == 0x0u64);
-            let v1726: bool = !v1725;
-            let v1727: bool = !v1726;
-            let v1728: bool = v1723;
-            let v1729: i64 = if v1723 { (-1i64) } else { v1722 };
-            let v1730: bool = (v1668 == 0x0u64);
-            let v1731: i64 = if v1730 { (-1i64) } else { v1729 };
-            let v1732: bool = v1731 == (-1i64);
-            let v1740: bool = (-1i64) == v1731;
-            let v1741: bool = v1315 & v1740;
-            let v1751: bool = v1316 & v1740;
-            let v1762: bool = v1317 & v1740;
-            let v1773: bool = 0i64 == v1731;
-            let v1774: bool = v1318 & v1773;
-            let v1785: bool = v1319 & v1773;
-            let v1796: bool = v1320 & v1773;
-            let v1807: bool = 1i64 == v1731;
-            let v1808: bool = v1321 & v1807;
-            let v1819: bool = v1322 & v1807;
-            let v1830: bool = v1323 & v1807;
-            let v1841: bool = v1324 & v1740;
-            let v1852: bool = v1325 & v1740;
-            let v1863: bool = v1326 & v1740;
-            let v1874: bool = v1327 & v1773;
-            let v1885: bool = v1328 & v1773;
-            let v1896: bool = v1329 & v1773;
-            let v1907: bool = v1330 & v1807;
-            let v1918: bool = v1331 & v1807;
-            let v1929: bool = v1332 & v1807;
-            let v1932: bool = v1741 | v1751;
-            let v1933: bool = v1932 | v1762;
-            let v1934: bool = v1933 | v1774;
-            let v1935: bool = v1934 | v1785;
-            let v1936: bool = v1935 | v1796;
-            let v1937: bool = v1936 | v1808;
-            let v1938: bool = v1937 | v1819;
-            let v1939: bool = v1938 | v1830;
-            let v1940: bool = v1939 | v1841;
-            let v1941: bool = v1940 | v1852;
-            let v1942: bool = v1941 | v1863;
-            let v1943: bool = v1942 | v1874;
-            let v1944: bool = v1943 | v1885;
-            let v1945: bool = v1944 | v1896;
-            let v1946: bool = v1945 | v1907;
-            let v1947: bool = v1946 | v1918;
-            let v1948: bool = v1947 | v1929;
-            let v1949: bool = !v1732;
-            let v1950: u64 = if v1918 { 0u64 } else { 1u64 };
-            let v1951: u64 = if v1950 == 0 { 1u64 } else { if v1950 == 1 { 2u64 } else { u64::MAX } };
-            let v1952: u64 = if v1907 { 0u64 } else { v1951 };
-            let v1954: u64 = if v1896 { 2u64 } else { v1952 };
-            let v1956: u64 = if v1885 { 1u64 } else { v1954 };
-            let v1958: u64 = if v1874 { 0u64 } else { v1956 };
-            let v1960: u64 = if v1863 { 2u64 } else { v1958 };
-            let v1962: u64 = if v1852 { 1u64 } else { v1960 };
-            let v1964: u64 = if v1841 { 0u64 } else { v1962 };
-            let v1967: u64 = if v1830 { 2u64 } else { v1964 };
-            let v1970: u64 = if v1819 { 1u64 } else { v1967 };
-            let v1973: u64 = if v1808 { 0u64 } else { v1970 };
-            let v1976: u64 = if v1796 { 2u64 } else { v1973 };
-            let v1979: u64 = if v1785 { 1u64 } else { v1976 };
-            let v1982: u64 = if v1774 { 0u64 } else { v1979 };
-            let v1985: u64 = if v1762 { 2u64 } else { v1982 };
-            let v1988: u64 = if v1751 { 1u64 } else { v1985 };
-            let v1991: u64 = if v1741 { 0u64 } else { v1988 };
-            let v1992: u64 = if v1732 { 0u64 } else { v1991 };
-            let v1993: bool = v1992 == 0;
-            let v1994: bool = v1992 == 2;
-            let v1995: bool = v1993 | v1994;
-            let v1996: u64 = ((v1993 as u64) << 8) | ((v1994 as u64) << 9);
-            let v1997: u64 = v338 | v1996;
-            let v1998: u64 = v339 | 0u64;
-            let v1999: u64 = v340 | 0u64;
-            let k: u32 = ((v1335) as u32);
-            if !((!v1674 || (v1673)) && (!v1688 || (v1678)) && (!v1705 || (v1683)) && (!v1697 || (v1696)) && (!v1711 || (v1710)) && (!v1721 || (v1715)) && (!v1728 || (v1727)) && (!v1949 || (v1948))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v1949 || (v1951 != u64::MAX)) && (v1995)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v1997 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v1998 << 0);
-            t[2] = (t[2] & !0xffff) | (v1999 << 0);
+            let v1115: u64 = (v338 & 0x8038038000000000u64);
+            let v1116: u64 = (v339 & 0x3803800000000003u64);
+            let v1117: u64 = (v340 & 0x380u64);
+            let v1118: bool = (v1115 >> 39) & 1 != 0;
+            let v1119: bool = (v1115 >> 40) & 1 != 0;
+            let v1120: bool = (v1115 >> 41) & 1 != 0;
+            let v1121: bool = (v1115 >> 51) & 1 != 0;
+            let v1122: bool = (v1115 >> 52) & 1 != 0;
+            let v1123: bool = (v1115 >> 53) & 1 != 0;
+            let v1124: bool = (v1115 >> 63) & 1 != 0;
+            let v1125: bool = (v1116 >> 0) & 1 != 0;
+            let v1126: bool = (v1116 >> 1) & 1 != 0;
+            let v1127: bool = (v1116 >> 47) & 1 != 0;
+            let v1128: bool = (v1116 >> 48) & 1 != 0;
+            let v1129: bool = (v1116 >> 49) & 1 != 0;
+            let v1130: bool = (v1116 >> 59) & 1 != 0;
+            let v1131: bool = (v1116 >> 60) & 1 != 0;
+            let v1132: bool = (v1116 >> 61) & 1 != 0;
+            let v1133: bool = (v1117 >> 7) & 1 != 0;
+            let v1134: bool = (v1117 >> 8) & 1 != 0;
+            let v1135: bool = (v1117 >> 9) & 1 != 0;
+            let v1136: i64 = ((v1115 & 0x8038038000000000u64).count_ones() as i64) + ((v1116 & 0x3u64).count_ones() as i64);
+            let v1137: i64 = ((v1116 & 0x3803800000000000u64).count_ones() as i64) + ((v1117 & 0x380u64).count_ones() as i64);
+            let v1138: i64 = v1136 * v1137;
+            let v1366: bool = ((v1115 & 0x38000000000u64) != 0) || ((v1116 & 0x3800000000000u64) != 0);
+            let v1367: bool = ((v1115 & 0x38000000000000u64) != 0) || ((v1116 & 0x3800000000000000u64) != 0);
+            let v1368: bool = ((v1115 & 0x8000000000000000u64) != 0) || ((v1116 & 0x3u64) != 0) || ((v1117 & 0x380u64) != 0);
+            let v1369: u64 = ((v1366 as u64) << 0) | ((v1367 as u64) << 1) | ((v1368 as u64) << 2);
+            let v1371: bool = (v1369 == 0x7u64);
+            let v1372: u64 = 0x7u64 & !v1369;
+            let v1373: bool = (v1372 == 0x0u64);
+            let v1374: bool = !v1373;
+            let v1375: bool = !v1374;
+            let v1376: bool = v1371;
+            let v1377: u64 = 0x6u64 & !v1369;
+            let v1378: bool = (v1377 == 0x0u64);
+            let v1379: bool = !v1378;
+            let v1380: bool = !v1379;
+            let v1381: bool = v1371 && v1373;
+            let v1382: u64 = 0x4u64 & !v1369;
+            let v1383: bool = (v1382 == 0x0u64);
+            let v1384: bool = !v1383;
+            let v1385: bool = !v1384;
+            let v1386: bool = v1371 && v1373 && v1378;
+            let v1387: bool = (!(v1380)) | (v1378 && !(v1385));
+            let v1389: bool = (v1369 == 0x6u64);
+            let v1391: bool = v1389;
+            let v1392: bool = (v1369 == 0x5u64);
+            let v1393: u64 = 0x5u64 & !v1369;
+            let v1394: bool = (v1393 == 0x0u64);
+            let v1395: bool = !v1394;
+            let v1396: bool = !v1395;
+            let v1397: bool = v1392;
+            let v1399: bool = v1392 && v1394;
+            let v1400: bool = v1386 | v1399;
+            let v1403: bool = (v1369 == 0x4u64);
+            let v1405: bool = v1403;
+            let v1406: bool = v1400 | v1405;
+            let v1407: bool = (v1369 == 0x3u64);
+            let v1408: u64 = 0x3u64 & !v1369;
+            let v1409: bool = (v1408 == 0x0u64);
+            let v1410: bool = !v1409;
+            let v1411: bool = !v1410;
+            let v1412: bool = v1407;
+            let v1413: u64 = 0x2u64 & !v1369;
+            let v1414: bool = (v1413 == 0x0u64);
+            let v1415: bool = !v1414;
+            let v1416: bool = !v1415;
+            let v1417: bool = v1407 && v1409;
+            let v1419: i64 = if v1407 { 0i64 } else { 1i64 };
+            let v1420: bool = (v1369 == 0x2u64);
+            let v1422: bool = v1420;
+            let v1423: bool = v1417 | v1422;
+            let v1424: i64 = if v1420 { 0i64 } else { v1419 };
+            let v1425: bool = (v1369 == 0x1u64);
+            let v1426: u64 = 0x1u64 & !v1369;
+            let v1427: bool = (v1426 == 0x0u64);
+            let v1428: bool = !v1427;
+            let v1429: bool = !v1428;
+            let v1430: bool = v1425;
+            let v1431: i64 = if v1425 { (-1i64) } else { v1424 };
+            let v1432: bool = (v1369 == 0x0u64);
+            let v1433: i64 = if v1432 { (-1i64) } else { v1431 };
+            let v1435: bool = v1433 == (-1i64);
+            let v1436: bool = (-1i64) == v1433;
+            let v1437: bool = v1120 & v1436;
+            let v1441: bool = v1129 & v1436;
+            let v1446: bool = v1118 & v1436;
+            let v1451: bool = v1127 & v1436;
+            let v1456: bool = v1119 & v1436;
+            let v1461: bool = v1128 & v1436;
+            let v1466: bool = 0i64 == v1433;
+            let v1467: bool = v1123 & v1466;
+            let v1472: bool = v1132 & v1466;
+            let v1477: bool = v1121 & v1466;
+            let v1482: bool = v1130 & v1466;
+            let v1487: bool = v1122 & v1466;
+            let v1492: bool = v1131 & v1466;
+            let v1497: bool = 1i64 == v1433;
+            let v1498: bool = v1126 & v1497;
+            let v1503: bool = v1135 & v1497;
+            let v1508: bool = v1124 & v1497;
+            let v1513: bool = v1133 & v1497;
+            let v1518: bool = v1125 & v1497;
+            let v1523: bool = v1134 & v1497;
+            let v1526: bool = v1437 | v1441;
+            let v1527: bool = v1526 | v1446;
+            let v1528: bool = v1527 | v1451;
+            let v1529: bool = v1528 | v1456;
+            let v1530: bool = v1529 | v1461;
+            let v1531: bool = v1530 | v1467;
+            let v1532: bool = v1531 | v1472;
+            let v1533: bool = v1532 | v1477;
+            let v1534: bool = v1533 | v1482;
+            let v1535: bool = v1534 | v1487;
+            let v1536: bool = v1535 | v1492;
+            let v1537: bool = v1536 | v1498;
+            let v1538: bool = v1537 | v1503;
+            let v1539: bool = v1538 | v1508;
+            let v1540: bool = v1539 | v1513;
+            let v1541: bool = v1540 | v1518;
+            let v1542: bool = v1541 | v1523;
+            let v1543: bool = !v1435;
+            let v1546: u64 = if v1513 { 0u64 } else { 1u64 };
+            let v1548: u64 = if v1508 { 0u64 } else { v1546 };
+            let v1550: u64 = if v1548 <= 1 { (v1548) } else { u64::MAX };
+            let v1551: u64 = if v1503 { 2u64 } else { v1550 };
+            let v1553: u64 = if v1498 { 2u64 } else { v1551 };
+            let v1556: u64 = if v1492 { 1u64 } else { v1553 };
+            let v1559: u64 = if v1487 { 1u64 } else { v1556 };
+            let v1562: u64 = if v1482 { 0u64 } else { v1559 };
+            let v1565: u64 = if v1477 { 0u64 } else { v1562 };
+            let v1568: u64 = if v1472 { 2u64 } else { v1565 };
+            let v1571: u64 = if v1467 { 2u64 } else { v1568 };
+            let v1574: u64 = if v1461 { 1u64 } else { v1571 };
+            let v1577: u64 = if v1456 { 1u64 } else { v1574 };
+            let v1580: u64 = if v1451 { 0u64 } else { v1577 };
+            let v1583: u64 = if v1446 { 0u64 } else { v1580 };
+            let v1586: u64 = if v1441 { 2u64 } else { v1583 };
+            let v1589: u64 = if v1437 { 2u64 } else { v1586 };
+            let v1590: u64 = if v1435 { 0u64 } else { v1589 };
+            let v1592: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v1593: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v1594: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v1595: bool = v1590 == 0;
+            let v1596: bool = v1590 == 1;
+            let v1597: bool = v1595 | v1596;
+            let v1598: bool = v1590 == 2;
+            let v1599: bool = v1597 | v1598;
+            let v1600: u64 = ((v1595 as u64) << 8) | ((v1596 as u64) << 9) | ((v1598 as u64) << 10);
+            let v1601: u64 = v1592 | v1600;
+            let v1602: u64 = v1593 | 0u64;
+            let v1603: u64 = v1594 | 0u64;
+            let v6363: u64 = (v1601 & 0x1ffu64) | ((v1601 & 0xfffffffffffffc00u64) >> 1) | ((v1602 & 0x1u64) << 63);
+            let v6364: u64 = ((v1602 & 0xfffffffffffffffeu64) >> 1) | ((v1603 & 0x1u64) << 63);
+            let v6365: u64 = ((v1603 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v1138) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v1376 || (v1375)) && (!v1381 || (v1380)) && (!v1406 || (v1385)) && (!v1391 || (!v1387)) && (!v1397 || (v1396)) && (!v1412 || (v1411)) && (!v1423 || (v1416)) && (!v1430 || (v1429)) && (!v1543 || (v1542))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v1543 || (v1550 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v1599) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v1601 >> 9) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6363 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6364 << 0);
+            t[2] = (t[2] & !0xffff) | (v6365 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -3132,176 +4743,190 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
             let v338: u64 = (s[0] >> 0) & 0xffffffffffffffff;
             let v339: u64 = (s[1] >> 0) & 0xffffffffffffffff;
             let v340: u64 = (s[2] >> 0) & 0xffff;
-            let v2000: u64 = (v339 & 0x3803803803803800u64);
-            let v2001: u64 = (v340 & 0x380u64);
-            let v2002: bool = (v2000 >> 11) & 1 != 0;
-            let v2003: bool = (v2000 >> 12) & 1 != 0;
-            let v2004: bool = (v2000 >> 13) & 1 != 0;
-            let v2005: bool = (v2000 >> 23) & 1 != 0;
-            let v2006: bool = (v2000 >> 24) & 1 != 0;
-            let v2007: bool = (v2000 >> 25) & 1 != 0;
-            let v2008: bool = (v2000 >> 35) & 1 != 0;
-            let v2009: bool = (v2000 >> 36) & 1 != 0;
-            let v2010: bool = (v2000 >> 37) & 1 != 0;
-            let v2011: bool = (v2000 >> 47) & 1 != 0;
-            let v2012: bool = (v2000 >> 48) & 1 != 0;
-            let v2013: bool = (v2000 >> 49) & 1 != 0;
-            let v2014: bool = (v2000 >> 59) & 1 != 0;
-            let v2015: bool = (v2000 >> 60) & 1 != 0;
-            let v2016: bool = (v2000 >> 61) & 1 != 0;
-            let v2017: bool = (v2001 >> 7) & 1 != 0;
-            let v2018: bool = (v2001 >> 8) & 1 != 0;
-            let v2019: bool = (v2001 >> 9) & 1 != 0;
-            let v2020: i64 = ((v2000 & 0x3803803800u64).count_ones() as i64);
-            let v2021: i64 = ((v2000 & 0x3803800000000000u64).count_ones() as i64) + ((v2001 & 0x380u64).count_ones() as i64);
-            let v2022: i64 = v2020.wrapping_mul(v2021);
-            let v2352: bool = ((v2000 & 0x3800000003800u64) != 0);
-            let v2353: bool = ((v2000 & 0x3800000003800000u64) != 0);
-            let v2354: bool = ((v2000 & 0x3800000000u64) != 0) || ((v2001 & 0x380u64) != 0);
-            let v2355: u64 = ((v2352 as u64) << 0) | ((v2353 as u64) << 1) | ((v2354 as u64) << 2);
-            let v2356: bool = (v2355 == 0x7u64);
-            let v2357: u64 = 0x7u64 & !v2355;
-            let v2358: bool = (v2357 == 0x0u64);
-            let v2359: bool = !v2358;
-            let v2360: bool = !v2359;
-            let v2361: bool = v2356;
-            let v2362: u64 = 0x6u64 & !v2355;
-            let v2363: bool = (v2362 == 0x0u64);
-            let v2364: bool = !v2363;
-            let v2365: bool = !v2364;
-            let v2366: bool = v2356 && v2358;
-            let v2367: u64 = 0x4u64 & !v2355;
-            let v2368: bool = (v2367 == 0x0u64);
-            let v2369: bool = !v2368;
-            let v2370: bool = !v2369;
-            let v2371: bool = v2356 && v2358 && v2363;
-            let v2372: bool = (v2355 == 0x6u64);
-            let v2374: bool = v2372;
-            let v2375: bool = v2366 | v2374;
-            let v2377: bool = v2372 && v2363;
-            let v2378: bool = v2371 | v2377;
-            let v2379: bool = (v2355 == 0x5u64);
-            let v2380: u64 = 0x5u64 & !v2355;
-            let v2381: bool = (v2380 == 0x0u64);
-            let v2382: bool = !v2381;
-            let v2383: bool = !v2382;
-            let v2384: bool = v2379;
-            let v2386: bool = v2379 && v2381;
-            let v2387: bool = v2378 | v2386;
-            let v2389: bool = (v2355 == 0x4u64);
-            let v2391: bool = v2389;
-            let v2392: bool = v2387 | v2391;
-            let v2393: bool = (v2355 == 0x3u64);
-            let v2394: u64 = 0x3u64 & !v2355;
-            let v2395: bool = (v2394 == 0x0u64);
-            let v2396: bool = !v2395;
-            let v2397: bool = !v2396;
-            let v2398: bool = v2393;
-            let v2399: u64 = 0x2u64 & !v2355;
-            let v2400: bool = (v2399 == 0x0u64);
-            let v2401: bool = !v2400;
-            let v2402: bool = !v2401;
-            let v2403: bool = v2393 && v2395;
-            let v2404: i64 = if v2393 { 0i64 } else { 1i64 };
-            let v2405: bool = (v2355 == 0x2u64);
-            let v2407: bool = v2405;
-            let v2408: bool = v2403 | v2407;
-            let v2409: i64 = if v2405 { 0i64 } else { v2404 };
-            let v2410: bool = (v2355 == 0x1u64);
-            let v2411: u64 = 0x1u64 & !v2355;
-            let v2412: bool = (v2411 == 0x0u64);
-            let v2413: bool = !v2412;
-            let v2414: bool = !v2413;
-            let v2415: bool = v2410;
-            let v2416: i64 = if v2410 { (-1i64) } else { v2409 };
-            let v2417: bool = (v2355 == 0x0u64);
-            let v2418: i64 = if v2417 { (-1i64) } else { v2416 };
-            let v2419: bool = v2418 == (-1i64);
-            let v2427: bool = (-1i64) == v2418;
-            let v2428: bool = v2002 & v2427;
-            let v2438: bool = v2003 & v2427;
-            let v2449: bool = v2004 & v2427;
-            let v2460: bool = 0i64 == v2418;
-            let v2461: bool = v2005 & v2460;
-            let v2472: bool = v2006 & v2460;
-            let v2483: bool = v2007 & v2460;
-            let v2494: bool = 1i64 == v2418;
-            let v2495: bool = v2008 & v2494;
-            let v2506: bool = v2009 & v2494;
-            let v2517: bool = v2010 & v2494;
-            let v2528: bool = v2011 & v2427;
-            let v2539: bool = v2012 & v2427;
-            let v2550: bool = v2013 & v2427;
-            let v2561: bool = v2014 & v2460;
-            let v2572: bool = v2015 & v2460;
-            let v2583: bool = v2016 & v2460;
-            let v2594: bool = v2017 & v2494;
-            let v2605: bool = v2018 & v2494;
-            let v2616: bool = v2019 & v2494;
-            let v2619: bool = v2428 | v2438;
-            let v2620: bool = v2619 | v2449;
-            let v2621: bool = v2620 | v2461;
-            let v2622: bool = v2621 | v2472;
-            let v2623: bool = v2622 | v2483;
-            let v2624: bool = v2623 | v2495;
-            let v2625: bool = v2624 | v2506;
-            let v2626: bool = v2625 | v2517;
-            let v2627: bool = v2626 | v2528;
-            let v2628: bool = v2627 | v2539;
-            let v2629: bool = v2628 | v2550;
-            let v2630: bool = v2629 | v2561;
-            let v2631: bool = v2630 | v2572;
-            let v2632: bool = v2631 | v2583;
-            let v2633: bool = v2632 | v2594;
-            let v2634: bool = v2633 | v2605;
-            let v2635: bool = v2634 | v2616;
-            let v2636: bool = !v2419;
-            let v2637: u64 = if v2605 { 0u64 } else { 1u64 };
-            let v2638: u64 = if v2637 == 0 { 1u64 } else { if v2637 == 1 { 2u64 } else { u64::MAX } };
-            let v2639: u64 = if v2594 { 0u64 } else { v2638 };
-            let v2641: u64 = if v2583 { 2u64 } else { v2639 };
-            let v2643: u64 = if v2572 { 1u64 } else { v2641 };
-            let v2645: u64 = if v2561 { 0u64 } else { v2643 };
-            let v2647: u64 = if v2550 { 2u64 } else { v2645 };
-            let v2649: u64 = if v2539 { 1u64 } else { v2647 };
-            let v2651: u64 = if v2528 { 0u64 } else { v2649 };
-            let v2654: u64 = if v2517 { 2u64 } else { v2651 };
-            let v2657: u64 = if v2506 { 1u64 } else { v2654 };
-            let v2660: u64 = if v2495 { 0u64 } else { v2657 };
-            let v2663: u64 = if v2483 { 2u64 } else { v2660 };
-            let v2666: u64 = if v2472 { 1u64 } else { v2663 };
-            let v2669: u64 = if v2461 { 0u64 } else { v2666 };
-            let v2672: u64 = if v2449 { 2u64 } else { v2669 };
-            let v2675: u64 = if v2438 { 1u64 } else { v2672 };
-            let v2678: u64 = if v2428 { 0u64 } else { v2675 };
-            let v2679: u64 = if v2419 { 0u64 } else { v2678 };
-            let v2680: bool = v2679 == 0;
-            let v2681: bool = v2679 == 2;
-            let v2682: bool = v2680 | v2681;
-            let v2683: u64 = ((v2680 as u64) << 8) | ((v2681 as u64) << 9);
-            let v2684: u64 = v338 | v2683;
-            let v2685: u64 = v339 | 0u64;
-            let v2686: u64 = v340 | 0u64;
-            let k: u32 = ((v2022) as u32);
-            if !((!v2361 || (v2360)) && (!v2375 || (v2365)) && (!v2392 || (v2370)) && (!v2384 || (v2383)) && (!v2398 || (v2397)) && (!v2408 || (v2402)) && (!v2415 || (v2414)) && (!v2636 || (v2635))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v2636 || (v2638 != u64::MAX)) && (v2682)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v2684 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v2685 << 0);
-            t[2] = (t[2] & !0xffff) | (v2686 << 0);
+            let v1604: u64 = (v339 & 0x3803803803803800u64);
+            let v1605: u64 = (v340 & 0x380u64);
+            let v1606: bool = (v1604 >> 11) & 1 != 0;
+            let v1607: bool = (v1604 >> 12) & 1 != 0;
+            let v1608: bool = (v1604 >> 13) & 1 != 0;
+            let v1609: bool = (v1604 >> 23) & 1 != 0;
+            let v1610: bool = (v1604 >> 24) & 1 != 0;
+            let v1611: bool = (v1604 >> 25) & 1 != 0;
+            let v1612: bool = (v1604 >> 35) & 1 != 0;
+            let v1613: bool = (v1604 >> 36) & 1 != 0;
+            let v1614: bool = (v1604 >> 37) & 1 != 0;
+            let v1615: bool = (v1604 >> 47) & 1 != 0;
+            let v1616: bool = (v1604 >> 48) & 1 != 0;
+            let v1617: bool = (v1604 >> 49) & 1 != 0;
+            let v1618: bool = (v1604 >> 59) & 1 != 0;
+            let v1619: bool = (v1604 >> 60) & 1 != 0;
+            let v1620: bool = (v1604 >> 61) & 1 != 0;
+            let v1621: bool = (v1605 >> 7) & 1 != 0;
+            let v1622: bool = (v1605 >> 8) & 1 != 0;
+            let v1623: bool = (v1605 >> 9) & 1 != 0;
+            let v1624: i64 = ((v1604 & 0x3803803800u64).count_ones() as i64);
+            let v1625: i64 = ((v1604 & 0x3803800000000000u64).count_ones() as i64) + ((v1605 & 0x380u64).count_ones() as i64);
+            let v1626: i64 = v1624 * v1625;
+            let v1854: bool = ((v1604 & 0x3800000003800u64) != 0);
+            let v1855: bool = ((v1604 & 0x3800000003800000u64) != 0);
+            let v1856: bool = ((v1604 & 0x3800000000u64) != 0) || ((v1605 & 0x380u64) != 0);
+            let v1857: u64 = ((v1854 as u64) << 0) | ((v1855 as u64) << 1) | ((v1856 as u64) << 2);
+            let v1859: bool = (v1857 == 0x7u64);
+            let v1860: u64 = 0x7u64 & !v1857;
+            let v1861: bool = (v1860 == 0x0u64);
+            let v1862: bool = !v1861;
+            let v1863: bool = !v1862;
+            let v1864: bool = v1859;
+            let v1865: u64 = 0x6u64 & !v1857;
+            let v1866: bool = (v1865 == 0x0u64);
+            let v1867: bool = !v1866;
+            let v1868: bool = !v1867;
+            let v1869: bool = v1859 && v1861;
+            let v1870: u64 = 0x4u64 & !v1857;
+            let v1871: bool = (v1870 == 0x0u64);
+            let v1872: bool = !v1871;
+            let v1873: bool = !v1872;
+            let v1874: bool = v1859 && v1861 && v1866;
+            let v1875: bool = (!(v1868)) | (v1866 && !(v1873));
+            let v1877: bool = (v1857 == 0x6u64);
+            let v1879: bool = v1877;
+            let v1880: bool = (v1857 == 0x5u64);
+            let v1881: u64 = 0x5u64 & !v1857;
+            let v1882: bool = (v1881 == 0x0u64);
+            let v1883: bool = !v1882;
+            let v1884: bool = !v1883;
+            let v1885: bool = v1880;
+            let v1887: bool = v1880 && v1882;
+            let v1888: bool = v1874 | v1887;
+            let v1891: bool = (v1857 == 0x4u64);
+            let v1893: bool = v1891;
+            let v1894: bool = v1888 | v1893;
+            let v1895: bool = (v1857 == 0x3u64);
+            let v1896: u64 = 0x3u64 & !v1857;
+            let v1897: bool = (v1896 == 0x0u64);
+            let v1898: bool = !v1897;
+            let v1899: bool = !v1898;
+            let v1900: bool = v1895;
+            let v1901: u64 = 0x2u64 & !v1857;
+            let v1902: bool = (v1901 == 0x0u64);
+            let v1903: bool = !v1902;
+            let v1904: bool = !v1903;
+            let v1905: bool = v1895 && v1897;
+            let v1907: i64 = if v1895 { 0i64 } else { 1i64 };
+            let v1908: bool = (v1857 == 0x2u64);
+            let v1910: bool = v1908;
+            let v1911: bool = v1905 | v1910;
+            let v1912: i64 = if v1908 { 0i64 } else { v1907 };
+            let v1913: bool = (v1857 == 0x1u64);
+            let v1914: u64 = 0x1u64 & !v1857;
+            let v1915: bool = (v1914 == 0x0u64);
+            let v1916: bool = !v1915;
+            let v1917: bool = !v1916;
+            let v1918: bool = v1913;
+            let v1919: i64 = if v1913 { (-1i64) } else { v1912 };
+            let v1920: bool = (v1857 == 0x0u64);
+            let v1921: i64 = if v1920 { (-1i64) } else { v1919 };
+            let v1923: bool = v1921 == (-1i64);
+            let v1924: bool = (-1i64) == v1921;
+            let v1925: bool = v1608 & v1924;
+            let v1929: bool = v1617 & v1924;
+            let v1934: bool = v1606 & v1924;
+            let v1939: bool = v1615 & v1924;
+            let v1944: bool = v1607 & v1924;
+            let v1949: bool = v1616 & v1924;
+            let v1954: bool = 0i64 == v1921;
+            let v1955: bool = v1611 & v1954;
+            let v1960: bool = v1620 & v1954;
+            let v1965: bool = v1609 & v1954;
+            let v1970: bool = v1618 & v1954;
+            let v1975: bool = v1610 & v1954;
+            let v1980: bool = v1619 & v1954;
+            let v1985: bool = 1i64 == v1921;
+            let v1986: bool = v1614 & v1985;
+            let v1991: bool = v1623 & v1985;
+            let v1996: bool = v1612 & v1985;
+            let v2001: bool = v1621 & v1985;
+            let v2006: bool = v1613 & v1985;
+            let v2011: bool = v1622 & v1985;
+            let v2014: bool = v1925 | v1929;
+            let v2015: bool = v2014 | v1934;
+            let v2016: bool = v2015 | v1939;
+            let v2017: bool = v2016 | v1944;
+            let v2018: bool = v2017 | v1949;
+            let v2019: bool = v2018 | v1955;
+            let v2020: bool = v2019 | v1960;
+            let v2021: bool = v2020 | v1965;
+            let v2022: bool = v2021 | v1970;
+            let v2023: bool = v2022 | v1975;
+            let v2024: bool = v2023 | v1980;
+            let v2025: bool = v2024 | v1986;
+            let v2026: bool = v2025 | v1991;
+            let v2027: bool = v2026 | v1996;
+            let v2028: bool = v2027 | v2001;
+            let v2029: bool = v2028 | v2006;
+            let v2030: bool = v2029 | v2011;
+            let v2031: bool = !v1923;
+            let v2034: u64 = if v2001 { 0u64 } else { 1u64 };
+            let v2036: u64 = if v1996 { 0u64 } else { v2034 };
+            let v2038: u64 = if v2036 <= 1 { (v2036) } else { u64::MAX };
+            let v2039: u64 = if v1991 { 2u64 } else { v2038 };
+            let v2041: u64 = if v1986 { 2u64 } else { v2039 };
+            let v2044: u64 = if v1980 { 1u64 } else { v2041 };
+            let v2047: u64 = if v1975 { 1u64 } else { v2044 };
+            let v2050: u64 = if v1970 { 0u64 } else { v2047 };
+            let v2053: u64 = if v1965 { 0u64 } else { v2050 };
+            let v2056: u64 = if v1960 { 2u64 } else { v2053 };
+            let v2059: u64 = if v1955 { 2u64 } else { v2056 };
+            let v2062: u64 = if v1949 { 1u64 } else { v2059 };
+            let v2065: u64 = if v1944 { 1u64 } else { v2062 };
+            let v2068: u64 = if v1939 { 0u64 } else { v2065 };
+            let v2071: u64 = if v1934 { 0u64 } else { v2068 };
+            let v2074: u64 = if v1929 { 2u64 } else { v2071 };
+            let v2077: u64 = if v1925 { 2u64 } else { v2074 };
+            let v2078: u64 = if v1923 { 0u64 } else { v2077 };
+            let v2080: u64 = (v338 & 0x1ffu64) | ((v338 & 0x7ffffffffffffe00u64) << 1);
+            let v2081: u64 = ((v338 & 0x8000000000000000u64) >> 63) | ((v339 & 0x7fffffffffffffffu64) << 1);
+            let v2082: u64 = ((v339 & 0x8000000000000000u64) >> 63) | ((v340 & 0xffffu64) << 1);
+            let v2083: bool = v2078 == 0;
+            let v2084: bool = v2078 == 1;
+            let v2085: bool = v2083 | v2084;
+            let v2086: bool = v2078 == 2;
+            let v2087: bool = v2085 | v2086;
+            let v2088: u64 = ((v2083 as u64) << 8) | ((v2084 as u64) << 9) | ((v2086 as u64) << 10);
+            let v2089: u64 = v2080 | v2088;
+            let v2090: u64 = v2081 | 0u64;
+            let v2091: u64 = v2082 | 0u64;
+            let v6366: u64 = (v2089 & 0x1ffu64) | ((v2089 & 0xfffffffffffffc00u64) >> 1) | ((v2090 & 0x1u64) << 63);
+            let v6367: u64 = ((v2090 & 0xfffffffffffffffeu64) >> 1) | ((v2091 & 0x1u64) << 63);
+            let v6368: u64 = ((v2091 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v1626) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v1864 || (v1863)) && (!v1869 || (v1868)) && (!v1894 || (v1873)) && (!v1879 || (!v1875)) && (!v1885 || (v1884)) && (!v1900 || (v1899)) && (!v1911 || (v1904)) && (!v1918 || (v1917)) && (!v2031 || (v2030))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v2031 || (v2038 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v2087) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v2089 >> 9) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6366 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6367 << 0);
+            t[2] = (t[2] & !0xffff) | (v6368 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -3309,29 +4934,34 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v2783: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2784: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2785: u64 = (s[2] >> 0) & 0xffff;
-            let v2786: u64 = v2783 | 0x8u64;
-            let v2787: u64 = v2784 | 0x0u64;
-            let v2788: u64 = v2785 | 0x0u64;
-            t[0] = (t[0] & !0xffffffffffffffff) | (v2786 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v2787 << 0);
-            t[2] = (t[2] & !0xffff) | (v2788 << 0);
+            let v2188: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2189: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2190: u64 = (s[2] >> 0) & 0xffff;
+            let v2191: u64 = v2188 | 0x8u64;
+            let v2192: u64 = v2189 | 0x0u64;
+            let v2193: u64 = v2190 | 0x0u64;
+            t[0] = (t[0] & !0xffffffffffffffff) | (v2191 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v2192 << 0);
+            t[2] = (t[2] & !0xffff) | (v2193 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -3339,179 +4969,193 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2823: u64 = (s[2] >> 0) & 0xffff;
-            let v3106: u64 = (v2821 & 0xe00e00000000000u64);
-            let v3107: u64 = (v2822 & 0xe00e00e00e0u64);
-            let v3108: bool = (v3106 >> 45) & 1 != 0;
-            let v3109: bool = (v3106 >> 46) & 1 != 0;
-            let v3110: bool = (v3106 >> 47) & 1 != 0;
-            let v3111: bool = (v3106 >> 57) & 1 != 0;
-            let v3112: bool = (v3106 >> 58) & 1 != 0;
-            let v3113: bool = (v3106 >> 59) & 1 != 0;
-            let v3114: bool = (v3107 >> 5) & 1 != 0;
-            let v3115: bool = (v3107 >> 6) & 1 != 0;
-            let v3116: bool = (v3107 >> 7) & 1 != 0;
-            let v3117: bool = (v3107 >> 17) & 1 != 0;
-            let v3118: bool = (v3107 >> 18) & 1 != 0;
-            let v3119: bool = (v3107 >> 19) & 1 != 0;
-            let v3120: bool = (v3107 >> 29) & 1 != 0;
-            let v3121: bool = (v3107 >> 30) & 1 != 0;
-            let v3122: bool = (v3107 >> 31) & 1 != 0;
-            let v3123: bool = (v3107 >> 41) & 1 != 0;
-            let v3124: bool = (v3107 >> 42) & 1 != 0;
-            let v3125: bool = (v3107 >> 43) & 1 != 0;
-            let v3126: i64 = ((v3106 & 0xe00e00000000000u64).count_ones() as i64) + ((v3107 & 0xe0u64).count_ones() as i64);
-            let v3127: i64 = ((v3107 & 0xe00e00e0000u64).count_ones() as i64);
-            let v3128: i64 = v3126.wrapping_mul(v3127);
-            let v3458: bool = ((v3106 & 0xe00000000000u64) != 0) || ((v3107 & 0xe0000u64) != 0);
-            let v3459: bool = ((v3106 & 0xe00000000000000u64) != 0) || ((v3107 & 0xe0000000u64) != 0);
-            let v3460: bool = ((v3107 & 0xe00000000e0u64) != 0);
-            let v3461: u64 = ((v3458 as u64) << 0) | ((v3459 as u64) << 1) | ((v3460 as u64) << 2);
-            let v3462: bool = (v3461 == 0x7u64);
-            let v3463: u64 = 0x7u64 & !v3461;
-            let v3464: bool = (v3463 == 0x0u64);
-            let v3465: bool = !v3464;
-            let v3466: bool = !v3465;
-            let v3467: bool = v3462;
-            let v3468: u64 = 0x6u64 & !v3461;
-            let v3469: bool = (v3468 == 0x0u64);
-            let v3470: bool = !v3469;
-            let v3471: bool = !v3470;
-            let v3472: bool = v3462 && v3464;
-            let v3473: u64 = 0x4u64 & !v3461;
-            let v3474: bool = (v3473 == 0x0u64);
-            let v3475: bool = !v3474;
-            let v3476: bool = !v3475;
-            let v3477: bool = v3462 && v3464 && v3469;
-            let v3478: bool = (v3461 == 0x6u64);
-            let v3480: bool = v3478;
-            let v3481: bool = v3472 | v3480;
-            let v3483: bool = v3478 && v3469;
-            let v3484: bool = v3477 | v3483;
-            let v3485: bool = (v3461 == 0x5u64);
-            let v3486: u64 = 0x5u64 & !v3461;
-            let v3487: bool = (v3486 == 0x0u64);
-            let v3488: bool = !v3487;
-            let v3489: bool = !v3488;
-            let v3490: bool = v3485;
-            let v3492: bool = v3485 && v3487;
-            let v3493: bool = v3484 | v3492;
-            let v3495: bool = (v3461 == 0x4u64);
-            let v3497: bool = v3495;
-            let v3498: bool = v3493 | v3497;
-            let v3499: bool = (v3461 == 0x3u64);
-            let v3500: u64 = 0x3u64 & !v3461;
-            let v3501: bool = (v3500 == 0x0u64);
-            let v3502: bool = !v3501;
-            let v3503: bool = !v3502;
-            let v3504: bool = v3499;
-            let v3505: u64 = 0x2u64 & !v3461;
-            let v3506: bool = (v3505 == 0x0u64);
-            let v3507: bool = !v3506;
-            let v3508: bool = !v3507;
-            let v3509: bool = v3499 && v3501;
-            let v3510: i64 = if v3499 { 0i64 } else { 1i64 };
-            let v3511: bool = (v3461 == 0x2u64);
-            let v3513: bool = v3511;
-            let v3514: bool = v3509 | v3513;
-            let v3515: i64 = if v3511 { 0i64 } else { v3510 };
-            let v3516: bool = (v3461 == 0x1u64);
-            let v3517: u64 = 0x1u64 & !v3461;
-            let v3518: bool = (v3517 == 0x0u64);
-            let v3519: bool = !v3518;
-            let v3520: bool = !v3519;
-            let v3521: bool = v3516;
-            let v3522: i64 = if v3516 { (-1i64) } else { v3515 };
-            let v3523: bool = (v3461 == 0x0u64);
-            let v3524: i64 = if v3523 { (-1i64) } else { v3522 };
-            let v3525: bool = v3524 == (-1i64);
-            let v3533: bool = (-1i64) == v3524;
-            let v3534: bool = v3108 & v3533;
-            let v3544: bool = v3109 & v3533;
-            let v3555: bool = v3110 & v3533;
-            let v3566: bool = 0i64 == v3524;
-            let v3567: bool = v3111 & v3566;
-            let v3578: bool = v3112 & v3566;
-            let v3589: bool = v3113 & v3566;
-            let v3600: bool = 1i64 == v3524;
-            let v3601: bool = v3114 & v3600;
-            let v3612: bool = v3115 & v3600;
-            let v3623: bool = v3116 & v3600;
-            let v3634: bool = v3117 & v3533;
-            let v3645: bool = v3118 & v3533;
-            let v3656: bool = v3119 & v3533;
-            let v3667: bool = v3120 & v3566;
-            let v3678: bool = v3121 & v3566;
-            let v3689: bool = v3122 & v3566;
-            let v3700: bool = v3123 & v3600;
-            let v3711: bool = v3124 & v3600;
-            let v3722: bool = v3125 & v3600;
-            let v3725: bool = v3534 | v3544;
-            let v3726: bool = v3725 | v3555;
-            let v3727: bool = v3726 | v3567;
-            let v3728: bool = v3727 | v3578;
-            let v3729: bool = v3728 | v3589;
-            let v3730: bool = v3729 | v3601;
-            let v3731: bool = v3730 | v3612;
-            let v3732: bool = v3731 | v3623;
-            let v3733: bool = v3732 | v3634;
-            let v3734: bool = v3733 | v3645;
-            let v3735: bool = v3734 | v3656;
-            let v3736: bool = v3735 | v3667;
-            let v3737: bool = v3736 | v3678;
-            let v3738: bool = v3737 | v3689;
-            let v3739: bool = v3738 | v3700;
-            let v3740: bool = v3739 | v3711;
-            let v3741: bool = v3740 | v3722;
-            let v3742: bool = !v3525;
-            let v3743: u64 = if v3711 { 0u64 } else { 1u64 };
-            let v3744: u64 = if v3743 == 0 { 1u64 } else { if v3743 == 1 { 2u64 } else { u64::MAX } };
-            let v3745: u64 = if v3700 { 0u64 } else { v3744 };
-            let v3747: u64 = if v3689 { 2u64 } else { v3745 };
-            let v3749: u64 = if v3678 { 1u64 } else { v3747 };
-            let v3751: u64 = if v3667 { 0u64 } else { v3749 };
-            let v3753: u64 = if v3656 { 2u64 } else { v3751 };
-            let v3755: u64 = if v3645 { 1u64 } else { v3753 };
-            let v3757: u64 = if v3634 { 0u64 } else { v3755 };
-            let v3760: u64 = if v3623 { 2u64 } else { v3757 };
-            let v3763: u64 = if v3612 { 1u64 } else { v3760 };
-            let v3766: u64 = if v3601 { 0u64 } else { v3763 };
-            let v3769: u64 = if v3589 { 2u64 } else { v3766 };
-            let v3772: u64 = if v3578 { 1u64 } else { v3769 };
-            let v3775: u64 = if v3567 { 0u64 } else { v3772 };
-            let v3778: u64 = if v3555 { 2u64 } else { v3775 };
-            let v3781: u64 = if v3544 { 1u64 } else { v3778 };
-            let v3784: u64 = if v3534 { 0u64 } else { v3781 };
-            let v3785: u64 = if v3525 { 0u64 } else { v3784 };
-            let v3786: bool = v3785 == 0;
-            let v3787: bool = v3785 == 2;
-            let v3788: bool = v3786 | v3787;
-            let v3789: u64 = ((v3786 as u64) << 10) | ((v3787 as u64) << 11);
-            let v3790: u64 = v2821 | v3789;
-            let v3791: u64 = v2822 | 0u64;
-            let v3792: u64 = v2823 | 0u64;
-            let k: u32 = ((v3128) as u32);
-            if !((!v3467 || (v3466)) && (!v3481 || (v3471)) && (!v3498 || (v3476)) && (!v3490 || (v3489)) && (!v3504 || (v3503)) && (!v3514 || (v3508)) && (!v3521 || (v3520)) && (!v3742 || (v3741))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v3742 || (v3744 != u64::MAX)) && (v3788)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v3790 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v3791 << 0);
-            t[2] = (t[2] & !0xffff) | (v3792 << 0);
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v2511: u64 = (v2226 & 0xe00e00000000000u64);
+            let v2512: u64 = (v2227 & 0xe00e00e00e0u64);
+            let v2513: bool = (v2511 >> 45) & 1 != 0;
+            let v2514: bool = (v2511 >> 46) & 1 != 0;
+            let v2515: bool = (v2511 >> 47) & 1 != 0;
+            let v2516: bool = (v2511 >> 57) & 1 != 0;
+            let v2517: bool = (v2511 >> 58) & 1 != 0;
+            let v2518: bool = (v2511 >> 59) & 1 != 0;
+            let v2519: bool = (v2512 >> 5) & 1 != 0;
+            let v2520: bool = (v2512 >> 6) & 1 != 0;
+            let v2521: bool = (v2512 >> 7) & 1 != 0;
+            let v2522: bool = (v2512 >> 17) & 1 != 0;
+            let v2523: bool = (v2512 >> 18) & 1 != 0;
+            let v2524: bool = (v2512 >> 19) & 1 != 0;
+            let v2525: bool = (v2512 >> 29) & 1 != 0;
+            let v2526: bool = (v2512 >> 30) & 1 != 0;
+            let v2527: bool = (v2512 >> 31) & 1 != 0;
+            let v2528: bool = (v2512 >> 41) & 1 != 0;
+            let v2529: bool = (v2512 >> 42) & 1 != 0;
+            let v2530: bool = (v2512 >> 43) & 1 != 0;
+            let v2531: i64 = ((v2511 & 0xe00e00000000000u64).count_ones() as i64) + ((v2512 & 0xe0u64).count_ones() as i64);
+            let v2532: i64 = ((v2512 & 0xe00e00e0000u64).count_ones() as i64);
+            let v2533: i64 = v2531 * v2532;
+            let v2761: bool = ((v2511 & 0xe00000000000u64) != 0) || ((v2512 & 0xe0000u64) != 0);
+            let v2762: bool = ((v2511 & 0xe00000000000000u64) != 0) || ((v2512 & 0xe0000000u64) != 0);
+            let v2763: bool = ((v2512 & 0xe00000000e0u64) != 0);
+            let v2764: u64 = ((v2761 as u64) << 0) | ((v2762 as u64) << 1) | ((v2763 as u64) << 2);
+            let v2766: bool = (v2764 == 0x7u64);
+            let v2767: u64 = 0x7u64 & !v2764;
+            let v2768: bool = (v2767 == 0x0u64);
+            let v2769: bool = !v2768;
+            let v2770: bool = !v2769;
+            let v2771: bool = v2766;
+            let v2772: u64 = 0x6u64 & !v2764;
+            let v2773: bool = (v2772 == 0x0u64);
+            let v2774: bool = !v2773;
+            let v2775: bool = !v2774;
+            let v2776: bool = v2766 && v2768;
+            let v2777: u64 = 0x4u64 & !v2764;
+            let v2778: bool = (v2777 == 0x0u64);
+            let v2779: bool = !v2778;
+            let v2780: bool = !v2779;
+            let v2781: bool = v2766 && v2768 && v2773;
+            let v2782: bool = (!(v2775)) | (v2773 && !(v2780));
+            let v2784: bool = (v2764 == 0x6u64);
+            let v2786: bool = v2784;
+            let v2787: bool = (v2764 == 0x5u64);
+            let v2788: u64 = 0x5u64 & !v2764;
+            let v2789: bool = (v2788 == 0x0u64);
+            let v2790: bool = !v2789;
+            let v2791: bool = !v2790;
+            let v2792: bool = v2787;
+            let v2794: bool = v2787 && v2789;
+            let v2795: bool = v2781 | v2794;
+            let v2798: bool = (v2764 == 0x4u64);
+            let v2800: bool = v2798;
+            let v2801: bool = v2795 | v2800;
+            let v2802: bool = (v2764 == 0x3u64);
+            let v2803: u64 = 0x3u64 & !v2764;
+            let v2804: bool = (v2803 == 0x0u64);
+            let v2805: bool = !v2804;
+            let v2806: bool = !v2805;
+            let v2807: bool = v2802;
+            let v2808: u64 = 0x2u64 & !v2764;
+            let v2809: bool = (v2808 == 0x0u64);
+            let v2810: bool = !v2809;
+            let v2811: bool = !v2810;
+            let v2812: bool = v2802 && v2804;
+            let v2814: i64 = if v2802 { 0i64 } else { 1i64 };
+            let v2815: bool = (v2764 == 0x2u64);
+            let v2817: bool = v2815;
+            let v2818: bool = v2812 | v2817;
+            let v2819: i64 = if v2815 { 0i64 } else { v2814 };
+            let v2820: bool = (v2764 == 0x1u64);
+            let v2821: u64 = 0x1u64 & !v2764;
+            let v2822: bool = (v2821 == 0x0u64);
+            let v2823: bool = !v2822;
+            let v2824: bool = !v2823;
+            let v2825: bool = v2820;
+            let v2826: i64 = if v2820 { (-1i64) } else { v2819 };
+            let v2827: bool = (v2764 == 0x0u64);
+            let v2828: i64 = if v2827 { (-1i64) } else { v2826 };
+            let v2830: bool = v2828 == (-1i64);
+            let v2831: bool = (-1i64) == v2828;
+            let v2832: bool = v2515 & v2831;
+            let v2836: bool = v2524 & v2831;
+            let v2841: bool = v2513 & v2831;
+            let v2846: bool = v2522 & v2831;
+            let v2851: bool = v2514 & v2831;
+            let v2856: bool = v2523 & v2831;
+            let v2861: bool = 0i64 == v2828;
+            let v2862: bool = v2518 & v2861;
+            let v2867: bool = v2527 & v2861;
+            let v2872: bool = v2516 & v2861;
+            let v2877: bool = v2525 & v2861;
+            let v2882: bool = v2517 & v2861;
+            let v2887: bool = v2526 & v2861;
+            let v2892: bool = 1i64 == v2828;
+            let v2893: bool = v2521 & v2892;
+            let v2898: bool = v2530 & v2892;
+            let v2903: bool = v2519 & v2892;
+            let v2908: bool = v2528 & v2892;
+            let v2913: bool = v2520 & v2892;
+            let v2918: bool = v2529 & v2892;
+            let v2921: bool = v2832 | v2836;
+            let v2922: bool = v2921 | v2841;
+            let v2923: bool = v2922 | v2846;
+            let v2924: bool = v2923 | v2851;
+            let v2925: bool = v2924 | v2856;
+            let v2926: bool = v2925 | v2862;
+            let v2927: bool = v2926 | v2867;
+            let v2928: bool = v2927 | v2872;
+            let v2929: bool = v2928 | v2877;
+            let v2930: bool = v2929 | v2882;
+            let v2931: bool = v2930 | v2887;
+            let v2932: bool = v2931 | v2893;
+            let v2933: bool = v2932 | v2898;
+            let v2934: bool = v2933 | v2903;
+            let v2935: bool = v2934 | v2908;
+            let v2936: bool = v2935 | v2913;
+            let v2937: bool = v2936 | v2918;
+            let v2938: bool = !v2830;
+            let v2941: u64 = if v2908 { 0u64 } else { 1u64 };
+            let v2943: u64 = if v2903 { 0u64 } else { v2941 };
+            let v2945: u64 = if v2943 <= 1 { (v2943) } else { u64::MAX };
+            let v2946: u64 = if v2898 { 2u64 } else { v2945 };
+            let v2948: u64 = if v2893 { 2u64 } else { v2946 };
+            let v2951: u64 = if v2887 { 1u64 } else { v2948 };
+            let v2954: u64 = if v2882 { 1u64 } else { v2951 };
+            let v2957: u64 = if v2877 { 0u64 } else { v2954 };
+            let v2960: u64 = if v2872 { 0u64 } else { v2957 };
+            let v2963: u64 = if v2867 { 2u64 } else { v2960 };
+            let v2966: u64 = if v2862 { 2u64 } else { v2963 };
+            let v2969: u64 = if v2856 { 1u64 } else { v2966 };
+            let v2972: u64 = if v2851 { 1u64 } else { v2969 };
+            let v2975: u64 = if v2846 { 0u64 } else { v2972 };
+            let v2978: u64 = if v2841 { 0u64 } else { v2975 };
+            let v2981: u64 = if v2836 { 2u64 } else { v2978 };
+            let v2984: u64 = if v2832 { 2u64 } else { v2981 };
+            let v2985: u64 = if v2830 { 0u64 } else { v2984 };
+            let v2987: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v2988: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v2989: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v2990: bool = v2985 == 0;
+            let v2991: bool = v2985 == 1;
+            let v2992: bool = v2990 | v2991;
+            let v2993: bool = v2985 == 2;
+            let v2994: bool = v2992 | v2993;
+            let v2995: u64 = ((v2990 as u64) << 10) | ((v2991 as u64) << 11) | ((v2993 as u64) << 12);
+            let v2996: u64 = v2987 | v2995;
+            let v2997: u64 = v2988 | 0u64;
+            let v2998: u64 = v2989 | 0u64;
+            let v6369: u64 = (v2996 & 0x7ffu64) | ((v2996 & 0xfffffffffffff000u64) >> 1) | ((v2997 & 0x1u64) << 63);
+            let v6370: u64 = ((v2997 & 0xfffffffffffffffeu64) >> 1) | ((v2998 & 0x1u64) << 63);
+            let v6371: u64 = ((v2998 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v2533) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v2771 || (v2770)) && (!v2776 || (v2775)) && (!v2801 || (v2780)) && (!v2786 || (!v2782)) && (!v2792 || (v2791)) && (!v2807 || (v2806)) && (!v2818 || (v2811)) && (!v2825 || (v2824)) && (!v2938 || (v2937))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v2938 || (v2945 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v2994) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v2996 >> 11) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6369 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6370 << 0);
+            t[2] = (t[2] & !0xffff) | (v6371 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -3519,180 +5163,194 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2823: u64 = (s[2] >> 0) & 0xffff;
-            let v3793: u64 = (v2821 & 0xe00e00000000000u64);
-            let v3794: u64 = (v2822 & 0xe00000000000e0u64);
-            let v3795: u64 = (v2823 & 0xe00eu64);
-            let v3796: bool = (v3793 >> 45) & 1 != 0;
-            let v3797: bool = (v3793 >> 46) & 1 != 0;
-            let v3798: bool = (v3793 >> 47) & 1 != 0;
-            let v3799: bool = (v3793 >> 57) & 1 != 0;
-            let v3800: bool = (v3793 >> 58) & 1 != 0;
-            let v3801: bool = (v3793 >> 59) & 1 != 0;
-            let v3802: bool = (v3794 >> 5) & 1 != 0;
-            let v3803: bool = (v3794 >> 6) & 1 != 0;
-            let v3804: bool = (v3794 >> 7) & 1 != 0;
-            let v3805: bool = (v3794 >> 53) & 1 != 0;
-            let v3806: bool = (v3794 >> 54) & 1 != 0;
-            let v3807: bool = (v3794 >> 55) & 1 != 0;
-            let v3808: bool = (v3795 >> 1) & 1 != 0;
-            let v3809: bool = (v3795 >> 2) & 1 != 0;
-            let v3810: bool = (v3795 >> 3) & 1 != 0;
-            let v3811: bool = (v3795 >> 13) & 1 != 0;
-            let v3812: bool = (v3795 >> 14) & 1 != 0;
-            let v3813: bool = (v3795 >> 15) & 1 != 0;
-            let v3814: i64 = ((v3793 & 0xe00e00000000000u64).count_ones() as i64) + ((v3794 & 0xe0u64).count_ones() as i64);
-            let v3815: i64 = ((v3794 & 0xe0000000000000u64).count_ones() as i64) + ((v3795 & 0xe00eu64).count_ones() as i64);
-            let v3816: i64 = v3814.wrapping_mul(v3815);
-            let v4146: bool = ((v3793 & 0xe00000000000u64) != 0) || ((v3794 & 0xe0000000000000u64) != 0);
-            let v4147: bool = ((v3793 & 0xe00000000000000u64) != 0) || ((v3795 & 0xeu64) != 0);
-            let v4148: bool = ((v3794 & 0xe0u64) != 0) || ((v3795 & 0xe000u64) != 0);
-            let v4149: u64 = ((v4146 as u64) << 0) | ((v4147 as u64) << 1) | ((v4148 as u64) << 2);
-            let v4150: bool = (v4149 == 0x7u64);
-            let v4151: u64 = 0x7u64 & !v4149;
-            let v4152: bool = (v4151 == 0x0u64);
-            let v4153: bool = !v4152;
-            let v4154: bool = !v4153;
-            let v4155: bool = v4150;
-            let v4156: u64 = 0x6u64 & !v4149;
-            let v4157: bool = (v4156 == 0x0u64);
-            let v4158: bool = !v4157;
-            let v4159: bool = !v4158;
-            let v4160: bool = v4150 && v4152;
-            let v4161: u64 = 0x4u64 & !v4149;
-            let v4162: bool = (v4161 == 0x0u64);
-            let v4163: bool = !v4162;
-            let v4164: bool = !v4163;
-            let v4165: bool = v4150 && v4152 && v4157;
-            let v4166: bool = (v4149 == 0x6u64);
-            let v4168: bool = v4166;
-            let v4169: bool = v4160 | v4168;
-            let v4171: bool = v4166 && v4157;
-            let v4172: bool = v4165 | v4171;
-            let v4173: bool = (v4149 == 0x5u64);
-            let v4174: u64 = 0x5u64 & !v4149;
-            let v4175: bool = (v4174 == 0x0u64);
-            let v4176: bool = !v4175;
-            let v4177: bool = !v4176;
-            let v4178: bool = v4173;
-            let v4180: bool = v4173 && v4175;
-            let v4181: bool = v4172 | v4180;
-            let v4183: bool = (v4149 == 0x4u64);
-            let v4185: bool = v4183;
-            let v4186: bool = v4181 | v4185;
-            let v4187: bool = (v4149 == 0x3u64);
-            let v4188: u64 = 0x3u64 & !v4149;
-            let v4189: bool = (v4188 == 0x0u64);
-            let v4190: bool = !v4189;
-            let v4191: bool = !v4190;
-            let v4192: bool = v4187;
-            let v4193: u64 = 0x2u64 & !v4149;
-            let v4194: bool = (v4193 == 0x0u64);
-            let v4195: bool = !v4194;
-            let v4196: bool = !v4195;
-            let v4197: bool = v4187 && v4189;
-            let v4198: i64 = if v4187 { 0i64 } else { 1i64 };
-            let v4199: bool = (v4149 == 0x2u64);
-            let v4201: bool = v4199;
-            let v4202: bool = v4197 | v4201;
-            let v4203: i64 = if v4199 { 0i64 } else { v4198 };
-            let v4204: bool = (v4149 == 0x1u64);
-            let v4205: u64 = 0x1u64 & !v4149;
-            let v4206: bool = (v4205 == 0x0u64);
-            let v4207: bool = !v4206;
-            let v4208: bool = !v4207;
-            let v4209: bool = v4204;
-            let v4210: i64 = if v4204 { (-1i64) } else { v4203 };
-            let v4211: bool = (v4149 == 0x0u64);
-            let v4212: i64 = if v4211 { (-1i64) } else { v4210 };
-            let v4213: bool = v4212 == (-1i64);
-            let v4221: bool = (-1i64) == v4212;
-            let v4222: bool = v3796 & v4221;
-            let v4232: bool = v3797 & v4221;
-            let v4243: bool = v3798 & v4221;
-            let v4254: bool = 0i64 == v4212;
-            let v4255: bool = v3799 & v4254;
-            let v4266: bool = v3800 & v4254;
-            let v4277: bool = v3801 & v4254;
-            let v4288: bool = 1i64 == v4212;
-            let v4289: bool = v3802 & v4288;
-            let v4300: bool = v3803 & v4288;
-            let v4311: bool = v3804 & v4288;
-            let v4322: bool = v3805 & v4221;
-            let v4333: bool = v3806 & v4221;
-            let v4344: bool = v3807 & v4221;
-            let v4355: bool = v3808 & v4254;
-            let v4366: bool = v3809 & v4254;
-            let v4377: bool = v3810 & v4254;
-            let v4388: bool = v3811 & v4288;
-            let v4399: bool = v3812 & v4288;
-            let v4410: bool = v3813 & v4288;
-            let v4413: bool = v4222 | v4232;
-            let v4414: bool = v4413 | v4243;
-            let v4415: bool = v4414 | v4255;
-            let v4416: bool = v4415 | v4266;
-            let v4417: bool = v4416 | v4277;
-            let v4418: bool = v4417 | v4289;
-            let v4419: bool = v4418 | v4300;
-            let v4420: bool = v4419 | v4311;
-            let v4421: bool = v4420 | v4322;
-            let v4422: bool = v4421 | v4333;
-            let v4423: bool = v4422 | v4344;
-            let v4424: bool = v4423 | v4355;
-            let v4425: bool = v4424 | v4366;
-            let v4426: bool = v4425 | v4377;
-            let v4427: bool = v4426 | v4388;
-            let v4428: bool = v4427 | v4399;
-            let v4429: bool = v4428 | v4410;
-            let v4430: bool = !v4213;
-            let v4431: u64 = if v4399 { 0u64 } else { 1u64 };
-            let v4432: u64 = if v4431 == 0 { 1u64 } else { if v4431 == 1 { 2u64 } else { u64::MAX } };
-            let v4433: u64 = if v4388 { 0u64 } else { v4432 };
-            let v4435: u64 = if v4377 { 2u64 } else { v4433 };
-            let v4437: u64 = if v4366 { 1u64 } else { v4435 };
-            let v4439: u64 = if v4355 { 0u64 } else { v4437 };
-            let v4441: u64 = if v4344 { 2u64 } else { v4439 };
-            let v4443: u64 = if v4333 { 1u64 } else { v4441 };
-            let v4445: u64 = if v4322 { 0u64 } else { v4443 };
-            let v4448: u64 = if v4311 { 2u64 } else { v4445 };
-            let v4451: u64 = if v4300 { 1u64 } else { v4448 };
-            let v4454: u64 = if v4289 { 0u64 } else { v4451 };
-            let v4457: u64 = if v4277 { 2u64 } else { v4454 };
-            let v4460: u64 = if v4266 { 1u64 } else { v4457 };
-            let v4463: u64 = if v4255 { 0u64 } else { v4460 };
-            let v4466: u64 = if v4243 { 2u64 } else { v4463 };
-            let v4469: u64 = if v4232 { 1u64 } else { v4466 };
-            let v4472: u64 = if v4222 { 0u64 } else { v4469 };
-            let v4473: u64 = if v4213 { 0u64 } else { v4472 };
-            let v4474: bool = v4473 == 0;
-            let v4475: bool = v4473 == 2;
-            let v4476: bool = v4474 | v4475;
-            let v4477: u64 = ((v4474 as u64) << 10) | ((v4475 as u64) << 11);
-            let v4478: u64 = v2821 | v4477;
-            let v4479: u64 = v2822 | 0u64;
-            let v4480: u64 = v2823 | 0u64;
-            let k: u32 = ((v3816) as u32);
-            if !((!v4155 || (v4154)) && (!v4169 || (v4159)) && (!v4186 || (v4164)) && (!v4178 || (v4177)) && (!v4192 || (v4191)) && (!v4202 || (v4196)) && (!v4209 || (v4208)) && (!v4430 || (v4429))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v4430 || (v4432 != u64::MAX)) && (v4476)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v4478 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v4479 << 0);
-            t[2] = (t[2] & !0xffff) | (v4480 << 0);
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v2999: u64 = (v2226 & 0xe00e00000000000u64);
+            let v3000: u64 = (v2227 & 0xe00000000000e0u64);
+            let v3001: u64 = (v2228 & 0xe00eu64);
+            let v3002: bool = (v2999 >> 45) & 1 != 0;
+            let v3003: bool = (v2999 >> 46) & 1 != 0;
+            let v3004: bool = (v2999 >> 47) & 1 != 0;
+            let v3005: bool = (v2999 >> 57) & 1 != 0;
+            let v3006: bool = (v2999 >> 58) & 1 != 0;
+            let v3007: bool = (v2999 >> 59) & 1 != 0;
+            let v3008: bool = (v3000 >> 5) & 1 != 0;
+            let v3009: bool = (v3000 >> 6) & 1 != 0;
+            let v3010: bool = (v3000 >> 7) & 1 != 0;
+            let v3011: bool = (v3000 >> 53) & 1 != 0;
+            let v3012: bool = (v3000 >> 54) & 1 != 0;
+            let v3013: bool = (v3000 >> 55) & 1 != 0;
+            let v3014: bool = (v3001 >> 1) & 1 != 0;
+            let v3015: bool = (v3001 >> 2) & 1 != 0;
+            let v3016: bool = (v3001 >> 3) & 1 != 0;
+            let v3017: bool = (v3001 >> 13) & 1 != 0;
+            let v3018: bool = (v3001 >> 14) & 1 != 0;
+            let v3019: bool = (v3001 >> 15) & 1 != 0;
+            let v3020: i64 = ((v2999 & 0xe00e00000000000u64).count_ones() as i64) + ((v3000 & 0xe0u64).count_ones() as i64);
+            let v3021: i64 = ((v3000 & 0xe0000000000000u64).count_ones() as i64) + ((v3001 & 0xe00eu64).count_ones() as i64);
+            let v3022: i64 = v3020 * v3021;
+            let v3250: bool = ((v2999 & 0xe00000000000u64) != 0) || ((v3000 & 0xe0000000000000u64) != 0);
+            let v3251: bool = ((v2999 & 0xe00000000000000u64) != 0) || ((v3001 & 0xeu64) != 0);
+            let v3252: bool = ((v3000 & 0xe0u64) != 0) || ((v3001 & 0xe000u64) != 0);
+            let v3253: u64 = ((v3250 as u64) << 0) | ((v3251 as u64) << 1) | ((v3252 as u64) << 2);
+            let v3255: bool = (v3253 == 0x7u64);
+            let v3256: u64 = 0x7u64 & !v3253;
+            let v3257: bool = (v3256 == 0x0u64);
+            let v3258: bool = !v3257;
+            let v3259: bool = !v3258;
+            let v3260: bool = v3255;
+            let v3261: u64 = 0x6u64 & !v3253;
+            let v3262: bool = (v3261 == 0x0u64);
+            let v3263: bool = !v3262;
+            let v3264: bool = !v3263;
+            let v3265: bool = v3255 && v3257;
+            let v3266: u64 = 0x4u64 & !v3253;
+            let v3267: bool = (v3266 == 0x0u64);
+            let v3268: bool = !v3267;
+            let v3269: bool = !v3268;
+            let v3270: bool = v3255 && v3257 && v3262;
+            let v3271: bool = (!(v3264)) | (v3262 && !(v3269));
+            let v3273: bool = (v3253 == 0x6u64);
+            let v3275: bool = v3273;
+            let v3276: bool = (v3253 == 0x5u64);
+            let v3277: u64 = 0x5u64 & !v3253;
+            let v3278: bool = (v3277 == 0x0u64);
+            let v3279: bool = !v3278;
+            let v3280: bool = !v3279;
+            let v3281: bool = v3276;
+            let v3283: bool = v3276 && v3278;
+            let v3284: bool = v3270 | v3283;
+            let v3287: bool = (v3253 == 0x4u64);
+            let v3289: bool = v3287;
+            let v3290: bool = v3284 | v3289;
+            let v3291: bool = (v3253 == 0x3u64);
+            let v3292: u64 = 0x3u64 & !v3253;
+            let v3293: bool = (v3292 == 0x0u64);
+            let v3294: bool = !v3293;
+            let v3295: bool = !v3294;
+            let v3296: bool = v3291;
+            let v3297: u64 = 0x2u64 & !v3253;
+            let v3298: bool = (v3297 == 0x0u64);
+            let v3299: bool = !v3298;
+            let v3300: bool = !v3299;
+            let v3301: bool = v3291 && v3293;
+            let v3303: i64 = if v3291 { 0i64 } else { 1i64 };
+            let v3304: bool = (v3253 == 0x2u64);
+            let v3306: bool = v3304;
+            let v3307: bool = v3301 | v3306;
+            let v3308: i64 = if v3304 { 0i64 } else { v3303 };
+            let v3309: bool = (v3253 == 0x1u64);
+            let v3310: u64 = 0x1u64 & !v3253;
+            let v3311: bool = (v3310 == 0x0u64);
+            let v3312: bool = !v3311;
+            let v3313: bool = !v3312;
+            let v3314: bool = v3309;
+            let v3315: i64 = if v3309 { (-1i64) } else { v3308 };
+            let v3316: bool = (v3253 == 0x0u64);
+            let v3317: i64 = if v3316 { (-1i64) } else { v3315 };
+            let v3319: bool = v3317 == (-1i64);
+            let v3320: bool = (-1i64) == v3317;
+            let v3321: bool = v3004 & v3320;
+            let v3325: bool = v3013 & v3320;
+            let v3330: bool = v3002 & v3320;
+            let v3335: bool = v3011 & v3320;
+            let v3340: bool = v3003 & v3320;
+            let v3345: bool = v3012 & v3320;
+            let v3350: bool = 0i64 == v3317;
+            let v3351: bool = v3007 & v3350;
+            let v3356: bool = v3016 & v3350;
+            let v3361: bool = v3005 & v3350;
+            let v3366: bool = v3014 & v3350;
+            let v3371: bool = v3006 & v3350;
+            let v3376: bool = v3015 & v3350;
+            let v3381: bool = 1i64 == v3317;
+            let v3382: bool = v3010 & v3381;
+            let v3387: bool = v3019 & v3381;
+            let v3392: bool = v3008 & v3381;
+            let v3397: bool = v3017 & v3381;
+            let v3402: bool = v3009 & v3381;
+            let v3407: bool = v3018 & v3381;
+            let v3410: bool = v3321 | v3325;
+            let v3411: bool = v3410 | v3330;
+            let v3412: bool = v3411 | v3335;
+            let v3413: bool = v3412 | v3340;
+            let v3414: bool = v3413 | v3345;
+            let v3415: bool = v3414 | v3351;
+            let v3416: bool = v3415 | v3356;
+            let v3417: bool = v3416 | v3361;
+            let v3418: bool = v3417 | v3366;
+            let v3419: bool = v3418 | v3371;
+            let v3420: bool = v3419 | v3376;
+            let v3421: bool = v3420 | v3382;
+            let v3422: bool = v3421 | v3387;
+            let v3423: bool = v3422 | v3392;
+            let v3424: bool = v3423 | v3397;
+            let v3425: bool = v3424 | v3402;
+            let v3426: bool = v3425 | v3407;
+            let v3427: bool = !v3319;
+            let v3430: u64 = if v3397 { 0u64 } else { 1u64 };
+            let v3432: u64 = if v3392 { 0u64 } else { v3430 };
+            let v3434: u64 = if v3432 <= 1 { (v3432) } else { u64::MAX };
+            let v3435: u64 = if v3387 { 2u64 } else { v3434 };
+            let v3437: u64 = if v3382 { 2u64 } else { v3435 };
+            let v3440: u64 = if v3376 { 1u64 } else { v3437 };
+            let v3443: u64 = if v3371 { 1u64 } else { v3440 };
+            let v3446: u64 = if v3366 { 0u64 } else { v3443 };
+            let v3449: u64 = if v3361 { 0u64 } else { v3446 };
+            let v3452: u64 = if v3356 { 2u64 } else { v3449 };
+            let v3455: u64 = if v3351 { 2u64 } else { v3452 };
+            let v3458: u64 = if v3345 { 1u64 } else { v3455 };
+            let v3461: u64 = if v3340 { 1u64 } else { v3458 };
+            let v3464: u64 = if v3335 { 0u64 } else { v3461 };
+            let v3467: u64 = if v3330 { 0u64 } else { v3464 };
+            let v3470: u64 = if v3325 { 2u64 } else { v3467 };
+            let v3473: u64 = if v3321 { 2u64 } else { v3470 };
+            let v3474: u64 = if v3319 { 0u64 } else { v3473 };
+            let v3476: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v3477: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v3478: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v3479: bool = v3474 == 0;
+            let v3480: bool = v3474 == 1;
+            let v3481: bool = v3479 | v3480;
+            let v3482: bool = v3474 == 2;
+            let v3483: bool = v3481 | v3482;
+            let v3484: u64 = ((v3479 as u64) << 10) | ((v3480 as u64) << 11) | ((v3482 as u64) << 12);
+            let v3485: u64 = v3476 | v3484;
+            let v3486: u64 = v3477 | 0u64;
+            let v3487: u64 = v3478 | 0u64;
+            let v6372: u64 = (v3485 & 0x7ffu64) | ((v3485 & 0xfffffffffffff000u64) >> 1) | ((v3486 & 0x1u64) << 63);
+            let v6373: u64 = ((v3486 & 0xfffffffffffffffeu64) >> 1) | ((v3487 & 0x1u64) << 63);
+            let v6374: u64 = ((v3487 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v3022) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v3260 || (v3259)) && (!v3265 || (v3264)) && (!v3290 || (v3269)) && (!v3275 || (!v3271)) && (!v3281 || (v3280)) && (!v3296 || (v3295)) && (!v3307 || (v3300)) && (!v3314 || (v3313)) && (!v3427 || (v3426))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v3427 || (v3434 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v3483) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v3485 >> 11) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6372 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6373 << 0);
+            t[2] = (t[2] & !0xffff) | (v6374 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -3700,179 +5358,193 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v2821: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v2822: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v2823: u64 = (s[2] >> 0) & 0xffff;
-            let v4481: u64 = (v2822 & 0xe00e00e00e0000u64);
-            let v4482: u64 = (v2823 & 0xe00eu64);
-            let v4483: bool = (v4481 >> 17) & 1 != 0;
-            let v4484: bool = (v4481 >> 18) & 1 != 0;
-            let v4485: bool = (v4481 >> 19) & 1 != 0;
-            let v4486: bool = (v4481 >> 29) & 1 != 0;
-            let v4487: bool = (v4481 >> 30) & 1 != 0;
-            let v4488: bool = (v4481 >> 31) & 1 != 0;
-            let v4489: bool = (v4481 >> 41) & 1 != 0;
-            let v4490: bool = (v4481 >> 42) & 1 != 0;
-            let v4491: bool = (v4481 >> 43) & 1 != 0;
-            let v4492: bool = (v4481 >> 53) & 1 != 0;
-            let v4493: bool = (v4481 >> 54) & 1 != 0;
-            let v4494: bool = (v4481 >> 55) & 1 != 0;
-            let v4495: bool = (v4482 >> 1) & 1 != 0;
-            let v4496: bool = (v4482 >> 2) & 1 != 0;
-            let v4497: bool = (v4482 >> 3) & 1 != 0;
-            let v4498: bool = (v4482 >> 13) & 1 != 0;
-            let v4499: bool = (v4482 >> 14) & 1 != 0;
-            let v4500: bool = (v4482 >> 15) & 1 != 0;
-            let v4501: i64 = ((v4481 & 0xe00e00e0000u64).count_ones() as i64);
-            let v4502: i64 = ((v4481 & 0xe0000000000000u64).count_ones() as i64) + ((v4482 & 0xe00eu64).count_ones() as i64);
-            let v4503: i64 = v4501.wrapping_mul(v4502);
-            let v4833: bool = ((v4481 & 0xe00000000e0000u64) != 0);
-            let v4834: bool = ((v4481 & 0xe0000000u64) != 0) || ((v4482 & 0xeu64) != 0);
-            let v4835: bool = ((v4481 & 0xe0000000000u64) != 0) || ((v4482 & 0xe000u64) != 0);
-            let v4836: u64 = ((v4833 as u64) << 0) | ((v4834 as u64) << 1) | ((v4835 as u64) << 2);
-            let v4837: bool = (v4836 == 0x7u64);
-            let v4838: u64 = 0x7u64 & !v4836;
-            let v4839: bool = (v4838 == 0x0u64);
-            let v4840: bool = !v4839;
-            let v4841: bool = !v4840;
-            let v4842: bool = v4837;
-            let v4843: u64 = 0x6u64 & !v4836;
-            let v4844: bool = (v4843 == 0x0u64);
-            let v4845: bool = !v4844;
-            let v4846: bool = !v4845;
-            let v4847: bool = v4837 && v4839;
-            let v4848: u64 = 0x4u64 & !v4836;
-            let v4849: bool = (v4848 == 0x0u64);
-            let v4850: bool = !v4849;
-            let v4851: bool = !v4850;
-            let v4852: bool = v4837 && v4839 && v4844;
-            let v4853: bool = (v4836 == 0x6u64);
-            let v4855: bool = v4853;
-            let v4856: bool = v4847 | v4855;
-            let v4858: bool = v4853 && v4844;
-            let v4859: bool = v4852 | v4858;
-            let v4860: bool = (v4836 == 0x5u64);
-            let v4861: u64 = 0x5u64 & !v4836;
-            let v4862: bool = (v4861 == 0x0u64);
-            let v4863: bool = !v4862;
-            let v4864: bool = !v4863;
-            let v4865: bool = v4860;
-            let v4867: bool = v4860 && v4862;
-            let v4868: bool = v4859 | v4867;
-            let v4870: bool = (v4836 == 0x4u64);
-            let v4872: bool = v4870;
-            let v4873: bool = v4868 | v4872;
-            let v4874: bool = (v4836 == 0x3u64);
-            let v4875: u64 = 0x3u64 & !v4836;
-            let v4876: bool = (v4875 == 0x0u64);
-            let v4877: bool = !v4876;
-            let v4878: bool = !v4877;
-            let v4879: bool = v4874;
-            let v4880: u64 = 0x2u64 & !v4836;
-            let v4881: bool = (v4880 == 0x0u64);
-            let v4882: bool = !v4881;
-            let v4883: bool = !v4882;
-            let v4884: bool = v4874 && v4876;
-            let v4885: i64 = if v4874 { 0i64 } else { 1i64 };
-            let v4886: bool = (v4836 == 0x2u64);
-            let v4888: bool = v4886;
-            let v4889: bool = v4884 | v4888;
-            let v4890: i64 = if v4886 { 0i64 } else { v4885 };
-            let v4891: bool = (v4836 == 0x1u64);
-            let v4892: u64 = 0x1u64 & !v4836;
-            let v4893: bool = (v4892 == 0x0u64);
-            let v4894: bool = !v4893;
-            let v4895: bool = !v4894;
-            let v4896: bool = v4891;
-            let v4897: i64 = if v4891 { (-1i64) } else { v4890 };
-            let v4898: bool = (v4836 == 0x0u64);
-            let v4899: i64 = if v4898 { (-1i64) } else { v4897 };
-            let v4900: bool = v4899 == (-1i64);
-            let v4908: bool = (-1i64) == v4899;
-            let v4909: bool = v4483 & v4908;
-            let v4919: bool = v4484 & v4908;
-            let v4930: bool = v4485 & v4908;
-            let v4941: bool = 0i64 == v4899;
-            let v4942: bool = v4486 & v4941;
-            let v4953: bool = v4487 & v4941;
-            let v4964: bool = v4488 & v4941;
-            let v4975: bool = 1i64 == v4899;
-            let v4976: bool = v4489 & v4975;
-            let v4987: bool = v4490 & v4975;
-            let v4998: bool = v4491 & v4975;
-            let v5009: bool = v4492 & v4908;
-            let v5020: bool = v4493 & v4908;
-            let v5031: bool = v4494 & v4908;
-            let v5042: bool = v4495 & v4941;
-            let v5053: bool = v4496 & v4941;
-            let v5064: bool = v4497 & v4941;
-            let v5075: bool = v4498 & v4975;
-            let v5086: bool = v4499 & v4975;
-            let v5097: bool = v4500 & v4975;
-            let v5100: bool = v4909 | v4919;
-            let v5101: bool = v5100 | v4930;
-            let v5102: bool = v5101 | v4942;
-            let v5103: bool = v5102 | v4953;
-            let v5104: bool = v5103 | v4964;
-            let v5105: bool = v5104 | v4976;
-            let v5106: bool = v5105 | v4987;
-            let v5107: bool = v5106 | v4998;
-            let v5108: bool = v5107 | v5009;
-            let v5109: bool = v5108 | v5020;
-            let v5110: bool = v5109 | v5031;
-            let v5111: bool = v5110 | v5042;
-            let v5112: bool = v5111 | v5053;
-            let v5113: bool = v5112 | v5064;
-            let v5114: bool = v5113 | v5075;
-            let v5115: bool = v5114 | v5086;
-            let v5116: bool = v5115 | v5097;
-            let v5117: bool = !v4900;
-            let v5118: u64 = if v5086 { 0u64 } else { 1u64 };
-            let v5119: u64 = if v5118 == 0 { 1u64 } else { if v5118 == 1 { 2u64 } else { u64::MAX } };
-            let v5120: u64 = if v5075 { 0u64 } else { v5119 };
-            let v5122: u64 = if v5064 { 2u64 } else { v5120 };
-            let v5124: u64 = if v5053 { 1u64 } else { v5122 };
-            let v5126: u64 = if v5042 { 0u64 } else { v5124 };
-            let v5128: u64 = if v5031 { 2u64 } else { v5126 };
-            let v5130: u64 = if v5020 { 1u64 } else { v5128 };
-            let v5132: u64 = if v5009 { 0u64 } else { v5130 };
-            let v5135: u64 = if v4998 { 2u64 } else { v5132 };
-            let v5138: u64 = if v4987 { 1u64 } else { v5135 };
-            let v5141: u64 = if v4976 { 0u64 } else { v5138 };
-            let v5144: u64 = if v4964 { 2u64 } else { v5141 };
-            let v5147: u64 = if v4953 { 1u64 } else { v5144 };
-            let v5150: u64 = if v4942 { 0u64 } else { v5147 };
-            let v5153: u64 = if v4930 { 2u64 } else { v5150 };
-            let v5156: u64 = if v4919 { 1u64 } else { v5153 };
-            let v5159: u64 = if v4909 { 0u64 } else { v5156 };
-            let v5160: u64 = if v4900 { 0u64 } else { v5159 };
-            let v5161: bool = v5160 == 0;
-            let v5162: bool = v5160 == 2;
-            let v5163: bool = v5161 | v5162;
-            let v5164: u64 = ((v5161 as u64) << 10) | ((v5162 as u64) << 11);
-            let v5165: u64 = v2821 | v5164;
-            let v5166: u64 = v2822 | 0u64;
-            let v5167: u64 = v2823 | 0u64;
-            let k: u32 = ((v4503) as u32);
-            if !((!v4842 || (v4841)) && (!v4856 || (v4846)) && (!v4873 || (v4851)) && (!v4865 || (v4864)) && (!v4879 || (v4878)) && (!v4889 || (v4883)) && (!v4896 || (v4895)) && (!v5117 || (v5116))) { break 'b (k << 2) | OVERFLOW; }
-            if !((!v5117 || (v5119 != u64::MAX)) && (v5163)) { break 'b (k << 2) | OVERFLOW; }
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5165 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5166 << 0);
-            t[2] = (t[2] & !0xffff) | (v5167 << 0);
+            let v2226: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v2227: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v2228: u64 = (s[2] >> 0) & 0xffff;
+            let v3488: u64 = (v2227 & 0xe00e00e00e0000u64);
+            let v3489: u64 = (v2228 & 0xe00eu64);
+            let v3490: bool = (v3488 >> 17) & 1 != 0;
+            let v3491: bool = (v3488 >> 18) & 1 != 0;
+            let v3492: bool = (v3488 >> 19) & 1 != 0;
+            let v3493: bool = (v3488 >> 29) & 1 != 0;
+            let v3494: bool = (v3488 >> 30) & 1 != 0;
+            let v3495: bool = (v3488 >> 31) & 1 != 0;
+            let v3496: bool = (v3488 >> 41) & 1 != 0;
+            let v3497: bool = (v3488 >> 42) & 1 != 0;
+            let v3498: bool = (v3488 >> 43) & 1 != 0;
+            let v3499: bool = (v3488 >> 53) & 1 != 0;
+            let v3500: bool = (v3488 >> 54) & 1 != 0;
+            let v3501: bool = (v3488 >> 55) & 1 != 0;
+            let v3502: bool = (v3489 >> 1) & 1 != 0;
+            let v3503: bool = (v3489 >> 2) & 1 != 0;
+            let v3504: bool = (v3489 >> 3) & 1 != 0;
+            let v3505: bool = (v3489 >> 13) & 1 != 0;
+            let v3506: bool = (v3489 >> 14) & 1 != 0;
+            let v3507: bool = (v3489 >> 15) & 1 != 0;
+            let v3508: i64 = ((v3488 & 0xe00e00e0000u64).count_ones() as i64);
+            let v3509: i64 = ((v3488 & 0xe0000000000000u64).count_ones() as i64) + ((v3489 & 0xe00eu64).count_ones() as i64);
+            let v3510: i64 = v3508 * v3509;
+            let v3738: bool = ((v3488 & 0xe00000000e0000u64) != 0);
+            let v3739: bool = ((v3488 & 0xe0000000u64) != 0) || ((v3489 & 0xeu64) != 0);
+            let v3740: bool = ((v3488 & 0xe0000000000u64) != 0) || ((v3489 & 0xe000u64) != 0);
+            let v3741: u64 = ((v3738 as u64) << 0) | ((v3739 as u64) << 1) | ((v3740 as u64) << 2);
+            let v3743: bool = (v3741 == 0x7u64);
+            let v3744: u64 = 0x7u64 & !v3741;
+            let v3745: bool = (v3744 == 0x0u64);
+            let v3746: bool = !v3745;
+            let v3747: bool = !v3746;
+            let v3748: bool = v3743;
+            let v3749: u64 = 0x6u64 & !v3741;
+            let v3750: bool = (v3749 == 0x0u64);
+            let v3751: bool = !v3750;
+            let v3752: bool = !v3751;
+            let v3753: bool = v3743 && v3745;
+            let v3754: u64 = 0x4u64 & !v3741;
+            let v3755: bool = (v3754 == 0x0u64);
+            let v3756: bool = !v3755;
+            let v3757: bool = !v3756;
+            let v3758: bool = v3743 && v3745 && v3750;
+            let v3759: bool = (!(v3752)) | (v3750 && !(v3757));
+            let v3761: bool = (v3741 == 0x6u64);
+            let v3763: bool = v3761;
+            let v3764: bool = (v3741 == 0x5u64);
+            let v3765: u64 = 0x5u64 & !v3741;
+            let v3766: bool = (v3765 == 0x0u64);
+            let v3767: bool = !v3766;
+            let v3768: bool = !v3767;
+            let v3769: bool = v3764;
+            let v3771: bool = v3764 && v3766;
+            let v3772: bool = v3758 | v3771;
+            let v3775: bool = (v3741 == 0x4u64);
+            let v3777: bool = v3775;
+            let v3778: bool = v3772 | v3777;
+            let v3779: bool = (v3741 == 0x3u64);
+            let v3780: u64 = 0x3u64 & !v3741;
+            let v3781: bool = (v3780 == 0x0u64);
+            let v3782: bool = !v3781;
+            let v3783: bool = !v3782;
+            let v3784: bool = v3779;
+            let v3785: u64 = 0x2u64 & !v3741;
+            let v3786: bool = (v3785 == 0x0u64);
+            let v3787: bool = !v3786;
+            let v3788: bool = !v3787;
+            let v3789: bool = v3779 && v3781;
+            let v3791: i64 = if v3779 { 0i64 } else { 1i64 };
+            let v3792: bool = (v3741 == 0x2u64);
+            let v3794: bool = v3792;
+            let v3795: bool = v3789 | v3794;
+            let v3796: i64 = if v3792 { 0i64 } else { v3791 };
+            let v3797: bool = (v3741 == 0x1u64);
+            let v3798: u64 = 0x1u64 & !v3741;
+            let v3799: bool = (v3798 == 0x0u64);
+            let v3800: bool = !v3799;
+            let v3801: bool = !v3800;
+            let v3802: bool = v3797;
+            let v3803: i64 = if v3797 { (-1i64) } else { v3796 };
+            let v3804: bool = (v3741 == 0x0u64);
+            let v3805: i64 = if v3804 { (-1i64) } else { v3803 };
+            let v3807: bool = v3805 == (-1i64);
+            let v3808: bool = (-1i64) == v3805;
+            let v3809: bool = v3492 & v3808;
+            let v3813: bool = v3501 & v3808;
+            let v3818: bool = v3490 & v3808;
+            let v3823: bool = v3499 & v3808;
+            let v3828: bool = v3491 & v3808;
+            let v3833: bool = v3500 & v3808;
+            let v3838: bool = 0i64 == v3805;
+            let v3839: bool = v3495 & v3838;
+            let v3844: bool = v3504 & v3838;
+            let v3849: bool = v3493 & v3838;
+            let v3854: bool = v3502 & v3838;
+            let v3859: bool = v3494 & v3838;
+            let v3864: bool = v3503 & v3838;
+            let v3869: bool = 1i64 == v3805;
+            let v3870: bool = v3498 & v3869;
+            let v3875: bool = v3507 & v3869;
+            let v3880: bool = v3496 & v3869;
+            let v3885: bool = v3505 & v3869;
+            let v3890: bool = v3497 & v3869;
+            let v3895: bool = v3506 & v3869;
+            let v3898: bool = v3809 | v3813;
+            let v3899: bool = v3898 | v3818;
+            let v3900: bool = v3899 | v3823;
+            let v3901: bool = v3900 | v3828;
+            let v3902: bool = v3901 | v3833;
+            let v3903: bool = v3902 | v3839;
+            let v3904: bool = v3903 | v3844;
+            let v3905: bool = v3904 | v3849;
+            let v3906: bool = v3905 | v3854;
+            let v3907: bool = v3906 | v3859;
+            let v3908: bool = v3907 | v3864;
+            let v3909: bool = v3908 | v3870;
+            let v3910: bool = v3909 | v3875;
+            let v3911: bool = v3910 | v3880;
+            let v3912: bool = v3911 | v3885;
+            let v3913: bool = v3912 | v3890;
+            let v3914: bool = v3913 | v3895;
+            let v3915: bool = !v3807;
+            let v3918: u64 = if v3885 { 0u64 } else { 1u64 };
+            let v3920: u64 = if v3880 { 0u64 } else { v3918 };
+            let v3922: u64 = if v3920 <= 1 { (v3920) } else { u64::MAX };
+            let v3923: u64 = if v3875 { 2u64 } else { v3922 };
+            let v3925: u64 = if v3870 { 2u64 } else { v3923 };
+            let v3928: u64 = if v3864 { 1u64 } else { v3925 };
+            let v3931: u64 = if v3859 { 1u64 } else { v3928 };
+            let v3934: u64 = if v3854 { 0u64 } else { v3931 };
+            let v3937: u64 = if v3849 { 0u64 } else { v3934 };
+            let v3940: u64 = if v3844 { 2u64 } else { v3937 };
+            let v3943: u64 = if v3839 { 2u64 } else { v3940 };
+            let v3946: u64 = if v3833 { 1u64 } else { v3943 };
+            let v3949: u64 = if v3828 { 1u64 } else { v3946 };
+            let v3952: u64 = if v3823 { 0u64 } else { v3949 };
+            let v3955: u64 = if v3818 { 0u64 } else { v3952 };
+            let v3958: u64 = if v3813 { 2u64 } else { v3955 };
+            let v3961: u64 = if v3809 { 2u64 } else { v3958 };
+            let v3962: u64 = if v3807 { 0u64 } else { v3961 };
+            let v3964: u64 = (v2226 & 0x7ffu64) | ((v2226 & 0x7ffffffffffff800u64) << 1);
+            let v3965: u64 = ((v2226 & 0x8000000000000000u64) >> 63) | ((v2227 & 0x7fffffffffffffffu64) << 1);
+            let v3966: u64 = ((v2227 & 0x8000000000000000u64) >> 63) | ((v2228 & 0xffffu64) << 1);
+            let v3967: bool = v3962 == 0;
+            let v3968: bool = v3962 == 1;
+            let v3969: bool = v3967 | v3968;
+            let v3970: bool = v3962 == 2;
+            let v3971: bool = v3969 | v3970;
+            let v3972: u64 = ((v3967 as u64) << 10) | ((v3968 as u64) << 11) | ((v3970 as u64) << 12);
+            let v3973: u64 = v3964 | v3972;
+            let v3974: u64 = v3965 | 0u64;
+            let v3975: u64 = v3966 | 0u64;
+            let v6375: u64 = (v3973 & 0x7ffu64) | ((v3973 & 0xfffffffffffff000u64) >> 1) | ((v3974 & 0x1u64) << 63);
+            let v6376: u64 = ((v3974 & 0xfffffffffffffffeu64) >> 1) | ((v3975 & 0x1u64) << 63);
+            let v6377: u64 = ((v3975 & 0x1fffeu64) >> 1);
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v3510) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            if !((!v3748 || (v3747)) && (!v3753 || (v3752)) && (!v3778 || (v3757)) && (!v3763 || (!v3759)) && (!v3769 || (v3768)) && (!v3784 || (v3783)) && (!v3795 || (v3788)) && (!v3802 || (v3801)) && (!v3915 || (v3914))) { t[0] = 0; break 'b (k << 2) | OVERFLOW; }
+            if !(!v3915 || (v3922 != u64::MAX)) { t[0] = 2; break 'b (k << 2) | OVERFLOW; }
+            if !(v3971) { t[0] = 3; break 'b (k << 2) | OVERFLOW; }
+            if !(((v3973 >> 11) & 1) == 0) { t[0] = 4; break 'b (k << 2) | OVERFLOW; }
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6375 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6376 << 0);
+            t[2] = (t[2] & !0xffff) | (v6377 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -3880,77 +5552,84 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5264: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5265: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5266: u64 = (s[2] >> 0) & 0xffff;
-            let v5267: bool = (v5264 >> 13) & 1 != 0;
-            let v5268: i64 = if v5267 { 1i64 } else { 0i64 };
-            let v5269: bool = (v5264 >> 21) & 1 != 0;
-            let v5270: i64 = if v5269 { 1i64 } else { 0i64 };
-            let v5271: i64 = v5268.wrapping_mul(v5270);
-            let v5272: bool = (v5264 >> 29) & 1 != 0;
-            let v5273: i64 = if v5272 { 1i64 } else { 0i64 };
-            let v5274: i64 = v5268.wrapping_mul(v5273);
-            let v5275: i64 = v5271.wrapping_add(v5274);
-            let v5276: i64 = v5270.wrapping_mul(v5273);
-            let v5277: i64 = v5275.wrapping_add(v5276);
-            let v5278: bool = (v5264 >> 17) & 1 != 0;
-            let v5279: i64 = if v5278 { 1i64 } else { 0i64 };
-            let v5280: bool = (v5264 >> 25) & 1 != 0;
-            let v5281: i64 = if v5280 { 1i64 } else { 0i64 };
-            let v5282: i64 = v5279.wrapping_mul(v5281);
-            let v5283: i64 = v5277.wrapping_add(v5282);
-            let v5284: bool = (v5264 >> 33) & 1 != 0;
-            let v5285: i64 = if v5284 { 1i64 } else { 0i64 };
-            let v5286: i64 = v5279.wrapping_mul(v5285);
-            let v5287: i64 = v5283.wrapping_add(v5286);
-            let v5288: i64 = v5281.wrapping_mul(v5285);
-            let v5289: i64 = v5287.wrapping_add(v5288);
-            let v5290: bool = (v5264 >> 15) & 1 != 0;
-            let v5291: i64 = if v5290 { 1i64 } else { 0i64 };
-            let v5292: bool = (v5264 >> 23) & 1 != 0;
-            let v5293: i64 = if v5292 { 1i64 } else { 0i64 };
-            let v5294: i64 = v5291.wrapping_mul(v5293);
-            let v5295: bool = (v5264 >> 31) & 1 != 0;
-            let v5296: i64 = if v5295 { 1i64 } else { 0i64 };
-            let v5297: i64 = v5291.wrapping_mul(v5296);
-            let v5298: i64 = v5294.wrapping_add(v5297);
-            let v5299: i64 = v5293.wrapping_mul(v5296);
-            let v5300: i64 = v5298.wrapping_add(v5299);
-            let v5301: bool = (v5264 >> 19) & 1 != 0;
-            let v5302: i64 = if v5301 { 1i64 } else { 0i64 };
-            let v5303: bool = (v5264 >> 27) & 1 != 0;
-            let v5304: i64 = if v5303 { 1i64 } else { 0i64 };
-            let v5305: i64 = v5302.wrapping_mul(v5304);
-            let v5306: i64 = v5300.wrapping_add(v5305);
-            let v5307: bool = (v5264 >> 35) & 1 != 0;
-            let v5308: i64 = if v5307 { 1i64 } else { 0i64 };
-            let v5309: i64 = v5302.wrapping_mul(v5308);
-            let v5310: i64 = v5306.wrapping_add(v5309);
-            let v5311: i64 = v5304.wrapping_mul(v5308);
-            let v5312: i64 = v5310.wrapping_add(v5311);
-            let v5313: i64 = v5289.wrapping_mul(v5312);
-            let v5315: u64 = v5264 | 0x2u64;
-            let v5316: u64 = v5265 | 0x0u64;
-            let v5317: u64 = v5266 | 0x0u64;
-            let k: u32 = ((v5313) as u32);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5315 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5316 << 0);
-            t[2] = (t[2] & !0xffff) | (v5317 << 0);
+            let v4072: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4073: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4074: u64 = (s[2] >> 0) & 0xffff;
+            let v4075: bool = (v4072 >> 13) & 1 != 0;
+            let v4076: i64 = if v4075 { 1i64 } else { 0i64 };
+            let v4077: bool = (v4072 >> 21) & 1 != 0;
+            let v4078: i64 = if v4077 { 1i64 } else { 0i64 };
+            let v4079: i64 = v4076 * v4078;
+            let v4080: bool = (v4072 >> 17) & 1 != 0;
+            let v4081: i64 = if v4080 { 1i64 } else { 0i64 };
+            let v4082: bool = (v4072 >> 25) & 1 != 0;
+            let v4083: i64 = if v4082 { 1i64 } else { 0i64 };
+            let v4084: i64 = v4081 * v4083;
+            let v4085: i64 = v4079 + v4084;
+            let v4086: bool = (v4072 >> 29) & 1 != 0;
+            let v4087: i64 = if v4086 { 1i64 } else { 0i64 };
+            let v4088: i64 = v4076 * v4087;
+            let v4089: i64 = v4085 + v4088;
+            let v4090: bool = (v4072 >> 33) & 1 != 0;
+            let v4091: i64 = if v4090 { 1i64 } else { 0i64 };
+            let v4092: i64 = v4081 * v4091;
+            let v4093: i64 = v4089 + v4092;
+            let v4094: i64 = v4078 * v4087;
+            let v4095: i64 = v4093 + v4094;
+            let v4096: i64 = v4083 * v4091;
+            let v4097: i64 = v4095 + v4096;
+            let v4098: bool = (v4072 >> 15) & 1 != 0;
+            let v4099: i64 = if v4098 { 1i64 } else { 0i64 };
+            let v4100: bool = (v4072 >> 23) & 1 != 0;
+            let v4101: i64 = if v4100 { 1i64 } else { 0i64 };
+            let v4102: i64 = v4099 * v4101;
+            let v4103: bool = (v4072 >> 19) & 1 != 0;
+            let v4104: i64 = if v4103 { 1i64 } else { 0i64 };
+            let v4105: bool = (v4072 >> 27) & 1 != 0;
+            let v4106: i64 = if v4105 { 1i64 } else { 0i64 };
+            let v4107: i64 = v4104 * v4106;
+            let v4108: i64 = v4102 + v4107;
+            let v4109: bool = (v4072 >> 31) & 1 != 0;
+            let v4110: i64 = if v4109 { 1i64 } else { 0i64 };
+            let v4111: i64 = v4099 * v4110;
+            let v4112: i64 = v4108 + v4111;
+            let v4113: bool = (v4072 >> 35) & 1 != 0;
+            let v4114: i64 = if v4113 { 1i64 } else { 0i64 };
+            let v4115: i64 = v4104 * v4114;
+            let v4116: i64 = v4112 + v4115;
+            let v4117: i64 = v4101 * v4110;
+            let v4118: i64 = v4116 + v4117;
+            let v4119: i64 = v4106 * v4114;
+            let v4120: i64 = v4118 + v4119;
+            let v4121: i64 = v4097 * v4120;
+            let v4123: u64 = v4072 | 0x2u64;
+            let v4124: u64 = v4073 | 0x0u64;
+            let v4125: u64 = v4074 | 0x0u64;
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v4121) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4123 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4124 << 0);
+            t[2] = (t[2] & !0xffff) | (v4125 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -3958,77 +5637,84 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5318: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5319: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5320: u64 = (s[2] >> 0) & 0xffff;
-            let v5321: bool = (v5318 >> 12) & 1 != 0;
-            let v5322: i64 = if v5321 { 1i64 } else { 0i64 };
-            let v5323: bool = (v5318 >> 20) & 1 != 0;
-            let v5324: i64 = if v5323 { 1i64 } else { 0i64 };
-            let v5325: i64 = v5322.wrapping_mul(v5324);
-            let v5326: bool = (v5318 >> 28) & 1 != 0;
-            let v5327: i64 = if v5326 { 1i64 } else { 0i64 };
-            let v5328: i64 = v5322.wrapping_mul(v5327);
-            let v5329: i64 = v5325.wrapping_add(v5328);
-            let v5330: i64 = v5324.wrapping_mul(v5327);
-            let v5331: i64 = v5329.wrapping_add(v5330);
-            let v5332: bool = (v5318 >> 16) & 1 != 0;
-            let v5333: i64 = if v5332 { 1i64 } else { 0i64 };
-            let v5334: bool = (v5318 >> 24) & 1 != 0;
-            let v5335: i64 = if v5334 { 1i64 } else { 0i64 };
-            let v5336: i64 = v5333.wrapping_mul(v5335);
-            let v5337: i64 = v5331.wrapping_add(v5336);
-            let v5338: bool = (v5318 >> 32) & 1 != 0;
-            let v5339: i64 = if v5338 { 1i64 } else { 0i64 };
-            let v5340: i64 = v5333.wrapping_mul(v5339);
-            let v5341: i64 = v5337.wrapping_add(v5340);
-            let v5342: i64 = v5335.wrapping_mul(v5339);
-            let v5343: i64 = v5341.wrapping_add(v5342);
-            let v5344: bool = (v5318 >> 14) & 1 != 0;
-            let v5345: i64 = if v5344 { 1i64 } else { 0i64 };
-            let v5346: bool = (v5318 >> 22) & 1 != 0;
-            let v5347: i64 = if v5346 { 1i64 } else { 0i64 };
-            let v5348: i64 = v5345.wrapping_mul(v5347);
-            let v5349: bool = (v5318 >> 30) & 1 != 0;
-            let v5350: i64 = if v5349 { 1i64 } else { 0i64 };
-            let v5351: i64 = v5345.wrapping_mul(v5350);
-            let v5352: i64 = v5348.wrapping_add(v5351);
-            let v5353: i64 = v5347.wrapping_mul(v5350);
-            let v5354: i64 = v5352.wrapping_add(v5353);
-            let v5355: bool = (v5318 >> 18) & 1 != 0;
-            let v5356: i64 = if v5355 { 1i64 } else { 0i64 };
-            let v5357: bool = (v5318 >> 26) & 1 != 0;
-            let v5358: i64 = if v5357 { 1i64 } else { 0i64 };
-            let v5359: i64 = v5356.wrapping_mul(v5358);
-            let v5360: i64 = v5354.wrapping_add(v5359);
-            let v5361: bool = (v5318 >> 34) & 1 != 0;
-            let v5362: i64 = if v5361 { 1i64 } else { 0i64 };
-            let v5363: i64 = v5356.wrapping_mul(v5362);
-            let v5364: i64 = v5360.wrapping_add(v5363);
-            let v5365: i64 = v5358.wrapping_mul(v5362);
-            let v5366: i64 = v5364.wrapping_add(v5365);
-            let v5367: i64 = v5343.wrapping_add(v5366);
-            let v5369: u64 = v5318 | 0x1u64;
-            let v5370: u64 = v5319 | 0x0u64;
-            let v5371: u64 = v5320 | 0x0u64;
-            let k: u32 = ((v5367) as u32);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5369 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5370 << 0);
-            t[2] = (t[2] & !0xffff) | (v5371 << 0);
+            let v4126: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4127: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4128: u64 = (s[2] >> 0) & 0xffff;
+            let v4129: bool = (v4126 >> 12) & 1 != 0;
+            let v4130: i64 = if v4129 { 1i64 } else { 0i64 };
+            let v4131: bool = (v4126 >> 20) & 1 != 0;
+            let v4132: i64 = if v4131 { 1i64 } else { 0i64 };
+            let v4133: i64 = v4130 * v4132;
+            let v4134: bool = (v4126 >> 16) & 1 != 0;
+            let v4135: i64 = if v4134 { 1i64 } else { 0i64 };
+            let v4136: bool = (v4126 >> 24) & 1 != 0;
+            let v4137: i64 = if v4136 { 1i64 } else { 0i64 };
+            let v4138: i64 = v4135 * v4137;
+            let v4139: i64 = v4133 + v4138;
+            let v4140: bool = (v4126 >> 28) & 1 != 0;
+            let v4141: i64 = if v4140 { 1i64 } else { 0i64 };
+            let v4142: i64 = v4130 * v4141;
+            let v4143: i64 = v4139 + v4142;
+            let v4144: bool = (v4126 >> 32) & 1 != 0;
+            let v4145: i64 = if v4144 { 1i64 } else { 0i64 };
+            let v4146: i64 = v4135 * v4145;
+            let v4147: i64 = v4143 + v4146;
+            let v4148: i64 = v4132 * v4141;
+            let v4149: i64 = v4147 + v4148;
+            let v4150: i64 = v4137 * v4145;
+            let v4151: i64 = v4149 + v4150;
+            let v4152: bool = (v4126 >> 14) & 1 != 0;
+            let v4153: i64 = if v4152 { 1i64 } else { 0i64 };
+            let v4154: bool = (v4126 >> 22) & 1 != 0;
+            let v4155: i64 = if v4154 { 1i64 } else { 0i64 };
+            let v4156: i64 = v4153 * v4155;
+            let v4157: bool = (v4126 >> 18) & 1 != 0;
+            let v4158: i64 = if v4157 { 1i64 } else { 0i64 };
+            let v4159: bool = (v4126 >> 26) & 1 != 0;
+            let v4160: i64 = if v4159 { 1i64 } else { 0i64 };
+            let v4161: i64 = v4158 * v4160;
+            let v4162: i64 = v4156 + v4161;
+            let v4163: bool = (v4126 >> 30) & 1 != 0;
+            let v4164: i64 = if v4163 { 1i64 } else { 0i64 };
+            let v4165: i64 = v4153 * v4164;
+            let v4166: i64 = v4162 + v4165;
+            let v4167: bool = (v4126 >> 34) & 1 != 0;
+            let v4168: i64 = if v4167 { 1i64 } else { 0i64 };
+            let v4169: i64 = v4158 * v4168;
+            let v4170: i64 = v4166 + v4169;
+            let v4171: i64 = v4155 * v4164;
+            let v4172: i64 = v4170 + v4171;
+            let v4173: i64 = v4160 * v4168;
+            let v4174: i64 = v4172 + v4173;
+            let v4175: i64 = v4151 + v4174;
+            let v4177: u64 = v4126 | 0x1u64;
+            let v4178: u64 = v4127 | 0x0u64;
+            let v4179: u64 = v4128 | 0x0u64;
+            let km0: u64 = 1u64;
+            let km1: u64 = (km0 * ((v4175) as u64).min(1073741824u64)).min(1073741824u64);
+            let k: u32 = if km1 > 1073741823u64 { 0u32 } else { km1 as u32 };
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4177 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4178 << 0);
+            t[2] = (t[2] & !0xffff) | (v4179 << 0);
             (k << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4036,59 +5722,64 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5439: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5440: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5441: u64 = (s[2] >> 0) & 0xffff;
-            let v5586: u64 = (s[2] >> 20) & 0x3;
-            let v5587: i64 = (v5586 as i64) + -1;
-            let v5590: u64 = (s[2] >> 22) & 0x3;
-            let v5617: bool = v5587 == (-1i64);
-            let v5618: bool = v5590 == 0;
-            let v5619: bool = v5617 & v5618;
-            let v5620: bool = v5590 == 1;
-            let v5621: bool = v5617 & v5620;
-            let v5622: bool = v5619 | v5621;
-            let v5623: bool = v5590 == 2;
-            let v5624: bool = v5617 & v5623;
-            let v5625: bool = v5622 | v5624;
-            let v5626: bool = v5587 == 0i64;
-            let v5627: bool = v5626 & v5618;
-            let v5628: bool = v5625 | v5627;
-            let v5629: bool = v5626 & v5620;
-            let v5630: bool = v5628 | v5629;
-            let v5631: bool = v5626 & v5623;
-            let v5632: bool = v5630 | v5631;
-            let v5633: bool = v5587 == 1i64;
-            let v5634: bool = v5633 & v5618;
-            let v5635: bool = v5632 | v5634;
-            let v5636: bool = v5633 & v5620;
-            let v5637: bool = v5635 | v5636;
-            let v5638: bool = v5633 & v5623;
-            let v5639: bool = v5637 | v5638;
-            let v5640: u64 = ((v5619 as u64) << 39) | ((v5621 as u64) << 40) | ((v5624 as u64) << 41) | ((v5627 as u64) << 51) | ((v5629 as u64) << 52) | ((v5631 as u64) << 53) | ((v5634 as u64) << 63);
-            let v5641: u64 = ((v5636 as u64) << 0) | ((v5638 as u64) << 1);
-            let v5642: u64 = v5439 | v5640;
-            let v5643: u64 = v5440 | v5641;
-            let v5644: u64 = v5441 | 0u64;
-            if !((v5639)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4247: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4248: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4249: u64 = (s[2] >> 0) & 0xffff;
+            let v4394: u64 = (s[2] >> 20) & 0x3;
+            let v4395: i64 = (v4394 as i64) + -1;
+            let v4398: u64 = (s[2] >> 22) & 0x3;
+            let v4425: bool = v4395 == (-1i64);
+            let v4426: bool = v4398 == 0;
+            let v4427: bool = v4425 & v4426;
+            let v4428: bool = v4398 == 1;
+            let v4429: bool = v4425 & v4428;
+            let v4430: bool = v4427 | v4429;
+            let v4431: bool = v4398 == 2;
+            let v4432: bool = v4425 & v4431;
+            let v4433: bool = v4430 | v4432;
+            let v4434: bool = v4395 == 0i64;
+            let v4435: bool = v4434 & v4426;
+            let v4436: bool = v4433 | v4435;
+            let v4437: bool = v4434 & v4428;
+            let v4438: bool = v4436 | v4437;
+            let v4439: bool = v4434 & v4431;
+            let v4440: bool = v4438 | v4439;
+            let v4441: bool = v4395 == 1i64;
+            let v4442: bool = v4441 & v4426;
+            let v4443: bool = v4440 | v4442;
+            let v4444: bool = v4441 & v4428;
+            let v4445: bool = v4443 | v4444;
+            let v4446: bool = v4441 & v4431;
+            let v4447: bool = v4445 | v4446;
+            let v4448: u64 = ((v4427 as u64) << 39) | ((v4429 as u64) << 40) | ((v4432 as u64) << 41) | ((v4435 as u64) << 51) | ((v4437 as u64) << 52) | ((v4439 as u64) << 53) | ((v4442 as u64) << 63);
+            let v4449: u64 = ((v4444 as u64) << 0) | ((v4446 as u64) << 1);
+            let v4450: u64 = v4247 | v4448;
+            let v4451: u64 = v4248 | v4449;
+            let v4452: u64 = v4249 | 0u64;
+            if !(v4447) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5642 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5643 << 0);
-            t[2] = (t[2] & !0xffff) | (v5644 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4450 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4451 << 0);
+            t[2] = (t[2] & !0xffff) | (v4452 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4096,59 +5787,64 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5439: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5440: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5441: u64 = (s[2] >> 0) & 0xffff;
-            let v5662: u64 = (s[2] >> 32) & 0x3;
-            let v5663: i64 = (v5662 as i64) + -1;
-            let v5666: u64 = (s[2] >> 34) & 0x3;
-            let v5678: bool = v5663 == (-1i64);
-            let v5679: bool = v5666 == 0;
-            let v5680: bool = v5678 & v5679;
-            let v5681: bool = v5666 == 1;
-            let v5682: bool = v5678 & v5681;
-            let v5683: bool = v5680 | v5682;
-            let v5684: bool = v5666 == 2;
-            let v5685: bool = v5678 & v5684;
-            let v5686: bool = v5683 | v5685;
-            let v5687: bool = v5663 == 0i64;
-            let v5688: bool = v5687 & v5679;
-            let v5689: bool = v5686 | v5688;
-            let v5690: bool = v5687 & v5681;
-            let v5691: bool = v5689 | v5690;
-            let v5692: bool = v5687 & v5684;
-            let v5693: bool = v5691 | v5692;
-            let v5694: bool = v5663 == 1i64;
-            let v5695: bool = v5694 & v5679;
-            let v5696: bool = v5693 | v5695;
-            let v5697: bool = v5694 & v5681;
-            let v5698: bool = v5696 | v5697;
-            let v5699: bool = v5694 & v5684;
-            let v5700: bool = v5698 | v5699;
-            let v5701: u64 = ((v5680 as u64) << 45) | ((v5682 as u64) << 46) | ((v5685 as u64) << 47) | ((v5688 as u64) << 57) | ((v5690 as u64) << 58) | ((v5692 as u64) << 59);
-            let v5702: u64 = ((v5695 as u64) << 5) | ((v5697 as u64) << 6) | ((v5699 as u64) << 7);
-            let v5703: u64 = v5439 | v5701;
-            let v5704: u64 = v5440 | v5702;
-            let v5705: u64 = v5441 | 0u64;
-            if !((v5700)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4247: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4248: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4249: u64 = (s[2] >> 0) & 0xffff;
+            let v4470: u64 = (s[2] >> 32) & 0x3;
+            let v4471: i64 = (v4470 as i64) + -1;
+            let v4474: u64 = (s[2] >> 34) & 0x3;
+            let v4486: bool = v4471 == (-1i64);
+            let v4487: bool = v4474 == 0;
+            let v4488: bool = v4486 & v4487;
+            let v4489: bool = v4474 == 1;
+            let v4490: bool = v4486 & v4489;
+            let v4491: bool = v4488 | v4490;
+            let v4492: bool = v4474 == 2;
+            let v4493: bool = v4486 & v4492;
+            let v4494: bool = v4491 | v4493;
+            let v4495: bool = v4471 == 0i64;
+            let v4496: bool = v4495 & v4487;
+            let v4497: bool = v4494 | v4496;
+            let v4498: bool = v4495 & v4489;
+            let v4499: bool = v4497 | v4498;
+            let v4500: bool = v4495 & v4492;
+            let v4501: bool = v4499 | v4500;
+            let v4502: bool = v4471 == 1i64;
+            let v4503: bool = v4502 & v4487;
+            let v4504: bool = v4501 | v4503;
+            let v4505: bool = v4502 & v4489;
+            let v4506: bool = v4504 | v4505;
+            let v4507: bool = v4502 & v4492;
+            let v4508: bool = v4506 | v4507;
+            let v4509: u64 = ((v4488 as u64) << 45) | ((v4490 as u64) << 46) | ((v4493 as u64) << 47) | ((v4496 as u64) << 57) | ((v4498 as u64) << 58) | ((v4500 as u64) << 59);
+            let v4510: u64 = ((v4503 as u64) << 5) | ((v4505 as u64) << 6) | ((v4507 as u64) << 7);
+            let v4511: u64 = v4247 | v4509;
+            let v4512: u64 = v4248 | v4510;
+            let v4513: u64 = v4249 | 0u64;
+            if !(v4508) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5703 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5704 << 0);
-            t[2] = (t[2] & !0xffff) | (v5705 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4511 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4512 << 0);
+            t[2] = (t[2] & !0xffff) | (v4513 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4156,32 +5852,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5889: u64 = v5711 | 0x1000u64;
-            let v5890: u64 = v5712 | 0x0u64;
-            let v5891: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4697: u64 = v4519 | 0x2000u64;
+            let v4698: u64 = v4520 | 0x0u64;
+            let v4699: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000) | (1u64 << 20);
             t[2] = (t[2] & !0x100000000000) | (0u64 << 44);
-            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5889 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5890 << 0);
-            t[2] = (t[2] & !0xffff) | (v5891 << 0);
+            t[2] = (t[2] & !0xc00000) | (2u64 << 22);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4697 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4698 << 0);
+            t[2] = (t[2] & !0xffff) | (v4699 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4189,32 +5890,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5923: u64 = v5711 | 0x2000u64;
-            let v5924: u64 = v5712 | 0x0u64;
-            let v5925: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4731: u64 = v4519 | 0x1000u64;
+            let v4732: u64 = v4520 | 0x0u64;
+            let v4733: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000) | (1u64 << 20);
             t[2] = (t[2] & !0x100000000000) | (0u64 << 44);
-            t[2] = (t[2] & !0xc00000) | (2u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5923 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5924 << 0);
-            t[2] = (t[2] & !0xffff) | (v5925 << 0);
+            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4731 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4732 << 0);
+            t[2] = (t[2] & !0xffff) | (v4733 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4222,32 +5928,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5957: u64 = v5711 | 0x4000u64;
-            let v5958: u64 = v5712 | 0x0u64;
-            let v5959: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
-            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
-            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5957 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5958 << 0);
-            t[2] = (t[2] & !0xffff) | (v5959 << 0);
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4764: u64 = v4519 | 0x20000u64;
+            let v4765: u64 = v4520 | 0x0u64;
+            let v4766: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000) | (2u64 << 20);
+            t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
+            t[2] = (t[2] & !0xc00000) | (2u64 << 22);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4764 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4765 << 0);
+            t[2] = (t[2] & !0xffff) | (v4766 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4255,32 +5966,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v5991: u64 = v5711 | 0x8000u64;
-            let v5992: u64 = v5712 | 0x0u64;
-            let v5993: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
-            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
-            t[2] = (t[2] & !0xc00000000) | (2u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v5991 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v5992 << 0);
-            t[2] = (t[2] & !0xffff) | (v5993 << 0);
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4797: u64 = v4519 | 0x10000u64;
+            let v4798: u64 = v4520 | 0x0u64;
+            let v4799: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000) | (2u64 << 20);
+            t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
+            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4797 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4798 << 0);
+            t[2] = (t[2] & !0xffff) | (v4799 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4288,32 +6004,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6024: u64 = v5711 | 0x10000u64;
-            let v6025: u64 = v5712 | 0x0u64;
-            let v6026: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000) | (2u64 << 20);
-            t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
-            t[2] = (t[2] & !0xc00000) | (0u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6024 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6025 << 0);
-            t[2] = (t[2] & !0xffff) | (v6026 << 0);
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4831: u64 = v4519 | 0x8000u64;
+            let v4832: u64 = v4520 | 0x0u64;
+            let v4833: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
+            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
+            t[2] = (t[2] & !0xc00000000) | (2u64 << 34);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4831 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4832 << 0);
+            t[2] = (t[2] & !0xffff) | (v4833 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4321,32 +6042,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6057: u64 = v5711 | 0x20000u64;
-            let v6058: u64 = v5712 | 0x0u64;
-            let v6059: u64 = v5713 | 0x0u64;
-            t[2] = (t[2] & !0x300000) | (2u64 << 20);
-            t[2] = (t[2] & !0x100000000000) | (1u64 << 44);
-            t[2] = (t[2] & !0xc00000) | (2u64 << 22);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6057 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6058 << 0);
-            t[2] = (t[2] & !0xffff) | (v6059 << 0);
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4865: u64 = v4519 | 0x4000u64;
+            let v4866: u64 = v4520 | 0x0u64;
+            let v4867: u64 = v4521 | 0x0u64;
+            t[2] = (t[2] & !0x300000000) | (1u64 << 32);
+            t[2] = (t[2] & !0x800000000000) | (0u64 << 47);
+            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4865 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4866 << 0);
+            t[2] = (t[2] & !0xffff) | (v4867 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4354,32 +6080,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6090: u64 = v5711 | 0x40000u64;
-            let v6091: u64 = v5712 | 0x0u64;
-            let v6092: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4898: u64 = v4519 | 0x80000u64;
+            let v4899: u64 = v4520 | 0x0u64;
+            let v4900: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000000) | (2u64 << 32);
             t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
-            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6090 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6091 << 0);
-            t[2] = (t[2] & !0xffff) | (v6092 << 0);
+            t[2] = (t[2] & !0xc00000000) | (2u64 << 34);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4898 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4899 << 0);
+            t[2] = (t[2] & !0xffff) | (v4900 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4387,32 +6118,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v5711: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v5712: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v5713: u64 = (s[2] >> 0) & 0xffff;
-            let v6123: u64 = v5711 | 0x80000u64;
-            let v6124: u64 = v5712 | 0x0u64;
-            let v6125: u64 = v5713 | 0x0u64;
+            let v4519: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4520: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4521: u64 = (s[2] >> 0) & 0xffff;
+            let v4931: u64 = v4519 | 0x40000u64;
+            let v4932: u64 = v4520 | 0x0u64;
+            let v4933: u64 = v4521 | 0x0u64;
             t[2] = (t[2] & !0x300000000) | (2u64 << 32);
             t[2] = (t[2] & !0x800000000000) | (1u64 << 47);
-            t[2] = (t[2] & !0xc00000000) | (2u64 << 34);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6123 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6124 << 0);
-            t[2] = (t[2] & !0xffff) | (v6125 << 0);
+            t[2] = (t[2] & !0xc00000000) | (0u64 << 34);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v4931 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v4932 << 0);
+            t[2] = (t[2] & !0xffff) | (v4933 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4420,58 +6156,63 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6145: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6146: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6147: u64 = (s[2] >> 0) & 0xffff;
-            let v6297: u64 = (s[2] >> 24) & 0x3;
-            let v6298: i64 = (v6297 as i64) + -1;
-            let v6301: u64 = (s[2] >> 26) & 0x3;
-            let v6323: bool = v6298 == (-1i64);
-            let v6324: bool = v6301 == 0;
-            let v6325: bool = v6323 & v6324;
-            let v6326: bool = v6301 == 1;
-            let v6327: bool = v6323 & v6326;
-            let v6328: bool = v6325 | v6327;
-            let v6329: bool = v6301 == 2;
-            let v6330: bool = v6323 & v6329;
-            let v6331: bool = v6328 | v6330;
-            let v6332: bool = v6298 == 0i64;
-            let v6333: bool = v6332 & v6324;
-            let v6334: bool = v6331 | v6333;
-            let v6335: bool = v6332 & v6326;
-            let v6336: bool = v6334 | v6335;
-            let v6337: bool = v6332 & v6329;
-            let v6338: bool = v6336 | v6337;
-            let v6339: bool = v6298 == 1i64;
-            let v6340: bool = v6339 & v6324;
-            let v6341: bool = v6338 | v6340;
-            let v6342: bool = v6339 & v6326;
-            let v6343: bool = v6341 | v6342;
-            let v6344: bool = v6339 & v6329;
-            let v6345: bool = v6343 | v6344;
-            let v6346: u64 = ((v6325 as u64) << 11) | ((v6327 as u64) << 12) | ((v6330 as u64) << 13) | ((v6333 as u64) << 23) | ((v6335 as u64) << 24) | ((v6337 as u64) << 25) | ((v6340 as u64) << 35) | ((v6342 as u64) << 36) | ((v6344 as u64) << 37);
-            let v6347: u64 = v6145 | 0u64;
-            let v6348: u64 = v6146 | v6346;
-            let v6349: u64 = v6147 | 0u64;
-            if !((v6345)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4953: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4954: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4955: u64 = (s[2] >> 0) & 0xffff;
+            let v5105: u64 = (s[2] >> 24) & 0x3;
+            let v5106: i64 = (v5105 as i64) + -1;
+            let v5109: u64 = (s[2] >> 26) & 0x3;
+            let v5131: bool = v5106 == (-1i64);
+            let v5132: bool = v5109 == 0;
+            let v5133: bool = v5131 & v5132;
+            let v5134: bool = v5109 == 1;
+            let v5135: bool = v5131 & v5134;
+            let v5136: bool = v5133 | v5135;
+            let v5137: bool = v5109 == 2;
+            let v5138: bool = v5131 & v5137;
+            let v5139: bool = v5136 | v5138;
+            let v5140: bool = v5106 == 0i64;
+            let v5141: bool = v5140 & v5132;
+            let v5142: bool = v5139 | v5141;
+            let v5143: bool = v5140 & v5134;
+            let v5144: bool = v5142 | v5143;
+            let v5145: bool = v5140 & v5137;
+            let v5146: bool = v5144 | v5145;
+            let v5147: bool = v5106 == 1i64;
+            let v5148: bool = v5147 & v5132;
+            let v5149: bool = v5146 | v5148;
+            let v5150: bool = v5147 & v5134;
+            let v5151: bool = v5149 | v5150;
+            let v5152: bool = v5147 & v5137;
+            let v5153: bool = v5151 | v5152;
+            let v5154: u64 = ((v5133 as u64) << 11) | ((v5135 as u64) << 12) | ((v5138 as u64) << 13) | ((v5141 as u64) << 23) | ((v5143 as u64) << 24) | ((v5145 as u64) << 25) | ((v5148 as u64) << 35) | ((v5150 as u64) << 36) | ((v5152 as u64) << 37);
+            let v5155: u64 = v4953 | 0u64;
+            let v5156: u64 = v4954 | v5154;
+            let v5157: u64 = v4955 | 0u64;
+            if !(v5153) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6347 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6348 << 0);
-            t[2] = (t[2] & !0xffff) | (v6349 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5155 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5156 << 0);
+            t[2] = (t[2] & !0xffff) | (v5157 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4479,58 +6220,63 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6145: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6146: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6147: u64 = (s[2] >> 0) & 0xffff;
-            let v6372: u64 = (s[2] >> 36) & 0x3;
-            let v6373: i64 = (v6372 as i64) + -1;
-            let v6376: u64 = (s[2] >> 38) & 0x3;
-            let v6383: bool = v6373 == (-1i64);
-            let v6384: bool = v6376 == 0;
-            let v6385: bool = v6383 & v6384;
-            let v6386: bool = v6376 == 1;
-            let v6387: bool = v6383 & v6386;
-            let v6388: bool = v6385 | v6387;
-            let v6389: bool = v6376 == 2;
-            let v6390: bool = v6383 & v6389;
-            let v6391: bool = v6388 | v6390;
-            let v6392: bool = v6373 == 0i64;
-            let v6393: bool = v6392 & v6384;
-            let v6394: bool = v6391 | v6393;
-            let v6395: bool = v6392 & v6386;
-            let v6396: bool = v6394 | v6395;
-            let v6397: bool = v6392 & v6389;
-            let v6398: bool = v6396 | v6397;
-            let v6399: bool = v6373 == 1i64;
-            let v6400: bool = v6399 & v6384;
-            let v6401: bool = v6398 | v6400;
-            let v6402: bool = v6399 & v6386;
-            let v6403: bool = v6401 | v6402;
-            let v6404: bool = v6399 & v6389;
-            let v6405: bool = v6403 | v6404;
-            let v6406: u64 = ((v6385 as u64) << 17) | ((v6387 as u64) << 18) | ((v6390 as u64) << 19) | ((v6393 as u64) << 29) | ((v6395 as u64) << 30) | ((v6397 as u64) << 31) | ((v6400 as u64) << 41) | ((v6402 as u64) << 42) | ((v6404 as u64) << 43);
-            let v6407: u64 = v6145 | 0u64;
-            let v6408: u64 = v6146 | v6406;
-            let v6409: u64 = v6147 | 0u64;
-            if !((v6405)) { break 'b (1 << 2) | OVERFLOW; }
+            let v4953: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v4954: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v4955: u64 = (s[2] >> 0) & 0xffff;
+            let v5180: u64 = (s[2] >> 36) & 0x3;
+            let v5181: i64 = (v5180 as i64) + -1;
+            let v5184: u64 = (s[2] >> 38) & 0x3;
+            let v5191: bool = v5181 == (-1i64);
+            let v5192: bool = v5184 == 0;
+            let v5193: bool = v5191 & v5192;
+            let v5194: bool = v5184 == 1;
+            let v5195: bool = v5191 & v5194;
+            let v5196: bool = v5193 | v5195;
+            let v5197: bool = v5184 == 2;
+            let v5198: bool = v5191 & v5197;
+            let v5199: bool = v5196 | v5198;
+            let v5200: bool = v5181 == 0i64;
+            let v5201: bool = v5200 & v5192;
+            let v5202: bool = v5199 | v5201;
+            let v5203: bool = v5200 & v5194;
+            let v5204: bool = v5202 | v5203;
+            let v5205: bool = v5200 & v5197;
+            let v5206: bool = v5204 | v5205;
+            let v5207: bool = v5181 == 1i64;
+            let v5208: bool = v5207 & v5192;
+            let v5209: bool = v5206 | v5208;
+            let v5210: bool = v5207 & v5194;
+            let v5211: bool = v5209 | v5210;
+            let v5212: bool = v5207 & v5197;
+            let v5213: bool = v5211 | v5212;
+            let v5214: u64 = ((v5193 as u64) << 17) | ((v5195 as u64) << 18) | ((v5198 as u64) << 19) | ((v5201 as u64) << 29) | ((v5203 as u64) << 30) | ((v5205 as u64) << 31) | ((v5208 as u64) << 41) | ((v5210 as u64) << 42) | ((v5212 as u64) << 43);
+            let v5215: u64 = v4953 | 0u64;
+            let v5216: u64 = v4954 | v5214;
+            let v5217: u64 = v4955 | 0u64;
+            if !(v5213) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6407 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6408 << 0);
-            t[2] = (t[2] & !0xffff) | (v6409 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5215 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5216 << 0);
+            t[2] = (t[2] & !0xffff) | (v5217 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4538,32 +6284,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6593: u64 = v6415 | 0x100000u64;
-            let v6594: u64 = v6416 | 0x0u64;
-            let v6595: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5401: u64 = v5223 | 0x200000u64;
+            let v5402: u64 = v5224 | 0x0u64;
+            let v5403: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000) | (1u64 << 24);
             t[2] = (t[2] & !0x200000000000) | (0u64 << 45);
-            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6593 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6594 << 0);
-            t[2] = (t[2] & !0xffff) | (v6595 << 0);
+            t[2] = (t[2] & !0xc000000) | (2u64 << 26);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5401 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5402 << 0);
+            t[2] = (t[2] & !0xffff) | (v5403 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4571,32 +6322,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6627: u64 = v6415 | 0x200000u64;
-            let v6628: u64 = v6416 | 0x0u64;
-            let v6629: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5435: u64 = v5223 | 0x100000u64;
+            let v5436: u64 = v5224 | 0x0u64;
+            let v5437: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000) | (1u64 << 24);
             t[2] = (t[2] & !0x200000000000) | (0u64 << 45);
-            t[2] = (t[2] & !0xc000000) | (2u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6627 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6628 << 0);
-            t[2] = (t[2] & !0xffff) | (v6629 << 0);
+            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5435 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5436 << 0);
+            t[2] = (t[2] & !0xffff) | (v5437 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4604,32 +6360,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6661: u64 = v6415 | 0x400000u64;
-            let v6662: u64 = v6416 | 0x0u64;
-            let v6663: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
-            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
-            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6661 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6662 << 0);
-            t[2] = (t[2] & !0xffff) | (v6663 << 0);
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5468: u64 = v5223 | 0x2000000u64;
+            let v5469: u64 = v5224 | 0x0u64;
+            let v5470: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000) | (2u64 << 24);
+            t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
+            t[2] = (t[2] & !0xc000000) | (2u64 << 26);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5468 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5469 << 0);
+            t[2] = (t[2] & !0xffff) | (v5470 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4637,32 +6398,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6695: u64 = v6415 | 0x800000u64;
-            let v6696: u64 = v6416 | 0x0u64;
-            let v6697: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
-            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
-            t[2] = (t[2] & !0xc000000000) | (2u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6695 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6696 << 0);
-            t[2] = (t[2] & !0xffff) | (v6697 << 0);
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5501: u64 = v5223 | 0x1000000u64;
+            let v5502: u64 = v5224 | 0x0u64;
+            let v5503: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000) | (2u64 << 24);
+            t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
+            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5501 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5502 << 0);
+            t[2] = (t[2] & !0xffff) | (v5503 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4670,32 +6436,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6728: u64 = v6415 | 0x1000000u64;
-            let v6729: u64 = v6416 | 0x0u64;
-            let v6730: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000) | (2u64 << 24);
-            t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
-            t[2] = (t[2] & !0xc000000) | (0u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6728 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6729 << 0);
-            t[2] = (t[2] & !0xffff) | (v6730 << 0);
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5535: u64 = v5223 | 0x800000u64;
+            let v5536: u64 = v5224 | 0x0u64;
+            let v5537: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
+            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
+            t[2] = (t[2] & !0xc000000000) | (2u64 << 38);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5535 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5536 << 0);
+            t[2] = (t[2] & !0xffff) | (v5537 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4703,32 +6474,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6761: u64 = v6415 | 0x2000000u64;
-            let v6762: u64 = v6416 | 0x0u64;
-            let v6763: u64 = v6417 | 0x0u64;
-            t[2] = (t[2] & !0x3000000) | (2u64 << 24);
-            t[2] = (t[2] & !0x200000000000) | (1u64 << 45);
-            t[2] = (t[2] & !0xc000000) | (2u64 << 26);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6761 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6762 << 0);
-            t[2] = (t[2] & !0xffff) | (v6763 << 0);
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5569: u64 = v5223 | 0x400000u64;
+            let v5570: u64 = v5224 | 0x0u64;
+            let v5571: u64 = v5225 | 0x0u64;
+            t[2] = (t[2] & !0x3000000000) | (1u64 << 36);
+            t[2] = (t[2] & !0x1000000000000) | (0u64 << 48);
+            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5569 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5570 << 0);
+            t[2] = (t[2] & !0xffff) | (v5571 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4736,32 +6512,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6794: u64 = v6415 | 0x4000000u64;
-            let v6795: u64 = v6416 | 0x0u64;
-            let v6796: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5602: u64 = v5223 | 0x8000000u64;
+            let v5603: u64 = v5224 | 0x0u64;
+            let v5604: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000000) | (2u64 << 36);
             t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
-            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6794 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6795 << 0);
-            t[2] = (t[2] & !0xffff) | (v6796 << 0);
+            t[2] = (t[2] & !0xc000000000) | (2u64 << 38);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5602 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5603 << 0);
+            t[2] = (t[2] & !0xffff) | (v5604 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4769,32 +6550,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6415: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6416: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6417: u64 = (s[2] >> 0) & 0xffff;
-            let v6827: u64 = v6415 | 0x8000000u64;
-            let v6828: u64 = v6416 | 0x0u64;
-            let v6829: u64 = v6417 | 0x0u64;
+            let v5223: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5224: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5225: u64 = (s[2] >> 0) & 0xffff;
+            let v5635: u64 = v5223 | 0x4000000u64;
+            let v5636: u64 = v5224 | 0x0u64;
+            let v5637: u64 = v5225 | 0x0u64;
             t[2] = (t[2] & !0x3000000000) | (2u64 << 36);
             t[2] = (t[2] & !0x1000000000000) | (1u64 << 48);
-            t[2] = (t[2] & !0xc000000000) | (2u64 << 38);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v6827 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v6828 << 0);
-            t[2] = (t[2] & !0xffff) | (v6829 << 0);
+            t[2] = (t[2] & !0xc000000000) | (0u64 << 38);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5635 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5636 << 0);
+            t[2] = (t[2] & !0xffff) | (v5637 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4802,59 +6588,64 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6849: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6850: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6851: u64 = (s[2] >> 0) & 0xffff;
-            let v7006: u64 = (s[2] >> 28) & 0x3;
-            let v7007: i64 = (v7006 as i64) + -1;
-            let v7010: u64 = (s[2] >> 30) & 0x3;
-            let v7027: bool = v7007 == (-1i64);
-            let v7028: bool = v7010 == 0;
-            let v7029: bool = v7027 & v7028;
-            let v7030: bool = v7010 == 1;
-            let v7031: bool = v7027 & v7030;
-            let v7032: bool = v7029 | v7031;
-            let v7033: bool = v7010 == 2;
-            let v7034: bool = v7027 & v7033;
-            let v7035: bool = v7032 | v7034;
-            let v7036: bool = v7007 == 0i64;
-            let v7037: bool = v7036 & v7028;
-            let v7038: bool = v7035 | v7037;
-            let v7039: bool = v7036 & v7030;
-            let v7040: bool = v7038 | v7039;
-            let v7041: bool = v7036 & v7033;
-            let v7042: bool = v7040 | v7041;
-            let v7043: bool = v7007 == 1i64;
-            let v7044: bool = v7043 & v7028;
-            let v7045: bool = v7042 | v7044;
-            let v7046: bool = v7043 & v7030;
-            let v7047: bool = v7045 | v7046;
-            let v7048: bool = v7043 & v7033;
-            let v7049: bool = v7047 | v7048;
-            let v7050: u64 = ((v7029 as u64) << 47) | ((v7031 as u64) << 48) | ((v7034 as u64) << 49) | ((v7037 as u64) << 59) | ((v7039 as u64) << 60) | ((v7041 as u64) << 61);
-            let v7051: u64 = ((v7044 as u64) << 7) | ((v7046 as u64) << 8) | ((v7048 as u64) << 9);
-            let v7052: u64 = v6849 | 0u64;
-            let v7053: u64 = v6850 | v7050;
-            let v7054: u64 = v6851 | v7051;
-            if !((v7049)) { break 'b (1 << 2) | OVERFLOW; }
+            let v5657: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5658: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5659: u64 = (s[2] >> 0) & 0xffff;
+            let v5814: u64 = (s[2] >> 28) & 0x3;
+            let v5815: i64 = (v5814 as i64) + -1;
+            let v5818: u64 = (s[2] >> 30) & 0x3;
+            let v5835: bool = v5815 == (-1i64);
+            let v5836: bool = v5818 == 0;
+            let v5837: bool = v5835 & v5836;
+            let v5838: bool = v5818 == 1;
+            let v5839: bool = v5835 & v5838;
+            let v5840: bool = v5837 | v5839;
+            let v5841: bool = v5818 == 2;
+            let v5842: bool = v5835 & v5841;
+            let v5843: bool = v5840 | v5842;
+            let v5844: bool = v5815 == 0i64;
+            let v5845: bool = v5844 & v5836;
+            let v5846: bool = v5843 | v5845;
+            let v5847: bool = v5844 & v5838;
+            let v5848: bool = v5846 | v5847;
+            let v5849: bool = v5844 & v5841;
+            let v5850: bool = v5848 | v5849;
+            let v5851: bool = v5815 == 1i64;
+            let v5852: bool = v5851 & v5836;
+            let v5853: bool = v5850 | v5852;
+            let v5854: bool = v5851 & v5838;
+            let v5855: bool = v5853 | v5854;
+            let v5856: bool = v5851 & v5841;
+            let v5857: bool = v5855 | v5856;
+            let v5858: u64 = ((v5837 as u64) << 47) | ((v5839 as u64) << 48) | ((v5842 as u64) << 49) | ((v5845 as u64) << 59) | ((v5847 as u64) << 60) | ((v5849 as u64) << 61);
+            let v5859: u64 = ((v5852 as u64) << 7) | ((v5854 as u64) << 8) | ((v5856 as u64) << 9);
+            let v5860: u64 = v5657 | 0u64;
+            let v5861: u64 = v5658 | v5858;
+            let v5862: u64 = v5659 | v5859;
+            if !(v5857) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7052 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7053 << 0);
-            t[2] = (t[2] & !0xffff) | (v7054 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5860 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5861 << 0);
+            t[2] = (t[2] & !0xffff) | (v5862 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4862,59 +6653,64 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v6849: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v6850: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v6851: u64 = (s[2] >> 0) & 0xffff;
-            let v7082: u64 = (s[2] >> 40) & 0x3;
-            let v7083: i64 = (v7082 as i64) + -1;
-            let v7086: u64 = (s[2] >> 42) & 0x3;
-            let v7088: bool = v7083 == (-1i64);
-            let v7089: bool = v7086 == 0;
-            let v7090: bool = v7088 & v7089;
-            let v7091: bool = v7086 == 1;
-            let v7092: bool = v7088 & v7091;
-            let v7093: bool = v7090 | v7092;
-            let v7094: bool = v7086 == 2;
-            let v7095: bool = v7088 & v7094;
-            let v7096: bool = v7093 | v7095;
-            let v7097: bool = v7083 == 0i64;
-            let v7098: bool = v7097 & v7089;
-            let v7099: bool = v7096 | v7098;
-            let v7100: bool = v7097 & v7091;
-            let v7101: bool = v7099 | v7100;
-            let v7102: bool = v7097 & v7094;
-            let v7103: bool = v7101 | v7102;
-            let v7104: bool = v7083 == 1i64;
-            let v7105: bool = v7104 & v7089;
-            let v7106: bool = v7103 | v7105;
-            let v7107: bool = v7104 & v7091;
-            let v7108: bool = v7106 | v7107;
-            let v7109: bool = v7104 & v7094;
-            let v7110: bool = v7108 | v7109;
-            let v7111: u64 = ((v7090 as u64) << 53) | ((v7092 as u64) << 54) | ((v7095 as u64) << 55);
-            let v7112: u64 = ((v7098 as u64) << 1) | ((v7100 as u64) << 2) | ((v7102 as u64) << 3) | ((v7105 as u64) << 13) | ((v7107 as u64) << 14) | ((v7109 as u64) << 15);
-            let v7113: u64 = v6849 | 0u64;
-            let v7114: u64 = v6850 | v7111;
-            let v7115: u64 = v6851 | v7112;
-            if !((v7110)) { break 'b (1 << 2) | OVERFLOW; }
+            let v5657: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5658: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5659: u64 = (s[2] >> 0) & 0xffff;
+            let v5890: u64 = (s[2] >> 40) & 0x3;
+            let v5891: i64 = (v5890 as i64) + -1;
+            let v5894: u64 = (s[2] >> 42) & 0x3;
+            let v5896: bool = v5891 == (-1i64);
+            let v5897: bool = v5894 == 0;
+            let v5898: bool = v5896 & v5897;
+            let v5899: bool = v5894 == 1;
+            let v5900: bool = v5896 & v5899;
+            let v5901: bool = v5898 | v5900;
+            let v5902: bool = v5894 == 2;
+            let v5903: bool = v5896 & v5902;
+            let v5904: bool = v5901 | v5903;
+            let v5905: bool = v5891 == 0i64;
+            let v5906: bool = v5905 & v5897;
+            let v5907: bool = v5904 | v5906;
+            let v5908: bool = v5905 & v5899;
+            let v5909: bool = v5907 | v5908;
+            let v5910: bool = v5905 & v5902;
+            let v5911: bool = v5909 | v5910;
+            let v5912: bool = v5891 == 1i64;
+            let v5913: bool = v5912 & v5897;
+            let v5914: bool = v5911 | v5913;
+            let v5915: bool = v5912 & v5899;
+            let v5916: bool = v5914 | v5915;
+            let v5917: bool = v5912 & v5902;
+            let v5918: bool = v5916 | v5917;
+            let v5919: u64 = ((v5898 as u64) << 53) | ((v5900 as u64) << 54) | ((v5903 as u64) << 55);
+            let v5920: u64 = ((v5906 as u64) << 1) | ((v5908 as u64) << 2) | ((v5910 as u64) << 3) | ((v5913 as u64) << 13) | ((v5915 as u64) << 14) | ((v5917 as u64) << 15);
+            let v5921: u64 = v5657 | 0u64;
+            let v5922: u64 = v5658 | v5919;
+            let v5923: u64 = v5659 | v5920;
+            if !(v5918) { t[0] = 3; break 'b (1 << 2) | OVERFLOW; }
             t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7113 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7114 << 0);
-            t[2] = (t[2] & !0xffff) | (v7115 << 0);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v5921 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v5922 << 0);
+            t[2] = (t[2] & !0xffff) | (v5923 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4922,32 +6718,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7299: u64 = v7121 | 0x10000000u64;
-            let v7300: u64 = v7122 | 0x0u64;
-            let v7301: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6107: u64 = v5929 | 0x20000000u64;
+            let v6108: u64 = v5930 | 0x0u64;
+            let v6109: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000) | (1u64 << 28);
             t[2] = (t[2] & !0x400000000000) | (0u64 << 46);
-            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7299 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7300 << 0);
-            t[2] = (t[2] & !0xffff) | (v7301 << 0);
+            t[2] = (t[2] & !0xc0000000) | (2u64 << 30);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6107 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6108 << 0);
+            t[2] = (t[2] & !0xffff) | (v6109 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4955,32 +6756,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7333: u64 = v7121 | 0x20000000u64;
-            let v7334: u64 = v7122 | 0x0u64;
-            let v7335: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6141: u64 = v5929 | 0x10000000u64;
+            let v6142: u64 = v5930 | 0x0u64;
+            let v6143: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000) | (1u64 << 28);
             t[2] = (t[2] & !0x400000000000) | (0u64 << 46);
-            t[2] = (t[2] & !0xc0000000) | (2u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7333 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7334 << 0);
-            t[2] = (t[2] & !0xffff) | (v7335 << 0);
+            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6141 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6142 << 0);
+            t[2] = (t[2] & !0xffff) | (v6143 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -4988,32 +6794,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7367: u64 = v7121 | 0x40000000u64;
-            let v7368: u64 = v7122 | 0x0u64;
-            let v7369: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
-            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
-            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7367 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7368 << 0);
-            t[2] = (t[2] & !0xffff) | (v7369 << 0);
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6174: u64 = v5929 | 0x200000000u64;
+            let v6175: u64 = v5930 | 0x0u64;
+            let v6176: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000) | (2u64 << 28);
+            t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
+            t[2] = (t[2] & !0xc0000000) | (2u64 << 30);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6174 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6175 << 0);
+            t[2] = (t[2] & !0xffff) | (v6176 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5021,32 +6832,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7401: u64 = v7121 | 0x80000000u64;
-            let v7402: u64 = v7122 | 0x0u64;
-            let v7403: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
-            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
-            t[2] = (t[2] & !0xc0000000000) | (2u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7401 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7402 << 0);
-            t[2] = (t[2] & !0xffff) | (v7403 << 0);
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6207: u64 = v5929 | 0x100000000u64;
+            let v6208: u64 = v5930 | 0x0u64;
+            let v6209: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000) | (2u64 << 28);
+            t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
+            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6207 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6208 << 0);
+            t[2] = (t[2] & !0xffff) | (v6209 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5054,32 +6870,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7434: u64 = v7121 | 0x100000000u64;
-            let v7435: u64 = v7122 | 0x0u64;
-            let v7436: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000) | (2u64 << 28);
-            t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
-            t[2] = (t[2] & !0xc0000000) | (0u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7434 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7435 << 0);
-            t[2] = (t[2] & !0xffff) | (v7436 << 0);
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6241: u64 = v5929 | 0x80000000u64;
+            let v6242: u64 = v5930 | 0x0u64;
+            let v6243: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
+            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
+            t[2] = (t[2] & !0xc0000000000) | (2u64 << 42);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6241 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6242 << 0);
+            t[2] = (t[2] & !0xffff) | (v6243 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5087,32 +6908,37 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7467: u64 = v7121 | 0x200000000u64;
-            let v7468: u64 = v7122 | 0x0u64;
-            let v7469: u64 = v7123 | 0x0u64;
-            t[2] = (t[2] & !0x30000000) | (2u64 << 28);
-            t[2] = (t[2] & !0x400000000000) | (1u64 << 46);
-            t[2] = (t[2] & !0xc0000000) | (2u64 << 30);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7467 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7468 << 0);
-            t[2] = (t[2] & !0xffff) | (v7469 << 0);
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6275: u64 = v5929 | 0x40000000u64;
+            let v6276: u64 = v5930 | 0x0u64;
+            let v6277: u64 = v5931 | 0x0u64;
+            t[2] = (t[2] & !0x30000000000) | (1u64 << 40);
+            t[2] = (t[2] & !0x2000000000000) | (0u64 << 49);
+            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6275 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6276 << 0);
+            t[2] = (t[2] & !0xffff) | (v6277 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5120,26 +6946,28 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7500: u64 = v7121 | 0x400000000u64;
-            let v7501: u64 = v7122 | 0x0u64;
-            let v7502: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6308: u64 = v5929 | 0x800000000u64;
+            let v6309: u64 = v5930 | 0x0u64;
+            let v6310: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000000) | (2u64 << 40);
             t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
-            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7500 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7501 << 0);
-            t[2] = (t[2] & !0xffff) | (v7502 << 0);
+            t[2] = (t[2] & !0xc0000000000) | (2u64 << 42);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6308 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6309 << 0);
+            t[2] = (t[2] & !0xffff) | (v6310 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
@@ -5147,38 +6975,46 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
                     sink.overflow();
                 }
             }
+            if wide {
+                sink.overflow();
+            }
         }
     }
     if (m[0] >> 47) & 1 != 0 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            let v7121: u64 = (s[0] >> 0) & 0xffffffffffffffff;
-            let v7122: u64 = (s[1] >> 0) & 0xffffffffffffffff;
-            let v7123: u64 = (s[2] >> 0) & 0xffff;
-            let v7533: u64 = v7121 | 0x800000000u64;
-            let v7534: u64 = v7122 | 0x0u64;
-            let v7535: u64 = v7123 | 0x0u64;
+            let v5929: u64 = (s[0] >> 0) & 0xffffffffffffffff;
+            let v5930: u64 = (s[1] >> 0) & 0xffffffffffffffff;
+            let v5931: u64 = (s[2] >> 0) & 0xffff;
+            let v6341: u64 = v5929 | 0x400000000u64;
+            let v6342: u64 = v5930 | 0x0u64;
+            let v6343: u64 = v5931 | 0x0u64;
             t[2] = (t[2] & !0x30000000000) | (2u64 << 40);
             t[2] = (t[2] & !0x2000000000000) | (1u64 << 49);
-            t[2] = (t[2] & !0xc0000000000) | (2u64 << 42);
-            t[0] = (t[0] & !0xffffffffffffffff) | (v7533 << 0);
-            t[1] = (t[1] & !0xffffffffffffffff) | (v7534 << 0);
-            t[2] = (t[2] & !0xffff) | (v7535 << 0);
+            t[2] = (t[2] & !0xc0000000000) | (0u64 << 42);
+            t[0] = (t[0] & !0xffffffffffffffff) | (v6341 << 0);
+            t[1] = (t[1] & !0xffffffffffffffff) | (v6342 << 0);
+            t[2] = (t[2] & !0xffff) | (v6343 << 0);
             (1 << 2) | BUILT
         };
         let c = r & 3;
         if c != DISABLED {
-            let mut j = r >> 2;
+            let wide = r >> 2 == 0;
+            let mut j = if wide { 1 } else { r >> 2 };
+            // saturating, as slots that together count past a u32 must not wrap to a deadlock's 0
+            n = if n > 0xffff_ffffu32 - j { 0xffff_ffffu32 } else { n + j };
             while j > 0 {
                 j -= 1;
-                n += 1;
                 sink.generated();
                 if c == BUILT {
                     sink.emit(t);
                 } else if c == OVERFLOW {
                     sink.overflow();
                 }
+            }
+            if wide {
+                sink.overflow();
             }
         }
     }
@@ -5195,7 +7031,9 @@ pub const INV_EVAL_ERROR: u32 = 1 << 30;
 /// state encoding
 pub const INV_OVERFLOW: u32 = 1 << 29;
 /// Set in the code of a failed check on a pruned state (`Sink::pruned`, `INIT_PRUNED`) when it
-/// names a PROPERTY conjunct rather than an invariant
+/// names a PROPERTY conjunct rather than an invariant; then `INV_EVAL_ERROR` marks an error
+/// evaluating it that TLC raises, a false Assert with `INV_OVERFLOW` too, and `INV_OVERFLOW`
+/// alone a value outside the encoding
 pub const PRUNED_PROPERTY: u32 = 1 << 28;
 /// The code `Sink::pruned` takes for a pruned successor whose sequence the slot cut short at
 /// its capacity, so no check can run on it: an encoding overflow
@@ -5206,78 +7044,78 @@ pub const PRUNED_TRUNCATED: u32 = 1 << 27;
 /// when a check its evaluation raised failed
 #[inline(always)]
 pub fn invariants_hold(s: &State, p: &Params) -> u32 {
-    let v7552: u64 = (s[2] >> 16) & 0x3;
-    let v7553: u64 = (s[2] >> 18) & 0x3;
-    let v7554: bool = (0xfu64 >> v7552) & 1 != 0;
-    let v7555: bool = (0xfu64 >> v7553) & 1 != 0;
-    let v7556: bool = v7554 & v7555;
-    let v7557: u64 = (s[2] >> 20) & 0x3;
-    let v7558: i64 = (v7557 as i64) + -1;
-    let v7559: u64 = (s[2] >> 44) & 0x1;
-    let v7560: i64 = (v7559 as i64) + 0;
-    let v7561: u64 = (s[2] >> 22) & 0x3;
-    let v7562: u64 = (s[2] >> 24) & 0x3;
-    let v7563: i64 = (v7562 as i64) + -1;
-    let v7564: u64 = (s[2] >> 45) & 0x1;
-    let v7565: i64 = (v7564 as i64) + 0;
-    let v7566: u64 = (s[2] >> 26) & 0x3;
-    let v7567: u64 = (s[2] >> 28) & 0x3;
-    let v7568: i64 = (v7567 as i64) + -1;
-    let v7569: u64 = (s[2] >> 46) & 0x1;
-    let v7570: i64 = (v7569 as i64) + 0;
-    let v7571: u64 = (s[2] >> 30) & 0x3;
-    let v7572: u64 = (s[2] >> 32) & 0x3;
-    let v7573: i64 = (v7572 as i64) + -1;
-    let v7574: u64 = (s[2] >> 47) & 0x1;
-    let v7575: i64 = (v7574 as i64) + 0;
-    let v7576: u64 = (s[2] >> 34) & 0x3;
-    let v7577: u64 = (s[2] >> 36) & 0x3;
-    let v7578: i64 = (v7577 as i64) + -1;
-    let v7579: u64 = (s[2] >> 48) & 0x1;
-    let v7580: i64 = (v7579 as i64) + 0;
-    let v7581: u64 = (s[2] >> 38) & 0x3;
-    let v7582: u64 = (s[2] >> 40) & 0x3;
-    let v7583: i64 = (v7582 as i64) + -1;
-    let v7584: u64 = (s[2] >> 49) & 0x1;
-    let v7585: i64 = (v7584 as i64) + 0;
-    let v7586: u64 = (s[2] >> 42) & 0x3;
-    let v7587: bool = (v7558 >= -1) & (v7558 <= 1);
-    let v7588: bool = (v7560 >= 0) & (v7560 <= 1);
-    let v7589: bool = v7587 & v7588;
-    let v7590: bool = (0x7u64 >> v7561) & 1 != 0;
-    let v7591: bool = v7589 & v7590;
-    let v7592: bool = (v7563 >= -1) & (v7563 <= 1);
-    let v7593: bool = (v7565 >= 0) & (v7565 <= 1);
-    let v7594: bool = v7592 & v7593;
-    let v7595: bool = (0x7u64 >> v7566) & 1 != 0;
-    let v7596: bool = v7594 & v7595;
-    let v7597: bool = v7591 & v7596;
-    let v7598: bool = (v7568 >= -1) & (v7568 <= 1);
-    let v7599: bool = (v7570 >= 0) & (v7570 <= 1);
-    let v7600: bool = v7598 & v7599;
-    let v7601: bool = (0x7u64 >> v7571) & 1 != 0;
-    let v7602: bool = v7600 & v7601;
-    let v7603: bool = v7597 & v7602;
-    let v7604: bool = (v7573 >= -1) & (v7573 <= 1);
-    let v7605: bool = (v7575 >= 0) & (v7575 <= 1);
-    let v7606: bool = v7604 & v7605;
-    let v7607: bool = (0x7u64 >> v7576) & 1 != 0;
-    let v7608: bool = v7606 & v7607;
-    let v7609: bool = (v7578 >= -1) & (v7578 <= 1);
-    let v7610: bool = (v7580 >= 0) & (v7580 <= 1);
-    let v7611: bool = v7609 & v7610;
-    let v7612: bool = (0x7u64 >> v7581) & 1 != 0;
-    let v7613: bool = v7611 & v7612;
-    let v7614: bool = v7608 & v7613;
-    let v7615: bool = (v7583 >= -1) & (v7583 <= 1);
-    let v7616: bool = (v7585 >= 0) & (v7585 <= 1);
-    let v7617: bool = v7615 & v7616;
-    let v7618: bool = (0x7u64 >> v7586) & 1 != 0;
-    let v7619: bool = v7617 & v7618;
-    let v7620: bool = v7614 & v7619;
-    let v7621: bool = v7603 & v7620;
-    let v7622: bool = v7556 & v7621;
-    if !(v7622) {
+    let v6378: u64 = (s[2] >> 16) & 0x3;
+    let v6379: u64 = (s[2] >> 18) & 0x3;
+    let v6380: bool = (0xfu64 >> v6378) & 1 != 0;
+    let v6381: bool = (0xfu64 >> v6379) & 1 != 0;
+    let v6382: bool = v6380 & v6381;
+    let v6383: u64 = (s[2] >> 20) & 0x3;
+    let v6384: i64 = (v6383 as i64) + -1;
+    let v6385: u64 = (s[2] >> 44) & 0x1;
+    let v6386: i64 = (v6385 as i64) + 0;
+    let v6387: u64 = (s[2] >> 22) & 0x3;
+    let v6388: u64 = (s[2] >> 24) & 0x3;
+    let v6389: i64 = (v6388 as i64) + -1;
+    let v6390: u64 = (s[2] >> 45) & 0x1;
+    let v6391: i64 = (v6390 as i64) + 0;
+    let v6392: u64 = (s[2] >> 26) & 0x3;
+    let v6393: u64 = (s[2] >> 28) & 0x3;
+    let v6394: i64 = (v6393 as i64) + -1;
+    let v6395: u64 = (s[2] >> 46) & 0x1;
+    let v6396: i64 = (v6395 as i64) + 0;
+    let v6397: u64 = (s[2] >> 30) & 0x3;
+    let v6398: u64 = (s[2] >> 32) & 0x3;
+    let v6399: i64 = (v6398 as i64) + -1;
+    let v6400: u64 = (s[2] >> 47) & 0x1;
+    let v6401: i64 = (v6400 as i64) + 0;
+    let v6402: u64 = (s[2] >> 34) & 0x3;
+    let v6403: u64 = (s[2] >> 36) & 0x3;
+    let v6404: i64 = (v6403 as i64) + -1;
+    let v6405: u64 = (s[2] >> 48) & 0x1;
+    let v6406: i64 = (v6405 as i64) + 0;
+    let v6407: u64 = (s[2] >> 38) & 0x3;
+    let v6408: u64 = (s[2] >> 40) & 0x3;
+    let v6409: i64 = (v6408 as i64) + -1;
+    let v6410: u64 = (s[2] >> 49) & 0x1;
+    let v6411: i64 = (v6410 as i64) + 0;
+    let v6412: u64 = (s[2] >> 42) & 0x3;
+    let v6413: bool = (v6384 >= -1) & (v6384 <= 1);
+    let v6414: bool = (v6386 >= 0) & (v6386 <= 1);
+    let v6415: bool = v6413 & v6414;
+    let v6416: bool = (0x7u64 >> v6387) & 1 != 0;
+    let v6417: bool = v6415 & v6416;
+    let v6418: bool = (v6389 >= -1) & (v6389 <= 1);
+    let v6419: bool = (v6391 >= 0) & (v6391 <= 1);
+    let v6420: bool = v6418 & v6419;
+    let v6421: bool = (0x7u64 >> v6392) & 1 != 0;
+    let v6422: bool = v6420 & v6421;
+    let v6423: bool = v6417 & v6422;
+    let v6424: bool = (v6394 >= -1) & (v6394 <= 1);
+    let v6425: bool = (v6396 >= 0) & (v6396 <= 1);
+    let v6426: bool = v6424 & v6425;
+    let v6427: bool = (0x7u64 >> v6397) & 1 != 0;
+    let v6428: bool = v6426 & v6427;
+    let v6429: bool = v6423 & v6428;
+    let v6430: bool = (v6399 >= -1) & (v6399 <= 1);
+    let v6431: bool = (v6401 >= 0) & (v6401 <= 1);
+    let v6432: bool = v6430 & v6431;
+    let v6433: bool = (0x7u64 >> v6402) & 1 != 0;
+    let v6434: bool = v6432 & v6433;
+    let v6435: bool = (v6404 >= -1) & (v6404 <= 1);
+    let v6436: bool = (v6406 >= 0) & (v6406 <= 1);
+    let v6437: bool = v6435 & v6436;
+    let v6438: bool = (0x7u64 >> v6407) & 1 != 0;
+    let v6439: bool = v6437 & v6438;
+    let v6440: bool = v6434 & v6439;
+    let v6441: bool = (v6409 >= -1) & (v6409 <= 1);
+    let v6442: bool = (v6411 >= 0) & (v6411 <= 1);
+    let v6443: bool = v6441 & v6442;
+    let v6444: bool = (0x7u64 >> v6412) & 1 != 0;
+    let v6445: bool = v6443 & v6444;
+    let v6446: bool = v6440 & v6445;
+    let v6447: bool = v6429 & v6446;
+    let v6448: bool = v6382 & v6447;
+    if !(v6448) {
         return 1;
     }
     0
@@ -5288,79 +7126,79 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
 /// initial state. A model with TLC's runtime effects gives 0, as each invariant's effects run
 /// only as `invariants_hold` runs them, and the runner checks it that way
 pub fn invariant_failed(s: &State, p: &Params, k: u32) -> u32 {
-    let v7552: u64 = (s[2] >> 16) & 0x3;
-    let v7553: u64 = (s[2] >> 18) & 0x3;
-    let v7554: bool = (0xfu64 >> v7552) & 1 != 0;
-    let v7555: bool = (0xfu64 >> v7553) & 1 != 0;
-    let v7556: bool = v7554 & v7555;
-    let v7557: u64 = (s[2] >> 20) & 0x3;
-    let v7558: i64 = (v7557 as i64) + -1;
-    let v7559: u64 = (s[2] >> 44) & 0x1;
-    let v7560: i64 = (v7559 as i64) + 0;
-    let v7561: u64 = (s[2] >> 22) & 0x3;
-    let v7562: u64 = (s[2] >> 24) & 0x3;
-    let v7563: i64 = (v7562 as i64) + -1;
-    let v7564: u64 = (s[2] >> 45) & 0x1;
-    let v7565: i64 = (v7564 as i64) + 0;
-    let v7566: u64 = (s[2] >> 26) & 0x3;
-    let v7567: u64 = (s[2] >> 28) & 0x3;
-    let v7568: i64 = (v7567 as i64) + -1;
-    let v7569: u64 = (s[2] >> 46) & 0x1;
-    let v7570: i64 = (v7569 as i64) + 0;
-    let v7571: u64 = (s[2] >> 30) & 0x3;
-    let v7572: u64 = (s[2] >> 32) & 0x3;
-    let v7573: i64 = (v7572 as i64) + -1;
-    let v7574: u64 = (s[2] >> 47) & 0x1;
-    let v7575: i64 = (v7574 as i64) + 0;
-    let v7576: u64 = (s[2] >> 34) & 0x3;
-    let v7577: u64 = (s[2] >> 36) & 0x3;
-    let v7578: i64 = (v7577 as i64) + -1;
-    let v7579: u64 = (s[2] >> 48) & 0x1;
-    let v7580: i64 = (v7579 as i64) + 0;
-    let v7581: u64 = (s[2] >> 38) & 0x3;
-    let v7582: u64 = (s[2] >> 40) & 0x3;
-    let v7583: i64 = (v7582 as i64) + -1;
-    let v7584: u64 = (s[2] >> 49) & 0x1;
-    let v7585: i64 = (v7584 as i64) + 0;
-    let v7586: u64 = (s[2] >> 42) & 0x3;
-    let v7587: bool = (v7558 >= -1) & (v7558 <= 1);
-    let v7588: bool = (v7560 >= 0) & (v7560 <= 1);
-    let v7589: bool = v7587 & v7588;
-    let v7590: bool = (0x7u64 >> v7561) & 1 != 0;
-    let v7591: bool = v7589 & v7590;
-    let v7592: bool = (v7563 >= -1) & (v7563 <= 1);
-    let v7593: bool = (v7565 >= 0) & (v7565 <= 1);
-    let v7594: bool = v7592 & v7593;
-    let v7595: bool = (0x7u64 >> v7566) & 1 != 0;
-    let v7596: bool = v7594 & v7595;
-    let v7597: bool = v7591 & v7596;
-    let v7598: bool = (v7568 >= -1) & (v7568 <= 1);
-    let v7599: bool = (v7570 >= 0) & (v7570 <= 1);
-    let v7600: bool = v7598 & v7599;
-    let v7601: bool = (0x7u64 >> v7571) & 1 != 0;
-    let v7602: bool = v7600 & v7601;
-    let v7603: bool = v7597 & v7602;
-    let v7604: bool = (v7573 >= -1) & (v7573 <= 1);
-    let v7605: bool = (v7575 >= 0) & (v7575 <= 1);
-    let v7606: bool = v7604 & v7605;
-    let v7607: bool = (0x7u64 >> v7576) & 1 != 0;
-    let v7608: bool = v7606 & v7607;
-    let v7609: bool = (v7578 >= -1) & (v7578 <= 1);
-    let v7610: bool = (v7580 >= 0) & (v7580 <= 1);
-    let v7611: bool = v7609 & v7610;
-    let v7612: bool = (0x7u64 >> v7581) & 1 != 0;
-    let v7613: bool = v7611 & v7612;
-    let v7614: bool = v7608 & v7613;
-    let v7615: bool = (v7583 >= -1) & (v7583 <= 1);
-    let v7616: bool = (v7585 >= 0) & (v7585 <= 1);
-    let v7617: bool = v7615 & v7616;
-    let v7618: bool = (0x7u64 >> v7586) & 1 != 0;
-    let v7619: bool = v7617 & v7618;
-    let v7620: bool = v7614 & v7619;
-    let v7621: bool = v7603 & v7620;
-    let v7622: bool = v7556 & v7621;
+    let v6378: u64 = (s[2] >> 16) & 0x3;
+    let v6379: u64 = (s[2] >> 18) & 0x3;
+    let v6380: bool = (0xfu64 >> v6378) & 1 != 0;
+    let v6381: bool = (0xfu64 >> v6379) & 1 != 0;
+    let v6382: bool = v6380 & v6381;
+    let v6383: u64 = (s[2] >> 20) & 0x3;
+    let v6384: i64 = (v6383 as i64) + -1;
+    let v6385: u64 = (s[2] >> 44) & 0x1;
+    let v6386: i64 = (v6385 as i64) + 0;
+    let v6387: u64 = (s[2] >> 22) & 0x3;
+    let v6388: u64 = (s[2] >> 24) & 0x3;
+    let v6389: i64 = (v6388 as i64) + -1;
+    let v6390: u64 = (s[2] >> 45) & 0x1;
+    let v6391: i64 = (v6390 as i64) + 0;
+    let v6392: u64 = (s[2] >> 26) & 0x3;
+    let v6393: u64 = (s[2] >> 28) & 0x3;
+    let v6394: i64 = (v6393 as i64) + -1;
+    let v6395: u64 = (s[2] >> 46) & 0x1;
+    let v6396: i64 = (v6395 as i64) + 0;
+    let v6397: u64 = (s[2] >> 30) & 0x3;
+    let v6398: u64 = (s[2] >> 32) & 0x3;
+    let v6399: i64 = (v6398 as i64) + -1;
+    let v6400: u64 = (s[2] >> 47) & 0x1;
+    let v6401: i64 = (v6400 as i64) + 0;
+    let v6402: u64 = (s[2] >> 34) & 0x3;
+    let v6403: u64 = (s[2] >> 36) & 0x3;
+    let v6404: i64 = (v6403 as i64) + -1;
+    let v6405: u64 = (s[2] >> 48) & 0x1;
+    let v6406: i64 = (v6405 as i64) + 0;
+    let v6407: u64 = (s[2] >> 38) & 0x3;
+    let v6408: u64 = (s[2] >> 40) & 0x3;
+    let v6409: i64 = (v6408 as i64) + -1;
+    let v6410: u64 = (s[2] >> 49) & 0x1;
+    let v6411: i64 = (v6410 as i64) + 0;
+    let v6412: u64 = (s[2] >> 42) & 0x3;
+    let v6413: bool = (v6384 >= -1) & (v6384 <= 1);
+    let v6414: bool = (v6386 >= 0) & (v6386 <= 1);
+    let v6415: bool = v6413 & v6414;
+    let v6416: bool = (0x7u64 >> v6387) & 1 != 0;
+    let v6417: bool = v6415 & v6416;
+    let v6418: bool = (v6389 >= -1) & (v6389 <= 1);
+    let v6419: bool = (v6391 >= 0) & (v6391 <= 1);
+    let v6420: bool = v6418 & v6419;
+    let v6421: bool = (0x7u64 >> v6392) & 1 != 0;
+    let v6422: bool = v6420 & v6421;
+    let v6423: bool = v6417 & v6422;
+    let v6424: bool = (v6394 >= -1) & (v6394 <= 1);
+    let v6425: bool = (v6396 >= 0) & (v6396 <= 1);
+    let v6426: bool = v6424 & v6425;
+    let v6427: bool = (0x7u64 >> v6397) & 1 != 0;
+    let v6428: bool = v6426 & v6427;
+    let v6429: bool = v6423 & v6428;
+    let v6430: bool = (v6399 >= -1) & (v6399 <= 1);
+    let v6431: bool = (v6401 >= 0) & (v6401 <= 1);
+    let v6432: bool = v6430 & v6431;
+    let v6433: bool = (0x7u64 >> v6402) & 1 != 0;
+    let v6434: bool = v6432 & v6433;
+    let v6435: bool = (v6404 >= -1) & (v6404 <= 1);
+    let v6436: bool = (v6406 >= 0) & (v6406 <= 1);
+    let v6437: bool = v6435 & v6436;
+    let v6438: bool = (0x7u64 >> v6407) & 1 != 0;
+    let v6439: bool = v6437 & v6438;
+    let v6440: bool = v6434 & v6439;
+    let v6441: bool = (v6409 >= -1) & (v6409 <= 1);
+    let v6442: bool = (v6411 >= 0) & (v6411 <= 1);
+    let v6443: bool = v6441 & v6442;
+    let v6444: bool = (0x7u64 >> v6412) & 1 != 0;
+    let v6445: bool = v6443 & v6444;
+    let v6446: bool = v6440 & v6445;
+    let v6447: bool = v6429 & v6446;
+    let v6448: bool = v6382 & v6447;
     if k == 1 {
-        if !(v7622) {
+        if !(v6448) {
             return 1;
         }
     }
@@ -5736,8 +7574,8 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                if r & 3 == super::BUILT && r >> 2 > 0 {
-                    for _ in 0..r >> 2 { f(k, &t); }
+                if r & 3 == super::BUILT {
+                    for _ in 0..(r >> 2).max(1) { f(k, &t); }
                 }
             }
             w += 1;
@@ -5757,7 +7595,7 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                let code = if r & 3 == super::CONSTRAINED && r >> 2 > 0 { super::pruned(s, k, &[]) } else { 0 };
+                let code = if r & 3 == super::CONSTRAINED { super::pruned(s, k, &[]) } else { 0 };
                 if code != 0 {
                     f(k, code, &[]);
                 }
@@ -5798,9 +7636,13 @@ pub mod trace {
         t.finish()
     }
 
-    /// Every slot whose action, from `s`, gives a value outside the state encoding or raises
-    /// an evaluation error, in the order `successors` tries them
-    pub fn overflows<F: FnMut(u32)>(s: &State, mut f: F) {
+    /// Every build whose action, from `s`, gives a value outside the state encoding or raises
+    /// an evaluation error, in the order `successors` makes them, a family's copy by copy, with
+    /// its slot, the `FAULT_*` code of the check that failed and the overflow site it left (0
+    /// for an error TLC raises, NO_SITE for one that names none, FORK_SITE for a branch count
+    /// past MULT_MAX); with `cuts`, also each pruned successor whose sequence its slot cut
+    /// short, as FAULT_OVERFLOW at TRUNCATED_SITE
+    pub fn overflows<F: FnMut(u32, u32, u64)>(s: &State, cuts: bool, mut f: F) {
         let m = super::enabled(s);
         let mut w = 0;
         while w < MASK_WORDS {
@@ -5810,8 +7652,12 @@ pub mod trace {
                 b &= b - 1;
                 let mut t = *s;
                 let r = super::build(s, &mut t, k);
-                if r & 3 == super::OVERFLOW && r >> 2 > 0 {
-                    f(k);
+                if r & 3 == super::OVERFLOW || (r & 3 != super::DISABLED && r >> 2 == 0) {
+                    let site = if r & 3 == super::OVERFLOW { t[0] } else { super::FORK_SITE };
+                    let mut t = *s;
+                    f(k, super::fault(s, &mut t, k), site);
+                } else if cuts && r & 3 == super::CONSTRAINED && super::pruned(s, k, &[]) == super::PRUNED_TRUNCATED {
+                    f(k, super::FAULT_OVERFLOW, super::TRUNCATED_SITE);
                 }
             }
             w += 1;
@@ -5847,6 +7693,12 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
+    /// evaluating no other atom; returns as `state` on a state that is not initial
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
@@ -5856,8 +7708,17 @@ pub mod live {
         0
     }
 
+    /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
+    /// conjuncts on the transition `s -> t`, in the order `step` evaluates them; 0 when none
+    pub fn step_fault(s: &State, t: &State) -> u32 {
+        0
+    }
+
     /// The SPECIFICATION's fairness: (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
     pub const FAIR: &[(bool, u32, u32)] = &[];
+    /// The state atoms the checks' tableaux read, which TLC tests on each successor as Next
+    /// generates it rather than on the state its VIEW stands for
+    pub const TABLEAU_ATOMS: &[u32] = &[];
     /// Property conjuncts checked on the initial states: (property, state atom)
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)

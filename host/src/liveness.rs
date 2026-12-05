@@ -26,15 +26,17 @@ mod index;
 mod product;
 mod store;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    GenSink, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv, summary,
+    Fault, GenSink, PrunedFail, Spec, check, first_failure, init_error, init_pruned_inv,
+    summary,
 };
-use crate::trace::{Lasso, render_action, render_initial_property, render_lasso};
+use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 use index::{FpMap, Index};
 use store::{Arr, Column, Mem};
@@ -78,6 +80,11 @@ struct Expansion<St> {
     fresh_ix: Vec<u32>,
     fresh: Vec<St>,
     ebits: Vec<u64>,
+    /// each successor's own state atom bits, when the graph keeps them (`EdgeSink::dw`)
+    dbits: Vec<u64>,
+    /// each successor's own words' hash ([`state_fp`]), when the graph keeps them
+    /// (`EdgeSink::hashes`)
+    chash: Vec<u64>,
     gen_all: u64,
     gen_in: u64,
     err: u64,
@@ -88,15 +95,17 @@ struct Expansion<St> {
     action: Option<(ActionFail, u32, StepTo<St>)>,
     /// a step atom whose evaluation raised an error (1-based)
     atom_err: u32,
+    /// a state atom whose evaluation on a successor raised an error (1-based)
+    succ_err: u32,
 }
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0 }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), chash: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, succ_err: 0 }
     }
 
     fn bytes(&self) -> usize {
-        self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() + self.ebits.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
+        self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() + self.ebits.capacity() + self.dbits.capacity() + self.chash.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
     }
 }
 
@@ -112,15 +121,39 @@ enum ActionFail {
 enum StepTo<St> {
     /// A successor the search keeps
     Kept(St),
-    /// A successor CONSTRAINT prunes, which the graph does not hold
-    Pruned,
+    /// A successor CONSTRAINT prunes, which the graph does not hold: its pruned-check `code`,
+    /// and how evaluating the conjunct failed when it did
+    Pruned { code: u32, error: Option<Fault> },
+}
+
+/// How the pass checks temporal PROPERTIES under the cfg's SYMMETRY
+#[derive(clap::ValueEnum, Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum SymmetryLiveness {
+    /// Over every state, after a search by orbits that gives the counts and the safety
+    /// verdicts, so the verdict and counterexample are those of the spec without SYMMETRY
+    #[default]
+    Unreduced,
+    /// Over the symmetry-reduced graph with TLC's edges between orbits, as TLC checks them:
+    /// faster, and unsound, since a cycle of orbits need not be one of any behavior
+    Orbits,
+}
+
+impl SymmetryLiveness {
+    fn name(self) -> &'static str {
+        match self {
+            SymmetryLiveness::Unreduced => "unreduced",
+            SymmetryLiveness::Orbits => "orbits",
+        }
+    }
 }
 
 /// What a node of the recorded graph stands for
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 enum Nodes {
-    /// One of the model's fingerprints: under SYMMETRY a whole orbit, as in TLC's graph
+    /// One of the model's fingerprints, one state each without SYMMETRY
     Fingerprints,
+    /// One orbit under SYMMETRY, with the edges TLC keeps between orbits
+    Orbits,
     /// One state, told apart from the others of its orbit
     States,
 }
@@ -128,7 +161,7 @@ enum Nodes {
 impl Nodes {
     fn fp<P: Spec>(self, s: &P::St) -> u64 {
         match self {
-            Nodes::Fingerprints => P::fingerprint(s),
+            Nodes::Fingerprints | Nodes::Orbits => P::fingerprint(s),
             Nodes::States => state_fp(s.as_ref()),
         }
     }
@@ -172,6 +205,12 @@ struct EdgeSink<'a, P: Spec> {
     known: &'a Index,
     out: &'a mut Expansion<P::St>,
     ew: usize,
+    /// Words of state atom bits kept per successor: under VIEW with a tableau, whose nodes TLC
+    /// tests on each successor, which need not be the state its view stands for; else 0
+    dw: usize,
+    /// Whether each successor's words' hash is kept: under VIEW with temporal checks, so a
+    /// lasso can keep to steps that reach the states their views stand for
+    hashes: bool,
 }
 
 impl<P: Spec> EdgeSink<'_, P> {
@@ -193,6 +232,19 @@ impl<P: Spec> EdgeSink<'_, P> {
         let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
         if e != 0 && self.out.atom_err == 0 {
             self.out.atom_err = e;
+        }
+        if self.dw > 0 {
+            let at = self.out.dbits.len();
+            self.out.dbits.resize(at + self.dw, 0);
+            // only the atoms the tableaux read, which TLC evaluates on every successor: one
+            // only the PROPERTY's other parts read raises no error on a state the graph drops
+            let e = P::live_tableau(t, &mut self.out.dbits[at..]);
+            if e != 0 && self.out.succ_err == 0 {
+                self.out.succ_err = e;
+            }
+        }
+        if self.hashes {
+            self.out.chash.push(state_fp(t.as_ref()));
         }
         if real && self.out.action.is_none() {
             // the model evaluates the conjuncts first and in order, stopping at an error, so
@@ -236,12 +288,12 @@ impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
         match PrunedFail::parse::<P>(code) {
             PrunedFail::Property { k, error } => {
                 if self.out.action.is_none() {
-                    let fail = if error {
+                    let fail = if error.is_some() {
                         ActionFail::Error(k)
                     } else {
                         ActionFail::Violated(k)
                     };
-                    self.out.action = Some((fail, self.cur_id, StepTo::Pruned));
+                    self.out.action = Some((fail, self.cur_id, StepTo::Pruned { code, error }));
                 }
             }
             f => f.fold_safety(&mut self.out.err, &mut self.out.inv),
@@ -314,25 +366,29 @@ impl Violation {
 }
 
 /// The graph as the level loop records it: `w` words per state, `sbw` bytes of state atom
-/// bits per state, state i's successors at `dst[off[i]..off[i + 1]]` and `ebw` bytes of step
-/// atom bits per edge
+/// bits per state, state i's successors at `dst[off[i]..off[i + 1]]`, `ebw` bytes of step
+/// atom bits per edge and `dbw` bytes of the successor's own state atom bits per edge, with
+/// the hash of that successor's words in `ch`
 struct Rec {
     states: Column<u64>,
     sb: Column<u8>,
     off: Column<u64>,
     dst: Column<u32>,
     eb: Column<u8>,
+    db: Column<u8>,
+    ch: Column<u64>,
     init: Vec<u32>,
     w: usize,
     sbw: usize,
     ebw: usize,
+    dbw: usize,
 }
 
 impl Rec {
-    fn new(w: usize, sbw: usize, ebw: usize) -> Self {
+    fn new(w: usize, sbw: usize, ebw: usize, dbw: usize) -> Self {
         let mut off = Column::new();
         off.push(0);
-        Self { states: Column::new(), sb: Column::new(), off, dst: Column::new(), eb: Column::new(), init: Vec::new(), w, sbw, ebw }
+        Self { states: Column::new(), sb: Column::new(), off, dst: Column::new(), eb: Column::new(), db: Column::new(), ch: Column::new(), init: Vec::new(), w, sbw, ebw, dbw }
     }
 
     fn states(&self) -> usize {
@@ -344,7 +400,7 @@ impl Rec {
     }
 
     fn ram_bytes(&self) -> usize {
-        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes() + self.init.capacity() * 4
+        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes() + self.db.ram_bytes() + self.ch.ram_bytes() + self.init.capacity() * 4
     }
 
     fn flush(&mut self, mem: &Mem) -> Result<()> {
@@ -352,7 +408,9 @@ impl Rec {
         self.sb.flush(mem)?;
         self.off.flush(mem)?;
         self.dst.flush(mem)?;
-        self.eb.flush(mem)
+        self.eb.flush(mem)?;
+        self.db.flush(mem)?;
+        self.ch.flush(mem)
     }
 
     fn flush_if_full(&mut self, mem: &Mem) -> Result<()> {
@@ -360,7 +418,9 @@ impl Rec {
         self.sb.flush_if_full(mem)?;
         self.off.flush_if_full(mem)?;
         self.dst.flush_if_full(mem)?;
-        self.eb.flush_if_full(mem)
+        self.eb.flush_if_full(mem)?;
+        self.db.flush_if_full(mem)?;
+        self.ch.flush_if_full(mem)
     }
 
     fn state_bit(&self, s: u32, atom: u32) -> Result<bool> {
@@ -368,7 +428,7 @@ impl Rec {
     }
 
     fn finish(self, mem: &Mem) -> Result<Graph> {
-        Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw })
+        Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, db: self.db.finish(mem)?, ch: self.ch.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw, dbw: self.dbw })
     }
 }
 
@@ -379,10 +439,13 @@ struct Graph {
     off: Arr<u64>,
     dst: Arr<u32>,
     eb: Arr<u8>,
+    db: Arr<u8>,
+    ch: Arr<u64>,
     init: Vec<u32>,
     w: usize,
     sbw: usize,
     ebw: usize,
+    dbw: usize,
 }
 
 impl Graph {
@@ -390,13 +453,14 @@ impl Graph {
         P::load(&self.states[i as usize * self.w..(i as usize + 1) * self.w])
     }
 
-    fn view(&self) -> product::Graph<'_> {
-        product::Graph { off: &self.off, dst: &self.dst, eb: &self.eb, ebw: self.ebw, sb: &self.sb, sbw: self.sbw, init: &self.init }
+    fn view<P: Spec>(&self) -> product::Graph<'_> {
+        let m = P::meta();
+        product::Graph { off: &self.off, dst: &self.dst, eb: &self.eb, ebw: self.ebw, sb: &self.sb, sbw: self.sbw, db: &self.db, dbw: self.dbw, ch: &self.ch, states: &self.states, w: self.w, init: &self.init, view: m.view, tableau: m.live.tableau.unwrap_or(&[]) }
     }
 
     /// Bytes it holds in memory, not in files
     fn ram_bytes(&self) -> usize {
-        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes()
+        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes() + self.db.ram_bytes() + self.ch.ram_bytes()
     }
 }
 
@@ -409,6 +473,15 @@ fn pack(words: &[u64], nbytes: usize, out: &mut Column<u8>) {
 
 /// The states of a shortest behavior from an initial state to graph state `from`, then `to`
 fn behavior_to<P: Spec>(g: &Graph, from: u32, to: P::St, mem: &Mem) -> Result<Option<Vec<P::St>>> {
+    let Some(mut states) = behavior_at::<P>(g, from, mem)? else {
+        return Ok(None);
+    };
+    states.push(to);
+    Ok(Some(states))
+}
+
+/// The path through `g` from an initial state to node `from`
+fn behavior_at<P: Spec>(g: &Graph, from: u32, mem: &Mem) -> Result<Option<Vec<P::St>>> {
     // ids are given in the order a breadth-first search meets states, so the first edge into a
     // state, in source order, is from the state that found it, a level shallower
     let n_init = g.init.len() as u32;
@@ -432,18 +505,44 @@ fn behavior_to<P: Spec>(g: &Graph, from: u32, to: P::St, mem: &Mem) -> Result<Op
         path.push(s);
     }
     path.reverse();
-    let mut states: Vec<P::St> = path.iter().map(|&s| g.state::<P>(s)).collect();
-    states.push(to);
-    Ok(Some(states))
+    Ok(Some(path.iter().map(|&s| g.state::<P>(s)).collect()))
 }
 
-pub(crate) fn atom_error<P: Spec>(base: usize, code: u32) -> Result<()> {
+/// The trace of the behavior through `g` to node `from` and the step from it to `to`, which
+/// fails the `[][A]_v` PROPERTY `property`; a pruned successor ends it as TLC prints it,
+/// though the graph does not keep it
+fn step_path<P: Spec>(g: &Graph, property: &'static str, from: u32, to: StepTo<P::St>, mem: &Mem) -> Result<trace::Path<P::St>> {
+    let no_path = || eyre!("no path in the graph leads to state {from}");
+    let target = trace::Target::Property(PropertyKind::Action, property);
+    match to {
+        StepTo::Kept(to) => trace::path_through::<P>(target, behavior_to::<P>(g, from, to, mem)?.ok_or_else(no_path)?, None),
+        StepTo::Pruned { code, .. } => trace::path_through::<P>(target, behavior_at::<P>(g, from, mem)?.ok_or_else(no_path)?, None).and_then(|p| trace::ends_pruned::<P>(p, code)),
+    }
+}
+
+/// Splits the state atom error `code` the initial states raised into one in a PROPERTY's
+/// initial predicate, which TLC raises while it computes the initial states, and one in any
+/// other atom, which it raises only once they are all computed
+pub(crate) fn init_atom_errors<P: Spec>(code: u64) -> (u64, u64) {
+    if P::meta().live.init.iter().any(|&(_, a)| u64::from(a) + 1 == code) {
+        (code, 0)
+    } else {
+        (0, code)
+    }
+}
+
+/// Stops the run where evaluating the liveness atom `code` names failed, `initial` where an
+/// initial state raised it. TLC reports that in a PROPERTY's initial predicate while computing
+/// the initial states (exit 75), and in any other atom with an exception of its own
+pub(crate) fn atom_error<P: Spec>(base: usize, code: u32, initial: bool) -> Result<()> {
     if code != 0 {
         let name = P::meta().live.atom_names
             .get(base + code as usize - 1)
             .copied()
             .unwrap_or("?");
-        bail!("checker error: error evaluating liveness atom {name}");
+        let init_pred = P::meta().live.init.iter().any(|&(_, a)| base == 0 && u64::from(a) + 1 == u64::from(code));
+        let on = if initial && init_pred { crate::generated::INIT_SUFFIX } else { "" };
+        bail!("checker error: error evaluating liveness atom {name}{on}");
     }
 
     Ok(())
@@ -496,7 +595,7 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
     let mut words = vec![0u64; sw.max(ew)];
     for s in &states {
         words.fill(0);
-        atom_error::<P>(0, P::live_state(s, false, &mut words[..sw]))?;
+        atom_error::<P>(0, P::live_state(s, false, &mut words[..sw]), false)?;
         sb.extend(bytes(&words, sbw));
     }
     let (mut off, mut dst, mut eb) = (vec![0u64], Vec::new(), Vec::new());
@@ -505,14 +604,15 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
             words.fill(0);
             // the walk checked the `[][A]_v` conjuncts on each step as it generated it
             let e = P::live_step(&states[i], &states[t as usize], false, &mut words[..ew]);
-            atom_error::<P>(live.state_atoms, e)?;
+            atom_error::<P>(live.state_atoms, e, false)?;
             eb.extend(bytes(&words, ebw));
             dst.push(t);
         }
         off.push(dst.len() as u64);
     }
 
-    let g = product::Graph { off: &off, dst: &dst, eb: &eb, ebw, sb: &sb, sbw, init: &[0] };
+    // a behavior's states are its own, with no VIEW to stand for others
+    let g = product::Graph { off: &off, dst: &dst, eb: &eb, ebw, sb: &sb, sbw, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: false, tableau: &[] };
     let graph_ram = (sb.len() + eb.len() + off.len() * 8 + dst.len() * 4) as u64;
     let mem = Mem::new(spill);
     for (check, c) in live.checks.iter().enumerate() {
@@ -529,8 +629,8 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
 /// whose `status` is `ok`, `property_violated` (an initial-state or `[][A]_v` conjunct) or
 /// `liveness_violated`. With `decode`, a violated temporal property's lasso is printed to
 /// stderr as TLC prints it and its decoded states go in the object's `counterexample`
-pub fn run<P: Spec>(inline: bool, threads: usize, decode: bool, deadlock: bool, spill: &LiveSpill) -> Result<Value> {
-    run_counted::<P>(inline, threads, decode, deadlock, spill, &mut Totals::default())
+pub fn run<P: Spec>(inline: bool, threads: usize, decode: bool, deadlock: bool, spill: &LiveSpill, sym: SymmetryLiveness) -> Result<Value> {
+    run_counted::<P>(inline, threads, decode, deadlock, spill, sym, &mut Totals::default())
 }
 
 /// `run`, leaving in `tot` the counts of the search as far as it went, so the caller knows
@@ -541,11 +641,12 @@ pub fn run_counted<P: Spec>(
     decode: bool,
     deadlock: bool,
     spill: &LiveSpill,
+    sym: SymmetryLiveness,
     tot: &mut Totals,
 ) -> Result<Value> {
     let mut text = None;
     let mem = Mem::new(spill);
-    let out = search::<P>(inline, threads, decode.then_some(&mut text), deadlock, tot, &mem)?;
+    let out = search::<P>(inline, threads, decode.then_some(&mut text), deadlock, sym, tot, &mem)?;
     if let Some(text) = text {
         eprint!("{text}");
     }
@@ -559,12 +660,19 @@ fn search<P: Spec>(
     threads: usize,
     text: Option<&mut Option<String>>,
     deadlock: bool,
+    sym: SymmetryLiveness,
     tot: &mut Totals,
     mem: &Mem,
 ) -> Result<Value> {
     let m = P::meta();
     if !(m.symmetry && !m.live.checks.is_empty()) {
         return explore::<P>(Nodes::Fingerprints, Checks::All, inline, threads, text, deadlock, tot, mem);
+    }
+    if sym == SymmetryLiveness::Orbits {
+        // one search, its graph TLC's, which is as unsound as TLC's: the caller warns
+        let mut out = explore::<P>(Nodes::Orbits, Checks::All, inline, threads, text, deadlock, tot, mem)?;
+        out["extra"]["liveness"]["symmetry"] = json!(sym.name());
+        return Ok(out);
     }
 
     // under SYMMETRY a cycle of orbits need not be one of any behavior, and a fairness
@@ -587,6 +695,7 @@ fn search<P: Spec>(
         full[rate] = json!(full[k].as_f64().unwrap_or(0.0) / secs);
     }
     full["extra"]["liveness"]["reduced_states"] = reduced["extra"]["liveness"]["states"].clone();
+    full["extra"]["liveness"]["symmetry"] = json!(sym.name());
     Ok(full)
 }
 
@@ -616,7 +725,14 @@ fn explore<P: Spec>(
     let sw = P::meta().live.state_atoms.div_ceil(64).max(1);
     let ew = P::meta().live.step_atoms.div_ceil(64).max(1);
     let (sbw, ebw) = (P::meta().live.state_atoms.div_ceil(8).max(1), P::meta().live.step_atoms.div_ceil(8).max(1));
-    let mut g = Rec::new(P::W, sbw, ebw);
+    // under VIEW, TLC tests a tableau node on each successor as Next generates it, so each
+    // edge keeps that state's atoms
+    let dw = if P::meta().view && checks != Checks::Safety && P::meta().live.tableau.is_some_and(|t| !t.is_empty()) { sw } else { 0 };
+    let dbw = if dw > 0 { sbw } else { 0 };
+    // under VIEW a lasso's trace is replayed from the states each view stands for, so the
+    // graph keeps which state each step reached
+    let hashes = P::meta().view && checks != Checks::Safety;
+    let mut g = Rec::new(P::W, sbw, ebw, dbw);
     let mut index = Index::new();
     if mem.spilling() {
         // a second search under SYMMETRY, after a first one that spilled
@@ -652,8 +768,8 @@ fn explore<P: Spec>(
         };
         check::<P>(err, first_failure(inv, pruned))?;
     }
-    init_error::<P>()?;
-    atom_error::<P>(0, aerr)?;
+    let (pred_err, atom_err) = init_atom_errors::<P>(u64::from(aerr));
+    atom_error::<P>(0, pred_err as u32, true)?;
     tot.distinct = g.states() as u64;
     // TLC checks a property's state-predicate conjuncts on the initial states before it
     // explores any
@@ -694,6 +810,10 @@ fn explore<P: Spec>(
             return Ok(report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem));
         }
     }
+    // where TLC stops computing the initial states, once their invariants and properties are
+    // checked, before it evaluates any other atom on them
+    init_error::<P>()?;
+    atom_error::<P>(0, atom_err as u32, true)?;
 
     // the last chunk's bytes per state, which sizes the next level's and, once spilled, its
     // chunks
@@ -714,6 +834,7 @@ fn explore<P: Spec>(
         let mut pruned = 0;
         let mut action = None;
         let mut atom_err = 0;
+        let mut succ_err = 0;
         let (mut ierr, mut iinv, mut iaerr) = (0, 0, 0);
         let mut a = lo;
         while a < hi {
@@ -739,6 +860,8 @@ fn explore<P: Spec>(
                             known,
                             out,
                             ew,
+                            dw,
+                            hashes,
                         };
                         // the stuttering step, which every behavior may take
                         sink.push(&s, false);
@@ -767,6 +890,9 @@ fn explore<P: Spec>(
                 action = action.or(p.action);
                 if atom_err == 0 {
                     atom_err = p.atom_err;
+                }
+                if succ_err == 0 {
+                    succ_err = p.succ_err;
                 }
             }
 
@@ -804,12 +930,52 @@ fn explore<P: Spec>(
                         run.push((id, e));
                     }
 
-                    // a step reached through several actions is one edge
-                    run.sort_unstable_by_key(|&(id, _)| id);
-                    run.dedup_by_key(|&mut (id, _)| id);
+                    if nodes == Nodes::Orbits {
+                        // a node stands for an orbit, and steps to different states of it can
+                        // differ in their atoms. TLC keeps each such transition to a state it
+                        // has not expanded yet, the state itself included, but only the first,
+                        // in the order the stutter and then the successors were generated, to
+                        // one it has: the states before `src`, as a one-worker search expands
+                        // them in id order
+                        let bits = |e: usize| &p.ebits[e * ew..(e + 1) * ew];
+                        run.sort_unstable_by(|a, b| (a.0, bits(a.1), a.1).cmp(&(b.0, bits(b.1), b.1)));
+                        run.dedup_by(|b, a| a.0 == b.0 && bits(a.1) == bits(b.1));
+                        if run.iter().any(|&(id, _)| id < src) {
+                            run.sort_unstable_by_key(|&(id, e)| (id, e));
+                            run.dedup_by(|b, a| a.0 == b.0 && a.0 < src);
+                        }
+                    } else {
+                        // TLC keeps an edge per successor, the stutter after the generated ones.
+                        // Under VIEW several edges to one view can lead to different states of
+                        // it, with different step or tableau atoms (or, where a tableau reads the
+                        // state reached, `dw > 0`, another concrete state of the view), which
+                        // `product::check` checks for order-dependent ambiguity or late tableau
+                        // expansion. An edge repeating an earlier one's atoms, and concrete
+                        // target where the tableau reads it, adds nothing
+                        let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], if dw > 0 { p.chash[e] } else { 0 });
+                        run.sort_by_key(|&(id, e)| (id, e == first));
+                        let (mut kept, mut group) = (0, 0);
+                        for i in 0..run.len() {
+                            let (id, e) = run[i];
+                            if kept > 0 && run[kept - 1].0 != id {
+                                group = kept;
+                            }
+                            if !run[group..kept].iter().any(|&(_, f)| bits(f) == bits(e)) {
+                                run[kept] = (id, e);
+                                kept += 1;
+                            }
+                        }
+                        run.truncate(kept);
+                    }
                     for &(id, e) in run.iter() {
                         g.dst.push(id);
                         pack(&p.ebits[e * ew..(e + 1) * ew], ebw, &mut g.eb);
+                        if dw > 0 {
+                            pack(&p.dbits[e * dw..(e + 1) * dw], dbw, &mut g.db);
+                        }
+                        if hashes {
+                            g.ch.push(p.chash[e]);
+                        }
                     }
 
                     g.off.push(g.dst.len() as u64);
@@ -851,11 +1017,7 @@ fn explore<P: Spec>(
                 if let Some(text) = text {
                     // the trace goes to stderr as TLC prints it and into the JSON
                     let g = g.finish(mem)?;
-                    let behavior = match to {
-                        StepTo::Kept(to) => behavior_to::<P>(&g, from, to, mem)?.ok_or_else(|| eyre!("no path in the graph leads to state {from}")),
-                        StepTo::Pruned => Err(eyre!("the violating step leads to a state CONSTRAINT prunes, which the liveness graph does not keep")),
-                    };
-                    match behavior.and_then(|b| render_action::<P>(property, &b)) {
+                    match step_path::<P>(&g, property, from, to, mem).and_then(|b| render_action::<P>(property, &b)) {
                         Ok(r) => {
                             *text = Some(r.text);
                             out["trace"] = r.json;
@@ -865,13 +1027,57 @@ fn explore<P: Spec>(
                 }
                 return Ok(out);
             }
-            Some((ActionFail::Error(k), ..)) => {
-                atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1)?;
+            Some((ActionFail::Error(k), from, to)) => {
+                // TLC stops with its error and the behavior up to the step, exiting 14 for a
+                // false Assert and 255 for any other error
+                let property = P::meta().live.action[k].0;
+                let counts = (g.states(), g.edges());
+                let g = g.finish(mem)?;
+                let fault = match to {
+                    StepTo::Kept(t) => Fault::from_code(P::step_fault(&g.state::<P>(from), &t)),
+                    // the pruned step's code says which error the conjunct raised
+                    StepTo::Pruned { error, .. } => error,
+                };
+                // a check the encoding failed, such as an Append past its cap, is no error
+                // TLC raises, and stops the run as an atom that could not be evaluated
+                let raised = match fault {
+                    Some(Fault::Assert) => "assert",
+                    Some(Fault::Eval) => "error",
+                    Some(Fault::Overflow) | None => {
+                        return atom_error::<P>(P::meta().live.state_atoms, P::meta().live.action[k].1 + 1, false).map(|()| unreachable!("a nonzero code is an error"));
+                    }
+                };
+                let mut out = report::<P>(
+                    tot,
+                    counts,
+                    start,
+                    json!({"status": "property_error", "kind": "action", "property": property, "raised": raised}),
+                    None,
+                    mem,
+                );
+                out["violation"] = json!({"kind": "action property error", "name": property});
+                if let Some(text) = text {
+                    let mut head = format!("Error: Evaluating action property {property} failed.");
+                    if fault == Some(Fault::Assert) {
+                        head.push_str("\nThe first argument of Assert evaluated to FALSE.");
+                    }
+                    match step_path::<P>(&g, property, from, to, mem).and_then(|b| render_step_failure::<P>(&head, &b)) {
+                        Ok(r) => {
+                            *text = Some(r.text);
+                            out["trace"] = r.json;
+                        }
+                        Err(e) => eprintln!("no counterexample trace: {e}"),
+                    }
+                }
+                return Ok(out);
             }
             None => {}
         }
-        atom_error::<P>(P::meta().live.state_atoms, atom_err)?;
-        atom_error::<P>(0, iaerr)?;
+        atom_error::<P>(P::meta().live.state_atoms, atom_err, false)?;
+        atom_error::<P>(0, iaerr, false)?;
+        // TLC tests the tableau on a level's successors after it evaluates the atoms of the
+        // states it expands
+        atom_error::<P>(0, succ_err, false)?;
 
         lo = hi;
     }
@@ -885,7 +1091,7 @@ fn explore<P: Spec>(
     let t_live = Instant::now();
     let mut product_nodes = 0u64;
     let temporal = if checks == Checks::Safety { &[] } else { P::meta().live.checks };
-    let view = g.view();
+    let view = g.view::<P>();
     let (outcomes, workers) = product::check_all(&view, temporal, P::meta().live.fair, g.ram_bytes() as u64, threads, mem);
     for ((k, c), r) in temporal.iter().enumerate().zip(outcomes) {
         let r = r?;
@@ -893,6 +1099,47 @@ fn explore<P: Spec>(
         if let Some((stem, cycle)) = r.lasso {
             let at = |ids: Vec<u32>| ids.into_iter().map(|i| g.state::<P>(i)).collect();
             let lasso = Lasso::new(at(stem), at(cycle))?;
+            // consecutive states of a lasso through orbits need not be steps of Next, so it is
+            // rebuilt as a behavior for its trace, which has the same steps. That can fail where
+            // TLC's does not, as TLC's ignores an ACTION_CONSTRAINT that is not symmetric, and
+            // the violation stands without its trace
+            let (lasso, trace) = match nodes {
+                Nodes::Orbits if text.is_some() => match lasso.behavior::<P>() {
+                    Ok(b) => (b, Ok(())),
+                    Err(e) => (lasso, Err(e)),
+                },
+                Nodes::Orbits | Nodes::Fingerprints | Nodes::States => (lasso, Ok(())),
+            };
+            // under VIEW, refuse if an accepting component has a non-own step whose concrete
+            // target cannot follow another view step in the component, where TLC's concrete
+            // replay can fail with exit 1 depending on which edge or entry it picks. Which
+            // fair accepting component TLC's search completes first depends on its
+            // fingerprint order, so every one is checked, not only the one selected here
+            if P::meta().view {
+                let max_returns = (P::meta().live.fair.len() + c.2.iter().filter(|acc| acc.len() < c.1.len()).count()).max(1);
+                let stem_entries = check_view_stem_replay::<P>(&g, &view, &r.stems, &r.comp_states, c.0)?;
+                check_view_component_replay::<P>(&g, &view, &r.comp_states, Some(&stem_entries), max_returns, c.0)?;
+                for comp in &r.accepting {
+                    if comp.as_slice() != r.comp_states.as_slice() {
+                        check_view_component_replay::<P>(&g, &view, comp, None, max_returns, c.0)?;
+                    }
+                }
+                if r.ambiguous_component {
+                    bail!(
+                        "liveness under the cfg's VIEW: {} is violated in multiple fair accepting components, where TLC's counterexample depends on its fingerprint order (--skip-liveness checks safety only)",
+                        c.0
+                    );
+                }
+            }
+            // the counterexample as TLC prints it, rendered before the report counts its steps.
+            // Under VIEW, always validate TLC's concrete first-of-view replay (even without
+            // trace output) and stop with an error if replay fails, never substituting a stem
+            let rendered = (text.is_some() || P::meta().view).then(|| trace.and_then(|()| render_lasso::<P>(c.0, &lasso)));
+            if P::meta().view
+                && let Some(Err(e)) = &rendered
+            {
+                bail!("liveness under the cfg's VIEW: {} is violated, but TLC's concrete replay fails on its counterexample: {e}", c.0);
+            }
             let v = Violation {
                 status: "liveness_violated",
                 kind: "temporal",
@@ -908,9 +1155,9 @@ fn explore<P: Spec>(
                 mem,
             );
             out["check"] = json!(k);
-            if let Some(text) = text {
+            if let (Some(text), Some(rendered)) = (text, rendered) {
                 // the counterexample goes to stderr as TLC prints it and into the JSON
-                match render_lasso::<P>(c.0, &lasso) {
+                match rendered {
                     Ok(r) => {
                         *text = Some(r.text);
                         out["counterexample"] = r.json;
@@ -931,6 +1178,186 @@ fn explore<P: Spec>(
         Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
         mem,
     ))
+}
+
+/// Concrete `(node, state)` pairs a VIEW replay fixpoint explores before refusing
+const MAX_VIEW_REPLAY_STATES: usize = 65_536;
+
+/// Under VIEW, refuses an accepting component of two or more views when TLC's concrete
+/// first-of-view replay can fail along any cycle through the component's view edges (including
+/// multi-step aliased chains and closing steps) starting from `entry_seeds` (or from every
+/// view's representative when `entry_seeds` is None). Each cycle may return to its starting
+/// view at most `max_returns` times (once per fairness/acceptance obligation, at least once),
+/// stopping on the closing step so a replayable simple cycle (like Countdown under Parity) is
+/// not unrolled past its closing step
+fn check_view_component_replay<P: Spec>(
+    g: &Graph,
+    view: &product::Graph,
+    comp_states: &[u32],
+    entry_seeds: Option<&[(u32, P::St)]>,
+    max_returns: usize,
+    property: &str,
+) -> Result<()> {
+    if comp_states.len() < 2 {
+        return Ok(());
+    }
+    let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
+    let trap = || {
+        eyre!(
+            "liveness under the cfg's VIEW: {property} is violated in a component where TLC's concrete replay can fail on a view-colliding step"
+        )
+    };
+    let bound_err = || {
+        eyre!(
+            "liveness under the cfg's VIEW: {property} is violated in a component whose concrete replay explores over {MAX_VIEW_REPLAY_STATES} aliased states"
+        )
+    };
+
+    // non-stuttering component neighbors of each view, and whether every recorded edge to `t`
+    // reaches `t`'s own representative
+    let mut adj: Vec<Vec<(u32, bool)>> = Vec::with_capacity(comp_states.len());
+    let mut has_alias = false;
+    let mut raw: Vec<(u32, bool)> = Vec::new();
+    for &s in comp_states {
+        raw.clear();
+        for e in view.edges(s) {
+            let t = view.dst[e];
+            if t != s && in_comp(t) {
+                raw.push((t, view.reaches_own(e, t)));
+            }
+        }
+        raw.sort_unstable_by_key(|&(t, _)| t);
+        let mut neighbors = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let t = raw[i].0;
+            let mut all_own = raw[i].1;
+            i += 1;
+            while i < raw.len() && raw[i].0 == t {
+                all_own &= raw[i].1;
+                i += 1;
+            }
+            has_alias |= !all_own;
+            neighbors.push((t, all_own));
+        }
+        adj.push(neighbors);
+    }
+
+    let seeds: Vec<(u32, P::St)> = match entry_seeds {
+        Some(es) => es.iter().copied().filter(|&(s, _)| in_comp(s)).collect(),
+        None => comp_states.iter().map(|&s| (s, g.state::<P>(s))).collect(),
+    };
+    if !has_alias && seeds.iter().all(|&(s, c)| c.as_ref() == g.state::<P>(s).as_ref()) {
+        return Ok(());
+    }
+
+    let mut explored = 0usize;
+    let mut seen: HashMap<(u32, usize, u64), Vec<P::St>> = HashMap::new();
+    let mut work: Vec<(u32, P::St, usize)> = Vec::new();
+
+    for (start, c_start) in seeds {
+        seen.clear();
+        work.clear();
+        let fp0 = state_fp(c_start.as_ref());
+        seen.entry((start, 0, fp0)).or_default().push(c_start);
+        work.push((start, c_start, 0));
+
+        while let Some((s, c, returns)) = work.pop() {
+            let idx = comp_states.binary_search(&s).expect("work holds only component views");
+            let rep_s = g.state::<P>(s);
+            let is_rep = c.as_ref() == rep_s.as_ref();
+            for &(t, all_own) in &adj[idx] {
+                let rep_t = g.state::<P>(t);
+                let next_c = if is_rep && all_own {
+                    rep_t
+                } else {
+                    trace::first_of_view_step::<P>(&c, &rep_t).ok_or_else(trap)?.1
+                };
+                let next_returns = returns + usize::from(t == start);
+                if next_returns >= max_returns {
+                    continue;
+                }
+                let fp = state_fp(next_c.as_ref());
+                let bucket = seen.entry((t, next_returns, fp)).or_default();
+                if !bucket.iter().any(|x| x.as_ref() == next_c.as_ref()) {
+                    explored += 1;
+                    if explored > MAX_VIEW_REPLAY_STATES {
+                        return Err(bound_err());
+                    }
+                    bucket.push(next_c);
+                    work.push((t, next_c, next_returns));
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Under VIEW, refuses a violation when TLC's concrete replay can fail on a shortest stem into
+/// the selected component. TLC's trace recovery takes one such stem, which one depending on
+/// its fingerprint order, and replays it from the initial state of the stem's first view to
+/// the first successor in each next view, which need not be the state that view stands for.
+/// So every concrete state a shortest stem's replay can reach must step to the next view on
+/// that stem, and one that enters the component must step to each view its view steps to
+/// inside the component, as the cycle replayed from it may take any of them; returns every
+/// `(view, concrete_state)` pair reached at the component entries so
+/// `check_view_component_replay` can continue cycle replay from them to arbitrary depth
+fn check_view_stem_replay<P: Spec>(
+    g: &Graph,
+    view: &product::Graph,
+    stems: &product::Stems,
+    comp_states: &[u32],
+    property: &str,
+) -> Result<Vec<(u32, P::St)>> {
+    let trap = || eyre!("liveness under the cfg's VIEW: {property} is violated, but TLC's concrete replay can fail on a view-colliding step of a shortest stem into its counterexample's component");
+    let bound_err = || eyre!("liveness under the cfg's VIEW: {property} is violated, but shortest-stem concrete replay explores over {MAX_VIEW_REPLAY_STATES} states");
+    // the concrete states the replay can be at on each node, the node's state first
+    let mut at: HashMap<u32, (u32, Vec<P::St>)> = HashMap::new();
+    let mut work: Vec<(u32, P::St)> = Vec::new();
+    let mut explored = 0usize;
+    let mut reach = |at: &mut HashMap<u32, (u32, Vec<P::St>)>, work: &mut Vec<(u32, P::St)>, v: u32, s: u32, c: P::St| -> Result<()> {
+        let (_, cs) = at.entry(v).or_insert_with(|| (s, Vec::new()));
+        if !cs.iter().any(|x| x.as_ref() == c.as_ref()) {
+            explored += 1;
+            if explored > MAX_VIEW_REPLAY_STATES {
+                return Err(bound_err());
+            }
+            cs.push(c);
+            work.push((v, c));
+        }
+        Ok(())
+    };
+    for &(v, s) in &stems.roots {
+        reach(&mut at, &mut work, v, s, g.state::<P>(s))?;
+    }
+    while let Some((v, c)) = work.pop() {
+        let from = stems.edges.partition_point(|e| e.0 < v);
+        for &(_, sv, w, t) in stems.edges[from..].iter().take_while(|e| e.0 == v) {
+            // a step to the same view is a stuttering step of the stem, which TLC skips
+            let next = if t == sv { c } else { trace::first_of_view_step::<P>(&c, &g.state::<P>(t)).ok_or_else(trap)?.1 };
+            reach(&mut at, &mut work, w, t, next)?;
+        }
+    }
+    let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
+    let mut entries: Vec<(u32, P::St)> = Vec::new();
+    for &v in &stems.targets {
+        let Some((s, cs)) = at.get(&v) else { continue };
+        let rep = g.state::<P>(*s);
+        for &c in cs {
+            if c.as_ref() != rep.as_ref() {
+                for e in view.edges(*s) {
+                    let t = view.dst[e];
+                    if t != *s && in_comp(t) && trace::first_of_view_step::<P>(&c, &g.state::<P>(t)).is_none() {
+                        return Err(trap());
+                    }
+                }
+            }
+            if !entries.iter().any(|&(es, ec)| es == *s && ec.as_ref() == c.as_ref()) {
+                entries.push((*s, c));
+            }
+        }
+    }
+    Ok(entries)
 }
 
 /// Checks the invariants of states `from..`, unless `safety` is unset, and records their state
@@ -1047,7 +1474,7 @@ mod tests {
 
     /// `search` within `spill`, with no lasso text
     fn quiet<P: Spec>(spill: &LiveSpill) -> Result<Value> {
-        search::<P>(false, 2, None, P::meta().check_deadlock, &mut Totals::default(), &Mem::new(spill))
+        search::<P>(false, 2, None, P::meta().check_deadlock, Default::default(), &mut Totals::default(), &Mem::new(spill))
     }
 
     /// Runs the fixture's liveness pass and compares its counterexample with TLC's in `log`:
@@ -1061,6 +1488,7 @@ mod tests {
             2,
             Some(&mut text),
             P::meta().check_deadlock,
+            Default::default(),
             &mut Totals::default(),
             &Mem::new(&in_memory()),
         )
@@ -1076,11 +1504,11 @@ mod tests {
         assert_eq!(out["property"], property);
         // the counterexample does not depend on how many threads search
         assert_eq!(
-            run::<P>(false, 1, true, P::meta().check_deadlock, &in_memory()).unwrap()["counterexample"],
+            run::<P>(false, 1, true, P::meta().check_deadlock, &in_memory(), Default::default()).unwrap()["counterexample"],
             out["counterexample"]
         );
         // nor on whether the graph and the checks spill to files
-        let spilled = run::<P>(false, 2, true, P::meta().check_deadlock, &forced()).unwrap();
+        let spilled = run::<P>(false, 2, true, P::meta().check_deadlock, &forced(), Default::default()).unwrap();
         assert_eq!(spilled["extra"]["liveness"]["spilled"], true, "{spilled}");
         for k in ["status", "property", "lasso", "counterexample", "distinct", "generated_all", "depth"] {
             assert_eq!(spilled[k], out[k], "{k}");
@@ -1242,7 +1670,7 @@ mod tests {
         // without fairness the counter may stutter at x = 0 forever, which never reaches
         // x = 3: a lasso of one state. TLC's search prints one that climbs to x = 2 first
         let mut text = None;
-        let out = search::<live_unfair::Params>(false, 2, Some(&mut text), true, &mut Totals::default(), &Mem::new(&in_memory())).unwrap();
+        let out = search::<live_unfair::Params>(false, 2, Some(&mut text), true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())).unwrap();
         assert_eq!(out["status"], "liveness_violated");
         assert_eq!(out["lasso"], json!({"stem": 0, "cycle": 1}));
         let ce = &out["counterexample"];
@@ -1296,7 +1724,7 @@ mod tests {
     fn truncated_append_on_a_pruned_step_stops_the_run() {
         // TLC finds Prop violated on the step CONSTRAINT prunes, where Append(s, 1) passes the
         // sequence cap; the checker cannot hold that value, so it stops rather than passing
-        let e = search::<pruned_seq_prop::Params>(false, 1, None, true, &mut Totals::default(), &Mem::new(&in_memory()))
+        let e = search::<pruned_seq_prop::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory()))
             .unwrap_err()
             .to_string();
         assert_eq!(
@@ -1314,15 +1742,15 @@ mod tests {
         let runs = [
             (
                 "PropFold",
-                search::<pruned_seq_guard_fold::Params>(false, 1, None, true, &mut Totals::default(), &Mem::new(&in_memory())),
+                search::<pruned_seq_guard_fold::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
             ),
             (
                 "PropFork",
-                search::<pruned_seq_guard_fork::Params>(false, 1, None, true, &mut Totals::default(), &Mem::new(&in_memory())),
+                search::<pruned_seq_guard_fork::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
             ),
             (
                 "PropElem",
-                search::<pruned_seq_guard_elem::Params>(false, 1, None, true, &mut Totals::default(), &Mem::new(&in_memory())),
+                search::<pruned_seq_guard_elem::Params>(false, 1, None, true, Default::default(), &mut Totals::default(), &Mem::new(&in_memory())),
             ),
         ];
         for (prop, r) in runs {

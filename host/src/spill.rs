@@ -19,7 +19,7 @@ use serde_json::Value;
 
 use crate::Totals;
 use crate::checkpoint::{Kind, Loaded, Out, Session, Stage};
-use crate::generated::{Spec, check, init_pruned_inv, mask_deadlock};
+use crate::generated::{Spec, check, init_error, init_pruned_inv, mask_deadlock};
 use tier::{Checkpoints, Handover, Put, Resume, Save, Shape};
 pub(crate) use tier::{Config, Counts, Engine, Expanded, Faults, MIN_PIECE, Misses, SpillTotals, Store, as_bytes, as_bytes_mut, decode, first_failure, par_sort};
 
@@ -82,10 +82,19 @@ pub(crate) fn fingerprints<P: Spec>(words: &[u64], threads: usize) -> Vec<u64> {
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn search<P: Spec, E: Engine>(eng: &mut E, cfg: &Config, threads: usize, levels: bool, ck: Option<&mut Session>, deadlock: bool, pruned: bool) -> Result<(Totals, Value, bool)> {
     let init: Vec<u64> = P::init().iter().flat_map(|x| x.as_ref().iter().copied()).collect();
-    let check = |err: u64, inv: u32| check::<P>(mask_deadlock(err, deadlock), inv);
+    // the first level the tier checks is Init's, after which TLC stops where a later branch
+    // of Init raises its error, or evaluating the VIEW of the next initial state fails
+    let seeded = std::cell::Cell::new(false);
+    let check = |err: u64, inv: u32| {
+        check::<P>(mask_deadlock(err, deadlock), inv)?;
+        if !seeded.replace(true) {
+            init_error::<P>()?;
+        }
+        Ok(())
+    };
     let inv = if pruned { init_pruned_inv::<P>() } else { 0 };
     let init_faults = Faults { err: if inv != 0 { crate::ERR_INVARIANT } else { 0 }, inv };
-    let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults };
+    let shape = Shape { w: P::W, init: &init, init_generated: P::meta().init_generated, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults, orbits: orbits::<P>() };
     let (t, report, paused) = tier::search(eng, &shape, cfg, threads, levels, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
 }
@@ -146,15 +155,29 @@ pub(crate) fn resume<P: Spec, E: Engine>(eng: &mut E, store: Store, ram: u64, th
         pending,
         acc: r.acc,
     };
-    let deadlock = r.deadlock;
-    let check = |err: u64, inv: u32| check::<P>(mask_deadlock(err, deadlock), inv);
+    let (deadlock, seed) = (r.deadlock, r.seed);
+    // a later branch of Init that raises, or a VIEW that fails on the next initial state, stops
+    // TLC once Init's level is checked, as `search` stops; `init_error` fails always or never,
+    // so checking it at each check of Init's level stops the run where its end would
+    let check = |err: u64, inv: u32| {
+        check::<P>(mask_deadlock(err, deadlock), inv)?;
+        if seed {
+            init_error::<P>()?;
+        }
+        Ok(())
+    };
     // Init's pruned failures, when this is Init's level, are among the handed-over counts
-    let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default() };
+    let shape = Shape { w: P::W, init: &[], init_generated: 0, check: &check, table_full: crate::ERR_TABLE_FULL, init_faults: Faults::default(), orbits: orbits::<P>() };
     let (t, report, paused) = tier::resume(eng, &shape, store, ram, threads, h, ck.map(|c| c as &mut dyn Checkpoints))?;
     Ok((totals(&t), report, paused))
 }
 
 /// Puts `states` packed 2^16 at a time
+/// Whether one fingerprint of `P` stands for several states, under the cfg's SYMMETRY or VIEW
+fn orbits<P: Spec>() -> bool {
+    P::meta().symmetry || P::meta().view
+}
+
 fn put_states<P: Spec>(out: &mut dyn Put, states: &[P::St]) -> Result<()> {
     const PIECE: usize = 1 << 16;
     let mut words = Vec::with_capacity(PIECE.min(states.len()) * P::W);

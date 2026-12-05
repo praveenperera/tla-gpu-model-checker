@@ -193,6 +193,9 @@ pub fn emit(m: &Module, d: Dialect) -> Result<String, Blocker> {
     emit_text(m, cxx).map_err(|why| Blocker::construct(d.backend(), why))
 }
 
+/// The model's functions only the CPU runner's traces call, left out of the kernels
+const CPU_TRACE_FNS: &[&str] = &["fault", "live_step_fault"];
+
 fn emit_text(m: &Module, d: Cxx) -> R<String> {
     let mut e = Emitter {
         d,
@@ -205,7 +208,11 @@ fn emit_text(m: &Module, d: Cxx) -> R<String> {
     }
     let mut protos = String::new();
     let mut fns = String::new();
-    for f in m.all_funcs() {
+    // the faults a counterexample trace on the CPU tells apart, which no kernel calls
+    for f in m
+        .all_funcs()
+        .filter(|f| !CPU_TRACE_FNS.contains(&f.name.as_str()))
+    {
         let head = e.head(f).map_err(|err| format!("{}: {err}", f.name))?;
         writeln!(protos, "{head};").unwrap();
         let body = FnEmitter::new(&mut e, m, f)
@@ -835,6 +842,13 @@ impl<'a> FnEmitter<'a> {
                 }
                 format!("m_{func}({})", cs.join(", "))
             }
+            // the generator refuses such a model with an InternedHandle blocker before lowering
+            ExprKind::Arena(f, _) => {
+                return Err(format!(
+                    "gm::{} calls the model's interned-value arena, which only the CPU keeps",
+                    f.name()
+                ));
+            }
             // the generator refuses such a model with a CpuOnlyBuiltin blocker before lowering
             ExprKind::Host(f, _) => {
                 return Err(format!(
@@ -1185,7 +1199,8 @@ impl Touch {
             ExprKind::Intrinsic(_, xs)
             | ExprKind::Array(xs)
             | ExprKind::Tuple(xs)
-            | ExprKind::Host(_, xs) => xs.iter().for_each(|x| self.expr(m, x)),
+            | ExprKind::Host(_, xs)
+            | ExprKind::Arena(_, xs) => xs.iter().for_each(|x| self.expr(m, x)),
             ExprKind::Call { func, args, sink } => {
                 self.sink |= *sink;
                 let params = m.func(func).map(|f| f.params.as_slice()).unwrap_or(&[]);

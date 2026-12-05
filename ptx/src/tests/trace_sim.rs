@@ -4,6 +4,7 @@
 //! the interpreter stepping cu/sim.cuh's generator, and its fixed seeded counts
 
 use super::*;
+use crate::trace::{FORK_SITE, NO_SITE, TRUNCATED_SITE};
 
 /// The models whose lowering drops checks on pruned states, lowered with them: model/gen's,
 /// and ptx/fixtures/pruned_family.rs, whose family slot builds pruned successors from
@@ -114,6 +115,9 @@ struct Traced {
     kept: Vec<(u32, Vec<u64>, u64, u32)>,
     generated: u32,
     over: u32,
+    /// The overflow site the build at `over` left, `TRUNCATED_SITE` for a sequence its
+    /// pruned successor cut short, `NO_SITE` for none
+    site: u64,
     pruned: Vec<PrunedRec>,
 }
 
@@ -141,14 +145,12 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         kept: Vec::new(),
         generated: 0,
         over: u32::MAX,
+        site: NO_SITE,
         pruned: Vec::new(),
     };
     let (trunc, prop) = (m.meta.pruned_truncated, m.meta.pruned_property);
     // (r, successor, cursor before the build) of each build
     let mut builds: Vec<(u32, u32, Vec<u64>, Vec<u64>)> = Vec::new();
-    // a pruned sequence cut short names the overflow only where no build overflows, as
-    // host/src/generated.rs's `overflow_action` names it
-    let mut cut = u32::MAX;
     let mask = call("enabled", &mut [words(s)])?;
     for (w, word) in words_of(&mask).into_iter().enumerate() {
         let mut bits = word;
@@ -175,26 +177,34 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
         }
     }
     for (k, r, t, from) in builds {
-        let (c, j) = (r & 3, r >> 2);
+        // a count past MULT_MAX packs as 0: one copy, and an overflow
+        let (c, raw) = (r & 3, r >> 2);
+        let wide = c != 2 && raw == 0;
+        let j = raw.max(1);
         if c != 2 {
-            out.generated += j;
+            out.generated = out.generated.saturating_add(j);
         }
-        if c == 0 && j > 0 {
+        if c == 0 {
             let fp = one("fingerprint", &t)?;
             let code = one("invariants_hold", &t)? as u32;
             for _ in 0..j {
                 out.kept.push((k, t.clone(), fp, code));
             }
         }
-        if c == 3 && j > 0 && out.over == u32::MAX {
+        // the first build that overflows or cuts a pruned sequence short names the overflow,
+        // as host/src/generated.rs's `overflow_action` names it; a count past MULT_MAX on a
+        // build no check of which failed names FORK_SITE
+        if (c == 3 || wide) && out.over == u32::MAX {
             out.over = k;
+            out.site = if c == 3 { t[0] } else { FORK_SITE };
         }
-        if c == 1 && j > 0 && has("pruned") {
+        if c == 1 && has("pruned") {
             let kv = Value::Int(Int::U32, i128::from(k));
             let code = scalar(&call("pruned", &mut [words(s), kv, words(&from)])?) as u32;
             if trunc != 0 && code == trunc {
-                if cut == u32::MAX {
-                    cut = k;
+                if out.over == u32::MAX {
+                    out.over = k;
+                    out.site = TRUNCATED_SITE;
                 }
             } else if code != 0 && code & prop == 0 {
                 out.pruned.push(PrunedRec {
@@ -204,9 +214,6 @@ fn interp_traced(m: &Module, it: &Interp, s: &[u64]) -> Option<Traced> {
                 });
             }
         }
-    }
-    if out.over == u32::MAX {
-        out.over = cut;
     }
     Some(out)
 }
@@ -225,12 +232,14 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
     sim(mc.launch("ws_tr_eval", &[cur, 1, fp, code], 1))?;
     let (fp, code) = (mc.mem.words(fp, 1)[0], u32s(&mc, code, 1)[0]);
     let counts: Vec<u64> = (0..4).map(|_| mc.mem.buffer(1)).collect();
+    let site = mc.mem.buffer(1);
     sim(mc.launch(
         "ws_tr_count",
-        &[cur, 1, counts[0], counts[1], counts[2], counts[3]],
+        &[cur, 1, counts[0], counts[1], counts[2], site, counts[3]],
         1,
     ))?;
     let [kids, generated, over, npruned] = [0, 1, 2, 3].map(|k| u32s(&mc, counts[k], 1)[0] as u64);
+    let site = mc.mem.words(site, 1)[0];
     // records go from index 2 on, so an offset the kernel ignores would show
     let (at, pat) = (2u64, 3u64);
     let n = at + kids;
@@ -290,6 +299,7 @@ fn ptx_traced(p: &Ptx, w: u64, famw: u64, s: &[u64]) -> Option<Traced> {
         kept,
         generated: generated as u32,
         over: over as u32,
+        site,
         pruned,
     })
 }
@@ -389,6 +399,87 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
     assert_eq!((got.kept.len(), got.generated, got.over), (0, 2, u32::MAX));
     let pruned: Vec<(u32, u32)> = got.pruned.iter().map(|p| (p.code, p.slot)).collect();
     assert_eq!(pruned, [(1, 0), (1, 1)]);
+}
+
+/// wide_fork from x = 0 and from x = 2 forks 2^30 copies of one successor, past what `build`
+/// packs: the kernels keep or check one copy and name the slot as the overflow, as
+/// `successors` emits one copy and overflows
+#[test]
+fn trace_kernels_count_a_wide_fork_once_and_overflow() {
+    let m = model("wide_fork");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let x = |s: &[u64]| s[0] & 3;
+    let states = sample(&m, &it, 20);
+    // (x, successors kept, pruned failures)
+    for (at, kept, pruned) in [(0, 1, 0), (2, 0, 1)] {
+        let s = states
+            .iter()
+            .find(|s| x(s) == at)
+            .unwrap_or_else(|| panic!("a reachable x = {at}"));
+        let got = ptx_traced(&p, m.meta.words, 1, s).expect("no trap");
+        assert_eq!(
+            (got.kept.len(), got.generated, got.over, got.pruned.len()),
+            (kept, 1, 0, pruned),
+            "x = {at}"
+        );
+        // no check failed, so the successor's first word is no site
+        assert_eq!(got.site, FORK_SITE, "x = {at}");
+        let mut rec = Rec::default();
+        interp_call(&it, "successors", s, Some(&mut rec)).expect("successors runs");
+        assert_eq!((rec.generated, rec.overflow), (1, true), "x = {at}");
+    }
+}
+
+/// sum_count from x = 0 keeps 2^30 - 1 copies in each of four slots and 5 in a fifth, 2^32 + 1
+/// in all, which once wrapped to a count of 1 that the emit pass wrote past: the count pass
+/// holds kept successors and what `successors` returns at `u32::MAX`, which the host
+/// (`warpspec_trace::twopass::Counted::new`) refuses before it lays out the emit pass's
+/// buffers, and names no overflow, since every build fits in `build`'s packing
+///
+/// The model lives in ptx/fixtures/count_only, which the sweeps over every model skip: none
+/// could expand 2^32 successors
+#[test]
+fn trace_count_saturates_kept_successors_past_a_u32() {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("fixtures/count_only/sum_count.rs");
+    let src = std::fs::read_to_string(path).expect("read the model");
+    let m = crate::lower_model(&src).expect("lowers");
+    let p = ptx(&m);
+    let mut mc = Machine::new(&p);
+    // the model's one initial state, x = 0
+    let cur = mc.mem.buffer(m.meta.init.len() as u64);
+    mc.mem.write_words(cur, &m.meta.init);
+    let counts: Vec<u64> = (0..4).map(|_| mc.mem.buffer(1)).collect();
+    let site = mc.mem.buffer(1);
+    sim(mc.launch(
+        "ws_tr_count",
+        &[cur, 1, counts[0], counts[1], counts[2], site, counts[3]],
+        1,
+    ))
+    .expect("no trap");
+    let got = [0, 1, 2, 3].map(|k| u32s(&mc, counts[k], 1)[0]);
+    // kids, generated, over, npruned
+    assert_eq!(got, [u32::MAX, u32::MAX, u32::MAX, 0]);
+    assert_eq!(mc.mem.words(site, 1)[0], NO_SITE);
+}
+
+/// trace_familycut from Init: copy i = 0 of Next's `\E i` appends past s's CONSTRAINT cap,
+/// and copy i = 1 then divides by zero. The count kernel names the cut, the first build the
+/// walk meets, with TRUNCATED_SITE, as the CPU runner names it, so the host widens the cap's
+/// room rather than report the later error as TLC's
+#[test]
+fn trace_kernels_name_a_cut_before_a_later_error() {
+    let m = model("trace_familycut");
+    let it = Interp::new(&m).expect("an interpreter");
+    let famw = match it.constant("FAM") {
+        Some(Value::Int(_, v)) => (*v as u64).max(1),
+        _ => 1,
+    };
+    let s = m.meta.init[..m.meta.words as usize].to_vec();
+    let got = ptx_traced(&ptx(&m), m.meta.words, famw, &s).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, &s).as_ref());
+    assert_eq!((got.over, got.site), (0, TRUNCATED_SITE), "{got:?}");
+    assert!(got.kept.is_empty(), "{got:?}");
 }
 
 // ---- the simulation kernels

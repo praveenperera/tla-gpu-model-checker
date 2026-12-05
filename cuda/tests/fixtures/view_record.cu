@@ -9,6 +9,12 @@ WS_CONST ws_u32 m_BUILT = 0u;
 WS_CONST ws_u32 m_CONSTRAINED = 1u;
 WS_CONST ws_u32 m_DISABLED = 2u;
 WS_CONST ws_u32 m_OVERFLOW = 3u;
+WS_CONST ws_u64 m_NO_SITE = 18446744073709551615ull;
+WS_CONST ws_u64 m_TRUNCATED_SITE = 18446744073709551614ull;
+WS_CONST ws_u64 m_FORK_SITE = 18446744073709551613ull;
+WS_CONST ws_u32 m_FAULT_OVERFLOW = 1u;
+WS_CONST ws_u32 m_FAULT_EVAL = 2u;
+WS_CONST ws_u32 m_FAULT_ASSERT = 3u;
 WS_CONST ws_u64 m_INIT_GENERATED = 1ull;
 WS_CONST bool m_INIT_ERROR = false;
 WS_CONST bool m_VIEW = true;
@@ -31,38 +37,22 @@ WS_FN ws_array<ws_u64, 1> m_enabled(const ws_array<ws_u64, 1>& s) {
         ws_i64 v9 = ws_wadd(((ws_i64)(v8)), 0ll);
         bool v12 = (v9 < 2ll);
         m[0ull] = (m[0ull] | (((ws_u64)(v12)) << 0));
-    }
-    {
         ws_u64 v20 = ((s[0ull] >> 5) & 31ull);
         ws_i64 v21 = ws_wadd(((ws_i64)(v20)), 0ll);
         bool v22 = (v21 < 2ll);
         m[0ull] = (m[0ull] | (((ws_u64)(v22)) << 1));
-    }
-    {
         ws_u64 v28 = ((s[0ull] >> 15) & 3ull);
         bool v29 = (((v28 >> 0) & 1ull) != 0ull);
         bool v30 = (!v29);
         m[0ull] = (m[0ull] | (((ws_u64)(v30)) << 2));
-    }
-    {
-        ws_u64 v39 = ((s[0ull] >> 15) & 3ull);
-        bool v40 = (((v39 >> 1) & 1ull) != 0ull);
+        bool v40 = (((v28 >> 1) & 1ull) != 0ull);
         bool v41 = (!v40);
         m[0ull] = (m[0ull] | (((ws_u64)(v41)) << 3));
-    }
-    {
-        ws_u64 v50 = ((s[0ull] >> 15) & 3ull);
-        bool v51 = (v50 == 0ull);
+        bool v51 = (v28 == 0ull);
         bool v52 = (!v51);
         m[0ull] = (m[0ull] | (((ws_u64)(v52)) << 4));
-    }
-    {
-        ws_u64 v60 = ((s[0ull] >> 0) & 31ull);
-        ws_i64 v61 = ws_wadd(((ws_i64)(v60)), 0ll);
-        ws_u64 v62 = ((s[0ull] >> 5) & 31ull);
-        ws_i64 v63 = ws_wadd(((ws_i64)(v62)), 0ll);
-        bool v64 = (v61 == 0ll);
-        bool v65 = (v63 == 0ll);
+        bool v64 = (v9 == 0ll);
+        bool v65 = (v21 == 0ll);
         bool v66 = ((bool)(v64 & v65));
         bool v67 = (!v66);
         m[0ull] = (m[0ull] | (((ws_u64)(v67)) << 5));
@@ -81,12 +71,26 @@ WS_FN ws_u32 m_build(const ws_array<ws_u64, 1>& s, ws_array<ws_u64, 1>& t, ws_u3
                 ws_u64 v15 = ((s[0ull] >> 10) & 31ull);
                 ws_i64 v16 = ws_wadd(((ws_i64)(v15)), 0ll);
                 ws_i64 v17 = ws_wadd(v16, 1ll);
-                if ((!((((v13 >= 0ll) && (v13 <= 31ll)) && (v17 >= 0ll)) && (v17 <= 31ll)))) {
+                if ((!(v13 >= 0ll))) {
+                    t[0ull] = 4ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v13 <= 31ll))) {
+                    t[0ull] = 5ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v17 >= 0ll))) {
+                    t[0ull] = 6ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v17 <= 31ll))) {
+                    t[0ull] = 7ull;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 t[0ull] = ((t[0ull] & (~31ull)) | (((ws_u64)(ws_wsub(v13, 0ll))) << 0));
                 t[0ull] = ((t[0ull] & (~31744ull)) | (((ws_u64)(ws_wsub(v17, 0ll))) << 10));
                 if ((!m_view_ok(t))) {
+                    t[0ull] = m_NO_SITE;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 return ((1u << 2) | m_BUILT);
@@ -101,12 +105,26 @@ WS_FN ws_u32 m_build(const ws_array<ws_u64, 1>& s, ws_array<ws_u64, 1>& t, ws_u3
                 ws_u64 v25 = ((s[0ull] >> 10) & 31ull);
                 ws_i64 v26 = ws_wadd(((ws_i64)(v25)), 0ll);
                 ws_i64 v27 = ws_wadd(v26, 1ll);
-                if ((!((((v23 >= 0ll) && (v23 <= 31ll)) && (v27 >= 0ll)) && (v27 <= 31ll)))) {
+                if ((!(v23 >= 0ll))) {
+                    t[0ull] = 4ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v23 <= 31ll))) {
+                    t[0ull] = 5ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v27 >= 0ll))) {
+                    t[0ull] = 6ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v27 <= 31ll))) {
+                    t[0ull] = 7ull;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 t[0ull] = ((t[0ull] & (~992ull)) | (((ws_u64)(ws_wsub(v23, 0ll))) << 5));
                 t[0ull] = ((t[0ull] & (~31744ull)) | (((ws_u64)(ws_wsub(v27, 0ll))) << 10));
                 if ((!m_view_ok(t))) {
+                    t[0ull] = m_NO_SITE;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 return ((1u << 2) | m_BUILT);
@@ -120,12 +138,18 @@ WS_FN ws_u32 m_build(const ws_array<ws_u64, 1>& s, ws_array<ws_u64, 1>& t, ws_u3
                 ws_u64 v36 = ((s[0ull] >> 10) & 31ull);
                 ws_i64 v37 = ws_wadd(((ws_i64)(v36)), 0ll);
                 ws_i64 v38 = ws_wadd(v37, 1ll);
-                if ((!((v38 >= 0ll) && (v38 <= 31ll)))) {
+                if ((!(v38 >= 0ll))) {
+                    t[0ull] = 6ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v38 <= 31ll))) {
+                    t[0ull] = 7ull;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 t[0ull] = ((t[0ull] & (~98304ull)) | (v31 << 15));
                 t[0ull] = ((t[0ull] & (~31744ull)) | (((ws_u64)(ws_wsub(v38, 0ll))) << 10));
                 if ((!m_view_ok(t))) {
+                    t[0ull] = m_NO_SITE;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 return ((1u << 2) | m_BUILT);
@@ -139,12 +163,18 @@ WS_FN ws_u32 m_build(const ws_array<ws_u64, 1>& s, ws_array<ws_u64, 1>& t, ws_u3
                 ws_u64 v47 = ((s[0ull] >> 10) & 31ull);
                 ws_i64 v48 = ws_wadd(((ws_i64)(v47)), 0ll);
                 ws_i64 v49 = ws_wadd(v48, 1ll);
-                if ((!((v49 >= 0ll) && (v49 <= 31ll)))) {
+                if ((!(v49 >= 0ll))) {
+                    t[0ull] = 6ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v49 <= 31ll))) {
+                    t[0ull] = 7ull;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 t[0ull] = ((t[0ull] & (~98304ull)) | (v42 << 15));
                 t[0ull] = ((t[0ull] & (~31744ull)) | (((ws_u64)(ws_wsub(v49, 0ll))) << 10));
                 if ((!m_view_ok(t))) {
+                    t[0ull] = m_NO_SITE;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 return ((1u << 2) | m_BUILT);
@@ -156,12 +186,18 @@ WS_FN ws_u32 m_build(const ws_array<ws_u64, 1>& s, ws_array<ws_u64, 1>& t, ws_u3
                 ws_u64 v57 = ((s[0ull] >> 10) & 31ull);
                 ws_i64 v58 = ws_wadd(((ws_i64)(v57)), 0ll);
                 ws_i64 v59 = ws_wadd(v58, 1ll);
-                if ((!((v59 >= 0ll) && (v59 <= 31ll)))) {
+                if ((!(v59 >= 0ll))) {
+                    t[0ull] = 6ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v59 <= 31ll))) {
+                    t[0ull] = 7ull;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 t[0ull] = ((t[0ull] & (~98304ull)) | (0ull << 15));
                 t[0ull] = ((t[0ull] & (~31744ull)) | (((ws_u64)(ws_wsub(v59, 0ll))) << 10));
                 if ((!m_view_ok(t))) {
+                    t[0ull] = m_NO_SITE;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 return ((1u << 2) | m_BUILT);
@@ -173,13 +209,19 @@ WS_FN ws_u32 m_build(const ws_array<ws_u64, 1>& s, ws_array<ws_u64, 1>& t, ws_u3
                 ws_u64 v69 = ((s[0ull] >> 10) & 31ull);
                 ws_i64 v70 = ws_wadd(((ws_i64)(v69)), 0ll);
                 ws_i64 v71 = ws_wadd(v70, 1ll);
-                if ((!((v71 >= 0ll) && (v71 <= 31ll)))) {
+                if ((!(v71 >= 0ll))) {
+                    t[0ull] = 6ull;
+                    return ((1u << 2) | m_OVERFLOW);
+                }
+                if ((!(v71 <= 31ll))) {
+                    t[0ull] = 7ull;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 t[0ull] = ((t[0ull] & (~31ull)) | (0ull << 0));
                 t[0ull] = ((t[0ull] & (~992ull)) | (0ull << 5));
                 t[0ull] = ((t[0ull] & (~31744ull)) | (((ws_u64)(ws_wsub(v71, 0ll))) << 10));
                 if ((!m_view_ok(t))) {
+                    t[0ull] = m_NO_SITE;
                     return ((1u << 2) | m_OVERFLOW);
                 }
                 return ((1u << 2) | m_BUILT);
@@ -205,10 +247,11 @@ template <typename S> WS_FN ws_u32 m_successors(const ws_array<ws_u64, 1>& s, S&
             ws_u32 r = m_build(s, t, k);
             ws_u32 c = (r & 3u);
             if ((c != m_DISABLED)) {
-                ws_u32 j = (r >> 2);
+                bool wide = ((r >> 2) == 0u);
+                ws_u32 j = (wide ? 1u : (r >> 2));
+                n = ((n > (4294967295u - j)) ? 4294967295u : (n + j));
                 while ((j > 0u)) {
                     j = (j - 1u);
-                    n = (n + 1u);
                     ws_sink.generated();
                     if ((c == m_BUILT)) {
                         ws_sink.emit(t);
@@ -217,6 +260,9 @@ template <typename S> WS_FN ws_u32 m_successors(const ws_array<ws_u64, 1>& s, S&
                             ws_sink.overflow();
                         }
                     }
+                }
+                if (wide) {
+                    ws_sink.overflow();
                 }
             }
         }
@@ -286,16 +332,21 @@ template <typename F> WS_FN ws_u32 traced_successors(const State& s, F& f) {
             ws_array<ws_u64, 1> from = ws_fill<ws_u64, 1>(0ul);
             State t = s;
             ws_u32 r = m_build(s, t, k);
+            ws_u32 j = r >> 2;
+            bool wide = (r & 3u) != m_DISABLED && j == 0u;
+            if (wide) {
+                j = 1u;
+            }
             if ((r & 3u) != m_DISABLED) {
-                n += r >> 2;
+                n = n > 0xffffffffu - j ? 0xffffffffu : n + j;
             }
             if ((r & 3u) == m_BUILT) {
-                for (ws_u32 j = r >> 2; j > 0u; j--) {
+                for (; j > 0u; j--) {
                     f.emit(k, t);
                 }
             }
-            if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {
-                f.overflow(k);
+            if ((r & 3u) == m_OVERFLOW || wide) {
+                f.overflow(k, (r & 3u) == m_OVERFLOW ? t[0] : 0xfffffffffffffffdul);
             }
         }
     }

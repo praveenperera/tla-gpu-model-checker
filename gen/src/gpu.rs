@@ -5,18 +5,22 @@
 use warpspec_lir::LiveOff;
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
-use crate::Model;
 use crate::locate::Source;
+use crate::{Model, Target};
 
 /// The backend that runs no liveness pass for the cfg's PROPERTIES
 #[derive(Clone, Copy, Debug)]
 pub enum NoPass<'a> {
-    /// A GPU backend, for the reason given
-    Gpu(&'a LiveOff),
+    /// A GPU backend, named second, for the reason given
+    Gpu(&'a LiveOff, &'a str),
     /// The CPU lowering (`--emit-lir`), which the CPU runs without rustc, that cannot translate
     /// the liveness atoms, for the reason given: only the rustc runner, which runs the
     /// generated Rust atoms, can check them
     Cpu(&'a str),
+    /// A lowering, for the target given, of a model whose cfg has the VIEW named: TLC checks
+    /// its PROPERTIES on the graph of views, testing a tableau's state atoms on each successor
+    /// as Next generates it, which only the rustc runner does (the model ABI's `live_tableau`)
+    View(Target, &'a str),
 }
 
 /// One blocker for each PROPERTY whose liveness checks survived simplification, which the
@@ -45,17 +49,27 @@ pub fn liveness(model: &Model, src: Option<&Source>, off: NoPass) -> Vec<Blocker
              PROPERTIES unchecked"
                 .to_string(),
         ),
-        NoPass::Gpu(LiveOff::Backend) => {
+        NoPass::Gpu(LiveOff::Backend, _) => {
             ("which runs on the CPU only".to_string(), skip.to_string())
         }
-        NoPass::Gpu(LiveOff::Atoms(w)) => (
-            format!("and the Metal lowering cannot translate its atoms: {w}"),
+        NoPass::Gpu(LiveOff::Atoms(w), backend) => (
+            format!("and the {backend} lowering cannot translate its atoms: {w}"),
             skip.to_string(),
         ),
-        NoPass::Gpu(LiveOff::Symmetry) => (
-            "which the Metal backend does not run under the cfg's SYMMETRY: its pass keeps \
-             every state, not one per symmetry class"
-                .to_string(),
+        NoPass::View(target, view) => (
+            format!(
+                "which only the rustc runner checks under the cfg's VIEW {view}, testing the tableau's atoms on each successor as TLC does"
+            ),
+            match target {
+                Target::Cpu => "rerun with --skip-liveness to check safety without rustc, leaving the liveness PROPERTIES unchecked".to_string(),
+                Target::Gpu(_) => skip.to_string(),
+            },
+        ),
+        NoPass::Gpu(LiveOff::Symmetry, backend) => (
+            format!(
+                "which the {backend} backend does not run under the cfg's SYMMETRY: its pass \
+                 keeps every state, not one per symmetry class"
+            ),
             format!("{skip}, or drop SYMMETRY from the cfg"),
         ),
     };
@@ -114,6 +128,74 @@ pub fn interned(model: &Model, src: Option<&Source>) -> Vec<Blocker> {
     vars.chain(temps).collect()
 }
 
+/// The blockers for `target`'s lowering of a model whose cfg has a VIEW and PROPERTIES that
+/// survived simplification, one per PROPERTY: only the rustc runner checks those on TLC's graph
+/// of views, so the lowered backends check such a model's safety alone, under --skip-liveness;
+/// none otherwise
+pub(crate) fn view_properties(model: &Model, src: Option<&Source>, target: Target) -> Vec<Blocker> {
+    match &model.view {
+        Some(v) => liveness(model, src, NoPass::View(target, &v.name)),
+        None => Vec::new(),
+    }
+}
+
+/// The blocker for a GPU target when a branch of Init raises TLC's error after the initial
+/// states before it, which the GPU searches do not stop at; none otherwise
+pub(crate) fn init_raises(model: &Model) -> Option<Blocker> {
+    let Some(crate::InitStop::Eval(why)) = &model.init_error else {
+        return None;
+    };
+    Some(
+        Blocker::new(
+            Kind::UnsupportedConstruct,
+            format!("a branch of Init raises TLC's error after the initial states before it ({why}), where the GPU search does not stop"),
+            "the CPU runner checks those states and then stops on the error, as TLC does",
+        )
+        .about(SubjectKind::Operator, "Init"),
+    )
+}
+
+/// The blocker for a GPU target when an action of Next or a PROPERTY's `[][A]_v` conjunct can
+/// fail an Assert: the kernels report it as an encoding overflow or another error, while TLC
+/// exits 14 for it, which the CPU runner tells apart; none when nothing asserts
+pub(crate) fn asserts(model: &Model) -> Option<Blocker> {
+    let asserts = |checks: &[(String, crate::stage::Kind)]| {
+        checks.iter().any(|(_, k)| *k == crate::stage::Kind::Assert)
+    };
+    // a [][A]_v conjunct that asserts, whose failure TLC exits 14 for too
+    let property = model.live.actions.iter().find(|(_, k)| {
+        model
+            .live
+            .step
+            .get(*k)
+            .is_some_and(|(_, _, oks)| asserts(oks))
+    });
+    if let Some((name, _)) = property {
+        return Some(
+            Blocker::new(
+                Kind::UnsupportedConstruct,
+                format!(
+                    "PROPERTY {name} calls Assert in a [][A]_v conjunct, whose failure the GPU reports as an error other than a false Assert, where TLC exits 14"
+                ),
+                "the CPU runner reports a false Assert as TLC does",
+            )
+            .about(SubjectKind::Property, name.as_str()),
+        );
+    }
+    let slot = model.slots.iter().find(|s| asserts(&s.cx.checks))?;
+    let action = slot.label.as_str();
+    Some(
+        Blocker::new(
+            Kind::UnsupportedConstruct,
+            format!(
+                "action {action} calls Assert, whose failure the GPU kernels report as an encoding overflow where TLC exits 14"
+            ),
+            "the CPU runner reports a false Assert as TLC does",
+        )
+        .about(SubjectKind::Operator, action),
+    )
+}
+
 /// The blockers for `backend` behind the lowering's blocker `b`: the checks on pruned states,
 /// which the lowering keeps but the backend's liveness pass does not make, become one per
 /// constraint, named with the checks it leaves to the CPU
@@ -153,8 +235,12 @@ fn pruned_checks(skips: &str, b: Blocker, model: &Model, src: Option<&Source>) -
         .init_pruned
         .iter()
         .filter_map(|(fail, _)| match *fail {
-            crate::InitFail::Invariant(i) => model.invariants.each.get(i).map(|v| v.name.as_str()),
-            crate::InitFail::Property(k) => model.live.inits.get(k).map(|(n, _)| n.as_str()),
+            crate::InitFail::Invariant { at, .. } => {
+                model.invariants.each.get(at).map(|v| v.name.as_str())
+            }
+            crate::InitFail::Property { at, .. } => {
+                model.live.inits.get(at).map(|(n, _)| n.as_str())
+            }
         });
     let mut checks: Vec<&str> = Vec::new();
     for n in on_successors.chain(on_init) {

@@ -288,6 +288,52 @@ const CASES: &[Case] = &[
         150,
     ),
     case(&["cli/tests/specs/tlc/SortSeqVariable"], 151),
+    // a false Assert exits 14 wherever TLC evaluates it: in a [][A]_v conjunct on a step the
+    // CONSTRAINT prunes, before an Append past the sequence's capacity, and in a CONSTRAINT or
+    // ACTION_CONSTRAINT
+    case(&["cli/tests/specs/tlc/PrunedAssert"], 14),
+    case(&["cli/tests/specs/tlc/CutOrder"], 14),
+    case(&["cli/tests/specs/tlc/RuntimeAssert"], 14),
+    // and in a quantifier over a set held as interned handles
+    case(&["cli/tests/specs/tlc/InternAssert"], 14),
+    // an Assert that reads a register its own action wrote fails in the trace's replay too
+    case(&["cli/tests/specs/tlc/RegisterFaultOrder"], 14),
+    // an Assert guarding a tail call over a runtime value, in an invariant
+    case(&["cli/tests/specs/tlc/RecTailAssertSmall"], 76),
+    // an initial state Init finds before a branch that raises is checked first
+    case(&["cli/tests/specs/tlc/InitFaultOrder"], 12),
+    case(&["cli/tests/specs/tlc/InitFaultPasses"], 75),
+    // and one the CONSTRAINT prunes still counts as found before it
+    case(&["cli/tests/specs/tlc/InitPruned"], 12),
+    // -dfid computes all of Init before it searches, so the error stops it first
+    case(&["-dfid", "3", "cli/tests/specs/tlc/InitFaultOrder"], 75),
+    // in a recursive operator's loop, the Assert TLC evaluates before a division by zero is
+    // the error it reports
+    case(&["cli/tests/specs/tlc/RecFaultOrder"], 14),
+    // a step's error replays from the registers its expansion started with
+    case(&["cli/tests/specs/tlc/RegisterSimulation"], 14),
+    case(&["cli/tests/specs/tlc/SimRegisterPrefix"], 14),
+    // an initial state that fails a PROPERTY's initial predicate before Init's error
+    case(&["cli/tests/specs/tlc/InitPropertyFault"], 13),
+    // a temporal atom that fails on an initial state is evaluated only after Init, whose
+    // error stops TLC first
+    case(&["cli/tests/specs/tlc/InitTemporalFault"], 75),
+    case(
+        &[
+            "-config",
+            "ConstraintAssertState.cfg",
+            "cli/tests/specs/tlc/ConstraintAssert",
+        ],
+        14,
+    ),
+    case(
+        &[
+            "-config",
+            "ConstraintAssertStep.cfg",
+            "cli/tests/specs/tlc/ConstraintAssert",
+        ],
+        14,
+    ),
     case(&["cli/tests/specs/tlc/AssumeNotBoolean"], 10),
     // -simulate checks an action property on each step, and a temporal one over each
     // behavior, its states stuttering
@@ -399,6 +445,87 @@ const CASES: &[Case] = &[
         ],
         10,
     ),
+    // the evaluation errors TLC gives codes apart: a false Assert in Next or in a [][A]_v
+    // conjunct exits 14, an error computing an initial state 75, any other error in a [][A]_v
+    // conjunct 255
+    case(
+        &[
+            "-config",
+            "ErrorsNextAssert.cfg",
+            "cli/tests/specs/tlc/Errors",
+        ],
+        14,
+    ),
+    case(
+        &[
+            "-config",
+            "ErrorsInitAssert.cfg",
+            "cli/tests/specs/tlc/Errors",
+        ],
+        75,
+    ),
+    case(
+        &["-config", "ErrorsInitDiv.cfg", "cli/tests/specs/tlc/Errors"],
+        75,
+    ),
+    case(
+        &[
+            "-config",
+            "ErrorsActionAssert.cfg",
+            "cli/tests/specs/tlc/Errors",
+        ],
+        14,
+    ),
+    case(
+        &[
+            "-config",
+            "ErrorsActionDiv.cfg",
+            "cli/tests/specs/tlc/Errors",
+        ],
+        255,
+    ),
+];
+
+/// Cases under `-continue`, where TLC searches past a violated invariant only, so its exit
+/// code leaves such violations out; `warpspec check --continue` exits with its first failure's
+/// code instead, so only `warpspec tlc` runs these
+const CONTINUE_CASES: &[Case] = &[
+    case(
+        &[
+            "-continue",
+            "-config",
+            "ErrorsContinue.cfg",
+            "cli/tests/specs/tlc/Errors",
+        ],
+        0,
+    ),
+    case(
+        &[
+            "-continue",
+            "-config",
+            "ErrorsContinueDeadlock.cfg",
+            "cli/tests/specs/tlc/Errors",
+        ],
+        11,
+    ),
+    case(
+        &[
+            "-continue",
+            "-config",
+            "ErrorsContinueAssert.cfg",
+            "cli/tests/specs/tlc/Errors",
+        ],
+        14,
+    ),
+    // the deadlock TLC expands first stops it before the Assert at the same depth
+    case(&["-continue", "cli/tests/specs/tlc/StopOrder"], 11),
+    // at one level, the Assert TLC meets expanding the first state stops it before the error
+    // evaluating the invariant on a successor of the second
+    case(&["-continue", "cli/tests/specs/tlc/ContinueKinds"], 14),
+    // the initial states before a branch of Init that raises are checked, and their
+    // violations reported, before TLC stops on the error
+    case(&["-continue", "cli/tests/specs/tlc/InitFaultOrder"], 75),
+    case(&["-continue", "cli/tests/specs/tlc/InitPruned"], 75),
 ];
 
 /// `warpspec tlc` with TLC's command line `args`, on the CPU, sharing the tests' cache
@@ -453,6 +580,82 @@ fn check(args: &[&str]) -> Output {
         .current_dir(repo())
         .output()
         .expect("run warpspec check")
+}
+
+#[test]
+fn tlc_continue_exits_as_tlc_does() {
+    for c in CONTINUE_CASES {
+        let out = tlc(c.args);
+        assert_eq!(
+            out.status.code(),
+            Some(c.exit),
+            "warpspec tlc {:?}: {}\n{}",
+            c.args,
+            stdout(&out),
+            String::from_utf8_lossy(&out.stderr)
+        );
+    }
+
+    // TLC reports only the deadlock it stops at, not the Assert past it
+    let text = stdout(&tlc(&["-continue", "cli/tests/specs/tlc/StopOrder"]));
+    assert_eq!(
+        text.matches("Error: Deadlock reached.").count(),
+        1,
+        "{text}"
+    );
+    assert!(!text.contains("Assert"), "{text}");
+}
+
+#[test]
+fn continue_reports_violations_before_an_init_error() {
+    let text = stdout(&tlc(&["-continue", "cli/tests/specs/tlc/InitFaultOrder"]));
+    let inv = text.find("Invariant Inv is violated").expect(&text);
+    let init = text.find("Evaluating Init failed").expect(&text);
+    assert!(inv < init, "{text}");
+}
+
+/// A simulated step that writes a register and then fails replays its fault from the
+/// registers the step read, and each step of its trace from the registers the walk read there,
+/// with a trace and without one; TLC's simulator reports the same Assert, under its exit code
+/// for any error there, 255
+#[test]
+fn simulation_replays_a_fault_from_the_registers_before_its_step() {
+    for spec in [
+        "cli/tests/specs/tlc/RegisterSimulation",
+        "cli/tests/specs/tlc/SimRegisterPrefix",
+    ] {
+        let args = ["-simulate", "num=5", "-depth", "5", "-seed", "1", spec];
+        let out = tlc(&args);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert!(
+            text.contains("The first argument of Assert evaluated to FALSE"),
+            "{spec}: {text}"
+        );
+
+        let out = check(&args);
+        assert_eq!(out.status.code(), Some(14), "{spec}: {}", stdout(&out));
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                &format!("{spec}.tla"),
+                "--cpu",
+                "--simulate",
+                "--seed",
+                "1",
+                "--no-trace",
+                "--cache-dir",
+            ])
+            .arg(cache_dir())
+            .env("WARPSPEC_GEN", generator())
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .current_dir(repo())
+            .output()
+            .expect("run warpspec check");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(14), "{spec}: {text}");
+        assert!(text.contains("Assert evaluated to FALSE"), "{spec}: {text}");
+    }
 }
 
 #[test]
@@ -512,6 +715,7 @@ fn the_codes_are_tlcs() {
     std::thread::scope(|s| {
         let runs: Vec<_> = CASES
             .iter()
+            .chain(CONTINUE_CASES)
             .map(|c| {
                 let (jar, meta) = (&jar, meta.path());
                 s.spawn(move || {
@@ -663,7 +867,15 @@ fn tool_frames_every_message_as_tlc_does() {
     ]);
     assert_eq!(inv.status.code(), Some(12));
     let f = frames(&stdout(&inv));
-    let codes: Vec<u16> = f.iter().map(|(c, ..)| *c).collect();
+    // a slow runner may report progress on its timer before the search stops, which only
+    // the progress report the search closes with is sure to give
+    let last_progress = f.iter().rposition(|(c, ..)| *c == 2200);
+    let codes: Vec<u16> = f
+        .iter()
+        .enumerate()
+        .filter(|&(i, (c, ..))| *c != 2200 || Some(i) == last_progress)
+        .map(|(_, (c, ..))| *c)
+        .collect();
     // TLC closes a search a failure stopped with its counts too
     assert_eq!(
         codes,
@@ -918,6 +1130,70 @@ fn plain_output_reads_as_tlcs() {
     ] {
         assert!(text.contains(line), "{line:?} in:\n{text}");
     }
+}
+
+/// An initial state that breaks an INVARIANT or a PROPERTY stops TLC inside Init with the
+/// state in its message and no totals, the first check the cfg declares failing first
+/// (`java tlc2.TLC -workers 1` on each cfg)
+#[test]
+fn an_initial_state_failure_reads_as_tlcs() {
+    for (cfg, exit, error) in [
+        ("InitBadInv", 12, "Invariant Inv"),
+        ("InitBadProp", 13, "Property Prop"),
+        ("InitBadBox", 12, "Invariant Safe"),
+        ("InitBadOrder", 12, "Invariant Inv2"),
+        ("InitBadOrderSwapped", 12, "Invariant Inv"),
+    ] {
+        let cfg_file = format!("{cfg}.cfg");
+        let out = tlc(&[
+            "-workers",
+            "1",
+            "-config",
+            &cfg_file,
+            "cli/tests/specs/tlc/InitBad",
+        ]);
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(exit), "{cfg}: {text}");
+        let tail = text
+            .split_once("Computing initial states...\n")
+            .map(|(_, t)| t)
+            .unwrap_or_else(|| panic!("{cfg}: no Init in:\n{text}"));
+        let tail = tail.rsplit_once("Finished in ").map_or(tail, |(t, _)| t);
+        assert_eq!(
+            tail,
+            format!("Error: {error} is violated by the initial state:\nx = 5\n\n"),
+            "{cfg}"
+        );
+    }
+
+    // -continue reports the initial state as Init finds it, searches on and, as TLC's does,
+    // ends claiming no error, with no overflow along the way
+    let out = tlc(&[
+        "-workers",
+        "1",
+        "-continue",
+        "-config",
+        "InitBadInv.cfg",
+        "cli/tests/specs/tlc/InitBad",
+    ]);
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(0), "{text}");
+    assert!(
+        text.contains(concat!(
+            "Computing initial states...\n",
+            "Error: Invariant Inv is violated by the initial state:\nx = 5\n\n",
+            "Finished computing initial states: 2 distinct states generated at ",
+        )),
+        "{text}"
+    );
+    assert!(
+        text.contains(concat!(
+            "Model checking completed. No error has been found.\n",
+            "4 states generated, 2 distinct states found, 0 states left on queue.\n",
+        )),
+        "{text}"
+    );
+    assert!(!text.contains("overflow"), "{text}");
 }
 
 #[test]
@@ -1728,5 +2004,101 @@ fn refuses_two_dumps_into_one_file() {
             .expect("the directory")
             .count(),
         0
+    );
+}
+
+/// TLC's warning for a SYMMETRY with temporal PROPERTIES, word for word
+const SYMMETRY_WARNING: &str = "Declaring symmetry during liveness checking is dangerous. It might cause TLC to miss violations of the stated liveness properties. Please check liveness without symmetry defined.";
+
+/// Under a SYMMETRY, `warpspec tlc` checks temporal PROPERTIES over the orbits as TLC does,
+/// reaching TLC's verdict where it is unsound (SymFairExit reports a violation no behavior
+/// has, SymEdges misses one), and warns as TLC warns, right after it starts.
+/// `--sound-symmetry-liveness` checks them over every state instead, with no TLC warning
+#[test]
+fn symmetry_liveness_is_tlcs_unless_asked_to_be_sound() {
+    for (spec, tlc_exit, sound_exit) in [
+        ("specs/regress/SymFairExit", 13, 0),
+        ("specs/regress/SymEdges", 0, 13),
+    ] {
+        let out = tlc(&["-tool", spec]);
+        let f = frames(&stdout(&out));
+        assert_eq!(out.status.code(), Some(tlc_exit), "{spec}: {f:#?}");
+        let codes: Vec<u16> = f.iter().map(|(c, ..)| *c).collect();
+        let at = codes
+            .iter()
+            .position(|&c| c == 2279)
+            .expect("TLC's warning");
+        assert_eq!(codes[at - 1], 2185, "after Starting...: {f:#?}");
+        assert_eq!(f[at], (2279, 3, SYMMETRY_WARNING.to_string()), "{spec}");
+
+        let quiet = tlc(&["-tool", "-nowarning", spec]);
+        assert_eq!(quiet.status.code(), Some(tlc_exit), "{spec}");
+        assert!(frames(&stdout(&quiet)).iter().all(|(c, ..)| *c != 2279));
+
+        let sound = tlc(&["-tool", "--sound-symmetry-liveness", spec]);
+        let f = frames(&stdout(&sound));
+        assert_eq!(sound.status.code(), Some(sound_exit), "{spec}: {f:#?}");
+        assert!(f.iter().all(|(c, ..)| *c != 2279), "{spec}: {f:#?}");
+    }
+
+    // without -tool, TLC says how to turn the warning off, and warpspec's note on stderr names
+    // the sound flag; -nowarning silences both
+    let plain = tlc(&["specs/regress/SymEdges"]);
+    let text = stdout(&plain);
+    let warning = format!(
+        "Warning: {SYMMETRY_WARNING}\n(Use the -nowarning option to disable this warning.)\n"
+    );
+    assert!(text.contains(&warning), "{text}");
+    let note = |o: &std::process::Output| {
+        String::from_utf8_lossy(&o.stderr)
+            .lines()
+            .filter(|l| l.contains("symmetry"))
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let said = note(&plain);
+    assert!(
+        said.len() == 1 && said[0].contains("--sound-symmetry-liveness checks them"),
+        "{said:#?}"
+    );
+    let quiet = tlc(&["-nowarning", "specs/regress/SymEdges"]);
+    assert!(
+        !stdout(&quiet).contains(SYMMETRY_WARNING),
+        "{}",
+        stdout(&quiet)
+    );
+    assert_eq!(note(&quiet), Vec::<String>::new());
+    let sound = tlc(&["--sound-symmetry-liveness", "specs/regress/SymEdges"]);
+    let said = note(&sound);
+    assert!(
+        said.len() == 1 && said[0].contains("--sound-symmetry-liveness: "),
+        "{said:#?}"
+    );
+    let sound_quiet = tlc(&[
+        "-nowarning",
+        "--sound-symmetry-liveness",
+        "specs/regress/SymEdges",
+    ]);
+    assert_eq!(note(&sound_quiet), Vec::<String>::new());
+
+    // TLC's own frame, when TLC is at hand
+    let Some(jar) = tlc_jar() else {
+        eprintln!(
+            "skipped TLC's frame: no TLC (set TLA2TOOLS_JAR, or put tla2tools.jar in tools/) or no java"
+        );
+        return;
+    };
+    let meta = tempfile::tempdir().expect("a temporary directory");
+    let theirs = tlc_from(
+        jar.as_os_str(),
+        &repo().join("specs/regress"),
+        meta.path(),
+        &["-tool", "SymFairExit"],
+    );
+    let f = framed(&String::from_utf8_lossy(&theirs.stdout));
+    assert_eq!(theirs.status.code(), Some(13));
+    assert!(
+        f.contains(&(2279, 3, SYMMETRY_WARNING.to_string())),
+        "{f:#?}"
     );
 }

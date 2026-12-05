@@ -53,11 +53,12 @@ WS_FN ws_u64 fingerprint(const State& s) {
 }
 "#;
 
-const KERNELS: [&str; 10] = [
+const KERNELS: [&str; 11] = [
     "ws_seed",
     "ws_expand",
     "ws_step",
     "ws_rehash",
+    "ws_check",
     "ws_fingerprints",
     "ws_filter",
     "ws_vinsert",
@@ -101,7 +102,7 @@ fn toy() -> Model {
             pruned: Default::default(),
             symmetry: false,
             view: false,
-            init_error: false,
+            view_init_error: false,
             int_bits: 64,
         },
         cu: TOY.into(),
@@ -177,7 +178,7 @@ fn compiles_the_bfs_program_around_a_model() {
 fn compiles_a_generated_model_with_a_view() {
     let json = include_str!("fixtures/view_record.json");
     let meta = ModelMeta::parse(serde_json::from_str(json).unwrap()).unwrap();
-    assert!(meta.view && !meta.init_error);
+    assert!(meta.view && !meta.view_init_error);
     let model = Model {
         meta,
         cu: include_str!("fixtures/view_record.cu").into(),

@@ -280,7 +280,7 @@ mod tests {
             liveness: None,
             symmetry: false,
             view: false,
-            init_error: false,
+            view_init_error: false,
             int_bits: 64,
             runtime: None,
             pruned: Default::default(),

@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde_json::{Map, Value, json};
 
-use crate::generated::{GenSink, InvFailure, OverflowAction, Spec};
+use crate::generated::{Failed, Fault, GenSink, InvFailure, OverflowAction, Spec};
 
 /// The kind of a compound TLA+ value, as a model's `trace::Kind`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -553,6 +553,8 @@ pub fn reconstruct<P: Spec>(target: Target, checks: PrunedChecks, threads: usize
 /// `reconstruct` for each of `targets` in one search, which runs to the depth of the
 /// deepest; a path per target, in order, or why that target has none
 pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, threads: usize, limit: u64) -> Vec<Result<Path<P::St>>> {
+    // no progress report shows the stopped search as running while its trace is built
+    crate::progress::pause();
     let over = || eyre!("the trace search passed --trace-limit ({limit} states)");
     let cap = usize::try_from(limit).unwrap_or(usize::MAX);
     let mut seen = FpSet::default();
@@ -711,6 +713,44 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
         .collect()
 }
 
+/// How the first state the search reaches with a successor that overflows or fails to
+/// evaluate fails, found as `reconstruct` finds it but keeping only the level it expands, so a
+/// run that prints no trace, or whose trace passes `--trace-limit`, still tells a false Assert
+/// and another evaluation error from an overflow; None when the model does not say which
+/// slot failed, or the search never reaches such a state
+pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Failed> {
+    let in_order = P::meta().runtime.is_some_and(|r| r.one_worker);
+    let mut seen = FpSet::default();
+    crate::rt::set_thread_level(None);
+    crate::rt::set_level(0);
+    let mut level: Vec<(P::St, usize)> = P::init().iter().filter(|s| seen.insert(P::fingerprint(s))).map(|s| (*s, usize::MAX)).collect();
+    let mut d = 0u64;
+    while !level.is_empty() {
+        crate::rt::set_level(d + 1);
+        let mut regs = Vec::new();
+        let expanded = if in_order { expand_in_order::<P>(&level, &seen, usize::MAX, true, &[], &mut regs) } else { expand::<P>(&level, &seen, threads, usize::MAX, true, &[]) };
+        if let Some(i) = expanded.chunks.iter().find_map(|o| o.over) {
+            // the slot that fails reads the registers the search expanded the state with
+            if let Some(r) = regs.get(i) {
+                crate::rt::restore(r);
+            }
+            crate::rt::expand_begin();
+            return P::overflow_action(&level[i].0, checks)?.failed();
+        }
+        let mut next = Vec::new();
+        for o in expanded.chunks {
+            for (t, fp, _, parent) in o.kids {
+                if seen.insert(fp) {
+                    next.push((t, parent));
+                }
+            }
+        }
+        level = next;
+        d += 1;
+    }
+    None
+}
+
 /// The path through `levels` that ends at `(level, index)`, with the slot of each step; with
 /// `regs`, each step's slot is named under the registers its state was expanded with
 fn path_to<P: Spec>(levels: &[Vec<(P::St, usize)>], regs: &[Vec<BTreeMap<i64, i64>>], target: Target, (mut d, mut i): (usize, usize)) -> Result<Path<P::St>> {
@@ -740,10 +780,25 @@ pub fn path_through<P: Spec>(target: Target, states: Vec<P::St>, end: Option<usi
     path_through_with::<P>(target, states, end, false, |_| {})
 }
 
+/// `path_through` for a walk that saved `regs[j]`, the registers as state `j`'s expansion
+/// started, for each state it expanded: each step is named under the registers the walk read
+/// there, and the registers are left as the last state's expansion started
+pub fn path_through_regs<P: Spec>(target: Target, states: Vec<P::St>, regs: &[BTreeMap<i64, i64>]) -> Result<Path<P::St>> {
+    if regs.is_empty() {
+        return path_through::<P>(target, states, None);
+    }
+    path_through_with::<P>(target, states, None, true, |j| {
+        if let Some(r) = regs.get(j) {
+            crate::rt::restore(r);
+        }
+    })
+}
+
 /// `path_through`, calling `before(j)` before naming the slot that leaves state `j`; with
 /// `writes`, `before` puts the registers back as the search had them at state `j`, and the
 /// slots write them as they are named
 fn path_through_with<P: Spec>(target: Target, states: Vec<P::St>, end: Option<usize>, writes: bool, mut before: impl FnMut(usize)) -> Result<Path<P::St>> {
+    crate::progress::pause();
     let mut slots = Vec::with_capacity(states.len().saturating_sub(1));
     // naming a step's slot evaluates Next again, which prints nothing a second time; with the
     // registers put back for each step, a slot reads what a sibling before it wrote, as in the
@@ -811,6 +866,34 @@ fn slot_between<P: Spec>(from: &P::St, to: &P::St) -> Option<u32> {
         }
     });
     slot
+}
+
+/// The first slot whose successor of `from` has fingerprint `fp`, and that successor
+fn successor_with<P: Spec>(from: &P::St, fp: u64) -> Option<(u32, P::St)> {
+    let mut found = None;
+    P::traced_successors(from, &mut |k, t| {
+        if found.is_none() && P::fingerprint(t) == fp {
+            found = Some((k, *t));
+        }
+    });
+    found
+}
+
+/// The step of a lasso from the state shown before it, `from`, to graph state `to`, and the
+/// state it shows. Under VIEW the graph has a node per view, standing for every state with
+/// it, so as TLC does the lasso goes from each state shown to the first successor in `to`'s
+/// view, which may not be `to` itself
+fn lasso_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
+    if P::meta().view {
+        successor_with::<P>(from, P::fingerprint(to))
+    } else {
+        slot_between::<P>(from, to).map(|k| (k, *to))
+    }
+}
+
+/// Under VIEW, the first successor of `from` in `to`'s view, as TLC recovers a trace step
+pub(crate) fn first_of_view_step<P: Spec>(from: &P::St, to: &P::St) -> Option<(u32, P::St)> {
+    successor_with::<P>(from, P::fingerprint(to))
 }
 
 /// Kept state `s` as TLC prints a state
@@ -912,43 +995,38 @@ fn action<P: Spec>(slot: Option<u32>) -> &'static str {
     }
 }
 
-/// `path` as TLC prints a counterexample, and as JSON; `inv` is the failure the run reported
-/// for an invariant target. An overflow's trace names the action that overflowed from its
-/// last state
-pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Rendered> {
-    let (kind, name, head) = match (path.target, inv) {
-        (Target::Deadlock, _) => ("deadlock", None, "Error: Deadlock reached.".to_string()),
-        (Target::Overflow, _) => {
-            let last = path.states.last().ok_or_else(|| eyre!("an empty trace"))?;
-            let n = path.states.len();
-            // naming the action expands the last state again, which prints and sets nothing a
-            // second time
-            let was = crate::rt::mute(crate::rt::Mute::All);
-            // at the last state's level, where the search expanded it
-            crate::rt::set_thread_level(None);
-            crate::rt::set_level(n as u64);
-            crate::rt::expand_begin();
-            let action = P::overflow_action(last);
-            crate::rt::mute(was);
-            match action.ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
-                OverflowAction::Slot(k) => {
-                    let a = op_name(slot_name::<P>(k));
-                    ("encoding overflow", Some(a), format!("Error: Encoding overflow computing a successor of state {n} with action {a}"))
-                }
-                OverflowAction::Unnamed => ("encoding overflow", None, format!("Error: Encoding overflow computing a successor of state {n}")),
-            }
-        }
-        (Target::Invariant(_), Some(InvFailure::Violated(n))) => ("invariant", Some(n), format!("Error: Invariant {n} is violated")),
-        (Target::Invariant(_), Some(InvFailure::EvalError(n))) => ("invariant evaluation error", Some(n), format!("Error: Evaluating invariant {n} failed")),
-        (Target::Invariant(_), Some(InvFailure::Overflow(n))) => ("invariant encoding overflow", Some(n), format!("Error: Encoding overflow evaluating invariant {n}")),
-        (Target::Invariant(c), None) => bail!("invariant code {c:#x} with no failure to name"),
-        (Target::Property(PropertyKind::Initial, n), _) => ("initial property", Some(n), format!("Error: Property {n} is violated")),
-        (Target::Property(PropertyKind::Action, n), _) => ("action property", Some(n), format!("Error: Action property {n} is violated")),
-    };
-    // TLC words a false invariant or initial-state property on an initial state apart
-    let lone_initial = matches!(inv, Some(InvFailure::Violated(_))) || matches!(path.target, Target::Property(PropertyKind::Initial, _));
-    // each state with the slot into it
-    let mut shown: Vec<(Shown<P::St>, Option<u32>)> = path
+/// The action that overflows from `last`, the `n`th state of a behavior, expanded again at
+/// its level as the search expanded it
+fn overflow_from<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks) -> Option<OverflowAction> {
+    // naming the action expands the last state again, which prints nothing a second time,
+    // from the registers the search expanded it with; a slot reads what a sibling before it
+    // wrote, as in the search, so its Assert fails as it did there, and the registers are
+    // left as they were
+    let regs = crate::rt::snapshot();
+    let writes = crate::generated::writes_registers::<P>();
+    let was = crate::rt::mute(if writes { crate::rt::Mute::Prints } else { crate::rt::Mute::All });
+    crate::rt::set_thread_level(None);
+    crate::rt::set_level(n as u64);
+    crate::rt::expand_begin();
+    let action = P::overflow_action(last, checks);
+    crate::rt::mute(was);
+    crate::rt::restore(&regs);
+    action
+}
+
+/// How the successor of the last of `states` failed, for a behavior that stopped on an
+/// overflow and printed no trace naming it
+pub fn behavior_fault<P: Spec>(states: &[P::St], checks: PrunedChecks) -> Option<Failed> {
+    crate::progress::pause();
+    overflow_from::<P>(states.last()?, states.len(), checks)?.failed()
+}
+
+/// A state a trace shows, with the slot into it
+type ShownStep<'a, St> = (Shown<'a, St>, Option<u32>);
+
+/// Each state `path` shows with the slot into it, the pruned one it ends in included
+fn shown_of<P: Spec>(path: &Path<P::St>) -> Result<Vec<ShownStep<'_, P::St>>> {
+    let mut shown: Vec<ShownStep<P::St>> = path
         .states
         .iter()
         .enumerate()
@@ -972,9 +1050,52 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Re
         Some(PrunedEnd::Init(j)) => shown.push((Shown::Init(*j), None)),
         None => {}
     }
+    Ok(shown)
+}
+
+/// `path` as TLC prints a counterexample, and as JSON; `inv` is the failure the run reported
+/// for an invariant target. An overflow's trace names the action that overflowed from its
+/// last state
+pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks) -> Result<Rendered> {
+    crate::progress::pause();
+    // an overflow's site: what its failed check was, when the model names it
+    let mut site = None;
+    let (kind, name, head) = match (path.target, inv) {
+        (Target::Deadlock, _) => ("deadlock", None, "Error: Deadlock reached.".to_string()),
+        (Target::Overflow, _) => {
+            let last = path.states.last().ok_or_else(|| eyre!("an empty trace"))?;
+            let n = path.states.len();
+            match overflow_from::<P>(last, n, checks).ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
+                OverflowAction::Slot { slot, fault, site: s } => {
+                    site = s;
+                    let a = op_name(slot_name::<P>(slot));
+                    let head = match fault {
+                        Fault::Overflow => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
+                        // TLC's words, without the message, which the model does not keep
+                        Fault::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
+                        Fault::Eval => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
+                    };
+                    (fault.kind(), Some(a), head)
+                }
+                OverflowAction::Unnamed => ("encoding overflow", None, format!("Error: Encoding overflow computing a successor of state {n}")),
+            }
+        }
+        (Target::Invariant(_), Some(InvFailure::Violated(n))) => ("invariant", Some(n), format!("Error: Invariant {n} is violated")),
+        (Target::Invariant(_), Some(InvFailure::EvalError(n))) => ("invariant evaluation error", Some(n), format!("Error: Evaluating invariant {n} failed")),
+        (Target::Invariant(_), Some(InvFailure::Overflow(n))) => ("invariant encoding overflow", Some(n), format!("Error: Encoding overflow evaluating invariant {n}")),
+        (Target::Invariant(c), None) => bail!("invariant code {c:#x} with no failure to name"),
+        (Target::Property(PropertyKind::Initial, n), _) => ("initial property", Some(n), format!("Error: Property {n} is violated")),
+        (Target::Property(PropertyKind::Action, n), _) => ("action property", Some(n), format!("Error: Action property {n} is violated")),
+    };
+    // TLC words a false invariant or initial-state property on an initial state apart
+    let lone_initial = matches!(inv, Some(InvFailure::Violated(_))) || matches!(path.target, Target::Property(PropertyKind::Initial, _));
+    let shown = shown_of::<P>(path)?;
+    let n = shown.len();
+    // TLC reports an initial state's error evaluating an invariant as one computing the
+    // initial states
+    let head = if matches!(inv, Some(InvFailure::EvalError(_))) && n == 1 { head + crate::generated::INIT_SUFFIX } else { head };
     let mut text = head;
     let mut steps = Vec::new();
-    let n = shown.len();
     for (i, (s, slot)) in shown.iter().enumerate() {
         let state = s.text::<P>()?;
         if lone_initial && n == 1 {
@@ -993,7 +1114,11 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>) -> Result<Re
         steps.push(step_json::<P>(s, i + 1, action::<P>(*slot), *slot)?);
     }
 
-    Ok(Rendered { text, json: json!({"violation": {"kind": kind, "name": name}, "trace": steps}) })
+    let mut violation = json!({"kind": kind, "name": name});
+    if let Some(s) = site {
+        violation["site"] = json!(s);
+    }
+    Ok(Rendered { text, json: json!({"violation": violation, "trace": steps}) })
 }
 
 /// A liveness counterexample: a behavior that runs from an initial state through `stem` into
@@ -1005,6 +1130,18 @@ pub struct Lasso<St> {
     pub stem: Vec<St>,
     /// The states of the cycle, never empty: the last steps back to the first
     pub cycle: Vec<St>,
+    /// What the cycle's last step reaches
+    pub back: Back,
+}
+
+/// The state a lasso's cycle closes on
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Back {
+    /// Its first state
+    First,
+    /// A state with its first state's fingerprint: under SYMMETRY, one of its orbit, which TLC
+    /// still prints as going back to it
+    Orbit,
 }
 
 impl<St: AsRef<[u64]>> Lasso<St> {
@@ -1026,7 +1163,29 @@ impl<St: AsRef<[u64]>> Lasso<St> {
             stem.pop();
         }
 
-        Ok(Self { stem, cycle })
+        Ok(Self { stem, cycle, back: Back::First })
+    }
+
+    /// The behavior this lasso of graph states stands for, when the graph keeps one state per
+    /// orbit, so consecutive states need not be steps of Next. As TLC rebuilds its trace, each
+    /// state after the initial one becomes the first successor of the state before it with its
+    /// fingerprint, and the cycle closes on a state of its first state's orbit
+    pub fn behavior<P: Spec<St = St>>(&self) -> Result<Self>
+    where
+        St: Copy,
+    {
+        let all: Vec<St> = self.stem.iter().chain(&self.cycle).copied().collect();
+        let mut out = Vec::with_capacity(all.len());
+        let mut cur = all[0];
+        out.push(cur);
+        for (i, next) in all.iter().enumerate().skip(1) {
+            let (_, t) = successor_with::<P>(&cur, P::fingerprint(next)).ok_or_else(|| eyre!("no successor of lasso state {i} has the fingerprint of state {}", i + 1))?;
+            cur = t;
+            out.push(cur);
+        }
+
+        let cycle = out.split_off(self.stem.len());
+        Ok(Self { stem: out, cycle, back: Back::Orbit })
     }
 
     /// Steps from an initial state to the first state of the cycle
@@ -1084,18 +1243,29 @@ fn slot_name<P: Spec>(k: u32) -> &'static str {
 /// JSON: `{"stem": [state], "cycle": [state], "back_to": {"state", "action", "slot"}}` where
 /// each state is shaped like a safety trace's and `back_to` is the step that closes the cycle,
 /// with `"action": "Stuttering"` and no slot when the last state stutters forever
+///
+/// Under VIEW the lasso is replayed strictly as TLC replays it, from each state shown to the
+/// first successor in the next node's view; it fails when that concrete state has no step to
+/// the next view, never substituting another state of the view
 pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Rendered> {
+    crate::progress::pause();
     let mut text = format!("Error: Temporal property {property} was violated.\n\nError: The following behavior constitutes a counter-example:\n\n");
     let all: Vec<&P::St> = lasso.stem.iter().chain(&lasso.cycle).collect();
     let (mut stem, mut cycle) = (Vec::new(), Vec::new());
+    // the states shown, each the step's from the one before
+    let mut shown_states: Vec<P::St> = Vec::new();
     for (i, s) in all.iter().enumerate() {
-        let slot = match i {
-            0 => None,
-            _ => Some(slot_between::<P>(all[i - 1], s).ok_or_else(|| eyre!("no slot builds lasso state {} from state {i}", i + 1))?),
+        let (slot, s) = match i {
+            0 => (None, **s),
+            _ => {
+                let (k, t) = lasso_step::<P>(&shown_states[i - 1], s).ok_or_else(|| eyre!("no slot builds lasso state {} from state {i}", i + 1))?;
+                (Some(k), t)
+            }
         };
+        shown_states.push(s);
         let action = slot.map_or("Initial predicate", slot_name::<P>);
         text.push_str(&format!("State {}: <{}>\n", i + 1, op_name(action)));
-        let shown = Shown::Kept(*s);
+        let shown = Shown::Kept(&s);
         text.push_str(&shown.text::<P>()?);
         text.push_str("\n\n");
         let step = step_json::<P>(&shown, i + 1, action, slot)?;
@@ -1109,7 +1279,12 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     let (first, last) = (lasso.stem.len() + 1, all.len());
     // a one-state cycle repeats that state, which TLC prints as stuttering even when an
     // action of Next leaves it unchanged
-    let back_to = match (lasso.cycle.len(), slot_between::<P>(all[last - 1], &lasso.cycle[0])) {
+    let back = match lasso.back {
+        // the closing step only returns to the first state's view, as TLC's `Back to state`
+        Back::First => lasso_step::<P>(&shown_states[last - 1], &lasso.cycle[0]).map(|(k, _)| k),
+        Back::Orbit => successor_with::<P>(&shown_states[last - 1], P::fingerprint(&lasso.cycle[0])).map(|(k, _)| k),
+    };
+    let back_to = match (lasso.cycle.len(), back) {
         (1, _) => {
             text.push_str(&format!("State {}: Stuttering\n", last + 1));
             json!({"state": last, "action": "Stuttering"})
@@ -1126,22 +1301,24 @@ pub fn render_lasso<P: Spec>(property: &str, lasso: &Lasso<P::St>) -> Result<Ren
     Ok(Rendered { text, json: json!({"stem": stem, "cycle": cycle, "back_to": back_to}) })
 }
 
-/// `states`, a behavior from an initial state whose last step violates the `[][A]_v`
-/// PROPERTY `property`, as TLC prints it, and its states as a safety trace's JSON
-pub fn render_action<P: Spec>(property: &str, states: &[P::St]) -> Result<Rendered> {
-    let mut text = format!("Error: Action property {property} is violated.\nError: The behavior up to this point is:\n");
+/// `path`, a behavior from an initial state whose last step violates the `[][A]_v` PROPERTY
+/// `property`, as TLC prints it, and its states as a safety trace's JSON
+pub fn render_action<P: Spec>(property: &str, path: &Path<P::St>) -> Result<Rendered> {
+    render_step_failure::<P>(&format!("Error: Action property {property} is violated."), path)
+}
+
+/// `path` as TLC prints the behavior up to a step that failed an action property, the
+/// trace's message `head` first; a step to a successor CONSTRAINT prunes ends in that state
+pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Rendered> {
+    crate::progress::pause();
+    let mut text = format!("{head}\nError: The behavior up to this point is:\n");
     let mut steps = Vec::new();
-    for (i, s) in states.iter().enumerate() {
-        let slot = match i {
-            0 => None,
-            _ => Some(slot_between::<P>(&states[i - 1], s).ok_or_else(|| eyre!("no slot builds trace state {} from state {i}", i + 1))?),
-        };
-        let action = slot.map_or("Initial predicate", slot_name::<P>);
+    for (i, (s, slot)) in shown_of::<P>(path)?.iter().enumerate() {
+        let action = action::<P>(*slot);
         text.push_str(&format!("State {}: <{action}>\n", i + 1));
-        let shown = Shown::Kept(s);
-        text.push_str(&shown.text::<P>()?);
+        text.push_str(&s.text::<P>()?);
         text.push_str("\n\n");
-        steps.push(step_json::<P>(&shown, i + 1, action, slot)?);
+        steps.push(step_json::<P>(s, i + 1, action, *slot)?);
     }
 
     Ok(Rendered { text, json: Value::Array(steps) })
@@ -1150,6 +1327,7 @@ pub fn render_action<P: Spec>(property: &str, states: &[P::St]) -> Result<Render
 /// The initial state `state` that falsifies the state-predicate conjunct of PROPERTY
 /// `property`, as TLC prints it inside its message, and its one-state trace
 pub fn render_initial_property<P: Spec>(property: &str, state: &P::St) -> Result<Rendered> {
+    crate::progress::pause();
     let shown = Shown::Kept(state);
     let text = format!(
         "Error: Property {property} is violated by the initial state:\n{}\n\n",
@@ -1168,7 +1346,7 @@ pub(crate) mod tests {
     use std::collections::BTreeMap;
 
     use super::*;
-    use crate::generated::{pruned_kept_trace, pruned_unshown, trace_deadinv, trace_deadlock, trace_diehard, trace_hanoi, trace_invdepths, trace_mcdieharder, trace_missionaries, trace_overflow, trace_pruned, trace_pruned_init, trace_rich, trace_samelevel, trace_twoinv, trace_values};
+    use crate::generated::{pruned_kept_trace, pruned_unshown, trace_deadinv, trace_deadlock, trace_diehard, trace_hanoi, trace_invdepths, trace_mcdieharder, trace_missionaries, trace_overflow, trace_pruned, trace_pruned_init, trace_rich, trace_samelevel, trace_twoinv, trace_values, trace_wideseq};
 
     /// One state of a TLC counterexample: the action into it and each variable's value
     #[derive(Debug)]
@@ -1471,7 +1649,7 @@ pub(crate) mod tests {
             Want::Invariant(n) => Some(InvFailure::Violated(P::meta().invariant_names.iter().find(|x| **x == n).unwrap())),
             Want::Deadlock | Want::Overflow => None,
         };
-        let r = render::<P>(&path, inv).unwrap();
+        let r = render::<P>(&path, inv, PrunedChecks::Checked).unwrap();
         assert_eq!(r.json["trace"].as_array().unwrap().len(), path.states.len());
         assert!(r.text.contains(&format!("State {}: <", path.states.len())));
         path
@@ -1481,7 +1659,7 @@ pub(crate) mod tests {
     fn diehard() {
         let p = check::<trace_diehard::Params>(Want::Invariant("NotSolved"), "examples/diehard_diehard-w1.log", true);
         assert_eq!(p.states.len(), 7);
-        let r = render::<trace_diehard::Params>(&p, Some(InvFailure::Violated("NotSolved"))).unwrap();
+        let r = render::<trace_diehard::Params>(&p, Some(InvFailure::Violated("NotSolved")), PrunedChecks::Checked).unwrap();
         assert!(r.text.starts_with(
             "Error: Invariant NotSolved is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n/\\ big = 0\n/\\ small = 0\n\nState 2: <FillBigJug>\n/\\ big = 5\n"
         ));
@@ -1513,7 +1691,7 @@ pub(crate) mod tests {
     #[test]
     fn deadlock() {
         let p = check::<trace_deadlock::Params>(Want::Deadlock, "regress/trace_deadlock-w1.log", true);
-        let r = render::<trace_deadlock::Params>(&p, None).unwrap();
+        let r = render::<trace_deadlock::Params>(&p, None, PrunedChecks::Checked).unwrap();
         assert!(r.text.starts_with("Error: Deadlock reached.\nError: The behavior up to this point is:\n"));
         assert_eq!(r.json["violation"], json!({"kind": "deadlock", "name": null}));
         assert_eq!(r.json["trace"][2]["action"], json!("Acquire"));
@@ -1538,6 +1716,21 @@ pub(crate) mod tests {
         let mut text = String::new();
         P::fmt_var(last, P::meta().var_names.iter().position(|x| *x == "trail").unwrap(), &mut text).unwrap();
         assert_eq!(text, "<<[n |-> 0, who |-> p1], [n |-> 0, who |-> p2]>>");
+    }
+
+    #[test]
+    fn sequences_past_two_words_print_as_tlc() {
+        type P = trace_wideseq::Params;
+        const { assert!(trace_wideseq::W >= 4) };
+        let p = check::<P>(Want::Invariant("Bad"), "regress/trace_wideseq-w1.log", true);
+        let last = p.states.last().unwrap();
+        let s = P::meta().var_names.iter().position(|x| *x == "s").unwrap();
+        let want: Vec<i64> = (4..=19).map(|i| 50 * i).collect();
+        assert_eq!(P::decode_var(last, s).unwrap().to_json(), json!(want));
+        let mut text = String::new();
+        P::fmt_var(last, s, &mut text).unwrap();
+        let items: Vec<String> = want.iter().map(i64::to_string).collect();
+        assert_eq!(text, format!("<<{}>>", items.join(", ")));
     }
 
     #[test]
@@ -1602,6 +1795,7 @@ pub(crate) mod tests {
         text_matches_model::<trace_values::Params>();
         text_matches_model::<trace_rich::Params>();
         text_matches_model::<trace_hanoi::Params>();
+        text_matches_model::<trace_wideseq::Params>();
     }
 
     #[test]
@@ -1633,7 +1827,7 @@ pub(crate) mod tests {
         assert_eq!(P::meta().slot_names[*slot as usize], "Up(2)");
         assert!(path.states.iter().all(|s| P::invariants_hold(s) == 0));
 
-        let r = render::<P>(&path, Some(InvFailure::Violated("Inv"))).unwrap();
+        let r = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap();
         let steps = r.json["trace"].as_array().unwrap();
         let tlc = tlc_trace("regress/trace_pruned-w1.log");
         assert_eq!(steps.len(), 3);
@@ -1670,7 +1864,7 @@ pub(crate) mod tests {
             reconstruct::<P>(Target::Invariant(1), PrunedChecks::Checked, 1, 1 << 20).unwrap();
         assert!(path.states.is_empty());
         assert_eq!(path.pruned, Some(PrunedEnd::Init(0)));
-        let r = render::<P>(&path, Some(InvFailure::Violated("Low"))).unwrap();
+        let r = render::<P>(&path, Some(InvFailure::Violated("Low")), PrunedChecks::Checked).unwrap();
         let log = std::fs::read_to_string(format!(
             "{}/../results/tlc/regress/trace_pruned_init-w1.log",
             env!("CARGO_MANIFEST_DIR")
@@ -1703,7 +1897,7 @@ pub(crate) mod tests {
             );
         };
         assert_eq!(P::meta().slot_names[slot as usize], "Jump");
-        let r = render::<P>(&checked, Some(InvFailure::Violated("Inv"))).unwrap();
+        let r = render::<P>(&checked, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap();
         assert!(r.text.ends_with("State 2: <Jump>\nx = 3\n\n"), "{}", r.text);
 
         let unchecked =
@@ -1729,7 +1923,7 @@ pub(crate) mod tests {
             "{:?}",
             path.pruned
         );
-        let e = render::<P>(&path, Some(InvFailure::Violated("Inv"))).unwrap_err();
+        let e = render::<P>(&path, Some(InvFailure::Violated("Inv")), PrunedChecks::Checked).unwrap_err();
         assert!(
             format!("{e:#}").contains("the pruned successor's vals cannot be printed"),
             "{e:#}"
@@ -1766,10 +1960,10 @@ pub(crate) mod tests {
         type P = trace_overflow::Params;
         let p = check::<P>(Want::Overflow, "regress/trace_overflow-w1.log", true);
         assert_eq!(p.states.len(), 3);
-        let r = render::<P>(&p, None).unwrap();
-        assert!(r.text.starts_with("Error: Encoding overflow computing a successor of state 3 with action Div.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", r.text);
+        let r = render::<P>(&p, None, PrunedChecks::Checked).unwrap();
+        assert!(r.text.starts_with("Error: Evaluating action Div failed computing a successor of state 3.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n"), "{}", r.text);
         assert!(r.text.ends_with("State 3: <Inc>\nx = 2\n\n"), "{}", r.text);
-        assert_eq!(r.json["violation"], json!({"kind": "encoding overflow", "name": "Div"}));
+        assert_eq!(r.json["violation"], json!({"kind": "evaluation error", "name": "Div", "site": 0}));
         assert_eq!(r.json["trace"][2]["vars"], json!({"x": 2}));
     }
 

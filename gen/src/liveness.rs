@@ -15,7 +15,7 @@
 //! atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
 
 use crate::cv::{CV, R};
-use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup};
+use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use warpspec_syntax::lower::Ast;
 
@@ -135,6 +135,41 @@ impl Tf {
             }
             Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.atoms(st, sp)),
             Tf::Always(x) | Tf::Eventually(x) => x.atoms(st, sp),
+        }
+    }
+
+    /// Whether TLC checks this formula without a tableau: each term of its disjunctive normal
+    /// form is a conjunction of `[]<>A` and `<>[]A` for non-temporal A, which TLC turns into
+    /// conditions on the cycles of the state graph itself
+    fn tableau_free(&self) -> bool {
+        let flat = |x: &Tf| !matches!(x, Tf::Always(_) | Tf::Eventually(_)) && x.non_temporal();
+        match self {
+            Tf::Bool(_) => true,
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::tableau_free),
+            Tf::Always(x) => matches!(&**x, Tf::Eventually(y) if flat(y)),
+            Tf::Eventually(x) => matches!(&**x, Tf::Always(y) if flat(y)),
+            Tf::State(..) | Tf::Step(..) => false,
+        }
+    }
+
+    fn non_temporal(&self) -> bool {
+        match self {
+            Tf::Bool(_) | Tf::State(..) | Tf::Step(..) => true,
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::non_temporal),
+            Tf::Always(_) | Tf::Eventually(_) => false,
+        }
+    }
+
+    /// The state atoms TLC's tableau reads: those outside the `<>[]x` and `[]<>x` disjuncts'
+    /// conjuncts, with x free of temporal operators, which TLC checks without a tableau on the
+    /// states it explores (`Liveness.classifyExpr`). TLC tests a tableau node against each
+    /// successor as Next generates it, which under VIEW need not be the state its view stands for
+    fn tableau_atoms(&self, out: &mut BTreeSet<usize>) {
+        match self {
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.tableau_atoms(out)),
+            Tf::Eventually(x) if matches!(&**x, Tf::Always(y) if y.non_temporal()) => {}
+            Tf::Always(x) if matches!(&**x, Tf::Eventually(y) if y.non_temporal()) => {}
+            x => x.atoms(out, &mut BTreeSet::new()),
         }
     }
 
@@ -388,15 +423,19 @@ pub struct Live<'a> {
     pub assume: Vec<Tf>,
 }
 
+/// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
+/// error its failure raises
+pub type StepAtom = (Vec<crate::stage::Stmt>, String, Vec<(String, Kind)>);
+
 /// The lowered liveness section of a model
 #[derive(Default)]
 pub struct LiveCode {
     /// statements shared by the state atoms, over `s`
-    pub state_stmts: Vec<String>,
+    pub state_stmts: Vec<crate::stage::Stmt>,
     /// each state atom's value and the checks that must hold for it to be defined
     pub state: Vec<(String, Vec<String>)>,
-    /// each step atom's statements over `s` and `t`, value and checks
-    pub step: Vec<(Vec<String>, String, Vec<String>)>,
+    /// each step atom
+    pub step: Vec<StepAtom>,
     /// labels of the state atoms, then the step atoms
     pub names: Vec<String>,
     pub fair: Vec<Fair>,
@@ -404,12 +443,39 @@ pub struct LiveCode {
     pub actions: Vec<(String, usize)>,
     /// each check's property name and tableau
     pub checks: Vec<(String, Tableau)>,
+    /// the state atoms TLC's tableaux read (`Tf::tableau_atoms`), in order
+    pub tableau_atoms: Vec<usize>,
     /// for each state atom, whether only initial-state conjuncts read it, so it is evaluated
     /// on the initial states alone, as TLC evaluates them
     pub init_only: Vec<bool>,
     /// for each step atom, whether it is a PROPERTY's `[][A]_v` conjunct, which TLC evaluates
     /// on generated transitions only, never on the stuttering steps behaviors add
     pub real_only: Vec<bool>,
+    /// The temporal checks of a cfg with a SYMMETRY, which the host checks over every state or,
+    /// asked to, over the orbits as TLC does; None without a SYMMETRY or a temporal check
+    pub under_symmetry: Option<UnderSymmetry>,
+}
+
+/// What a check over the orbits, as TLC makes it, would get right of a model whose cfg has a
+/// SYMMETRY and temporal PROPERTIES
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnderSymmetry {
+    /// The PROPERTIES with a check that needs a tableau, in the cfg's order. TLC checks one
+    /// over the concrete states of each orbit in its search order, so a check over the orbits
+    /// would not reproduce its verdict, and the host checks such a model over every state
+    pub tableau: Vec<String>,
+}
+
+impl UnderSymmetry {
+    /// The line the generator prints for it on stderr, which `warpspec check` reads:
+    /// `symmetry-liveness: tableau-free`, or `symmetry-liveness: tableau P Q` naming the
+    /// PROPERTIES that need a tableau
+    pub fn line(&self) -> String {
+        match self.tableau.is_empty() {
+            true => "symmetry-liveness: tableau-free".to_string(),
+            false => format!("symmetry-liveness: tableau {}", self.tableau.join(" ")),
+        }
+    }
 }
 
 impl LiveCode {
@@ -438,6 +504,10 @@ enum Form {
     Implied,
 }
 
+/// The most branches a liveness step's action is walked into before it is staged as one
+/// Boolean (`action`)
+const STEP_BRANCHES: usize = 4096;
+
 /// Stages the PROPERTY's `[][A]_v` conjunct `at` on the step to the successor whose values
 /// `base` assigns, as TLC checks it on each transition it generates, a pruned one included;
 /// its statements go to `out` (`seen` holds those already there), and it returns the value and
@@ -447,8 +517,8 @@ pub fn implied_step<'a>(
     at: &Atom<'a>,
     base: Cx,
     out: &mut Cx,
-    seen: &mut std::collections::HashSet<String>,
-) -> R<(String, Vec<String>)> {
+    seen: &mut std::collections::HashSet<crate::stage::Stmt>,
+) -> R<(String, Vec<(String, Kind)>)> {
     match at.kind {
         AtomKind::Implied(v) => action(g, at, v, base, Form::Implied, out, seen),
         _ => Err(format!("{}: not a [][A]_v conjunct", at.label)),
@@ -457,8 +527,9 @@ pub fn implied_step<'a>(
 
 /// Stages the atom's action A as `form` over the branches A takes from `base`; its statements
 /// go to `out` (`seen` holds those already there), and it returns the value and the checks
-/// that must hold for it to be defined. A branch's checks apply only where no earlier branch
-/// witnessed A, as TLC's search stops at the first witness
+/// that must hold for it to be defined, each with the kind of error its failure raises. A
+/// branch's checks apply only where no earlier branch witnessed A, as TLC's search stops at
+/// the first witness
 fn action<'a>(
     g: &Gen<'a>,
     at: &Atom<'a>,
@@ -466,10 +537,12 @@ fn action<'a>(
     base: Cx,
     form: Form,
     out: &mut Cx,
-    seen: &mut std::collections::HashSet<String>,
-) -> R<(String, Vec<String>)> {
+    seen: &mut std::collections::HashSet<crate::stage::Stmt>,
+) -> R<(String, Vec<(String, Kind)>)> {
     let unch = leak(Ast::Unchanged(Box::new(v.clone())));
-    let mut merge = |out: &mut Cx, stmts: &[String]| {
+    let merge = |out: &mut Cx,
+                 seen: &mut std::collections::HashSet<crate::stage::Stmt>,
+                 stmts: &[crate::stage::Stmt]| {
         for st in stmts {
             if seen.insert(st.clone()) {
                 out.stmts.push(st.clone());
@@ -485,12 +558,12 @@ fn action<'a>(
     if matches!(form, Form::Angle | Form::Box) {
         let mut b = base.clone();
         let same = g.ev(&mut b, &at.env, unch)?;
-        merge(out, &b.stmts);
+        merge(out, seen, &b.stmts);
         oks.extend(
             b.checks
                 .iter()
                 .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
-                .map(|(ok, _)| format!("({ok})")),
+                .map(|(ok, k)| (format!("({ok})"), *k)),
         );
         moved = g.not(out, same.clone())?;
         if form == Form::Box {
@@ -498,7 +571,55 @@ fn action<'a>(
         }
     }
     let base_after = base.clone();
-    for mut b in g.enumerate(at.ast, &at.env, base)? {
+    // on a step every primed variable holds the successor's value, so A is a Boolean, which
+    // TLC evaluates as one (Tool.isValid), stopping at the first disjunct or instance that
+    // decides it; walking it as an action forks at every \/, \E and =>, exponentially in a
+    // conjunction of them, so past `STEP_BRANCHES` branches A is staged as a Boolean instead.
+    // Below that the branches are kept, which stage less code than the Boolean's disjunctions
+    let brs = if step {
+        let cap = g.branch_cap.replace(STEP_BRANCHES);
+        let brs = g.enumerate(at.ast, &at.env, base.clone());
+        g.branch_cap.set(cap);
+        if g.over_cap.replace(false) {
+            None
+        } else {
+            Some(brs?)
+        }
+    } else {
+        Some(g.enumerate(at.ast, &at.env, base.clone())?)
+    };
+    let Some(brs) = brs else {
+        let mut b = base;
+        let v = g.ev(&mut b, &at.env, at.ast)?;
+        {
+            merge(out, seen, &b.stmts);
+            // A is evaluated only where the step changes v, except under [][A]_v
+            let open = if form == Form::Implied {
+                "true".to_string()
+            } else {
+                code(moved.clone())?
+            };
+            oks.extend(
+                b.checks
+                    .iter()
+                    .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
+                    .map(|(ok, k)| (format!("(!({open}) || ({ok}))"), *k)),
+            );
+            let gd = if form == Form::Angle {
+                g.and(out, v, moved.clone())?
+            } else {
+                v
+            };
+            acc = g.or(out, acc, gd)?;
+            return implied_tail(g, at, form, base_after, unch, acc, oks, out, seen, merge);
+        }
+    };
+    // a branch over a runtime domain witnesses the action where a value's guards hold and
+    // the step changes v; one that only raises errors witnesses nothing. Each other branch
+    // keeps whether it only raises errors and whether its step changes v
+    let mut flat = Vec::new();
+    let mut prepared = Vec::new();
+    for mut b in brs {
         if b.ghost || b.over.is_some() {
             return Err("\\cdot in a liveness action".into());
         }
@@ -510,7 +631,7 @@ fn action<'a>(
                 Ok(same) => changed = Some(g.not(&mut b, same)?),
                 // a branch that raises an error wherever its guards hold, such as a CASE with
                 // no arm true, never builds a step, so its subscript is never compared
-                Err(_) if b.checks[..n].iter().any(|(_, k)| *k == Kind::Error) => {
+                Err(_) if b.checks[..n].iter().any(|(_, k)| k.raises()) => {
                     b.checks.truncate(n);
                     b.err_at.truncate(ne);
                     error_only = true;
@@ -518,21 +639,48 @@ fn action<'a>(
                 Err(m) => return Err(m),
             }
         }
-        merge(out, &b.stmts);
-        let mut gd = V::C(CV::Bool(true));
-        for c in b.pre.iter().chain(&b.post) {
-            gd = g.and(out, gd, V::B(c.clone()))?;
+        if b.family.is_empty() {
+            flat.push((error_only, changed));
+        } else if error_only {
+            b.dead = true;
+        } else {
+            if let Some(c) = &changed {
+                b.post.push(stage_bool(c)?);
+            }
+            if form == Form::Angle {
+                b.post.push(stage_bool(&moved)?);
+            }
         }
+        prepared.push(b);
+    }
+    let mut flat = flat.into_iter();
+    for group in witness_groups(prepared) {
         // a check that fails where the guards before it hold is an error TLC raises too, unless
         // an earlier branch already witnessed the action, which ends TLC's search
         let not_acc = g.not(out, acc.clone())?;
         let open = g.and(out, moved.clone(), not_acc)?;
+        // the branches over a runtime domain walk it in a loop of their own, which holds
+        // their statements
+        if group.iter().any(|b| !b.family.is_empty()) {
+            let (found, checks) = g.witness_loop(out, &group, seen, &open)?;
+            oks.extend(checks.into_iter().map(|(c, k)| (format!("({c})"), k)));
+            acc = g.or(out, acc, found)?;
+            continue;
+        }
+        let (Some(b), Some((error_only, changed))) = (group.into_iter().next(), flat.next()) else {
+            return Err("a liveness branch lost in grouping".into());
+        };
+        merge(out, seen, &b.stmts);
+        let mut gd = V::C(CV::Bool(true));
+        for c in b.pre.iter().chain(&b.post) {
+            gd = g.and(out, gd, V::B(c.clone()))?;
+        }
         // each check is `!(guard) || (ok)`, so it is wrapped whole before the checks are
         // joined with `&&`, or a later check's guard would bind to an earlier one's `ok`
         oks.extend(
             g.witness_checks(out, &b, &gd, &open)?
                 .into_iter()
-                .map(|(c, _)| format!("({c})")),
+                .map(|(c, k)| (format!("({c})"), k)),
         );
         if error_only {
             continue;
@@ -545,21 +693,43 @@ fn action<'a>(
         }
         acc = g.or(out, acc, gd)?;
     }
+    implied_tail(g, at, form, base_after, unch, acc, oks, out, seen, merge)
+}
+
+/// The value and checks of the atom whose A evaluates to `acc` with checks `oks`: under
+/// `[][A]_v`, `UNCHANGED v` joins A, evaluated only where A is false
+#[allow(clippy::too_many_arguments)]
+fn implied_tail<'a>(
+    g: &Gen<'a>,
+    at: &Atom<'a>,
+    form: Form,
+    base: Cx,
+    unch: &'a Ast,
+    mut acc: V,
+    mut oks: Vec<(String, Kind)>,
+    out: &mut Cx,
+    seen: &mut std::collections::HashSet<crate::stage::Stmt>,
+    merge: impl Fn(&mut Cx, &mut std::collections::HashSet<crate::stage::Stmt>, &[crate::stage::Stmt]),
+) -> R<(String, Vec<(String, Kind)>)> {
     if form == Form::Implied {
-        // UNCHANGED v, evaluated only where A is false
-        let mut b = base_after;
+        let mut b = base;
         let same = g.ev(&mut b, &at.env, unch)?;
-        merge(out, &b.stmts);
+        merge(out, seen, &b.stmts);
         let open = code(g.not(out, acc.clone())?)?;
         oks.extend(
             b.checks
                 .iter()
                 .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
-                .map(|(ok, _)| format!("(!({open}) || ({ok}))")),
+                .map(|(ok, k)| (format!("(!({open}) || ({ok}))"), *k)),
         );
         acc = g.or(out, acc, same)?;
     }
     Ok((code(acc)?, oks))
+}
+
+/// The code of a staged boolean, a constant or a runtime one
+fn stage_bool(v: &V) -> R<String> {
+    code(v.clone())
 }
 
 fn code(v: V) -> R<String> {
@@ -941,6 +1111,19 @@ impl<'a> Live<'a> {
                 }
                 Ok(())
             }
+            // `c => F` with `c` constant once the quantifiers are bound: F where c holds
+            Ast::Bin("=>", p, q) if Self::level(g, p, env) == Level::State => {
+                let mut cx = Cx::default();
+                match g.ev(&mut cx, env, p) {
+                    Ok(V::C(CV::Bool(c))) if cx.checks.is_empty() && cx.stmts.is_empty() => {
+                        if c {
+                            self.fairness(g, q, env, out)?;
+                        }
+                        Ok(())
+                    }
+                    _ => self.assumption(g, a, env),
+                }
+            }
             Ast::Temporal(kind @ ("WF" | "SF"), xs) if xs.len() == 2 => {
                 let label = format!("fairness {} ({kind})", out.len());
                 let (enabled, step) = self.fair_atoms(&xs[0], &xs[1], env, &label);
@@ -953,16 +1136,19 @@ impl<'a> Live<'a> {
             }
             _ => match Self::unfold(g, a, env)? {
                 Some((b, e)) => self.fairness(g, b, &e, out),
-                None => {
-                    // any other temporal conjunct is an assumption each check carries
-                    let f = self.tr(g, "SPECIFICATION", a, env).map_err(|m| {
-                        format!("unsupported fairness conjunct in SPECIFICATION: {m}")
-                    })?;
-                    self.assume.push(f);
-                    Ok(())
-                }
+                None => self.assumption(g, a, env),
             },
         }
+    }
+
+    /// Adds the SPECIFICATION conjunct `a`, which is no WF or SF, as an assumption each check
+    /// carries
+    fn assumption(&mut self, g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<()> {
+        let f = self
+            .tr(g, "SPECIFICATION", a, env)
+            .map_err(|m| format!("unsupported fairness conjunct in SPECIFICATION: {m}"))?;
+        self.assume.push(f);
+        Ok(())
     }
 
     /// The liveness section, staged over the layout `g` now has
@@ -970,15 +1156,6 @@ impl<'a> Live<'a> {
         let mut notes = Vec::new();
         let mut fair = Vec::new();
         if !self.temporal.is_empty() {
-            if symmetry {
-                // a cycle through the orbits need not be a cycle of any behavior, and fairness
-                // can hold on an orbit's cycle that no behavior's meets, so the host checks
-                // these over every state (`host/src/liveness.rs`)
-                notes.push(
-                    "SYMMETRY with temporal PROPERTIES: the liveness check ignores SYMMETRY and searches every state, so its verdict and counterexample are those of the spec without SYMMETRY. TLC checks the symmetry-reduced graph instead, which can miss a violation or report a behavior the spec does not have. The state counts are those of the reduced search, as TLC's are"
-                        .into(),
-                );
-            }
             for a in std::mem::take(&mut self.fair_src) {
                 self.fairness(g, a, &None, &mut fair)?;
             }
@@ -986,13 +1163,32 @@ impl<'a> Live<'a> {
 
         // state predicates share one staging, as the invariants do
         let mut cx = Cx::on("s");
-        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut seen: std::collections::HashSet<crate::stage::Stmt> = Default::default();
+        // each ENABLED atom searches its action from a staging of its own, which starts from
+        // the state's variables read once here rather than reading them again per atom
+        if self
+            .state
+            .iter()
+            .any(|a| matches!(a.kind, AtomKind::Enabled(_)))
+        {
+            let lay = g
+                .layout
+                .as_ref()
+                .ok_or("liveness lowered before the layout")?;
+            for (n, _) in &lay.vars {
+                g.read_var(&mut cx, n)?;
+            }
+        }
         let mut state = Vec::new();
         for at in &self.state {
             let first = cx.checks.len();
             cx.check_floor = first;
             let lowered = match at.kind {
                 AtomKind::Pred => g.ev(&mut cx, &at.env, at.ast).and_then(|v| {
+                    // a value that is no Boolean is TLC's error evaluating the predicate
+                    if !crate::stage::may_be_bool(&v) {
+                        return Ok(("true".to_string(), vec!["(false)".to_string()]));
+                    }
                     let oks = cx.checks[first..]
                         .iter()
                         .filter(|(_, k)| *k != Kind::Constrained)
@@ -1002,16 +1198,19 @@ impl<'a> Live<'a> {
                 }),
                 AtomKind::Enabled(v) => {
                     let mut base = Cx::on("s");
-                    base.no_family = true;
+                    base.cache = cx.cache.clone();
+                    base.cursor = Some(g.loop_cursor());
                     base.witness = true;
                     base.live = true;
                     // an instance substitutes into the action before the ENABLED its code
                     // states sees it, primes excepted, as for `ENABLED` itself
                     base.fresh = g.inst_scope.get(&(at.ast as *const Ast as usize)).cloned();
+                    base.enabled_at = crate::stage::frames_made();
                     for st in &cx.stmts {
                         seen.insert(st.clone());
                     }
                     action(g, at, v, base, Form::Enabled, &mut cx, &mut seen)
+                        .map(|(h, oks)| (h, oks.into_iter().map(|(c, _)| c).collect()))
                 }
                 _ => unreachable!("a step atom among the state atoms"),
             };
@@ -1026,7 +1225,7 @@ impl<'a> Live<'a> {
         let mut step = Vec::new();
         for at in &self.step {
             let mut base = Cx::on("s");
-            base.no_family = true;
+            base.cursor = Some(g.loop_cursor());
             base.live = true;
             for (n, l) in &lay.vars {
                 let v = g.read_lay(&mut base, "t", l)?;
@@ -1058,7 +1257,7 @@ impl<'a> Live<'a> {
         let st_fold = fold(&state);
         let sp_vals: Vec<(String, Vec<String>)> = step
             .iter()
-            .map(|(_, h, o)| (h.clone(), o.clone()))
+            .map(|(_, h, o)| (h.clone(), o.iter().map(|(c, _)| c.clone()).collect()))
             .collect();
         let sp_fold = fold(&sp_vals);
         // identity numbering for now; the used atoms are compacted below
@@ -1108,9 +1307,24 @@ impl<'a> Live<'a> {
             .map(|k| sp_map.get(&k).copied().ok_or(false))
             .collect();
 
+        // a cycle through the orbits need not be a cycle of any behavior, and fairness can hold
+        // on an orbit's cycle that no behavior's meets, so the host checks these over every
+        // state unless asked to check them over the orbits, as TLC does
+        // (`host/src/liveness.rs`); the CLI says which and why
+        let under_symmetry = (symmetry && !checks_tf.is_empty()).then(|| {
+            let mut tableau: Vec<String> = Vec::new();
+            for (name, f) in &checks_tf {
+                if !f.tableau_free() && !tableau.contains(name) {
+                    tableau.push(name.clone());
+                }
+            }
+            UnderSymmetry { tableau }
+        });
         let mut checks = Vec::new();
+        let mut tableau_atoms = BTreeSet::new();
         for (name, f) in &checks_tf {
             let f = f.fold(&st_re, &sp_re);
+            f.tableau_atoms(&mut tableau_atoms);
             checks.push((name.clone(), tableau(&f)?));
         }
         let mut names: Vec<String> = used_st
@@ -1173,11 +1387,13 @@ impl<'a> Live<'a> {
                 .map(|(n, k)| (n.clone(), sp_map[k]))
                 .collect(),
             checks,
+            tableau_atoms: tableau_atoms.into_iter().collect(),
             init_only: used_st.iter().map(|k| !graph_st.contains(k)).collect(),
             real_only: used_sp
                 .iter()
                 .map(|&k| matches!(self.step[k].kind, AtomKind::Implied(_)))
                 .collect(),
+            under_symmetry,
         };
         Ok((lc, notes))
     }

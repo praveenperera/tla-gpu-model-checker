@@ -9,16 +9,41 @@
 //! (see `Edge::Invariant`); a sequence longer than an invariant's length bound cannot be
 //! encoded and is reported as overflow. Every scalar becomes a leaf of a fixed bit
 //! width, and leaves are packed into u64 words first-fit-decreasing, never straddling a
-//! word. A sequence wider than a word, up to `WIDE_BITS`, is held in generated code as a
-//! u128 and stored as two leaves: its low 64 bits fill a word, and the rest is placed
-//! like any leaf
+//! word. A sequence wider than a word, up to `MAX_SEQ_WORDS` words, is held in generated
+//! code as a u128 (two words) or a `[u64; n]` and stored as one leaf per word: every word
+//! but the last fills a word of the state, and the rest is placed like any leaf
 
-use crate::cv::{CV, R, Sym, Univ};
+use crate::cv::{CV, IntRoom, R, Sym, Univ};
+use std::cell::Cell;
 use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 
+/// How a generation types a leaf whose values are many records and untyped model values,
+/// such as `NULL`: as a variant record, which takes fewer of the operations an enum does but
+/// does not unroll them per value, or as that enum
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Nullable {
+    /// A variant record where one fits, none typed yet
+    Variant,
+    /// A variant record, at least one leaf typed so
+    Used,
+    /// An enum, as a generation with variant records failed
+    Enum,
+}
+
+thread_local! {
+    /// How this generation types leaves of many records and untyped model values
+    pub static NULLABLE_RECORDS: Cell<Nullable> = const { Cell::new(Nullable::Variant) };
+}
+
 /// The most tuples of different lengths typed as an enum rather than packed sequences
 const MAX_SEQ_ENUM: usize = 64;
+
+/// Whether a shape of a `Ty::Var` is a model value the record may be instead, rather than a
+/// set of field names
+pub fn is_atom_shape(shape: &CV) -> bool {
+    !matches!(shape, CV::Set(_))
+}
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Ty {
@@ -53,7 +78,9 @@ pub enum Ty {
     },
     /// a record whose fields differ between values, such as one of several message kinds:
     /// packed as the index of its field set in `shapes` (each a set of field names), then
-    /// every field any shape has, sorted, a field the value lacks packed as zero bits
+    /// every field any shape has, sorted, a field the value lacks packed as zero bits. A
+    /// shape that is no set is an untyped model value the leaf may hold instead of a record,
+    /// such as `NULL`, which has no fields (see [`is_atom_shape`])
     Var {
         shapes: Rc<Univ>,
         fields: Vec<(String, Ty)>,
@@ -185,8 +212,11 @@ pub const MAX_SET_BITS: usize = 4096;
 /// could exhaust memory, so its type comes from its description
 const MAX_LISTED_BASE: u128 = 1 << 20;
 
-/// The widest packed sequence, held in a u128; its elements still fit a word each
-pub const WIDE_BITS: u32 = 128;
+/// The most words a packed sequence spans; its elements still fit a word each
+pub const MAX_SEQ_WORDS: u32 = 16;
+
+/// The widest packed sequence, in bits
+pub const MAX_SEQ_BITS: u32 = 64 * MAX_SEQ_WORDS;
 
 /// The fewest elements an unbounded sequence is encoded with when two words can hold them;
 /// below that a sequence holds what one word fits
@@ -200,8 +230,8 @@ pub const SEQ_TAG: &str = "[seq]";
 /// Where a value is stored, which bounds how wide a sequence there may grow
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Room {
-    /// its own leaves, so a sequence may take two words
-    TwoWords,
+    /// its own leaves, so a sequence may take several words
+    Leaves,
     /// inside one leaf, a sequence's element or a variant record's field
     OneWord,
 }
@@ -230,6 +260,18 @@ pub fn clog2(n: u128) -> u32 {
 }
 
 impl Ty {
+    /// Whether a value of this type may hold a sequence, at its top or inside one of its
+    /// parts; a universe's constants may be tuples, so an enum or bitset set may
+    pub fn holds_seq(&self) -> bool {
+        match self {
+            Ty::Int { .. } | Ty::Bool => false,
+            Ty::Seq { .. } | Ty::Dyn | Ty::Enum(_) | Ty::Set(_) => true,
+            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => fs.iter().any(|(_, t)| t.holds_seq()),
+            Ty::Fun(ps) => ps.iter().any(|(_, t)| t.holds_seq()),
+            Ty::Sparse { elem, .. } => elem.holds_seq(),
+            Ty::Map { val, .. } => val.holds_seq(),
+        }
+    }
     pub fn int_range(lo: i64, hi: i64) -> Ty {
         Ty::Int {
             lo: Some(lo),
@@ -367,6 +409,7 @@ impl Ty {
                     let ct = Ty::of_set(b)?;
                     Ty::Fun(b.elems()?.into_iter().map(|k| (k, ct.clone())).collect())
                 }
+                Sym::Any => return Err("Any has no finite encoding".into()),
             });
         }
         // a listed SUBSET encodes as one, a bitset over its members
@@ -643,15 +686,56 @@ impl Ty {
                 .cloned()
                 .collect::<Vec<_>>()
         };
+        // `2^bits - 1` values of room past each side of the integers Init's members hold, the
+        // slack `--int-bits` gives an integer leaf: a member listed from a runtime value's
+        // range widens the universe past it, and a universe that creeps on past it from its
+        // own members, as arithmetic such as a token's `q + counter` stored into a bag's keys
+        // does each round the keys widen, is held to it, so it settles (see
+        // `stage::PAST_ROOM`)
+        let held = promote.held.clone();
+        let room = |t: &str, init: &[CV]| {
+            let span = (1i64 << slack.unwrap_or(crate::DEFAULT_INT_BITS)) - 1;
+            let (lo, hi) = init
+                .iter()
+                .filter_map(CV::int_extent)
+                .fold((0, 0), |(l, h), (m, k)| (l.min(m), h.max(k)));
+            IntRoom {
+                span: (lo - span, hi + span),
+                slack: span,
+                open: !held.contains(t),
+            }
+        };
         let atoms = |t: &str, xs: Vec<CV>| {
+            let r = room(t, &xs);
             let mut all: Vec<CV> = xs.into_iter().chain(more(t)).collect();
             all.sort();
             all.dedup();
-            Ty::Enum(Rc::new(Univ::tagged(all, t.to_string())))
+            Ty::Enum(Rc::new(Univ::roomed(all, t.to_string(), r)))
+        };
+        // a tuple of another length or a record with other fields that Next stores types the
+        // path as Init's values would if Init gave it too: a sequence or an enum of records
+        let shaped: Vec<CV>;
+        let vals = match more(&crate::stage::shape_tag(path)) {
+            stored if stored.is_empty() => vals,
+            stored => {
+                let mut all = vals.to_vec();
+                all.extend(stored.into_iter().filter(|s| !vals.contains(s)));
+                shaped = all;
+                &shaped
+            }
         };
         let Some(first) = vals.first() else {
             return Err(format!("{path}: Init gives it no value"));
         };
+        if matches!(first, CV::Fun(_) | CV::Tup(_))
+            && !promote.stay.contains(path)
+            && more(path).iter().any(|v| v.graph().is_none())
+        {
+            // Next stores a value that is no function, such as `NULL`, where Init gives
+            // functions: an enum of every value, which widens like any other
+            promote.made.insert(path.to_string());
+            return Ok(atoms(path, vals.to_vec()));
+        }
         Ok(match first {
             CV::Int(_) if vals.iter().all(|v| matches!(v, CV::Int(_))) => {
                 let stored = more(path);
@@ -680,10 +764,12 @@ impl Ty {
             CV::Bool(_) if vals.iter().all(|v| matches!(v, CV::Bool(_))) => Ty::Bool,
             CV::Set(_) if vals.iter().all(|v| matches!(v, CV::Set(_))) => {
                 let t = format!("{path}{{}}");
-                let mut all: Vec<CV> = vals.iter().flat_map(|v| v.elems().unwrap()).chain(more(&t)).collect();
+                let init: Vec<CV> = vals.iter().flat_map(|v| v.elems().unwrap()).collect();
+                let r = room(&t, &init);
+                let mut all: Vec<CV> = init.into_iter().chain(more(&t)).collect();
                 all.sort();
                 all.dedup();
-                Ty::Set(Rc::new(Univ::tagged(all, t)))
+                Ty::Set(Rc::new(Univ::roomed(all, t, r)))
             }
             // records of one shape; a record of other fields Next stores, filed under the
             // record's path, makes it an enum of the records stored, as one Init gives does
@@ -721,7 +807,9 @@ impl Ty {
                     keys.sort();
                     keys.dedup();
                     let val = Ty::infer(&t, &stored, extra, slack, promote)?;
-                    return Ok(Ty::Map { keys: Rc::new(Univ::tagged(keys, format!("{path}[dom]"))), val: Box::new(val) });
+                    let dom = format!("{path}[dom]");
+                    let r = room(&dom, &[]);
+                    return Ok(Ty::Map { keys: Rc::new(Univ::roomed(keys, dom, r)), val: Box::new(val) });
                 }
                 let elem = if !elems.is_empty() {
                     Ty::infer(&t, &elems, extra, slack, promote)?
@@ -742,7 +830,9 @@ impl Ty {
                     // sequence's do: a map over every key Init gives, widened by the keys Next
                     // stores, its values sharing one inferred type
                     let t = format!("{path}[dom]");
-                    let mut keys: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(k, _)| k.clone())).chain(more(&t)).collect();
+                    let init: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(k, _)| k.clone())).collect();
+                    let r = room(&t, &init);
+                    let mut keys: Vec<CV> = init.into_iter().chain(more(&t)).collect();
                     keys.sort();
                     keys.dedup();
                     let col: Vec<CV> = graphs.iter().flat_map(|g| g.iter().map(|(_, v)| v.clone())).collect();
@@ -750,7 +840,7 @@ impl Ty {
                         return Err(format!("{path}: Init gives only empty functions; give it a TypeOK conjunct"));
                     }
                     let val = Ty::infer(&format!("{path}[_]"), &col, extra, slack, promote)?;
-                    return Ok(Ty::Map { keys: Rc::new(Univ::tagged(keys, t)), val: Box::new(val) });
+                    return Ok(Ty::Map { keys: Rc::new(Univ::roomed(keys, t, r)), val: Box::new(val) });
                 }
                 if dom.is_empty() {
                     return Err(format!("{path}: Init gives an empty function or sequence; give it a TypeOK conjunct"));
@@ -760,7 +850,15 @@ impl Ty {
                 Ty::Fun(dom.into_iter().map(|k| (k, t.clone())).collect())
             }
             CV::Sym(_) => return Err(format!("{path}: Init gives it a set with no finite listing")),
-            _ if vals.iter().all(|v| !matches!(v, CV::Int(_) | CV::Bool(_) | CV::Set(_) | CV::Fun(_) | CV::Tup(_) | CV::Sym(_))) => atoms(path, vals.to_vec()),
+            _ if vals.iter().all(|v| !matches!(v, CV::Int(_) | CV::Bool(_) | CV::Set(_) | CV::Fun(_) | CV::Tup(_) | CV::Sym(_))) => {
+                let mut all: Vec<CV> = vals.iter().cloned().chain(more(path)).collect();
+                all.sort();
+                all.dedup();
+                match Ty::variant(path, &all, extra, slack, promote)? {
+                    Some(t) => t,
+                    None => atoms(path, vals.to_vec()),
+                }
+            }
             _ => return Err(format!("{path}: Init gives it values of different kinds")),
         })
     }
@@ -789,6 +887,75 @@ impl Ty {
             };
             p.strip_suffix(&format!(".{n}")).map(str::to_string)
         })
+    }
+
+    /// A variant record for a leaf whose values are records and untyped model values, such as
+    /// a PlusCal variable that starts at `NULL` and later holds records, when there are more
+    /// of them than an enum's operations, which unroll per value, should list: its shapes are
+    /// the model values and the records' field sets, and each field is typed from the values
+    /// the records give it, an integer with room past them as Init's values get. None for any
+    /// other values, which stay an enum, as do these after a generation with variant records
+    /// failed ([`NULLABLE_RECORDS`])
+    fn variant(
+        path: &str,
+        all: &[CV],
+        extra: &BTreeMap<String, BTreeSet<CV>>,
+        slack: Option<u32>,
+        promote: &mut Promotion,
+    ) -> R<Option<Ty>> {
+        let untyped = |x: &CV| matches!(x, CV::Model(m) if crate::cv::model_type(m).is_none());
+        if all.len() <= MAX_SEQ_ENUM
+            || !all.iter().any(|x| matches!(x, CV::Rec(_)))
+            || !all.iter().any(untyped)
+            || !all.iter().all(|x| matches!(x, CV::Rec(_)) || untyped(x))
+            || NULLABLE_RECORDS.get() == Nullable::Enum
+        {
+            return Ok(None);
+        }
+        let mut shapes = Vec::new();
+        let mut names: BTreeSet<&String> = BTreeSet::new();
+        for x in all {
+            match x {
+                CV::Rec(fs) => {
+                    shapes.push(CV::set(
+                        fs.iter().map(|(n, _)| CV::Str(n.clone())).collect(),
+                    ));
+                    names.extend(fs.iter().map(|(n, _)| n));
+                }
+                atom => shapes.push(atom.clone()),
+            }
+        }
+        shapes.sort();
+        shapes.dedup();
+        let bits = slack.unwrap_or(crate::DEFAULT_INT_BITS);
+        let mut fields = Vec::new();
+        for n in names {
+            let col: Vec<CV> = all
+                .iter()
+                .filter_map(|x| match x {
+                    CV::Rec(fs) => fs.iter().find(|(m, _)| m == n).map(|(_, v)| v.clone()),
+                    _ => None,
+                })
+                .collect();
+            let fpath = format!("{path}.{n}");
+            // a field whose values have no one type, such as integers and Booleans, leaves
+            // the records an enum
+            let Ok(mut t) = Ty::infer(&fpath, &col, extra, slack, promote) else {
+                return Ok(None);
+            };
+            t.fit_init(
+                bits,
+                &fpath,
+                &col.iter().collect::<Vec<_>>(),
+                &mut Vec::new(),
+            );
+            fields.push((n.clone(), t));
+        }
+        NULLABLE_RECORDS.set(Nullable::Used);
+        Ok(Some(Ty::Var {
+            shapes: Rc::new(Univ::tagged(shapes, path.to_string())),
+            fields,
+        }))
     }
 
     /// Marks every integer bound of a type an invariant conjunct gives, such as TypeOK's
@@ -928,7 +1095,7 @@ impl Ty {
     /// invariant, which TLC reports. An integer bound the type leaves open, which `close`
     /// would place a fixed span from the other bound or from zero, is moved past the extreme
     /// value Init gives that leaf when that value would not fit, keeping the same span beyond it
-    pub fn fit_init(&mut self, slack: u32, path: &str, vals: &[CV], notes: &mut Vec<String>) {
+    pub fn fit_init(&mut self, slack: u32, path: &str, vals: &[&CV], notes: &mut Vec<String>) {
         if vals.is_empty() {
             return;
         }
@@ -986,13 +1153,13 @@ impl Ty {
             Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
                 for (n, t) in fs {
                     let sub: Vec<CV> = vals.iter().filter_map(|v| v.field(n).ok()).collect();
-                    t.fit_init(slack, &format!("{path}.{n}"), &sub, notes);
+                    t.fit_init(slack, &format!("{path}.{n}"), &refs(&sub), notes);
                 }
             }
             Ty::Fun(kv) => {
                 for (k, t) in kv {
                     let sub: Vec<CV> = vals.iter().filter_map(|v| v.apply(k).ok()).collect();
-                    t.fit_init(slack, &format!("{path}[{k}]"), &sub, notes);
+                    t.fit_init(slack, &format!("{path}[{k}]"), &refs(&sub), notes);
                 }
             }
             Ty::Seq { elem, cap, cap_c } => {
@@ -1006,7 +1173,7 @@ impl Ty {
                     *cap = Some(n);
                 }
                 let sub: Vec<CV> = graphs.into_iter().flatten().map(|(_, x)| x).collect();
-                elem.fit_init(slack, &format!("{path}[_]"), &sub, notes);
+                elem.fit_init(slack, &format!("{path}[_]"), &refs(&sub), notes);
             }
             Ty::Map { val, .. } => {
                 let sub: Vec<CV> = vals
@@ -1015,19 +1182,33 @@ impl Ty {
                     .flatten()
                     .map(|(_, x)| x)
                     .collect();
-                val.fit_init(slack, &format!("{path}[_]"), &sub, notes);
+                val.fit_init(slack, &format!("{path}[_]"), &refs(&sub), notes);
             }
             Ty::Bool | Ty::Enum(_) | Ty::Set(_) | Ty::Sparse { .. } | Ty::Dyn => {}
         }
     }
 
     /// Fills integer bounds the type and constraints left open: `slack` bits counted from
-    /// the known side, or centred on zero when neither side is known
-    pub fn close(&mut self, slack: u32, path: &str, notes: &mut Vec<String>) -> R<()> {
-        self.close_in(slack, path, notes, Room::TwoWords)
+    /// the known side, or centred on zero when neither side is known. A sequence without a
+    /// length bound gets the elements `seq_words` words hold, when given
+    pub fn close(
+        &mut self,
+        slack: u32,
+        seq_words: Option<u32>,
+        path: &str,
+        notes: &mut Vec<String>,
+    ) -> R<()> {
+        self.close_in(slack, seq_words, path, notes, Room::Leaves)
     }
 
-    fn close_in(&mut self, slack: u32, path: &str, notes: &mut Vec<String>, room: Room) -> R<()> {
+    fn close_in(
+        &mut self,
+        slack: u32,
+        seq_words: Option<u32>,
+        path: &str,
+        notes: &mut Vec<String>,
+        room: Room,
+    ) -> R<()> {
         match self {
             Ty::Int { lo, hi, .. } => {
                 let span = (1i64 << slack) - 1;
@@ -1055,26 +1236,86 @@ impl Ty {
                 }
                 Ok(())
             }
-            Ty::Rec(fs) => fs
-                .iter_mut()
-                .try_for_each(|(n, t)| t.close_in(slack, &format!("{path}.{n}"), notes, room)),
-            Ty::Var { fields, .. } => fields.iter_mut().try_for_each(|(n, t)| {
-                t.close_in(slack, &format!("{path}.{n}"), notes, Room::OneWord)
+            Ty::Rec(fs) => fs.iter_mut().try_for_each(|(n, t)| {
+                t.close_in(slack, seq_words, &format!("{path}.{n}"), notes, room)
             }),
-            Ty::Fun(kv) => kv
-                .iter_mut()
-                .try_for_each(|(k, t)| t.close_in(slack, &format!("{path}[{k}]"), notes, room)),
+            // every field shares the one word the shape index takes its bits from, so a
+            // sequence with no length bound gets the room the other fields leave, split
+            // evenly between such sequences
+            Ty::Var { shapes, fields } => {
+                let mut open = Vec::new();
+                for (i, (n, t)) in fields.iter_mut().enumerate() {
+                    let p = format!("{path}.{n}");
+                    match t {
+                        Ty::Seq {
+                            elem, cap: None, ..
+                        } => {
+                            elem.close_in(
+                                slack,
+                                seq_words,
+                                &format!("{p}[_]"),
+                                notes,
+                                Room::OneWord,
+                            )?;
+                            open.push(i);
+                        }
+                        t => t.close_in(slack, seq_words, &p, notes, Room::OneWord)?,
+                    }
+                }
+                if open.is_empty() {
+                    return Ok(());
+                }
+                let mut used = clog2(shapes.len() as u128);
+                for (i, (_, t)) in fields.iter().enumerate() {
+                    if !open.contains(&i) {
+                        used += t.width()?;
+                    }
+                }
+                let share = 64u32.saturating_sub(used) / open.len() as u32;
+                for i in open {
+                    let (n, t) = &mut fields[i];
+                    let Ty::Seq { elem, cap, .. } = t else {
+                        unreachable!()
+                    };
+                    let ew = elem.width()?;
+                    let fit = seq_fit(ew, share);
+                    if fit == 0 {
+                        return Err(format!(
+                            "{path}.{n}: a sequence needs a length bound, such as `Len(...) <= k` in an invariant or CONSTRAINT; the record's other fields leave its {ew}-bit elements no room in a word"
+                        ));
+                    }
+                    *cap = Some(fit);
+                    notes.push(format!(
+                        "{path}.{n}: no length bound; encoded up to length {fit} (overflow is detected)"
+                    ));
+                }
+                Ok(())
+            }
+            Ty::Fun(kv) => kv.iter_mut().try_for_each(|(k, t)| {
+                t.close_in(slack, seq_words, &format!("{path}[{k}]"), notes, room)
+            }),
             Ty::Seq { elem, cap, .. } => {
                 let nested = matches!(&**elem, Ty::Seq { cap: None, .. });
-                elem.close_in(slack, &format!("{path}[_]"), notes, Room::OneWord)?;
+                elem.close_in(
+                    slack,
+                    seq_words,
+                    &format!("{path}[_]"),
+                    notes,
+                    Room::OneWord,
+                )?;
                 if cap.is_none() {
                     // like an unbounded int: the longest sequence one word holds, or two
-                    // words when one holds too few to be likely enough, with Append's
-                    // overflow check stopping a run that outgrows it
+                    // words when one holds too few to be likely enough, or the words
+                    // `--seq-words` gives, with Append's overflow check stopping a run that
+                    // outgrows it
                     let ew = elem.width()?;
                     let mut fit = seq_fit(ew, 64);
-                    if fit < MIN_UNBOUNDED_SEQ && ew <= 64 && room == Room::TwoWords {
-                        fit = fit.max(seq_fit(ew, WIDE_BITS));
+                    if ew <= 64 && room == Room::Leaves {
+                        match seq_words {
+                            Some(n) => fit = seq_fit(ew, 64 * n.clamp(1, MAX_SEQ_WORDS)),
+                            None if fit < MIN_UNBOUNDED_SEQ => fit = fit.max(seq_fit(ew, 128)),
+                            None => {}
+                        }
                     }
                     // a sequence of unbounded sequences that holds one of them overflows
                     // on its second Append, so it is refused like one that holds none
@@ -1090,9 +1331,9 @@ impl Ty {
                 }
                 Ok(())
             }
-            Ty::Map { val, .. } => val.close(slack, &format!("{path}[_]"), notes),
+            Ty::Map { val, .. } => val.close(slack, seq_words, &format!("{path}[_]"), notes),
             Ty::Sparse { elem, cap, .. } => {
-                elem.close(slack, &format!("{path}{{_}}"), notes)?;
+                elem.close(slack, seq_words, &format!("{path}{{_}}"), notes)?;
                 if cap.is_none() {
                     *cap = Some(DEFAULT_SET_CAP);
                     notes.push(format!(
@@ -1392,8 +1633,9 @@ pub struct Pos {
 pub enum Lay {
     /// Int, Bool, Enum or Seq, stored whole in one leaf
     Leaf(Pos, Ty),
-    /// a sequence wider than a word: its low 64 bits fill the first leaf, the rest the second
-    Wide(Pos, Pos, Ty),
+    /// a sequence wider than a word, one leaf per word from the lowest: each but the last
+    /// fills a word, and the last holds the rest
+    Wide(Vec<Pos>, Ty),
     /// a bitset split into chunks of at most 64 elements
     Set(Rc<Univ>, Vec<Pos>),
     /// a sparse set (`Ty::Sparse`): its member count, then one leaf per member slot
@@ -1449,10 +1691,7 @@ impl Lay {
     pub fn shift_ids(&mut self, by: usize) {
         match self {
             Lay::Leaf(p, _) => p.id += by,
-            Lay::Wide(lo, hi, _) => {
-                lo.id += by;
-                hi.id += by;
-            }
+            Lay::Wide(ps, _) => ps.iter_mut().for_each(|p| p.id += by),
             Lay::Set(_, ps) => ps.iter_mut().for_each(|p| p.id += by),
             Lay::Sparse(_, n, ps) => {
                 n.id += by;
@@ -1467,7 +1706,7 @@ impl Lay {
     pub fn positions(&self, out: &mut Vec<Pos>) {
         match self {
             Lay::Leaf(p, _) => out.push(*p),
-            Lay::Wide(lo, hi, _) => out.extend([*lo, *hi]),
+            Lay::Wide(ps, _) => out.extend(ps.iter().copied()),
             Lay::Set(_, ps) => out.extend(ps.iter().copied()),
             Lay::Sparse(_, n, ps) => {
                 out.push(*n);
@@ -1586,9 +1825,9 @@ impl Layout {
                 }
                 Ty::Seq { elem, .. } if t.is_wide() => {
                     let width = t.width()?;
-                    if width > WIDE_BITS {
+                    if width > MAX_SEQ_BITS {
                         return Err(format!(
-                            "{path}: a sequence of {width} bits does not fit {WIDE_BITS} bits"
+                            "{path}: a sequence of {width} bits does not fit {MAX_SEQ_WORDS} words"
                         ));
                     }
                     let ew = elem.width()?;
@@ -1607,9 +1846,10 @@ impl Layout {
                         leaves.push((to - from, format!("{path} (bits {from}..{to})")));
                         p
                     };
-                    let lo = part(0, 64);
-                    let hi = part(64, width);
-                    Lay::Wide(lo, hi, t.clone())
+                    let ps = (0..width.div_ceil(64))
+                        .map(|k| part(64 * k, (64 * k + 64).min(width)))
+                        .collect();
+                    Lay::Wide(ps, t.clone())
                 }
                 Ty::Sparse { elem, cap, .. } => {
                     let cap =
@@ -1682,10 +1922,7 @@ impl Layout {
         fn fix(l: &mut Lay, place: &[(usize, u32)]) {
             match l {
                 Lay::Leaf(p, _) => (p.w, p.off) = place[p.id],
-                Lay::Wide(lo, hi, _) => {
-                    (lo.w, lo.off) = place[lo.id];
-                    (hi.w, hi.off) = place[hi.id];
-                }
+                Lay::Wide(ps, _) => ps.iter_mut().for_each(|p| (p.w, p.off) = place[p.id]),
                 Lay::Set(_, ps) => ps.iter_mut().for_each(|p| (p.w, p.off) = place[p.id]),
                 Lay::Sparse(_, n, ps) => {
                     (n.w, n.off) = place[n.id];
@@ -1729,6 +1966,8 @@ pub struct Promotion {
     pub stay: BTreeSet<String>,
     /// Leaves typed as such an enum
     pub made: BTreeSet<String>,
+    /// Inferred universes, by tag, held to the integer room Init gives them (see `cv::IntRoom`)
+    pub held: BTreeSet<String>,
 }
 
 /// A bound `far` placed past `from` for an open side, kept within TLC's 32-bit integers but
@@ -1741,4 +1980,9 @@ fn tlc_side(far: i64, from: i64) -> i64 {
     } else {
         far.max(lo).min(from)
     }
+}
+
+/// Each of `xs`, borrowed
+fn refs(xs: &[CV]) -> Vec<&CV> {
+    xs.iter().collect()
 }

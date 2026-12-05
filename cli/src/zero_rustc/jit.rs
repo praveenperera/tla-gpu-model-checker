@@ -4,57 +4,109 @@
 //! The code is the generated Rust model lowered to warpspec-lir and compiled by
 //! warpspec-cranelift; the names, Init's states and the state decoder come from the
 //! description the generator wrote beside its CPU lowering ([`Description`]). The liveness
-//! pass's tables, when the PROPERTIES need one, come from the generated model's `live` module
-//! with the atoms `live_state` and `live_step` Cranelift compiles, and the description's must
-//! match them. Every table and the compiled code are leaked: the process runs
+//! pass's tables, when the PROPERTIES need one, come from the generated model's `live` module,
+//! as the generator's `.lir` holds it or as lowered here from the Rust, with the atoms
+//! `live_state` and `live_step` Cranelift compiles, and the description's must match them. Every table and the compiled code are leaked: the process runs
 //! this one model until it exits
+//!
+//! A model whose states hold handles into an interned-value arena gets one arena
+//! (`warpspec_cranelift::Arena`), which its search, traced successors and liveness atoms all
+//! call, its states' decoder reads and a checkpoint saves through the table's `intern`
+//!
+//! The code is compiled once per model and build: [`prepare`] reads it from the code cache
+//! (`code_cache`) when an earlier check compiled it, and otherwise compiles it and files it
+//! there. The IR is only needed again for a counterexample trace, which lowers it on demand
 
 use std::cell::RefCell;
 use std::ffi::c_void;
-use std::path::Path;
-use std::sync::OnceLock;
+use std::path::{Path, PathBuf};
+use std::sync::{Mutex, OnceLock};
+use std::time::Instant;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
-use tla_gpu_host::generated::ModelCode;
+use tla_gpu_host::generated::{Fault, ModelCode, TRUNCATED_SITE};
 use tla_gpu_host::model_abi::{
     self, ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Fairness, INV_EVAL_ERROR,
     INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LivenessCheck, LivenessTables,
-    ModelAbiMeta, ModelPruned, ModelRuntime, ModelVTable, PRUNED_PROPERTY, PRUNED_TRUNCATED,
-    PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED, StrRef, TableauNode,
-    U32Slice, ValueVisitor,
+    ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable, PRUNED_PROPERTY,
+    PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
+    StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor, WriteBytes,
 };
 use tla_gpu_host::rt::{HOOKS, Hooks};
+use warpspec_cranelift::wscode::Artifact;
 use warpspec_cranelift::{
-    CompiledModel, EntryPoints, Forwarded, LiveModel, LiveStateFn, LiveStepFn, Runtime, StateBuf,
-    TracedModel,
+    Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, LiveStateFn,
+    LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
 };
-use warpspec_lir::ir::{HostFn, Module, VisitOp};
+use warpspec_intern::{ArenaVal, InternArena, gm};
+use warpspec_lir::interp;
+use warpspec_lir::ir::{ArenaFn, HostFn, Module, VisitOp};
 use warpspec_lir::meta::{LiveMeta, Liveness};
-use warpspec_lir::pruned::Decoder;
+use warpspec_lir::pruned::{ArenaHost, Decoder};
 use warpspec_trace::{Layout, Val};
 
 use super::Description;
+use super::code_cache::{CodeCache, Key};
 
 /// What the callbacks reach through the table's `ctx`
 struct JitModel {
     words: usize,
     entry: EntryPoints,
     /// Keeps `entry` valid
-    _compiled: CompiledModel,
+    _compiled: warpspec_cranelift::CompiledModel,
     /// The liveness atoms, for a model whose PROPERTIES need the pass
     live: Option<(LiveStateFn, LiveStepFn)>,
-    /// Keeps `live` valid
+    /// Keeps `live` valid, and tells apart the errors of the `[][A]_v` conjuncts
     _live: Option<LiveModel>,
+    /// The generated model and its IR's text, which a trace lowers the IR from
+    src: &'static str,
+    lir: Option<String>,
+    /// The IR: this process's lowering, or lowered the first time a trace needs it
+    module: OnceLock<Option<Module>>,
     /// For `traced_successors`, compiled the first time a trace asks
-    module: Module,
     traced: OnceLock<Option<TracedModel>>,
     layout: Layout,
     init: Vec<u64>,
-    /// The checker's runtime, for a model that calls it
-    runtime: Option<Runtime>,
+    /// The checker's runtime, for a model that calls it, and the arena, for a model whose
+    /// states hold handles into one
+    hosts: Hosts,
     /// The decoders of the states CONSTRAINT or ACTION_CONSTRAINT prunes, which the
-    /// interpreter runs, or why the model has none
-    pruned_trace: Result<Decoder, String>,
+    /// interpreter runs, or why the model has none; made the first time a trace asks
+    pruned_trace: OnceLock<Result<Decoder, String>>,
+}
+
+impl JitModel {
+    /// The model's IR, lowered on a large stack the first time it is needed
+    fn module(&self) -> Option<&Module> {
+        self.module
+            .get_or_init(|| on_big_stack(|| module(self.src, self.lir.as_deref())).ok())
+            .as_ref()
+    }
+
+    /// The model's slot functions, compiled the first time a trace asks, or `None` when the
+    /// model has none
+    fn traced(&self) -> Option<&TracedModel> {
+        self.traced
+            .get_or_init(|| {
+                let m = self.module()?;
+                // the first trace asks from a search or trace thread, whose stack a large model
+                // overflows as it would the main thread's
+                on_big_stack(|| TracedModel::compile_with(m, &self.hosts).map_err(|e| eyre!("{e}")))
+                    .ok()
+            })
+            .as_ref()
+    }
+
+    fn pruned_trace(&self) -> &Result<Decoder, String> {
+        self.pruned_trace.get_or_init(|| match self.module() {
+            // the decoders clone the module's functions, which recurses as deeply as compiling
+            // them, on a search or trace thread
+            Some(module) => {
+                on_big_stack(|| Ok(Decoder::new(module))).unwrap_or_else(|e| Err(format!("{e:#}")))
+            }
+            None => Err("the model's IR did not lower again for the trace".into()),
+        })
+    }
 }
 
 fn model<'a>(ctx: *mut c_void) -> &'a JitModel {
@@ -85,22 +137,22 @@ fn leak_names<'a>(names: impl Iterator<Item = &'a str>) -> (*const StrRef, usize
     (v.as_ptr(), v.len())
 }
 
-/// The IR of the generated model `src`: the generator's, from the `.lir` beside its
-/// `description` when this build reads it, it was lowered from `src` and the model checks no
-/// pruned state (the generator's lowering leaves those checks out), else lowered here with them
-fn module(src: &str, description: &Path) -> Result<Module> {
-    let lir = super::ModelFiles::lir_of(description);
-    if let Ok(text) = std::fs::read_to_string(&lir)
-        && let Ok(m) = warpspec_lir::wire::from_str(&text, src)
-        && !m.meta.pruned_checks
+/// The IR of the generated model `src`: the generator's, from the `.lir` text `lir` it wrote
+/// beside its description, when this build reads it, it was lowered from `src` and it keeps the
+/// checks of pruned states the model makes, else lowered here with them
+fn module(src: &str, lir: Option<&str>) -> Result<Module> {
+    if let Some(text) = lir
+        && let Ok(m) = warpspec_lir::wire::from_str(text, src)
+        && (!m.meta.pruned_checks || m.meta.pruned_lowered)
     {
         return Ok(m);
     }
     warpspec_lir::rust::lower_checking_pruned(src).map_err(|b| eyre!("lower the model: {b}"))
 }
 
-/// The stack lowering and compiling run on: they recurse as deeply as the model's expressions
-/// nest, which a large model takes past a main thread's stack (1 MiB on Windows)
+/// The stack lowering, compiling, cloning and dropping a model's IR run on: they recurse as
+/// deeply as the model's expressions nest, which a large model takes past a main thread's stack
+/// (8 MiB on Linux by default, 1 MiB on Windows)
 const COMPILE_STACK: usize = 256 << 20;
 
 /// Runs `f` on a thread with `COMPILE_STACK` bytes of stack
@@ -115,25 +167,24 @@ fn on_big_stack<T: Send>(f: impl FnOnce() -> Result<T> + Send) -> Result<T> {
     })
 }
 
-/// The model's lowered IR, compiled, with its liveness atoms when the PROPERTIES need them
-struct Built {
-    module: Module,
-    compiled: CompiledModel,
-    live: Option<(LiveModel, LiveMeta)>,
-}
-
-/// Lowers and compiles the generated model `src`, on a thread with room for a large model
-fn build(src: &str, description: &Path, desc: &Description) -> Result<Built> {
+/// Lowers and compiles the generated model `src`, on a thread with room for a large model:
+/// its IR, and its code with its liveness atoms when the PROPERTIES need them
+///
+/// A module it refuses is dropped there too, as dropping it recurses as deeply as building it
+fn build(src: &str, lir: Option<&str>, desc: &Description) -> Result<(Module, Artifact)> {
     on_big_stack(|| {
-        let module = module(src, description)?;
-        let runtime = module.meta.runtime.then(runtime);
-        let compiled = CompiledModel::compile_with(&module, runtime).map_err(|e| eyre!("{e}"))?;
+        let module = module(src, lir)?;
+        check_codes(&module)?;
+        let model = ModelImage::compile(&module, module.meta.runtime).map_err(|e| eyre!("{e}"))?;
+        if model.meta().words as usize != desc.meta.words {
+            return Err(eyre!(
+                "the model has {}-word states and its description {}",
+                model.meta().words,
+                desc.meta.words
+            ));
+        }
         let live = compile_live(&module, desc.meta.liveness.as_ref())?;
-        Ok(Built {
-            module,
-            compiled,
-            live,
-        })
+        Ok((module, Artifact { model, live }))
     })
 }
 
@@ -223,17 +274,17 @@ fn leak_liveness(l: &LiveMeta) -> &'static LivenessTables {
         n_action: action.len(),
         checks: checks.as_ptr(),
         n_checks: checks.len(),
+        // the JIT runs no model with a VIEW, whose tableaux alone read these
+        tableau_atoms: std::ptr::null(),
+        n_tableau_atoms: 0,
     }))
 }
 
-/// The liveness atoms of `module`, compiled, with the pass's tables, both from the generated
-/// model itself: `None` for a model without a pass, and an error, never a model without its
-/// checks, when the atoms do not compile or the description's tables are not the model's
-fn compile_live(
-    module: &Module,
-    liveness: Option<&Liveness>,
-) -> Result<Option<(LiveModel, LiveMeta)>> {
-    let live = LiveModel::compile(module)
+/// The liveness atoms of `module`, compiled: `None` for a model without a pass, and an error,
+/// never a model without its checks, when the atoms do not compile or the description's tables
+/// are not the model's, which the install reads them from
+fn compile_live(module: &Module, liveness: Option<&Liveness>) -> Result<Option<LiveImage>> {
+    let live = LiveImage::compile(module)
         .map_err(|e| eyre!("compile the liveness atoms with Cranelift: {e}"))?;
     let tables = match &module.live {
         warpspec_lir::ir::Liveness::Lowered(l) => Some(
@@ -246,7 +297,7 @@ fn compile_live(
         (None, None, None) => Ok(None),
         // the description is only a cross-check: a cached one edited or from another
         // generator must not drop or change a check the model has
-        (Some(Liveness::Lowered(d)), Some(live), Some(t)) if *d == t => Ok(Some((live, t))),
+        (Some(Liveness::Lowered(d)), Some(live), Some(t)) if *d == t => Ok(Some(live)),
         (Some(Liveness::Unsupported(why)), ..) => {
             Err(eyre!("the model's liveness atoms did not lower: {why}"))
         }
@@ -256,34 +307,163 @@ fn compile_live(
     }
 }
 
-/// Lowers and compiles the generated model at `model_rs`, described by the generator's
-/// `description`, and installs it as the model the drivers run
-pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
+/// A model ready to install: its compiled code, built here or read from the code cache, and
+/// what the install reads beside it
+pub struct Ready {
+    artifact: Artifact,
+    /// The IR, when this process lowered it
+    module: Option<Module>,
+    src: String,
+    lir: Option<String>,
+    desc: Description,
+    /// The description, which names the model in this process
+    description: PathBuf,
+    /// The code came from the cache, so nothing was compiled
+    pub cached: bool,
+    /// The time lowering and compiling, or reading the code, took
+    pub seconds: f64,
+}
+
+/// The model the zero-rustc check last prepared in this process, which an install of the same
+/// description takes rather than reading it again
+static PREPARED: Mutex<Option<Ready>> = Mutex::new(None);
+
+/// Reads the generated model at `model_rs` and the generator's `description` of its CPU
+/// lowering, and compiles the model, or reads the code an earlier check compiled from `code`,
+/// filing what it compiles there; keeps the result for an install in this process. Whether the
+/// code came from the cache, and the time it took
+pub fn prepare(
+    model_rs: &Path,
+    description: &Path,
+    code: Option<&CodeCache>,
+) -> Result<(bool, f64)> {
+    let ready = ready(model_rs, description, code)?;
+    let out = (ready.cached, ready.seconds);
+    *PREPARED.lock().unwrap_or_else(|p| p.into_inner()) = Some(ready);
+    Ok(out)
+}
+
+fn ready(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Result<Ready> {
+    let start = Instant::now();
+    // code this process may not map executable cannot run, however it was compiled, so a check
+    // learns it here, where it can still take another backend, rather than once it runs
+    warpspec_cranelift::can_run_code().map_err(|e| eyre!("{e}"))?;
     let src = std::fs::read_to_string(model_rs)
         .wrap_err_with(|| format!("read the generated model {}", model_rs.display()))?;
-    let desc = Description::read(description)?;
-    let Built {
-        module,
-        compiled,
-        live,
-    } = build(&src, description, &desc).wrap_err("compile the model with Cranelift")?;
-    check_codes(&module)?;
-    let runtime = module.meta.runtime.then(runtime);
-    let meta = &desc.meta;
-    let (live, liveness): (Option<LiveModel>, *const LivenessTables) = match live {
-        Some((live, tables)) => (Some(live), leak_liveness(&tables)),
-        None => (None, std::ptr::null()),
+    let text = std::fs::read_to_string(description)
+        .wrap_err_with(|| format!("read the model description {}", description.display()))?;
+    let lir = std::fs::read_to_string(super::ModelFiles::lir_of(description)).ok();
+    let desc = Description::parse(&text, description)?;
+    // a key needs the CPU target, which a host Cranelift cannot compile for has none of
+    let key = code.and_then(|_| {
+        Key::of(
+            src.as_bytes(),
+            lir.as_deref().map(str::as_bytes),
+            text.as_bytes(),
+        )
+        .ok()
+    });
+    if let (Some(code), Some(key)) = (code, &key)
+        && let Some(artifact) = code.get(key)
+    {
+        return Ok(Ready {
+            artifact,
+            module: None,
+            src,
+            lir,
+            desc,
+            description: description.to_path_buf(),
+            cached: true,
+            seconds: start.elapsed().as_secs_f64(),
+        });
+    }
+    let (module, artifact) =
+        build(&src, lir.as_deref(), &desc).wrap_err("compile the model with Cranelift")?;
+    if let (Some(code), Some(key)) = (code, &key) {
+        // only spares the next check this compile, so failing to file it fails nothing
+        let _ = code.put(key, &artifact);
+    }
+    Ok(Ready {
+        artifact,
+        module: Some(module),
+        src,
+        lir,
+        desc,
+        description: description.to_path_buf(),
+        cached: false,
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
+/// Installs the generated model at `model_rs`, described by the generator's `description`, as
+/// the model the drivers run: the one [`prepare`] made in this process, or one read from
+/// `code` or compiled now
+pub fn install(model_rs: &Path, description: &Path, code: Option<&CodeCache>) -> Result<()> {
+    let held = PREPARED
+        .lock()
+        .unwrap_or_else(|p| p.into_inner())
+        .take()
+        .filter(|r| r.description == description);
+    let ready = match held {
+        Some(r) => r,
+        None => ready(model_rs, description, code)?,
     };
+    install_ready(ready)
+}
+
+fn install_ready(ready: Ready) -> Result<()> {
+    let Ready {
+        artifact,
+        module,
+        src,
+        lir,
+        desc,
+        ..
+    } = ready;
+    let image_meta = artifact.model.meta();
+    // one arena for the search, its traced successors and its liveness atoms, so a handle
+    // means the same value to each
+    let hosts = artifact.model.hosts(image_meta.runtime.then(runtime));
+    let meta = &desc.meta;
     // the code's own VIEW flags, which its description must not drop
-    let (view, init_error) = (module.meta.view, module.meta.init_error);
-    if (view, init_error) != (meta.view, meta.init_error) {
+    let (view, init_error) = (image_meta.view, image_meta.view_init_error);
+    if (view, init_error) != (meta.view, meta.view_init_error) {
         return Err(eyre!("the model's VIEW and its description's disagree"));
     }
-    if compiled.words() != meta.words {
+    if image_meta.words as usize != meta.words {
         return Err(eyre!(
             "the model has {}-word states and its description {}",
-            compiled.words(),
+            image_meta.words,
             meta.words
+        ));
+    }
+    let pruned_checks = image_meta.pruned_checks;
+    let init_codes = leak_u32s(&image_meta.init_pruned);
+    let compiled = artifact
+        .model
+        .load_in(&hosts)
+        .map_err(|e| eyre!("load the compiled model: {e}"))?;
+    let live = artifact
+        .live
+        .as_ref()
+        .map(|l| l.load_in(&hosts))
+        .transpose()
+        .map_err(|e| eyre!("load the compiled liveness atoms: {e}"))?;
+    // the description's tables are the ones the atoms were checked against when compiled
+    let liveness: *const LivenessTables = match (&live, &meta.liveness) {
+        (None, None) => std::ptr::null(),
+        (Some(_), Some(Liveness::Lowered(tables))) => leak_liveness(tables),
+        _ => {
+            return Err(eyre!(
+                "the model's liveness atoms and its description's liveness tables disagree"
+            ));
+        }
+    };
+    // TLC checks PROPERTIES under a VIEW on its graph of views, whose tableau atoms only the
+    // rustc runner tests alone (`live_tableau`), so the generator never lowers such a model
+    if view && !liveness.is_null() {
+        return Err(eyre!(
+            "the model checks liveness PROPERTIES under its VIEW, which only the rustc runner does"
         ));
     }
     let (var_names, n_vars) = leak_names(desc.layout.var_names());
@@ -305,21 +485,21 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
         n_invariants,
         liveness,
     }));
-    let pruned_checks = module.meta.pruned_checks;
-    let init_codes = leak_u32s(&module.meta.init_pruned);
-    let pruned_trace = Decoder::new(&module);
+    let src: &'static str = String::leak(src);
     let jit: &'static JitModel = Box::leak(Box::new(JitModel {
         words: meta.words,
         entry: compiled.entry_points(),
         _compiled: compiled,
         live: live.as_ref().map(LiveModel::entry_points),
         _live: live,
-        module,
+        src,
+        lir,
+        module: module.map_or_else(OnceLock::new, |m| OnceLock::from(Some(m))),
         traced: OnceLock::new(),
         layout: desc.layout,
         init: desc.meta.init.clone(),
-        runtime,
-        pruned_trace,
+        hosts,
+        pruned_trace: OnceLock::new(),
     }));
     let vt: &'static ModelVTable = Box::leak(Box::new(ModelVTable {
         abi_version: ABI_VERSION,
@@ -328,13 +508,20 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
         init: Some(init),
         successors: Some(successors),
         traced_successors: Some(traced_successors),
-        invariants_hold: Some(invariants_hold),
+        // the compiled code takes the table's context first and ignores it, so the table
+        // points at it with no call in between
+        invariants_hold: Some(jit.entry.invariants_hold),
         decode_var: Some(decode_var),
-        fingerprint: Some(fingerprint),
+        fingerprint: Some(jit.entry.fingerprint),
         canonicalize: None,
-        live_state: jit.live.is_some().then_some(live_state as LiveStateAbi),
-        live_step: jit.live.is_some().then_some(live_step as LiveStepAbi),
+        live_state: jit.live.map(|(state, _)| state),
+        live_step: jit.live.map(|(_, step)| step),
         overflow_slot: Some(overflow_slot),
+        overflow_fault: Some(overflow_fault),
+        action_fault: jit._live.as_ref().and_then(LiveModel::step_fault_entry),
+        // the JIT runs no liveness pass under a VIEW, the only one that tests tableau atoms alone
+        live_tableau: None,
+        init_error: leak_str(&image_meta.init_error),
         runtime: match &meta.runtime {
             Some(rt) => Box::leak(Box::new(ModelRuntime {
                 install: Some(rt_install),
@@ -354,14 +541,25 @@ pub fn install(model_rs: &Path, description: &Path) -> Result<()> {
             std::ptr::null()
         },
         // the compiled model leaves it out under the checker's runtime, as the ABI asks
-        invariant_failed: jit
+        invariant_failed: jit.entry.invariant_failed,
+        // a model that calls the runtime hands each successor on as Next builds it
+        successors_batch: jit
             .entry
-            .invariant_failed
-            .is_some()
-            .then_some(invariant_failed as InvariantFailedAbi),
+            .rt_start
+            .is_none()
+            .then_some(successors_batch as SuccessorBatchAbi),
+        intern: if jit.hosts.arena.is_some() {
+            Box::leak(Box::new(ModelIntern {
+                export: Some(intern_export),
+                install: Some(intern_install),
+            }))
+        } else {
+            std::ptr::null()
+        },
+        overflow_site: Some(overflow_site),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
-    let code = ModelCode::Generated(String::leak(src).as_bytes());
+    let code = ModelCode::Generated(src.as_bytes());
     // SAFETY: the table, its names and the code it points at are leaked, so they live as long
     // as the process, and the callbacks below keep the ABI's contract
     let extra = model_abi::Extra { init_error };
@@ -388,11 +586,113 @@ fn runtime() -> Runtime {
         | HostFn::VisitModelValue
         | HostFn::VisitOpen
         | HostFn::VisitField
-        | HostFn::VisitClose => unreachable!("HostFn::ALL lists only the runtime's functions"),
+        | HostFn::VisitClose
+        | HostFn::VisitHandle => unreachable!("HostFn::ALL lists only the runtime's functions"),
     });
     // SAFETY: each hook is a static `extern "C"` function whose signature `Hooks` fixes to the
     // one `HostFn::sig` gives, and the runtime it calls is thread safe
     unsafe { Runtime::new(addrs) }
+}
+
+/// The model's arena, which the ABI asks for only when the table has `intern`
+fn arena_of(ctx: *mut c_void) -> &'static Arena {
+    let m: &'static JitModel = model(ctx);
+    m.hosts
+        .arena
+        .as_deref()
+        .expect("the table has intern only with an arena")
+}
+
+unsafe extern "C" fn intern_export(ctx: *mut c_void, write: WriteBytes, user: *mut c_void) -> u32 {
+    let bytes = arena_of(ctx).export();
+    // SAFETY: the ABI's export contract; `bytes` outlives the call
+    unsafe { write(user, bytes.as_ptr(), bytes.len()) };
+    0
+}
+
+unsafe extern "C" fn intern_install(ctx: *mut c_void, bytes: *const u8, len: usize) -> u32 {
+    let bytes = if len == 0 {
+        &[][..]
+    } else {
+        // SAFETY: the ABI's install contract: `len` readable bytes
+        unsafe { std::slice::from_raw_parts(bytes, len) }
+    };
+    match arena_of(ctx).install(bytes) {
+        Ok(()) => 0,
+        Err(_) => 1,
+    }
+}
+
+/// The value handle `x` names in arena `a`, as the generated model's `dyn_visit` decodes it
+fn arena_val(a: &InternArena, x: u32) -> Val {
+    let each = |xs: &[warpspec_intern::Handle]| xs.iter().map(|x| arena_val(a, x.raw())).collect();
+    match gm::get(a, x) {
+        ArenaVal::Bool(b) => Val::Bool(*b),
+        ArenaVal::Int(i) => Val::Int(i64::from(*i)),
+        ArenaVal::Str(s) => Val::Str(gm::str_of(a, *s).to_string()),
+        ArenaVal::Model(m) => Val::Model(gm::model_name(a, *m).to_string()),
+        ArenaVal::Set(xs) => Val::Set(each(xs)),
+        ArenaVal::Seq(xs) => Val::Seq(each(xs)),
+        ArenaVal::Record(fs) => Val::Rec(
+            fs.iter()
+                .map(|(n, x)| (gm::str_of(a, *n).to_string(), arena_val(a, x.raw())))
+                .collect(),
+        ),
+        ArenaVal::Func(kv) => Val::Fun(
+            kv.iter()
+                .map(|(k, x)| (arena_val(a, k.raw()), arena_val(a, x.raw())))
+                .collect(),
+        ),
+    }
+}
+
+/// The search's arena, as a pruned state's decoders reach it
+struct JitArena<'a>(&'a Arena);
+
+impl ArenaHost for JitArena<'_> {
+    fn call(&self, f: ArenaFn, args: &[interp::Value]) -> Result<interp::Value, String> {
+        self.0.eval(f, args)
+    }
+
+    fn visit(&self, h: u32, out: &mut Vec<VisitOp>) -> Result<(), String> {
+        val_ops(&arena_val(self.0.get(), h), out);
+        Ok(())
+    }
+}
+
+/// The visitor calls that decode `val`, in the order [`visit`] makes them
+fn val_ops(val: &Val, out: &mut Vec<VisitOp>) {
+    match val {
+        Val::Int(i) => out.push(VisitOp::Int(*i)),
+        Val::Bool(b) => out.push(VisitOp::Bool(*b)),
+        Val::Str(s) => out.push(VisitOp::String(s.clone())),
+        Val::Model(s) => out.push(VisitOp::ModelValue(s.clone())),
+        Val::Set(xs) | Val::Seq(xs) => {
+            out.push(VisitOp::Open(if matches!(val, Val::Set(_)) {
+                KIND_SET
+            } else {
+                KIND_SEQ
+            }));
+            xs.iter().for_each(|x| val_ops(x, out));
+            out.push(VisitOp::Close);
+        }
+        Val::Rec(fs) => {
+            out.push(VisitOp::Open(KIND_REC));
+            for (n, x) in fs {
+                out.push(VisitOp::Field(n.clone()));
+                val_ops(x, out);
+            }
+            out.push(VisitOp::Close);
+        }
+        Val::Fun(ps) => {
+            out.push(VisitOp::Open(KIND_FUN));
+            for (k, x) in ps {
+                val_ops(k, out);
+                val_ops(x, out);
+            }
+            out.push(VisitOp::Close);
+        }
+    }
 }
 
 /// The code was compiled against the runner's own runtime, so there is nothing to install
@@ -474,52 +774,130 @@ unsafe extern "C" fn successors(
             (m.entry.successors)(s, buf.sink());
             buf.finish();
         }
-        // one event per successor Next generated: the kept ones with the overflows where the
-        // first came among them (the sink places only the first) and the failed checks on
-        // pruned successors where they came, then the ones the CONSTRAINT pruned
-        let at = buf.overflow_at().unwrap_or(usize::MAX);
-        let mut pruned = buf.pruned().iter().peekable();
-        let mut pruned_until = |i: usize, after_overflow: bool| {
-            while let Some(p) =
-                pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
-            {
-                let word = u64::from(p.code);
-                // SAFETY: the ABI's emit contract; the event's state is one word
-                unsafe { emit(user, SUCC_PRUNED, &word) };
-            }
-        };
-        let mut overflowed = false;
-        for (i, t) in buf.states().enumerate() {
-            pruned_until(i, overflowed);
-            if i == at {
-                emit_overflows(emit, user, buf.overflow_count());
-                overflowed = true;
-                pruned_until(i, true);
-            }
+        each_event(buf, |e| match e {
             // SAFETY: the ABI's emit contract; `t` is one aligned state
-            unsafe { emit(user, SUCC_KEPT, t.as_ptr()) };
-        }
-        pruned_until(buf.len(), overflowed);
-        if at >= buf.len() && buf.overflowed() {
-            emit_overflows(emit, user, buf.overflow_count());
-        }
-        pruned_until(usize::MAX, true);
-        let rest = buf
-            .generated_count()
-            .saturating_sub(buf.len() as u64 + buf.overflow_count());
-        for _ in 0..rest {
-            // SAFETY: as above
-            unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) };
-        }
+            Event::Kept(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
+            // SAFETY: the ABI's emit contract; an overflow or a pruned state carries no state
+            Event::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
+            Event::Constrained => unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) },
+            Event::Pruned(code) => {
+                let word = u64::from(code);
+                // SAFETY: the ABI's emit contract; the event's state is one word
+                unsafe { emit(user, SUCC_PRUNED, &word) }
+            }
+        });
     });
     0
 }
 
-/// `n` overflow events, which carry no state
-fn emit_overflows(emit: EmitSuccessor, user: *mut c_void, n: u64) {
-    for _ in 0..n {
-        // SAFETY: the ABI's emit contract; an overflow carries no state
-        unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) };
+type SuccessorBatchAbi = unsafe extern "C" fn(*mut c_void, *const u64, *mut SuccessorBatch) -> u32;
+
+thread_local! {
+    /// Each search thread's batch events, for a state whose successors are not all kept
+    static EVENTS: RefCell<Vec<u64>> = const { RefCell::new(Vec::new()) };
+}
+
+/// `successors`, its kept states handed over in place: the runner copies them out of this
+/// thread's buffer before it next calls the model, so nothing is copied or called per state
+unsafe extern "C" fn successors_batch(
+    ctx: *mut c_void,
+    s: *const u64,
+    out: *mut SuccessorBatch,
+) -> u32 {
+    let m = model(ctx);
+    let batch = BUF.with_borrow_mut(|buf| {
+        let buf = match buf {
+            Some(b) => {
+                b.clear();
+                b
+            }
+            None => buf.insert(StateBuf::new(m.words)),
+        };
+        // SAFETY: as `successors`
+        unsafe {
+            (m.entry.successors)(s, buf.sink());
+            buf.finish();
+        }
+        let kept = buf.words();
+        let mut batch = SuccessorBatch {
+            kept: kept.as_ptr(),
+            n_kept: buf.len(),
+            ..SuccessorBatch::EMPTY
+        };
+        // the usual case: every successor Next generated is kept
+        let plain = buf.pruned().is_empty()
+            && !buf.overflowed()
+            && buf.generated_count() == buf.len() as u64;
+        if !plain {
+            EVENTS.with_borrow_mut(|events| {
+                events.clear();
+                each_event(buf, |e| {
+                    events.push(match e {
+                        Event::Kept(_) => u64::from(SUCC_KEPT),
+                        Event::Overflow => u64::from(SUCC_OVERFLOW),
+                        Event::Constrained => u64::from(SUCC_CONSTRAINED),
+                        Event::Pruned(code) => u64::from(SUCC_PRUNED) | u64::from(code) << 32,
+                    })
+                });
+                batch.events = events.as_ptr();
+                batch.n_events = events.len();
+            });
+        }
+        batch
+    });
+    // SAFETY: the ABI passes a batch to fill; the buffers it points into are this thread's,
+    // which only the next call on this thread changes
+    unsafe { out.write(batch) };
+    0
+}
+
+/// One successor event, as the ABI reports them
+enum Event<'a> {
+    Kept(&'a [u64]),
+    Overflow,
+    Constrained,
+    Pruned(u32),
+}
+
+/// The events of the successors in `buf`, in the order Next generated them: the kept ones
+/// with the overflows where the first came among them (the sink places only the first) and
+/// the failed checks on pruned successors where they came, then the ones the CONSTRAINT
+/// pruned
+fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
+    let at = buf.overflow_at().unwrap_or(usize::MAX);
+    let mut pruned = buf.pruned().iter().peekable();
+    let mut pruned_until = |f: &mut dyn FnMut(Event<'_>), i: usize, after_overflow: bool| {
+        while let Some(p) =
+            pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
+        {
+            f(Event::Pruned(p.code));
+        }
+    };
+    let overflows = |f: &mut dyn FnMut(Event<'_>)| {
+        for _ in 0..buf.overflow_count() {
+            f(Event::Overflow);
+        }
+    };
+    let mut overflowed = false;
+    for (i, t) in buf.states().enumerate() {
+        pruned_until(&mut f, i, overflowed);
+        if i == at {
+            overflows(&mut f);
+            overflowed = true;
+            pruned_until(&mut f, i, true);
+        }
+        f(Event::Kept(t));
+    }
+    pruned_until(&mut f, buf.len(), overflowed);
+    if at >= buf.len() && buf.overflowed() {
+        overflows(&mut f);
+    }
+    pruned_until(&mut f, usize::MAX, true);
+    let rest = buf
+        .generated_count()
+        .saturating_sub(buf.len() as u64 + buf.overflow_count());
+    for _ in 0..rest {
+        f(Event::Constrained);
     }
 }
 
@@ -531,11 +909,7 @@ unsafe extern "C" fn traced_successors(
 ) -> u32 {
     let m = model(ctx);
     // a model without the slot functions, which no generator writes, fails the trace
-    let Some(traced) = m
-        .traced
-        .get_or_init(|| TracedModel::compile_with(&m.module, m.runtime).ok())
-        .as_ref()
-    else {
+    let Some(traced) = m.traced() else {
         return 1;
     };
     // SAFETY: the ABI passes one state
@@ -550,27 +924,25 @@ unsafe extern "C" fn traced_successors(
 unsafe extern "C" fn overflow_slot(ctx: *mut c_void, s: *const u64) -> u32 {
     let m = model(ctx);
     // without the slot functions the overflow goes unnamed, as the ABI allows
-    let Some(traced) = m
-        .traced
-        .get_or_init(|| TracedModel::compile_with(&m.module, m.runtime).ok())
-        .as_ref()
-    else {
+    let Some(traced) = m.traced() else {
         return 0;
     };
     // SAFETY: the ABI passes one state
     let st = unsafe { state(m, s) };
-    // a sequence a pruned successor's slot cut short leaves the encoding too, as the search
-    // counts it
-    let slot = traced.overflow_slot(st).or_else(|| {
-        let mut first = None;
-        traced.traced_pruned(st, &mut |k, code, _| {
-            if code == PRUNED_TRUNCATED {
-                first.get_or_insert(k);
-            }
-        });
-        first
-    });
-    slot.map_or(0, |k| k + 1)
+    first_overflow(traced, st).map_or(0, |(k, ..)| k + 1)
+}
+
+unsafe extern "C" fn overflow_fault(ctx: *mut c_void, s: *const u64) -> u32 {
+    let m = model(ctx);
+    // without `fault` the overflow's kind goes untold, as the ABI allows
+    let Some(traced) = m.traced() else {
+        return 0;
+    };
+    // SAFETY: the ABI passes one state
+    let st = unsafe { state(m, s) };
+    first_overflow(traced, st)
+        .and_then(|(_, fault, _)| fault)
+        .unwrap_or(0)
 }
 
 unsafe extern "C" fn traced_pruned(
@@ -580,11 +952,7 @@ unsafe extern "C" fn traced_pruned(
     user: *mut c_void,
 ) -> u32 {
     let m = model(ctx);
-    let Some(traced) = m
-        .traced
-        .get_or_init(|| TracedModel::compile_with(&m.module, m.runtime).ok())
-        .as_ref()
-    else {
+    let Some(traced) = m.traced() else {
         return 1;
     };
     // SAFETY: the ABI passes one state
@@ -630,7 +998,7 @@ unsafe extern "C" fn decode_pruned_var(
     user: *mut c_void,
 ) -> u32 {
     let m = model(ctx);
-    let Ok(decoder) = &m.pruned_trace else {
+    let Ok(decoder) = m.pruned_trace() else {
         return 1;
     };
     // SAFETY: the ABI passes one state, `it_len` cursor words and a valid visitor
@@ -645,7 +1013,9 @@ unsafe extern "C" fn decode_pruned_var(
             &*v,
         )
     };
-    match decoder.successor_var(st, slot, it, var) {
+    let arena = m.hosts.arena.as_deref().map(JitArena);
+    let host = arena.as_ref().map(|a| a as &dyn ArenaHost);
+    match decoder.successor_var_in(st, slot, it, var, host) {
         Ok(ops) => {
             let sink = VisitSink { v, user };
             ops.iter().for_each(|op| sink.op(op));
@@ -663,7 +1033,7 @@ unsafe extern "C" fn decode_init_pruned_var(
     user: *mut c_void,
 ) -> u32 {
     let m = model(ctx);
-    let Ok(decoder) = &m.pruned_trace else {
+    let Ok(decoder) = m.pruned_trace() else {
         return 1;
     };
     // SAFETY: the ABI passes a valid visitor
@@ -676,49 +1046,31 @@ unsafe extern "C" fn decode_init_pruned_var(
     0
 }
 
-type LiveStateAbi = unsafe extern "C" fn(*mut c_void, *const u64, bool, *mut u64) -> u32;
-type LiveStepAbi = unsafe extern "C" fn(*mut c_void, *const u64, *const u64, bool, *mut u64) -> u32;
-type InvariantFailedAbi = unsafe extern "C" fn(*mut c_void, *const u64, u32) -> u32;
-
-unsafe extern "C" fn live_state(ctx: *mut c_void, s: *const u64, init: bool, out: *mut u64) -> u32 {
-    let (state, _) = model(ctx)
-        .live
-        .expect("the table has live_state only with the atoms");
-    // SAFETY: the ABI passes one state and the words of every state atom's bit
-    unsafe { state(s, init, out) }
-}
-
-unsafe extern "C" fn live_step(
-    ctx: *mut c_void,
-    s: *const u64,
-    t: *const u64,
-    real: bool,
-    out: *mut u64,
-) -> u32 {
-    let (_, step) = model(ctx)
-        .live
-        .expect("the table has live_step only with the atoms");
-    // SAFETY: the ABI passes two states and the words of every step atom's bit
-    unsafe { step(s, t, real, out) }
-}
-
-unsafe extern "C" fn invariants_hold(ctx: *mut c_void, s: *const u64) -> u32 {
+unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
+    let m = model(ctx);
+    // without the slot functions the overflow's site goes unnamed, as the ABI allows
+    let Some(traced) = m.traced() else {
+        return 0;
+    };
     // SAFETY: the ABI passes one state
-    unsafe { (model(ctx).entry.invariants_hold)(s) }
+    let st = unsafe { state(m, s) };
+    // the model's NO_SITE names none, as 0 does here
+    first_overflow(traced, st)
+        .and_then(|(_, _, site)| site)
+        .and_then(|site| site.checked_add(1))
+        .unwrap_or(0)
 }
 
-unsafe extern "C" fn invariant_failed(ctx: *mut c_void, s: *const u64, k: u32) -> u32 {
-    let f = model(ctx)
-        .entry
-        .invariant_failed
-        .expect("the table has invariant_failed only with the entry point");
-    // SAFETY: the ABI passes one state
-    unsafe { f(s, k) }
-}
-
-unsafe extern "C" fn fingerprint(ctx: *mut c_void, s: *const u64) -> u64 {
-    // SAFETY: the ABI passes one state
-    unsafe { (model(ctx).entry.fingerprint)(s) }
+/// The first build, in Next's order and a family's copy by copy, whose action from `st`
+/// overflows or raises an error, or whose pruned successor has a sequence its slot cut short,
+/// which the CPU search, checking pruned states, counts as an overflow too; with its slot,
+/// what stopped it as a `FAULT_*` code, and the site its failed check names
+fn first_overflow(traced: &TracedModel, st: &[u64]) -> Option<(u32, Option<u32>, Option<u64>)> {
+    Some(match traced.first_failure(st, Some(PRUNED_TRUNCATED))? {
+        FirstFailure::Overflow { slot, fault, site } => (slot, fault, Some(site)),
+        // a cut is a value the encoding cannot hold, whatever error a later build raises
+        FirstFailure::Pruned { slot } => (slot, Some(Fault::Overflow.code()), Some(TRUNCATED_SITE)),
+    })
 }
 
 unsafe extern "C" fn decode_var(
@@ -731,7 +1083,13 @@ unsafe extern "C" fn decode_var(
     let m = model(ctx);
     // SAFETY: the ABI passes one state and a valid visitor
     let (st, v) = unsafe { (state(m, s), &*v) };
-    match m.layout.decode_var(st, var) {
+    let decoded = match m.hosts.arena.as_deref() {
+        Some(a) => m
+            .layout
+            .decode_var_with(st, var, &|x| arena_val(a.get(), x)),
+        None => m.layout.decode_var(st, var),
+    };
+    match decoded {
         Some(val) => {
             // SAFETY: the visitor's callbacks take what the ABI says
             unsafe { visit(&val, v, user) };
@@ -792,58 +1150,4 @@ unsafe fn visit(val: &Val, v: &ValueVisitor, user: *mut c_void) {
             }
         }
     }
-}
-
-/// What checking that Cranelift compiles a model took
-pub struct Verified {
-    /// An earlier check by this same `warpspec` compiled it, so this one compiled nothing
-    pub cached: bool,
-    pub seconds: f64,
-}
-
-/// What identifies the running `warpspec` build, whose Cranelift a verification vouches for
-fn exe_stamp() -> Option<String> {
-    let exe = std::env::current_exe().ok()?;
-    let meta = std::fs::metadata(&exe).ok()?;
-    let modified = meta
-        .modified()
-        .ok()?
-        .duration_since(std::time::UNIX_EPOCH)
-        .ok()?;
-    Some(format!(
-        "{} {} {}\n",
-        exe.display(),
-        meta.len(),
-        modified.as_nanos()
-    ))
-}
-
-/// Checks, once per model and `warpspec` build, that the model in `dir` lowers and compiles
-/// and that its description reads, so a model Cranelift refuses can go to another backend
-/// before the check runs; the runner process compiles it again to run it
-pub fn verify(dir: &Path, files: &super::ModelFiles) -> Result<Verified> {
-    let marker = dir.join("jit-verified");
-    let stamp = exe_stamp();
-    if let Some(stamp) = &stamp
-        && std::fs::read_to_string(&marker).is_ok_and(|m| &m == stamp)
-    {
-        return Ok(Verified {
-            cached: true,
-            seconds: 0.0,
-        });
-    }
-    let start = std::time::Instant::now();
-    let src = std::fs::read_to_string(&files.rust)
-        .wrap_err_with(|| format!("read the generated model {}", files.rust.display()))?;
-    let desc = Description::read(&files.description)?;
-    let built = build(&src, &files.description, &desc)?;
-    check_codes(&built.module)?;
-    if let Some(stamp) = stamp {
-        // only spares the next check this compile, so failing to write it fails nothing
-        let _ = std::fs::write(&marker, stamp);
-    }
-    Ok(Verified {
-        cached: false,
-        seconds: start.elapsed().as_secs_f64(),
-    })
 }

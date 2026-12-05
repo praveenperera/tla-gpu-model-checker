@@ -9,6 +9,12 @@ constant uint m_BUILT = 0u;
 constant uint m_CONSTRAINED = 1u;
 constant uint m_DISABLED = 2u;
 constant uint m_OVERFLOW = 3u;
+constant ulong m_NO_SITE = 18446744073709551615ul;
+constant ulong m_TRUNCATED_SITE = 18446744073709551614ul;
+constant ulong m_FORK_SITE = 18446744073709551613ul;
+constant uint m_FAULT_OVERFLOW = 1u;
+constant uint m_FAULT_EVAL = 2u;
+constant uint m_FAULT_ASSERT = 3u;
 constant ulong m_INIT_GENERATED = 1ul;
 constant bool m_INIT_ERROR = false;
 constant bool m_VIEW = true;
@@ -30,96 +36,21 @@ inline array<ulong, 1> m_enabled(thread const array<ulong, 1>& s) {
         long v4 = ws_wadd(long(v3), 0l);
         bool v5 = (v4 == 0l);
         m[0ul] = (m[0ul] | (ulong(v5) << 0));
-    }
-    {
-        ulong v3_1 = ((s[0ul] >> 0) & 31ul);
-        long v4_1 = ws_wadd(long(v3_1), 0l);
-        bool v5_1 = (v4_1 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_1) << 1));
-    }
-    {
-        ulong v3_2 = ((s[0ul] >> 0) & 31ul);
-        long v4_2 = ws_wadd(long(v3_2), 0l);
-        bool v5_2 = (v4_2 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_2) << 2));
-    }
-    {
-        ulong v3_3 = ((s[0ul] >> 0) & 31ul);
-        long v4_3 = ws_wadd(long(v3_3), 0l);
-        bool v5_3 = (v4_3 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_3) << 3));
-    }
-    {
-        ulong v3_4 = ((s[0ul] >> 0) & 31ul);
-        long v4_4 = ws_wadd(long(v3_4), 0l);
-        bool v5_4 = (v4_4 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_4) << 4));
-    }
-    {
-        ulong v3_5 = ((s[0ul] >> 0) & 31ul);
-        long v4_5 = ws_wadd(long(v3_5), 0l);
-        bool v5_5 = (v4_5 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_5) << 5));
-    }
-    {
-        ulong v3_6 = ((s[0ul] >> 0) & 31ul);
-        long v4_6 = ws_wadd(long(v3_6), 0l);
-        bool v5_6 = (v4_6 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_6) << 6));
-    }
-    {
-        ulong v3_7 = ((s[0ul] >> 0) & 31ul);
-        long v4_7 = ws_wadd(long(v3_7), 0l);
-        bool v5_7 = (v4_7 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_7) << 7));
-    }
-    {
-        ulong v3_8 = ((s[0ul] >> 0) & 31ul);
-        long v4_8 = ws_wadd(long(v3_8), 0l);
-        bool v5_8 = (v4_8 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_8) << 8));
-    }
-    {
-        ulong v3_9 = ((s[0ul] >> 0) & 31ul);
-        long v4_9 = ws_wadd(long(v3_9), 0l);
-        bool v5_9 = (v4_9 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_9) << 9));
-    }
-    {
-        ulong v3_10 = ((s[0ul] >> 0) & 31ul);
-        long v4_10 = ws_wadd(long(v3_10), 0l);
-        bool v5_10 = (v4_10 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_10) << 10));
-    }
-    {
-        ulong v3_11 = ((s[0ul] >> 0) & 31ul);
-        long v4_11 = ws_wadd(long(v3_11), 0l);
-        bool v5_11 = (v4_11 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_11) << 11));
-    }
-    {
-        ulong v3_12 = ((s[0ul] >> 0) & 31ul);
-        long v4_12 = ws_wadd(long(v3_12), 0l);
-        bool v5_12 = (v4_12 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_12) << 12));
-    }
-    {
-        ulong v3_13 = ((s[0ul] >> 0) & 31ul);
-        long v4_13 = ws_wadd(long(v3_13), 0l);
-        bool v5_13 = (v4_13 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_13) << 13));
-    }
-    {
-        ulong v3_14 = ((s[0ul] >> 0) & 31ul);
-        long v4_14 = ws_wadd(long(v3_14), 0l);
-        bool v5_14 = (v4_14 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_14) << 14));
-    }
-    {
-        ulong v3_15 = ((s[0ul] >> 0) & 31ul);
-        long v4_15 = ws_wadd(long(v3_15), 0l);
-        bool v5_15 = (v4_15 == 0l);
-        m[0ul] = (m[0ul] | (ulong(v5_15) << 15));
+        m[0ul] = (m[0ul] | (ulong(v5) << 1));
+        m[0ul] = (m[0ul] | (ulong(v5) << 2));
+        m[0ul] = (m[0ul] | (ulong(v5) << 3));
+        m[0ul] = (m[0ul] | (ulong(v5) << 4));
+        m[0ul] = (m[0ul] | (ulong(v5) << 5));
+        m[0ul] = (m[0ul] | (ulong(v5) << 6));
+        m[0ul] = (m[0ul] | (ulong(v5) << 7));
+        m[0ul] = (m[0ul] | (ulong(v5) << 8));
+        m[0ul] = (m[0ul] | (ulong(v5) << 9));
+        m[0ul] = (m[0ul] | (ulong(v5) << 10));
+        m[0ul] = (m[0ul] | (ulong(v5) << 11));
+        m[0ul] = (m[0ul] | (ulong(v5) << 12));
+        m[0ul] = (m[0ul] | (ulong(v5) << 13));
+        m[0ul] = (m[0ul] | (ulong(v5) << 14));
+        m[0ul] = (m[0ul] | (ulong(v5) << 15));
     }
     return m;
 }
@@ -258,10 +189,11 @@ template <typename S> inline uint m_successors(thread const array<ulong, 1>& s, 
             uint r = m_build(s, t, k);
             uint c = (r & 3u);
             if ((c != m_DISABLED)) {
-                uint j = (r >> 2);
+                bool wide = ((r >> 2) == 0u);
+                uint j = (wide ? 1u : (r >> 2));
+                n = ((n > (4294967295u - j)) ? 4294967295u : (n + j));
                 while ((j > 0u)) {
                     j = (j - 1u);
-                    n = (n + 1u);
                     ws_sink.generated();
                     if ((c == m_BUILT)) {
                         ws_sink.emit(t);
@@ -270,6 +202,9 @@ template <typename S> inline uint m_successors(thread const array<ulong, 1>& s, 
                             ws_sink.overflow();
                         }
                     }
+                }
+                if (wide) {
+                    ws_sink.overflow();
                 }
             }
         }
@@ -335,16 +270,21 @@ template <typename F> inline uint traced_successors(thread const State& s, threa
             array<ulong, 1> from = ws_fill<ulong, 1>(0ul);
             State t = s;
             uint r = m_build(s, t, k);
+            uint j = r >> 2;
+            bool wide = (r & 3u) != m_DISABLED && j == 0u;
+            if (wide) {
+                j = 1u;
+            }
             if ((r & 3u) != m_DISABLED) {
-                n += r >> 2;
+                n = n > 0xffffffffu - j ? 0xffffffffu : n + j;
             }
             if ((r & 3u) == m_BUILT) {
-                for (uint j = r >> 2; j > 0u; j--) {
+                for (; j > 0u; j--) {
                     f.emit(k, t);
                 }
             }
-            if ((r & 3u) == m_OVERFLOW && (r >> 2) > 0u) {
-                f.overflow(k);
+            if ((r & 3u) == m_OVERFLOW || wide) {
+                f.overflow(k, (r & 3u) == m_OVERFLOW ? t[0] : 0xfffffffffffffffdul);
             }
         }
     }

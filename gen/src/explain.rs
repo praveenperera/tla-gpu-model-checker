@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 
 use crate::alias::{const_bool, model_values, parse_value};
 use crate::cv::{CV, EVAL_ERROR};
-use crate::stage::{Cx, Gen, Kind, V};
+use crate::stage::{Cx, Gen, V};
 use crate::{Args, CfgValues, Front, builtins_config, const_eval, front, new_gen, rt};
 use warpspec_syntax::lower::Ast;
 
@@ -64,8 +64,8 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
             tables,
         },
         cdot,
-        order,
-        const_eval::Builtins::new(builtins_config(args, &cfg)?),
+        order.clone(),
+        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
@@ -200,7 +200,7 @@ fn next_error<'a>(
         }
         if b.checks
             .iter()
-            .any(|(c, k)| *k == Kind::Error && const_bool(c) == Some(false))
+            .any(|(c, k)| k.raises() && const_bool(c) == Some(false))
         {
             return Found::Refused(
                 "Next raises an error whose message the staging does not keep".into(),
@@ -258,7 +258,7 @@ fn invariant_error<'a>(
     match cx
         .checks
         .iter()
-        .find(|(c, k)| *k == Kind::Error && const_bool(c) != Some(true))
+        .find(|(c, k)| k.raises() && const_bool(c) != Some(true))
     {
         Some((c, _)) if const_bool(c).is_none() => {
             Found::Refused(format!("a check of the invariant is not constant: {c}"))

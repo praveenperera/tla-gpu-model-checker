@@ -215,7 +215,7 @@ fn prune_by_bytes_evicts_least_recently_used_models() {
 
     let o = cache(&["cache", "prune", "--max-bytes", "5000"], t.path());
     ok(&o);
-    assert!(stdout(&o).contains("removed 2 models"), "{}", stdout(&o));
+    assert!(stdout(&o).contains("removed 2 entries"), "{}", stdout(&o));
     assert!(!models.join(OLD).exists());
     assert!(!models.join(MID).exists());
     assert!(models.join(NEW).join("zero/abc/model.c").exists());
@@ -592,6 +592,8 @@ fn doctor_reports_a_ready_machine() {
     assert_eq!(v["generator"]["ok"], true);
     assert_eq!(v["generator"]["path"], generator().to_str().unwrap());
     assert_eq!(v["generator"]["version"], env!("CARGO_PKG_VERSION"));
+    assert_eq!(v["runtime"]["embedded"], true);
+    assert_eq!(v["runtime"]["error"], serde_json::Value::Null);
     assert!(v["cpu"]["cores"].as_u64().unwrap() >= 1);
     assert_eq!(v["cpu"]["cranelift"]["ok"], true);
     assert!(v["cpu"]["cranelift"]["target"].is_string());

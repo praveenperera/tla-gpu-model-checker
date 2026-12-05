@@ -18,7 +18,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_TABLE_FULL, Totals, check_err};
 use crate::cset;
-use crate::generated::{Auto, FpTable, GenSink, InvFailure, Level, NoRoom, Owed, PrunedFail, Room, Sizing, Spec, TraceArgs, WRITES_REGISTERS, Worker, chunks_of, expand_from, grown, human_bytes, par_over, summary, writes_registers};
+use crate::generated::{Auto, FpTable, GenSink, InitStop, InvFailure, Level, NoRoom, Owed, PrunedFail, Room, Sizing, Spec, TraceArgs, WRITES_REGISTERS, Worker, chunks_of, expand_from_at, grown, human_bytes, par_over, summary, writes_registers};
 use crate::spill::cpu::Cpu;
 use crate::spill::{Counts, Engine, Expanded, Faults, Handed, Misses};
 use crate::trace::{self, PrunedChecks, Target};
@@ -51,6 +51,40 @@ struct Seen {
     states: u64,
     /// The least depth of one, counting an initial state as 1 as TLC counts a trace's states
     depth: u64,
+    /// Where the search first met one
+    first: Met,
+}
+
+/// Where the search met a failure: the level it expanded, 0 for the initial states, and the
+/// place in that level of the state it expanded, which orders failures in one level as a
+/// search by one worker meets them. The spill tier checks states apart from the ones that
+/// generated them, so it knows no place
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct Met {
+    level: u64,
+    place: Option<u64>,
+}
+
+impl Met {
+    /// At `place` of `level`
+    fn at(level: u64, place: u64) -> Self {
+        Self { level, place: Some(place) }
+    }
+
+    /// Somewhere in `level`
+    fn somewhere(level: u64) -> Self {
+        Self { level, place: None }
+    }
+
+    /// The earlier of `self` and `o`; in one level, a failure met at an unknown place may come
+    /// first, so the place is known only when both are
+    fn earlier(self, o: Met) -> Met {
+        match self.level.cmp(&o.level) {
+            std::cmp::Ordering::Less => self,
+            std::cmp::Ordering::Greater => o,
+            std::cmp::Ordering::Equal => Met { level: self.level, place: self.place.zip(o.place).map(|(a, b)| a.min(b)) },
+        }
+    }
 }
 
 /// The failures one worker saw
@@ -58,30 +92,32 @@ struct Seen {
 struct Found(BTreeMap<Failure, Seen>);
 
 impl Found {
-    fn note(&mut self, f: Failure, depth: u64) {
-        let s = self.0.entry(f).or_insert(Seen { states: 0, depth });
+    fn note(&mut self, f: Failure, depth: u64, at: Met) {
+        let s = self.0.entry(f).or_insert(Seen { states: 0, depth, first: at });
         s.states += 1;
         s.depth = s.depth.min(depth);
+        s.first = s.first.earlier(at);
     }
 
     fn merge(&mut self, other: Found) {
         for (f, o) in other.0 {
-            let s = self.0.entry(f).or_insert(Seen { states: 0, depth: o.depth });
+            let s = self.0.entry(f).or_insert(Seen { states: 0, ..o });
             s.states += o.states;
             s.depth = s.depth.min(o.depth);
+            s.first = s.first.earlier(o.first);
         }
     }
 }
 
-/// Notes the invariants a new state at `depth` fails: TLC's -continue checks every invariant
-/// on an initial state, and only up to the first that fails on a successor
-fn note_invariants<P: Spec>(found: &mut Found, s: &P::St, depth: u64) {
+/// Notes the invariants a new state at `depth`, met `at`, fails: TLC's -continue checks every
+/// invariant on an initial state, and only up to the first that fails on a successor
+fn note_invariants<P: Spec>(found: &mut Found, s: &P::St, depth: u64, at: Met) {
     if depth == 1 {
-        P::invariant_failures(s, &mut |code| found.note(Failure::Invariant(code), depth));
+        P::invariant_failures(s, &mut |code| found.note(Failure::Invariant(code), depth, at));
     } else {
         let code = P::invariants_hold(s);
         if code != 0 {
-            found.note(Failure::Invariant(code), depth);
+            found.note(Failure::Invariant(code), depth, at);
         }
     }
 }
@@ -94,6 +130,8 @@ struct Noting<'k, P: Spec, K> {
     inner: &'k mut K,
     found: Found,
     depth: u64,
+    /// Where the state being expanded sits
+    at: Met,
     overflowed: bool,
     _p: PhantomData<P>,
 }
@@ -113,24 +151,24 @@ impl<P: Spec, K: GenSink<P::St>> GenSink<P::St> for Noting<'_, P, K> {
 
     fn pruned(&mut self, code: u32) {
         match PrunedFail::parse::<P>(code) {
-            PrunedFail::Invariant(c) => self.found.note(Failure::Invariant(c), self.depth + 1),
+            PrunedFail::Invariant(c) => self.found.note(Failure::Invariant(c), self.depth + 1, self.at),
             PrunedFail::Truncated => self.overflowed = true,
             PrunedFail::Property { .. } => {}
         }
     }
 }
 
-/// Expands `s`, a state of the level at `depth`, into `sink`; the failures it shows: a
+/// Expands `s`, a state of the level at `depth` met `at`, into `sink`; the failures it shows: a
 /// deadlock when `deadlock`, a successor outside the encoding, and the pruned successors that
 /// fail an invariant. A failing state is explored on, as TLC's -continue explores it
-fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: bool, depth: u64, sink: &mut K) -> Found {
-    let mut n = Noting::<P, K> { inner: sink, found: Found::default(), depth, overflowed: false, _p: PhantomData };
+fn expand_noting<P: Spec, K: GenSink<P::St>>(s: &P::St, inline: bool, deadlock: bool, depth: u64, at: Met, sink: &mut K) -> Found {
+    let mut n = Noting::<P, K> { inner: sink, found: Found::default(), depth, at, overflowed: false, _p: PhantomData };
     if P::successors(s, inline, &mut n) == 0 && deadlock {
-        n.found.note(Failure::Deadlock, depth);
+        n.found.note(Failure::Deadlock, depth, at);
     }
 
     if n.overflowed {
-        n.found.note(Failure::Overflow, depth);
+        n.found.note(Failure::Overflow, depth, at);
     }
 
     n.found
@@ -143,8 +181,9 @@ struct Sink<'a, P: Spec> {
     probes: u64,
     room: NoRoom,
     next: Vec<P::St>,
-    /// Successors the table had no room for, not yet known to be new (`NoRoom::Wait`)
-    pending: Vec<P::St>,
+    /// Successors the table had no room for, not yet known to be new (`NoRoom::Wait`), with
+    /// where the state that generated them sits so a grown table keeps TLC's ordering
+    pending: Vec<(P::St, Met)>,
     /// New successors the table had no room for, noted already (`NoRoom::Owe`)
     owed: Owed<P::St>,
     gen_all: u64,
@@ -154,12 +193,16 @@ struct Sink<'a, P: Spec> {
     full: bool,
     /// Depth of the states this sink takes in
     depth: u64,
+    /// Where the state being expanded, or for Init the initial state taken in, sits
+    at: Met,
     found: Found,
 }
 
 impl<'a, P: Spec> Sink<'a, P> {
     fn new(table: &'a FpTable, depth: u64, room: NoRoom) -> Self {
-        Self { table, probes: room.probes(table), room, next: Vec::new(), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, found: Found::default() }
+        // the caller sets the place of each state it expands
+        let at = Met::somewhere(depth - 1);
+        Self { table, probes: room.probes(table), room, next: Vec::new(), pending: Vec::new(), owed: Owed::default(), gen_all: 0, gen_in: 0, added: 0, full: false, depth, at, found: Found::default() }
     }
 
     /// Adds `s` to the table and, when it is new, checks it and keeps it for the next level
@@ -170,7 +213,7 @@ impl<'a, P: Spec> Sink<'a, P> {
             1 => self.fresh(s),
             _ => match self.room {
                 NoRoom::Stop => self.full = true,
-                NoRoom::Wait => self.pending.push(*s),
+                NoRoom::Wait => self.pending.push((*s, self.at)),
                 NoRoom::Owe => {
                     if self.owed.take(s, fp) {
                         self.fresh(s);
@@ -183,7 +226,7 @@ impl<'a, P: Spec> Sink<'a, P> {
     /// Counts the new state `s`, notes its invariants and keeps it for the next level
     fn fresh(&mut self, s: &P::St) {
         self.added += 1;
-        note_invariants::<P>(&mut self.found, s, self.depth);
+        note_invariants::<P>(&mut self.found, s, self.depth, self.at);
         self.next.push(*s);
     }
 }
@@ -220,8 +263,8 @@ struct Part<P: Spec> {
     gen_in: u64,
     added: u64,
     next: Vec<Vec<P::St>>,
-    /// Successors the table had no room for, not yet known to be new
-    pending: Vec<P::St>,
+    /// Successors the table had no room for, not yet known to be new, with their places
+    pending: Vec<(P::St, Met)>,
     /// New successors the table had no room for, noted already
     owed: Owed<P::St>,
     found: Found,
@@ -292,7 +335,20 @@ pub fn run<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, t: TraceArgs,
     let mut out = summary::<P>("cpu", &tot, secs, extra);
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
+    if let Some(m) = init_eval_error::<P>() {
+        out["status"] = json!("violations");
+        out["init_error"] = json!(m);
+    }
     Ok(out)
+}
+
+/// TLC's error a later branch of Init raises once the states before it are checked, as
+/// `--continue` reports it; a VIEW's error there is no such branch, and `--continue` refuses a VIEW
+fn init_eval_error<P: Spec>() -> Option<&'static str> {
+    match P::meta().init_error {
+        Some(InitStop::Eval(m)) => Some(m),
+        Some(InitStop::View) | None => None,
+    }
 }
 
 /// The search `run` reports: the totals, the failures and the summary's extra fields. The
@@ -321,7 +377,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
     // Init's states the CONSTRAINT prunes are checked too, as TLC checks them
     for &code in P::meta().init_pruned {
         if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(code) {
-            found.note(Failure::Invariant(c), 1);
+            found.note(Failure::Invariant(c), 1, Met::at(0, u64::MAX));
         }
     }
 
@@ -362,6 +418,11 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                             bail!("checker error: {why} the {} memory budget at depth {} with {held} states; {WRITES_REGISTERS}, which the compact set and spilling do not, so the search stops here", human_bytes(a.ram), tot.depth);
                         }
 
+                        // the spill tier expands on past Init, where TLC stops on the error
+                        if seed && init_eval_error::<P>().is_some() {
+                            bail!("checker error: {why} the {} memory budget among Init's {held} states, and Init raises an error after them, which the spill tier does not stop at; raise --auto-ram", human_bytes(a.ram));
+                        }
+
                         eprintln!("{why} the {} memory budget at depth {} with {held} states; moving to the compact set and spilling to {}", human_bytes(a.ram), tot.depth, a.dir.display());
                         let mut x = extra(&table, grows, grow_s);
                         x["auto"]["spilled"] = json!(true);
@@ -370,7 +431,7 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         found.merge(part.found);
                         let at = chunks.get(from).copied().unwrap_or((cur.len(), 0));
                         let acc = Counts { gen_all: part.gen_all, gen_in: part.gen_in, ..Default::default() };
-                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending, acc, deadlock };
+                        let r = Handed::<P> { tot, seed, cur, at, next: part.next, pending: part.pending.into_iter().map(|(s, _)| s).collect(), acc, deadlock };
                         let (tot, notes) = spilled::<P>(inline, threads, table, r, a, deadlock, &mut x)?;
                         found.merge(notes);
                         return Ok((tot, found, x));
@@ -383,7 +444,8 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
                         // the states that found no room go in now, as if their inserts had waited
                         std::mem::take(&mut part.owed).pay::<P>(&table)?;
                         let mut sink = Sink::<P>::new(&table, depth + 1, room);
-                        for s in std::mem::take(&mut part.pending) {
+                        for (s, met) in std::mem::take(&mut part.pending) {
+                            sink.at = met;
                             sink.admit(&s);
                         }
                         part.take(sink)?;
@@ -400,11 +462,16 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
             let level = Level { segs: &cur, chunks: &chunks };
             let sink = || Sink::<P>::new(&table, depth + 1, room);
             let (sinks, at) = if seed {
-                // Init's states go in on one thread, in the order Init lists them
-                expand_from(level, from, 1, trip, sink, |sink, s| sink.emit(s))
+                // Init's states go in on one thread, in the order Init lists them, which orders
+                // their failures
+                expand_from_at(level, from, 1, trip, sink, |sink, i, s| {
+                    sink.at = Met::at(0, i as u64);
+                    sink.emit(s);
+                })
             } else {
-                expand_from(level, from, threads, trip, sink, |sink, s| {
-                    let notes = expand_noting::<P, _>(s, inline, deadlock, depth, sink);
+                expand_from_at(level, from, threads, trip, sink, |sink, i, s| {
+                    sink.at = Met::at(depth, i as u64);
+                    let notes = expand_noting::<P, _>(s, inline, deadlock, depth, sink.at, sink);
                     sink.found.merge(notes);
                 })
             };
@@ -418,7 +485,9 @@ fn search<P: Spec>(inline: bool, threads: usize, sizing: &Sizing, deadlock: bool
         tot.gen_in += part.gen_in;
         tot.distinct += part.added;
         found.merge(part.found);
-        cur = part.next;
+        // a later branch of Init that raises stops TLC once the states before it are checked,
+        // after the violations they report
+        cur = if seed && init_eval_error::<P>().is_some() { Vec::new() } else { part.next };
         seed = false;
     }
 
@@ -454,7 +523,9 @@ impl<P: Spec> Engine for NotingCpu<P> {
 
     fn expand(&mut self, words: &[u64], seed: bool, out: &mut Misses) -> Result<Expanded> {
         let (inline, deadlock, depth) = (self.inline, self.deadlock, self.depth);
-        let (e, notes) = self.cpu.expand_by(words, seed, out, |sink, found: &mut Found, s| found.merge(expand_noting::<P, _>(s, inline, deadlock, depth, sink)))?;
+        // the tier's chunks keep no place in the level
+        let at = Met::somewhere(depth);
+        let (e, notes) = self.cpu.expand_by(words, seed, out, |sink, found: &mut Found, s| found.merge(expand_noting::<P, _>(s, inline, deadlock, depth, at, sink)))?;
         // a chunk that overflowed runs again, and notes its failures then
         if let Expanded::Done(_) = e {
             for n in notes {
@@ -467,7 +538,8 @@ impl<P: Spec> Engine for NotingCpu<P> {
     fn check_new(&mut self, words: &[u64]) -> Result<Faults> {
         let depth = self.depth + 1;
         let states = [words.chunks_exact(P::W).collect::<Vec<_>>()];
-        for n in par_over(&states, self.threads, Found::default, |f, w| note_invariants::<P>(f, &P::load(w), depth)) {
+        let at = Met::somewhere(self.depth);
+        for n in par_over(&states, self.threads, Found::default, |f, w| note_invariants::<P>(f, &P::load(w), depth, at)) {
             self.found.merge(n);
         }
         Ok(Faults::default())
@@ -534,6 +606,7 @@ fn kinds<P: Spec>(found: Found) -> Result<Vec<Kind>> {
                 k.failures.push(f);
                 k.seen.states += seen.states;
                 k.seen.depth = k.seen.depth.min(seen.depth);
+                k.seen.first = k.seen.first.earlier(seen.first);
             }
             None => kinds.push(Kind { inv, failures: vec![f], seen }),
         }
@@ -570,9 +643,15 @@ fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
             _ => best,
         });
         let mut v = json!({"kind": kind, "name": name, "states": k.seen.states, "depth": k.seen.depth, "trace": null, "text": null});
-        match path.map(|p| p.and_then(|p| trace::render::<P>(&p, k.inv))) {
+        if let Some(place) = k.seen.first.place {
+            v["first"] = json!([k.seen.first.level, place]);
+        }
+        match path.map(|p| p.and_then(|p| trace::render::<P>(&p, k.inv, PrunedChecks::Checked))) {
             Some(Ok(r)) => {
                 eprint!("{}", r.text);
+                // what the trace leads to, which tells a false Assert computing a successor
+                // from an overflow
+                v["violation"] = r.json["violation"].clone();
                 v["trace"] = r.json["trace"].clone();
                 v["text"] = json!(r.text);
             }
@@ -582,6 +661,15 @@ fn report<P: Spec>(kinds: &[Kind], threads: usize, t: TraceArgs) -> Vec<Value> {
                 v["trace_error"] = json!(e.to_string());
             }
             None => {}
+        }
+        // a successor overflow with no trace to name it still tells a false Assert or an
+        // evaluation error apart, which picks TLC's exit code
+        if kind == "encoding_overflow"
+            && name.is_none()
+            && v["violation"].is_null()
+            && let Some(f) = crate::generated::exploring_again::<P, _>(threads, |t| trace::overflow_fault::<P>(t, PrunedChecks::Checked))
+        {
+            v["violation"] = f.violation();
         }
 
         out.push(v);

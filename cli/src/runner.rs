@@ -11,6 +11,7 @@ use crate::cache::{self, Cache};
 use crate::gpu_build;
 use crate::outcome::{Stop, StopKind};
 use crate::runtime;
+use crate::symmetry_liveness::SymmetryLiveness;
 
 /// The model's name inside the runner: its module, and the prefix of its GPU kernels
 pub const MODEL_NAME: &str = "user_spec";
@@ -507,6 +508,9 @@ pub struct Bfs {
     /// `--continue`, which only the CPU driver takes
     pub continue_search: bool,
     pub diagnostics: Diagnostics,
+    /// How the CPU liveness pass checks temporal PROPERTIES under a SYMMETRY; the GPU driver
+    /// runs no liveness pass under one
+    pub symmetry_liveness: crate::symmetry_liveness::SymmetryLiveness,
 }
 
 /// `--simulate`: how many random behaviors to walk, how far, and the seed they derive from
@@ -534,8 +538,11 @@ pub struct RunOutput {
 
 pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
     let mut cmd = command_for(exe, plan);
-    let runner = exe.parts().0;
     let start = Instant::now();
+    if let Some(out) = run_in_process(exe, plan, &cmd) {
+        return Ok(out);
+    }
+    let runner = exe.parts().0;
     let failed =
         |e: std::io::Error| Stop::new(StopKind::Runner, format!("run {}: {e}", runner.display()));
     let checkpointing = matches!(&plan.search, Search::Bfs(b) if b.checkpoint.is_some());
@@ -591,6 +598,77 @@ pub fn run(exe: &Exe, plan: &RunPlan) -> Result<RunOutput, Stop> {
     })
 }
 
+/// Runs a zero-rustc runner's drivers in this process (`zero_rustc::inproc`) where they can
+/// run there: not for a search that saves checkpoints, which pauses on Ctrl-C and so keeps a
+/// process of its own. None when the run is the child's, or the output could not be captured
+fn run_in_process(exe: &Exe, plan: &RunPlan, cmd: &Command) -> Option<RunOutput> {
+    let Exe::Zero { model, cache, .. } = exe else {
+        return None;
+    };
+    let checkpointing = matches!(&plan.search, Search::Bfs(b) if b.checkpoint.is_some());
+    if checkpointing || !crate::zero_rustc::inproc::available() {
+        return None;
+    }
+    let start = Instant::now();
+    // the driver's command line is the child's after its `--`
+    let args: Vec<std::ffi::OsString> = cmd
+        .get_args()
+        .skip_while(|a| *a != "--")
+        .skip(1)
+        .map(ToOwned::to_owned)
+        .collect();
+    let spills = match &plan.search {
+        Search::Bfs(bfs) => spill_dirs(bfs, plan.skip_liveness),
+        _ => Vec::new(),
+    };
+    let pid = std::process::id();
+    let run = || crate::zero_rustc::inproc::run(model, cache.as_deref(), args);
+    let out = if spills.is_empty() {
+        run()
+    } else {
+        // a signal would end this process with the spill directory the drivers remove only as
+        // they return still on disk: hold it off, and on one remove the directory and die of it
+        let deferred = crate::proc::Deferred::start();
+        let done = std::sync::atomic::AtomicBool::new(false);
+        let out = std::thread::scope(|s| {
+            s.spawn(|| {
+                while !done.load(std::sync::atomic::Ordering::SeqCst) {
+                    if deferred.signalled() {
+                        remove_spill_dirs(&spills, pid);
+                        deferred.end();
+                    }
+                    std::thread::sleep(std::time::Duration::from_millis(20));
+                }
+            });
+            let out = run();
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            out
+        });
+        remove_spill_dirs(&spills, pid);
+        // dies of a signal that came as the run ended, now the directory is gone
+        drop(deferred);
+        out
+    }
+    .ok()?;
+    // what a run that stopped on an error left behind; a run killed by a signal leaves only
+    // an empty directory, as the spill tier unlinks its files once written
+    remove_spill_dirs(&spills, pid);
+    // the drivers hand their counts to the meter through a hook; a line they still wrote, as
+    // WARPSPEC_PROGRESS in this process's environment asks, stays out of the log as a runner
+    // child's does
+    let stderr = out
+        .stderr
+        .split_inclusive('\n')
+        .filter(|l| !crate::progress::runner_line(l))
+        .collect();
+    Some(RunOutput {
+        success: out.success,
+        stdout: out.stdout,
+        stderr,
+        seconds: start.elapsed().as_secs_f64(),
+    })
+}
+
 /// The directory an auto-sized CPU table spills to, when `bfs` runs one
 fn auto_spill_dir(bfs: &Bfs) -> Option<&Path> {
     // the dump and coverage's labeled search keeps a visited set of its own, so only an
@@ -605,9 +683,15 @@ fn auto_spill_dir(bfs: &Bfs) -> Option<&Path> {
 /// may have one: `gen-cpu-bfs` without `--skip-liveness` or `--continue`, which checks safety
 /// only
 fn live_spill_dir(bfs: &Bfs, skip_liveness: bool) -> Option<&Path> {
-    (!bfs.gpu && !skip_liveness && !bfs.continue_search)
+    cpu_liveness_pass(bfs, skip_liveness)
         .then_some(bfs.auto_spill_dir.as_deref())
         .flatten()
+}
+
+/// Whether the run may have the CPU liveness pass: `gen-cpu-bfs` without `--skip-liveness` or
+/// `--continue`
+fn cpu_liveness_pass(bfs: &Bfs, skip_liveness: bool) -> bool {
+    !bfs.gpu && !skip_liveness && !bfs.continue_search
 }
 
 /// The directories the runner may spill to, each holding a directory of the runner's own
@@ -635,18 +719,32 @@ fn remove_spill_dirs(dirs: &[&Path], pid: u32) {
                 .to_str()
                 .is_some_and(|n| n.starts_with(&prefix))
             {
-                let _ = std::fs::remove_dir_all(e.path());
+                // a search still running in this process may add a file as the directory goes,
+                // which fails the removal, so it tries again
+                for _ in 0..100 {
+                    match std::fs::remove_dir_all(e.path()) {
+                        Err(err) if err.kind() != std::io::ErrorKind::NotFound => {
+                            std::thread::sleep(std::time::Duration::from_millis(1));
+                        }
+                        _ => break,
+                    }
+                }
             }
         }
     }
 }
 
 /// What runs a check: a runner rustc built with the model compiled in, or `warpspec` itself
-/// running the host drivers over a model compiled without rustc (`zero_rustc`)
+/// running the host drivers over a model compiled without rustc (`zero_rustc`), in this
+/// process or a child, with the cache whose compiled code it loads
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Exe {
     Built(PathBuf),
-    Zero { warpspec: PathBuf, model: ZeroModel },
+    Zero {
+        warpspec: PathBuf,
+        model: ZeroModel,
+        cache: Option<PathBuf>,
+    },
 }
 
 /// A model `warpspec __runner` runs: compiled by Cranelift in the runner process from the
@@ -664,15 +762,22 @@ impl Exe {
     fn parts(&self) -> (&Path, Vec<std::ffi::OsString>, Vec<std::ffi::OsString>) {
         match self {
             Exe::Built(p) => (p, Vec::new(), vec!["--model".into(), MODEL_NAME.into()]),
-            Exe::Zero { warpspec, model } => {
-                let lead = vec![
+            Exe::Zero {
+                warpspec,
+                model,
+                cache,
+            } => {
+                let mut lead = vec![
                     "__runner".into(),
                     "--model".into(),
                     model.model.clone().into_os_string(),
                     "--description".into(),
                     model.description.clone().into_os_string(),
-                    "--".into(),
                 ];
+                if let Some(c) = cache {
+                    lead.extend(["--code-cache".into(), c.clone().into_os_string()]);
+                }
+                lead.push("--".into());
                 (warpspec, lead, vec!["--installed".into()])
             }
         }
@@ -745,6 +850,13 @@ pub fn command_for(exe: &Exe, plan: &RunPlan) -> Command {
             }
             if let Some(d) = live_spill_dir(bfs, plan.skip_liveness) {
                 cmd.arg("--live-spill-dir").arg(d);
+            }
+            // the runner's default is the sound check over every state
+            if cpu_liveness_pass(bfs, plan.skip_liveness)
+                && bfs.symmetry_liveness == SymmetryLiveness::Orbits
+            {
+                cmd.arg("--symmetry-liveness")
+                    .arg(bfs.symmetry_liveness.name());
             }
             if let (false, Some(c)) = (bfs.gpu, &bfs.checkpoint) {
                 if let Some(d) = &c.dir {
@@ -1004,6 +1116,7 @@ mod tests {
                     gpu,
                     trace_limit: None,
                     continue_search: false,
+                    symmetry_liveness: SymmetryLiveness::Orbits,
                     diagnostics: Diagnostics {
                         dump: Some(StateDump {
                             path: "/d.dot".into(),
@@ -1066,6 +1179,7 @@ mod tests {
                     trace_limit: None,
                     continue_search,
                     diagnostics,
+                    symmetry_liveness: SymmetryLiveness::Unreduced,
                 })),
             };
             command_for(&Exe::Built("/r".into()), &plan)

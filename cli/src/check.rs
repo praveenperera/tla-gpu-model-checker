@@ -12,12 +12,16 @@ use crate::cache::{self, Cache};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
-use crate::generator::{self, AfterCheck, GenFlags, Generated, Ints, Lowering};
+use crate::generator::{self, AfterCheck, EffectMode, GenFlags, Generated, Ints, Lowering};
 use crate::nvrtc_install;
-use crate::outcome::{Diagnostics, Failure, Stop, StopKind, Verdict, parse_runner};
+use crate::outcome::{
+    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
+};
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
 use crate::runtime;
+use crate::symmetry_liveness::{SymmetryLiveness, SymmetryRun};
+use crate::widen;
 use crate::zero_rustc;
 
 /// `--threads`
@@ -147,6 +151,8 @@ pub struct CheckOptions {
     pub dfid: Option<NonZeroU32>,
     /// Report no deadlock whatever the cfg says, a runner flag that keeps the cache key
     pub no_deadlock: bool,
+    /// Check again with a wider layout when a successor leaves the state encoding (`widen`)
+    pub auto_widen: bool,
     pub no_trace: bool,
     pub trace_limit: Option<u64>,
     /// `--continue`: search on past every failure and report them all
@@ -162,12 +168,24 @@ pub struct CheckOptions {
     pub diagnostics: runner::Diagnostics,
     /// `--diff-trace` and `--dump-trace-json`/`--dump-trace-tla`
     pub trace_output: crate::trace_dump::TraceOutput,
+    /// How temporal PROPERTIES under a SYMMETRY are checked: `warpspec check`'s
+    /// `--unsafe-symmetry-liveness`, or `warpspec tlc`'s default and `--sound-symmetry-liveness`;
+    /// None for a run that never checks them over the state graph (`warpspec conform`)
+    pub symmetry_liveness: Option<crate::symmetry_liveness::SymmetryRequest>,
 }
 
 impl CheckOptions {
     /// The CUDA device the check runs on: `--gpu-device`, or 0
     pub fn device(&self) -> usize {
         self.gpu_device.unwrap_or(0)
+    }
+
+    /// Whether a GPU backend traces a failure, `overflow` saying it is an overflow computing a
+    /// successor: that one always, as its action, site and fault pick what a wider layout
+    /// moves and TLC's exit code, which `--no-trace` must not change; `run` then leaves the
+    /// trace out of the report
+    pub fn traces(&self, overflow: bool) -> bool {
+        !self.no_trace || overflow
     }
 }
 
@@ -237,80 +255,314 @@ impl Inputs {
     }
 }
 
-/// Runs a whole check; every failure ends up as the report's verdict
+/// An invariant whose evaluation fails on an initial state is TLC's error computing the
+/// initial states (exit 75). The CPU and CUDA runners say so themselves; for a runner that
+/// does not, such as Metal's, a one-state trace to the failure shows it
+fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
+    let Verdict::Error(EvalError::Invariant(n)) = &*verdict else {
+        return;
+    };
+    if draft
+        .trace
+        .as_ref()
+        .and_then(serde_json::Value::as_array)
+        .is_some_and(|steps| steps.len() == 1)
+    {
+        *verdict = Verdict::Error(EvalError::InitInvariant(n.clone()));
+        if let Some(t) = &mut draft.trace_text {
+            let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
+            *t = format!("{}\n{rest}", crate::report::describe(verdict));
+        }
+    }
+}
+
+/// Runs a whole check; every failure ends up as the report's verdict. A check that stops on
+/// an encoding overflow computing a successor runs again from scratch with a wider layout
+/// while one holds the value (`widen`), and the report is the last run's
 pub fn run(mut opts: CheckOptions) -> Report {
     let start = Instant::now();
     // TLC's integer overflow is told from the failing state, and a POSTCONDITION reads the
-    // counterexample, so for either the trace is always built and `--no-trace` only leaves it
-    // out of the report; the verdict and its exit code are the same either way
+    // counterexample, so for either the trace is always built, as it is for an overflow
+    // computing a successor (`CheckOptions::traces`), and `--no-trace` only leaves it out of
+    // the report; the verdict and its exit code are the same either way
     let cfg = Inputs::resolve(&opts.spec, opts.cfg.as_deref())
         .ok()
         .map(|i| i.cfg);
     let postconditions = cfg
         .as_deref()
         .is_some_and(|c| !crate::postcondition::configured(c).is_empty());
-    let hide_trace = opts.no_trace
-        && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search));
-    if hide_trace {
+    let hide_trace = opts.no_trace;
+    if opts.no_trace
+        && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search))
+    {
         opts.no_trace = false;
     }
-    let mut draft = Draft::new(Some(&opts.spec));
-    draft.mode = match (opts.simulate, opts.dfid) {
-        (Some(_), _) => Mode::Simulate,
-        (None, Some(_)) => Mode::Dfid,
-        (None, None) => Mode::Exhaustive,
-    };
-    let mut after = None;
-    let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
-    if let Some(check) = after {
-        // every backend's trace is in the draft by now, so one pass explains them all, over the
-        // states' own variables, before the ALIAS rewrites them
-        if opts.generator.ints == Ints::Tlc {
-            crate::explain::apply(&check, &mut draft, &mut verdict);
+    let mut log = widen::Log::default();
+    let mut narrow: Option<Narrow> = None;
+    // every layout the check tries runs the generator its first run pinned
+    let mut generator = generator::CheckGenerator::default();
+    loop {
+        let mut draft = Draft::new(Some(&opts.spec));
+        draft.mode = match (opts.simulate, opts.dfid) {
+            (Some(_), _) => Mode::Simulate,
+            (None, Some(_)) => Mode::Dfid,
+            (None, None) => Mode::Exhaustive,
+        };
+        let mut after = None;
+        let mut verdict = run_into(&opts, &mut generator, &mut draft, &mut after)
+            .unwrap_or_else(Verdict::Stopped);
+        let unbuilt = match &verdict {
+            Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(s.message.clone()),
+            _ => None,
+        };
+        if let (Some(n), Some(why)) = (narrow.take(), unbuilt) {
+            // a wider layout can be too wide to pack (a flag widened for no need makes
+            // another value too wide), so the next one is tried, and with none left the
+            // narrow run's report stands
+            let tried = log.steps.pop().expect("a widening led to this run");
+            if let Some((&to, rest)) = n.rest.split_first() {
+                let step = widen::Step { to, ..tried };
+                eprintln!("warpspec: {}", step.describe());
+                opts.generator = to.apply(&n.flags);
+                log.steps.push(step);
+                narrow = Some(Narrow {
+                    rest: rest.to_vec(),
+                    ..n
+                });
+                continue;
+            }
+            let first = why.lines().next().unwrap_or_default().to_string();
+            opts.generator = n.flags;
+            (draft, verdict, after) = (n.draft, n.verdict, n.after);
+            log.cause = n.cause;
+            log.refused = Some(format!("the wider layout does not generate: {first}"));
+        } else {
+            log.cause = widen::Cause::of(&verdict, &draft.overflow_sites, draft.level_overflow);
+            if let Some(cause) = log.cause.clone() {
+                match next_room(&opts, &draft, &verdict, &log, &cause) {
+                    Ok(choices) => {
+                        let (&to, rest) = choices.split_first().expect("a wider room");
+                        let step = widen::Step {
+                            cause,
+                            action: overflow_action(&verdict),
+                            from: widen::Room::of(&opts.generator),
+                            to,
+                        };
+                        // stderr either way, as the rerun changes what the report describes
+                        eprintln!("warpspec: {}", step.describe());
+                        let flags = opts.generator.clone();
+                        opts.generator = to.apply(&flags);
+                        log.steps.push(step);
+                        narrow = Some(Narrow {
+                            draft,
+                            verdict,
+                            after,
+                            flags,
+                            cause: log.cause.clone(),
+                            rest: rest.to_vec(),
+                        });
+                        continue;
+                    }
+                    Err(why) => log.refused = why,
+                }
+            }
         }
-        if let Some(name) = crate::alias::configured(&check.cfg) {
-            let run = AliasRun {
-                name,
-                check: check.clone(),
-            };
-            crate::alias::apply(&run, &mut draft, &mut verdict);
+        // no wider run settled whether the successor that overflowed beside the failed
+        // invariant fails one TLC checks first, so neither that invariant nor its trace is
+        // surely TLC's, and the check stops on the overflow, whatever kept it from widening
+        if log.cause == Some(widen::Cause::SameLevel) {
+            unsettled_level(&opts, &mut draft, &mut verdict);
+            after = None;
         }
-        // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
-        if postconditions {
-            let settings = crate::postcondition::RunSettings {
-                workers: draft.threads.unwrap_or(1),
-                deadlock: !opts.no_deadlock
-                    && warpspec_syntax::cfg::parse_file(&check.cfg)
-                        .is_ok_and(|c| c.check_deadlock()),
-            };
-            crate::postcondition::apply(&check, &settings, &mut draft, &mut verdict);
+        if let Some(check) = after
+            && let Err(stop) = after_search(&opts, postconditions, &check, &mut draft, &mut verdict)
+        {
+            // what the passes before the stop rewrote is no longer TLC's answer, so the check
+            // reports no trace beside the stop
+            draft.trace = None;
+            draft.lasso_trace = None;
+            draft.trace_text = None;
+            draft.alias = None;
+            draft.postcondition = None;
+            verdict = Verdict::Stopped(stop);
         }
+        initial_invariant_error(&mut draft, &mut verdict);
+        if hide_trace {
+            draft.trace = None;
+            draft.lasso_trace = None;
+            draft.trace_text = None;
+        }
+        // the dumps hold the states as they print, through the ALIAS
+        opts.trace_output.apply(
+            &opts.generator.libs,
+            opts.simulate.is_some(),
+            &mut draft,
+            &mut verdict,
+        );
+        if let Some(why) = &log.refused {
+            note_to(
+                &mut draft,
+                &opts,
+                format!("not checked again with a wider layout: {why}"),
+            );
+        }
+        draft.auto_widen = Some((log, widen::Room::of(&opts.generator)));
+        draft.timings.total_s = start.elapsed().as_secs_f64();
+        return Report { draft, verdict };
     }
-    if hide_trace {
-        draft.trace = None;
-        draft.lasso_trace = None;
-        draft.trace_text = None;
-    }
-    // the dumps hold the states as they print, through the ALIAS
-    opts.trace_output.apply(
-        &opts.generator.libs,
-        opts.simulate.is_some(),
-        &mut draft,
-        &mut verdict,
-    );
-    draft.timings.total_s = start.elapsed().as_secs_f64();
-    Report { draft, verdict }
 }
 
-/// Runs the check into `report`, setting `after` once the generator and the inputs that
-/// evaluate the finished check's traces and POSTCONDITIONs are known
+/// Turns an invariant verdict whose level also overflowed computing a successor into that
+/// overflow, dropping the invariant's trace, which a wider layout's search might not take
+fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict) {
+    let failed = match &*verdict {
+        Verdict::Violated { property } => property.clone(),
+        Verdict::Error(EvalError::Invariant(n)) => n.clone(),
+        _ => unreachable!("a same-level cause names a failed invariant"),
+    };
+    *verdict = Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+        action: None,
+        site: None,
+    }));
+    draft.trace = None;
+    draft.lasso_trace = None;
+    draft.trace_text = None;
+    note_to(
+        draft,
+        opts,
+        format!(
+            "{failed} failed in a level where a successor left the encoding, which may fail an invariant TLC checks first, so the check stops on the overflow"
+        ),
+    );
+}
+
+/// The generator's passes over a finished check: TLC's integer errors, the ALIAS and the
+/// POSTCONDITIONs, which stop the check when its generator can no longer evaluate them
+fn after_search(
+    opts: &CheckOptions,
+    postconditions: bool,
+    check: &AfterCheck,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> Result<(), Stop> {
+    // every backend's trace is in the draft by now, so one pass explains them all, over the
+    // states' own variables, before the ALIAS rewrites them
+    if opts.generator.ints == Ints::Tlc {
+        crate::explain::apply(check, draft, verdict)?;
+    }
+    if let Some(name) = crate::alias::configured(&check.cfg) {
+        let run = AliasRun {
+            name,
+            check: check.clone(),
+        };
+        crate::alias::apply(&run, draft, verdict)?;
+    }
+    // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
+    if postconditions {
+        let settings = crate::postcondition::RunSettings {
+            workers: draft.threads.unwrap_or(1),
+            deadlock: !opts.no_deadlock
+                && warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.check_deadlock()),
+        };
+        crate::postcondition::apply(check, &settings, draft, verdict)?;
+    }
+    Ok(())
+}
+
+/// The last run that stopped on an overflow, kept while the wider layouts tried after it
+/// fail to generate: its report, the flags it ran under, and the rooms left to try
+struct Narrow {
+    draft: Draft,
+    verdict: Verdict,
+    after: Option<AfterCheck>,
+    flags: GenFlags,
+    cause: Option<widen::Cause>,
+    rest: Vec<widen::Room>,
+}
+
+/// The action an overflow in Next names, when its trace names one
+fn overflow_action(verdict: &Verdict) -> Option<String> {
+    match verdict {
+        Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action, .. })) => {
+            action.clone()
+        }
+        _ => None,
+    }
+}
+
+/// The rooms the next run of the check may get for an overflow at `cause`, in the order
+/// they are tried; `Err(None)` when auto-widening is off, else `Err` says why no wider layout
+/// is tried
+fn next_room(
+    opts: &CheckOptions,
+    draft: &Draft,
+    verdict: &Verdict,
+    log: &widen::Log,
+    cause: &widen::Cause,
+) -> Result<Vec<widen::Room>, Option<String>> {
+    // an error TLC raises, a value of a kind the encoding lacks, or a successor forked past
+    // what a run counts, is no layout's to hold
+    let fixed = matches!(cause, widen::Cause::EvalError | widen::Cause::Fork)
+        || matches!(cause, widen::Cause::Site(s) if s.kind == widen::SiteKind::Value);
+    if !opts.auto_widen || fixed {
+        return Err(None);
+    }
+    if opts.checkpoint.is_some() {
+        return Err(Some(
+            "a checkpoint holds states of one layout, so --checkpoint and --recover never widen it; pass a larger --int-bits or --seq-words, or --seq-cap-room, from the start".into(),
+        ));
+    }
+    // a --continue search goes on past every violation, so on a spec with no bound a wider
+    // rerun would search until the table fills, where this one has violations to report; it
+    // lists the overflow it skipped, so the search is known to be incomplete
+    if let Verdict::Violations { found, .. } = verdict
+        && found
+            .all()
+            .iter()
+            .any(|f| f.failure != Failure::EncodingOverflow(None))
+    {
+        return Err(Some(
+            "--continue had found violations already, and a wider search past the overflow may not end; pass a larger --int-bits or --seq-words, or --seq-cap-room, to search past it".into(),
+        ));
+    }
+    if draft.effects {
+        return Err(Some(
+            "evaluating the constants read or wrote outside the spec, which a second run would do again".into(),
+        ));
+    }
+    if log.steps.len() >= widen::MAX_WIDENINGS {
+        return Err(Some(format!(
+            "it was widened {} times already",
+            widen::MAX_WIDENINGS
+        )));
+    }
+    // the last widening left this check's bound where it was, so the flag does not set it;
+    // a cut's own refusal says why once `--seq-cap-room` is set
+    if let (widen::Cause::Site(s), Some(last)) = (cause, log.steps.last())
+        && last.cause == *cause
+        && s.kind != widen::SiteKind::Cut
+    {
+        return Err(Some(format!(
+            "{}, which the last widening did not move",
+            cause.describe()
+        )));
+    }
+    widen::Room::of(&opts.generator)
+        .choices(cause)
+        .map_err(Some)
+}
+
+/// Runs the check into `report` with the check's `generator`, setting `after` once the
+/// generator and the inputs that evaluate the finished check's traces and POSTCONDITIONs are
+/// known
 fn run_into(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Verdict, Stop> {
     // `ready` keeps the scratch space the runner reads until this function returns
-    let mut ready = match prepare(opts, report, after)? {
+    let mut ready = match prepare(opts, generator, report, after)? {
         Prep::Ready(r) => r,
         Prep::Done(v) => return Ok(v),
     };
@@ -318,6 +570,12 @@ fn run_into(
     let cuda_found = ready.cuda_found.take();
     if opts.build_only {
         return Ok(Verdict::Built);
+    }
+    // set for the search, whose live header prints TLC's warning from it, and cleared below
+    // unless the liveness pass ran
+    report.symmetry_liveness = ready.symmetry_liveness.take();
+    if let Some(run) = report.symmetry_liveness.as_ref().filter(|r| r.announced()) {
+        note_to(report, opts, run.note());
     }
 
     let mut plan = run_plan(opts, gpu);
@@ -346,6 +604,7 @@ fn run_into(
     // the cache is on a disk the user chose for builds, where /tmp may be memory
     if let Search::Bfs(b) = &mut plan.search {
         b.auto_spill_dir = Some(cache.spill_dir());
+        b.symmetry_liveness = report.symmetry_liveness.as_ref().map_or_default(|r| r.mode);
     }
     // a GPU simulation's failing behavior, walked again alone for its trace
     if let (Search::Simulate(sim), Some(behavior)) =
@@ -361,6 +620,7 @@ fn run_into(
     let output = match runner::run(exe, &plan) {
         Ok(o) => o,
         Err(e) => {
+            report.symmetry_liveness = None;
             return without_trace(
                 opts,
                 report,
@@ -371,10 +631,15 @@ fn run_into(
         }
     };
     let mut parsed = parse_runner(output.success, &output.stdout, &output.stderr);
+    // the runner names an overflow beside the invariant a level failed, whose successor may
+    // fail an invariant TLC checks first
+    let rerun_overflow = crate::outcome::level_overflowed(&output.stderr);
+    report.level_overflow = rerun_overflow;
     if opts.continue_search {
         continued(report, opts, &mut parsed.verdict);
     }
     // a CUDA check reran the CPU runner for the trace, and keeps the GPU search's log
+    let found_overflow = cuda_found.as_ref().is_some_and(|f| f.level_overflow);
     let settled = cuda_found.map(|f| f.settle(&parsed)).transpose()?;
     // a rerun that kept another state for a view traced another failure, if any
     if settled.as_ref().is_none_or(|s| s.traced) {
@@ -383,8 +648,20 @@ fn run_into(
         report.trace_text = parsed.trace_text;
     }
     if let Some(s) = settled {
+        // a rerun that traced none of the GPU's failure says nothing of the GPU's level, so
+        // the layout widens by the GPU search's own overflow
+        report.level_overflow = if s.traced {
+            rerun_overflow
+        } else {
+            found_overflow
+        };
         for n in s.notes {
             note_to(report, opts, n);
+        }
+        // a rerun that stopped on the same failure has counts that stand for TLC's totals
+        // where the verdict carries none
+        if s.traced && s.verdict.stats().is_none() {
+            report.stopped_bfs = parsed.stopped_bfs;
         }
         return Ok(s.verdict);
     }
@@ -399,9 +676,22 @@ fn run_into(
     report.prints.extend(parsed.prints);
     report.runner_log = parsed.log;
     report.runner = parsed.raw;
+    // the report says how the pass checked the PROPERTIES only once it ran, not when the
+    // runner refused the run or stopped before it
+    let pass_ran = report
+        .runner
+        .as_ref()
+        .is_some_and(|r| r["extra"].get("liveness").is_some());
+    if !pass_ran {
+        report.symmetry_liveness = None;
+    }
     report.stopped_dfid = parsed.stopped_dfid;
     report.stopped_bfs = parsed.stopped_bfs;
     report.diagnostics = Diagnostics::parse(report.runner.as_ref());
+    if let Some(c) = report.diagnostics.coverage.as_mut() {
+        c.list_untaken(&ready.actions);
+    }
+    crate::report::order_coverage(report);
     Ok(parsed.verdict)
 }
 
@@ -416,11 +706,13 @@ pub(crate) struct Ready {
     /// What a CUDA search found before the CPU runner reconstructs its trace
     pub cuda_found: Option<crate::cuda::Found>,
     pub cache: Cache,
+    /// Next's actions in the order TLC's coverage lists them (`Generated::actions`)
+    pub actions: Vec<String>,
+    /// How the liveness pass decides temporal PROPERTIES under a SYMMETRY, when it meets them
+    pub symmetry_liveness: Option<SymmetryRun>,
     /// The generation's scratch space, where a `--no-cache` check keeps the model the runner
-    /// reads, and an earlier generation whose record this one replayed: both live until the
-    /// runner is done
+    /// reads, which lives until the runner is done
     _files: GenFiles,
-    _earlier: Option<Generation>,
 }
 
 /// Where preparing a check ends: a runner to run, or a verdict reached before one was needed
@@ -429,10 +721,11 @@ pub(crate) enum Prep {
     Done(Verdict),
 }
 
-/// Resolves the inputs, generates the model and builds (or finds) what runs it, recording
-/// what it learns in `report`; `after` as for `run_into`
+/// Resolves the inputs, generates the model with the check's `generator` and builds (or
+/// finds) what runs it, recording what it learns in `report`; `after` as for `run_into`
 pub(crate) fn prepare(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Prep, Stop> {
@@ -444,12 +737,13 @@ pub(crate) fn prepare(
     if let Some(dir) = opts.generator.libs.iter().find(|d| !d.is_dir()) {
         return Err(usage(format!("--lib {} is not a directory", dir.display())));
     }
-    let gen_bin = generator::locate()?;
+    // one generator for the whole check: its generation and every evaluation after the search
+    let generator = generator.get()?;
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     *after = Some(AfterCheck {
-        gen_bin: gen_bin.clone(),
+        generator: generator.clone(),
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: opts.generator.clone(),
@@ -464,7 +758,7 @@ pub(crate) fn prepare(
         return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
     }
     let plan = GenPlan {
-        gen_bin,
+        generator,
         inputs: inputs.clone(),
         flags: opts.generator.clone(),
         modules: bundled.modules_dir(),
@@ -472,8 +766,8 @@ pub(crate) fn prepare(
         no_cache: opts.no_cache,
     };
     // the default backend probes for a GPU, and falls back to the CPU on a machine without a
-    // usable one; the CPU's generation runs beside the probe, and is dropped when a GPU is
-    // found
+    // usable one; the CPU's generation runs beside the probe, skipping the constants' prints
+    // and writes, as the check may not be the CPU's, and is dropped when a GPU is found
     let mut speculative = None;
     // checkpoints save the CPU search, so the default backend is the CPU's
     let choice = match (backend_choice(opts, report)?, &opts.checkpoint) {
@@ -486,7 +780,7 @@ pub(crate) fn prepare(
         let stop = cancel.clone();
         speculative = Some(Speculative {
             run: Some(std::thread::spawn(move || {
-                generate_for(&plan, &Backend::Cpu, true, Some(&stop))
+                generate_for(&plan, &Backend::Cpu, true, Run::Speculative(&stop))
             })),
             cancel,
         });
@@ -533,48 +827,11 @@ pub(crate) fn prepare(
     // a CPU check lowers the model for the zero-rustc backend unless rustc is asked for
     let zero = matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering();
     // the CPU's generation beside the probe is this check's when the probe fell back to it
-    let mut ready = None;
-    // one a GPU check stops, if it had already finished
-    let mut earlier = None;
-    if let Some(s) = speculative.as_mut()
-        && let Some(t) = s.run.take()
-    {
-        if zero {
-            ready = Some(t);
-        } else {
-            // a GPU check stops the CPU's generator now rather than waiting out its run
-            let finished = t.is_finished();
-            s.cancel.cancel();
-            let run = t.join();
-            if finished {
-                earlier = run.ok().and_then(Result::ok);
-            }
-        }
-    }
-    drop(speculative);
-    // a finished run already printed and wrote what the constants print and write, so this
-    // check's run does neither again and reads the files as that one found them; the earlier
-    // run's scratch space, which holds that record, lives until the check ends
-    let replayed = earlier
-        .as_ref()
-        .filter(|e: &&Generation| !e.generated.effects.is_empty());
-    let earlier_prints = replayed.map(|e| e.generated.prints.clone());
-    let plan = match replayed {
-        Some(e) => GenPlan {
-            flags: GenFlags {
-                no_effects: true,
-                io_replay: e.generated.io_record.clone(),
-                ..plan.flags.clone()
-            },
-            ..plan
-        },
-        None => plan,
-    };
-    let generation = match ready {
-        Some(t) => t
-            .join()
-            .unwrap_or_else(|_| generate_for(&plan, &backend, zero, None)),
-        None => generate_for(&plan, &backend, zero, None),
+    // and it skipped nothing; otherwise this check's own run prints and writes, once. A GPU
+    // check drops it, which stops its generator rather than waiting out its run
+    let generation = match speculative.filter(|_| zero).and_then(Speculative::finish) {
+        Some(g) => g,
+        None => generate_for(&plan, &backend, zero, Run::Check),
     };
     let Generation {
         files,
@@ -585,7 +842,7 @@ pub(crate) fn prepare(
         Ok(g) => g,
         // TLC prints what came before the ASSUME it stops on
         Err(f) => {
-            report.prints = earlier_prints.unwrap_or(f.prints);
+            report.prints = f.prints;
             return Ok(Prep::Done(*f.verdict));
         }
     };
@@ -620,7 +877,20 @@ pub(crate) fn prepare(
         }
         report.notes.push(n.clone());
     }
-    report.prints = earlier_prints.unwrap_or_else(|| generated.prints.clone());
+    // only the breadth-first search records a graph for the liveness pass; the others check the
+    // PROPERTIES on concrete behaviors or refuse temporal ones
+    let liveness_pass = opts.simulate.is_none()
+        && opts.dfid.is_none()
+        && opts.checkpoint.is_none()
+        && !opts.continue_search;
+    // announced once a search runs, so a refused or --build-only check says nothing of it
+    let symmetry_liveness = opts
+        .symmetry_liveness
+        .filter(|_| liveness_pass)
+        .and_then(|r| SymmetryRun::resolve(r, generated.under_symmetry.as_ref()));
+    report.prints = generated.prints.clone();
+    report.overflow_sites = generated.sites.clone();
+    report.effects = !generated.effects.is_empty();
 
     // what keeps the model off its GPU (liveness PROPERTIES, what the lowering refused) sends
     // it to the CPU before anything is built for the GPU
@@ -698,14 +968,14 @@ pub(crate) fn prepare(
         // from the zero-rustc runner like any CPU check's, so it needs no cargo either
         if matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering() {
             let stage = if zero {
-                zero_rustc_stage(opts, report, &generated, &files.cpu, &model_dir)
+                zero_rustc_stage(opts, report, &generated, &files.cpu, &model_dir, &cache)
             } else {
                 // a GPU check handed the model to the CPU, so its generation lowered it for
                 // the GPU only: lower it for the zero-rustc backend now
                 let dir = files.scratch.path().join("zero");
                 let zfiles = zero_rustc::ModelFiles::in_dir(&dir);
                 match lower_for_cpu(&plan, &zfiles, &generated) {
-                    Ok(g) => zero_rustc_stage(opts, report, &g, &zfiles, &model_dir),
+                    Ok(g) => zero_rustc_stage(opts, report, &g, &zfiles, &model_dir, &cache),
                     Err(why) => zero_unavailable(opts, report, why),
                 }
             };
@@ -787,8 +1057,9 @@ pub(crate) fn prepare(
         gpu,
         cuda_found,
         cache,
+        actions: generated.actions.clone(),
+        symmetry_liveness,
         _files: files,
-        _earlier: earlier,
     })))
 }
 
@@ -796,7 +1067,7 @@ pub(crate) fn prepare(
 /// beside the GPU probe
 #[derive(Clone)]
 struct GenPlan {
-    gen_bin: PathBuf,
+    generator: generator::Generator,
     inputs: Inputs,
     flags: GenFlags,
     /// The bundled modules, the generator's last `--lib`
@@ -815,7 +1086,7 @@ struct GenFiles {
     eligible: PathBuf,
 }
 
-/// A model generated for a backend, by the generator or recorded from an earlier run
+/// A model generated for a backend, by the generator or recorded from an earlier check
 struct Generation {
     files: GenFiles,
     generated: Generated,
@@ -831,6 +1102,29 @@ struct Generation {
 struct Speculative {
     run: Option<std::thread::JoinHandle<Result<Generation, generator::Failed>>>,
     cancel: crate::proc::Cancel,
+}
+
+impl Speculative {
+    /// Its outcome once the generator is done, when that stands for a run that performs the
+    /// constants' prints and writes: it had none to skip
+    fn finish(mut self) -> Option<Result<Generation, generator::Failed>> {
+        let outcome = self.run.take()?.join().ok()?;
+        let effects = match &outcome {
+            Ok(g) => &g.generated.effects,
+            Err(f) => &f.effects,
+        };
+        (!effects.any_skipped()).then_some(outcome)
+    }
+}
+
+/// Which run of the generator a check makes
+#[derive(Clone, Copy)]
+enum Run<'a> {
+    /// The CPU's, beside the GPU probe, which `Cancel` stops when a GPU takes the check; it
+    /// skips the constants' prints and writes, which the check may not be the one to make
+    Speculative(&'a crate::proc::Cancel),
+    /// The check's own, which prints and writes them as TLC does
+    Check,
 }
 
 impl Drop for Speculative {
@@ -851,7 +1145,7 @@ fn generate_for(
     plan: &GenPlan,
     backend: &Backend,
     zero: bool,
-    cancel: Option<&crate::proc::Cancel>,
+    run: Run,
 ) -> Result<Generation, generator::Failed> {
     let cache = &plan.cache;
     let scratch = cache.scratch("gen").map_err(|e| {
@@ -874,7 +1168,7 @@ fn generate_for(
     };
     let input_key = || {
         generator::input_key(
-            &plan.gen_bin,
+            plan.generator.path(),
             &plan.inputs.spec,
             &plan.inputs.cfg,
             &plan.flags,
@@ -891,9 +1185,9 @@ fn generate_for(
     // while the generator runs, since nothing can be recorded under a digest not yet known
     let known_digest = before
         .as_ref()
-        .and_then(|_| cache.known_exe_digest(&plan.gen_bin));
+        .and_then(|_| cache.known_exe_digest(plan.generator.path()));
     let digest_task = (before.is_some() && known_digest.is_none()).then(|| {
-        let (cache, bin) = (cache.clone(), plan.gen_bin.clone());
+        let (cache, bin) = (cache.clone(), plan.generator.path().to_path_buf());
         std::thread::spawn(move || cache.exe_digest(&bin))
     });
     let recorded = before
@@ -924,20 +1218,24 @@ fn generate_for(
             inputs_hit: true,
         });
     }
-    // what the constants' files held before this run wrote them stays in the scratch
-    // directory, for a second run that lowers the model for the CPU
-    let flags = GenFlags {
-        io_record: Some(files.scratch.path().join("io.json")),
-        ..plan.flags.clone()
+    let (effects, cancel) = match run {
+        Run::Speculative(c) => (EffectMode::Skip { replay: None }, Some(c)),
+        // what the constants' files held before this run wrote them stays in the scratch
+        // directory, for a second run that lowers the model for the CPU
+        Run::Check => (
+            EffectMode::Record(files.scratch.path().join("io.json")),
+            None,
+        ),
     };
     let generated = generator::generate(
-        &plan.gen_bin,
+        &plan.generator,
         &plan.inputs.spec,
         &plan.inputs.cfg,
         &files.out,
         (backend.gpu().is_some() || zero).then_some(files.eligible.as_path()),
         lowering,
-        &flags,
+        &plan.flags,
+        &effects,
         &plan.modules,
         cancel,
     )?;
@@ -1001,23 +1299,19 @@ fn lower_for_cpu(
     let dir = files.lowering_dir();
     std::fs::create_dir_all(dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
     // the first run already wrote and printed what the constants write and print, and this
-    // one reads the files as that one, or the one it replayed, found them
-    let flags = GenFlags {
-        no_effects: true,
-        io_replay: first
-            .io_record
-            .clone()
-            .or_else(|| plan.flags.io_replay.clone()),
-        ..plan.flags.clone()
+    // one reads the files as that one found them
+    let effects = EffectMode::Skip {
+        replay: first.io_record.clone(),
     };
     let g = generator::generate(
-        &plan.gen_bin,
+        &plan.generator,
         &plan.inputs.spec,
         &plan.inputs.cfg,
         &files.rust,
         Some(&dir.join("gpu.json")),
         Some((Lowering::Lir, &files.lir)),
-        &flags,
+        &plan.flags,
+        &effects,
         &plan.modules,
         None,
     )
@@ -1057,15 +1351,17 @@ fn zero_unavailable(
     }
 }
 
-/// The zero-rustc runner for a CPU check whose model the generator lowered for the CPU:
-/// Cranelift in the runner process. A model it cannot run goes to the rustc runner under
-/// `auto`, and stops the check under an explicit `--cpu-backend jit`
+/// The zero-rustc runner for a CPU check whose model the generator lowered for the CPU: the
+/// code Cranelift compiles, or the code cache holds, run by the host drivers in this process
+/// (or a child). A model it cannot run goes to the rustc runner under `auto`, and stops the
+/// check under an explicit `--cpu-backend jit`
 fn zero_rustc_stage(
     opts: &CheckOptions,
     report: &mut Draft,
     generated: &Generated,
     lowered: &zero_rustc::ModelFiles,
     model_dir: &Path,
+    cache: &Cache,
 ) -> Result<ZeroStage, Stop> {
     let explicit = opts.cpu_backend == CpuBackendChoice::Jit;
     let flag = if explicit {
@@ -1152,17 +1448,27 @@ fn zero_rustc_stage(
         Err(e) => return Err(build(format!("find the warpspec executable: {e}"))),
     };
 
-    match zero_rustc::jit::verify(files.lowering_dir(), &files) {
-        Ok(v) => Ok(ZeroStage::Run(Prepared {
+    // --no-cache compiles the model afresh and keeps nothing; a budget that does not parse
+    // stops the check, as a bad flag would
+    let code = if opts.no_cache {
+        None
+    } else {
+        let c = zero_rustc::code_cache::CodeCache::new(&cache.root)
+            .map_err(|e| Stop::new(StopKind::Usage, e))?;
+        Some(c)
+    };
+    match zero_rustc::jit::prepare(&files.rust, &files.description, code.as_ref()) {
+        Ok((cached, seconds)) => Ok(ZeroStage::Run(Prepared {
             exe: Exe::Zero {
                 warpspec,
                 model: runner::ZeroModel {
                     model: files.rust.clone(),
                     description: files.description.clone(),
                 },
+                cache: code.is_some().then(|| cache.root.clone()),
             },
-            cached: v.cached,
-            build_seconds: v.seconds,
+            cached,
+            build_seconds: seconds,
             cpu: Some(CpuBackend::Jit),
         })),
         Err(e) if explicit => Err(
@@ -1290,10 +1596,12 @@ fn continued(report: &mut Draft, opts: &CheckOptions, verdict: &mut Verdict) {
             );
         }
         Verdict::Violations { found, .. }
-            if found
-                .all()
-                .iter()
-                .any(|f| f.failure == Failure::EncodingOverflow(None)) =>
+            if found.all().iter().any(|f| {
+                matches!(
+                    f.failure,
+                    Failure::EncodingOverflow(None) | Failure::Next { .. }
+                )
+            }) =>
         {
             note_to(
                 report,
@@ -1369,6 +1677,7 @@ pub(crate) fn without_trace(
                 opts,
                 format!("no counterexample trace: {why}{}", stop.message),
             );
+            report.level_overflow = found.level_overflow;
             Ok(found.verdict.clone())
         }
         None => Err(stop),
@@ -1415,6 +1724,7 @@ pub fn run_plan(opts: &CheckOptions, gpu: bool) -> RunPlan {
             trace_limit: opts.trace_limit,
             continue_search: opts.continue_search,
             diagnostics: opts.diagnostics.clone(),
+            symmetry_liveness: SymmetryLiveness::default(),
         })),
     };
     RunPlan {
@@ -1435,7 +1745,7 @@ pub fn gen_only(
     cache_dir: Option<&Path>,
 ) -> Result<(), Verdict> {
     let inputs = Inputs::resolve(spec, Some(cfg))?;
-    let gen_bin = generator::locate()?;
+    let generator = generator::Generator::pin()?;
     let cache =
         Cache::locate(cache_dir).map_err(|e| Stop::new(StopKind::Usage, format!("{e:#}")))?;
     let bundled =
@@ -1443,13 +1753,14 @@ pub fn gen_only(
     let out = std::path::absolute(out)
         .map_err(|e| Stop::new(StopKind::Usage, format!("{}: {e}", out.display())))?;
     let g = generator::generate(
-        &gen_bin,
+        &generator,
         &inputs.spec,
         &inputs.cfg,
         &out,
         None,
         None,
         flags,
+        &EffectMode::Perform,
         &bundled.modules_dir(),
         None,
     );
@@ -1522,6 +1833,7 @@ mod tests {
             level: Vec::new(),
             replay: Some(0),
             view: false,
+            level_overflow: false,
         };
         let mut report = Draft::new(None);
         let v =
@@ -1542,9 +1854,12 @@ mod tests {
             gpu_blockers,
             lowered: None,
             prints: Vec::new(),
-            effects: Vec::new(),
+            effects: Default::default(),
+            under_symmetry: None,
+            sites: Vec::new(),
             seconds: 0.0,
             io_record: None,
+            actions: Vec::new(),
         }
     }
 

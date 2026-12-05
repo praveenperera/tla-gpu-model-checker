@@ -4,9 +4,17 @@
 //! hashes the least of a state and its images, which is constant on each orbit, so the
 //! distinct states found are the orbits TLC's least-value representative finds, whatever
 //! order either side compares in
+//!
+//! Permutations of disjoint sets of model values (`Permutations(A) \cup Permutations(B)`)
+//! generate the direct product of their groups. When the images show that no factor moves a
+//! bit another factor moves or reads (no variable holds values of both sets, say), the least
+//! image under the product is each factor's least image in its own bits, so `canon` finds it
+//! factor by factor, `|A|! + |B|!` images in place of `|A|! * |B|!`, with the same result to
+//! the bit. Any coupling, down to one field whose position one set picks and whose value the
+//! other remaps, keeps the whole group's images
 
 use crate::cv::{CV, R, Sym, Univ};
-use crate::ty::{Edge, Lay, Layout, Pos, Ty};
+use crate::ty::{Edge, KeySeg, Lay, Layout, Pos, Ty, clog2};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt::Write as _;
 
@@ -109,7 +117,7 @@ pub fn apply(c: &CV, p: &Perm) -> CV {
 /// `SUBSET {a}` and `[{a} -> BOOLEAN]` move with `a` the way their elements would
 fn apply_sym(s: &Sym, p: &Perm) -> Sym {
     match s {
-        Sym::Nat | Sym::Int | Sym::Str => s.clone(),
+        Sym::Nat | Sym::Int | Sym::Str | Sym::Any => s.clone(),
         Sym::Seq(x) => Sym::Seq(apply(x, p)),
         Sym::FuncSet(d, r) => Sym::FuncSet(apply(d, p), apply(r, p)),
         Sym::Subset(x) => Sym::Subset(apply(x, p)),
@@ -186,11 +194,51 @@ struct Cond {
     mask: u64,
 }
 
+/// The bits of a packed value, lowest first: one field, or one per word the value crosses
+/// when it is part of a sequence wider than a word (`Lay::Wide`). A value of at most 64 bits
+/// crosses at most one word boundary, so it has at most two
+#[derive(Clone, Debug)]
+struct Span {
+    parts: Vec<Pos>,
+}
+
+impl Span {
+    fn one(p: Pos) -> Span {
+        Span { parts: vec![p] }
+    }
+
+    fn width(&self) -> u32 {
+        self.parts.iter().map(|p| p.width).sum()
+    }
+
+    /// The part holding the low bits
+    fn lo(&self) -> Pos {
+        self.parts[0]
+    }
+
+    /// The part holding the high bits of a field that crosses a word boundary
+    fn hi(&self) -> Option<Pos> {
+        self.parts.get(1).copied()
+    }
+
+    /// The field holding the `width` bits at `off`, which must not cross a word boundary
+    fn piece(&self, off: u32, width: u32, path: &str) -> R<Pos> {
+        match sub(self, off, width).parts[..] {
+            [p] => Ok(p),
+            _ => Err(format!(
+                "{path}: SYMMETRY tests a field that crosses the word boundary of a sequence wider than a word, which is not supported"
+            )),
+        }
+    }
+}
+
 /// A field read from the source state, remapped through a table, and written to the image,
-/// when every one of `conds` holds
+/// when every one of `conds` holds: the table's value shifted right by `dshr`, so a value
+/// split across two destination fields is written as two lookups
 struct Look {
-    src: Pos,
+    src: Span,
     dst: Pos,
+    dshr: u32,
     tab: u32,
     conds: Vec<Cond>,
 }
@@ -208,10 +256,13 @@ struct Emit<'a> {
     /// remap tables, flat, shared across fields and elements by contents
     tables: &'a mut HashMap<Vec<u64>, u32>,
     flat: &'a mut Vec<u64>,
+    /// the sparse sets whose slots the image must sort again: (member count, slots), each in
+    /// the image
+    sorts: Vec<(Pos, Vec<Pos>)>,
 }
 
 /// The `width` bits at `off` within the field at `p`
-fn sub(p: &Pos, off: u32, width: u32) -> Pos {
+fn at(p: &Pos, off: u32, width: u32) -> Pos {
     Pos {
         id: p.id,
         w: p.w,
@@ -220,13 +271,80 @@ fn sub(p: &Pos, off: u32, width: u32) -> Pos {
     }
 }
 
+/// The `width` bits at `off` within the value at `s`
+fn sub(s: &Span, off: u32, width: u32) -> Span {
+    let mut parts = Vec::new();
+    let mut base = 0;
+    for p in &s.parts {
+        let end = base + p.width;
+        let (lo, hi) = (off.max(base), (off + width).min(end));
+        if lo < hi {
+            parts.push(at(p, lo - base, hi - lo));
+        }
+        base = end;
+    }
+    if parts.is_empty() {
+        // no bits, which have nothing to move
+        parts.push(at(&s.parts[0], 0, 0));
+    }
+    Span { parts }
+}
+
+/// Where each part of `s` ends, as offsets within the value
+fn ends(s: &Span) -> impl Iterator<Item = u32> + '_ {
+    s.parts.iter().scan(0, |end, p| {
+        *end += p.width;
+        Some(*end)
+    })
+}
+
 impl Emit<'_> {
-    fn copy(&mut self, a: &Pos, b: &Pos) {
+    /// Copies the bits of `a` into `b`, which has as many, split wherever either is
+    fn copy(&mut self, a: &Span, b: &Span) {
+        let n = a.width();
+        let mut cuts: Vec<u32> = [0, n]
+            .into_iter()
+            .chain(ends(a))
+            .chain(ends(b))
+            .filter(|&c| c <= n)
+            .collect();
+        cuts.sort_unstable();
+        cuts.dedup();
+        for c in cuts.windows(2) {
+            let (x, y) = (sub(a, c[0], c[1] - c[0]), sub(b, c[0], c[1] - c[0]));
+            self.copy_pos(&x.lo(), &y.lo());
+        }
+    }
+
+    fn copy_pos(&mut self, a: &Pos, b: &Pos) {
         if a.width == 0 {
             return;
         }
         let d = b.off as i32 - a.off as i32;
         *self.shifts.entry((b.w, a.w, d)).or_default() |= crate::stage::mask(a.width) << a.off;
+    }
+
+    /// Looks the field at `a` up in table `tab` and writes the value to `b`, a part at a time
+    /// when `b` is split
+    fn look(&mut self, a: &Span, b: &Span, tab: u32, conds: Vec<Cond>) {
+        // a table lists every code of its field, which is so narrow it crosses at most one
+        // word boundary
+        debug_assert!(
+            a.parts.len() <= 2,
+            "a looked-up field in {} parts",
+            a.parts.len()
+        );
+        let mut dshr = 0;
+        for &dst in &b.parts {
+            self.looks.push(Look {
+                src: a.clone(),
+                dst,
+                dshr,
+                tab,
+                conds: conds.clone(),
+            });
+            dshr += dst.width;
+        }
     }
 
     /// Offset of the table mapping each code of a `width`-bit field through `m`, and whether
@@ -256,7 +374,15 @@ impl Emit<'_> {
             Ty::Dyn => false,
             Ty::Int { .. } | Ty::Bool => true,
             Ty::Enum(u) | Ty::Set(u) => is_id(&remap(u, self.p, path)?),
-            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
+            // a shape that is a model value, rather than a field set, moves with its image
+            Ty::Var { shapes, fields } => {
+                let mut all = is_id(&remap(shapes, self.p, path)?);
+                for (n, t) in fields {
+                    all &= self.fixed(t, &format!("{path}.{n}"))?;
+                }
+                all
+            }
+            Ty::Rec(fs) => {
                 let mut all = true;
                 for (n, t) in fs {
                     all &= self.fixed(t, &format!("{path}.{n}"))?;
@@ -296,7 +422,16 @@ impl Emit<'_> {
             // the image of handle 0 is some other value's handle
             Ty::Dyn => true,
             Ty::Enum(u) => remap(u, self.p, path)?.first().is_some_and(|&j| j != 0),
-            Ty::Rec(fs) | Ty::Var { fields: fs, .. } => {
+            Ty::Var { shapes, fields } => {
+                let mut any = remap(shapes, self.p, path)?
+                    .first()
+                    .is_some_and(|&j| j != 0);
+                for (n, t) in fields {
+                    any |= self.reads_conds(t, &format!("{path}.{n}"))?;
+                }
+                any
+            }
+            Ty::Rec(fs) => {
                 let mut any = false;
                 for (n, t) in fs {
                     any |= self.reads_conds(t, &format!("{path}.{n}"))?;
@@ -318,31 +453,32 @@ impl Emit<'_> {
 
     /// Moves the image of the value of type `t` packed at `a` into `b`, inside one leaf;
     /// `conds` say when the value is present at all
-    fn leaf(&mut self, t: &Ty, a: &Pos, b: &Pos, conds: &[Cond], path: &str) -> R<()> {
+    fn leaf(&mut self, t: &Ty, a: &Span, b: &Span, conds: &[Cond], path: &str) -> R<()> {
         // a zero-width value has no bits to move, but its type must still hold its image
-        if self.fixed(t, path)? || a.width == 0 {
+        if self.fixed(t, path)? || a.width() == 0 {
             self.copy(a, b);
             return Ok(());
         }
         match t {
             Ty::Int { .. } | Ty::Bool => self.copy(a, b),
-            Ty::Dyn => self.dyns.push(Look {
-                src: *a,
-                dst: *b,
-                tab: 0,
-                conds: conds.to_vec(),
-            }),
+            Ty::Dyn => {
+                // a handle is read and written whole, so it must not cross a word boundary
+                let src = Span::one(a.piece(0, a.width(), path)?);
+                let dst = b.piece(0, b.width(), path)?;
+                self.dyns.push(Look {
+                    src,
+                    dst,
+                    dshr: 0,
+                    tab: 0,
+                    conds: conds.to_vec(),
+                });
+            }
             Ty::Enum(u) => {
                 let m = remap(u, self.p, path)?;
-                let (tab, zero) = self.table(&m, a.width);
+                let (tab, zero) = self.table(&m, a.width());
                 // absent bits are zero, and a table that keeps 0 keeps them so
                 let conds = if zero { Vec::new() } else { conds.to_vec() };
-                self.looks.push(Look {
-                    src: *a,
-                    dst: *b,
-                    tab,
-                    conds,
-                });
+                self.look(a, b, tab, conds);
             }
             Ty::Set(u) => {
                 for (i, j) in remap(u, self.p, path)?.into_iter().enumerate() {
@@ -386,21 +522,29 @@ impl Emit<'_> {
                 cap: Some(cap),
                 ..
             } => {
-                let lw = crate::ty::clog2(*cap as u128 + 1);
+                let lw = clog2(*cap as u128 + 1);
                 let ew = elem.width()?;
                 self.copy(&sub(a, 0, lw), &sub(b, 0, lw));
                 if ew == 0 {
                     // only the length is stored, and `fixed` has checked the elements' images
                     return Ok(());
                 }
+                // a sequence that fits one word holds fewer than 64 nonzero-width elements, so
+                // every length code has a bit in the mask; a wider one may not, and needs the
+                // test only where a lookup could turn an absent element's zero bits nonzero
+                if *cap >= 64 && self.reads_conds(elem, path)? {
+                    return Err(format!(
+                        "{path}: SYMMETRY remaps the elements of a sequence of up to {cap} elements, over the 63 whose presence it can test"
+                    ));
+                }
+                let len = a.piece(0, lw, path)?;
                 for i in 0..*cap as u32 {
-                    // a sequence of nonzero-width elements fits one word, so its length is
-                    // below 64 and every length code has a bit in the mask
-                    let longer = (i as u64 + 1..=*cap as u64).fold(0u64, |m, n| m | 1 << n);
+                    let longer =
+                        (i as u64 + 1..=(*cap as u64).min(63)).fold(0u64, |m, n| m | 1 << n);
                     let mut c = conds.to_vec();
                     c.push(Cond {
-                        w: a.w,
-                        off: a.off,
+                        w: len.w,
+                        off: len.off,
                         width: lw,
                         mask: longer,
                     });
@@ -423,8 +567,17 @@ impl Emit<'_> {
                 ));
             }
             Ty::Var { shapes, fields } => {
-                let sw = crate::ty::clog2(shapes.len() as u128);
-                self.copy(&sub(a, 0, sw), &sub(b, 0, sw));
+                let sw = clog2(shapes.len() as u128);
+                let m = remap(shapes, self.p, path)?;
+                if is_id(&m) {
+                    self.copy(&sub(a, 0, sw), &sub(b, 0, sw));
+                } else {
+                    // a shape that is a symmetric model value takes its image's index, as
+                    // an enum's code does; field sets name strings, which stay put
+                    let (tab, zero) = self.table(&m, sw);
+                    let conds = if zero { Vec::new() } else { conds.to_vec() };
+                    self.look(&sub(a, 0, sw), &sub(b, 0, sw), tab, conds);
+                }
                 let mut off = sw;
                 for (n, ft) in fields {
                     let fw = ft.width()?;
@@ -449,9 +602,10 @@ impl Emit<'_> {
                             .enumerate()
                             .filter(|(_, h)| **h)
                             .fold(0u64, |m, (i, _)| m | 1 << i);
+                        let tag = a.piece(0, sw, path)?;
                         c.push(Cond {
-                            w: a.w,
-                            off: a.off,
+                            w: tag.w,
+                            off: tag.off,
                             width: sw,
                             mask,
                         });
@@ -460,6 +614,113 @@ impl Emit<'_> {
                     self.leaf(ft, &x, &y, &c, &path_n)?;
                     off += fw;
                 }
+            }
+        }
+        Ok(())
+    }
+
+    /// The image of each member of a sparse set of members of type `t`, from slot `ps[i]`
+    /// into `qs[i]`. A slot holds a member's order key, whose leaves are the code's in
+    /// another order (`Ty::key_perm`), so the member's image is built over its code as
+    /// `leaf` builds any value's, and each bit it moves, and each field it looks up, is then
+    /// placed where the key holds it. An empty slot's lookups can write nonzero bits, which
+    /// the image clears when it sorts the slots
+    fn sparse(&mut self, t: &Ty, ps: &[Pos], qs: &[Pos], path: &str) -> R<()> {
+        let cw = t.width()?;
+        // the key bit of each code bit
+        let mut kb = vec![None; cw as usize];
+        // the key bits a set's member count takes, which no code bit does
+        let mut counts = Vec::new();
+        for (seg, d) in t.key_perm()? {
+            match seg {
+                KeySeg::Bits { off, w } => {
+                    for k in 0..w {
+                        kb[(off + k) as usize] = Some(d + k);
+                    }
+                }
+                // a member's bit lands reversed, and complemented, which a permutation of
+                // the members' bits keeps; the count above them stays as it is
+                KeySeg::Set { off, n } => {
+                    for i in 0..n {
+                        kb[(off + i) as usize] = Some(d + n - 1 - i);
+                    }
+                    counts.push((d + n, seg.width() - n));
+                }
+            }
+        }
+        let key = |b: u32| -> R<u32> {
+            kb.get(b as usize)
+                .copied()
+                .flatten()
+                .ok_or_else(|| format!("{path}: bit {b} of a member is not in its order key"))
+        };
+        // a field the key holds in a run of bits, as the code does
+        let run = |p: &Pos| -> R<u32> {
+            let d = key(p.off)?;
+            for k in 1..p.width {
+                if key(p.off + k)? != d + k {
+                    return Err(format!(
+                        "{path}: SYMMETRY remaps a field of a member that its order key does not hold whole"
+                    ));
+                }
+            }
+            Ok(d)
+        };
+        let code = Span::one(Pos {
+            id: 0,
+            w: 0,
+            off: 0,
+            width: cw,
+        });
+        let mut e = Emit {
+            p: self.p,
+            shifts: BTreeMap::new(),
+            looks: Vec::new(),
+            dyns: Vec::new(),
+            tables: &mut *self.tables,
+            flat: &mut *self.flat,
+            sorts: Vec::new(),
+        };
+        e.leaf(t, &code, &code, &[], path)?;
+        // a handle's image is computed in the arena, whose order keys the slots cannot sort
+        if !e.dyns.is_empty() {
+            return Err(format!(
+                "{path}: SYMMETRY over a sparse set of interned values is not supported"
+            ));
+        }
+        let (shifts, looks) = (e.shifts, e.looks);
+        for (a, b) in ps.iter().zip(qs) {
+            for (&(_, _, d), &mask) in &shifts {
+                for bit in (0..64).filter(|i| mask >> i & 1 != 0) {
+                    let to = (bit as i32 + d) as u32;
+                    self.copy_pos(&at(a, key(bit)?, 1), &at(b, key(to)?, 1));
+                }
+            }
+            for &(off, w) in &counts {
+                self.copy_pos(&at(a, off, w), &at(b, off, w));
+            }
+            for l in &looks {
+                let mut conds = Vec::with_capacity(l.conds.len());
+                for c in &l.conds {
+                    let p = Pos {
+                        id: 0,
+                        w: 0,
+                        off: c.off,
+                        width: c.width,
+                    };
+                    conds.push(Cond {
+                        w: a.w,
+                        off: a.off + run(&p)?,
+                        ..*c
+                    });
+                }
+                self.looks.push(Look {
+                    src: Span::one(at(a, run(&l.src.lo())?, l.src.lo().width)),
+                    dst: at(b, run(&l.dst)?, l.dst.width),
+                    dshr: 0,
+                    tab: l.tab,
+                    conds,
+                });
             }
         }
         Ok(())
@@ -493,27 +754,24 @@ impl Emit<'_> {
                     "{path}: record fields differ from its symmetric image's, so SYMMETRY does not apply"
                 ));
             }
-            (Lay::Leaf(a, t), Lay::Leaf(b, _)) => self.leaf(t, a, b, &[], path)?,
-            (Lay::Wide(a0, a1, t), Lay::Wide(b0, b1, t2)) => {
+            (Lay::Leaf(a, t), Lay::Leaf(b, _)) => {
+                self.leaf(t, &Span::one(*a), &Span::one(*b), &[], path)?
+            }
+            (Lay::Wide(ps, t), Lay::Wide(qs, t2)) => {
                 if encoding(t) != encoding(t2) {
                     return Err(format!(
                         "{path}: its type differs from its symmetric image's ({t:?} against {t2:?}), so SYMMETRY does not apply"
                     ));
                 }
-                if !self.fixed(t, path)? {
-                    return Err(format!(
-                        "{path}: SYMMETRY over a sequence wider than a word whose elements it permutes is not supported"
-                    ));
-                }
-                self.copy(a0, b0);
-                self.copy(a1, b1);
+                let (a, b) = (Span { parts: ps.clone() }, Span { parts: qs.clone() });
+                self.leaf(t, &a, &b, &[], path)?;
             }
             (Lay::Set(u, ps), Lay::Set(_, qs)) => {
                 let m = remap(u, self.p, path)?;
                 for (i, j) in m.iter().enumerate() {
-                    let a = sub(&ps[i / 64], (i % 64) as u32, 1);
-                    let b = sub(&qs[j / 64], (j % 64) as u32, 1);
-                    self.copy(&a, &b);
+                    let a = at(&ps[i / 64], (i % 64) as u32, 1);
+                    let b = at(&qs[j / 64], (j % 64) as u32, 1);
+                    self.copy_pos(&a, &b);
                 }
             }
             (Lay::Map { keys: u, .. }, Lay::Map { keys: u2, .. }) if u != u2 => {
@@ -556,17 +814,12 @@ impl Emit<'_> {
                         ));
                     }
                 };
-                let bit = |ps: &[Pos], i: usize| Pos {
-                    id: ps[i / 64].id,
-                    w: ps[i / 64].w,
-                    off: ps[i / 64].off + (i % 64) as u32,
-                    width: 1,
-                };
+                let bit = |ps: &[Pos], i: usize| at(&ps[i / 64], (i % 64) as u32, 1);
                 for (i, j) in m.iter().enumerate() {
                     let (a, b) = (bit(dom, i), bit(dom2, *j));
-                    self.copy(&a, &b);
+                    self.copy_pos(&a, &b);
                     let Some((tab, zero)) = tab else {
-                        self.copy(&vals[i], &vals2[*j]);
+                        self.copy_pos(&vals[i], &vals2[*j]);
                         continue;
                     };
                     // the value is looked up only where its key's domain bit is 1, unless the
@@ -582,24 +835,28 @@ impl Emit<'_> {
                         }]
                     };
                     self.looks.push(Look {
-                        src: vals[i],
+                        src: Span::one(vals[i]),
                         dst: vals2[*j],
+                        dshr: 0,
                         tab,
                         conds,
                     });
                 }
             }
-            // a permuted member would move to another slot to keep the slots sorted, which
-            // no per-leaf table does, so only a set the permutation leaves alone is supported
             (Lay::Sparse(t, n, ps), Lay::Sparse(_, m, qs)) => {
-                if !self.fixed(t, path)? {
-                    return Err(format!(
-                        "{path}: SYMMETRY permutes the members of a sparse set, which is not supported"
-                    ));
-                }
-                self.copy(n, m);
-                for (a, b) in ps.iter().zip(qs) {
-                    self.copy(a, b);
+                self.copy_pos(n, m);
+                if self.fixed(t, path)? {
+                    for (a, b) in ps.iter().zip(qs) {
+                        self.copy_pos(a, b);
+                    }
+                } else {
+                    let Ty::Sparse { elem, .. } = &**t else {
+                        return Err(format!("{path}: a sparse set's layout of {t:?}"));
+                    };
+                    self.sparse(elem, ps, qs, path)?;
+                    // a permuted member's key can land anywhere among the others', so the
+                    // image sorts its slots again
+                    self.sorts.push((*m, qs.clone()));
                 }
             }
             (Lay::Rec(fs), Lay::Rec(gs)) => {
@@ -634,13 +891,24 @@ struct Tables {
     /// (source word, left shift, right shift, source mask)
     shifts: Vec<(usize, u32, u32, u64)>,
     look_at: Vec<usize>,
-    /// (source word, source bit, width, destination bit, table, first condition, end)
-    looks: Vec<(usize, u32, u32, u32, u32, usize, usize)>,
+    looks: Vec<LookRow>,
     dyn_at: Vec<usize>,
     /// (source word, source bit, destination bit, first condition, end)
     dyns: Vec<(usize, u32, u32, usize, usize)>,
     conds: Vec<Cond>,
     cond_ix: HashMap<Vec<Cond>, usize>,
+    /// the sparse sets the image sorts, by the id of their member count's field
+    sorts: BTreeMap<usize, (Pos, Vec<Pos>)>,
+}
+
+/// One table lookup as `canon` reads it
+struct LookRow {
+    src: Span,
+    dst: Pos,
+    dshr: u32,
+    tab: u32,
+    c0: usize,
+    c1: usize,
 }
 
 impl Tables {
@@ -661,7 +929,7 @@ impl Tables {
         (at, at + cs.len())
     }
 
-    fn push(&mut self, e: Emit, words: usize) {
+    fn push(&mut self, e: &Image, words: usize) {
         for w in 0..words {
             self.shift_at.push(self.shifts.len());
             self.look_at.push(self.looks.len());
@@ -677,14 +945,34 @@ impl Tables {
             }
             for l in e.looks.iter().filter(|l| l.dst.w == w) {
                 let (c0, c1) = self.conds(&l.conds);
-                self.looks
-                    .push((l.src.w, l.src.off, l.src.width, l.dst.off, l.tab, c0, c1));
+                self.looks.push(LookRow {
+                    src: l.src.clone(),
+                    dst: l.dst,
+                    dshr: l.dshr,
+                    tab: l.tab,
+                    c0,
+                    c1,
+                });
             }
             for l in e.dyns.iter().filter(|l| l.dst.w == w) {
                 let (c0, c1) = self.conds(&l.conds);
-                self.dyns.push((l.src.w, l.src.off, l.dst.off, c0, c1));
+                self.dyns
+                    .push((l.src.lo().w, l.src.lo().off, l.dst.off, c0, c1));
             }
         }
+        for (n, slots) in &e.sorts {
+            self.sorts.entry(n.id).or_insert((*n, slots.clone()));
+        }
+    }
+
+    /// Whether some lookup reads or writes a field in two parts, or some image must sort a
+    /// sparse set's slots, which only the extended `canon` does
+    fn extended(&self) -> bool {
+        !self.sorts.is_empty()
+            || self
+                .looks
+                .iter()
+                .any(|l| l.src.hi().is_some() || l.dshr != 0)
     }
 }
 
@@ -717,21 +1005,278 @@ fn table_const(name: &str, ty: &str, items: Vec<String>, zero: &str) -> String {
 pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
     let mut tables = HashMap::new();
     let mut flat = Vec::new();
-    let mut t = Tables::default();
+    let images = images(layout, group, &mut tables, &mut flat)?;
+    Ok(tables_src(layout, &[images], &flat))
+}
+
+/// The images of the elements of `group` over `layout`, their remap tables added to `tables`
+/// and `flat`
+fn images(
+    layout: &Layout,
+    group: &[Perm],
+    tables: &mut HashMap<Vec<u64>, u32>,
+    flat: &mut Vec<u64>,
+) -> R<Vec<Image>> {
+    let mut out = Vec::new();
     for p in group {
         let mut e = Emit {
             p,
             shifts: BTreeMap::new(),
             looks: Vec::new(),
             dyns: Vec::new(),
-            tables: &mut tables,
-            flat: &mut flat,
+            tables: &mut *tables,
+            flat: &mut *flat,
+            sorts: Vec::new(),
         };
         for (n, l) in &layout.vars {
             e.mv(l, l, n)?;
         }
-        t.push(e, layout.words);
+        out.push(Image {
+            perm: p.clone(),
+            shifts: e.shifts,
+            looks: e.looks,
+            dyns: e.dyns,
+            sorts: e.sorts,
+        });
     }
+    Ok(out)
+}
+
+/// `canon` for a SYMMETRY group, with how it walks the group
+pub struct Canon {
+    pub src: String,
+    pub walk: Walk,
+}
+
+/// How `canon` finds a state's least image
+pub enum Walk {
+    /// Over every element of the group, of this order (the identity included)
+    Whole { order: usize },
+    /// Factor by factor, over a direct product of groups of these orders
+    Factored { orders: Vec<usize> },
+}
+
+impl Walk {
+    /// The group's order in decimal, exact however many factors multiply into it
+    pub fn order(&self) -> String {
+        match self {
+            Walk::Whole { order } => order.to_string(),
+            Walk::Factored { orders } => decimal_product(orders),
+        }
+    }
+
+    /// The images `canon` builds per state, the state itself included
+    pub fn images(&self) -> usize {
+        match self {
+            Walk::Whole { order } => *order,
+            Walk::Factored { orders } => orders.iter().map(|f| f - 1).sum::<usize>() + 1,
+        }
+    }
+}
+
+/// The product of `xs` in decimal, in base-10^9 limbs so no product overflows
+fn decimal_product(xs: &[usize]) -> String {
+    const BASE: u128 = 1_000_000_000;
+    // least significant limb first
+    let mut limbs: Vec<u128> = vec![1];
+    for &x in xs {
+        let mut carry = 0u128;
+        for l in &mut limbs {
+            let v = *l * x as u128 + carry;
+            *l = v % BASE;
+            carry = v / BASE;
+        }
+        while carry > 0 {
+            limbs.push(carry % BASE);
+            carry /= BASE;
+        }
+    }
+    let mut out = limbs.last().unwrap().to_string();
+    for l in limbs.iter().rev().skip(1) {
+        out.push_str(&format!("{l:09}"));
+    }
+    out
+}
+
+/// `canon` for the group the generators `gens` generate: factor by factor when the group is a
+/// direct product whose factors' images are independent over `layout` ([`independent`]), else
+/// over every element of the group
+pub fn canon(layout: &Layout, gens: &[Perm]) -> R<Canon> {
+    let comps = components(gens);
+    if comps.len() > 1 {
+        let mut tables = HashMap::new();
+        let mut flat = Vec::new();
+        let mut factors = Vec::new();
+        for c in &comps {
+            factors.push(images(layout, &group(c)?, &mut tables, &mut flat)?);
+        }
+        if independent(&factors, layout.words) {
+            return Ok(Canon {
+                src: tables_src(layout, &factors, &flat),
+                walk: Walk::Factored {
+                    orders: factors.iter().map(|f| f.len() + 1).collect(),
+                },
+            });
+        }
+    }
+    let g = group(gens)?;
+    Ok(Canon {
+        src: canon_src(layout, &g)?,
+        walk: Walk::Whole { order: g.len() + 1 },
+    })
+}
+
+/// The generators split by the model values they move: two generators that move a common
+/// value land in one part, so the parts move disjoint sets of values, commute, and generate
+/// the direct product of the groups each part generates. Parts keep the generators' order,
+/// by their first generator
+fn components(gens: &[Perm]) -> Vec<Vec<Perm>> {
+    let gens: Vec<&Perm> = gens.iter().filter(|p| !p.is_empty()).collect();
+    // union-find over generator indices, joined through the values they move
+    let mut parent: Vec<usize> = (0..gens.len()).collect();
+    fn root(parent: &mut [usize], mut i: usize) -> usize {
+        while parent[i] != i {
+            parent[i] = parent[parent[i]];
+            i = parent[i];
+        }
+        i
+    }
+    let mut owner: HashMap<&String, usize> = HashMap::new();
+    for (i, p) in gens.iter().enumerate() {
+        for v in p.keys().chain(p.values()) {
+            match owner.get(v) {
+                Some(&j) => {
+                    let (a, b) = (root(&mut parent, i), root(&mut parent, j));
+                    parent[a.max(b)] = a.min(b);
+                }
+                None => {
+                    owner.insert(v, i);
+                }
+            }
+        }
+    }
+    let mut parts: BTreeMap<usize, Vec<Perm>> = BTreeMap::new();
+    for (i, p) in gens.iter().enumerate() {
+        let r = root(&mut parent, i);
+        parts.entry(r).or_default().push((*p).clone());
+    }
+    parts.into_values().collect()
+}
+
+/// A group element's image over the layout: the masked shifts and lookups `Emit` made
+struct Image {
+    /// The element, which the arena applies to interned handles
+    perm: Perm,
+    shifts: BTreeMap<(usize, usize, i32), u64>,
+    looks: Vec<Look>,
+    /// Handles into the interned arena, permuted there
+    dyns: Vec<Look>,
+    /// Sparse sets whose slots must be sorted again
+    sorts: Vec<(Pos, Vec<Pos>)>,
+}
+
+/// Per word, a set of bit positions
+type Bits = Vec<u64>;
+
+fn set_field(b: &mut Bits, w: usize, off: u32, width: u32) {
+    b[w] |= crate::stage::mask(width) << off;
+}
+
+impl Image {
+    /// The bits the image copies to themselves, the bits it writes otherwise (moved by a
+    /// shift or written by a lookup), and the source bits those other writes read
+    fn effect(&self, words: usize) -> (Bits, Bits, Bits) {
+        let (mut same, mut moved, mut reads) = (vec![0; words], vec![0; words], vec![0; words]);
+        for (&(w, sw, d), &m) in &self.shifts {
+            let to = if d >= 0 {
+                m << d
+            } else {
+                m >> d.unsigned_abs()
+            };
+            if w == sw && d == 0 {
+                same[w] |= m;
+            } else {
+                moved[w] |= to;
+                reads[sw] |= m;
+            }
+        }
+        for l in self.looks.iter().chain(&self.dyns) {
+            set_field(&mut moved, l.dst.w, l.dst.off, l.dst.width);
+            set_field(&mut reads, l.src.lo().w, l.src.lo().off, l.src.lo().width);
+            if let Some(hi) = l.src.hi() {
+                set_field(&mut reads, hi.w, hi.off, hi.width);
+            }
+            for c in &l.conds {
+                set_field(&mut reads, c.w, c.off, c.width);
+            }
+        }
+        (same, moved, reads)
+    }
+}
+
+/// Whether the factors' images are independent: over the bits some image writes (the rest
+/// are zero in every state and every image), no two factors change a common bit, and no
+/// factor's changes read a bit another factor changes, where an image changes every bit it
+/// writes other than by copying it to itself. Then an element `a b` of the product, `a` and
+/// `b` from different factors, gives `a`'s image in the bits `a`'s factor changes, `b`'s in
+/// the bits `b`'s factor changes and the state's own bits elsewhere, so the least image
+/// under the product, compared word by word and so bit by bit, is each factor's least image
+/// in its own bits, and finding the factors' least images one after another, each from the
+/// last's result, gives it exactly
+fn independent(factors: &[Vec<Image>], words: usize) -> bool {
+    // an interned value can hold model values of every factor, and its image comes from the
+    // arena, not from its bits, so no bit test shows the factors apart; extended layouts
+    // (split-word lookups or re-sorted sparse sets) keep the whole group's CANON_EXT
+    if factors.iter().flatten().any(|i| {
+        !i.dyns.is_empty()
+            || !i.sorts.is_empty()
+            || i.looks.iter().any(|l| l.src.hi().is_some() || l.dshr != 0)
+    }) {
+        return false;
+    }
+    let effects: Vec<Vec<(Bits, Bits, Bits)>> = factors
+        .iter()
+        .map(|f| f.iter().map(|i| i.effect(words)).collect())
+        .collect();
+    let mut written = vec![0u64; words];
+    for (same, moved, _) in effects.iter().flatten() {
+        for w in 0..words {
+            written[w] |= same[w] | moved[w];
+        }
+    }
+    // per factor, the bits some element changes and the bits those changes read
+    let per: Vec<(Bits, Bits)> = effects
+        .iter()
+        .map(|f| {
+            let (mut changed, mut reads) = (vec![0u64; words], vec![0u64; words]);
+            for (same, moved, r) in f {
+                for w in 0..words {
+                    changed[w] |= written[w] & (moved[w] | !same[w]);
+                    reads[w] |= r[w];
+                }
+            }
+            (changed, reads)
+        })
+        .collect();
+    per.iter().enumerate().all(|(i, (ci, ri))| {
+        per.iter().enumerate().all(|(j, (cj, _))| {
+            i == j || (0..words).all(|w| ci[w] & cj[w] == 0 && ri[w] & cj[w] == 0)
+        })
+    })
+}
+
+/// Rust source for `canon` over the images of `factors`, one factor's elements after
+/// another's, each factor's images taken of the least image the factors before it left; one
+/// factor holding the whole group's elements is the plain least image
+fn tables_src(layout: &Layout, factors: &[Vec<Image>], flat: &[u64]) -> String {
+    let mut t = Tables::default();
+    for f in factors {
+        for i in f {
+            t.push(i, layout.words);
+        }
+    }
+    let group: Vec<Perm> = factors.iter().flatten().map(|i| i.perm.clone()).collect();
+    let group_len = group.len();
     t.shift_at.push(t.shifts.len());
     t.look_at.push(t.looks.len());
     t.dyn_at.push(t.dyns.len());
@@ -744,7 +1289,7 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
         "/// SYMMETRY: the group's elements other than the identity"
     )
     .unwrap();
-    writeln!(o, "const SYM_N: usize = {};", group.len()).unwrap();
+    writeln!(o, "const SYM_N: usize = {group_len};").unwrap();
     writeln!(
         o,
         "/// Where the masked shifts building word w of element k's image start: entry k * W + w"
@@ -779,17 +1324,107 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
         row(&t.look_at)
     )
     .unwrap();
-    writeln!(
-        o,
-        "/// (source word, source bit, width, destination bit, table offset, first condition, end)"
-    )
-    .unwrap();
-    o.push_str(&table_const(
-        "SYM_LOOK",
-        "(u32, u32, u32, u32, u32, u32, u32)",
-        t.looks.iter().map(|x| format!("{x:?}")).collect(),
-        "(0, 0, 0, 0, 0, 0, 0)",
-    ));
+    let ext = t.extended();
+    if ext {
+        writeln!(
+            o,
+            "/// (source word, source bit, width, high part's word, bit, width, destination bit, right shift, destination mask, table offset, first condition, end)"
+        )
+        .unwrap();
+        o.push_str(&table_const(
+            "SYM_LOOK",
+            "(u32, u32, u32, u32, u32, u32, u32, u32, u64, u32, u32, u32)",
+            t.looks
+                .iter()
+                .map(|l| {
+                    let hi = l.src.hi().unwrap_or(Pos {
+                        id: 0,
+                        w: 0,
+                        off: 0,
+                        width: 0,
+                    });
+                    format!(
+                        "({}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {}, {})",
+                        l.src.lo().w,
+                        l.src.lo().off,
+                        l.src.lo().width,
+                        hi.w,
+                        hi.off,
+                        hi.width,
+                        l.dst.off,
+                        l.dshr,
+                        hex(crate::stage::mask(l.dst.width)),
+                        l.tab,
+                        l.c0,
+                        l.c1
+                    )
+                })
+                .collect(),
+            "(0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0)",
+        ));
+        let mut sorts = Vec::new();
+        let mut slots = Vec::new();
+        for (n, qs) in t.sorts.values() {
+            sorts.push(format!(
+                "({}, {}, {}, {}, {})",
+                n.w,
+                n.off,
+                n.width,
+                slots.len(),
+                qs.len()
+            ));
+            slots.extend(
+                qs.iter()
+                    .map(|q| format!("({}, {}, {})", q.w, q.off, q.width)),
+            );
+        }
+        writeln!(o, "/// The sparse sets whose slots an image sorts again").unwrap();
+        writeln!(o, "const SYM_SORT_N: usize = {};", sorts.len()).unwrap();
+        writeln!(
+            o,
+            "/// (member count's word, bit, width, first slot, slots)"
+        )
+        .unwrap();
+        o.push_str(&table_const(
+            "SYM_SORT",
+            "(u32, u32, u32, u32, u32)",
+            sorts,
+            "(0, 0, 0, 0, 0)",
+        ));
+        writeln!(o, "/// (word, bit, width) of each slot").unwrap();
+        o.push_str(&table_const(
+            "SYM_SLOT",
+            "(u32, u32, u32)",
+            slots,
+            "(0, 0, 0)",
+        ));
+    } else {
+        writeln!(
+            o,
+            "/// (source word, source bit, width, destination bit, table offset, first condition, end)"
+        )
+        .unwrap();
+        o.push_str(&table_const(
+            "SYM_LOOK",
+            "(u32, u32, u32, u32, u32, u32, u32)",
+            t.looks
+                .iter()
+                .map(|l| {
+                    format!(
+                        "({}, {}, {}, {}, {}, {}, {})",
+                        l.src.lo().w,
+                        l.src.lo().off,
+                        l.src.lo().width,
+                        l.dst.off,
+                        l.tab,
+                        l.c0,
+                        l.c1
+                    )
+                })
+                .collect(),
+            "(0, 0, 0, 0, 0, 0, 0)",
+        ));
+    }
     writeln!(
         o,
         "/// (word, bit, width, codes): a lookup applies only when each of its fields holds one of the codes"
@@ -812,16 +1447,56 @@ pub fn canon_src(layout: &Layout, group: &[Perm]) -> R<String> {
         "0",
     ));
     if interned {
-        o.push_str(&dyn_src(&t, group));
+        o.push_str(&dyn_src(&t, &group));
     }
-    o.push_str(
-        r#"
+    o.push_str(SYM_FIELD);
+    if factors.len() == 1 {
+        let dyn_loop = if interned {
+            "            x |= sym_dyn(s, k, g);\n"
+        } else {
+            ""
+        };
+        o.push_str(&(if ext { CANON_EXT } else { CANON }).replace("@DYN@", dyn_loop));
+    } else {
+        debug_assert!(!ext && !interned);
+        writeln!(
+            o,
+            "/// SYMMETRY: the factors of the group, a direct product, whose least images `canon` finds in turn"
+        )
+        .unwrap();
+        writeln!(o, "const SYM_FACTORS: usize = {};", factors.len()).unwrap();
+        writeln!(
+            o,
+            "/// Where each factor's elements start among the elements, and where the last ends"
+        )
+        .unwrap();
+        let mut at = vec![0usize];
+        for f in factors {
+            at.push(at.last().unwrap() + f.len());
+        }
+        writeln!(
+            o,
+            "const SYM_FACTOR_AT: [u32; {}] = [{}];",
+            at.len(),
+            row(&at)
+        )
+        .unwrap();
+        o.push_str(FACTORED);
+    }
+    o
+}
+
+/// Reads a single-word field from `s`
+const SYM_FIELD: &str = r#"
 #[inline(always)]
 fn sym_field(s: &State, w: u32, off: u32, width: u32) -> u64 {
     let m = if width >= 64 { u64::MAX } else { (1u64 << width) - 1 };
     (s[w as usize] >> off) & m
 }
+"#;
 
+/// `canon` over a layout of single-field lookups and no sparse set to sort
+const CANON: &str = r#"
 /// The least of `s` and its images under the other elements of the SYMMETRY group, which
 /// TLC fingerprints. An image is built a word at a time and dropped at the first word above
 /// the least so far. Inlined because the GPU build allows no calls in the PTX; the body is
@@ -877,15 +1552,102 @@ pub fn canon(s: &State) -> State {
     m
 }
 
-"#,
-    );
-    let dyn_loop = if interned {
-        "            x |= sym_dyn(s, k, g);\n"
-    } else {
-        ""
-    };
-    Ok(o.replace("@DYN@", dyn_loop))
+"#;
+
+/// `canon` where a lookup reads or writes a field split across two words, or a sparse set's
+/// slots must be sorted again: each image is built whole, its sparse sets' slots past the
+/// member count cleared and the rest sorted, and only then compared with the least
+const CANON_EXT: &str = r#"
+/// The least of `s` and its images under the other elements of the SYMMETRY group, which
+/// TLC fingerprints. Inlined because the GPU build allows no calls in the PTX; the body is a
+/// walk over the tables, so each copy stays small whatever the group's size
+#[inline(always)]
+pub fn canon(s: &State) -> State {
+    let mut m = *s;
+    let mut k = 0;
+    while k < SYM_N {
+        let mut t = [0u64; W];
+        let mut w = 0;
+        while w < W {
+            let g = k * W + w;
+            let mut x = 0u64;
+            let mut i = SYM_SHIFT_AT[g] as usize;
+            while i < SYM_SHIFT_AT[g + 1] as usize {
+                let (sw, l, r, mask) = SYM_SHIFT[i];
+                x |= ((s[sw as usize] & mask) << l) >> r;
+                i += 1;
+            }
+            let mut i = SYM_LOOK_AT[g] as usize;
+            while i < SYM_LOOK_AT[g + 1] as usize {
+                let (sw, so, width, hw, ho, hwidth, dof, dshr, dmask, tab, c0, c1) = SYM_LOOK[i];
+                let mut on = true;
+                let mut c = c0 as usize;
+                while c < c1 as usize {
+                    let (cw, co, cwidth, codes) = SYM_COND[c];
+                    on &= (codes >> sym_field(s, cw, co, cwidth)) & 1 != 0;
+                    c += 1;
+                }
+                if on {
+                    let mut f = sym_field(s, sw, so, width);
+                    if hwidth > 0 {
+                        f |= sym_field(s, hw, ho, hwidth) << width;
+                    }
+                    x |= ((SYM_TAB[tab as usize + f as usize] >> dshr) & dmask) << dof;
+                }
+                i += 1;
+            }
+@DYN@            t[w] = x;
+            w += 1;
+        }
+        // a sparse set's slots hold its members' keys ascending, then zeros
+        let mut j = 0;
+        while j < SYM_SORT_N {
+            let (nw, no, nwidth, s0, ns) = SYM_SORT[j];
+            let n = ((t[nw as usize] >> no) & ((1u64 << nwidth) - 1)) as u32;
+            let mut a = 0;
+            while a < ns {
+                let (aw, ao, awidth) = SYM_SLOT[(s0 + a) as usize];
+                let am = if awidth >= 64 { u64::MAX } else { (1u64 << awidth) - 1 };
+                let v = (t[aw as usize] >> ao) & am;
+                if a >= n {
+                    t[aw as usize] &= !(am << ao);
+                } else {
+                    // insertion: the slots before `a` are sorted, so larger keys move up one
+                    let mut b = a;
+                    while b > 0 {
+                        let (pw, po, pwidth) = SYM_SLOT[(s0 + b - 1) as usize];
+                        let pm = if pwidth >= 64 { u64::MAX } else { (1u64 << pwidth) - 1 };
+                        let u = (t[pw as usize] >> po) & pm;
+                        if u <= v {
+                            break;
+                        }
+                        let (bw, bo, _) = SYM_SLOT[(s0 + b) as usize];
+                        t[bw as usize] = (t[bw as usize] & !(pm << bo)) | (u << bo);
+                        b -= 1;
+                    }
+                    let (bw, bo, _) = SYM_SLOT[(s0 + b) as usize];
+                    t[bw as usize] = (t[bw as usize] & !(am << bo)) | (v << bo);
+                }
+                a += 1;
+            }
+            j += 1;
+        }
+        let mut w = 0;
+        while w < W {
+            if t[w] != m[w] {
+                if t[w] < m[w] {
+                    m = t;
+                }
+                break;
+            }
+            w += 1;
+        }
+        k += 1;
+    }
+    m
 }
+
+"#;
 
 /// The tables and code that permute the handles a state holds into the interned arena:
 /// each group element's permutation, built in the arena once, and `sym_dyn`, the handles'
@@ -962,6 +1724,226 @@ fn sym_dyn(s: &State, k: usize, g: usize) -> u64 {
 "#,
     );
     o
+}
+
+/// `canon` factor by factor
+const FACTORED: &str = r#"
+/// The least of `s` and its images under the other elements of the SYMMETRY group, which
+/// TLC fingerprints, found factor by factor: the group is the direct product of the factors,
+/// whose images change disjoint bits and read none another changes, so each factor's least
+/// image of what the factors before it left is the least image under the whole group. An
+/// image is built a word at a time and dropped at the first word above the least so far.
+/// Inlined because the GPU build allows no calls in the PTX
+#[inline(always)]
+pub fn canon(s: &State) -> State {
+    let mut m = *s;
+    let mut f = 0;
+    while f < SYM_FACTORS {
+        // the least image so far, which this factor's elements map
+        let src = m;
+        let mut k = SYM_FACTOR_AT[f] as usize;
+        while k < SYM_FACTOR_AT[f + 1] as usize {
+            let mut t = [0u64; W];
+            // whether the image's words so far equal the least's
+            let mut tie = true;
+            let mut w = 0;
+            while w < W {
+                let g = k * W + w;
+                let mut x = 0u64;
+                let mut i = SYM_SHIFT_AT[g] as usize;
+                while i < SYM_SHIFT_AT[g + 1] as usize {
+                    let (sw, l, r, mask) = SYM_SHIFT[i];
+                    x |= ((src[sw as usize] & mask) << l) >> r;
+                    i += 1;
+                }
+                let mut i = SYM_LOOK_AT[g] as usize;
+                while i < SYM_LOOK_AT[g + 1] as usize {
+                    let (sw, so, width, dof, tab, c0, c1) = SYM_LOOK[i];
+                    let mut on = true;
+                    let mut c = c0 as usize;
+                    while c < c1 as usize {
+                        let (cw, co, cwidth, codes) = SYM_COND[c];
+                        on &= (codes >> sym_field(&src, cw, co, cwidth)) & 1 != 0;
+                        c += 1;
+                    }
+                    if on {
+                        x |= SYM_TAB[tab as usize + sym_field(&src, sw, so, width) as usize] << dof;
+                    }
+                    i += 1;
+                }
+                t[w] = x;
+                if tie {
+                    if x > m[w] {
+                        break;
+                    }
+                    tie = x == m[w];
+                }
+                w += 1;
+            }
+            // an image that stopped early is above the least; one equal to it changes nothing
+            if !tie {
+                m = t;
+            }
+            k += 1;
+        }
+        f += 1;
+    }
+    m
+}
+
+"#;
+
+#[cfg(test)]
+pub(crate) mod test_support {
+    use super::{Image, Perm, R, components, group, images, independent};
+    use crate::ty::Layout;
+    use std::collections::HashMap;
+
+    fn field(s: &[u64], w: usize, off: u32, width: u32) -> u64 {
+        (s[w] >> off) & crate::stage::mask(width)
+    }
+
+    impl Image {
+        /// The image of `s`, as `canon` builds it from the tables
+        fn apply(&self, s: &[u64], flat: &[u64]) -> Vec<u64> {
+            let mut t = vec![0u64; s.len()];
+            for (&(w, sw, d), &m) in &self.shifts {
+                let x = s[sw] & m;
+                t[w] |= if d >= 0 {
+                    x << d
+                } else {
+                    x >> d.unsigned_abs()
+                };
+            }
+            for l in &self.looks {
+                let on = l
+                    .conds
+                    .iter()
+                    .all(|c| c.mask.wrapping_shr(field(s, c.w, c.off, c.width) as u32) & 1 != 0);
+                if on {
+                    let mut code = field(s, l.src.lo().w, l.src.lo().off, l.src.lo().width);
+                    if let Some(hi) = l.src.hi() {
+                        code |= field(s, hi.w, hi.off, hi.width) << l.src.lo().width;
+                    }
+                    let val = (flat[l.tab as usize + code as usize] >> l.dshr)
+                        & crate::stage::mask(l.dst.width);
+                    t[l.dst.w] |= val << l.dst.off;
+                }
+            }
+            for (cnt, slots) in &self.sorts {
+                let n = field(&t, cnt.w, cnt.off, cnt.width) as usize;
+                let mut vals: Vec<u64> = slots
+                    .iter()
+                    .take(n)
+                    .map(|q| field(&t, q.w, q.off, q.width))
+                    .collect();
+                vals.sort_unstable();
+                for (i, q) in slots.iter().enumerate() {
+                    let m = crate::stage::mask(q.width);
+                    t[q.w] &= !(m << q.off);
+                    if let Some(&v) = vals.get(i) {
+                        t[q.w] |= (v & m) << q.off;
+                    }
+                }
+            }
+            t
+        }
+    }
+
+    /// The least of `s` and its images under `elems`, compared word by word as `canon` does
+    fn least(s: &[u64], elems: &[Image], flat: &[u64]) -> Vec<u64> {
+        elems
+            .iter()
+            .map(|e| e.apply(s, flat))
+            .fold(s.to_vec(), |m, t| m.min(t))
+    }
+
+    /// What [`differential`] found
+    pub struct Differential {
+        /// Whether `canon` finds the least image factor by factor
+        pub factored: bool,
+        /// States whose least image, found factor by factor, differs from the whole group's:
+        /// zero whenever `factored` holds, and the reason it does not otherwise
+        pub naive_misses: usize,
+    }
+
+    /// Checks `canon`'s tables for the group `gens` generates over `layout` against the
+    /// group's orbits, enumerated in full: on the `reachable` states, the least image is the
+    /// same from every member of the orbit; and on those and on `random` pseudo-random bit
+    /// patterns over the bits the images write (which need not be states, but the proof of
+    /// [`independent`] is over bits), when the group factors, the least image found factor by
+    /// factor is the whole group's, bit for bit. Fails with the first state where either does
+    /// not hold
+    pub fn differential(
+        layout: &Layout,
+        gens: &[Perm],
+        reachable: &[Vec<u64>],
+        random: usize,
+    ) -> R<Differential> {
+        let (mut tables, mut flat) = (HashMap::new(), Vec::new());
+        let whole = images(layout, &group(gens)?, &mut tables, &mut flat)?;
+        let factors: Vec<Vec<Image>> = components(gens)
+            .iter()
+            .map(|c| images(layout, &group(c)?, &mut tables, &mut flat))
+            .collect::<R<_>>()?;
+        let words = layout.words;
+        let factored = factors.len() > 1 && independent(&factors, words);
+        // the bits some image writes; every other bit is zero in a packed state
+        let mut written = vec![0u64; words];
+        for (same, moved, _) in whole.iter().map(|i| i.effect(words)) {
+            for w in 0..words {
+                written[w] |= same[w] | moved[w];
+            }
+        }
+        let mut x = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = || {
+            x ^= x << 13;
+            x ^= x >> 7;
+            x ^= x << 17;
+            x
+        };
+        let patterns: Vec<Vec<u64>> = (0..random)
+            .map(|n| {
+                // sparse patterns too, as states are mostly zero bits
+                let thin = n % 2 == 0;
+                written
+                    .iter()
+                    .map(|&m| {
+                        let r = next();
+                        m & if thin { r & next() & next() } else { r }
+                    })
+                    .collect()
+            })
+            .collect();
+        let mut naive_misses = 0;
+        for (n, s) in reachable.iter().chain(&patterns).enumerate() {
+            let want = least(s, &whole, &flat);
+            if n < reachable.len() {
+                for g in &whole {
+                    let other = least(&g.apply(s, &flat), &whole, &flat);
+                    if other != want {
+                        return Err(format!(
+                            "{s:x?} and its image {:x?} have least images {want:x?} and {other:x?}",
+                            g.apply(s, &flat)
+                        ));
+                    }
+                }
+            }
+            let stepwise = factors.iter().fold(s.clone(), |m, f| least(&m, f, &flat));
+            if stepwise != want {
+                if factored {
+                    return Err(format!(
+                        "{s:x?}: least image {want:x?}, found factor by factor {stepwise:x?}"
+                    ));
+                }
+                naive_misses += 1;
+            }
+        }
+        Ok(Differential {
+            factored,
+            naive_misses,
+        })
+    }
 }
 
 #[cfg(test)]

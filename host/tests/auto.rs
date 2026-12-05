@@ -1,5 +1,6 @@
 //! The plain CPU search's auto-sized table (`gen-cpu-bfs` without `--slots` or `--compact`):
-//! a small model keeps the first table, a bigger one doubles it many times from a tiny start,
+//! a small model's table grows from its 4,096 slots only as far as its states need, a bigger
+//! one doubles it many times from a tiny start,
 //! and a run whose table outgrows a tiny `--auto-ram` moves to the compact set and the spill
 //! tier partway through the search. Counts, verdicts and traces must match TLC's and the
 //! fixed-table search's, and the spill directory must be empty once the run ends
@@ -52,16 +53,18 @@ const LM: (u64, u64, u64) = (724_274, 2_729_079, 61);
 const KVS: (u64, u64, u64) = (3_409_605, 56_349_379, 23);
 
 #[test]
-fn small_models_keep_the_first_table() {
+fn a_small_model_grows_its_table_only_as_far_as_its_states_need() {
     let r = gen_cpu("ewd998big_n2", &[]);
     assert!(r.ok, "{}", r.stderr);
     assert_eq!(counts(&r.json), EWD);
     let x = &r.json["extra"];
-    assert_eq!(x["slots"].as_u64(), Some(1 << 20), "{x}");
-    assert_eq!(x["auto"]["grows"].as_u64(), Some(0), "{x}");
+    assert_eq!(x["auto"]["start_slots"].as_u64(), Some(tla_gpu_host::generated::AUTO_START), "{x}");
+    // 16,354 states, grown at half load: 4,096 slots doubled three times to 32,768 (256 KiB)
+    assert_eq!(x["slots"].as_u64(), Some(1 << 15), "{x}");
+    assert_eq!(x["auto"]["grows"].as_u64(), Some(3), "{x}");
     assert_eq!(x["auto"]["spilled"].as_bool(), Some(false), "{x}");
-    assert_eq!(grows(&r.stderr), 0, "{}", r.stderr);
-    // an 8 MiB table, not the 1 GiB a fixed default would touch a page of per state
+    assert_eq!(grows(&r.stderr), 3, "{}", r.stderr);
+    // a 256 KiB table, not the 1 GiB a fixed default would touch a page of per state
     // peak RSS comes from /proc, so other systems report none
     if cfg!(target_os = "linux") {
         let rss = x["peak_rss"].as_u64().expect("peak_rss on Linux");
@@ -167,9 +170,26 @@ fn a_checkpointed_run_grows_its_table() {
 }
 
 /// What `--continue` reports that every sizing of its table must agree on: the counts, the
-/// status and each kind of failure with its count, depth and trace
+/// status and each kind of failure with its count, depth and trace. Where the search first met
+/// a failure in its level is left out: the spill tier, and a state that waited for room in the
+/// table, know no place, so `same_places` checks it apart
 fn continued(v: &Value) -> Value {
-    serde_json::json!({"counts": [v["distinct"], v["generated_all"], v["depth"]], "status": v["status"], "violations": v["violations"]})
+    let mut violations = v["violations"].clone();
+    for f in violations.as_array_mut().into_iter().flatten() {
+        f.as_object_mut().map(|o| o.remove("first"));
+    }
+    serde_json::json!({"counts": [v["distinct"], v["generated_all"], v["depth"]], "status": v["status"], "violations": violations})
+}
+
+/// Each place `got` gives where the search first met a failure is the one `want`, a run on a
+/// fixed table that knows every place, gives
+fn same_places(got: &Value, want: &Value, what: &str) {
+    let firsts = |v: &Value| -> Vec<Value> { v["violations"].as_array().into_iter().flatten().map(|f| f["first"].clone()).collect() };
+    let want = firsts(want);
+    assert!(want.iter().all(Value::is_array), "{what}: the fixed table knows every place: {want:?}");
+    for (g, w) in firsts(got).iter().zip(&want) {
+        assert!(g.is_null() || g == w, "{what}: first met at {g}, the fixed table at {w}");
+    }
 }
 
 #[test]
@@ -188,6 +208,7 @@ fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
         }
         let grown = gen_cpu(model, &["--continue", "--auto-start", "16"]);
         assert_eq!(continued(&grown.json), want, "{model} grown: {}", grown.stderr);
+        same_places(&grown.json, &fixed.json, &format!("{model} grown"));
         assert_eq!(grown.ok, fixed.ok, "{model}");
         let mut spilled = 0;
         // from no budget at all, which spills before Init, up to a few tables
@@ -195,6 +216,7 @@ fn continue_grows_and_spills_its_table_and_keeps_every_failure() {
             let dir = spill_dir(&format!("continue-{model}-{ram}"));
             let r = gen_cpu(model, &["--continue", "--auto-start", "16", "--auto-ram", ram, "--auto-spill-dir", dir.to_str().unwrap()]);
             assert_eq!(continued(&r.json), want, "{model} {ram}: {}", r.stderr);
+            same_places(&r.json, &fixed.json, &format!("{model} {ram}"));
             assert_eq!(r.ok, fixed.ok, "{model} {ram}");
             spilled += usize::from(r.json["extra"]["auto"]["spilled"] == true);
             assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 0, "{model} {ram}: files left in {}", dir.display());

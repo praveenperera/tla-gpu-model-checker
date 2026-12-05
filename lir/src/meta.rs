@@ -36,7 +36,7 @@ pub struct ModelMeta {
     /// Whether TLC stops with an error evaluating the VIEW of an initial state once Init's
     /// states before it are checked, as a host must stop too. Absent when false
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub init_error: bool,
+    pub view_init_error: bool,
     /// The widest integer the model's code holds, in bits, which decides whether a compiler
     /// without 128-bit integers can take it; 0 from a generator that predates it, whose
     /// lowerings held nothing wider than the platform's compiler
@@ -372,7 +372,7 @@ impl ModelMeta {
             liveness,
             symmetry: m.symmetry,
             view: m.view,
-            init_error: m.init_error,
+            view_init_error: m.view_init_error,
             int_bits: module.widest_int(),
             runtime: m.runtime.then_some(Runtime {
                 one_worker: m.one_worker,
@@ -524,7 +524,7 @@ mod tests {
             pruned: Pruned::None,
             symmetry: false,
             view: false,
-            init_error: false,
+            view_init_error: false,
             int_bits: 64,
         }
     }

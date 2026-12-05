@@ -124,11 +124,26 @@ pub enum EvalError {
     Assumption(String),
     /// Evaluating the named invariant raised an error, such as a failed Assert
     Invariant(String),
-    /// A value fell outside the state encoding, or an action's evaluation failed before its
-    /// guards were checked
+    /// Evaluating the named invariant raised an error on an initial state, which TLC raises
+    /// while it still computes the initial states (TLC's exit 75), as the one-state trace
+    /// to it shows
+    InitInvariant(String),
+    /// A value fell outside the state encoding, or, where no CPU trace tells them apart, an
+    /// action's evaluation failed
     EncodingOverflow(OverflowSite),
+    /// Computing a successor raised an error TLC raises too, with the action the
+    /// counterexample trace names
+    Next {
+        action: Option<String>,
+        raised: Raised,
+    },
+    /// Evaluating a PROPERTY's `[][A]_v` conjunct on a step raised an error
+    ActionProperty { property: String, raised: Raised },
     /// Evaluating the cfg's VIEW on an initial state failed (TLC's exit 75)
     InitView,
+    /// Computing the initial states raised an error TLC raises there too, such as
+    /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
+    Init(String),
     /// `--tlc-ints`: an error of TLC's 32-bit integer arithmetic, such as an overflow
     Int { at: OverflowAt, error: IntError },
     /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, which TLC fails on before it
@@ -202,14 +217,27 @@ pub enum OverflowAt {
     Invariant { name: String, initial: bool },
 }
 
+/// Which error an evaluation raised, which TLC gives exit codes apart
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raised {
+    /// An Assert whose first argument is FALSE
+    Assert,
+    /// Any other error TLC raises, such as a function applied outside its domain
+    Error,
+}
+
 /// Where an encoding overflow happened
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum OverflowSite {
     /// Evaluating the named invariant (TLC's exit 76)
     Invariant(String),
-    /// Computing a successor (TLC's exit 75), with the action that overflowed when the
-    /// counterexample trace names it
-    Next { action: Option<String> },
+    /// Computing a successor (TLC's exit 75), with the action that overflowed and the
+    /// overflow site its failed check left when the counterexample trace names them: 0 for
+    /// an error TLC raises too, else an entry of the generator's site table, from 1
+    Next {
+        action: Option<String>,
+        site: Option<u64>,
+    },
 }
 
 /// One kind of failure a `--continue` search counts and traces apart
@@ -222,7 +250,16 @@ pub enum Failure {
     /// A value fell outside the state encoding: while evaluating the named invariant, or
     /// while computing a successor
     EncodingOverflow(Option<String>),
+    /// Computing a successor with the named action raised an error TLC raises too, which the
+    /// failure's trace told apart from an overflow
+    Next {
+        action: Option<String>,
+        raised: Raised,
+    },
     Deadlock,
+    /// A branch of Init raised TLC's error after the initial states before it, worded as
+    /// [`EvalError::Init`]
+    Init(String),
 }
 
 impl Failure {
@@ -235,9 +272,36 @@ impl Failure {
             Self::Evaluation(n) => Verdict::Error(EvalError::Invariant(n.clone())),
             Self::EncodingOverflow(n) => Verdict::Error(EvalError::EncodingOverflow(match n {
                 Some(n) => OverflowSite::Invariant(n.clone()),
-                None => OverflowSite::Next { action: None },
+                None => OverflowSite::Next {
+                    action: None,
+                    site: None,
+                },
             })),
+            Self::Next { action, raised } => Verdict::Error(EvalError::Next {
+                action: action.clone(),
+                raised: *raised,
+            }),
             Self::Deadlock => Verdict::Deadlock,
+            Self::Init(m) => Verdict::Error(EvalError::Init(m.clone())),
+        }
+    }
+
+    /// Whether the state the trace ends at fails an invariant, rather than its successor or
+    /// its lack of one failing
+    pub fn on_a_state(&self) -> bool {
+        matches!(
+            self,
+            Self::Invariant(_) | Self::Evaluation(_) | Self::EncodingOverflow(Some(_))
+        )
+    }
+
+    /// The level whose expansion finds this failure at the end of a trace of `depth` states:
+    /// a state's invariants are checked as the state before is expanded
+    pub fn expanded_at(&self, depth: u64) -> u64 {
+        if self.on_a_state() {
+            depth.saturating_sub(1)
+        } else {
+            depth
         }
     }
 
@@ -247,7 +311,16 @@ impl Failure {
             Self::Invariant(_) => "invariant",
             Self::Evaluation(_) => "evaluation",
             Self::EncodingOverflow(_) => "encoding_overflow",
+            Self::Next {
+                raised: Raised::Assert,
+                ..
+            } => "assert",
+            Self::Next {
+                raised: Raised::Error,
+                ..
+            } => "next_evaluation",
             Self::Deadlock => "deadlock",
+            Self::Init(_) => "init_evaluation",
         }
     }
 
@@ -256,7 +329,8 @@ impl Failure {
         match self {
             Self::Invariant(n) | Self::Evaluation(n) => Some(n),
             Self::EncodingOverflow(n) => n.as_deref(),
-            Self::Deadlock => None,
+            Self::Next { action, .. } => action.as_deref(),
+            Self::Deadlock | Self::Init(_) => None,
         }
     }
 
@@ -266,7 +340,7 @@ impl Failure {
         match self {
             Self::Invariant(_) => 0,
             Self::Evaluation(_) => 1,
-            Self::EncodingOverflow(_) => 2,
+            Self::EncodingOverflow(_) | Self::Next { .. } | Self::Init(_) => 2,
             Self::Deadlock => 3,
         }
     }
@@ -286,6 +360,25 @@ pub struct Found {
     pub trace_text: Option<String>,
     /// Why the trace search found no trace
     pub trace_error: Option<String>,
+    /// Where the search first met one: the level it expanded and the place in that level of
+    /// the state it expanded
+    pub first: Option<(u64, u64)>,
+}
+
+impl Found {
+    /// Whether the search met this failure before `other`: by the level it expanded, then by
+    /// the state it expanded in it; a runner that gives no place leaves a level's failures equal
+    fn met_before(&self, other: &Found) -> std::cmp::Ordering {
+        let level = self
+            .failure
+            .expanded_at(self.depth)
+            .cmp(&other.failure.expanded_at(other.depth));
+        let place = match (self.first, other.first) {
+            (Some(x), Some(y)) => x.cmp(&y),
+            _ => std::cmp::Ordering::Equal,
+        };
+        level.then(place)
+    }
 }
 
 /// The failures of a `--continue` search, never empty, the one that sets the exit code
@@ -303,6 +396,63 @@ impl Violations {
     /// The failure that sets the exit code
     pub fn primary(&self) -> &Found {
         &self.0[0]
+    }
+
+    /// The failure TLC's `-continue` stops at: it searches past a state that fails an
+    /// invariant, but stops at the first deadlock or error. TLC checks a state's invariants as
+    /// it generates the state, expanding the state before, and finds a deadlock or an error
+    /// computing a successor as it expands the trace's last state, so the earliest level
+    /// expanded decides, then the state the search expanded first in it; from one state, a
+    /// deadlock before an invariant's error before a successor's
+    pub fn tlc_stop(&self) -> Option<&Found> {
+        let rank = |f: &Found| match f.failure {
+            Failure::Deadlock => 0,
+            _ if f.failure.on_a_state() => 1,
+            _ => 2,
+        };
+        self.0
+            .iter()
+            .filter(|f| !matches!(f.failure, Failure::Invariant(_)))
+            .min_by(|a, b| a.met_before(b).then(rank(a).cmp(&rank(b))))
+    }
+
+    /// The failures TLC's `-continue` reports: the false invariants found up to the level
+    /// it stops at, and what it stops at
+    pub fn tlc_reported(&self) -> Vec<&Found> {
+        let stop = self.tlc_stop();
+        self.0
+            .iter()
+            .filter(|f| match (stop, &f.failure) {
+                (None, _) => true,
+                (Some(s), Failure::Invariant(_)) => f.met_before(s).is_le(),
+                (Some(s), _) => std::ptr::eq(*f, s),
+            })
+            .collect()
+    }
+
+    /// Why the search's order cannot settle what TLC's `-continue` reports: another failure
+    /// met in the level that TLC stops in, where the search kept no place for one of the
+    /// two (the spill tier keeps none), may come before the stop or after it
+    pub fn unordered(&self) -> Option<String> {
+        let stop = self.tlc_stop()?;
+        let level = |f: &Found| f.failure.expanded_at(f.depth);
+        let other = self.0.iter().find(|f| {
+            !std::ptr::eq(*f, stop)
+                && level(f) == level(stop)
+                && (f.first.is_none() || stop.first.is_none())
+        })?;
+        let what = |f: &Found| match f.failure.name() {
+            Some(n) => format!("{} {n}", f.failure.kind().replace('_', " ")),
+            None => f.failure.kind().replace('_', " "),
+        };
+        Some(format!(
+            "the --continue search kept no order among the states it expanded at depth {}, as \
+             it does once it spills to disk, so it cannot tell whether TLC's -continue meets the \
+             {} or the {} first",
+            level(stop),
+            what(stop),
+            what(other)
+        ))
     }
 
     pub fn all(&self) -> &[Found] {
@@ -401,9 +551,28 @@ impl Verdict {
             Self::Error(
                 EvalError::Invariant(_) | EvalError::EncodingOverflow(OverflowSite::Invariant(_)),
             ) => 76,
-            // TLC's exit for an error raised while computing a successor or its fingerprint
+            // TLC's exit for a failed Assert, in Next or a [][A]_v conjunct
             Self::Error(
-                EvalError::EncodingOverflow(OverflowSite::Next { .. }) | EvalError::InitView,
+                EvalError::Next {
+                    raised: Raised::Assert,
+                    ..
+                }
+                | EvalError::ActionProperty {
+                    raised: Raised::Assert,
+                    ..
+                },
+            ) => 14,
+            // TLC's exit for an error raised while computing an initial state, a successor or
+            // its fingerprint
+            Self::Error(
+                EvalError::EncodingOverflow(OverflowSite::Next { .. })
+                | EvalError::Next {
+                    raised: Raised::Error,
+                    ..
+                }
+                | EvalError::Init(_)
+                | EvalError::InitInvariant(_)
+                | EvalError::InitView,
             ) => 75,
             Self::Error(EvalError::Int { at, .. }) => match at {
                 OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => 75,
@@ -412,9 +581,25 @@ impl Verdict {
                 OverflowAt::Next { .. } => 255,
             },
             Self::Error(EvalError::NumberTooBig { .. }) => 255,
+            // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
+            Self::Error(EvalError::ActionProperty {
+                raised: Raised::Error,
+                ..
+            }) => 255,
             Self::Stopped(s) => s.kind.exit_code(),
             Self::Violations { found, .. } => found.primary().failure.verdict().exit_code(),
             Self::Paused { .. } => 3,
+        }
+    }
+
+    /// TLC's exit code under `-continue`, which searches past a violated invariant and exits
+    /// 0 when nothing else failed; any other failure stops TLC's search with its own code
+    pub fn continued_exit_code(&self) -> u8 {
+        match self {
+            Self::Violations { found, .. } => found
+                .tlc_stop()
+                .map_or(0, |f| f.failure.verdict().exit_code()),
+            v => v.exit_code(),
         }
     }
 
@@ -433,6 +618,20 @@ impl Verdict {
             Self::Violations { found, .. } => found.primary().failure.verdict().label(),
             Self::Paused { .. } => "paused",
         }
+    }
+
+    /// This verdict with `other`'s counts and timings in place of its own, where both carry
+    /// them: a GPU search's failure that the CPU runner reran for its trace reports the GPU
+    /// search, as the check's timings do
+    pub fn with_stats_of(mut self, other: &Verdict) -> Self {
+        if let (
+            Self::PropertyViolated { stats, .. } | Self::LivenessViolated { stats, .. },
+            Some(s),
+        ) = (&mut self, other.stats())
+        {
+            *stats = Some(s.clone());
+        }
+        self
     }
 
     pub fn stats(&self) -> Option<&Stats> {
@@ -557,6 +756,8 @@ pub const GEN_CONFIG_REJECTED: i32 = 151;
 pub const GEN_TOO_BIG: i32 = 255;
 /// How the generator words that rejection (`Rejected::TooBig` in gen/src/main.rs)
 const TOO_BIG: &str = "TLC can't handle a number this big";
+/// The generator's exit code for an Init whose evaluation raises an error, TLC's
+pub const GEN_INIT_ERROR: i32 = 75;
 
 /// The verdict of a failed generator run that exited with `status`
 pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
@@ -577,6 +778,7 @@ pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
                 });
             }
         }
+        Some(GEN_INIT_ERROR) => return Verdict::Error(EvalError::Init(msg)),
         _ => {}
     }
     // check_assumes in gen/src/main.rs: TLC's `Assumption <where> is false`, or
@@ -759,11 +961,33 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 property: prop,
                 stats,
             },
+            // evaluating a [][A]_v conjunct raised an error, which TLC stops on with the
+            // behavior up to the step
+            "property_error" => Verdict::Error(EvalError::ActionProperty {
+                property: prop,
+                raised: match v.get("raised").and_then(Value::as_str) {
+                    Some("assert") => Raised::Assert,
+                    _ => Raised::Error,
+                },
+            }),
             other => Stop::new(StopKind::Runner, format!("runner status: {other}")).into(),
         };
         let lasso_trace = v.get("counterexample").cloned();
         // a [][A]_v property's trace is a safety trace through the step that violates it
         let trace = v.get("trace").cloned();
+        // an error verdict carries no totals, so TLC's closing ones come from the search's, its
+        // depth the level of the step that failed, where the behavior ends
+        let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
+        let stopped_bfs = match (&verdict, stats_of(v)) {
+            (Verdict::Error(_), Some(s)) => Some(StoppedBfs {
+                depth: s.depth.max(steps),
+                generated: s.generated,
+                distinct: s.distinct,
+                queue: 0,
+                init: Some(s.search.init),
+            }),
+            _ => None,
+        };
         return RunnerOutcome {
             verdict,
             raw,
@@ -773,7 +997,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             log,
             simulation,
             stopped_dfid: None,
-            stopped_bfs: None,
+            stopped_bfs,
             prints,
         };
     }
@@ -782,16 +1006,12 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     let msg = report.message();
     let verdict = match msg.split_once("checker error: ") {
         Some((_, errs)) => match checker_errors(errs) {
-            // the trace of an overflow in Next names the action that overflowed
-            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None })) => {
-                let action = raw
-                    .as_ref()
-                    .map(|v| &v["violation"])
-                    .filter(|v| v["kind"] == "encoding overflow")
-                    .and_then(|v| v["name"].as_str())
-                    .map(str::to_string);
-                Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action }))
-            }
+            // the trace of an overflow in Next names the action that overflowed and the site
+            // of its failed check, or the error TLC raises too that it raised instead
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
+                action: None,
+                site: None,
+            })) => Verdict::Error(next_failure(raw.as_ref())),
             v => v,
         },
         // the GPU driver's own checks on its frontier buffers, outside the kernels' error bits
@@ -846,12 +1066,43 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     }
 }
 
+/// The error computing a successor that the trace the runner printed with `raw` names: its
+/// action, and an Assert or another error TLC raises apart from an encoding overflow, which
+/// names the site of its failed check
+pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
+    let violation = raw.map(|v| &v["violation"]);
+    let kind = violation.and_then(|v| v["kind"].as_str());
+    let action = || {
+        violation
+            .and_then(|v| v["name"].as_str())
+            .map(str::to_string)
+    };
+    match kind {
+        Some("assert") => EvalError::Next {
+            action: action(),
+            raised: Raised::Assert,
+        },
+        Some("evaluation error") => EvalError::Next {
+            action: action(),
+            raised: Raised::Error,
+        },
+        Some("encoding overflow") => EvalError::EncodingOverflow(OverflowSite::Next {
+            action: action(),
+            site: violation.and_then(|v| v["site"].as_u64()),
+        }),
+        _ => EvalError::EncodingOverflow(OverflowSite::Next {
+            action: None,
+            site: None,
+        }),
+    }
+}
+
 /// Whether the trace the runner printed with `raw` leads to the evaluation error `e`
 fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
     let violation = raw.and_then(|v| v.get("violation"));
     let field = |k: &str| violation.and_then(|v| v.get(k)).and_then(Value::as_str);
     match e {
-        EvalError::Invariant(n) => {
+        EvalError::Invariant(n) | EvalError::InitInvariant(n) => {
             field("kind") == Some("invariant evaluation error") && field("name") == Some(n.as_str())
         }
         EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => {
@@ -861,7 +1112,18 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::EncodingOverflow(OverflowSite::Next { .. }) => {
             field("kind") == Some("encoding overflow")
         }
+        EvalError::Next { raised, .. } => {
+            field("kind")
+                == Some(match raised {
+                    Raised::Assert => "assert",
+                    Raised::Error => "evaluation error",
+                })
+        }
+        EvalError::ActionProperty { property, .. } => {
+            field("kind") == Some("action property error") && field("name") == Some(property)
+        }
         EvalError::Assumption(_)
+        | EvalError::Init(_)
         | EvalError::InitView
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,
@@ -901,6 +1163,18 @@ fn continued(
         );
     };
     let found: Option<Vec<Found>> = list.iter().map(found_of).collect();
+    // a later branch of Init that raised once the initial states were checked, which the
+    // search meets after every one of them
+    let init = v.get("init_error").and_then(Value::as_str).map(|m| Found {
+        failure: Failure::Init(m.to_string()),
+        states: 0,
+        depth: 0,
+        trace: None,
+        trace_text: None,
+        trace_error: None,
+        first: Some((0, u64::MAX)),
+    });
+    let found = found.map(|f| f.into_iter().chain(init).collect::<Vec<_>>());
     let Some(found) = found.and_then(Violations::new) else {
         return bad(
             format!(
@@ -931,6 +1205,12 @@ fn found_of(v: &Value) -> Option<Found> {
     let failure = match (v.get("kind")?.as_str()?, name) {
         ("invariant", Some(n)) => Failure::Invariant(n),
         ("evaluation", Some(n)) => Failure::Evaluation(n),
+        // the trace of a failure computing a successor tells an error TLC raises from an
+        // overflow
+        ("encoding_overflow", None) => match next_failure(Some(v)) {
+            EvalError::Next { action, raised } => Failure::Next { action, raised },
+            _ => Failure::EncodingOverflow(None),
+        },
         ("encoding_overflow", n) => Failure::EncodingOverflow(n),
         ("deadlock", None) => Failure::Deadlock,
         _ => return None,
@@ -943,6 +1223,9 @@ fn found_of(v: &Value) -> Option<Found> {
         trace: v.get("trace").filter(|t| t.is_array()).cloned(),
         trace_text: text("text").map(|t| t.trim_end().to_string()),
         trace_error: text("trace_error"),
+        first: v
+            .get("first")
+            .and_then(|f| Some((f.get(0)?.as_u64()?, f.get(1)?.as_u64()?))),
     })
 }
 
@@ -959,6 +1242,8 @@ fn split_trace_text(before: Vec<String>) -> (Vec<String>, Option<String>) {
             || l.starts_with("Error: The behavior up to this point is:")
             || l.starts_with("Error: Temporal property ")
             || l.starts_with("Error: Action property ")
+            || l.starts_with("Error: Evaluating action ")
+            || l.starts_with("Error: The first argument of Assert evaluated to FALSE")
             || (l.starts_with("Error: Property ") && l.ends_with(" by the initial state:"))
     });
     match start {
@@ -1032,6 +1317,33 @@ pub struct Coverage {
     pub constraint_pruned: u64,
 }
 
+impl Coverage {
+    /// Adds a 0:0 row for each of Next's `actions`, in TLC's order, that no slot counted, as
+    /// the generator proved it can never be taken: after the row of the action before it
+    pub fn list_untaken(&mut self, actions: &[String]) {
+        for (i, a) in actions.iter().enumerate() {
+            if self.actions.iter().skip(1).any(|r| r.action == *a) {
+                continue;
+            }
+            // Init's row stays first
+            let at = actions[..i]
+                .iter()
+                .rev()
+                .find_map(|b| self.actions.iter().position(|r| r.action == *b))
+                .map_or(1, |p| p + 1)
+                .min(self.actions.len());
+            self.actions.insert(
+                at,
+                ActionCoverage {
+                    action: a.clone(),
+                    distinct: 0,
+                    generated: 0,
+                },
+            );
+        }
+    }
+}
+
 /// The state graph `--dump-dot` wrote
 #[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 pub struct DumpDot {
@@ -1075,6 +1387,8 @@ const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --
 enum CheckerError {
     Violated(String),
     EvalError(String),
+    /// An invariant's evaluation error an initial state raised
+    InitEvalError(String),
     Overflow(OverflowSite),
     InitView,
     Deadlock,
@@ -1090,15 +1404,24 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
         let e = if let Some(n) = part.strip_prefix("invariant violated: ") {
             CheckerError::Violated(n.to_string())
         } else if let Some(n) = part.strip_prefix("error evaluating invariant ") {
-            CheckerError::EvalError(n.to_string())
+            match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+                Some(n) => CheckerError::InitEvalError(n.to_string()),
+                None => CheckerError::EvalError(n.to_string()),
+            }
         } else if let Some(n) = part.strip_prefix("error evaluating liveness atom ") {
-            CheckerError::EvalError(n.to_string())
+            match n.strip_suffix(tla_gpu_host::generated::INIT_SUFFIX) {
+                Some(n) => CheckerError::InitEvalError(n.to_string()),
+                None => CheckerError::EvalError(n.to_string()),
+            }
         } else if let Some(n) = part.strip_prefix("encoding overflow in invariant ") {
             CheckerError::Overflow(OverflowSite::Invariant(n.to_string()))
         } else if part == tla_gpu_host::generated::INIT_VIEW_ERROR {
             CheckerError::InitView
         } else if part == "encoding overflow" {
-            CheckerError::Overflow(OverflowSite::Next { action: None })
+            CheckerError::Overflow(OverflowSite::Next {
+                action: None,
+                site: None,
+            })
         } else if part == "deadlock" {
             CheckerError::Deadlock
         } else if matches!(part, "table full" | "frontier full" | "compact set full") {
@@ -1116,6 +1439,11 @@ fn parse_errors(errs: &str) -> Vec<CheckerError> {
 /// way for robustness: a deadlock at the level's depth before a failed invariant one deeper,
 /// that before an overflow computing a successor, and all of them before a capacity error
 fn checker_errors(errs: &str) -> Verdict {
+    // a later branch of Init that raised once the initial states were checked comes alone,
+    // in words that can carry commas of their own
+    if errs.starts_with(tla_gpu_host::generated::INIT_EVAL_ERROR) {
+        return Verdict::Error(EvalError::Init(errs.trim().to_string()));
+    }
     // the compact set's message carries commas of its own and comes alone
     if errs.starts_with("compact set full") {
         return Stop::new(StopKind::Capacity, errs.trim())
@@ -1136,6 +1464,11 @@ fn checker_errors(errs: &str) -> Verdict {
     }
     if let Some(CheckerError::EvalError(n)) = find(|e| matches!(e, CheckerError::EvalError(_))) {
         return Verdict::Error(EvalError::Invariant(n.clone()));
+    }
+    if let Some(CheckerError::InitEvalError(n)) =
+        find(|e| matches!(e, CheckerError::InitEvalError(_)))
+    {
+        return Verdict::Error(EvalError::InitInvariant(n.clone()));
     }
     // the initial states hold no deeper error, and the run stops once they are checked
     if find(|e| matches!(e, CheckerError::InitView)).is_some() {
@@ -1173,6 +1506,7 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
         .filter_map(|e| match e {
             CheckerError::Violated(property) => Some(Verdict::Violated { property }),
             CheckerError::EvalError(n) => Some(Verdict::Error(EvalError::Invariant(n))),
+            CheckerError::InitEvalError(n) => Some(Verdict::Error(EvalError::InitInvariant(n))),
             CheckerError::Overflow(n) => Some(Verdict::Error(EvalError::EncodingOverflow(n))),
             CheckerError::InitView => Some(Verdict::Error(EvalError::InitView)),
             CheckerError::Deadlock => Some(Verdict::Deadlock),
@@ -1181,9 +1515,69 @@ pub fn level_failures(stderr: &str) -> Vec<Verdict> {
         .collect()
 }
 
+/// Whether a stop's `checker error:` message names a successor that overflowed in Next beside
+/// the invariant its level failed, which that successor may fail first in a wider layout. Every
+/// backend reporting through the runner's message (the CPU runner, CUDA's settle run, Metal)
+/// lists each failure of the level it stopped in
+pub fn level_overflowed(stderr: &str) -> bool {
+    level_failures(stderr).iter().any(|v| {
+        matches!(
+            v,
+            Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
+        )
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn continue_stops_on_an_unordered_tie_rather_than_guess() {
+        // ContinueKinds: Boom's Assert expanding x = 1 (depth 2), and Inv's error on x = 3, a
+        // successor of x = 2 (depth 3), both met expanding level 2
+        let found = |failure, depth, first| Found {
+            failure,
+            states: 1,
+            depth,
+            trace: None,
+            trace_text: None,
+            trace_error: None,
+            first,
+        };
+        let assert = |first| {
+            found(
+                Failure::Next {
+                    action: Some("Boom".into()),
+                    raised: Raised::Assert,
+                },
+                2,
+                first,
+            )
+        };
+        let eval = |first| found(Failure::Evaluation("Inv".into()), 3, first);
+
+        let placed = Violations::new(vec![eval(Some((2, 1))), assert(Some((2, 0)))]).unwrap();
+        assert_eq!(placed.unordered(), None);
+        let stop = placed.tlc_stop().unwrap();
+        assert_eq!(stop.failure.kind(), "assert");
+        assert_eq!(stop.failure.verdict().exit_code(), 14);
+
+        // the spill tier keeps no place, and ranking alone would stop on the evaluation (76)
+        let spilled = Violations::new(vec![eval(None), assert(None)]).unwrap();
+        let why = spilled.unordered().unwrap();
+        assert!(why.contains("depth 2"), "{why}");
+        assert!(
+            why.contains("assert") && why.contains("evaluation Inv"),
+            "{why}"
+        );
+
+        // a failure a level later than the stop needs no order
+        let later = found(Failure::Evaluation("Inv".into()), 4, None);
+        let lone = Violations::new(vec![later, assert(None)]).unwrap();
+        assert_eq!(lone.unordered(), None);
+        assert_eq!(lone.tlc_stop().unwrap().failure.kind(), "assert");
+    }
 
     #[test]
     fn a_level_lists_each_of_its_failures() {
@@ -1198,6 +1592,7 @@ mod tests {
             },
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
                 action: None,
+                site: None,
             })),
             Verdict::Deadlock,
         ]
@@ -1336,7 +1731,8 @@ mod tests {
         assert!(matches!(
             checker_errors("encoding overflow, table full"),
             Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next {
-                action: None
+                action: None,
+                site: None
             }))
         ));
         assert!(matches!(

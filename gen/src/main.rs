@@ -13,6 +13,7 @@
 mod act;
 mod alias;
 mod bundled;
+mod cbor;
 mod cfg;
 mod const_eval;
 mod cv;
@@ -25,6 +26,7 @@ mod locate;
 mod pinst;
 mod postcondition;
 mod rt;
+mod shadow;
 mod stage;
 mod sym;
 mod text;
@@ -33,6 +35,7 @@ mod ty;
 use clap::Parser as _;
 use color_eyre::eyre::{Result, bail, eyre};
 use cv::{CV, EVAL_ERROR};
+use shadow::Loaded;
 use stage::{Cx, Env, Gen, V};
 use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
@@ -65,6 +68,20 @@ struct Args {
     /// precedes it
     #[arg(long, conflicts_with = "int_bits")]
     tlc_ints: bool,
+    /// Words for a sequence whose type and constraints give no length bound: it holds as
+    /// many elements as that many 64-bit words fit, 1 to 16. When not given, one word, or
+    /// two when one holds fewer than 8 elements
+    #[arg(long, value_parser = clap::value_parser!(u32).range(1..=16))]
+    seq_words: Option<u32>,
+    /// A sequence a CONSTRAINT's `Len(s) <= k` caps holds k + 1 elements, so a successor the
+    /// CONSTRAINT prunes keeps the element TLC reads on it, and the CONSTRAINT is checked on
+    /// each successor rather than as the sequence's bound
+    #[arg(long)]
+    seq_cap_room: bool,
+    /// Print `contract: N` before anything else, the version of what the generator writes
+    /// for warpspec (`warpspec_trace::GENERATOR_CONTRACT`), which warpspec checks
+    #[arg(long, hide = true)]
+    contract: bool,
     /// Extra directories to look for EXTENDS modules in, before the built-in CommunityModules
     #[arg(long)]
     lib: Vec<PathBuf>,
@@ -91,9 +108,9 @@ struct Args {
     #[arg(long)]
     emit_cuda: Option<PathBuf>,
     /// Also lower the model for the CPU runner's Cranelift JIT, which checks it with no rustc:
-    /// writes the IR to this .lir file (unless the model has a liveness pass, which the file
-    /// does not hold, so the JIT lowers the Rust model itself) and its metadata and state
-    /// layout beside it as .json, unless the lowering refuses the model, which
+    /// writes the IR to this .lir file, liveness atoms and the checks of pruned states included,
+    /// so the JIT never parses the Rust model again, and its metadata and state layout beside
+    /// it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why. The path must end in .lir, where the JIT looks for
     /// the IR beside the .json
     #[arg(long, value_parser = lir_path)]
@@ -111,17 +128,24 @@ struct Args {
     /// against, TLC's working directory; the generator's own by default
     #[arg(long)]
     io_dir: Option<PathBuf>,
-    /// Evaluate the constants without writing the files their CSV and Json operators write
-    /// or printing what they print, for a second run over inputs a first run already did
-    /// that for
+    /// Evaluate the constants without writing the files their IOUtils, CBOR, CSV and Json
+    /// operators write, starting the processes IOUtils starts, or printing what they print,
+    /// for a second run over inputs a first run already did that for, or a run whose model may
+    /// be set aside: a process the --io-replay record does not hold is an error rather than
+    /// run, and the `effects:` lines still name what it skipped
     #[arg(long)]
     no_effects: bool,
-    /// After performing the file writes, record here, as a JSON object from path to text
-    /// (null for a file that did not exist), what each written file held before
+    /// After performing the file writes, record here what a second run needs to see what
+    /// this one saw, as a JSON object of `files` (each written file's bytes before this run
+    /// wrote it, null when it did not exist), `ran` (each process's exit value and output),
+    /// `seen` (each file read, as the read found it, by the processes run before it) and
+    /// `probed` (each lookup of a directory, link or permission that resolving or checking
+    /// a path made, likewise)
     #[arg(long)]
     io_record: Option<PathBuf>,
-    /// Read the files an `--io-record` lists as they were before that run wrote them, so a
-    /// second run over the same inputs sees what the first saw
+    /// Read files and process results from an `--io-record`, as they were for that run, so a
+    /// second run over the same inputs sees what the first saw; a part the record leaves
+    /// out is empty, so `{}` replays a run that wrote, ran and read nothing
     #[arg(long)]
     io_replay: Option<PathBuf>,
     /// `KEY=VALUE`, or `KEY` alone to leave it out: what `IOEnv` reports for a variable the
@@ -142,6 +166,15 @@ struct Args {
     /// packed type but no variable stores it; set by `generate_interned`
     #[arg(skip)]
     arena_temps: Option<String>,
+    /// Walk an action-level `\E` over a runtime set of more than `WITNESS_ELEMS` members in a
+    /// loop rather than unrolling up to `FAMILY_ELEMS` of them; set when the unrolled code is
+    /// over the size limit (see `run`)
+    #[arg(skip)]
+    member_loops: bool,
+    /// Inferred universes, by tag, held to the integer room Init gives them (see `cv::IntRoom`
+    /// and `stage::PAST_ROOM`); set by `generate_rounds`
+    #[arg(skip)]
+    held_rooms: BTreeSet<String>,
     /// Instead of generating a model, print counterexample states through the cfg's ALIAS:
     /// reads `{"states": [{var: TLA+ text}], "steps": [[state, next state]]}` from this file
     /// and writes each step's aliased state to OUT as `{"alias", "steps": [...]}`
@@ -158,12 +191,22 @@ struct Args {
     /// that does not hold, to OUT as `{"results": [...], "printed": [...]}`
     #[arg(long, conflicts_with_all = ["emit_msl", "emit_cuda", "emit_lir", "gpu_eligibility", "eval_alias", "explain_error"])]
     eval_postcondition: Option<PathBuf>,
+    /// Also write `successors_inline`, `successors` with the emit code at every slot, which only
+    /// the drivers' `--inline` ablation runs; without it that name calls `successors`, which
+    /// keeps a large model's file, and the CPU JIT's parse of it, to the code a check runs
+    #[arg(long)]
+    inline: bool,
 }
 
-/// The `--int-bits` an integer with an unbounded side gets when the flag is not given
-const DEFAULT_INT_BITS: u32 = 5;
+/// How `Rejected::Init` starts for a check TLC makes as it computes the initial states, such as
+/// a constant invariant, whose evaluation raises an error
+const INIT_EVAL_ERROR: &str = "Evaluating the initial states failed";
 
-/// Modules TLC builds in, which are never read from source here
+/// The `--int-bits` an integer with an unbounded side gets when the flag is not given
+pub(crate) const DEFAULT_INT_BITS: u32 = 5;
+
+/// Modules TLC builds in and the TLAPS proof modules, which are never lowered here; a local
+/// copy of one is accepted only where `shadow::Loaded` finds nothing the generator would ignore
 const STANDARD: &[&str] = &[
     "Naturals",
     "Integers",
@@ -234,6 +277,9 @@ pub enum Rejected {
     /// `--tlc-ints`: a numeral outside TLC's 32-bit integers, in a loaded module or the cfg,
     /// which TLC fails on before it computes a state: its exit 255
     TooBig { numeral: String, in_cfg: bool },
+    /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an error
+    /// TLC raises too, such as a false Assert or a division by zero: TLC's exit 75
+    Init(String),
 }
 
 impl Rejected {
@@ -243,6 +289,7 @@ impl Rejected {
             Self::Spec(_) => 150,
             Self::Config(_) => 151,
             Self::TooBig { .. } => 255,
+            Self::Init(_) => 75,
         }
     }
 }
@@ -250,7 +297,7 @@ impl Rejected {
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Spec(m) | Self::Config(m) => f.write_str(m),
+            Self::Spec(m) | Self::Config(m) | Self::Init(m) => f.write_str(m),
             // the CLI reads the numeral and where it was back from this text
             Self::TooBig { numeral, in_cfg } => {
                 let place = if *in_cfg { " in the cfg" } else { "" };
@@ -287,6 +334,37 @@ fn too_big(m: &Module) -> Option<i64> {
         )
         .find_map(walk)
         .or_else(|| m.inner.iter().find_map(too_big))
+}
+
+/// The error enumerating Init gave: TLC's evaluation error when it is one TLC raises too,
+/// otherwise what the generator could not lower, under `context`
+fn init_failed(context: &str, m: String) -> color_eyre::Report {
+    match m.strip_prefix(EVAL_ERROR) {
+        Some(why) => init_eval_error(why),
+        None => eyre!("{context}{m}"),
+    }
+}
+
+/// How TLC's error evaluating Init is worded, before why it failed
+/// The end of the note on a slot whose branch count can pass `stage::MULT_MAX`, which the
+/// runner's overflow hint looks for
+const BRANCH_COUNT_NOTE: &str =
+    "which a run cannot count, so reaching that stops it as an encoding overflow";
+
+const INIT_FAILED: &str = "Evaluating Init failed: ";
+
+/// TLC's error evaluating Init, for `why`
+fn init_eval_error(why: &str) -> color_eyre::Report {
+    Rejected::Init(format!("{INIT_FAILED}{why}")).into()
+}
+
+/// Where TLC stops computing the initial states, after the last of `Model::init`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitStop {
+    /// Evaluating the cfg's VIEW of the next initial state fails
+    View,
+    /// The next branch of Init raises TLC's error, worded as the run reports it
+    Eval(String),
 }
 
 /// A cfg that names what the spec does not define, or that does not parse
@@ -386,7 +464,8 @@ struct Sources {
 
 /// Parses and checks the spec `args.spec` as SANY does, then lowers each module it loaded,
 /// except the `STANDARD` ones the generator evaluates natively. A spec SANY rejects is
-/// refused with SANY's messages
+/// refused with SANY's messages, and a local copy of a `STANDARD` module that holds what the
+/// generator would ignore is refused too (see `shadow`)
 fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     // the spec's directory, then each --lib directory, then the built-in modules, so a spec
     // or --lib copy wins over a built-in one
@@ -419,24 +498,38 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         levels,
         standard: HashMap::new(),
     };
+    // a selector `I!Def!lab` is defined in the module that defines Def, so each module defines
+    // the selections every loaded module writes
+    let mut selections = warpspec_syntax::lower::Selections::default();
     for file in checked.sources() {
-        if STANDARD.contains(&&*file.name) {
-            if let Ok(m) = warpspec_syntax::lower::lower(&file.module) {
-                uses.standard_defs
-                    .extend(m.defs.iter().map(|d| d.name.clone()));
-                sources.standard.insert(file.name.to_string(), m);
-            }
-            continue;
+        if !STANDARD.contains(&&*file.name)
+            && let Ok(s) = warpspec_syntax::lower::Selections::of(&file.module)
+        {
+            selections.extend(s);
         }
+    }
+    for file in checked.sources() {
         // a module copied out of the root file has the root file's path
         let shown = file.path.as_ref().map_or_else(
             || format!("(built-in) {}.tla", file.name),
             |p| p.display().to_string(),
         );
+        match Loaded::of(file) {
+            Loaded::Lowered => {}
+            Loaded::BuiltIn | Loaded::Theorems => {
+                if let Ok(m) = warpspec_syntax::lower::lower(&file.module) {
+                    uses.standard_defs
+                        .extend(m.defs.iter().map(|d| d.name.clone()));
+                    sources.standard.insert(file.name.to_string(), m);
+                }
+                continue;
+            }
+            Loaded::Ignored(why) => bail!("{shown}: {why}"),
+        }
         if bundled::is_builtin_text(&file.name, &file.text) {
             uses.builtin_text.insert(file.name.to_string());
         }
-        let lowered = warpspec_syntax::lower::lower(&file.module);
+        let lowered = warpspec_syntax::lower::lower_selecting(&file.module, &selections);
         // TLC reads every numeral of the modules it loads before it computes a state
         if args.tlc_ints {
             let numeral = match &lowered {
@@ -1246,7 +1339,7 @@ fn check_identity(modules: &[Module], identity: &[(String, String)]) -> Result<(
 
 /// Checks that the spec defines every operator the cfg names, as TLC does while it reads the
 /// cfg, before it evaluates any ASSUME
-fn check_cfg_names(defs: &HashMap<String, &Def>, cfg: &cfg::Base) -> Result<()> {
+fn check_cfg_names(g: &Gen, cfg: &cfg::Base) -> Result<()> {
     let mut named: Vec<(&str, &String)> = Vec::new();
     for (what, ns) in [
         ("SPECIFICATION", cfg.spec.as_slice()),
@@ -1261,10 +1354,7 @@ fn check_cfg_names(defs: &HashMap<String, &Def>, cfg: &cfg::Base) -> Result<()> 
     ] {
         named.extend(ns.iter().map(|n| (what, n)));
     }
-    match named
-        .into_iter()
-        .find(|(_, n)| !defs.contains_key(n.as_str()))
-    {
+    match named.into_iter().find(|(_, n)| g.cfg_def(n).is_none()) {
         Some((what, n)) => Err(config_error(format!(
             "the {what} {n} named in the cfg is not defined in the spec"
         ))),
@@ -1290,7 +1380,95 @@ fn checked<'a>(g: &Gen<'a>, named: &'a HashMap<String, Ast>, n: &str) -> Option<
     if g.startup.iter().any(|s| s == n) {
         return named.get(n);
     }
-    g.defs.get(n).map(|d| &d.body)
+    g.cfg_def(n).map(|d| &d.body)
+}
+
+/// What evaluating a constant-level definition once, as TLC does at startup, gives
+enum Startup {
+    /// Its value
+    Value(CV),
+    /// TLC's error evaluating it, as a suffix for the message that reports it
+    Error(String),
+    /// A value the generator does not hold as a constant, left to the search
+    Unknown,
+}
+
+fn startup_value(g: &Gen, body: &Ast) -> Startup {
+    let mut cx = Cx::default();
+    match g.ev(&mut cx, &None, body) {
+        Err(m) if m.starts_with(EVAL_ERROR) => Startup::Error(format!(": {m}")),
+        // a constant's guards fold away, so an error check that is simply false, such as
+        // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
+        _ if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => {
+            Startup::Error(String::new())
+        }
+        Ok(V::C(c)) if cx.checks.is_empty() => Startup::Value(c),
+        _ => Startup::Unknown,
+    }
+}
+
+/// The body of definition `r` when TLC computes it once at startup as a constant: it has no
+/// parameters and its level is constant. TLC decides that by a bound on the level that counts
+/// every argument (`reach`), so `Inv == Range(<<x>>) # {0}` is evaluated on states though
+/// SANY finds it constant when Range ignores its argument
+fn startup_constant<'a>(g: &Gen<'a>, levels: &HashMap<String, Level>, r: &str) -> Option<&'a Ast> {
+    let d = g.defs.get(r)?;
+    (levels.get(r) == Some(&Level::Constant)
+        && d.params.is_empty()
+        && !reach(r, g, &mut HashMap::new()).1)
+        .then_some(&d.body)
+}
+
+/// Whether the cfg's INVARIANT or PROPERTY `n` is a constant-level definition, which TLC
+/// evaluates once at startup rather than on states
+fn constant_check<'a>(
+    g: &Gen<'a>,
+    levels: &HashMap<String, Level>,
+    constants: &HashSet<&str>,
+    n: &str,
+) -> Option<&'a Ast> {
+    if constants.contains(n) {
+        return None;
+    }
+    startup_constant(g, levels, g.subst.get(n).map_or(n, String::as_str))
+}
+
+/// Refuses a constant-level INVARIANT or PROPERTY whose value is not TRUE, as TLC does once,
+/// at startup, before it computes any state ("The invariant of Inv is equal to FALSE")
+fn check_constant_checks(
+    g: &Gen,
+    cfg: &cfg::Base,
+    levels: &HashMap<String, Level>,
+    constants: &HashSet<&str>,
+) -> Result<()> {
+    for (what, names) in [
+        ("invariant", &cfg.invariants),
+        ("property", &cfg.properties),
+    ] {
+        for n in names {
+            // TLC checks at startup only a definition the cfg names; a constant replaced by
+            // one is checked on every state
+            let Some(body) = constant_check(g, levels, constants, n) else {
+                continue;
+            };
+            match startup_value(g, body) {
+                // a value that is no Boolean fails TLC's evaluation of the check instead,
+                // which the initial states' check reports as TLC does
+                Startup::Value(c) if c == CV::Bool(false) => {
+                    return Err(config_error(format!("The {what} of {n} is equal to {c}")));
+                }
+                // TLC raises the error evaluating it at startup, before any successor
+                Startup::Error(m) => {
+                    return Err(Rejected::Init(format!(
+                        "{INIT_EVAL_ERROR}: evaluating the {what} {n} raises TLC's error{m}"
+                    ))
+                    .into());
+                }
+                _ => {}
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks the ASSUMEs of the root module and of those it extends, as TLC does before it
@@ -1321,27 +1499,19 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
             // an ASSUME is constant, so every guard folds away and an error check that is
             // simply false, such as `Assert(FALSE, msg)`'s, is one TLC raises evaluating it,
             // whatever the staging met after it
-            if cx
-                .checks
-                .iter()
-                .any(|(c, k)| c == "false" && *k == stage::Kind::Error)
-            {
-                // TLC printed and wrote what came before, and stops here
-                g.builtins.stash_io();
+            if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
                 bail!("ASSUME at {at}: evaluating it fails (a false Assert or an evaluation error)")
             }
             let why = match v {
                 // a check raised while staging is an error TLC would report if it were reached
                 Ok(_) if !cx.checks.is_empty() => "it raises runtime checks".to_string(),
                 Ok(V::C(CV::Bool(true))) => continue,
-                // TLC's words; TLC printed and wrote what came before, and stops here
+                // TLC's words
                 Ok(V::C(CV::Bool(false))) => {
-                    g.builtins.stash_io();
                     bail!("Assumption {at} is false")
                 }
                 // a constant TLC evaluates and finds no Boolean
                 Ok(V::C(c)) => {
-                    g.builtins.stash_io();
                     bail!("ASSUME at {at}: its value {c} is not a Boolean")
                 }
                 Ok(v) => format!("it is not a constant boolean: {v:?}"),
@@ -1351,7 +1521,6 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
             // TLC's does; one calling Java the generator does not reproduce is TLC's to decide,
             // so it is refused below rather than reported as TLC's failure
             if why.starts_with(EVAL_ERROR) || g.builtins.take_failed() {
-                g.builtins.stash_io();
                 bail!("ASSUME at {at}: {why}");
             }
             // not TLC's error, so the message must not start as `Assumption` or `ASSUME`,
@@ -1368,6 +1537,80 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
     Ok(())
 }
 
+/// The operators that print, draw, or read or write a file through TLC's Java
+const ACTS: &[&str] = &[
+    "Print",
+    "PrintT",
+    "RandomElement",
+    "JsonSerialize",
+    "ndJsonSerialize",
+    "CSVWrite",
+    "IOSerialize",
+    "Serialize",
+    "JsonDeserialize",
+    "ndJsonDeserialize",
+    "Deserialize",
+    "CSVWriteRecord",
+    "CSVRead",
+    "CSVRecords",
+    "CBORSerialize",
+    "CBORDeserialize",
+    "SVGSerialize",
+    "RandomSubset",
+    "RandomSetOfSubsets",
+    "TestRandomSetOfSubsets",
+];
+
+/// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
+/// one that is not at constant level, as TLC bounds a level (`getLevelBound`): through every
+/// name its body and its calls' arguments use, whether or not the callee reads them, and
+/// through a prime, UNCHANGED, `\cdot`, ENABLED or temporal form, which TLC counts above
+/// constant level even on a constant
+fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, bool) {
+    if let Some(r) = seen.get(n) {
+        return *r;
+    }
+    // a standard module is never lowered, so its operator is TLC's own only where no
+    // definition of that name is in scope: without EXTENDS TLC, a spec may define TLCGet
+    let tlcs = !(STANDARD_OPS.contains(&n) && g.defs.contains_key(n));
+    let r = if g.vars.iter().any(|v| v == n) || tlcs && matches!(n, "TLCGet" | "TLCSet") {
+        (false, true)
+    } else if tlcs && ACTS.contains(&n) {
+        (true, false)
+    } else if let Some(d) = g.defs.get(n) {
+        // a recursive definition reaches what it reaches without itself
+        seen.insert(n.to_string(), (false, false));
+        let mut names = BTreeSet::new();
+        let raised = idents(&d.body, &mut names);
+        names.iter().fold((false, raised), |(a, s), m| {
+            let (ma, ms) = reach(m, g, seen);
+            (a || ma, s || ms)
+        })
+    } else {
+        (false, false)
+    };
+    seen.insert(n.to_string(), r);
+    r
+}
+
+/// The names `a` uses, as identifiers or operators it applies, and whether it holds a form
+/// whose level TLC counts above constant whatever its operands are
+fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) -> bool {
+    let mut raised = match a {
+        Ast::Ident(x) | Ast::Apply(x, _) => {
+            out.insert(x);
+            false
+        }
+        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => true,
+        Ast::Bin(op, ..) => *op == act::CDOT,
+        _ => false,
+    };
+    for c in warpspec_syntax::lower::children(a) {
+        raised |= idents(c, out);
+    }
+    raised
+}
+
 /// The definitions TLC computes before the ASSUMEs that print, draw, or read or write a file
 /// through its Java, in module order. TLC evaluates every definition without parameters at
 /// constant level once at startup and keeps its value; only those reaching such an operator
@@ -1376,51 +1619,6 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
 /// reaches a variable, `TLCGet` or `TLCSet` is not at constant level, and TLC computes it at
 /// each use
 fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
-    const ACTS: &[&str] = &[
-        "Print",
-        "PrintT",
-        "RandomElement",
-        "JsonSerialize",
-        "ndJsonSerialize",
-        "CSVWrite",
-        "IOSerialize",
-        "Serialize",
-        "JsonDeserialize",
-        "ndJsonDeserialize",
-    ];
-    /// Whether the definition named `n` reaches an operator in ACTS, and whether it reaches
-    /// one that is not at constant level
-    fn reach(n: &str, g: &Gen, seen: &mut HashMap<String, (bool, bool)>) -> (bool, bool) {
-        if let Some(r) = seen.get(n) {
-            return *r;
-        }
-        let r = if ACTS.contains(&n) {
-            (true, false)
-        } else if matches!(n, "TLCGet" | "TLCSet") || g.vars.iter().any(|v| v == n) {
-            (false, true)
-        } else if let Some(d) = g.defs.get(n) {
-            // a recursive definition reaches what it reaches without itself
-            seen.insert(n.to_string(), (false, false));
-            let mut names = BTreeSet::new();
-            idents(&d.body, &mut names);
-            names.iter().fold((false, false), |(a, s), m| {
-                let (ma, ms) = reach(m, g, seen);
-                (a || ma, s || ms)
-            })
-        } else {
-            (false, false)
-        };
-        seen.insert(n.to_string(), r);
-        r
-    }
-    fn idents<'b>(a: &'b Ast, out: &mut BTreeSet<&'b str>) {
-        if let Ast::Ident(x) | Ast::Apply(x, _) = a {
-            out.insert(x);
-        }
-        for c in warpspec_syntax::lower::children(a) {
-            idents(c, out);
-        }
-    }
     let mut seen = HashMap::new();
     modules
         .iter()
@@ -1433,10 +1631,10 @@ fn startup_defs<'a>(modules: &'a [Module], g: &Gen) -> Vec<&'a str> {
         .collect()
 }
 
-/// What each file an `--io-record` lists held before that run wrote it
-fn read_io_record(p: &Path) -> Result<const_eval::Snapshot> {
+/// What the run an `--io-record` lists saw: each file it wrote as it was before, and what each process it ran gave
+fn read_io_record(p: &Path) -> Result<const_eval::Record> {
     let text = std::fs::read_to_string(p).map_err(|e| eyre!("{}: {e}", p.display()))?;
-    serde_json::from_str(&text).map_err(|e| eyre!("{}: {e}", p.display()))
+    const_eval::Record::from_json(&text).map_err(|e| eyre!("{}: {e}", p.display()))
 }
 
 /// Prints and writes what evaluating the constants printed and wrote, as TLC does before its
@@ -1447,10 +1645,22 @@ fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
     }
     let before = io.apply().map_err(|m| eyre!(m))?;
     if let Some(p) = &args.io_record {
-        let text = serde_json::to_string(&before)?;
+        let text = before.to_json().map_err(|m| eyre!(m))?;
         std::fs::write(p, text).map_err(|e| eyre!("{}: {e}", p.display()))?;
     }
     Ok(())
+}
+
+/// Names what evaluating the constants read, printed or wrote (`effects:` lines), with
+/// `--no-effects` too, which skips the prints and writes: a caller that ran this generation
+/// to see the model learns it cannot stand for one that performs them. The last line says
+/// they are all named, so a caller reads a run that stops before it, or a generator that
+/// never says so, as one whose effects are unknown
+fn report_effects(io: Option<&const_eval::Io>) {
+    for e in io.iter().flat_map(|io| &io.effects) {
+        eprintln!("effects: {e}");
+    }
+    eprintln!("effects reported");
 }
 
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
@@ -1552,6 +1762,8 @@ pub struct Report {
     pub types: Vec<String>,
     /// What evaluating the constants printed, wrote and read (`const_eval`)
     pub io: const_eval::Io,
+    /// Next's actions in the order TLC's coverage lists them, those no slot takes among them
+    pub actions: Vec<String>,
 }
 
 /// One unrolled action instance
@@ -1570,12 +1782,24 @@ pub struct Slot {
     pub ac_from: usize,
 }
 
+/// What one bound did to the type it bounds
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Applied {
+    /// It doesn't apply to the type, and stays a conjunct the run evaluates
+    No,
+    /// It sizes the type, which holds no value past it
+    Bound,
+    /// It sizes the type with room past it, and stays a conjunct the run evaluates on a value
+    /// in that room
+    Checked,
+}
+
 /// The residual CONSTRAINT on one slot's successor, over the values the slot computes, so a
 /// value the constraint prunes need not fit the layout, as TLC needs no encoding for it
 pub struct SlotConstraint {
-    /// The checks evaluating the constraint raised, each of which stops the run when it fails,
-    /// as TLC's error would
-    pub checks: Vec<String>,
+    /// The checks evaluating the constraint raised, in order, each of which stops the run when
+    /// it fails, as TLC's error would, with the kind of error it raises
+    pub checks: Vec<(String, stage::Kind)>,
     /// The constraint itself
     pub holds: String,
 }
@@ -1587,18 +1811,18 @@ pub struct SlotConstraint {
 /// fit the layout
 pub struct Pruned {
     /// The slot's statements, then those these checks add
-    pub stmts: Vec<String>,
+    pub stmts: Vec<stage::Stmt>,
     /// The invariants, then the `[]P` properties, in `INVARIANT_NAMES` order
     pub invs: Vec<Invariant>,
     /// Each `[][A]_v` conjunct, in `live::ACTION` order: its value and the checks that must
-    /// hold for it to be defined
-    pub actions: Vec<(String, Vec<String>)>,
+    /// hold for it to be defined, each with the kind of error its failure raises
+    pub actions: Vec<(String, Vec<(String, stage::Kind)>)>,
     /// The successor's value of each variable as a trace prints it, every runtime set literal
     /// placed in a universe so its members print once and in order, or why it cannot be
     /// printed, which costs only a trace ending in this successor
     pub shown: BTreeMap<String, Result<V, String>>,
     /// `stmts`, then those `shown` adds, which only the trace module runs
-    pub shown_stmts: Vec<String>,
+    pub shown_stmts: Vec<stage::Stmt>,
 }
 
 impl Pruned {
@@ -1622,10 +1846,12 @@ impl Pruned {
 /// A check TLC makes on an initial state the CONSTRAINT prunes, which fails on it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InitFail {
-    /// The invariant at this index of `INVARIANT_NAMES` is false
-    Invariant(usize),
-    /// The PROPERTY's state-predicate conjunct at this index of `live::INIT` is false
-    Property(usize),
+    /// The invariant at this index of `INVARIANT_NAMES` is false, or with `error` raises
+    /// TLC's error evaluating it
+    Invariant { at: usize, error: bool },
+    /// The PROPERTY's state-predicate conjunct at this index of `live::INIT` is false, or with
+    /// `error` raises TLC's error evaluating it
+    Property { at: usize, error: bool },
 }
 
 pub struct Model {
@@ -1645,8 +1871,8 @@ pub struct Model {
     pub canon: Option<String>,
     /// the cfg's VIEW, which `fingerprint` hashes in place of the state
     pub view: Option<ViewCode>,
-    /// whether TLC stops evaluating the VIEW of the initial state after the last of `init`
-    pub init_error: bool,
+    /// where TLC stops computing the initial states after the last of `init`
+    pub init_error: Option<InitStop>,
     /// the liveness pass's atoms, fairness and tableaux (empty for a safety-only model)
     pub live: liveness::LiveCode,
     /// For a model with a variable holding interned handles: the constants its arena is
@@ -1657,6 +1883,26 @@ pub struct Model {
     pub interned: Vec<(String, String)>,
     /// what TLC's runtime operators need, for a model that runs them as the search does
     pub rt: Option<rt::RtModel>,
+    /// whether `successors_inline` is the ablation (`--inline`) rather than `successors`
+    pub inline: bool,
+    /// the generators of the SYMMETRY group `canon` reduces by, empty without one
+    pub sym_gens: Vec<sym::Perm>,
+    /// The sparse-set helpers the model's code calls, recorded as their calls were staged
+    pub sparse: stage::SparseHelpers,
+    /// The overflow sites the slots' checks name, `stage::SiteId(i + 1)` for entry i
+    pub sites: Vec<stage::Site>,
+    /// The helpers on sequences wider than two words the staged code calls, which the
+    /// model's file defines with those its emission adds
+    pub word_helpers: stage::WordHelpers,
+    /// Whether some slot's primeless forks can count one successor past `stage::MULT_MAX`,
+    /// whose copy `successors` checks before raising the count's overflow
+    pub wide_forks: bool,
+    /// whether an action unrolled an `\E` over more than `stage::WITNESS_ELEMS` members, which
+    /// `Args::member_loops` would walk in a loop instead
+    pub unrolled_members: bool,
+    /// Whether some loop level walks a powerset through the `subset_next` helper, which
+    /// the model's file then defines
+    pub subset_walk: bool,
 }
 
 /// The cfg's VIEW staged over `s`: the statements, the checks evaluating it raised (joined, or
@@ -1664,7 +1910,7 @@ pub struct Model {
 pub struct ViewCode {
     /// The definition the cfg's VIEW names, after substitution
     pub name: String,
-    pub stmts: Vec<String>,
+    pub stmts: Vec<stage::Stmt>,
     pub ok: String,
     pub writes: Vec<(usize, u32, u32, String)>,
     pub words: usize,
@@ -1677,7 +1923,7 @@ pub struct ViewCode {
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, staged over `s`: the shared statements,
 /// then one entry per invariant in the order TLC checks them
 pub struct Invariants {
-    pub stmts: Vec<String>,
+    pub stmts: Vec<stage::Stmt>,
     pub each: Vec<Invariant>,
 }
 
@@ -1889,53 +2135,89 @@ impl<'a> Gen<'a> {
         Some((path, is_len, lo, hi))
     }
 
-    /// Tightens a type by one bound, from a CONSTRAINT or an invariant as `edge` says; false
-    /// when the bound doesn't apply to it. At a tie the CONSTRAINT's bound wins, as a state
-    /// past it is pruned rather than stopping the run
+    /// Tightens a type by one bound, from a CONSTRAINT or an invariant as `edge` says. At a
+    /// tie the CONSTRAINT's bound wins, as a state past it is pruned rather than stopping the
+    /// run. Under `cap_room` a CONSTRAINT's length bound gives the sequence room for one
+    /// element more and stays a conjunct
     fn apply_bound(
         types: &mut [(String, Ty)],
         (var, path): &(String, Vec<Step>),
         is_len: Measure,
-        lo: Option<i64>,
-        hi: Option<i64>,
+        (lo, hi): (Option<i64>, Option<i64>),
         edge: Edge,
-    ) -> bool {
+        cap_room: bool,
+    ) -> Applied {
         let from_constraint = edge.is_constraint();
         let Some((_, t)) = types.iter_mut().find(|(n, _)| n == var) else {
-            return false;
+            return Applied::No;
         };
         // a constraint on a field a variant record may lack stays a constraint, evaluated as
         // TLC evaluates it, rather than a bound that skips the values lacking the field
         if from_constraint && t.reads_variant(path) {
-            return false;
+            return Applied::No;
         }
-        let Ok(t) = t.at_mut(path) else { return false };
+        let Ok(t) = t.at_mut(path) else {
+            return Applied::No;
+        };
         match (t, is_len) {
-            (Ty::Seq { cap, cap_c, .. }, Measure::Len) => {
-                let Some(h) = hi else { return false };
+            (Ty::Seq { elem, cap, cap_c }, Measure::Len) => {
+                let Some(h) = hi else { return Applied::No };
                 if h < 0 {
-                    return false;
+                    return Applied::No;
                 }
-                if cap.is_none_or(|c| (h as usize) < c || ((h as usize) == c && from_constraint)) {
-                    *cap = Some(h as usize);
+                // an invariant's bound leaves room for one element more, as a sparse set's
+                // does below, so a successor that grows past it is encoded and reported as
+                // violating it rather than stopping the run as an overflow. Where that room
+                // alone would push the sequence past what the encoding holds, the bound itself
+                // is the cap, and such a successor stops the run as an overflow. A sequence the
+                // invariant keeps empty gets no room either: room would type elements no state
+                // holds, which a SYMMETRY must then map (specs/regress/SymEmptySeq.tla)
+                let wide = |n: usize| {
+                    elem.width().is_ok_and(|w| {
+                        u64::from(ty::clog2(n as u128 + 1)) + n as u64 * u64::from(w)
+                            > u64::from(ty::MAX_SEQ_BITS)
+                    })
+                };
+                // with room for one element past a CONSTRAINT's cap, a successor the CONSTRAINT
+                // prunes is staged whole, so what TLC checks on it reads every element; the
+                // CONSTRAINT is then evaluated on it, as a sparse set's is
+                let cap_room = from_constraint && cap_room;
+                let h = h as usize;
+                let room = if cap_room {
+                    h + 1
+                } else if from_constraint || h == 0 || wide(h + 1) {
+                    h
+                } else {
+                    h + 1
+                };
+                if cap.is_none_or(|c| room < c || (room == c && from_constraint)) {
+                    *cap = Some(room);
                     *cap_c = from_constraint;
                 }
-                true
+                if cap_room {
+                    Applied::Checked
+                } else {
+                    Applied::Bound
+                }
             }
             // the bound leaves room for one member more, so a successor that grows past it is
             // encoded: an invariant's bound reports it as violated, and a CONSTRAINT's stays a
             // conjunct evaluated on it, after the invariants TLC checks on every successor. A
             // successor past even that room stops the run as an overflow, never pruned unseen
             (Ty::Sparse { cap, .. }, Measure::Card) => {
-                let Some(h) = hi else { return false };
+                let Some(h) = hi else { return Applied::No };
                 if h < 0 {
-                    return false;
+                    return Applied::No;
                 }
                 let room = h as usize + 1;
                 if cap.is_none_or(|c| room < c) {
                     *cap = Some(room);
                 }
-                !from_constraint
+                if from_constraint {
+                    Applied::Checked
+                } else {
+                    Applied::Bound
+                }
             }
             (
                 Ty::Int {
@@ -1959,9 +2241,9 @@ impl<'a> Gen<'a> {
                     *h = Some(x);
                     *hi_e = edge;
                 }
-                true
+                Applied::Bound
             }
-            _ => false,
+            _ => Applied::No,
         }
     }
 }
@@ -1985,15 +2267,25 @@ fn describe(t: &Ty) -> String {
                 .collect::<Vec<_>>()
                 .join(", ")
         ),
-        Ty::Var { shapes, fields } => format!(
-            "one of {} records [{}]",
-            shapes.len(),
-            fields
-                .iter()
-                .map(|(n, t)| format!("{n}: {}", describe(t)))
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+        Ty::Var { shapes, fields } => {
+            let (atoms, recs): (Vec<&CV>, Vec<&CV>) =
+                shapes.list.iter().partition(|sh| ty::is_atom_shape(sh));
+            let recs = format!(
+                "one of {} records [{}]",
+                recs.len(),
+                fields
+                    .iter()
+                    .map(|(n, t)| format!("{n}: {}", describe(t)))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            );
+            if atoms.is_empty() {
+                recs
+            } else {
+                let atoms: Vec<String> = atoms.iter().map(|a| a.to_string()).collect();
+                format!("{recs} or {}", atoms.join(", "))
+            }
+        }
         Ty::Fun(kv) => {
             let first = kv.first().map(|(_, t)| describe(t)).unwrap_or_default();
             if kv.iter().all(|(_, t)| describe(t) == first) {
@@ -2038,6 +2330,8 @@ fn compile(
     promoted: &mut BTreeSet<String>,
 ) -> Result<(Model, Report)> {
     cv::UNDECIDED_ORDER.with(|u| u.take());
+    stage::SITES.with(|t| *t.borrow_mut() = Default::default());
+    stage::reset_word_helpers();
     promoted.clear();
     let res = compile_staged(args, extra, reach, promoted).map_err(|e| {
         if promoted.is_empty() {
@@ -2153,6 +2447,40 @@ fn front(args: &Args) -> Result<Front> {
         }
         cfg::scope_value(&mut modules, &uses.instance_params, s).map_err(|e| eyre!(e))?;
     }
+    // a PROPERTY or INVARIANT naming a declared constant the cfg gives a value, rather than
+    // a definition: TLC checks it once, at startup, ignoring one equal to TRUE and refusing
+    // any other value. A `<-` for the constant wins over its value, and the name is then
+    // checked on every state like a definition; a value for a name the spec does not declare
+    // leaves the name undefined
+    for (what, names) in [
+        ("property", &mut cfg.properties),
+        ("invariant", &mut cfg.invariants),
+    ] {
+        let mut refused = None;
+        names.retain(|n| {
+            let declared = modules.iter().any(|m| m.constants.iter().any(|c| c == n));
+            if !declared || cfg.substitutions.iter().any(|(x, _)| x == n) {
+                return true;
+            }
+            match cfg.constants.iter().find(|(c, _)| c == n) {
+                Some((_, cfg::Value::Bool(true))) => false,
+                Some((_, v)) => {
+                    refused.get_or_insert_with(|| format!("The {what} of {n} is equal to {v}"));
+                    true
+                }
+                None => true,
+            }
+        });
+        if let Some(m) = refused {
+            return Err(config_error(m));
+        }
+    }
+    // `x <- FALSE` and the like name a built-in operator, which a definition stands for
+    for (x, y) in &mut cfg.substitutions {
+        if let Some(def) = cfg::install_builtin_subst(&mut modules, x, y) {
+            *y = def;
+        }
+    }
     // each `F(a, b) = v` table becomes a constant function and a definition reading it,
     // which replaces F
     let mut tables = Vec::new();
@@ -2198,7 +2526,11 @@ fn front(args: &Args) -> Result<Front> {
 
 /// What the Java operators read from the command line: the seed, the I/O directory, the
 /// files a first run found and the caller's environment
-fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
+fn builtins_config(
+    args: &Args,
+    cfg: &cfg::Base,
+    scoped: &[cfg::ScopedValue],
+) -> Result<const_eval::Config> {
     Ok(const_eval::Config {
         seed: args.seed,
         deadlock: cfg.check_deadlock,
@@ -2212,7 +2544,39 @@ fn builtins_config(args: &Args, cfg: &cfg::Base) -> Result<const_eval::Config> {
                 None => (kv.clone(), None),
             })
             .collect(),
+        models: cfg_models(cfg, scoped),
+        effects: if args.no_effects {
+            const_eval::Effects::Withhold
+        } else {
+            const_eval::Effects::Perform
+        },
     })
+}
+
+/// The model values a cfg's constants, scoped values (`X = [M]v`) and operator tables name
+fn cfg_models(cfg: &cfg::Base, scoped: &[cfg::ScopedValue]) -> BTreeSet<String> {
+    fn walk(v: &cfg::Value, out: &mut BTreeSet<String>) {
+        match v {
+            cfg::Value::Model(m) => {
+                out.insert(m.clone());
+            }
+            cfg::Value::Set(xs) | cfg::Value::Tuple(xs) => xs.iter().for_each(|x| walk(x, out)),
+            cfg::Value::Int(_) | cfg::Value::Str(_) | cfg::Value::Bool(_) => {}
+        }
+    }
+    let mut out = BTreeSet::new();
+    for (_, v) in &cfg.constants {
+        walk(v, &mut out);
+    }
+    for s in scoped {
+        walk(&s.value, &mut out);
+    }
+    for t in &cfg.tables {
+        for (args, v) in &t.rows {
+            args.iter().chain([v]).for_each(|x| walk(x, &mut out));
+        }
+    }
+    out
 }
 
 /// The values a cfg gives beyond its plain constants
@@ -2255,6 +2619,7 @@ fn new_gen<'a>(
         .chain(scoped_values.iter().map(|s| s.module.as_str()))
         .collect();
     let natives = bundled::natives(modules, &uses.builtin_text, &substituted, &scoped);
+    let evaluated = bundled::builtins(modules, &uses.builtin_text);
     // each final definition's fresh variables; a name two modules share is refused above
     let fresh_sets: HashMap<String, Rc<HashSet<String>>> = modules
         .iter()
@@ -2271,7 +2636,14 @@ fn new_gen<'a>(
     let inst_scope = stage::instance_scopes(&defs, &fresh_sets);
     Gen {
         defs,
+        action_unroll: stage::FAMILY_ELEMS,
+        unrolled_members: std::cell::Cell::new(false),
+        subset_walk: std::cell::Cell::new(false),
+        branch_cap: std::cell::Cell::new(usize::MAX),
+        over_cap: std::cell::Cell::new(false),
+        unroll_sites: Default::default(),
         natives,
+        evaluated,
         vars,
         consts: cfg
             .constants
@@ -2296,13 +2668,17 @@ fn new_gen<'a>(
         h_rec: Default::default(),
         rec_cache: Default::default(),
         rec: Default::default(),
+        folds: Default::default(),
         ibounds: Default::default(),
         card_bounds: Default::default(),
         intervals: Default::default(),
+        range_spaces: Default::default(),
         state_reads: Default::default(),
         guarded_code: Default::default(),
         resolving: Default::default(),
         subst_cycle: Default::default(),
+        actions: Default::default(),
+        dead_actions: Default::default(),
         quiet_sets: Default::default(),
         cont: Default::default(),
         cdot,
@@ -2312,9 +2688,26 @@ fn new_gen<'a>(
         stops: Default::default(),
         builtins,
         seeds,
+        sparse: Default::default(),
         startup: Vec::new(),
         tlc_ints: false,
     }
+}
+
+/// Each variable's constant values over the initial states Init's branches `brs` stand for
+fn init_values(brs: &[Cx]) -> HashMap<&str, Vec<&CV>> {
+    let mut m: HashMap<&str, Vec<&CV>> = HashMap::new();
+    for b in brs {
+        for (n, x) in &b.assigns {
+            if let V::C(c) = x {
+                m.entry(n).or_default().push(c);
+            }
+        }
+        if let Some((v, ms)) = &b.init_members {
+            m.entry(v).or_default().extend(ms.iter());
+        }
+    }
+    m
 }
 
 fn compile_staged(
@@ -2346,10 +2739,13 @@ fn compile_staged(
             tables,
         },
         cdot,
-        order,
-        const_eval::Builtins::new(builtins_config(args, &cfg)?),
+        order.clone(),
+        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
+    if args.member_loops {
+        g.action_unroll = stage::WITNESS_ELEMS;
+    }
     check_constants(&modules, &g.defs, &cfg)?;
     let e = |s: String| eyre!(s);
     // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
@@ -2358,7 +2754,7 @@ fn compile_staged(
             "the cfg names SPECIFICATION and INIT or NEXT, where TLC takes one or the other",
         ));
     }
-    check_cfg_names(&g.defs, &cfg)?;
+    check_cfg_names(&g, &cfg)?;
     // the cfg names the root module's scope: its constants and those of the modules it
     // extends, not those only a named instance declares
     let root_constants: HashSet<&str> = modules
@@ -2367,12 +2763,18 @@ fn compile_staged(
         .map(String::as_str)
         .collect();
     check_substitutions(&g, &cfg.substitutions, &root_constants, &uses.standard_defs)?;
+    // a SPECIFICATION over no variables has no state to compute, so TLC only checks the
+    // ASSUMEs, as it does with no behavior at all
+    let stateless = g.vars.is_empty() && cfg.spec.is_some();
     g.startup = startup_defs(&modules, &g)
         .into_iter()
         .map(String::from)
         .collect();
+    // what the constants print and write from here on stands should the round fail
+    let io = const_eval::KeepIo::new(&g.builtins);
     check_assumes(&g, &modules)?;
     check_substitutes(&g, &cfg.substitutions, &root_constants)?;
+    check_constant_checks(&g, &cfg, &levels, &root_constants)?;
     // TLC's registers keep what the ASSUMEs set, so Init and the search start from them
     for (i, v) in g.builtins.int_registers() {
         g.rt.seed(i, &v);
@@ -2388,9 +2790,49 @@ fn compile_staged(
             if !g.defs.contains_key(s.as_str()) {
                 return Err(undefined("SPECIFICATION", s));
             }
+            // TLC computes a constant SPECIFICATION as it computes the initial states, and
+            // refuses it with its value
+            let r = g.subst.get(s.as_str()).map_or(s.as_str(), String::as_str);
+            if let Some(body) = startup_constant(&g, &levels, r) {
+                match startup_value(&g, body) {
+                    Startup::Value(v) => {
+                        return Err(config_error(format!("The value of {s} is equal to {v}")));
+                    }
+                    Startup::Error(m) => {
+                        return Err(Rejected::Init(format!(
+                            "{INIT_EVAL_ERROR}: evaluating the SPECIFICATION {s} raises TLC's error{m}"
+                        ))
+                        .into());
+                    }
+                    Startup::Unknown => {}
+                }
+            }
+            // with no variables TLC drops Init as a constant, so a PROPERTY it checks on
+            // behaviors finds no initial predicate; one that is constant and TRUE it dropped
+            // at startup
+            let on_behaviors = |n: &&String| {
+                constant_check(&g, &levels, &root_constants, n)
+                    .is_none_or(|b| !matches!(startup_value(&g, b), Startup::Value(CV::Bool(true))))
+            };
+            if stateless && cfg.properties.iter().any(|n| on_behaviors(&n)) {
+                return Err(config_error(
+                    "The configuration file did not specify the initial state predicate",
+                ));
+            }
             let (i, n, f) = g.spec_parts(s).map_err(e)?;
             fair_src = f;
-            (i, n)
+            match i {
+                _ if stateless => {
+                    let none: &'static Ast = Box::leak(Box::new(Ast::Bool(false)));
+                    (none, none)
+                }
+                Some(i) => (i, n),
+                None => {
+                    return Err(config_error(
+                        "The configuration file did not specify the initial state predicate",
+                    ));
+                }
+            }
         }
         (None, Some(i), Some(n)) => (
             &g.defs
@@ -2426,10 +2868,7 @@ fn compile_staged(
         ..Default::default()
     };
     for n in &cfg.properties {
-        let d = g
-            .defs
-            .get(n.as_str())
-            .ok_or_else(|| undefined("PROPERTY", n))?;
+        let d = g.cfg_def(n).ok_or_else(|| undefined("PROPERTY", n))?;
         let mut ps = Vec::new();
         if d.params.is_empty() && g.boxed_state_preds(&d.body, &mut ps) {
             notes.push(format!(
@@ -2468,13 +2907,12 @@ fn compile_staged(
     // types from `v \in S` conjuncts of the invariants, then bounds
     let mut inv_conj = Vec::new();
     for n in &cfg.invariants {
-        let d = g
-            .defs
-            .get(n.as_str())
-            .ok_or_else(|| undefined("INVARIANT", n))?;
+        let d = g.cfg_def(n).ok_or_else(|| undefined("INVARIANT", n))?;
         g.conjuncts(&d.body, &None, &mut inv_conj).map_err(e)?;
     }
     let mut types: Vec<(String, Ty)> = Vec::new();
+    // the types inferred from Init's values, which a stored value of another shape widens
+    let mut inferred: HashMap<String, Ty> = HashMap::new();
     // Init's constant values, for variables TypeOK does not describe
     let mut init_vals: Option<HashMap<String, Vec<CV>>> = None;
     if let Some(why) = &args.arena_temps {
@@ -2519,7 +2957,7 @@ fn compile_staged(
                         found = Some(t);
                     }
                     Err(m)
-                        if matches!(&s, CV::Sym(x) if matches!(**x, cv::Sym::Cup(_) | cv::Sym::Diff(..)))
+                        if matches!(&s, CV::Sym(x) if matches!(**x, cv::Sym::Cup(_) | cv::Sym::Diff(..) | cv::Sym::Any))
                             || m.contains("has no encoding of its own") =>
                     {
                         notes.push(format!("{v}: the invariant's set has no encoding ({m})"));
@@ -2544,16 +2982,22 @@ fn compile_staged(
             None => {
                 if init_vals.is_none() {
                     g.rt.restart();
-                    let brs = g.enumerate(init_ast, &None, Cx { init: true, when: rt::When::Init, ..Default::default() }).map_err(|m| eyre!("{v}: no TypeOK type, and Init does not enumerate before a layout: {m}"))?;
-                    let mut m: HashMap<String, Vec<CV>> = HashMap::new();
-                    for b in &brs {
-                        for (n, x) in &b.assigns {
-                            if let V::C(c) = x {
-                                m.entry(n.clone()).or_default().push(c.clone());
-                            }
-                        }
+                    let brs = g.enumerate(init_ast, &None, Cx { init: true, when: rt::When::Init, ..Default::default() }).map_err(|m| init_failed(&format!("{v}: no TypeOK type, and Init does not enumerate before a layout: "), m))?;
+                    // with no state to take a type from, TLC stops on Init's first error
+                    if let Some(why) = brs
+                        .iter()
+                        .map(|b| b.failed.as_deref())
+                        .collect::<Option<Vec<_>>>()
+                        .and_then(|f| f.first().copied())
+                    {
+                        return Err(init_eval_error(why));
                     }
-                    init_vals = Some(m);
+                    init_vals = Some(
+                        init_values(&brs)
+                            .into_iter()
+                            .map(|(n, vs)| (n.to_string(), vs.into_iter().cloned().collect()))
+                            .collect(),
+                    );
                 }
                 let vals = init_vals
                     .as_ref()
@@ -2564,6 +3008,7 @@ fn compile_staged(
                 let mut promote = Promotion {
                     stay: args.int_leaves.clone(),
                     made: BTreeSet::new(),
+                    held: args.held_rooms.clone(),
                 };
                 let mut t = Ty::infer(v, &vals, extra, args.int_bits, &mut promote).map_err(|m| eyre!("no `{v} \\in S` or `{v} \\subseteq S` conjunct in an invariant to take its type from, and inferring from Init failed: {m}"))?;
                 promoted.extend(promote.made);
@@ -2576,6 +3021,7 @@ fn compile_staged(
                     "{v}: type inferred from Init and widened from Next ({})",
                     describe(&t)
                 ));
+                inferred.insert(v.clone(), t.clone());
                 t
             }
         };
@@ -2597,29 +3043,43 @@ fn compile_staged(
     // TLC evaluates a constraint's conjuncts in order and stops at the first false one, so a
     // conjunct is a bound only while every one before it is: a bound after a residual conjunct
     // would prune a successor before TLC evaluates that conjunct on it, and narrow the types
-    // it is staged under, hiding an error TLC raises there
+    // it is staged under, hiding an error TLC raises there. A bound that sizes its type and
+    // stays a conjunct raises no error, so the bounds after it still apply
+    let mut opaque = false;
     for (a, env) in &con_conj {
         if g.const_true(env, a) {
             continue;
         }
-        if residual.is_empty()
-            && let Some((path, is_len, lo, hi)) = g.bound_atom(env, a)
-            && Gen::apply_bound(&mut types, &path, is_len, lo, hi, Edge::Constraint)
-        {
-            con_bounds = true;
-            continue;
+        let applied = match g.bound_atom(env, a) {
+            Some((path, is_len, lo, hi)) if !opaque => Gen::apply_bound(
+                &mut types,
+                &path,
+                is_len,
+                (lo, hi),
+                Edge::Constraint,
+                args.seq_cap_room,
+            ),
+            _ => Applied::No,
+        };
+        match applied {
+            Applied::Bound => con_bounds = true,
+            Applied::Checked => residual.push((*a, env.clone())),
+            Applied::No => {
+                opaque = true;
+                residual.push((*a, env.clone()));
+            }
         }
-        residual.push((*a, env.clone()));
     }
     for (a, env) in &inv_conj {
         if let Some((path, is_len, lo, hi)) = g.bound_atom(env, a) {
             let leaf = Edge::Invariant(leaf_name(&path).into());
-            Gen::apply_bound(&mut types, &path, is_len, lo, hi, leaf);
+            Gen::apply_bound(&mut types, &path, is_len, (lo, hi), leaf, false);
         }
     }
-    // Init's values, when Init enumerates before a layout, so an open integer bound covers them
-    let init_cvs: HashMap<String, Vec<CV>> = match &init_vals {
-        Some(m) => m.clone(),
+    // Init's values, when Init enumerates before a layout, so an open integer bound covers
+    // them; read from its branches, as a copy would hold millions of initial states twice
+    let early_brs = match &init_vals {
+        Some(_) => Vec::new(),
         None => g
             .enumerate(
                 init_ast,
@@ -2633,26 +3093,25 @@ fn compile_staged(
                     ..Default::default()
                 },
             )
-            .map(|brs| {
-                let mut m: HashMap<String, Vec<CV>> = HashMap::new();
-                for b in &brs {
-                    for (n, x) in &b.assigns {
-                        if let V::C(c) = x {
-                            m.entry(n.clone()).or_default().push(c.clone());
-                        }
-                    }
-                }
-                m
-            })
             .unwrap_or_default(),
+    };
+    let init_cvs: HashMap<&str, Vec<&CV>> = match &init_vals {
+        Some(m) => m
+            .iter()
+            .map(|(n, vs)| (n.as_str(), vs.iter().collect()))
+            .collect(),
+        None => init_values(&early_brs),
     };
     // while the invariant bounds are still claimed, so an initial state past one is encoded
     // and reported as the violation TLC reports, whatever the CONSTRAINT
     for (n, t) in &mut types {
-        if let Some(vals) = init_cvs.get(n) {
+        if let Some(vals) = init_cvs.get(n.as_str()) {
             t.fit_init(int_bits, n, vals, &mut notes);
         }
     }
+    // Init is enumerated again below, once the layout is known
+    drop(init_cvs);
+    drop(early_brs);
     // a CONSTRAINT conjunct checked at run time prunes a successor before its invariants
     // are checked, where TLC checks them first; a successor widened past an invariant bound
     // could then be pruned and its violation missed, so the bounds stay as written (or as
@@ -2661,7 +3120,8 @@ fn compile_staged(
         types.iter_mut().for_each(|(_, t)| t.unclaim());
     }
     for (n, t) in &mut types {
-        t.close(int_bits, n, &mut notes).map_err(e)?;
+        t.close(int_bits, args.seq_words, n, &mut notes)
+            .map_err(e)?;
         // after `close`, so the slack an open side gets still counts from the invariant's
         // bound rather than from past it
         t.widen(int_bits, reach, &mut notes);
@@ -2713,15 +3173,17 @@ fn compile_staged(
     let view = match view_def {
         None => None,
         Some((n, body, kept)) => {
-            let (code, line) = view_code(&g, n, body, kept, int_bits, &mut notes)?;
+            let (code, line) =
+                view_code(&g, n, body, kept, (int_bits, args.seq_words), &mut notes)?;
             type_lines.push(line);
             notes.push(format!(
-                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which can differ from TLC's even with one worker: TLC orders strings by their first appearance in the spec, and several threads or the GPU fix no order"
+                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's with one worker on the CPU but not with several threads or on the GPU, which fix no order"
             ));
             Some(code)
         }
     };
 
+    let mut sym_gens = Vec::new();
     let canon = match &cfg.symmetry {
         None => None,
         Some(n) => {
@@ -2732,12 +3194,19 @@ fn compile_staged(
             let mut gens = Vec::new();
             g.sym_gens(&None, &d.body, &mut gens)
                 .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
-            let group = sym::group(&gens).map_err(e)?;
-            notes.push(format!(
-                "SYMMETRY {n}: fingerprints the least of each state's {} images",
-                group.len() + 1
-            ));
-            Some(sym::canon_src(g.layout.as_ref().unwrap(), &group).map_err(e)?)
+            let c = sym::canon(g.layout.as_ref().unwrap(), &gens).map_err(e)?;
+            notes.push(match c.walk {
+                sym::Walk::Whole { order } => format!(
+                    "SYMMETRY {n}: fingerprints the least of each state's {order} images"
+                ),
+                sym::Walk::Factored { .. } => format!(
+                    "SYMMETRY {n}: fingerprints the least of each state's {} images, found factor by factor over {} images, as its symmetry sets meet in no variable",
+                    c.walk.order(),
+                    c.walk.images()
+                ),
+            });
+            sym_gens = gens;
+            Some(c.src)
         }
     };
 
@@ -2762,7 +3231,7 @@ fn compile_staged(
                 ..Default::default()
             },
         )
-        .map_err(e)?;
+        .map_err(|m| init_failed("", m))?;
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
     let mut start: Vec<rt::Start> = Vec::new();
@@ -2771,38 +3240,63 @@ fn compile_staged(
     let mut init_pruned = Vec::new();
     // Init's branches can repeat a state, and Init is a set of states: kept once, in the
     // order first reached, so the search finds the same levels and a simulation picks each
-    // initial state as often as any other
+    // initial state as often as any other. One branch repeats none, as the members of the set
+    // its last conjunct ranges over are distinct, so a set of millions is not held twice
     let mut seen = HashSet::new();
+    let one_branch = init_brs.iter().filter(|b| !b.dead).count() == 1;
     let lay = g.layout.as_ref().unwrap();
     // the packed views of the initial states kept so far, and whether TLC stops on the view
     // of the state after them
     let mut init_views: HashSet<Vec<u64>> = HashSet::new();
-    let mut init_error = false;
+    let mut init_error = None;
     let init_reads = g.rt.reads() > reads_before_init;
     let sets_before_checks = g.rt.sets();
     // TLC checks each initial state's CONSTRAINT and invariants as Init finds it, so they read
     // the registers as Init's effects up to that state and the checks before it left them
     g.rt.restart();
-    for b in &init_brs {
+    // whether some initial state was not packed into `init`: pruned, dropped for its view,
+    // or past the one whose view stops the run
+    let mut unpacked = false;
+    // the Init branch that raises TLC's error after the states before it
+    let mut cut = None;
+    'brs: for (i, b) in init_brs.iter().enumerate() {
         if !b.pre.is_empty() || !b.post.is_empty() {
             bail!("Init has a guard that is not constant");
         }
-        let mut words = vec![0u64; lay.words];
         for x in b.effects.start() {
             if started.insert(x.id) {
                 g.rt.replay(x);
                 start.push(x.clone());
             }
         }
-        let mut cx = Cx {
-            init: true,
-            when: rt::When::InitState,
-            assigns: b.assigns.clone(),
-            ..Default::default()
-        };
-        // an Init that fails an Assert or a range check is a TLC error, not a state
+        // an Init that fails an Assert or a range check is a TLC error, not a state; Init is
+        // constant, so a check that fails is constant false. TLC stops on it where no initial
+        // state came before it, since an earlier one's failed invariant would be reported first
         if let Some((c, _)) = b.checks.first() {
-            bail!("Init raises a check that may fail: {c}");
+            let raised = b.checks.iter().find_map(|(c, k)| match k {
+                stage::Kind::Assert if c == "false" => {
+                    Some("the first argument of Assert evaluated to FALSE")
+                }
+                stage::Kind::Error if c == "false" => Some(b.failed.as_deref().unwrap_or(
+                    "an evaluation error, such as a function applied outside its domain",
+                )),
+                _ => None,
+            });
+            let Some(why) = raised else {
+                bail!("Init raises a check that may fail: {c}");
+            };
+            if init.is_empty() && init_pruned.is_empty() {
+                return Err(init_eval_error(why));
+            }
+            // TLC checks each initial state as Init finds it, so the run checks the states
+            // before this branch and then stops on its error, as TLC's -continue does after
+            // their violations
+            notes.push(
+                "Init raises TLC's error after its first initial states, so the run checks those and then stops on it, as TLC does".to_string(),
+            );
+            init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
+            cut = Some(i);
+            break;
         }
         // a branch false after its effects ran is no state, though TLC ran them
         if b.dead {
@@ -2811,135 +3305,161 @@ fn compile_staged(
             }
             continue;
         }
-        let mut ok = true;
-        for c in &cfg.constraints {
-            // TLC stops at the first CONSTRAINT that is false, so the ones after it never fail
-            if !ok {
-                break;
-            }
-            match g
-                .ev(&mut cx, &None, checked(&g, &named, c).unwrap())
-                .map_err(e)?
-            {
-                V::C(CV::Bool(x)) => ok &= x,
-                v => bail!("constraint {c} on an initial state is not constant: {v:?}"),
-            }
-        }
-        if let Some((c, _)) = cx.checks.first() {
-            bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
-        }
-        start.append(&mut cx.effects.take_start());
-        for (n, _) in &lay.vars {
-            if !matches!(b.assigns.get(n), Some(V::C(_))) {
-                bail!("Init leaves {n} unassigned or not constant")
-            }
-        }
-        // an initial state the CONSTRAINT prunes need not fit bounds the CONSTRAINT set, but
-        // TLC still checks the invariants and the PROPERTIES' initial-state conjuncts on it, so
-        // the first that fails is recorded for the run to report
-        if !ok {
-            let mut holds = |what: &str, env: &Env, p: &Ast| -> Result<bool> {
-                let mut cx = Cx {
-                    init: true,
-                    when: rt::When::InitState,
-                    assigns: b.assigns.clone(),
-                    ..Default::default()
-                };
-                let held = g.ev(&mut cx, env, p);
-                start.append(&mut cx.effects.take_start());
-                match held {
-                    Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok(x),
-                    Ok(v) => bail!(
-                        "{what} on an initial state the CONSTRAINT prunes, which TLC checks, is not a constant boolean: {v:?}"
-                    ),
-                    Err(m) => bail!(
-                        "{what} on an initial state the CONSTRAINT prunes, which TLC checks: {m}"
-                    ),
-                }
+        for assigns in b.init_states() {
+            let mut words = vec![0u64; lay.words];
+            let mut cx = Cx {
+                init: true,
+                when: rt::When::InitState,
+                assigns: assigns.clone().into_owned(),
+                ..Default::default()
             };
-            let mut fail = None;
-            for (i, (n, p, env)) in inv_list.iter().enumerate() {
-                if !holds(&format!("invariant {n}"), env, p)? {
-                    fail = Some(InitFail::Invariant(i));
+            let mut ok = true;
+            for c in &cfg.constraints {
+                // TLC stops at the first CONSTRAINT that is false, so the ones after it never
+                // fail
+                if !ok {
                     break;
                 }
+                match g
+                    .ev(&mut cx, &None, checked(&g, &named, c).unwrap())
+                    .map_err(e)?
+                {
+                    V::C(CV::Bool(x)) => ok &= x,
+                    v => bail!("constraint {c} on an initial state is not constant: {v:?}"),
+                }
             }
-            if fail.is_none() {
-                for (k, (n, a)) in live.inits.iter().enumerate() {
-                    let at = &live.state[*a];
-                    if !holds(&format!("PROPERTY {n}"), &at.env, at.ast)? {
-                        fail = Some(InitFail::Property(k));
+            if let Some((c, _)) = cx.checks.first() {
+                bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
+            }
+            start.append(&mut cx.effects.take_start());
+            for (n, _) in &lay.vars {
+                if !matches!(assigns.get(n), Some(V::C(_))) {
+                    bail!("Init leaves {n} unassigned or not constant")
+                }
+            }
+            // an initial state the CONSTRAINT prunes need not fit bounds the CONSTRAINT set,
+            // but TLC still checks the invariants and the PROPERTIES' initial-state conjuncts
+            // on it, so the first that fails is recorded for the run to report
+            if !ok {
+                unpacked = true;
+                // whether the check fails on the state: Some(true) where evaluating it raises
+                // TLC's error, which a value that is no Boolean is too
+                let mut fails = |what: &str, env: &Env, p: &Ast| -> Result<Option<bool>> {
+                    let mut cx = Cx {
+                        init: true,
+                        when: rt::When::InitState,
+                        assigns: assigns.clone().into_owned(),
+                        ..Default::default()
+                    };
+                    let held = g.ev(&mut cx, env, p);
+                    start.append(&mut cx.effects.take_start());
+                    // the state's values are constants, so a check that is simply false, such
+                    // as a failed Assert's, is one TLC raises evaluating it
+                    let raised = cx.checks.iter().any(|(c, k)| c == "false" && k.raises());
+                    match held {
+                        _ if raised => Ok(Some(true)),
+                        Ok(V::C(CV::Bool(x))) if cx.checks.is_empty() => Ok((!x).then_some(false)),
+                        Ok(V::C(_)) if cx.checks.is_empty() => Ok(Some(true)),
+                        Err(m) if m.starts_with(EVAL_ERROR) => Ok(Some(true)),
+                        Ok(v) => bail!(
+                            "{what} on an initial state the CONSTRAINT prunes, which TLC checks, is not a constant boolean: {v:?}"
+                        ),
+                        Err(m) => bail!(
+                            "{what} on an initial state the CONSTRAINT prunes, which TLC checks: {m}"
+                        ),
+                    }
+                };
+                let mut fail = None;
+                for (i, (n, p, env)) in inv_list.iter().enumerate() {
+                    if let Some(error) = fails(&format!("invariant {n}"), env, p)? {
+                        fail = Some(InitFail::Invariant { at: i, error });
                         break;
                     }
                 }
-            }
-            if let Some(f) = fail {
-                let vals = lay
-                    .vars
-                    .iter()
-                    .map(|(n, _)| match b.assigns.get(n) {
-                        Some(V::C(c)) => c.clone(),
-                        _ => unreachable!("checked constant above"),
-                    })
-                    .collect();
-                init_pruned.push((f, vals));
-            }
-            continue;
-        }
-        // TLC fingerprints an initial state the CONSTRAINT keeps, so it evaluates the view
-        // there, and keeps only the first state found with each view; `--all-init` keeps
-        // them all, as a log may start in any of them
-        if let (Some((n, body, _)), Some(vc), false) = (view_def, &view, args.all_init) {
-            let mut cx = Cx {
-                init: true,
-                assigns: b.assigns.clone(),
-                ..Default::default()
-            };
-            // on an initial state every check is constant, so one left is one that fails,
-            // such as a false Assert
-            let ev = match g.ev(&mut cx, &None, body) {
-                _ if vc.ok == "false" => Err(cv::eval_error("it fails on every state".into())),
-                Ok(V::C(_)) if !cx.checks.is_empty() => {
-                    Err(cv::eval_error(format!("a check fails: {}", cx.checks[0].0)))
-                }
-                r => r,
-            };
-            match ev {
-                Ok(V::C(v)) => {
-                    let mut vw = vec![0u64; vc.words];
-                    g.pack_const(&vc.lay, &v, &mut vw)
-                        .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
-                    if !init_views.insert(vw) {
-                        continue;
+                if fail.is_none() {
+                    for (k, (n, a)) in live.inits.iter().enumerate() {
+                        let at = &live.state[*a];
+                        if let Some(error) = fails(&format!("PROPERTY {n}"), &at.env, at.ast)? {
+                            fail = Some(InitFail::Property { at: k, error });
+                            break;
+                        }
                     }
                 }
-                // TLC stops here, once the initial states before this one are checked
-                Err(m) if m.starts_with(cv::EVAL_ERROR) => {
-                    notes.push(format!(
-                        "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
-                    ));
-                    init_error = true;
-                    break;
+                if let Some(f) = fail {
+                    let vals = lay
+                        .vars
+                        .iter()
+                        .map(|(n, _)| match assigns.get(n) {
+                            Some(V::C(c)) => c.clone(),
+                            _ => unreachable!("checked constant above"),
+                        })
+                        .collect();
+                    init_pruned.push((f, vals));
                 }
-                Err(m) => bail!("VIEW {n} of an initial state: {m}"),
-                Ok(v) => bail!("VIEW {n} of an initial state is not constant: {v:?}"),
+                continue;
+            }
+            // TLC fingerprints an initial state the CONSTRAINT keeps, so it evaluates the view
+            // there, and keeps only the first state found with each view; `--all-init` keeps
+            // them all, as a log may start in any of them
+            if let (Some((n, body, _)), Some(vc), false) = (view_def, &view, args.all_init) {
+                let mut cx = Cx {
+                    init: true,
+                    assigns: assigns.clone().into_owned(),
+                    ..Default::default()
+                };
+                // on an initial state every check is constant, so one left is one that fails,
+                // such as a false Assert
+                let ev = match g.ev(&mut cx, &None, body) {
+                    _ if vc.ok == "false" => Err(cv::eval_error("it fails on every state".into())),
+                    Ok(V::C(_)) if !cx.checks.is_empty() => {
+                        Err(cv::eval_error(format!("a check fails: {}", cx.checks[0].0)))
+                    }
+                    r => r,
+                };
+                match ev {
+                    Ok(V::C(v)) => {
+                        let mut vw = vec![0u64; vc.words];
+                        g.pack_const(&vc.lay, &v, &mut vw)
+                            .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
+                        if !init_views.insert(vw) {
+                            unpacked = true;
+                            continue;
+                        }
+                    }
+                    // TLC stops here, once the initial states before this one are checked
+                    Err(m) if m.starts_with(cv::EVAL_ERROR) => {
+                        notes.push(format!(
+                            "VIEW {n}: evaluating it on an initial state fails ({m}), so the run stops there, as TLC does"
+                        ));
+                        init_error = Some(InitStop::View);
+                        unpacked = true;
+                        break 'brs;
+                    }
+                    Err(m) => bail!("VIEW {n} of an initial state: {m}"),
+                    Ok(v) => bail!("VIEW {n} of an initial state is not constant: {v:?}"),
+                }
+            }
+            for (n, l) in &lay.vars {
+                let Some(V::C(v)) = assigns.get(n) else {
+                    unreachable!()
+                };
+                g.pack_const(l, v, &mut words).map_err(e)?;
+            }
+            if one_branch || seen.insert(words.clone()) {
+                init.push(words);
             }
         }
-        for (n, l) in &lay.vars {
-            let Some(V::C(v)) = b.assigns.get(n) else {
-                unreachable!()
-            };
-            g.pack_const(l, v, &mut words).map_err(e)?;
-        }
-        if seen.insert(words.clone()) {
-            init.push(words);
-        }
+    }
+    // TLC never evaluates the branches from the one that raised its error
+    let mut init_brs = init_brs;
+    if let Some(i) = cut {
+        init_brs.truncate(i);
     }
 
     // Init is evaluated whole before the checks of its states, where TLC evaluates the
     // CONSTRAINT on each state before it finds the next, or before a later branch of Init
     // turns out false
-    let several_inits = init_brs.len() > 1;
+    let several_inits = init_brs.iter().map(Cx::init_count).sum::<usize>() > 1;
     // the kept states' invariants are staged below, and may write too
     let init_checks_set = g.rt.sets() > sets_before_checks;
     let init_brs: Vec<Cx> = init_brs.into_iter().filter(|b| !b.dead).collect();
@@ -2983,7 +3503,26 @@ fn compile_staged(
     if let (None, Some(n)) = (&cfg.spec, &cfg.next) {
         cx.act.enter(n);
     }
+    g.actions.borrow_mut().clear();
+    g.dead_actions.borrow_mut().clear();
+    g.note_action(&cx);
     let brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
+    // no family loop level may span multiple slots, as each slot walks its loop in full before
+    // the next slot runs
+    {
+        let mut seen_levels: std::collections::HashSet<usize> = Default::default();
+        for b in &brs {
+            for l in &b.family {
+                if !seen_levels.insert(l.id) {
+                    bail!(
+                        "internal error: a runtime loop level was split across multiple action slots"
+                    );
+                }
+            }
+        }
+    }
+    let actions = g.actions.take();
+    let dead_actions = g.dead_actions.take();
     let mut slots = Vec::new();
     let mut incomplete = Vec::new();
     let mut failing = Vec::new();
@@ -2992,10 +3531,12 @@ fn compile_staged(
         // TLC raises an error before evaluating the guards after it, so an error that precedes
         // some of the branch's guards gets a slot of its own under only the guards before it
         let full = (b.pre.len(), b.post.len(), b.family.len());
-        let mut at: BTreeMap<(usize, usize, usize), Vec<String>> = BTreeMap::new();
-        for (ok, np, nq, nf, _) in &b.err_at {
+        let mut at: BTreeMap<(usize, usize, usize), Vec<(String, stage::Kind)>> = BTreeMap::new();
+        for (ok, np, nq, nf, k) in &b.err_at {
             if b.dead || (*np, *nq, *nf) != full {
-                at.entry((*np, *nq, *nf)).or_default().push(ok.clone());
+                at.entry((*np, *nq, *nf))
+                    .or_default()
+                    .push((ok.clone(), k.stopping()));
             }
         }
         for ((np, nq, nf), oks) in at {
@@ -3007,7 +3548,7 @@ fn compile_staged(
                 b.pre[..np].to_vec(),
                 b.post[..nq].to_vec(),
                 fkey,
-                oks.clone(),
+                oks.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>(),
             );
             if !probes.insert(key) {
                 continue;
@@ -3016,7 +3557,7 @@ fn compile_staged(
             p.pre.truncate(np);
             p.post.truncate(nq);
             p.family.truncate(nf);
-            p.checks = oks.into_iter().map(|c| (c, stage::Kind::Error)).collect();
+            p.checks = oks;
             p.mult.clear();
             p.probe = true;
             // the branch's own slot runs its effects, after the guards that come before them
@@ -3082,7 +3623,15 @@ fn compile_staged(
                 });
             }
             match b.assigns.get(n).cloned() {
-                Some(v) => g.write_lay(&mut b, l, &v, &mut writes).map_err(e)?,
+                Some(v) => {
+                    if let Some(t) = inferred.get(n) {
+                        g.want_shape(n, t, &v);
+                    }
+                    stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
+                    let wrote = g.write_lay(&mut b, l, &v, &mut writes);
+                    stage::STORE.with(|s| *s.borrow_mut() = None);
+                    wrote.map_err(e)?
+                }
                 None => missing.push(n.clone()),
             }
         }
@@ -3101,7 +3650,8 @@ fn compile_staged(
             // slot stops the run once its guards hold, before any CONSTRAINT could prune it
             incomplete.push(format!("{label} ({})", missing.join(", ")));
             b.checks.clear();
-            b.checks.push(("false".into(), stage::Kind::Overflow));
+            let k = stage::overflow(stage::Why::Value, "Next", "a value for every variable");
+            b.checks.push(("false".into(), k));
             writes.clear();
         } else {
             // an ACTION_CONSTRAINT prunes the transition as a CONSTRAINT prunes the state; its
@@ -3236,19 +3786,21 @@ fn compile_staged(
         };
         // a check raised while evaluating the constraint stops the run, as TLC's error
         // would, rather than pruning the successor
-        let ovf: Vec<String> = cx.checks.iter().map(|(c, _)| format!("({c})")).collect();
-        let join = |xs: &[String]| {
-            if xs.is_empty() {
-                "true".to_string()
-            } else {
-                xs.join(" && ")
-            }
+        let ovf: Vec<(String, stage::Kind)> = cx
+            .checks
+            .iter()
+            .map(|(c, k)| (format!("({c})"), *k))
+            .collect();
+        let expr = if parts.is_empty() {
+            "true".to_string()
+        } else {
+            parts.join(" && ")
         };
         let effects = cx.effects.take_run();
         Some(rt::RtConstraint {
             stmts: cx.stmts,
-            holds: join(&parts),
-            checks: join(&ovf),
+            holds: expr,
+            checks: ovf,
             effects,
         })
     } else {
@@ -3283,12 +3835,20 @@ fn compile_staged(
             V::C(CV::Bool(true)) => "true".to_string(),
             V::C(CV::Bool(false)) => "false".to_string(),
             V::B(c) => c,
+            // TLC expects a Boolean and stops with an evaluation error on the first state
+            // it checks, as for an error raised evaluating it
+            v if !stage::may_be_bool(&v) => {
+                cx.checks.truncate(first);
+                cx.err_at.truncate(errs);
+                cx.checks.push(("false".into(), stage::Kind::Error));
+                "true".to_string()
+            }
             v => bail!("invariant {n} is not a boolean: {v:?}"),
         };
         let (mut errors, mut overflows) = (Vec::new(), Vec::new());
         for (c, k) in &cx.checks[first..] {
             match k {
-                stage::Kind::Error => errors.push(format!("({c})")),
+                stage::Kind::Error | stage::Kind::Assert => errors.push(format!("({c})")),
                 _ => overflows.push(format!("({c})")),
             }
         }
@@ -3372,11 +3932,13 @@ fn compile_staged(
         .lower(&g, canon.is_some())
         .map_err(|m| eyre!("{m} (--skip-liveness checks safety only)"))?;
     // TLC checks them over the views' graph, with the first state found for each view standing
-    // for it, where a cycle need not be one of the behaviors'
+    // for it: its predicates and ENABLED are that state's, and its steps go to the views of
+    // its own successors. The host's graph is keyed by `fingerprint`, which hashes the view,
+    // so it is that graph, and a cycle in it need not be one of the behaviors'
     if let (Some(n), true) = (&cfg.view, live.on()) {
-        bail!(
-            "liveness PROPERTIES under VIEW {n} are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness checks safety only)"
-        );
+        notes.push(format!(
+            "VIEW {n} with temporal PROPERTIES: as in TLC, the liveness graph has a node per view, standing for the first state found with it, whose successors are its edges; a cycle there need not be one of any behavior, and which state stands for a view, so the verdict, can depend on the exploration order"
+        ));
     }
     notes.extend(live_notes);
 
@@ -3392,20 +3954,6 @@ fn compile_staged(
         constraint: rt_constraint,
         invariants: invariant_effects,
     });
-    // such a model builds every slot in order and leaves out `pruned`, which recomputes the
-    // slot's values, its runtime operators among them
-    if rt.is_some()
-        && slots
-            .iter()
-            .any(|s| s.pruned.as_ref().is_some_and(|p| p.may_fail(s)))
-    {
-        bail!(
-            "{} with a CONSTRAINT or ACTION_CONSTRAINT is not supported where an invariant or \
-             property may fail on a successor it prunes: TLC checks it there, and warpspec \
-             does not yet",
-            rt::names(&ops)
-        );
-    }
     if rt.is_some() && live.on() {
         bail!(
             "{} with liveness PROPERTIES is not supported: the liveness pass explores the state graph again (--skip-liveness checks safety only)",
@@ -3423,21 +3971,47 @@ fn compile_staged(
     // TLC counts the distinct initial states as generated (ModelChecker.java sets the count
     // to its fingerprint set's size after Init), while Init's branches can repeat a state, as
     // the disjuncts of a P => Q that both hold do
-    let init_generated = init_brs
-        .iter()
-        .map(|b| {
-            lay.vars
-                .iter()
-                .map(|(n, _)| format!("{:?}", b.assigns.get(n)))
-                .collect::<Vec<_>>()
-        })
-        .collect::<BTreeSet<_>>()
-        .len();
+    // the states packed into `init` are those distinct states, as their encoding keeps
+    // distinct values apart, unless some were not packed
+    let init_generated = if unpacked {
+        init_brs
+            .iter()
+            .flat_map(Cx::init_states)
+            .map(|a| {
+                lay.vars
+                    .iter()
+                    .map(|(n, _)| format!("{:?}", a.get(n)))
+                    .collect::<Vec<_>>()
+            })
+            .collect::<BTreeSet<_>>()
+            .len()
+    } else {
+        init.len()
+    };
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
             "{pruned_slots} slots check the invariants{} on the successors CONSTRAINT or ACTION_CONSTRAINT prune, as TLC does",
             if live.actions.is_empty() { "" } else { " and [][A]_v conjuncts" }
+        ));
+    }
+    // TLC counts each copy of a successor a primeless fork generates, which `build` packs
+    // only up to MULT_MAX
+    let wide: BTreeSet<&str> = slots
+        .iter()
+        .filter(|s| {
+            let most = s.cx.mult.iter().fold(1i64, |m, v| {
+                m.saturating_mul(g.irange(v).map_or(stage::MULT_CAP, |(_, hi)| hi))
+            });
+            most > stage::MULT_MAX
+        })
+        .map(|s| s.cx.act.name.as_deref().unwrap_or("Next"))
+        .collect();
+    let wide_forks = !wide.is_empty();
+    for action in wide {
+        notes.push(format!(
+            "{action}: its primeless forks may generate one successor more than {} times, {BRANCH_COUNT_NOTE}",
+            stage::MULT_MAX
         ));
     }
     for s in &slots {
@@ -3456,16 +4030,20 @@ fn compile_staged(
     // there, a `_format` included, is left to the trace's own steps, whose successors differ
     if let Some(n) = &cfg.alias {
         let a = alias::Alias::new(&g, n, &levels).map_err(e)?;
-        let consts = |b: &Cx| -> Option<BTreeMap<String, CV>> {
+        let consts = |a: &BTreeMap<String, V>| -> Option<BTreeMap<String, CV>> {
             g.vars
                 .iter()
-                .map(|v| match b.assigns.get(v)? {
+                .map(|v| match a.get(v)? {
                     V::C(c) => Some((v.clone(), c.clone())),
                     _ => None,
                 })
                 .collect()
         };
-        if let Some(s) = init_brs.iter().find_map(consts) {
+        if let Some(s) = init_brs
+            .iter()
+            .flat_map(Cx::init_states)
+            .find_map(|a| consts(&a))
+        {
             // the behavior TLCExt's Trace gives there is that one state
             let state = CV::rec(s.iter().map(|(k, v)| (k.clone(), v.clone())).collect());
             g.builtins.set_trace(Some(const_eval::Behavior {
@@ -3511,6 +4089,14 @@ fn compile_staged(
         init_error,
         live,
         rt,
+        inline: args.inline,
+        sym_gens,
+        sparse: g.sparse.take(),
+        sites: stage::SITES.with(|t| t.borrow().0.clone()),
+        word_helpers: stage::take_word_helpers(),
+        wide_forks,
+        unrolled_members: g.unrolled_members.get(),
+        subset_walk: g.subset_walk.get(),
     };
     notes.extend(g.builtins.take_notes());
     let report = Report {
@@ -3518,7 +4104,22 @@ fn compile_staged(
         cfg: args.cfg.display().to_string(),
         notes,
         types: type_lines,
-        io: g.builtins.take_io(),
+        io: io.done(),
+        // TLC lists an action that names a successor, or one a guard proves false; an operator
+        // that only wraps others, Next among them, names neither
+        actions: actions
+            .into_iter()
+            .filter(|a| {
+                dead_actions.contains(a)
+                    || model.slots.iter().any(|s| {
+                        s.cx.act
+                            .name
+                            .as_deref()
+                            .map(|n| n.split_once('(').map_or(n, |(b, _)| b))
+                            == Some(a.as_str())
+                    })
+            })
+            .collect(),
     };
     Ok((model, report))
 }
@@ -3567,7 +4168,11 @@ fn stage_constraint<'a>(
             Err(m) => return Err(m),
         }
     }
-    let checks: Vec<String> = cx.checks.iter().map(|(c, _)| format!("({c})")).collect();
+    let checks: Vec<(String, stage::Kind)> = cx
+        .checks
+        .iter()
+        .map(|(c, k)| (format!("({c})"), *k))
+        .collect();
     if parts.is_empty() && checks.is_empty() {
         return Ok(None);
     }
@@ -3651,7 +4256,14 @@ fn stage_pruned<'a>(
         }
         let first = cx.checks.len();
         cx.check_floor = first;
-        let holds = match g.ev(&mut cx, env, body) {
+        // a value that is no Boolean is an error TLC raises evaluating the invariant
+        let value = match g.ev(&mut cx, env, body) {
+            Ok(v) if !stage::may_be_bool(&v) => Err(cv::eval_error(
+                "TLC expected a boolean value, but did not find one".into(),
+            )),
+            r => r,
+        };
+        let holds = match value {
             Ok(V::C(CV::Bool(x))) => x.to_string(),
             Ok(V::B(c)) => c,
             Ok(v) => bail!("invariant {n} is not a boolean: {v:?}"),
@@ -3675,7 +4287,7 @@ fn stage_pruned<'a>(
         let (mut errors, mut overflows) = (Vec::new(), Vec::new());
         for (c, k) in &cx.checks[first..] {
             match k {
-                stage::Kind::Error => errors.push(format!("({c})")),
+                stage::Kind::Error | stage::Kind::Assert => errors.push(format!("({c})")),
                 _ => overflows.push(format!("({c})")),
             }
         }
@@ -3687,7 +4299,7 @@ fn stage_pruned<'a>(
         });
     }
     cx.primed = false;
-    let mut seen: std::collections::HashSet<String> = cx.stmts.iter().cloned().collect();
+    let mut seen: std::collections::HashSet<stage::Stmt> = cx.stmts.iter().cloned().collect();
     let mut actions = Vec::new();
     for (n, k) in &live.actions {
         let base = Cx {
@@ -3853,6 +4465,29 @@ fn generate(args: &Args) -> Result<(Model, Report)> {
 /// over a runtime set that the prototype unrolls instead of lowering to a loop
 const MAX_BYTES: usize = 16 << 20;
 
+/// Generates the model and its code with leaves of many records and untyped model values,
+/// such as a variable that starts at `NULL` and later holds records, typed as variant
+/// records, which do not unroll per value. Should that generation fail, as on an operation a
+/// variant record does not take, it is made again with those leaves typed as enums, which
+/// take every operation on constants
+fn generate_nullable(args: &Args) -> Result<(Model, Report, String)> {
+    ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
+    let first = generate_interned(args);
+    if first.is_ok() || ty::NULLABLE_RECORDS.get() != ty::Nullable::Used {
+        return first;
+    }
+    ty::NULLABLE_RECORDS.set(ty::Nullable::Enum);
+    let out = generate_interned(args);
+    ty::NULLABLE_RECORDS.set(ty::Nullable::Variant);
+    let (model, mut report, src) = out?;
+    if let Err(e) = first {
+        report.notes.push(format!(
+            "variables of NULL or many records are enums, as typed as variant records the model failed to generate: {e}"
+        ));
+    }
+    Ok((model, report, src))
+}
+
 /// Generates the model and its code, holding a variable as interned handles (`Ty::Dyn`)
 /// where no packed type holds its values: a set over a universe too wide for a bitset, a set
 /// Next stores values with no small listing into, or sets whose unrolled code passes
@@ -3862,8 +4497,17 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
     /// The most variables typed as interned handles one after another
     const MAX_DYN: usize = 64;
     let mut args = args.clone();
+    const_eval::begin_generation();
     // the failure that made the sparse variables interned, reported if the model still fails
     let mut sparse_err: Option<(Vec<String>, color_eyre::eyre::Report)> = None;
+    // why an action's `\E` over many members walks them in a loop, noted on the result
+    let mut loops_why: Option<String> = None;
+    let loops_note = |why: &str| {
+        format!(
+            "an action's \\E over a runtime set of more than {} members walks them in a loop, as unrolling them {why}",
+            stage::WITNESS_ELEMS
+        )
+    };
     loop {
         stage::DYN_WANT.with(|w| w.borrow_mut().clear());
         stage::SPARSIFIED.with(|s| s.borrow_mut().clear());
@@ -3878,10 +4522,21 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
             }
         }
         let err = match res {
-            Ok(out) if !grew => {
+            Ok(mut out) if !grew => {
+                if let Some(why) = &loops_why {
+                    out.1.notes.push(loops_note(why));
+                }
                 let src = emit::file(&out.0, &out.1);
                 if src.len() <= MAX_BYTES {
                     return Ok((out.0, out.1, src));
+                }
+                // unrolling an action's `\E` over a set's members folds each one, which is
+                // smaller than a loop for most models, but not where each member's branch is
+                // large; a packed loop is tried before any variable is interned
+                if !args.member_loops && out.0.unrolled_members {
+                    args.member_loops = true;
+                    loops_why = Some(format!("is over the {} MB limit", MAX_BYTES >> 20));
+                    continue;
                 }
                 // the code unrolls a set operation per element of a wide set: held as a
                 // handle, the set is looped over at run time instead
@@ -3923,6 +4578,11 @@ fn generate_interned(args: &Args) -> Result<(Model, Report, String)> {
         if let Some(e) = err {
             if grew {
                 // a variable flagged during the failed run may be what failed it
+            } else if !args.member_loops && format!("{e}").contains("temporaries") {
+                // staging an action's `\E` per member can pass the limit where a loop stays
+                // within it
+                args.member_loops = true;
+                loops_why = Some(format!("passes {} temporaries", stage::MAX_TEMPS));
             } else if let Some((v, why)) = dyn_candidate(&format!("{e:#}"))
                 && !args.dyn_vars.contains_key(&v)
             {
@@ -4057,6 +4717,89 @@ fn generate_leaves(args: &Args) -> Result<(Model, Report)> {
     Ok(out)
 }
 
+/// The least and greatest integers `xs` hold
+fn int_extent<'x>(xs: impl Iterator<Item = &'x CV>) -> Option<(i64, i64)> {
+    xs.filter_map(CV::int_extent)
+        .reduce(|(a, b), (c, d)| (a.min(c), b.max(d)))
+}
+
+/// The inferred universes widened past their integer room across generation rounds (see
+/// `stage::PAST_ROOM`)
+#[derive(Default)]
+struct Rooms {
+    /// The values that widened each universe past its room, dropped if it is held there
+    past: BTreeMap<String, BTreeSet<CV>>,
+    /// The values that widened each universe past its room under the current invariant
+    /// bounds, which a round's values creep on from
+    phase: BTreeMap<String, BTreeSet<CV>>,
+    /// The rounds under the current invariant bounds in which each universe widened past its
+    /// room
+    rounds: BTreeMap<String, usize>,
+    /// The rounds under the current invariant bounds in which each universe crept on past
+    /// its room
+    creeps: BTreeMap<String, usize>,
+}
+
+impl Rooms {
+    /// Starts the rounds under widened invariant bounds: a value listed from a widened
+    /// integer's range reaches past the ones before by as much as the bound widened, which is
+    /// no creep from the universe's own members, so creeping and rounds count afresh
+    fn widened_bounds(&mut self) {
+        self.phase.clear();
+        self.rounds.clear();
+        self.creeps.clear();
+    }
+
+    /// Widens `extra` by the round's `stage::WIDEN` requests and takes its `stage::PAST_ROOM`
+    /// ones, holding each universe that keeps creeping on past its room, or widened past it
+    /// too many rounds, to the room in `args` and dropping its values past the room from
+    /// `extra`: whether a universe grew or was newly held, so the round must run again
+    fn settle(&mut self, args: &mut Args, extra: &mut BTreeMap<String, BTreeSet<CV>>) -> bool {
+        // a value another universe widened to hold in an earlier round is a copy of one a
+        // variable may hold, as `dst' = src` stores a round after `src` widens, rather than
+        // one listed from a runtime integer's range; a value only another variable's Init
+        // gives, or one two universes reach in the same round, is listed
+        let copied = |t: &str, x: &CV| extra.iter().any(|(w, xs)| w != t && xs.contains(x));
+        let mut wider: BTreeMap<String, (Vec<CV>, i64)> = BTreeMap::new();
+        for (t, x, slack) in stage::PAST_ROOM.with(|p| p.take()) {
+            if !copied(&t, &x) {
+                wider.entry(t).or_insert((Vec::new(), slack)).0.push(x);
+            }
+        }
+        let mut grew = false;
+        for (t, x) in stage::WIDEN.with(|w| w.take()) {
+            grew |= extra.entry(t).or_default().insert(x);
+        }
+        for (t, (xs, slack)) in wider {
+            let before = self.phase.get(&t).and_then(|p| int_extent(p.iter()));
+            let creeps = match (before, int_extent(xs.iter())) {
+                (Some((pl, ph)), Some((nl, nh))) => {
+                    (ph < nh && nh - ph <= slack) || (nl < pl && pl - nl <= slack)
+                }
+                _ => false,
+            };
+            self.phase
+                .entry(t.clone())
+                .or_default()
+                .extend(xs.iter().cloned());
+            self.past.entry(t.clone()).or_default().extend(xs);
+            let crept = self.creeps.entry(t.clone()).or_insert(0);
+            *crept += usize::from(creeps);
+            let n = self.rounds.entry(t.clone()).or_insert(0);
+            *n += 1;
+            if (*crept >= stage::CREEP_ROUNDS || *n > stage::PAST_ROOM_ROUNDS)
+                && args.held_rooms.insert(t.clone())
+            {
+                if let (Some(e), Some(p)) = (extra.get_mut(&t), self.past.get(&t)) {
+                    e.retain(|x| !p.contains(x));
+                }
+                grew = true;
+            }
+        }
+        grew
+    }
+}
+
 /// Generates the model, regenerating while inferred universes or invariant bounds widen
 fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
     // inferred universes grow until no successor stores a value outside them
@@ -4064,14 +4807,14 @@ fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
     let mut round = 0;
     let none = BTreeMap::new();
     let mut promoted = BTreeSet::new();
+    let mut args = args.clone();
+    let mut rooms = Rooms::default();
     let out = loop {
         stage::WIDEN.with(|w| w.borrow_mut().clear());
         stage::REACH.with(|r| r.borrow_mut().clear());
-        let res = compile(args, &extra, &none, &mut promoted);
-        let mut grew = false;
-        for (t, x) in stage::WIDEN.with(|w| w.take()) {
-            grew |= extra.entry(t).or_default().insert(x);
-        }
+        stage::PAST_ROOM.with(|p| p.borrow_mut().clear());
+        let res = compile(&args, &extra, &none, &mut promoted);
+        let grew = rooms.settle(&mut args, &mut extra);
         if !grew {
             let reach = stage::REACH.with(|r| r.take());
             if reach.is_empty() || res.is_err() {
@@ -4087,13 +4830,13 @@ fn generate_rounds(args: &Args) -> Result<(Model, Report)> {
             // overflow, as before widening
             let mut wide_extra = extra.clone();
             let mut wide_round = 0;
+            rooms.widened_bounds();
             let wide = loop {
                 stage::WIDEN.with(|w| w.borrow_mut().clear());
-                let out = compile(args, &wide_extra, &reach, &mut BTreeSet::new());
-                let mut grew = false;
-                for (t, x) in stage::WIDEN.with(|w| w.take()) {
-                    grew |= wide_extra.entry(t).or_default().insert(x);
-                }
+                stage::PAST_ROOM.with(|p| p.borrow_mut().clear());
+                let out = compile(&args, &wide_extra, &reach, &mut BTreeSet::new());
+                // a successor past a widened bound can store into a universe past its room too
+                let grew = rooms.settle(&mut args, &mut wide_extra);
                 wide_round += 1;
                 if out.is_err() || !grew || wide_round > 64 {
                     break out.and_then(|o| {
@@ -4147,8 +4890,8 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
             tables,
         },
         cdot,
-        order,
-        const_eval::Builtins::new(builtins_config(args, &cfg)?),
+        order.clone(),
+        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     let name = cfg
         .alias
@@ -4272,7 +5015,7 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
 /// The generator thread's stack. Staging recurses through several frames per nested operator
 /// call, so a RECURSIVE operator `stage::MAX_CALL_DEPTH` levels deep needs far more than the
 /// main thread's 8 MiB; the pages are only reserved until touched
-const GEN_STACK: usize = 1 << 30;
+pub(crate) const GEN_STACK: usize = 1 << 30;
 
 /// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG or each
 /// other
@@ -4314,10 +5057,71 @@ fn main() -> Result<()> {
     out
 }
 
+/// Identifies this running `tla-gpu-gen` executable so `warpspec` can verify every generation
+/// and post-search evaluation in one check ran the same generator binary, even behind a
+/// `WARPSPEC_GEN` launcher
+fn generator_identity() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "linux")]
+    let meta = std::fs::metadata("/proc/self/exe")
+        .or_else(|_| std::fs::metadata(&exe))
+        .ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let meta = std::fs::metadata(&exe).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let path_hex: String = exe
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "v1:{}:{}:{}:{modified}:{}.{}:{path_hex}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(format!(
+            "v1:{}:{}:{}:{modified}:{path_hex}",
+            meta.creation_time(),
+            meta.last_write_time(),
+            meta.file_size(),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Some(format!("v1:{}:{modified}:{path_hex}", meta.len()))
+    }
+}
+
 /// Reads the command line and checks its outputs, then generates on a thread with
 /// `GEN_STACK` of stack
 fn dispatch() -> Result<()> {
     let mut args = Args::parse();
+    // first, so warpspec reads it even from a run that fails
+    if args.contract {
+        match generator_identity() {
+            Some(id) => eprintln!(
+                "contract: {}\ngenerator-id: {id}",
+                warpspec_trace::GENERATOR_CONTRACT
+            ),
+            None => eprintln!("contract: {}", warpspec_trace::GENERATOR_CONTRACT),
+        }
+    }
     // TLC's integers are 32-bit, so an open side gets as many bits, clamped to TLC's range
     if args.tlc_ints {
         args.int_bits = Some(32);
@@ -4426,18 +5230,20 @@ fn lowerings(args: &Args) -> Vec<(Target, &PathBuf)> {
 
 fn run(args: &Args) -> Result<()> {
     let lowerings = lowerings(args);
-    let (model, report, src) = generate_interned(args).map_err(|e| {
+    let (model, report, src) = generate_nullable(args).map_err(|e| {
         // TLC printed and wrote what the constants did before the ASSUME that failed
-        if let Some(io) = const_eval::failed_io() {
+        let io = const_eval::failed_io();
+        if let Some(io) = &io {
             if !args.no_effects {
                 for line in &io.printed {
                     eprintln!("print: {line}");
                 }
             }
-            if let Err(w) = perform_effects(args, &io) {
+            if let Err(w) = perform_effects(args, io) {
                 eprintln!("note: {w}");
             }
         }
+        report_effects(io.as_ref());
         // a refusal of an operator TLC evaluates for each state says where the spec calls it
         let msg = format!("{e}");
         if let Some(at) =
@@ -4453,6 +5259,8 @@ fn run(args: &Args) -> Result<()> {
             None => e,
         }
     })?;
+    // before the writes and the size check, either of which may fail the run
+    report_effects(Some(&report.io));
     // TLC prints and writes these before its search, once, so only the final round of
     // `generate` does
     perform_effects(args, &report.io)?;
@@ -4502,6 +5310,23 @@ fn run(args: &Args) -> Result<()> {
             continue;
         }
         let described = described.as_ref().expect("described for every lowering");
+        // only the Rust model checks PROPERTIES on TLC's graph of views
+        let view_props = gpu::view_properties(&model, spec_src.as_ref(), *target);
+        if !view_props.is_empty() {
+            stale()?;
+            refused.push((*target, view_props));
+            continue;
+        }
+        if let (Target::Gpu(_), Some(b)) = (target, gpu::init_raises(&model)) {
+            stale()?;
+            refused.push((*target, vec![b]));
+            continue;
+        }
+        if let (Target::Gpu(_), Some(b)) = (target, gpu::asserts(&model)) {
+            stale()?;
+            refused.push((*target, vec![b]));
+            continue;
+        }
         let blockers = match target {
             Target::Gpu(dialect) => lower_gpu(
                 &src,
@@ -4526,9 +5351,11 @@ fn run(args: &Args) -> Result<()> {
                 blockers.extend(gpu::liveness(
                     &model,
                     spec_src.as_ref(),
-                    gpu::NoPass::Gpu(&LiveOff::Backend),
+                    gpu::NoPass::Gpu(&LiveOff::Backend, "CUDA"),
                 ));
                 blockers.extend(gpu::oxide_pruned_checks(&model, spec_src.as_ref()));
+                blockers.extend(gpu::asserts(&model));
+                blockers.extend(gpu::init_raises(&model));
                 if let Some(r) = &model.rt {
                     blockers.extend(rt::blockers(&r.ops, &args.spec, "CUDA"));
                 }
@@ -4550,6 +5377,14 @@ fn run(args: &Args) -> Result<()> {
             }
         }
     }
+    // each overflow site a slot's `build` may leave in t[0], which a run that stops on an
+    // overflow reports and `warpspec check` reads to widen the encoding
+    for (i, site) in model.sites.iter().enumerate() {
+        eprintln!(
+            "site: {}",
+            serde_json::json!({ "id": i + 1, "kind": site.why.name(), "at": site.at, "detail": site.detail })
+        );
+    }
     eprintln!(
         "{}: {} words, {} slots, {} initial states, deadlock check {}, {} liveness checks",
         args.out.display(),
@@ -4562,14 +5397,17 @@ fn run(args: &Args) -> Result<()> {
     for n in &report.notes {
         eprintln!("note: {n}");
     }
+    if let Some(u) = &model.live.under_symmetry {
+        eprintln!("{}", u.line());
+    }
     // after the summary line, which tools read first
     if !args.no_effects {
         for line in &report.io.printed {
             eprintln!("print: {line}");
         }
     }
-    for e in &report.io.effects {
-        eprintln!("effects: {e}");
+    for a in &report.actions {
+        eprintln!("action: {a}");
     }
     Ok(())
 }
@@ -4605,7 +5443,7 @@ fn lower_gpu(
             }
             std::fs::write(path.with_extension("json"), serde_json::to_string(&meta)?)?;
             Ok(low.live_off.as_ref().map_or_else(Vec::new, |off| {
-                gpu::liveness(model, spec_src, gpu::NoPass::Gpu(off))
+                gpu::liveness(model, spec_src, gpu::NoPass::Gpu(off, dialect.backend()))
             }))
         }
         Err(b) => {
@@ -4619,7 +5457,7 @@ fn lower_gpu(
 }
 
 /// Writes the CPU lowering of the generated Rust `src` at `path`: its IR there, which only
-/// saves the JIT a lowering, and its metadata and the state layout `described` beside it as
+/// saves the JIT a lowering (with its liveness atoms and its checks of pruned states), and its metadata and the state layout `described` beside it as
 /// .json, which the JIT reads for everything but the code; gives its blockers, which send the
 /// model to the rustc runner
 fn lower_cpu(
@@ -4658,8 +5496,19 @@ fn lower_cpu(
         });
     match lowered {
         Ok((low, layout)) => {
-            // a module the file cannot hold leaves none, and the JIT lowers the Rust model
-            match warpspec_lir::wire::to_string(&low.module, src) {
+            // the JIT runs a model that checks pruned states with those checks, which the
+            // lowering above leaves out; a module the file cannot hold, or a lowering with the
+            // checks that fails, leaves none, and the JIT lowers the Rust model itself
+            let checking;
+            let module = if low.module.meta.pruned_checks {
+                checking = warpspec_lir::rust::lower_checking_pruned(src).ok();
+                checking.as_ref()
+            } else {
+                Some(&low.module)
+            };
+            // optimized here once, so the JIT compiles it without optimizing on each check
+            let module = module.map(warpspec_lir::opt::optimize_lowered);
+            match module.and_then(|m| warpspec_lir::wire::to_string(&m, src)) {
                 Some(text) => std::fs::write(path, text)?,
                 None => remove_stale(path)?,
             }
@@ -5182,7 +6031,7 @@ fn view_code<'a>(
     n: &str,
     body: &'a Ast,
     kept: bool,
-    int_bits: u32,
+    (int_bits, seq_words): (u32, Option<u32>),
     notes: &mut Vec<String>,
 ) -> Result<(ViewCode, String)> {
     let mut cx = Cx::on("s");
@@ -5216,7 +6065,7 @@ fn view_code<'a>(
             "VIEW {n}: its value can be a set of values TLC cannot order, such as {{TRUE, 1}}, which TLC fails to fingerprint on the states holding one; such a view is not supported"
         );
     }
-    t.close(int_bits, VIEW_PATH, notes)
+    t.close(int_bits, seq_words, VIEW_PATH, notes)
         .map_err(|m| eyre!("VIEW {n}: {m}"))?;
     let line = format!("VIEW {n}: {}", describe(&t));
     let mut layout =
@@ -5292,6 +6141,7 @@ mod tests {
     use std::collections::{BTreeMap, BTreeSet};
     use std::rc::Rc;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use warpspec_lir::Dialect;
 
     /// --emit-lir takes only a .lir path, where the JIT looks for the IR beside the .json
     #[test]
@@ -5520,6 +6370,171 @@ mod tests {
         );
     }
 
+    /// A local copy of a standard module the generator evaluates natively is refused unless
+    /// it is the built-in text, and a local proof module is refused when it holds anything TLC
+    /// evaluates or the generator would read as a standard operator; TLC loads the copy
+    #[test]
+    fn local_standard_and_proof_module_copies_are_refused_unless_skippable() {
+        let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+        let nat = "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+        let tlaps = "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x";
+        let refused = [
+            (
+                "Naturals",
+                "Nat == {0}\na + b == 0",
+                "EXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1",
+                "Naturals.tla: local copy of standard module Naturals differs from the built-in one",
+            ),
+            (
+                "Naturals",
+                "ASSUME FALSE",
+                nat,
+                "local copy of standard module Naturals differs",
+            ),
+            (
+                "Sequences",
+                "Len(s) == 7",
+                "EXTENDS Sequences\nVARIABLE x\nInit == x = Len(<<>>)\nNext == UNCHANGED x",
+                "local copy of standard module Sequences differs",
+            ),
+            (
+                "TLC",
+                "PrintT(v) == FALSE",
+                "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+                "local copy of standard module TLC differs",
+            ),
+            (
+                "TLAPS",
+                "ASSUME FALSE",
+                tlaps,
+                "TLAPS.tla: local proof module TLAPS contains an ASSUME, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "AXIOM FALSE",
+                tlaps,
+                "local proof module TLAPS contains an ASSUME",
+            ),
+            (
+                "NaturalsInduction",
+                "ASSUME FALSE",
+                "EXTENDS NaturalsInduction\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+                "local proof module NaturalsInduction contains an ASSUME",
+            ),
+            (
+                "TLAPS",
+                "Len(s) == 999",
+                tlaps,
+                "local proof module TLAPS defines Len, which shadows an operator the generator evaluates itself",
+            ),
+            (
+                "TLAPS",
+                "Range(s) == {0}",
+                "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == Range(<<1>>) # {0}",
+                "local proof module TLAPS defines Range, which shadows an operator the generator evaluates itself",
+            ),
+            (
+                "TLAPS",
+                "EXTENDS TLC\nHello == PrintT(\"hi\")",
+                tlaps,
+                "local proof module TLAPS EXTENDS TLC, and TLC evaluates its definitions at startup",
+            ),
+            (
+                "TLAPS",
+                "a + b == 0",
+                "EXTENDS TLAPS\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1",
+                "local proof module TLAPS defines operator +, which the generator only evaluates as a standard operator",
+            ),
+            (
+                "TLAPS",
+                "INSTANCE Helper",
+                tlaps,
+                "local proof module TLAPS contains an INSTANCE, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "H == INSTANCE Helper",
+                tlaps,
+                "local proof module TLAPS contains an INSTANCE",
+            ),
+            (
+                "TLAPS",
+                "EXTENDS Helper",
+                tlaps,
+                "local proof module TLAPS EXTENDS Helper, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "---- MODULE Inner ----\nASSUME FALSE\n====",
+                tlaps,
+                "local proof module TLAPS contains a nested module, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "CONSTANT C",
+                tlaps,
+                "local proof module TLAPS declares C, which the generator skips",
+            ),
+            (
+                "TLAPS",
+                "VARIABLE y",
+                tlaps,
+                "local proof module TLAPS declares y",
+            ),
+        ];
+        for (module, body, main, message) in refused {
+            let err = compile_main(
+                "local-copy",
+                &[(module, body), ("Helper", "ASSUME FALSE"), ("Main", main)],
+                cfg,
+            )
+            .expect_err(message)
+            .to_string();
+            assert!(err.contains(message), "{module} {body:?}: {err}");
+        }
+        // a theorem-only proof module holds nothing TLC evaluates
+        compile_main(
+            "local-theorems",
+            &[
+                ("TLAPS", "THEOREM T == TRUE = TRUE\nOBVIOUS\nZenon == TRUE"),
+                ("Main", tlaps),
+            ],
+            cfg,
+        )
+        .expect("a theorem-only local proof module compiles");
+        // the built-in text on disk, as is or with CRLF line endings, is the built-in module;
+        // any other change to its whitespace is refused, as it may move a junction's bullets
+        let naturals = warpspec_syntax::standard_source("Naturals").unwrap();
+        let tlaps_text = warpspec_modules::source("TLAPS").unwrap();
+        let copies = [
+            ("Naturals", naturals.to_string(), nat, true),
+            ("Naturals", naturals.replace('\n', "\r\n"), nat, true),
+            ("Naturals", naturals.replacen('\n', " \n", 1), nat, false),
+            ("TLAPS", tlaps_text.to_string(), tlaps, true),
+        ];
+        for (module, text, main, accepted) in copies {
+            let res = in_spec_dir("copy", &[("Main", main)], cfg, &[], |args| {
+                let dir = args.spec.parent().unwrap();
+                std::fs::write(dir.join(format!("{module}.tla")), &text).unwrap();
+                compile(
+                    args,
+                    &BTreeMap::new(),
+                    &BTreeMap::new(),
+                    &mut BTreeSet::new(),
+                )
+            });
+            match res {
+                Ok(_) => assert!(accepted, "{module} {text:?} compiled"),
+                Err(e) => assert!(
+                    !accepted
+                        && e.to_string()
+                            .contains("local copy of standard module Naturals differs"),
+                    "{module}: {e}"
+                ),
+            }
+        }
+    }
+
     /// Writes `files` (module name, body) and the cfg into a fresh directory and compiles Main
     fn compile_main(case: &str, files: &[(&str, &str)], cfg: &str) -> color_eyre::Result<()> {
         compile_report(case, files, cfg).map(|_| ())
@@ -5619,7 +6634,11 @@ mod tests {
             assert_eq!((base.init.len(), base.init_generated), (6, 6));
             let kept = if v == "Pair" { 6 } else { 3 };
             assert_eq!(
-                (m.init.len(), m.init_generated, m.init_error),
+                (
+                    m.init.len(),
+                    m.init_generated,
+                    m.init_error == Some(crate::InitStop::View)
+                ),
                 (kept, 6, false),
                 "{v}"
             );
@@ -5635,9 +6654,26 @@ mod tests {
         let init_fail = main.replace("x \\in 0..2", "x \\in {1, 2, 3, 0}");
         let (m, _) =
             compile_model("view-init", &[("Main", &init_fail)], &cfg("VIEW Picky\n")).unwrap();
-        assert!(m.init_error);
+        assert_eq!(m.init_error, Some(crate::InitStop::View));
         // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3
         assert_eq!(m.init.len(), 3);
+        // and in TLC's value order, which takes strings by when TLC interned each, so a VIEW
+        // every state shares keeps the first written, whatever its text
+        let strings = "VARIABLE x\nInit == x \\in {\"zz_kept\", \"aa_dropped\"}\nNext == UNCHANGED x\nV == 0\nInv == x # \"aa_dropped\"";
+        let cfg_strings = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let (all, _) =
+            compile_model("view-init-strings", &[("Main", strings)], cfg_strings).unwrap();
+        let (m, _) = compile_model(
+            "view-init-strings",
+            &[("Main", strings)],
+            &format!("{cfg_strings}VIEW V\n"),
+        )
+        .unwrap();
+        // x packs as its code in the enum, which lists the strings by their text: "aa_dropped"
+        // is 0 and "zz_kept" 1
+        assert_eq!(all.init, [[1], [0]], "x = \"zz_kept\" comes first");
+        assert_eq!(m.init_generated, 2);
+        assert_eq!(m.init, [[1]], "the VIEW keeps x = \"zz_kept\"");
     }
 
     /// The view TLC evaluates is the cfg's substitute for it, and one that fails, or that TLC
@@ -5788,7 +6824,11 @@ mod tests {
             let m = run(rest);
             let vc = m.view.as_ref().expect("a VIEW model has view code");
             assert_eq!(
-                (m.init.len(), m.init_error, vc.ok == "false"),
+                (
+                    m.init.len(),
+                    m.init_error == Some(crate::InitStop::View),
+                    vc.ok == "false"
+                ),
                 (kept, init_error, fails),
                 "{rest}"
             );
@@ -5839,19 +6879,31 @@ mod tests {
         )
         .unwrap();
         assert_eq!(m.view.as_ref().map(|v| v.ok.as_str()), Some("false"));
-        assert!(m.init_error);
+        assert_eq!(m.init_error, Some(crate::InitStop::View));
     }
 
-    /// TLC checks liveness over the views' graph, and fingerprints the view of each orbit's
-    /// least state in its own order; both are refused, as is a VIEW that names no definition
+    /// TLC fingerprints the view of each orbit's least state in its own order, which is
+    /// refused, as is a VIEW that names no definition; liveness under a VIEW is checked over
+    /// the graph of views, as TLC checks it
     #[test]
     fn view_refusals_name_the_reason() {
         let main = "EXTENDS Naturals, TLC\nCONSTANT P\nVARIABLES x, n\nInit == x = 0 /\\ n = 0\nNext == x' = 1 - x /\\ n' = (n + 1) % 3\nView == x\nViewOf(a) == a\nSpec == Init /\\ [][Next]_<<x, n>> /\\ WF_<<x, n>>(Next)\nLive == []<>(x = 1)\nSym == Permutations(P)";
+        let (m, report) = compile_model(
+            "view-live",
+            &[("Main", main)],
+            "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
+        )
+        .expect("liveness under the VIEW generates");
+        assert!(m.view.is_some() && m.live.on());
+        assert!(
+            report
+                .notes
+                .iter()
+                .any(|n| n.starts_with("VIEW View with temporal PROPERTIES")),
+            "{:?}",
+            report.notes
+        );
         let cases = [
-            (
-                "SPECIFICATION Spec\nCONSTANT P = {p1, p2}\nVIEW View\nPROPERTY Live\n",
-                "liveness PROPERTIES under VIEW View are not supported",
-            ),
             (
                 "INIT Init\nNEXT Next\nCONSTANT P = {p1, p2}\nVIEW View\nSYMMETRY Sym\n",
                 "VIEW View together with SYMMETRY Sym is not supported",
@@ -6011,7 +7063,7 @@ mod tests {
                     "EXTENDS Naturals, TLCExt\nVARIABLE x\nInit == x = 0\nNext == x' = 1 - x\nInv == Trace # <<>>",
                 )],
                 behavior,
-                "TLCExt!Trace",
+                "TLCExt!Trace is implemented by TLC in Java",
             ),
             (
                 "random",
@@ -6020,7 +7072,7 @@ mod tests {
                     "EXTENDS Naturals, Randomization\nVARIABLE x\nInit == x \\in RandomSubset(1, {1, 2})\nNext == x' = x\nInv == TRUE",
                 )],
                 behavior,
-                "Randomization!RandomSubset",
+                "RandomSubset needs a new value each time TLC evaluates it, for each state",
             ),
             (
                 "io",
@@ -6029,17 +7081,7 @@ mod tests {
                     "EXTENDS Naturals, IOUtils\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == IOExec(<<\"true\">>).exitValue = 0",
                 )],
                 behavior,
-                "IOUtils!IOExec",
-            ),
-            // on constants SetToSeq is computed; on a runtime set the Java's order is not
-            (
-                "settoseq",
-                &[(
-                    "Main",
-                    "EXTENDS Naturals, SequencesExt\nVARIABLE x, y\nInit == x = 0 /\\ y = <<0>>\nNext == x' = 1 - x /\\ y' = SetToSeq({x})\nInv == TRUE",
-                )],
-                behavior,
-                "SequencesExt!SetToSeq",
+                "IOExec needs a process TLC runs each time it evaluates the call",
             ),
             // TLC: the second call reuses the first's value, so Inv fails
             (
@@ -6049,18 +7091,7 @@ mod tests {
                     "EXTENDS Naturals, TLCExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == TLCCache(1, {}) # TLCCache(2, {})",
                 )],
                 behavior,
-                "TLCExt!TLCCache",
-            ),
-            // TLC: the assumption is false before any state; an ASSUME the generator cannot
-            // evaluate is otherwise only noted
-            (
-                "assume",
-                &[(
-                    "Main",
-                    "EXTENDS FiniteSets, Randomization\nVARIABLE x\nASSUME Cardinality(RandomSubset(1, {1, 2})) = 0\nInit == x = 0\nNext == x' = x\nInv == TRUE",
-                )],
-                behavior,
-                "Randomization!RandomSubset",
+                "TLCExt!TLCCache is implemented by TLC in Java",
             ),
         ];
         for (case, files, cfg, want) in cases {
@@ -6068,11 +7099,23 @@ mod tests {
                 .err()
                 .unwrap_or_else(|| panic!("{case} must be refused"));
             let err = format!("{err:?}");
-            assert!(
-                err.contains(want) && err.contains("implemented by TLC in Java"),
-                "{case}: {err}"
-            );
+            assert!(err.contains(want), "{case}: {err}");
         }
+
+        // a draw in an ASSUME is TLC's own draw, so a false one fails as TLC's does
+        let err = compile_main(
+            "assume",
+            &[(
+                "Main",
+                "EXTENDS FiniteSets, Randomization\nVARIABLE x\nASSUME Cardinality(RandomSubset(1, {1, 2})) = 0\nInit == x = 0\nNext == x' = x\nInv == TRUE",
+            )],
+            behavior,
+        )
+        .expect_err("the draw has one element");
+        assert!(
+            format!("{err}").ends_with("of module Main is false"),
+            "{err}"
+        );
     }
 
     /// What TLC's Java computes for each state is refused naming the operator and where the
@@ -6198,7 +7241,10 @@ mod tests {
         // nothing is written until the generator applies the final round's writes
         assert!(!out.exists() && !csv.exists());
         let before = report.io.apply().unwrap();
-        assert_eq!(before.get(&out), Some(&Ok(None)));
+        assert_eq!(
+            before.files.get(&out),
+            Some(&crate::const_eval::FileWas::Missing)
+        );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
         assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
         assert!(report.io.effects.iter().any(|e| e.starts_with("reads ")));
@@ -6459,7 +7505,7 @@ mod tests {
             assert_eq!(written, [dir.join("new/a.json"), dir.join("c.csv")]);
         }
 
-        // a file the run could not read still takes its write, and a replay reads the error
+        // a file whose bytes are not text is kept as its bytes, and still takes its write
         let bin = dir.join("bin.json");
         std::fs::write(&bin, [0xff, 0xfe]).unwrap();
         let report = compile_report(
@@ -6475,7 +7521,10 @@ mod tests {
         )
         .expect("generates");
         let before = report.io.apply().expect("the write goes ahead");
-        assert!(matches!(before.get(&bin), Some(Err(_))), "{before:?}");
+        assert_eq!(
+            before.files.get(&bin),
+            Some(&crate::const_eval::FileWas::Bytes(vec![0xff, 0xfe]))
+        );
         assert_eq!(std::fs::read_to_string(&bin).unwrap(), "[1]");
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -6508,6 +7557,7 @@ mod tests {
             ];
             argv.extend(extra.iter().map(|s| s.to_string()));
             let args = Args::parse_from(argv);
+            crate::const_eval::begin_generation();
             compile(
                 &args,
                 &BTreeMap::new(),
@@ -6518,7 +7568,7 @@ mod tests {
         };
         let first = run(&[]).expect("the first run passes");
         let before = first.io.apply().unwrap();
-        std::fs::write(&record, serde_json::to_string(&before).unwrap()).unwrap();
+        std::fs::write(&record, before.to_json().unwrap()).unwrap();
         assert_eq!(std::fs::read_to_string(&data).unwrap(), "[1]");
         // the file now holds the first run's write, which ASSUME 1 would read
         assert!(run(&["--no-effects"]).is_err());
@@ -7223,6 +8273,295 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
         generate(&args).expect(name).1.types
     }
 
+    /// Up to `n` of the model's states in breadth-first order from Init, through the IR's
+    /// interpreter, as the search would meet them before reducing by the SYMMETRY
+    fn reachable_states(model: &crate::Model, report: &crate::Report, n: usize) -> Vec<Vec<u64>> {
+        use warpspec_lir::interp::{Interp, Sink, Value};
+        struct Kept(Vec<Vec<u64>>);
+        impl Sink for Kept {
+            fn generated(&mut self) {}
+            fn overflow(&mut self) {}
+            fn pruned(&mut self, _: u32) {}
+            fn emit(&mut self, state: Value) {
+                if let Value::Array(ws) = state {
+                    self.0.push(
+                        ws.iter()
+                            .map(|v| v.bits().expect("a word") as u64)
+                            .collect(),
+                    );
+                }
+            }
+        }
+        let m = warpspec_lir::lower(&emit::file(model, report)).expect("the model lowers");
+        let it = Interp::new(&m).expect("an interpreter");
+        let mut seen = std::collections::HashSet::new();
+        let mut queue: std::collections::VecDeque<Vec<u64>> = model.init.iter().cloned().collect();
+        let mut out = Vec::new();
+        while let Some(s) = queue.pop_front() {
+            if out.len() >= n {
+                break;
+            }
+            if !seen.insert(s.clone()) {
+                continue;
+            }
+            let mut kept = Kept(Vec::new());
+            let words = s
+                .iter()
+                .map(|&w| Value::Int(warpspec_lir::ir::Int::U64, i128::from(w)))
+                .collect();
+            it.call("successors", &mut [Value::Array(words)], Some(&mut kept))
+                .expect("successors");
+            queue.extend(kept.0);
+            out.push(s);
+        }
+        out
+    }
+
+    /// A product of 64 two-element groups has order 2^64, past `usize`; the note gives it
+    /// exactly, and `canon` takes the 65 images factor by factor
+    #[test]
+    fn a_symmetry_past_usize_reports_its_order() {
+        std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(|| {
+                let pairs: Vec<(String, String)> =
+                    (1..=64).map(|i| (format!("a{i}"), format!("b{i}"))).collect();
+                let names: Vec<&str> = pairs
+                    .iter()
+                    .flat_map(|(a, b)| [a.as_str(), b.as_str()])
+                    .collect();
+                let perms: Vec<String> = pairs
+                    .iter()
+                    .map(|(a, b)| format!("Permutations({{{a}, {b}}})"))
+                    .collect();
+                let spec = format!(
+                    "---- MODULE FactorOrder ----\nEXTENDS TLC\nCONSTANTS {}\nVARIABLE f\nS == {{{}}}\nInit == f = [v \\in S |-> FALSE]\nNext == \\E v \\in S : f' = [f EXCEPT ![v] = TRUE]\nPerms == {}\n====\n",
+                    names.join(", "),
+                    names.join(", "),
+                    perms.join(" \\cup ")
+                );
+                let consts: Vec<String> = names.iter().map(|n| format!("{n} = {n}")).collect();
+                let cfg = format!(
+                    "CONSTANTS {}\nINIT Init\nNEXT Next\nSYMMETRY Perms\n",
+                    consts.join("\n")
+                );
+                let dir = std::env::temp_dir().join("tla-gpu-gen-factor-order");
+                std::fs::create_dir_all(&dir).unwrap();
+                let (tla, cfg_path, out) = (
+                    dir.join("FactorOrder.tla"),
+                    dir.join("FactorOrder.cfg"),
+                    dir.join("model.rs"),
+                );
+                std::fs::write(&tla, spec).unwrap();
+                std::fs::write(&cfg_path, cfg).unwrap();
+                let args = Args::parse_from([
+                    "tla-gpu-gen",
+                    tla.to_str().unwrap(),
+                    cfg_path.to_str().unwrap(),
+                    out.to_str().unwrap(),
+                ]);
+                let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{e}"));
+                assert_eq!(model.sym_gens.len(), 64);
+                let note = report
+                    .notes
+                    .iter()
+                    .find(|n| n.starts_with("SYMMETRY"))
+                    .expect("a note");
+                assert!(
+                    note.contains("18446744073709551616 images, found factor by factor over 65 images"),
+                    "{note}"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// `canon` finds the least image factor by factor only for a product group whose factors'
+    /// images are independent, and then exactly the whole group's (checked against the orbits
+    /// enumerated in full); groups whose sets meet in a variable are walked whole
+    #[test]
+    fn symmetry_factors_only_when_exact() {
+        // generating and lowering FastPaxos nests deeper than a test thread's stack
+        std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(|| {
+                // (spec, cfg, whether canon finds the least image factor by factor)
+                let root = concat!(env!("CARGO_MANIFEST_DIR"), "/..");
+                let cases = [
+                    (
+                        "specs/regress/SymFactor.tla",
+                        "specs/regress/SymFactor.cfg",
+                        true,
+                    ),
+                    (
+                        "specs/regress/SymFactor.tla",
+                        "specs/regress/SymFactor3.cfg",
+                        true,
+                    ),
+                    (
+                        "specs/regress/SymFactorCoupled.tla",
+                        "specs/regress/SymFactorCoupled.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/sym/SimplifiedFastPaxos/Paxos.tla",
+                        "specs/sym/SimplifiedFastPaxos/Paxos.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/sym/Paxos/MCVoting.tla",
+                        "specs/sym/Paxos/MCVoting.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/sym/GermanProtocol/MCGermanData.tla",
+                        "specs/sym/GermanProtocol/MCGermanData.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/kvs/MCKVS.tla",
+                        "specs/kvs/MCKVSSafetyMedium.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/regress/SymNested.tla",
+                        "specs/regress/SymNested.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/regress/SymShapes.tla",
+                        "specs/regress/SymShapes.cfg",
+                        false,
+                    ),
+                    (
+                        "specs/regress/SymMapBag.tla",
+                        "specs/regress/SymMapBag.cfg",
+                        false,
+                    ),
+                ];
+                let out = std::env::temp_dir().join("tla-gpu-gen-sym-factors.rs");
+                let mut coupled_misses = 0;
+                for (spec, cfg, factors) in cases {
+                    let args = Args::parse_from([
+                        "tla-gpu-gen",
+                        &format!("{root}/{spec}"),
+                        &format!("{root}/{cfg}"),
+                        out.to_str().unwrap(),
+                        "--skip-liveness",
+                    ]);
+                    let (model, report) = generate(&args).unwrap_or_else(|e| panic!("{cfg}: {e}"));
+                    assert!(!model.sym_gens.is_empty(), "{cfg}: a SYMMETRY");
+                    let reachable = reachable_states(&model, &report, 120);
+                    assert!(reachable.len() > 10, "{cfg}: {} states", reachable.len());
+                    let d = crate::sym::test_support::differential(
+                        &model.layout,
+                        &model.sym_gens,
+                        &reachable,
+                        2000,
+                    )
+                    .unwrap_or_else(|e| panic!("{cfg}: {e}"));
+                    assert_eq!(d.factored, factors, "{cfg}");
+                    let note = report
+                        .notes
+                        .iter()
+                        .find(|n| n.starts_with("SYMMETRY"))
+                        .expect("a note");
+                    assert_eq!(note.contains("factor by factor"), factors, "{cfg}: {note}");
+                    if cfg.contains("Coupled") || cfg.contains("Paxos.cfg") {
+                        coupled_misses += d.naive_misses;
+                    }
+                }
+                // where the sets meet, the least image taken one factor at a time is not the orbit's,
+                // which is why those groups are walked whole
+                assert!(
+                    coupled_misses > 0,
+                    "factor-by-factor least images of coupled sets"
+                );
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+    }
+
+    /// A primeless fork past MULT_MAX copies of one successor packs as 0, constant or computed
+    /// at run time, rather than wrapping `build`'s u32 to a count it then emits that many
+    /// times; nested forks past i32 saturate rather than raise TLC's integer overflow, and the
+    /// traced successors of Metal and CUDA read the 0 as one copy and an overflow
+    #[test]
+    fn wide_branch_counts_pack_as_zero_on_every_dialect() {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+        let fork = |n: u32, body: &str| {
+            (0..3)
+                .map(|i| {
+                    format!(
+                        "/\\ \\E a{i} \\in 1..{n} : {}",
+                        body.replace('@', &format!("a{i}"))
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join("\n    ")
+        };
+        let spec = |forks: &str| {
+            format!(
+                "EXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext ==\n    {forks}\n    /\\ x' = 1\nInv == x = 0"
+            )
+        };
+        // (case, spec, what `build` packs the count as, whether the count is noted as wide);
+        // `@` in a fork's body is its bound variable
+        let cases = [
+            // 1024^3 = 2^30, one past MULT_MAX
+            (
+                "const-wide",
+                spec(&fork(1024, "TRUE")),
+                "let k: u32 = 0u32;",
+                true,
+            ),
+            // 1023 * 1023 * 1023 fits
+            (
+                "const-fits",
+                spec(&fork(1023, "TRUE")),
+                "let k: u32 = 1070599167u32;",
+                false,
+            ),
+            // each count is known only at run time, up to 1024 each
+            (
+                "runtime",
+                spec(&fork(1024, "@ > x")),
+                "let k: u32 = if km3 > 1073741823u64 { 0u32 } else { km3 as u32 };",
+                true,
+            ),
+            // 2^31 branches: past i32, still no integer overflow
+            (
+                "nested",
+                spec("/\\ \\A i \\in 1..31 : (TRUE \\/ TRUE)"),
+                "let k: u32 = 0u32;",
+                true,
+            ),
+        ];
+        for (case, main, packed, noted) in cases {
+            let (m, r) = compile_model(case, &[("Main", &main)], cfg)
+                .unwrap_or_else(|e| panic!("{case}: {e}\n{main}"));
+            let src = emit::file(&m, &r);
+            assert!(src.contains(packed), "{case}: no `{packed}`\n{src}");
+            // the product `build` once packed, which wraps past u32
+            assert!(
+                !src.contains(") as u32) * (("),
+                "{case}: a wrapping u32 product"
+            );
+            assert_eq!(
+                r.notes.iter().any(|n| n.contains(crate::BRANCH_COUNT_NOTE)),
+                noted,
+                "{case}: {:?}",
+                r.notes
+            );
+            for d in [Dialect::Msl, Dialect::Cuda] {
+                let low = warpspec_lir::lower_model(&src, case, d)
+                    .unwrap_or_else(|e| panic!("{case} {d:?}: {}", e.reason));
+                assert!(low.code.contains("bool wide"), "{case} {d:?}");
+            }
+        }
+    }
     /// Sparse sets lower to MSL for Metal and to CUDA C++ for NVRTC: their helpers are spelled
     /// out per size, and a set member's order key reverses its bits
     #[test]
@@ -7249,6 +8588,44 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
                 assert_eq!(low.code.contains(call), reverses, "{name} {d:?}");
             }
         }
+        // a sparse set whose strings TLC interns out of text order reorders via a reversible
+        // TLC-order key and lowers to both GPU dialects
+        let out = std::env::temp_dir().join("tla-gpu-gen-msl-SparseMemberOrderNoView.rs");
+        let args = Args::parse_from([
+            "tla-gpu-gen",
+            &format!("{dir}/SparseMemberOrder.tla"),
+            &format!("{dir}/SparseMemberOrderNoView.cfg"),
+            out.to_str().unwrap(),
+        ]);
+        let (model, report) = generate(&args).expect("SparseMemberOrderNoView");
+        let src = crate::emit::file(&model, &report);
+        assert!(src.contains("fn sp_build_"), "no sparse helper");
+        for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
+            let low = warpspec_lir::lower_model(&src, "SparseMemberOrderNoView", d)
+                .unwrap_or_else(|e| panic!("SparseMemberOrderNoView {d:?}: {}", e.reason));
+            assert!(
+                low.code.contains("sp_build_"),
+                "SparseMemberOrderNoView {d:?}"
+            );
+        }
+        // a sparse set whose element type holds nested sets cannot be keyed in TLC order and
+        // is refused cleanly when enumerated in successor order
+        let unkeyable_set = "\
+EXTENDS Naturals, FiniteSets
+VARIABLES x, s
+Init == x = <<{\"zz\"}, 0>> /\\ s = {<<{\"zz\"}, 0>>, <<{\"aa\"}, 0>>}
+Next == x' \\in s /\\ UNCHANGED s
+TypeOK == x \\in ((SUBSET {\"zz\", \"aa\"}) \\X (0..3000)) /\\ s \\subseteq ((SUBSET {\"zz\", \"aa\"}) \\X (0..3000)) /\\ Cardinality(s) <= 4
+";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+        let err = match compile_model("sparse-unkeyable-set", &[("Main", unkeyable_set)], cfg) {
+            Ok(_) => panic!("sparse set of nested sets must refuse ordered enumeration"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("sparse set") && err.contains("TLC order"),
+            "{err}"
+        );
     }
 
     /// The layout descriptor Metal prints traces with maps a sparse set's order keys back to
@@ -7747,21 +9124,32 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         }
     }
 
-    /// A sequence of 12 10-bit elements fits two words; one of 13 needs more than 128 bits
+    /// An invariant's Len bound leaves room for one 10-bit element more: a bound of 11 fits
+    /// two words, one of 12 three, and one of 100 sixteen, the most a sequence spans. A
+    /// bound of 101 is its own cap, as room past it would need 1027 bits, and a bound of
+    /// 102 needs 1027 bits itself
     #[test]
-    fn sequences_wider_than_two_words_are_refused() {
+    fn sequences_span_up_to_sixteen_words() {
         let main = |k: u32| {
             format!(
                 "EXTENDS Naturals, Sequences\nVARIABLE s\nTypeOK == s \\in Seq(0..1023) /\\ Len(s) <= {k}\nInit == s = <<>>\nNext == Len(s) < {k} /\\ s' = Append(s, 1023)"
             )
         };
         let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nCHECK_DEADLOCK FALSE\n";
-        let fits = compile_main("wide12", &[("Main", &main(12))], cfg);
-        assert!(fits.is_ok(), "{fits:?}");
-        let err = compile_main("wide13", &[("Main", &main(13))], cfg)
-            .expect_err("a 134-bit sequence is refused");
+        for (k, words) in [(11, 2), (12, 3), (100, 16), (101, 16)] {
+            let (m, _) = compile_model(&format!("wide{k}"), &[("Main", &main(k))], cfg)
+                .unwrap_or_else(|e| panic!("bound {k}: {e:?}"));
+            assert_eq!(m.layout.words, words, "bound {k}");
+        }
+        // an Append a guard keeps within the cap is stored as is, so it keeps its one-word
+        // carrier rather than a u128 temporary, which MSL lacks
+        let (m, r) = compile_model("guarded5", &[("Main", &main(5))], cfg).expect("generates");
+        assert_eq!(m.layout.words, 1);
+        assert!(!crate::emit::file(&m, &r).contains("u128"));
+        let err = compile_main("wide102", &[("Main", &main(102))], cfg)
+            .expect_err("a 1027-bit sequence is refused");
         assert!(
-            format!("{err:?}").contains("a sequence of 134 bits does not fit 128 bits"),
+            format!("{err:?}").contains("a sequence of 1027 bits does not fit 16 words"),
             "{err:?}"
         );
         // a function whose domain is not 1..n is no sequence, though its values would fit one
@@ -7872,6 +9260,34 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
                 .join()
                 .unwrap();
             assert!(err.contains("R: calls nest past 4096"), "{body}: {err}");
+        }
+    }
+
+    /// A tail call guarded by an Assert lowers to a loop, as one guarded by another error does,
+    /// rather than unrolling past every depth the runtime value allows
+    #[test]
+    fn runtime_recursion_with_an_assert_lowers_to_a_loop() {
+        let body = "EXTENDS Naturals, TLC\nNodes == 1..2\nRECURSIVE Root(_, _)\nRoot(p, n) == IF Assert(p[n] # n + 1, \"root check\") /\\ p[n] = n THEN n ELSE Root(p, p[n])\nVARIABLE parent\nInit == parent = [n \\in Nodes |-> n]\nNext == \\E a, b \\in Nodes : parent[a] = a /\\ Root(parent, b) # a /\\ parent' = [parent EXCEPT ![a] = b]\nInv == \\A n \\in Nodes : parent[Root(parent, n)] = Root(parent, n)";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let (next, inv) = std::thread::Builder::new()
+            .stack_size(crate::GEN_STACK)
+            .spawn(move || {
+                let (m, _) = compile_model("recassert", &[("Main", body)], cfg).expect("generates");
+                let next: Vec<String> = m
+                    .slots
+                    .iter()
+                    .flat_map(|s| s.cx.stmts.iter().map(ToString::to_string))
+                    .collect();
+                (
+                    next.join(" "),
+                    crate::stage::Stmt::join_rendered(&m.invariants.stmts),
+                )
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        for (what, code) in [("Next", &next), ("Inv", &inv)] {
+            assert!(code.contains(" loop { "), "{what} unrolls Root: {code}");
         }
     }
 
