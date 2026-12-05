@@ -38,9 +38,25 @@ pub enum JvmProfile {
     Java,
 }
 
+/// Prefixes of Java system properties owned by the JVM itself: `-D` overrides on these keys
+/// are overwritten or mutated by the JVM at startup and must never be trusted as effective
+/// values for `TLCGet("-D...")`
+const JVM_OWNED_PREFIXES: &[&str] = &[
+    "java.", "javax.", "jdk.", "sun.", "com.sun.", "os.", "user.", "file.", "path.", "line.",
+    "native.", "stdin.", "stdout.", "stderr.", "jvmci.", "awt.",
+];
+
+/// Whether `name` is a JVM-owned system property whose effective runtime value the JVM sets or
+/// overrides itself regardless of `-D<name>=VALUE`
+pub fn is_jvm_owned_property(name: &str) -> bool {
+    JVM_OWNED_PREFIXES.iter().any(|p| name.starts_with(p))
+}
+
 /// The Java system properties a `java` command line sets (`-Dname=value`), which
 /// `TLCGet("-Dname")` reads in TLC: by name, the last one given winning, as in Java, paired
-/// with the [`JvmProfile`] selecting whether warpspec's native defaults apply
+/// with the [`JvmProfile`] selecting whether warpspec's native defaults apply. JVM-owned
+/// properties are ignored as CLI overrides so the generator never treats a `-D` value as the
+/// JVM's effective value
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JvmProperties {
     profile: JvmProfile,
@@ -56,8 +72,12 @@ impl JvmProperties {
         }
     }
 
-    /// Sets `name` to `value`, replacing any value given before
+    /// Sets `name` to `value`, replacing any value given before; ignores JVM-owned properties
+    /// whose effective value the JVM sets or overrides itself
     pub fn set(&mut self, name: &str, value: &str) {
+        if is_jvm_owned_property(name) {
+            return;
+        }
         self.given.insert(name.to_string(), value.to_string());
     }
 

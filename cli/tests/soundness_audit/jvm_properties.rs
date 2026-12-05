@@ -379,3 +379,72 @@ fn warpspec_java_reads_system_properties_as_the_jvm_does() {
         }
     }
 }
+
+/// P1-4: passing `-Djava.version=warpspec-sentinel` (or any other JVM-owned property via CLI
+/// or JVM env vars) must never spoof `TLCGet("-Djava.version")` and produce a false invariant
+/// violation; it stops cleanly with exit 1, while unused `-Djava.version=...`, custom user
+/// properties, and mixed-case `-Dtlc2.tool.impl.Tool.cdot=TrUe` continue to match TLC
+#[test]
+fn warpspec_java_refuses_jvm_owned_properties_even_with_cli_override() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    write_spec(
+        dir.path(),
+        "Property",
+        "---- MODULE Property ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-Djava.version\")\nNext == UNCHANGED x\nInv == x # \"warpspec-sentinel\"\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
+    );
+    write_spec(
+        dir.path(),
+        "NoRead",
+        "---- MODULE NoRead ----\nEXTENDS TLC\nVARIABLE x\nInit == x = TLCGet(\"-Dfoo\")\nNext == UNCHANGED x\nInv == x = \"bar\"\n====\n",
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n",
+    );
+    write_spec(
+        dir.path(),
+        "MixedCdot",
+        &BARE.replace("Bare", "MixedCdot"),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    let text = |o: &Output| {
+        format!(
+            "{}{}",
+            String::from_utf8_lossy(&o.stdout),
+            String::from_utf8_lossy(&o.stderr)
+        )
+    };
+    let env_override = "-Djava.version=warpspec-sentinel";
+    for backend in BACKENDS {
+        for (jvm, env) in [
+            (&["-Djava.version=warpspec-sentinel"][..], &[][..]),
+            (&[][..], &[("JAVA_TOOL_OPTIONS", env_override)][..]),
+            (&[][..], &[("JDK_JAVA_OPTIONS", env_override)][..]),
+            (&[][..], &[("_JAVA_OPTIONS", env_override)][..]),
+        ] {
+            let out = java_with(dir.path(), backend, jvm, "Property.tla", env);
+            let what = format!("Property {jvm:?} {env:?} {backend}: {}", text(&out));
+            assert_eq!(out.status.code(), Some(1), "{what}");
+            assert!(text(&out).contains("JVM owns"), "{what}");
+        }
+        // an unread JVM-owned -D does not break a spec, and custom -Dfoo=bar still works
+        let ok = java(
+            dir.path(),
+            backend,
+            &["-Djava.version=warpspec-sentinel", "-Dfoo=bar"],
+            "NoRead.tla",
+        );
+        assert_eq!(ok.status.code(), Some(0), "{backend}: {}", text(&ok));
+        // mixed-case TrUe enables \cdot as Boolean.getBoolean does
+        let cdot = java(
+            dir.path(),
+            backend,
+            &["-Dtlc2.tool.impl.Tool.cdot=TrUe"],
+            "MixedCdot.tla",
+        );
+        assert_eq!(cdot.status.code(), Some(0), "{backend}: {}", text(&cdot));
+        assert!(
+            text(&cdot).contains("5 states generated, 3 distinct states found"),
+            "{backend}: {}",
+            text(&cdot)
+        );
+    }
+}

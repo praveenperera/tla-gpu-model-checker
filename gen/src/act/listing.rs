@@ -214,12 +214,17 @@ pub(crate) enum Held<'a> {
 }
 
 impl Held<'_> {
-    /// Whether TLC holds this set as one that is not `Enumerable` (`Int`, `Nat`, `STRING`)
+    /// Whether TLC holds this set as one that is not `Enumerable` (`Int`, `Nat`, `STRING`, a
+    /// difference whose left operand is not enumerable, or an intersection whose operands are
+    /// both not enumerable)
     fn unenumerable(&self) -> bool {
         match self {
             Held::Built(v, _) | Held::Lazy(v) | Held::Normalized(v) => {
                 crate::stage::unenumerable(v)
             }
+            Held::Cap(a, b) => a.unenumerable() && b.unenumerable(),
+            Held::Diff(a, _) => a.unenumerable(),
+            Held::Shared(set) => Held::from_assigned(&set.tree).unenumerable(),
             _ => false,
         }
     }

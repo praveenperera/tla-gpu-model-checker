@@ -435,6 +435,7 @@ impl Gen<'_> {
                         return Err("interning a function whose values raise errors".into());
                     }
                     let body = inner.stmts.join(" ");
+                    cx.vars_read.extend(inner.vars_read);
                     pushes.push_str(&format!("if {gc} {{ {body} m.push(({kh}, {xh})); }} "));
                 }
                 self.h_call(
@@ -472,6 +473,7 @@ impl Gen<'_> {
                         return Err("interning a function whose values raise errors".into());
                     }
                     let body = inner.stmts.join(" ");
+                    cx.vars_read.extend(inner.vars_read);
                     pushes.push_str(&format!(
                         "if (({code}) >> {}) & 1 != 0 {{ {body} m.push(({kh}, {xh})); }} ",
                         i % 64
@@ -875,6 +877,7 @@ impl Gen<'_> {
         {
             return Err("an action inside a quantifier over a set of interned values".into());
         }
+        cx.vars_read.extend(sub.vars_read);
         // one flag for each kind the body raises, so an overflow keeps its own site; the
         // error's is flag 0, which `loop_int` and `loop_bool` clear
         let mut oks: Vec<(Kind, Vec<String>)> = vec![(Kind::Error, Vec::new())];

@@ -186,3 +186,217 @@ fn a_wide_universal_quantifier_walks_in_constant_stack() {
         assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
     }
 }
+
+/// P1-1: a pruned initial state holding a deferred lazy set must still assign every state
+/// variable before `CONSTRAINT` runs. Leaving `z` unassigned (`IncompleteInit`) stops cleanly
+/// rather than passing, while assigning `z` allows the pruned lazy branch to pass as in TLC
+#[test]
+fn incomplete_init_with_lazy_set_does_not_bypass_unassigned_check() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (inc_tla, inc_cfg) = write_spec(
+        dir.path(),
+        "IncompleteInit",
+        &format!(
+            "---- MODULE IncompleteInit ----\nEXTENDS Integers\nVARIABLES x, y, z\nInit ==\n  \\/ x = 1 /\\ y = {CAP}\n  \\/ x = 0 /\\ y = {{}} /\\ z = 0\nNext == UNCHANGED <<x, y, z>>\nKeep == x = 0\n====\n"
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    let (ok_tla, ok_cfg) = write_spec(
+        dir.path(),
+        "CompletePrunedInit",
+        &format!(
+            "---- MODULE CompletePrunedInit ----\nEXTENDS Integers\nVARIABLES x, y, z\nInit ==\n  \\/ x = 1 /\\ y = {CAP} /\\ z = 0\n  \\/ x = 0 /\\ y = {{}} /\\ z = 0\nNext == UNCHANGED <<x, y, z>>\nKeep == x = 0\n====\n"
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), "IncompleteInit").iter().enumerate() {
+            let (code, v) = check(&inc_tla, &inc_cfg, backend, mode);
+            let what = format!("IncompleteInit mode {i} {backend}: {v}");
+            assert_eq!(code, Some(1), "{what}");
+            assert_eq!(v["error"]["kind"], "generation", "{what}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Init leaves z unassigned")),
+                "{what}"
+            );
+        }
+        for (i, mode) in modes(dir.path(), "CompletePrunedInit").iter().enumerate() {
+            let (code, v) = check(&ok_tla, &ok_cfg, backend, mode);
+            let what = format!("CompletePrunedInit mode {i} {backend}: {v}");
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (1, 3, 1), "{what}");
+        }
+    }
+}
+
+/// P1-2: fingerprinting an outer lazy `\cap` or `\` must follow TLC's enumerator and
+/// membership short-circuits without eagerly materializing unvisited right-hand operands
+#[test]
+fn nested_lazy_cap_and_diff_never_force_unvisited_operands() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cases = [
+        ("NestedCap", format!("({{}} \\X {{0}}) \\cap {CAP}")),
+        ("NestedDiff", format!("({{}} \\X {{0}}) \\ {CAP}")),
+        ("ShortCircuitMem", format!("{{{{1}}}} \\cap {CAP}")),
+        ("BuiltEmptyRight", format!("{CAP} \\cap {{}}")),
+        ("EmptyFactorProduct", format!("{{}} \\X {CAP}")),
+        ("EmptyDomainFuncSet", format!("[{{}} -> {CAP}]")),
+        ("NestedUnenumerable", "(Int \\ {0}) \\cap (0..2)".into()),
+    ];
+    for (name, expr) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(
+                name,
+                &format!("Init == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {expr}"),
+            ),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                let what = format!("{name} mode {i} {backend}: {v}");
+                assert_eq!(code, Some(0), "{what}");
+                assert_eq!(counts(&v), (2, 2, 2), "{what}");
+            }
+        }
+    }
+    // DelayedNested reaches x = 80 past the 64-slot spill table capacity and matches TLC's
+    // 129 generated, 129 distinct states across exact, compact (256 buckets), and 64-slot spill
+    let (dn_tla, dn_cfg) = write_spec(
+        dir.path(),
+        "DelayedNested",
+        &format!(
+            "---- MODULE DelayedNested ----\nEXTENDS Naturals\nVARIABLES x, y\nInit == x = 0 /\\ y = {{}}\nNext == x < 128 /\\ x' = x + 1 /\\ y' = IF x = 80 THEN ({{}} \\X {{0}}) \\cap {CAP} ELSE {{}}\nTypeOK == x \\in 0..128\n====\n"
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT TypeOK\n",
+    );
+    for backend in BACKENDS {
+        let spill_dir = dir.path().join(format!("spill-delayed-{backend}"));
+        let spill_str = spill_dir.to_string_lossy().into_owned();
+        let dn_modes: [Vec<String>; 3] = [
+            vec![],
+            vec!["--compact".into(), "256".into(), "--skip-liveness".into()],
+            vec![
+                "--compact".into(),
+                "16".into(),
+                "--slots".into(),
+                "64".into(),
+                "--spill".into(),
+                spill_str,
+                "--spill-ram".into(),
+                "0".into(),
+                "--skip-liveness".into(),
+            ],
+        ];
+        for (i, mode) in dn_modes.iter().enumerate() {
+            let (code, v) = check(&dn_tla, &dn_cfg, backend, mode);
+            let what = format!("DelayedNested mode {i} {backend}: {v}");
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (129, 129, 129), "{what}");
+        }
+    }
+}
+
+/// P1-3: a runtime `CONSTRAINT` (reading a TLC register) must run on the successor before
+/// deferred lazy-set fingerprint checks fire, and must refuse cleanly when it reads a variable
+/// whose lazy value could not be packed
+#[test]
+fn runtime_constraint_runs_before_lazy_fingerprint_checks() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    // Pruned by runtime CONSTRAINT: TLC exits 0 with 2 generated, 1 distinct, depth 1
+    let (pruned_tla, pruned_cfg) = write_spec(
+        dir.path(),
+        "RuntimeConstraint",
+        &spec(
+            "RuntimeConstraint",
+            &format!(
+                "ASSUME TLCSet(1, 0)\nInit == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {CAP}\nKeep == x = TLCGet(1)"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    // Kept by runtime CONSTRAINT: Keep allows both Init (x = 0) and Next (x' = 1), so TLC
+    // fingerprints the successor and exits 75 (next_evaluation)
+    let (kept_tla, kept_cfg) = write_spec(
+        dir.path(),
+        "RuntimeConstraintKept",
+        &spec(
+            "RuntimeConstraintKept",
+            &format!(
+                "ASSUME TLCSet(1, 1)\nInit == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {CAP}\nKeep == x <= TLCGet(1)"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    // Runtime CONSTRAINT reads y, whose lazy value cannot be packed into t: must refuse cleanly
+    let (reads_tla, reads_cfg) = write_spec(
+        dir.path(),
+        "RuntimeConstraintReadsLazy",
+        &spec(
+            "RuntimeConstraintReadsLazy",
+            &format!(
+                "ASSUME TLCSet(1, 0)\nInit == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {CAP}\nKeep == x = TLCGet(1) /\\ y = {{}}"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\n",
+    );
+    for backend in BACKENDS {
+        for (i, mode) in modes(dir.path(), "RuntimeConstraint").iter().enumerate() {
+            let (code, v) = check(&pruned_tla, &pruned_cfg, backend, mode);
+            let what = format!("RuntimeConstraint mode {i} {backend}: {v}");
+            assert_eq!(code, Some(0), "{what}");
+            assert_eq!(counts(&v), (1, 2, 1), "{what}");
+        }
+        for (i, mode) in modes(dir.path(), "RuntimeConstraintKept")
+            .iter()
+            .enumerate()
+        {
+            let (code, v) = check(&kept_tla, &kept_cfg, backend, mode);
+            let what = format!("RuntimeConstraintKept mode {i} {backend}: {v}");
+            assert_eq!(code, Some(75), "{what}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{what}");
+        }
+        let (code, v) = check(&reads_tla, &reads_cfg, backend, &[]);
+        let what = format!("RuntimeConstraintReadsLazy {backend}: {v}");
+        assert_eq!(code, Some(1), "{what}");
+        assert_eq!(v["error"]["kind"], "generation", "{what}");
+    }
+    // Under a VIEW with runtime CONSTRAINT: pruned passes (exit 0), kept stops with
+    // encoding_overflow (exit 75) on rustc
+    let (vp_tla, vp_cfg) = write_spec(
+        dir.path(),
+        "RuntimeConstraintViewPruned",
+        &spec(
+            "RuntimeConstraintViewPruned",
+            &format!(
+                "ASSUME TLCSet(1, 0)\nInit == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {CAP}\nKeep == x = TLCGet(1)\nVis == x"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
+    );
+    let (code, v) = check(&vp_tla, &vp_cfg, "rustc", &[]);
+    assert_eq!(code, Some(0), "RuntimeConstraintViewPruned: {v}");
+    assert_eq!(counts(&v), (1, 2, 1), "RuntimeConstraintViewPruned: {v}");
+
+    let (vk_tla, vk_cfg) = write_spec(
+        dir.path(),
+        "RuntimeConstraintViewKept",
+        &spec(
+            "RuntimeConstraintViewKept",
+            &format!(
+                "ASSUME TLCSet(1, 1)\nInit == x = 0 /\\ y = {{}}\nNext == x = 0 /\\ x' = 1 /\\ y' = {CAP}\nKeep == x <= TLCGet(1)\nVis == x"
+            ),
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nCONSTRAINT Keep\nVIEW Vis\n",
+    );
+    let (code, v) = check(&vk_tla, &vk_cfg, "rustc", &[]);
+    assert_eq!(code, Some(75), "RuntimeConstraintViewKept: {v}");
+    assert_eq!(
+        v["error"]["kind"], "encoding_overflow",
+        "RuntimeConstraintViewKept: {v}"
+    );
+}

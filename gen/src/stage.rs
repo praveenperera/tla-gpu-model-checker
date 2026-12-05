@@ -312,10 +312,25 @@ pub enum AssignedSet {
 }
 
 /// Whether TLC's value for `v` is a set that is not `Enumerable`: `Int`, `Nat` and `STRING`,
-/// which TLC holds as user values that only test membership, so an intersection with one
-/// lists its other operand (`SetCapValue$Enumerator`)
+/// Whether TLC holds `v` as a set that is not `Enumerable` (`Int`, `Nat`, `STRING`, a
+/// difference whose left operand is not enumerable, or an intersection whose operands are
+/// both not enumerable), so `SetCapValue$Enumerator` lists the other operand
 pub fn unenumerable(v: &V) -> bool {
-    matches!(v, V::C(CV::Sym(s)) if matches!(**s, Sym::Nat | Sym::Int | Sym::Str))
+    match v {
+        V::C(CV::Sym(s)) => match &**s {
+            Sym::Nat | Sym::Int | Sym::Str => true,
+            Sym::Diff(a, _) => {
+                matches!(a, CV::Sym(s) if matches!(**s, Sym::Nat | Sym::Int | Sym::Str))
+            }
+            _ => false,
+        },
+        V::X(sx) => match &**sx {
+            SetX::Cap(a, b) => unenumerable(a) && unenumerable(b),
+            SetX::Diff(a, _) => unenumerable(a),
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
@@ -324,6 +339,8 @@ pub struct Cx {
     pub stmts: Vec<String>,
     /// the state array the unprimed variables are read from
     pub src: Option<&'static str>,
+    /// state variables read from `src` in this context
+    pub vars_read: BTreeSet<String>,
     /// primed variables assigned so far (in Init: the variables themselves)
     pub assigns: BTreeMap<String, V>,
     /// How TLC holds each set assigned in this walk before the state is fingerprinted
@@ -5492,6 +5509,27 @@ impl<'a> Gen<'a> {
                 }
             }
         }
+        // TLC reduces `S \cap T` over a built `SetEnumValue` by iterating that built set and
+        // testing membership in the other operand, and `S \ T` over a built `S` the same way,
+        // so an unvisited lazy operand on the other side is never enumerated
+        if op == "\\cap" {
+            let pair = match (&a, &b) {
+                (V::C(CV::Set(_)), V::X(_)) => Some((&a, &b)),
+                (V::X(_), V::C(CV::Set(_))) => Some((&b, &a)),
+                _ => None,
+            };
+            if let Some((built, lazy)) = pair {
+                return self.materialize(
+                    cx,
+                    &V::X(Box::new(SetX::Cap(
+                        Box::new(built.clone()),
+                        Box::new(lazy.clone()),
+                    ))),
+                );
+            }
+        } else if op == "\\" && matches!((&a, &b), (V::C(CV::Set(_)), V::X(_))) {
+            return self.materialize(cx, &V::X(Box::new(SetX::Diff(Box::new(a), Box::new(b)))));
+        }
         let (a, b) = match (&a, &b) {
             (V::X(_), _) | (_, V::X(_)) => (self.materialize(cx, &a)?, self.materialize(cx, &b)?),
             _ => (a, b),
@@ -8230,6 +8268,7 @@ impl<'a> Gen<'a> {
         let src = cx
             .src
             .ok_or_else(|| format!("{v} read where there is no state"))?;
+        cx.vars_read.insert(v.to_string());
         let key = format!("{src}.{v}");
         if let Some(x) = cx.cache.get(&key) {
             return Ok(x.clone());
@@ -10468,7 +10507,12 @@ impl<'a> Gen<'a> {
             SetX::Product(ss) => {
                 let mut parts = Vec::new();
                 for s in ss {
-                    parts.push(self.domain_of(cx, s)?);
+                    let p = self.domain_of(cx, s)?;
+                    // TLC builds factor enumerators left to right and stops on an empty factor
+                    if p.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    parts.push(p);
                 }
                 Ok(product(self, cx, parts)?
                     .into_iter()
@@ -10494,6 +10538,19 @@ impl<'a> Gen<'a> {
                         out
                     }
                 };
+                // when every possible domain is empty, TLC yields `[{} -> c] = {<<>>}` without
+                // enumerating the codomain
+                if !doms.is_empty()
+                    && doms
+                        .iter()
+                        .all(|(dk, _)| dk.elems().is_ok_and(|ks| ks.is_empty()))
+                {
+                    let mut g = V::C(CV::Bool(false));
+                    for (_, hit) in doms {
+                        g = self.or(cx, g, hit)?;
+                    }
+                    return Ok(vec![(CV::fun(Vec::new()), g)]);
+                }
                 let dc = self.domain_of(cx, c)?;
                 let mut out = Vec::new();
                 for (dk, hit) in doms {
@@ -10516,7 +10573,11 @@ impl<'a> Gen<'a> {
             SetX::RecSet(fs) => {
                 let mut parts = Vec::new();
                 for (_, s) in fs {
-                    parts.push(self.domain_of(cx, s)?);
+                    let p = self.domain_of(cx, s)?;
+                    if p.is_empty() {
+                        return Ok(Vec::new());
+                    }
+                    parts.push(p);
                 }
                 Ok(product(self, cx, parts)?
                     .into_iter()
@@ -10606,42 +10667,78 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Materializes every deferred `SetX::Cap` and `SetX::Diff` inside `v`, raising TLC's
-    /// evaluation errors when a surviving state actually stores the set
+    /// Whether `v` is constant except for any deferred lazy `SetX::Cap` or `SetX::Diff`
+    pub fn is_const_or_lazy(v: &V) -> bool {
+        match v {
+            V::C(_) => true,
+            V::X(sx) => match &**sx {
+                SetX::Cap(a, b) | SetX::Diff(a, b) => {
+                    Self::is_const_or_lazy(a) && Self::is_const_or_lazy(b)
+                }
+                SetX::Product(xs) => xs.iter().all(Self::is_const_or_lazy),
+                SetX::FuncSet(d, c) => Self::is_const_or_lazy(d) && Self::is_const_or_lazy(c),
+                SetX::Subset(s) => Self::is_const_or_lazy(s),
+                SetX::RecSet(fs) => fs.iter().all(|(_, x)| Self::is_const_or_lazy(x)),
+                SetX::Guarded(ms) => ms
+                    .iter()
+                    .all(|(m, g)| Self::is_const_or_lazy(m) && Self::is_const_or_lazy(g)),
+            },
+            V::Rec(fs) => fs.iter().all(|(_, x)| Self::is_const_or_lazy(x)),
+            V::Fun(kv) => kv.iter().all(|(_, x)| Self::is_const_or_lazy(x)),
+            V::Tup(xs) | V::Elems(xs) => xs.iter().all(Self::is_const_or_lazy),
+            _ => false,
+        }
+    }
+
+    /// Whether `v` is a constant set with no elements
+    fn is_empty_const_set(v: &V) -> bool {
+        matches!(v, V::C(c) if c.elems().is_ok_and(|xs| xs.is_empty()))
+    }
+
+    /// Materializes every deferred `SetX::Cap` and `SetX::Diff` inside `v`, following TLC's
+    /// lazy enumerator and membership short-circuits so unvisited operands are never forced
     fn materialize_lazy_cap_diff(&self, cx: &mut Cx, v: V) -> R<V> {
         if !Self::has_lazy_cap_diff(&v) {
             return Ok(v);
         }
         match v {
             V::X(sx) => match *sx {
-                SetX::Cap(a, b) => {
-                    let a = self.materialize_lazy_cap_diff(cx, *a)?;
-                    let b = self.materialize_lazy_cap_diff(cx, *b)?;
-                    self.materialize(cx, &V::X(Box::new(SetX::Cap(Box::new(a), Box::new(b)))))
-                }
-                SetX::Diff(a, b) => {
-                    let a = self.materialize_lazy_cap_diff(cx, *a)?;
-                    let b = self.materialize_lazy_cap_diff(cx, *b)?;
-                    self.materialize(cx, &V::X(Box::new(SetX::Diff(Box::new(a), Box::new(b)))))
-                }
+                // enumerate the outer intersection or difference lazily via `domain_x` and
+                // `mem` without forcing nested right-hand operands when the enumerated side
+                // yields no element or membership short-circuits
+                SetX::Cap(..) | SetX::Diff(..) => self.materialize(cx, &V::X(sx)),
                 SetX::Product(xs) => {
                     let mut out = Vec::with_capacity(xs.len());
                     for x in xs {
-                        out.push(self.materialize_lazy_cap_diff(cx, x)?);
+                        let m = self.materialize_lazy_cap_diff(cx, x)?;
+                        if Self::is_empty_const_set(&m) {
+                            return Ok(V::C(CV::Set(Vec::new())));
+                        }
+                        out.push(m);
                     }
                     Ok(V::X(Box::new(SetX::Product(out))))
                 }
-                SetX::FuncSet(d, c) => Ok(V::X(Box::new(SetX::FuncSet(
-                    self.materialize_lazy_cap_diff(cx, d)?,
-                    self.materialize_lazy_cap_diff(cx, c)?,
-                )))),
+                SetX::FuncSet(d, c) => {
+                    let d = self.materialize_lazy_cap_diff(cx, d)?;
+                    if Self::is_empty_const_set(&d) {
+                        return Ok(V::C(CV::set(vec![CV::fun(Vec::new())])));
+                    }
+                    Ok(V::X(Box::new(SetX::FuncSet(
+                        d,
+                        self.materialize_lazy_cap_diff(cx, c)?,
+                    ))))
+                }
                 SetX::Subset(s) => Ok(V::X(Box::new(SetX::Subset(
                     self.materialize_lazy_cap_diff(cx, s)?,
                 )))),
                 SetX::RecSet(fs) => {
                     let mut out = Vec::with_capacity(fs.len());
                     for (k, x) in fs {
-                        out.push((k, self.materialize_lazy_cap_diff(cx, x)?));
+                        let m = self.materialize_lazy_cap_diff(cx, x)?;
+                        if Self::is_empty_const_set(&m) {
+                            return Ok(V::C(CV::Set(Vec::new())));
+                        }
+                        out.push((k, m));
                     }
                     Ok(V::X(Box::new(SetX::RecSet(out))))
                 }

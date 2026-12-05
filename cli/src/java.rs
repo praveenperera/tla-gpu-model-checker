@@ -617,4 +617,39 @@ mod tests {
         }
         assert_eq!(parse(&args(&["-version"])), Err(ArgError::Version));
     }
+
+    /// JVM-owned properties passed via `-D` on the command line or in JVM environment
+    /// variables are not stored as effective CLI overrides
+    #[test]
+    fn ignores_jvm_owned_property_overrides() {
+        let env = |var: &str| match var {
+            "JAVA_TOOL_OPTIONS" => Some("-Djava.vendor=env -Dcustom.env=1".into()),
+            "_JAVA_OPTIONS" => Some("-Dsun.java.command=env".into()),
+            _ => None,
+        };
+        let inv = super::parse(
+            &args(&[
+                "-Djava.version=warpspec-sentinel",
+                "-Dos.name=sentinel",
+                "-Dfoo=bar",
+                "-Dtlc2.tool.impl.Tool.cdot=TrUe",
+                "tlc2.TLC",
+                "S",
+            ]),
+            &env,
+        )
+        .expect("parses");
+        assert_eq!(
+            inv.properties.iter().collect::<Vec<_>>(),
+            vec![
+                ("custom.env", "1"),
+                ("foo", "bar"),
+                ("tlc2.tool.impl.Tool.cdot", "TrUe"),
+            ]
+        );
+        assert_eq!(inv.properties.get("java.version"), None);
+        assert_eq!(inv.properties.get("java.vendor"), None);
+        assert_eq!(inv.properties.get("sun.java.command"), None);
+        assert_eq!(inv.properties.get("os.name"), None);
+    }
 }

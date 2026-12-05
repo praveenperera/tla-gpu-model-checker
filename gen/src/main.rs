@@ -1776,10 +1776,11 @@ pub struct Slot {
     /// Where the ACTION_CONSTRAINT's checks start in `cx.checks`: TLC evaluates it only on a
     /// successor the CONSTRAINT keeps, so its errors come after the CONSTRAINT's pruning
     pub ac_from: usize,
-    /// Where the checks of fingerprinting the successor start in `cx.checks`, at or after
-    /// `ac_from`: TLC evaluates a lazy `\cap` or `\` a successor holds only when it
+    /// Where the checks of fingerprinting the successor start and end in `cx.checks`, at or
+    /// after `ac_from`: TLC evaluates a lazy `\cap` or `\` a successor holds only when it
     /// fingerprints a successor both constraints keep, so their errors come after all pruning
     pub fp_from: usize,
+    pub fp_to: usize,
 }
 
 /// What one bound did to the type it bounds
@@ -3324,6 +3325,15 @@ fn compile_staged(
             }
             continue;
         }
+        // TLC checks that Init assigns every variable before applying CONSTRAINT; a deferred
+        // lazy \cap or \ satisfies that check only for its own variable
+        for (n, _) in &lay.vars {
+            match b.assigns.get(n) {
+                Some(V::C(_)) => {}
+                Some(v) if stage::Gen::has_lazy_cap_diff(v) && stage::Gen::is_const_or_lazy(v) => {}
+                _ => bail!("Init leaves {n} unassigned or not constant"),
+            }
+        }
         let mut ok = true;
         for c in &cfg.constraints {
             // TLC stops at the first CONSTRAINT that is false, so the ones after it never fail
@@ -3376,9 +3386,11 @@ fn compile_staged(
                 Some(_) => lazy_raises = true,
             }
         }
-        for (n, _) in &lay.vars {
-            if !lazy_raises && !matches!(b.assigns.get(n), Some(V::C(_))) {
-                bail!("Init leaves {n} unassigned or not constant")
+        if !lazy_raises {
+            for (n, _) in &lay.vars {
+                if !matches!(b.assigns.get(n), Some(V::C(_))) {
+                    bail!("Init leaves {n} unassigned or not constant")
+                }
             }
         }
         // an initial state the CONSTRAINT prunes need not fit bounds the CONSTRAINT set, but
@@ -3559,6 +3571,11 @@ fn compile_staged(
     let mut incomplete = Vec::new();
     let mut failing = Vec::new();
     let mut probes = BTreeSet::new();
+    // variables assigned a deferred lazy \cap or \ under a runtime CONSTRAINT that either
+    // could not be packed or added runtime fingerprint checks: the runtime CONSTRAINT and
+    // pruned invariant effects read packed state `t` and must not read these variables
+    let mut rt_lazy_unpacked: BTreeSet<String> = BTreeSet::new();
+    let mut rt_lazy_checked: BTreeSet<String> = BTreeSet::new();
     for mut b in brs {
         // TLC raises an error before evaluating the guards after it, so an error that precedes
         // some of the branch's guards gets a slot of its own under only the guards before it
@@ -3614,6 +3631,7 @@ fn compile_staged(
                 constraint: None,
                 ac_from,
                 fp_from: ac_from,
+                fp_to: ac_from,
             });
         }
         if b.dead {
@@ -3633,6 +3651,7 @@ fn compile_staged(
                     constraint: None,
                     ac_from,
                     fp_from: ac_from,
+                    fp_to: ac_from,
                 });
             }
             continue;
@@ -3641,31 +3660,32 @@ fn compile_staged(
         let label = b.label.join(" ");
         let lay = g.layout.as_ref().unwrap();
         // only a successor that is built can be pruned and checked
-        let mut builds = false;
+        let mut pruned = None;
         let mut constraint = None;
         let mut ac_from = None;
         let mut fp_from = None;
+        let mut fp_to = None;
         let mut missing = Vec::new();
-        // packs the successor's values into `writes`, naming each variable it leaves unassigned
-        let write_all = |b: &mut Cx,
-                         writes: &mut Vec<(usize, u32, u32, String)>,
-                         missing: &mut Vec<String>|
+        // packs the successor's matching values into `writes`, naming each variable left
+        // unassigned
+        let write_vars = |b: &mut Cx,
+                          writes: &mut Vec<(usize, u32, u32, String)>,
+                          missing: &mut Vec<String>,
+                          pack: &dyn Fn(&V) -> bool|
          -> Result<()> {
             for (n, l) in &lay.vars {
-                // a packed variable given a value read from the arena takes values its inferred
-                // type never saw, so it is held in the arena too
-                if let Some(v) = b.assigns.get(n)
-                    && !l.holds_dyn()
-                    && stage::Gen::holds_h(v)
-                {
-                    stage::DYN_WANT.with(|w| {
-                        w.borrow_mut().entry(n.clone()).or_insert_with(|| {
-                            "Next stores values read from the interned arena into it".into()
-                        });
-                    });
-                }
                 match b.assigns.get(n).cloned() {
+                    Some(v) if !pack(&v) => {}
                     Some(v) => {
+                        // a packed variable given a value read from the arena takes values its
+                        // inferred type never saw, so it is held in the arena too
+                        if !l.holds_dyn() && stage::Gen::holds_h(&v) {
+                            stage::DYN_WANT.with(|w| {
+                                w.borrow_mut().entry(n.clone()).or_insert_with(|| {
+                                    "Next stores values read from the interned arena into it".into()
+                                });
+                            });
+                        }
                         if let Some(t) = inferred.get(n) {
                             g.want_shape(n, t, &v);
                         }
@@ -3689,7 +3709,7 @@ fn compile_staged(
                     .map(|(n, _)| n.clone()),
             );
         } else if !b.ghost && b.failed.is_none() {
-            write_all(&mut b, &mut writes, &mut missing)?;
+            write_vars(&mut b, &mut writes, &mut missing, &|_| true)?;
         }
         if b.ghost {
             // A's successor in `A \\cdot B`: generated, then dropped like a constrained state,
@@ -3716,7 +3736,6 @@ fn compile_staged(
                 b.src = Some("s");
                 b.memo.clear();
             }
-            builds = true;
             if !rt_checks {
                 constraint = stage_constraint(&g, &mut b, &residual)
                     .map_err(|m| eyre!("{label}: CONSTRAINT: {m}"))?;
@@ -3753,18 +3772,50 @@ fn compile_staged(
                 }
             }
             b.conds.truncate(conds);
+            // stage checks on pruned successors before fingerprinting materializes any lazy
+            // \cap or \, so a pruned state keeps its lazy sets unevaluated as TLC does
+            let prunable = rt_checks
+                || constraint.as_ref().is_some_and(|c| c.holds != "true")
+                || b.checks.iter().any(|(_, k)| k.prunes());
+            let checks = inv_rt.iter().any(|&rt| !rt) || !live.actions.is_empty();
+            if prunable && checks {
+                pruned = Some(
+                    stage_pruned(&g, &b, &inv_list, &inv_rt, &live)
+                        .map_err(|m| eyre!("{label}: {m}"))?,
+                );
+            }
             // TLC fingerprints a successor both constraints keep, which evaluates any lazy
             // \cap or \ it holds, so the errors of that come after all the pruning
             if lazy {
-                fp_from = Some(b.checks.len());
+                let lazy_vars: Vec<String> = lay
+                    .vars
+                    .iter()
+                    .filter(|(n, _)| b.assigns.get(n).is_some_and(stage::Gen::has_lazy_cap_diff))
+                    .map(|(n, _)| n.clone())
+                    .collect();
+                let mat_from = b.checks.len();
                 match g
                     .materialize_assigned(&mut b)
                     .map_err(|m| eyre!("{label}: {m}"))?
                 {
-                    None => write_all(&mut b, &mut writes, &mut missing)?,
+                    None => {
+                        fp_from = Some(mat_from);
+                        fp_to = Some(b.checks.len());
+                        if rt_checks && b.checks.len() > mat_from {
+                            rt_lazy_checked.extend(lazy_vars);
+                        }
+                        write_vars(&mut b, &mut writes, &mut missing, &|_| true)?;
+                    }
                     // under a VIEW TLC fingerprints the view, so the set raises its error only
                     // where something reads it; a state holding it is one warpspec cannot pack
                     Some(why) if view_def.is_some() => {
+                        if rt_checks {
+                            rt_lazy_unpacked.extend(lazy_vars);
+                            write_vars(&mut b, &mut writes, &mut missing, &|v| {
+                                !stage::Gen::has_lazy_cap_diff(v)
+                            })?;
+                        }
+                        fp_from = Some(b.checks.len());
                         let k = stage::overflow(
                             stage::Why::Value,
                             "Next",
@@ -3773,10 +3824,19 @@ fn compile_staged(
                             ),
                         );
                         b.checks.push(("false".into(), k));
+                        fp_to = Some(b.checks.len());
                     }
                     Some(why) => {
+                        if rt_checks {
+                            rt_lazy_unpacked.extend(lazy_vars);
+                            write_vars(&mut b, &mut writes, &mut missing, &|v| {
+                                !stage::Gen::has_lazy_cap_diff(v)
+                            })?;
+                        }
+                        fp_from = Some(b.checks.len());
                         failing.push(format!("{label} ({why})"));
                         b.checks.push(("false".into(), stage::Kind::Error));
+                        fp_to = Some(b.checks.len());
                     }
                 }
             }
@@ -3790,21 +3850,6 @@ fn compile_staged(
                 );
             }
         }
-        // the CONSTRAINT staged on the packed successor may prune whatever the slot builds
-        let prunable = rt_checks
-            || constraint.as_ref().is_some_and(|c| c.holds != "true")
-            || b.checks.iter().any(|(_, k)| k.prunes());
-        // an invariant that runs TLC's operators is left out of the checks, so with only
-        // those there is nothing to check
-        let checks = inv_rt.iter().any(|&rt| !rt) || !live.actions.is_empty();
-        let pruned = if builds && prunable && checks {
-            Some(
-                stage_pruned(&g, &b, &inv_list, &inv_rt, &live)
-                    .map_err(|m| eyre!("{label}: {m}"))?,
-            )
-        } else {
-            None
-        };
         // a family slot's guards over the subset it is at hold for some subsets only, so
         // they leave the enabled mask for the builder
         if !b.family.is_empty() {
@@ -3816,11 +3861,13 @@ fn compile_staged(
         }
         let ac_from = ac_from.unwrap_or(b.checks.len());
         let fp_from = fp_from.unwrap_or(b.checks.len());
+        let fp_to = fp_to.unwrap_or(fp_from);
         slots.push(Slot {
             label,
             cx: b,
             writes,
             fp_from,
+            fp_to,
             pruned,
             constraint,
             ac_from,
@@ -3860,6 +3907,7 @@ fn compile_staged(
             residual.len()
         ));
     }
+    let mut rt_constraint_vars: BTreeSet<String> = BTreeSet::new();
     let rt_constraint = if rt_checks {
         // conjuncts that run no effects and read no register stay staged apart, as they
         // always were; a register read may fail where an earlier conjunct prunes the state
@@ -3870,6 +3918,7 @@ fn compile_staged(
             }
             r => r,
         };
+        rt_constraint_vars = cx.vars_read;
         // a check raised while evaluating the constraint stops the run, as TLC's error
         // would, rather than pruning the successor
         let ovf: Vec<(String, stage::Kind)> = cx
@@ -3892,6 +3941,16 @@ fn compile_staged(
     } else {
         None
     };
+    if let Some(v) = rt_lazy_unpacked
+        .union(&rt_lazy_checked)
+        .find(|v| rt_constraint_vars.contains(*v))
+    {
+        bail!(
+            "a CONSTRAINT that runs TLC's TLCGet, TLCSet, Print or PrintT reads {v}, which a \
+             successor assigns a lazy \\cap or \\ that cannot be evaluated before the \
+             CONSTRAINT runs"
+        );
+    }
 
     let mut cx = Cx::on("s");
     cx.when = rt::When::Successor;
@@ -3999,6 +4058,17 @@ fn compile_staged(
             "invariant {} runs TLC's TLCSet, Print or PrintT, which TLC also runs on a successor \
              {by} prunes, where warpspec does not yet",
             i.name
+        );
+    }
+    if invariant_effects.iter().any(|e| !e.is_empty())
+        && let Some(v) = rt_lazy_unpacked
+            .union(&rt_lazy_checked)
+            .find(|v| cx.vars_read.contains(*v))
+    {
+        bail!(
+            "an INVARIANT that runs TLC's TLCSet, Print or PrintT beside a runtime CONSTRAINT \
+             reads {v}, which a successor assigns a lazy \\cap or \\ that cannot be evaluated \
+             before the CONSTRAINT runs"
         );
     }
     // a check raised while evaluating an invariant stops the run rather than passing silently:
