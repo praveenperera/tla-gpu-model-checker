@@ -85,6 +85,34 @@ pub struct SimRun {
     /// Simulation time, without setup or compilation
     pub seconds: f64,
     pub states_per_s: f64,
+    /// TLC's fold of the completed behaviors' levels, when the run knows each behavior's;
+    /// only `TLCGet("stats")` reads it, so the JSON report leaves it out
+    #[serde(skip)]
+    pub levels: Option<LevelFold>,
+}
+
+/// TLC's running mean and sum of squared deviations of a simulation's levels, a behavior's
+/// level its last state's, capped at the depth (`Simulator.welfordM2AndMean`), folded in TLC's
+/// integer arithmetic over the completed behaviors in order, as the runner gives them
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LevelFold {
+    /// The mean, as TLC reads it back: its low 32 bits, unsigned
+    pub mean: u32,
+    /// The sum, as TLC reads it back: its low 32 bits, unsigned
+    pub m2: u32,
+}
+
+impl LevelFold {
+    /// `TLCGet("stats").levelmean`
+    pub fn level_mean(self) -> i64 {
+        i64::from(self.mean)
+    }
+
+    /// `TLCGet("stats").levelvariance` once TLC started `traces` behaviors, the failing one
+    /// included: the sum over one more than them, rounded as Java's `Math.round`
+    pub fn level_variance(self, traces: u64) -> i64 {
+        (f64::from(self.m2) / (traces as f64 + 1.0) + 0.5).floor() as i64
+    }
 }
 
 /// Lasso dimensions for a temporal/liveness counterexample
@@ -299,6 +327,17 @@ pub enum Raised {
     Assert,
     /// Any other error TLC raises, such as a function applied outside its domain
     Error,
+}
+
+impl Raised {
+    /// The runner's name for it
+    fn parse(name: &str) -> Option<Self> {
+        match name {
+            "assert" => Some(Self::Assert),
+            "error" => Some(Self::Error),
+            _ => None,
+        }
+    }
 }
 
 /// Where an encoding overflow happened
@@ -894,6 +933,9 @@ pub struct RunnerOutcome {
     pub stopped_bfs: Option<StoppedBfs>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
+    /// The error TLC raises rebuilding the trace's last step, after the states before it,
+    /// which the labeled search found in that step's own action
+    pub trace_rebuild: Option<Raised>,
 }
 
 /// A breadth-first search's counts as the level a failure stopped it in started, which TLC
@@ -968,6 +1010,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             stopped_dfid: None,
             stopped_bfs: None,
             prints,
+            trace_rebuild: None,
         };
     }
 
@@ -1071,6 +1114,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
             stopped_dfid: None,
             stopped_bfs,
             prints,
+            trace_rebuild: None,
         };
     }
 
@@ -1124,6 +1168,10 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         .as_ref()
         .and_then(|v| v.get("stopped_bfs"))
         .and_then(StoppedBfs::of);
+    let trace_rebuild = raw
+        .as_ref()
+        .and_then(|v| v["trace_rebuild"].as_str())
+        .and_then(Raised::parse);
     RunnerOutcome {
         verdict,
         raw,
@@ -1135,6 +1183,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         stopped_dfid,
         stopped_bfs,
         prints,
+        trace_rebuild,
     }
 }
 
@@ -1222,6 +1271,7 @@ fn continued(
         stopped_dfid: None,
         stopped_bfs: None,
         prints,
+        trace_rebuild: None,
     };
     let Some(stats) = stats else {
         return bad(
@@ -1273,6 +1323,7 @@ fn continued(
         stopped_dfid: None,
         stopped_bfs: None,
         prints,
+        trace_rebuild: None,
     }
 }
 
@@ -1378,6 +1429,13 @@ fn simulation_of(v: &Value) -> Option<SimRun> {
         failing_trace: u("failing_trace"),
         seconds: v.get("seconds").and_then(Value::as_f64)?,
         states_per_s: f("states_per_s").unwrap_or(0.0),
+        levels: s.get("levels").and_then(|l| {
+            let w = |k: &str| l.get(k)?.as_u64().and_then(|n| u32::try_from(n).ok());
+            Some(LevelFold {
+                mean: w("mean")?,
+                m2: w("m2")?,
+            })
+        }),
     })
 }
 

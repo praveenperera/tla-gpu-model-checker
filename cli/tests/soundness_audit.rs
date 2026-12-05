@@ -31,3 +31,9 @@ mod same_level;
 
 #[path = "soundness_audit/first_stop.rs"]
 mod first_stop;
+
+#[path = "soundness_audit/sim_stats.rs"]
+mod sim_stats;
+
+#[path = "soundness_audit/view.rs"]
+mod view;

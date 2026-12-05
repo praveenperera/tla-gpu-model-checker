@@ -97,6 +97,11 @@ struct Args {
     /// and POSTCONDITIONs; may be given more than once
     #[arg(long = "postcondition", value_name = "MOD!OP", value_parser = PostconditionOp::parse)]
     postconditions: Vec<PostconditionOp>,
+    /// The module of a TLC `-postCondition` the run never evaluates, as TLC's depth-first
+    /// search never does: MOD is parsed beside the root module, as TLC parses it, but its
+    /// operator is not looked up; may be given more than once
+    #[arg(long = "parse-module", value_name = "MOD")]
+    parsed_modules: Vec<String>,
     /// Check safety only: PROPERTY entries other than `[]P` are left unchecked instead of
     /// lowered for the liveness pass; the model's header and the generator's output name them
     #[arg(long)]
@@ -686,7 +691,9 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
     let library = args
         .postconditions
         .iter()
-        .fold(library, |l, p| l.beside(p.module.clone()));
+        .map(|p| &p.module)
+        .chain(&args.parsed_modules)
+        .fold(library, |l, m| l.beside(m.clone()));
     let checked = check_file(&args.spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();

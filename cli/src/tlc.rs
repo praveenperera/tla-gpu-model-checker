@@ -595,6 +595,12 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             "TLC writes no counterexample file under -continue or -dfid",
         ));
     }
+    if inv.dfid.is_some() && !inv.postconditions.is_empty() {
+        inv.ignored.push((
+            "-postCondition".into(),
+            "TLC's depth-first search parses its module but checks no postcondition",
+        ));
+    }
     let state_dump = inv.dump.as_ref().map(|d| d.path.as_path());
     if let Some(why) = inv.trace_output.collision(state_dump) {
         return Err(ArgError::BadValue {
@@ -819,7 +825,20 @@ impl Invocation {
                 ints: Ints::Tlc,
                 libs: self.libs.clone(),
                 lib_first: self.lib_first.clone(),
-                postconditions: self.postconditions.clone(),
+                // TLC's depth-first search parses each -postCondition's module but never
+                // evaluates its operator, nor looks it up
+                postconditions: match self.dfid {
+                    Some(_) => Vec::new(),
+                    None => self.postconditions.clone(),
+                },
+                parsed_modules: match self.dfid {
+                    Some(_) => self
+                        .postconditions
+                        .iter()
+                        .map(|p| p.module.clone())
+                        .collect(),
+                    None => Vec::new(),
+                },
                 fp: self.fp,
                 // TLC's workers, one unless -workers says otherwise, whatever threads warpspec
                 // runs
@@ -1627,6 +1646,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 text: draft.trace_text.as_deref(),
                 bare_end: draft.trace_bare_end,
                 view_error: draft.view_error.as_ref(),
+                rebuild: draft.rebuild.as_ref(),
             },
             dfid,
             report.overflow_cause(),
@@ -1894,6 +1914,7 @@ fn found_failure(
             text: f.trace_text.as_deref(),
             bare_end: false,
             view_error: None,
+            rebuild: None,
         },
         dfid,
         cause,
@@ -1916,6 +1937,8 @@ struct Trace<'a> {
     bare_end: bool,
     /// Where `-view` stops printing it, with TLC's error
     view_error: Option<&'a ViewError>,
+    /// The error TLC raises rebuilding its last step, which it prints instead of that state
+    rebuild: Option<&'a crate::report::Rebuild>,
 }
 
 /// TLC's messages for one failure: what failed, with the layout overflow `cause` behind it,
@@ -1932,6 +1955,7 @@ fn failure(
         text: trace_text,
         bare_end,
         view_error,
+        rebuild,
     } = trace;
     let mut steps = trace_text.map(|t| steps(t, bare_end)).unwrap_or_default();
     // the newline that ends a violating initial state's text, unless it prints bare
@@ -2117,6 +2141,10 @@ fn failure(
     if let Some(e) = view_error {
         steps.truncate(e.state.get());
     }
+    // TLC fails rebuilding the last step, so it prints the states before it
+    if rebuild.is_some() {
+        steps.truncate(steps.len().saturating_sub(1));
+    }
     for step in steps {
         out.push(match step {
             // TLC's depth-first search prints a deadlocked behavior's states without actions
@@ -2144,13 +2172,15 @@ fn failure(
             },
         });
     }
-    if let Some(e) = view_error {
+    let thrown = view_error
+        .map(|e| &e.message)
+        .or(rebuild.map(|r| &r.message));
+    if let Some(message) = thrown {
         out.push(Msg::new(
             CODE_GENERAL,
             Class::Error,
             format!(
-                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: {}",
-                e.message
+                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: {message}"
             ),
         ));
     }

@@ -212,7 +212,7 @@ pub struct Finished {
     /// undefined, as TLC's simulator leaves `distinct` undefined
     pub counters: BTreeMap<String, CV>,
     /// `TLCGet("stats")`, when the run counted it
-    pub stats: Option<CV>,
+    pub stats: Option<StatsRecord>,
     /// Why the run's counts are not known, which a read of one reports
     pub missing: Option<String>,
     /// `CounterExample`: `[state |-> {<<i, s>>}, action |-> {<<<<i, s>>, a, <<j, t>>>>}]`
@@ -224,6 +224,45 @@ pub struct Finished {
     /// Why the named registers the search wrote are not known, when the spec may write one
     /// outside its ASSUMEs, which `TLCGet("all:named")` would read
     pub named_unknown: Option<String>,
+}
+
+/// `TLCGet("stats")` of a finished run: each field of TLC's record, in no order, with its
+/// value or why warpspec cannot give TLC's. A record with an unknown field is never read
+/// whole, as its domain or a printed copy would show the field missing, but its known
+/// fields still read one at a time (`TLCGet("stats").levelmean`)
+#[derive(Clone, Debug, Default)]
+pub struct StatsRecord(Vec<(String, Result<CV, String>)>);
+
+impl StatsRecord {
+    /// The record of `fields`
+    pub fn new(fields: Vec<(String, Result<CV, String>)>) -> Self {
+        Self(fields)
+    }
+
+    /// The whole record, when every field is known
+    fn whole(&self) -> R<CV> {
+        let mut known = Vec::with_capacity(self.0.len());
+        for (name, v) in &self.0 {
+            match v {
+                Ok(v) => known.push((name.clone(), v.clone())),
+                Err(why) => {
+                    return Err(format!(
+                        "TLCGet(\"stats\") in a POSTCONDITION: its field {name} is not known: {why}"
+                    ));
+                }
+            }
+        }
+        Ok(CV::rec(known))
+    }
+
+    /// Field `name`, or None when TLC's record has no such field
+    fn field(&self, name: &str) -> Option<R<CV>> {
+        let (_, v) = self.0.iter().find(|(k, _)| k == name)?;
+        Some(
+            v.clone()
+                .map_err(|why| format!("TLCGet(\"stats\").{name} in a POSTCONDITION: {why}")),
+        )
+    }
 }
 
 impl Finished {
@@ -1365,7 +1404,7 @@ impl Builtins {
                 })
             }
             "stats" => match (&run.stats, &run.missing) {
-                (Some(v), _) => Ok(v.clone()),
+                (Some(v), _) => v.whole(),
                 (None, Some(why)) => Err(format!("TLCGet(\"stats\") in a POSTCONDITION: {why}")),
                 (None, None) => Err(eval_error(format!("TLCGet({s}) was undefined."))),
             },
@@ -1490,6 +1529,17 @@ impl Builtins {
             fields.push((k.to_string(), v.map_err(Unknown::why)?));
         }
         Ok(CV::rec(fields))
+    }
+
+    /// Field `name` of `TLCGet("stats")` in a POSTCONDITION, which reads when the record's
+    /// other fields are unknown; None outside one, or for a field TLC's record lacks, which
+    /// the whole record's access then reports
+    pub fn stats_field(&self, name: &str) -> Option<R<CV>> {
+        if !self.in_post() {
+            return None;
+        }
+        let run = self.finished.borrow();
+        run.as_ref()?.stats.as_ref()?.field(name)
     }
 
     /// `TLCGet("config").name`, read on its own, so that a field whose value is not known

@@ -4,7 +4,12 @@
 //! its trace and the witnesses now all come from that first failure. An action property's
 //! failure is placed among the invariants' by its successor, the totals count the successors
 //! a CONSTRAINT prunes up to the stop rather than falling back to the level's start, and a
-//! stop whose place TLC alone knows is refused
+//! stop whose place TLC alone knows is refused. An error Next raises on a successor counts in
+//! that order too, ahead of a later deadlock, and one in the stop's own action after the
+//! failing successor is the error TLC raises rebuilding the trace's last step: it keeps the
+//! verdict, prints the states before that step and checks no postcondition. Copies a
+//! CONSTRAINT prunes between two traced successors split them, so each witness is counted
+//! where TLC counts it
 
 use serde_json::{Value, json};
 
@@ -104,8 +109,9 @@ P == x = 9
 ====
 ";
 
-/// TLC (2026.11.28): x = 1 breaks I before Next's Assert fails on x = 2, exit 12 with
-/// 2 / 2 / 0 at depth 2, and TLC then fails to print the trace
+/// TLC (2026.12.04): x = 1 breaks I before Next's Assert fails on x = 2, exit 12 with
+/// 2 / 2 / 0 at depth 2; rebuilding the step to x = 1 raises the Assert, so TLC prints only
+/// x = 0 and then the error
 const NEXT_AFTER_INVARIANT: &str = "---- MODULE NextAfterInvariant ----
 EXTENDS Naturals, TLC
 VARIABLE x
@@ -130,6 +136,45 @@ Next == Big \\/ Div
 Small == x < 2
 Seen == x = 2
 Never == x = 3
+====
+";
+
+/// TLC (2026.12.04): x = 0's successor x = 1 \div 0 fails before x = 1 deadlocks, exit 255
+/// with the trace x = 0 and 2 / 2 / 1 at depth 1
+const HEAD_FAULT: &str = "---- MODULE WitnessHeadFault ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in {0, 1}
+Next == x = 0 /\\ x' = 1 \\div x
+P == x = 0
+====
+";
+
+/// TLC (2026.12.04): x = 1 breaks I, then rebuilding that step meets the Assert on x = 2:
+/// exit 12, x = 0 and the error printed, 2 / 2 / 0 at depth 2, and no `_Counts` printed
+const FAULT_ORDER: &str = "---- MODULE WitnessFaultOrder ----
+EXTENDS Naturals, TLC, TLCExt, _Possible
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ (x' = 1 \\/ Assert(FALSE, \"Next fault\"))
+I == x # 1
+P == x >= 0
+Post == PrintT(_Counts)
+====
+";
+
+/// TLC (2026.12.04): exit 12 at x = 0 from n = 3, 4 / 3 / 2 at depth 2, `[Seen |-> 1]`; the
+/// successors Keep prunes sit between those the witness search traces, so pairing them by
+/// position alone counts a witness where TLC does not
+const CURSOR_GAP: &str = "---- MODULE WitnessCursorGap ----
+EXTENDS Naturals, TLC, TLCExt, _Possible
+VARIABLE x, n
+Init == x = 2 /\\ n \\in {3, 4}
+Next == \\E i \\in 1..n: x' = i % 2 /\\ UNCHANGED n
+Keep == x # 0
+I == x # 0
+Seen == x = 1
+Post == PrintT(_Counts)
 ====
 ";
 
@@ -322,19 +367,87 @@ fn a_stop_only_tlc_can_place_is_refused() {
             json!(["[P |-> 0]"]),
             "{b} OrderInitStop: {v}"
         );
+    }
+}
 
-        let cfg = "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE Seen Late\n";
-        let (code, v) = check(
-            dir.path(),
+#[test]
+fn an_error_in_next_counts_where_tlc_meets_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    for b in BACKENDS {
+        // TLC exits 255 for this division by zero; warpspec reports every error evaluating
+        // Next as 75, as it does without _POSSIBLE
+        let cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\n";
+        let (code, v) = check(d, "WitnessHeadFault", HEAD_FAULT, cfg, b);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "next_evaluation", "{b}: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 1, 1]), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE Seen\nPOSTCONDITION Post\n";
+        let (code, v) = check(d, "WitnessCursorGap", CURSOR_GAP, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(2), json!(0)], "{b}: {v}");
+        assert_eq!(v["trace"][1]["vars"]["n"], 3, "{b}: {v}");
+        assert_eq!(stopped(&v), json!([4, 3, 2, 2]), "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1]"]),
+            "{b}: {v}"
+        );
+    }
+}
+
+#[test]
+fn an_error_rebuilding_the_last_step_keeps_the_verdict() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    for (name, tla, cfg) in [
+        (
+            "WitnessFaultOrder",
+            FAULT_ORDER,
+            "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE P\nPOSTCONDITION Post\n",
+        ),
+        (
             "NextAfterInvariant",
             NEXT_AFTER_INVARIANT,
-            cfg,
-            b,
-        );
-        assert_eq!(code, Some(75), "{b}: {v}");
-        assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
-        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
-        assert_eq!(v["trace"], Value::Null, "{b}: {v}");
-        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+            "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE Seen Late\n",
+        ),
+    ] {
+        for b in BACKENDS {
+            let (code, v) = check(d, name, tla, cfg, b);
+            assert_eq!(code, Some(12), "{b} {name}: {v}");
+            assert_eq!(v["violation"]["property"], "I", "{b} {name}: {v}");
+            assert_eq!(xs(&v), [json!(0), json!(1)], "{b} {name}: {v}");
+            assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b} {name}: {v}");
+            assert_eq!(v["postcondition"], Value::Null, "{b} {name}: {v}");
+
+            let (code, text) = crate::support::tlc(d, b, &[name]);
+            assert_eq!(code, Some(12), "{b} {name}: {text}");
+            assert_eq!(
+                crate::support::between(
+                    &text,
+                    "Error: Invariant I is violated.",
+                    "2 states generated"
+                ),
+                "Error: Invariant I is violated.\nError: The behavior up to this point is:\n\
+                 State 1: <Initial predicate>\nx = 0\n\n\
+                 Error: TLC threw an unexpected exception.\n\
+                 This was probably caused by an error in the spec or model.\n\
+                 See the User Output or TLC Console for clues to what happened.\n\
+                 The exception was a tlc2.tool.EvalException\n\
+                 : The first argument of Assert evaluated to FALSE rebuilding the trace's last step.",
+                "{b} {name}: {text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 2 distinct states found, 0 states left on queue."
+                ) && !text.contains("[P |->")
+                    && !text.contains("[Seen |->"),
+                "{b} {name}: {text}"
+            );
+        }
     }
 }

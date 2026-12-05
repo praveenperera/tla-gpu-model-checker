@@ -241,10 +241,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     });
     g.builtins.set_finished(Finished {
         counters: ints(&req["counters"])?.into_iter().collect(),
-        stats: match &req["stats"] {
-            Value::Null => None,
-            v => Some(CV::rec(ints(v)?)),
-        },
+        stats: stats_record(&req["stats"], &req["stats_unknown"])?,
         missing: req["missing"].as_str().map(str::to_string),
         counter_example: counter_example(&modules, next, &req["counterexample"], &models)?,
         named_unknown: search_sets_named(&g, &cfg, None).then(|| {
@@ -696,6 +693,25 @@ enum StoppedIn {
 }
 
 /// The integer fields of JSON object `v`, as (name, value)
+/// `TLCGet("stats")` from the run's request: the fields it counted (`stats`), and those of
+/// TLC's record it cannot give, each with why (`stats_unknown`); None when it counted none
+fn stats_record(known: &Value, unknown: &Value) -> Result<Option<const_eval::StatsRecord>> {
+    if known.is_null() {
+        return Ok(None);
+    }
+    let mut fields: Vec<(String, Result<CV, String>)> =
+        ints(known)?.into_iter().map(|(k, v)| (k, Ok(v))).collect();
+    if let Some(o) = unknown.as_object() {
+        for (k, why) in o {
+            let why = why
+                .as_str()
+                .ok_or_else(|| eyre!("why the run's {k} is not known is not a string: {why}"))?;
+            fields.push((k.clone(), Err(why.to_string())));
+        }
+    }
+    Ok(Some(const_eval::StatsRecord::new(fields)))
+}
+
 fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
     let Some(o) = v.as_object() else {
         return Ok(Vec::new());

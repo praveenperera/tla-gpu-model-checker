@@ -129,6 +129,33 @@ impl Fault {
     }
 }
 
+/// An error TLC raises too, which it tells apart by its exit code: a false Assert, or any
+/// other, such as a function applied outside its domain
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Raised {
+    Assert,
+    Error,
+}
+
+impl Raised {
+    /// The error TLC raises for the model's fault, or `None` for one the encoding failed
+    pub fn of(f: Option<Fault>) -> Option<Self> {
+        match f? {
+            Fault::Assert => Some(Self::Assert),
+            Fault::Eval => Some(Self::Error),
+            Fault::Overflow => None,
+        }
+    }
+
+    /// Its name in the runner's JSON
+    pub fn name(self) -> &'static str {
+        match self {
+            Self::Assert => "assert",
+            Self::Error => "error",
+        }
+    }
+}
+
 /// How the successor that stopped an overflow failed, for a run whose trace does not name
 /// it: the fault, and the site of the check that failed, which picks the flag a wider layout
 /// moves just as the trace's would
@@ -460,6 +487,10 @@ pub struct Stopped {
     /// Whether an initial state raised the invariant's evaluation error, which TLC reports as
     /// an error computing the initial states (exit 75) rather than evaluating the invariant
     pub initial: bool,
+    /// The error TLC raises as it prints the trace, rebuilding its last step from the state
+    /// before it action by action, when the search placed one there: TLC keeps its verdict,
+    /// prints the states up to that one, then fails with it
+    pub rebuild: Option<Raised>,
 }
 
 impl std::fmt::Display for Stopped {
@@ -505,7 +536,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, rebuild: None }))
         }
         None => check_err(err),
     }

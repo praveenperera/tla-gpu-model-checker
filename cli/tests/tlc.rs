@@ -2462,29 +2462,33 @@ fn behavior(text: &str) -> String {
         .collect()
 }
 
-/// `-view` labels a VIEW's constants as TLC does, the first the module declares standing for
-/// them all, and prints a record the VIEW builds with its fields in the VIEW's order, as `java
-/// tlc2.TLC -workers 1` prints them
+/// `-view` prints a record the VIEW builds with its fields in the VIEW's order, as `java
+/// tlc2.TLC -workers 1` prints them, and stops rather than guess which constant TLC names
 #[test]
 fn view_prints_constants_and_records_as_tlc_does() {
-    let run = |cfg: &str| {
-        let out = tlc(&[
+    let args = |cfg: &str| {
+        tlc(&[
             "-workers",
             "1",
             "-view",
             "-config",
             cfg,
             "cli/tests/specs/tlc/ViewConsts",
-        ]);
+        ])
+    };
+    let run = |cfg: &str| {
+        let out = args(cfg);
         assert_eq!(out.status.code(), Some(12), "{cfg}: {}", stdout(&out));
         behavior(&stdout(&out))
     };
-    // Tuple is <<B, A, y, x>>: TLC names its values B, x and y
-    assert_eq!(
-        run("ViewConstsTuple.cfg"),
-        "State 1: <Initial predicate>\n/\\ B = 7\n/\\ x = 6\n/\\ y = 17\n\n\
-         State 2: <Next>\n/\\ B = 7\n/\\ x = 6\n/\\ y = 17\n\n\
-         State 3: <Next>\n/\\ B = 7\n/\\ x = 6\n/\\ y = 17\n\n"
+    // Tuple is <<B, A, y, x>>: TLC names one of B and A on its first line, picked by SANY's
+    // internal node ids, so the counterexample is not printed
+    let out = args("ViewConstsTuple.cfg");
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(1), "{text}");
+    assert!(
+        text.contains("VIEW Tuple reads the constants B, A") && !text.contains("State 1:"),
+        "{text}"
     );
     assert_eq!(
         run("ViewConstsRec.cfg"),
@@ -4453,6 +4457,21 @@ const AGREE: &[Agree] = &[
         leaves: None,
         backends: &BACKENDS,
     },
+    // x = 1 breaks I before Next's Assert fails on x = 2, which TLC meets again rebuilding
+    // the step to x = 1: it prints x = 0, then the error, and no _POSSIBLE counts
+    Agree {
+        files: &["NextAfterInvariant.tla", "NextAfterInvariant.cfg"],
+        seed: None,
+        args: &["NextAfterInvariant"],
+        exit: 12,
+        says: &[
+            "Error: Invariant I is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: ",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["State 2", "[Seen |->"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
     // x = 1 breaks the action property before x = 2 breaks the invariant
     Agree {
         files: &["ActionFirst.tla", "ActionFirst.cfg"],
@@ -4703,9 +4722,8 @@ fn the_agreed_answers_are_tlcs() {
 }
 
 /// Where warpspec cannot know TLC's answer it stops with an error: two initial states break
-/// an invariant and a `_POSSIBLE` needs the one TLC checks first (TLC exits 12 with B); Next
-/// fails to evaluate beside the successor that breaks I (TLC exits 12 and then fails to
-/// print the trace, with 2 / 2 / 0 at depth 2); and the JIT cannot lower a VIEW
+/// an invariant and a `_POSSIBLE` needs the one TLC checks first (TLC exits 12 with B); and
+/// the JIT cannot lower a VIEW
 #[test]
 fn what_tlc_would_answer_unknowably_is_refused() {
     type Refusal = (
@@ -4716,7 +4734,7 @@ fn what_tlc_would_answer_unknowably_is_refused() {
         &'static [&'static str],
         &'static [&'static str],
     );
-    let cases: [Refusal; 3] = [
+    let cases: [Refusal; 2] = [
         (
             &["InitFirst.tla", "InitFirst.cfg"],
             &["InitFirst"],
@@ -4724,17 +4742,6 @@ fn what_tlc_would_answer_unknowably_is_refused() {
             1,
             &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
             &["is violated", "[Never |->"],
-        ),
-        (
-            &["NextAfterInvariant.tla", "NextAfterInvariant.cfg"],
-            &["NextAfterInvariant"],
-            &BACKENDS,
-            75,
-            &[
-                "Error: Encoding overflow",
-                "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
-            ],
-            &["The behavior up to this point", "[Seen |->"],
         ),
         (
             &["ViewSnapshot.tla", "ViewSnapshot.cfg"],

@@ -25,7 +25,7 @@ use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::witness::WitnessLog;
 use crate::generated::{
-    Fault, GenArgs, GenSink, OverflowAction, PrunedFail, Spec, Stopped, check, first_failure, init_error,
+    Fault, GenArgs, GenSink, OverflowAction, PrunedFail, Raised, Spec, Stopped, check, first_failure, init_error,
     init_pruned_inv, summary,
 };
 use crate::liveness::{ActionFail, StepTo};
@@ -224,11 +224,14 @@ impl<St> Chunk<St> {
     }
 }
 
-/// Pairs the successors `successors` emitted (`kept`) with the slots `trace::successors`
-/// names (`traced`), both once per copy in the same order, calling `f(slot, mult, t)` for each
-/// run of `mult` equal copies one slot built
+/// Pairs the successors `successors` emitted (`kept`, each copy at its place `kept_at` among
+/// the successors TLC generates) with the slots `trace::successors` names (`traced`), both
+/// once per copy in the same order, calling `f(slot, mult, t)` for each run of `mult` equal
+/// copies one slot built at consecutive places. A successor generated between two equal
+/// copies, one the CONSTRAINT prunes or one that fails, splits them, as TLC may stop there
 fn align<St: Copy + AsRef<[u64]>>(
     kept: &[St],
+    kept_at: &[u64],
     traced: &[(u32, St)],
     mut f: impl FnMut(u32, u32, &St),
 ) -> Result<()> {
@@ -246,7 +249,11 @@ fn align<St: Copy + AsRef<[u64]>>(
         let m = traced[i..]
             .iter()
             .zip(&kept[i..])
-            .take_while(|((k, u), v)| k == slot && u.as_ref() == t.as_ref() && v.as_ref() == t.as_ref())
+            .zip(&kept_at[i..])
+            .enumerate()
+            .take_while(|&(j, (((k, u), v), &g))| {
+                k == slot && u.as_ref() == t.as_ref() && v.as_ref() == t.as_ref() && g == kept_at[i] + j as u64
+            })
             .count();
         if m == 0 {
             return Err(eyre!(
@@ -295,7 +302,7 @@ fn expand_chunk<P: Spec>(
         // emitted before the first failure
         let failed_at = rec.failed_at.unwrap_or(usize::MAX);
         let mut at = 0;
-        align(&rec.kept, &traced, |slot, mult, t| {
+        align(&rec.kept, &rec.kept_at, &traced, |slot, mult, t| {
             let before_failure = failed_at.saturating_sub(at).min(mult as usize) as u32;
             at += mult as usize;
             let fp = P::fingerprint(t);
@@ -459,6 +466,25 @@ enum Failure<St> {
         from: St,
         to: StepTo<St>,
     },
+    /// A successor raised an error TLC raises too as it generates it, the first failure of the
+    /// state it expanded, where TLC stops with that error and the trace to that state
+    Raised,
+}
+
+/// What TLC meets after its stop as it prints the trace to it: it rebuilds the trace's last
+/// step from the state before it action by action, so it meets a failure of a later
+/// successor of that state again when that is in the stop's own action
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Rebuild {
+    /// Nothing: TLC prints the whole trace
+    Clean,
+    /// A later successor left the encoding, or the model does not say how it failed, in the
+    /// stop's own action or one the search cannot tell is later: a wider layout settles
+    /// whether TLC meets an error there
+    Encoding,
+    /// A later successor in the stop's own action raised this error TLC raises too: TLC keeps
+    /// its verdict, prints the states up to the step's source, then fails with it
+    Raised(Raised),
 }
 
 /// Where one-worker TLC stops in a level, which the search places among the successors in
@@ -468,10 +494,8 @@ struct Stop<St> {
     failure: Failure<St>,
     /// TLC's totals there
     at: AtStop,
-    /// A later successor of the state it stopped in failed to evaluate, or its value left the
-    /// encoding, in the stop's own action or one the search cannot tell is later: TLC meets
-    /// the error again as it prints the trace, and a wider layout settles an encoding limit
-    after: bool,
+    /// What TLC meets printing the trace to it
+    rebuild: Rebuild,
 }
 
 /// How far the search knows where one-worker TLC stops: TLC stops at the first failure it
@@ -485,10 +509,10 @@ enum FirstStop<St> {
     Init(u32),
     /// The first failure among a level's successors
     Placed(Stop<St>),
-    /// A successor that failed to evaluate comes first, which may be an error TLC raises or
-    /// only the encoding's limit, or more than one initial state fails and the order TLC
-    /// computes them in is not known, so the failures are ranked as the plain search ranks
-    /// them, and a witness log says it is inexact
+    /// A successor that left the encoding, or failed in a way the model does not name, comes
+    /// first, which may be only the encoding's limit, past which TLC goes on; or more than
+    /// one initial state fails and the order TLC computes them in is not known. The failures
+    /// are ranked as the plain search ranks them, and a witness log says it is inexact
     Unplaced,
 }
 
@@ -499,14 +523,35 @@ impl<St> FirstStop<St> {
 
     /// The error bits and invariant code a level whose failures are `err` and lowest `inv`
     /// stops with: TLC's first stop when the search placed it, and an encoding failure beside
-    /// it that TLC meets printing the trace
+    /// it that TLC may meet printing the trace. An error raised computing a successor is the
+    /// encoding bit alone, whose trace leads to the first state the search expands with one,
+    /// the stop's own, as no state before it in the search's order had a failing successor
     fn reported(&self, err: u64, inv: u32) -> (u64, u32) {
-        let beside = |s: &Stop<St>| if s.after { ERR_ENCODING } else { 0 };
+        let beside = |s: &Stop<St>| match s.rebuild {
+            Rebuild::Encoding => ERR_ENCODING,
+            Rebuild::Clean | Rebuild::Raised(_) => 0,
+        };
         match self {
             Self::Init(code) => (ERR_INVARIANT, *code),
             Self::Placed(s @ Stop { failure: Failure::Deadlock, .. }) => (ERR_DEADLOCK | beside(s), 0),
             Self::Placed(s @ Stop { failure: Failure::Invariant(code), .. }) => (ERR_INVARIANT | beside(s), *code),
+            Self::Placed(Stop { failure: Failure::Raised, .. }) => (ERR_ENCODING, 0),
             Self::Placed(Stop { failure: Failure::Action { .. }, .. }) | Self::Clear | Self::Unplaced => (err, inv),
+        }
+    }
+
+    /// `e`, the run's stop at this, with the error TLC raises printing its trace
+    fn with_rebuild(&self, e: Report) -> Report {
+        let raised = match self {
+            Self::Placed(Stop { rebuild: Rebuild::Raised(r), .. }) => *r,
+            _ => return e,
+        };
+        match e.downcast::<Stopped>() {
+            Ok(mut s) => {
+                s.rebuild = Some(raised);
+                Report::new(s)
+            }
+            Err(e) => e,
         }
     }
 
@@ -686,11 +731,17 @@ impl Others<'_> {
 
 /// Where TLC stops at `o`, a successor of `from` that is not kept, with `at` its totals
 /// there, when it stops; and whether `o` failed to evaluate or left the encoding, which TLC
-/// meets again as it prints a trace through `from`
+/// meets again as it prints a trace through `from`. A successor that failed is the first of
+/// `from`'s to, so the first action the model names failing from `from` is its own: an error
+/// TLC raises there stops TLC, while a value past the encoding, or a failure the model does
+/// not name, leaves where TLC stops unknown
 fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: AtStop) -> (Option<FirstStop<P::St>>, bool) {
-    let placed = |failure| Some(FirstStop::Placed(Stop { failure, at, after: false }));
+    let placed = |failure| Some(FirstStop::Placed(Stop { failure, at, rebuild: Rebuild::Clean }));
     match o {
-        Other::Failed(_) => (Some(FirstStop::Unplaced), true),
+        Other::Failed(_) => match P::overflow_action(from, PrunedChecks::Checked).and_then(OverflowAction::failed) {
+            Some(f) if Raised::of(Some(f.fault)).is_some() => (placed(Failure::Raised), true),
+            _ => (Some(FirstStop::Unplaced), true),
+        },
         Other::Pruned(_, code) => match PrunedFail::parse::<P>(code) {
             PrunedFail::Invariant(c) => (placed(Failure::Invariant(c)), false),
             PrunedFail::Truncated => (Some(FirstStop::Unplaced), true),
@@ -1004,7 +1055,7 @@ fn search<P: Spec>(
                     if e.dead {
                         // one-worker TLC stops here, having queued the new states before it
                         let at = at(0, next.len(), false);
-                        dump.meet(FirstStop::Placed(Stop { failure: Failure::Deadlock, at, after: false }));
+                        dump.meet(FirstStop::Placed(Stop { failure: Failure::Deadlock, at, rebuild: Rebuild::Clean }));
                         err |= ERR_DEADLOCK;
                     }
                     // TLC ranks a state whose successors the CONSTRAINT all pruned too; one
@@ -1027,19 +1078,24 @@ fn search<P: Spec>(
                         failed: e.failed_gen,
                     };
                     let meet = |o: Other, found: usize, dump: &mut Dump<P::St>, here: &mut bool, tail: &mut bool| -> Result<()> {
+                        // TLC counts a pruned successor it generated, but not one whose
+                        // evaluation failed, which it never generated
                         let g = match o {
-                            Other::Pruned(g, _) | Other::Failed(g) => g,
+                            Other::Pruned(g, _) => g,
+                            Other::Failed(g) => g.saturating_sub(1),
                         };
                         let (stop, failing) = other_stop::<P>(o, from, bound.actions, at(g, found, false));
                         *tail |= failing && *here;
                         if let Some(stop) = stop
                             && dump.first.clear()
                         {
-                            if matches!(o, Other::Pruned(..))
-                                && failing
+                            if matches!(stop, FirstStop::Unplaced)
                                 && let Some(w) = dump.witness()
                             {
-                                w.inexact("a successor the CONSTRAINT prunes holds a sequence cut short at its capacity, and what TLC generated after it is not known")?;
+                                w.inexact(match o {
+                                    Other::Pruned(..) => "a successor the CONSTRAINT prunes holds a sequence cut short at its capacity, and what TLC generated after it is not known",
+                                    Other::Failed(_) => "a successor left the state encoding, or failed in a way the model does not name, and whether TLC stops there is not known",
+                                })?;
                             }
                             *here = matches!(stop, FirstStop::Placed(_));
                             dump.first = stop;
@@ -1093,7 +1149,7 @@ fn search<P: Spec>(
                         }
                         if let Some(failure) = failure {
                             let at = at(s.at, next.len(), new);
-                            dump.first = FirstStop::Placed(Stop { failure, at, after: false });
+                            dump.first = FirstStop::Placed(Stop { failure, at, rebuild: Rebuild::Clean });
                             here = true;
                             stop_slot = Some(s.slot);
                         }
@@ -1114,17 +1170,25 @@ fn search<P: Spec>(
                             // TLC rebuilds the trace's last step action by action, so it meets
                             // the failure again unless that is in a later action; slots split
                             // TLC's actions further but carry their names, so only a later slot
-                            // of another name is surely another action
+                            // of another name is surely another action. An error TLC raises
+                            // there is its own, after the verdict and the states before the step
                             Failure::Deadlock | Failure::Invariant(_) => {
                                 let names = P::meta().slot_names;
                                 let failed = P::overflow_action(from, PrunedChecks::Checked);
-                                stop.after = match (stop_slot, failed) {
-                                    (Some(k), Some(OverflowAction::Slot { slot, .. })) => {
-                                        slot <= k || names.get(slot as usize) == names.get(k as usize)
+                                stop.rebuild = match (stop_slot, failed) {
+                                    (Some(k), Some(OverflowAction::Slot { slot, fault, .. })) => {
+                                        let same = slot <= k || names.get(slot as usize) == names.get(k as usize);
+                                        match (same, Raised::of(Some(fault))) {
+                                            (false, _) => Rebuild::Clean,
+                                            (true, Some(r)) => Rebuild::Raised(r),
+                                            (true, None) => Rebuild::Encoding,
+                                        }
                                     }
-                                    _ => true,
+                                    _ => Rebuild::Encoding,
                                 };
                             }
+                            // TLC stops at the error, with the trace to the state it expanded
+                            Failure::Raised => {}
                         }
                     }
                 }
@@ -1150,7 +1214,7 @@ fn search<P: Spec>(
         // failure TLC stops at, so the verdict, its trace and the totals at the stop agree
         let (stop_err, stop_inv) = dump.first.reported(err, inv);
         if let Err(e) = check::<P>(stop_err, stop_inv) {
-            return Ok(Ended::Spec(e));
+            return Ok(Ended::Spec(dump.first.with_rebuild(e)));
         }
         level = next;
     }
@@ -1454,12 +1518,18 @@ mod tests {
         // MultiLabel's A and B do; slot 3 builds [3]
         align(
             &[[1u64], [1], [2], [2], [2], [2], [3]],
+            &[1, 2, 3, 4, 5, 6, 7],
             &[(0, [1]), (0, [1]), (1, [2]), (2, [2]), (2, [2]), (2, [2]), (3, [3])],
             |k, m, t| got.push((k, m, t[0])),
         )
         .unwrap();
         assert_eq!(got, [(0, 2, 1), (1, 1, 2), (2, 3, 2), (3, 1, 3)]);
-        assert!(align(&[[1u64]], &[(0, [2])], |_, _, _| {}).is_err());
-        assert!(align(&[[1u64], [2]], &[(0, [1])], |_, _, _| {}).is_err());
+        // slot 0's cursor builds [1], a pruned successor at place 2, then [1] again, as
+        // WitnessCursorGap's `\E i \in 1..n` does: the two copies stay apart
+        got.clear();
+        align(&[[1u64], [1]], &[1, 3], &[(0, [1]), (0, [1])], |k, m, t| got.push((k, m, t[0]))).unwrap();
+        assert_eq!(got, [(0, 1, 1), (0, 1, 1)]);
+        assert!(align(&[[1u64]], &[1], &[(0, [2])], |_, _, _| {}).is_err());
+        assert!(align(&[[1u64], [2]], &[1, 2], &[(0, [1])], |_, _, _| {}).is_err());
     }
 }

@@ -327,10 +327,13 @@ pub fn run(mut opts: CheckOptions) -> Report {
         .as_deref()
         .map(crate::postcondition::Configured::read)
         .unwrap_or_default();
-    // TLC's -dumpTrace is a POSTCONDITION of its own, so the evaluation writes those files
-    let postconditions = configured.any()
-        || !opts.generator.postconditions.is_empty()
-        || !opts.trace_output.no_dumps();
+    let mode = Mode::of(opts.simulate.is_some(), opts.dfid.is_some());
+    // TLC's -dumpTrace is a POSTCONDITION of its own, so the evaluation writes those files;
+    // a mode whose run TLC checks none of them after evaluates none, nor anything they do
+    let postconditions = mode.checks_postconditions()
+        && (configured.any()
+            || !opts.generator.postconditions.is_empty()
+            || !opts.trace_output.no_dumps());
     // TLC counts the _POSSIBLE predicates as its search meets each state and step, which the
     // CPU's labeled search writes to a witness log here for the generator to count them over;
     // the scratch space holds it until they are checked
@@ -353,11 +356,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
     let mut narrow: Option<Narrow> = None;
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
-        draft.mode = match (opts.simulate, opts.dfid) {
-            (Some(_), _) => Mode::Simulate,
-            (None, Some(_)) => Mode::Dfid,
-            (None, None) => Mode::Exhaustive,
-        };
+        draft.mode = mode;
         let mut after = None;
         let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
         let unbuilt = match &verdict {
@@ -463,8 +462,8 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 false => trace_output.render(&opts.generator.libs, &draft, &verdict),
             });
             // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it,
-            // aliased
-            if postconditions {
+            // aliased, unless it failed printing it
+            if postconditions && draft.rebuild.is_none() {
                 let log = opts.diagnostics.possible_log.as_deref();
                 crate::postcondition::apply(&check, log, dumps, &mut draft, &mut verdict);
             }
@@ -474,8 +473,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
             draft.lasso_trace = None;
             draft.trace_text = None;
         }
-        // a trace the check hides is dumped nowhere either
-        let pending = match hide_trace {
+        // a trace the check hides is dumped nowhere either, nor one TLC failed printing,
+        // before the postconditions that write -dumpTrace's files
+        let pending = match hide_trace || draft.rebuild.is_some() {
             true => Vec::new(),
             false => pending
                 .unwrap_or_else(|| trace_output.render(&opts.generator.libs, &draft, &verdict)),
@@ -690,6 +690,14 @@ fn run_into(
     report.trace = parsed.trace;
     report.lasso_trace = parsed.lasso_trace;
     report.trace_text = parsed.trace_text;
+    report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
+    if let Some(r) = &report.rebuild {
+        let n = format!(
+            "TLC raises an error rebuilding the counterexample's last step ({}), so it prints the states before that step and then the error, keeping the verdict, and checks no POSTCONDITION",
+            r.message.trim_end_matches('.')
+        );
+        note_to(report, opts, n);
+    }
     if let Some((verdict, notes)) = settled {
         for n in notes {
             note_to(report, opts, n);

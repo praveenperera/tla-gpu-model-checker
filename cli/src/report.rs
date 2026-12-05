@@ -41,6 +41,26 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// The mode of a check with these options: `--simulate`, else `--dfid`, else a full search
+    pub fn of(simulate: bool, dfid: bool) -> Self {
+        match (simulate, dfid) {
+            (true, _) => Self::Simulate,
+            (false, true) => Self::Dfid,
+            (false, false) => Self::Exhaustive,
+        }
+    }
+
+    /// Whether TLC checks its postconditions once a run in this mode ends: the cfg's
+    /// POSTCONDITIONs and `_POSSIBLE` predicates, `-postCondition` and `-dumpTrace`. Its
+    /// depth-first search (`DFIDModelChecker`) never calls `checkPostCondition`, so a false
+    /// one, or one naming an operator its module lacks, still completes there
+    pub fn checks_postconditions(self) -> bool {
+        match self {
+            Self::Exhaustive | Self::Simulate => true,
+            Self::Dfid => false,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Exhaustive => "exhaustive",
@@ -95,6 +115,34 @@ pub struct ViewError {
     pub message: String,
 }
 
+/// The error TLC raises as it prints a counterexample, rebuilding its last step from the
+/// state before it action by action: TLC keeps its verdict, prints the states before that
+/// step, then stops with the error, before its postconditions and `-dumpTrace` files
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rebuild {
+    pub raised: crate::outcome::Raised,
+    /// TLC's error, or how warpspec describes it where it does not know TLC's text
+    pub message: String,
+}
+
+impl Rebuild {
+    /// The failure the runner names, described in warpspec's words until TLC's are known
+    pub fn of(raised: crate::outcome::Raised) -> Self {
+        let message = match raised {
+            crate::outcome::Raised::Assert => {
+                "The first argument of Assert evaluated to FALSE rebuilding the trace's last step."
+            }
+            crate::outcome::Raised::Error => {
+                "Evaluating the action of the trace's last step failed rebuilding that step."
+            }
+        };
+        Self {
+            raised,
+            message: message.to_string(),
+        }
+    }
+}
+
 /// Everything known about a check before its verdict
 #[derive(Debug)]
 pub struct Draft {
@@ -134,6 +182,8 @@ pub struct Draft {
     /// Where `-view` stops printing `trace_text`: the first state whose VIEW fails to
     /// evaluate, as TLC stops printing there with that error
     pub view_error: Option<ViewError>,
+    /// The error TLC raises printing the counterexample, after the states before its last
+    pub rebuild: Option<Rebuild>,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
@@ -194,6 +244,7 @@ impl Draft {
             trace_text: None,
             trace_bare_end: false,
             view_error: None,
+            rebuild: None,
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,

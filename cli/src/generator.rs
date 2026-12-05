@@ -56,6 +56,10 @@ pub struct GenFlags {
     /// TLC's `-postCondition Mod!Op`s: the root module extends each Mod, and each Op is
     /// evaluated once the check is done, before the cfg's checks
     pub postconditions: Vec<crate::postcondition::Operator>,
+    /// The modules of TLC's `-postCondition`s a run never evaluates, as its depth-first search
+    /// never does: TLC still parses each beside the root module, so one that fails to parse
+    /// stops the check, but it never looks up the operator
+    pub parsed_modules: Vec<String>,
     /// The run's seed, as the bits of TLC's Java long: what the constants draw from and
     /// `TLCGet("config").seed` reports, as generated, searched and evaluated after the run
     /// alike; `check` sets it
@@ -551,6 +555,9 @@ fn run(
     for p in &flags.postconditions {
         cmd.arg("--postcondition").arg(p.to_string());
     }
+    for m in &flags.parsed_modules {
+        cmd.arg("--parse-module").arg(m);
+    }
 
     let start = Instant::now();
     let output = match cancel {
@@ -750,6 +757,9 @@ impl AfterCheck {
         for p in &self.flags.postconditions {
             cmd.arg("--postcondition").arg(p.to_string());
         }
+        for m in &self.flags.parsed_modules {
+            cmd.arg("--parse-module").arg(m);
+        }
         let output = crate::proc::output(&mut cmd)
             .map_err(|e| format!("run {}: {e}", self.gen_bin.display()))?;
         if output.status.success() {
@@ -889,13 +899,14 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {} {}",
+            "{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {:?} {} {}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
             flags.skip_liveness,
             flags.all_init,
             flags.postconditions,
+            flags.parsed_modules,
             flags.seed,
             flags.simulate,
             flags.fp.map(FpIndex::get),

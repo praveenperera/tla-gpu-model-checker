@@ -342,7 +342,7 @@ pub fn apply(
         // the search did not finish, or TLC stopped before evaluating them
         _ => return,
     };
-    let mut req = request(possible_log, draft, verdict);
+    let mut req = request(possible_log, check.flags.workers.get(), draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
     }
@@ -484,30 +484,24 @@ fn stop_before(why: String, draft: &mut Draft, verdict: &mut Verdict) {
     draft.trace_text = None;
 }
 
-/// What the generator reads: `{"counters", "stats", "missing", "counterexample",
-/// "possible_log"}`, to which `apply` adds the generation's I/O record as
-/// `assumed_io`
-fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verdict) -> Value {
+/// What the generator reads: `{"counters", "stats", "stats_unknown", "missing",
+/// "counterexample", "possible_log"}`, to which `apply` adds the generation's I/O record as
+/// `assumed_io`. `workers` are TLC's
+fn request(
+    possible_log: Option<&std::path::Path>,
+    workers: u32,
+    draft: &Draft,
+    verdict: &Verdict,
+) -> Value {
+    let mut unknown = json!({});
     let (counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
             Some(r) => {
+                let (stats, why) = simulation_stats(r, workers);
+                unknown = why;
+                // TLC's simulator counts no distinct states and keeps no queue
                 let duration = r.seconds as i64;
-                let traces = r.traces_completed + u64::from(r.failing_trace.is_some());
-                (
-                    // TLC's simulator counts no distinct states and keeps no queue
-                    json!({ "diameter": 0, "duration": duration }),
-                    json!({
-                        "traces": traces,
-                        "duration": duration,
-                        "generated": r.states_generated,
-                        "worker": 0,
-                        "distinct": -1,
-                        "distinctvalues": -1,
-                        "retries": -1,
-                        "levelmean": (r.mean_depth + 1.0).round() as i64,
-                    }),
-                    None,
-                )
+                (json!({ "diameter": 0, "duration": duration }), stats, None)
             }
             None => (
                 json!({}),
@@ -534,10 +528,56 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
     json!({
         "counters": counters,
         "stats": stats,
+        "stats_unknown": unknown,
         "missing": missing,
         "counterexample": counter_example(draft, verdict),
         "possible_log": possible_log.map(|p| p.display().to_string()),
     })
+}
+
+/// TLC's simulator's `TLCGet("stats")` (`Simulator.getStatistics`) for run `r` on TLC's
+/// `workers`: the fields it gives as TLC counts them, and why it cannot give each other field
+/// of TLC's record. Its `behavior` and `actions` records are TLC's action statistics, which
+/// warpspec does not keep, and its levels fold in the order TLC's workers finish behaviors in,
+/// which only one worker fixes
+fn simulation_stats(r: &crate::outcome::SimRun, workers: u32) -> (Value, Value) {
+    let duration = r.seconds as i64;
+    // TLC counts the failing behavior it started, which no level is folded for
+    let traces = r.traces_completed + u64::from(r.failing_trace.is_some());
+    let mut stats = json!({
+        "traces": traces,
+        "duration": duration,
+        "generated": r.states_generated,
+        "worker": 0,
+        "distinct": -1,
+        "distinctvalues": -1,
+        "retries": -1,
+    });
+    let mut unknown = json!({
+        "behavior": "TLC's record of the actions its worker took in the behavior it walked last, which warpspec does not keep",
+        "actions": "TLC's statistics of the actions its simulation took, which warpspec does not keep",
+    });
+    let levels = match (r.levels, workers) {
+        (Some(l), 1) => Ok(l),
+        (None, _) => Err(
+            "the run kept no behavior's own length, which TLC folds into the mean and variance of its behaviors' levels"
+                .to_string(),
+        ),
+        (Some(_), n) => Err(format!(
+            "each of TLC's {n} workers folds its behaviors' levels into the mean and variance as it finishes them, in an order warpspec does not reproduce; run with -workers 1"
+        )),
+    };
+    match levels {
+        Ok(l) => {
+            stats["levelmean"] = l.level_mean().into();
+            stats["levelvariance"] = l.level_variance(traces).into();
+        }
+        Err(why) => {
+            unknown["levelmean"] = why.clone().into();
+            unknown["levelvariance"] = why.into();
+        }
+    }
+    (stats, unknown)
 }
 
 /// `TLCGet`'s counters and `TLCGet("stats")` for a search that ran to the end

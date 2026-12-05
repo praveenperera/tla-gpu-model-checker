@@ -3,7 +3,8 @@
 //! a PROPERTY that state breaks, an invariant that fails to evaluate on it, or an error the
 //! search meets later; one that fails on a successor is refused rather than hidden behind
 //! Next's later error; a POSTCONDITION reads the files as the ASSUMEs left them on disk; and
-//! a `TLCGet("config")` field whose value only TLC knows is refused
+//! a `TLCGet("config")` field whose value only TLC knows is refused; and TLC's depth-first
+//! search checks no postcondition at all
 
 use std::path::Path;
 
@@ -359,25 +360,7 @@ fn a_simulation_reports_its_traces_times_the_workers() {
 /// CFG (while shared EXTENDS modules still share CFG constants)
 #[test]
 fn postcondition_option_scope_boundaries_match_tlc() {
-    let run_tlc = |dir: &std::path::Path, backend: &str, args: &[&str]| {
-        let mut full = vec!["tlc", "-workers", "1", "-fp", "0"];
-        full.extend_from_slice(args);
-        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
-            .current_dir(dir)
-            .args(&full)
-            .env("WARPSPEC_NO_GPU", "1")
-            .env("WARPSPEC_CPU_BACKEND", backend)
-            .env("WARPSPEC_GEN", crate::harness::generator())
-            .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
-            .output()
-            .expect("warpspec tlc runs");
-        let text = format!(
-            "{}{}",
-            String::from_utf8_lossy(&out.stdout),
-            String::from_utf8_lossy(&out.stderr)
-        );
-        (out.status.code(), text)
-    };
+    let run_tlc = crate::support::tlc;
 
     // NestedScope: model sets CONSTANT Shared = TRUE; Addon extends Support (Shared == FALSE);
     // TLC exits 10 (Post is false)
@@ -510,6 +493,78 @@ fn postcondition_option_scope_boundaries_match_tlc() {
         assert!(
             text.contains("Model checking completed. No error has been found."),
             "{b} SharedDep: {text}"
+        );
+    }
+}
+
+/// TLC (2026.12.04): `-dfid` never checks a postcondition, so a false cfg POSTCONDITION and a
+/// `-postCondition` naming a false operator of another module both finish clean, exit 0 with
+/// 2 states generated and 1 distinct, as does one naming an operator that module lacks;
+/// TLC still parses the module, so one it cannot find fails, exit 150
+#[test]
+fn a_depth_first_search_checks_no_postcondition() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    crate::support::write_module(
+        d,
+        "DfidCfgPost",
+        "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nPost == FALSE",
+    );
+    std::fs::write(
+        d.join("DfidCfgPost.cfg"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    crate::support::write_module(
+        d,
+        "DfidExternalPost",
+        "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x",
+    );
+    std::fs::write(d.join("DfidExternalPost.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    crate::support::write_module(d, "Ops", "Post == FALSE");
+    for b in BACKENDS {
+        for args in [
+            &["-dfid", "3", "DfidCfgPost"][..],
+            &[
+                "-dfid",
+                "3",
+                "-postCondition",
+                "Ops!Post",
+                "DfidExternalPost",
+            ],
+            &[
+                "-dfid",
+                "3",
+                "-postCondition",
+                "Ops!Missing",
+                "DfidExternalPost",
+            ],
+        ] {
+            let (code, text) = crate::support::tlc(d, b, args);
+            assert_eq!(code, Some(0), "{b} {args:?}: {text}");
+            assert!(
+                text.contains("Model checking completed. No error has been found.")
+                    && text.contains("2 states generated, 1 distinct states found.")
+                    && !text.contains("Postcondition"),
+                "{b} {args:?}: {text}"
+            );
+        }
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &[
+                "-dfid",
+                "3",
+                "-postCondition",
+                "Nope!Missing",
+                "DfidExternalPost",
+            ],
+        );
+        assert_eq!(code, Some(150), "{b}: {text}");
+        assert!(
+            text.contains("cannot find source file for module Nope")
+                && !text.contains("Model checking completed."),
+            "{b}: {text}"
         );
     }
 }

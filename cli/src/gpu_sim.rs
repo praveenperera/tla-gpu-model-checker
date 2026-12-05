@@ -28,6 +28,22 @@ pub struct Walked {
     pub max_depth: u64,
 }
 
+impl Walked {
+    /// TLC's running mean and sum of squared deviations of the behaviors' levels, as the CPU
+    /// runner's summary gives them (host/src/simulate.rs `Levels`), when the totals fix them:
+    /// with no behavior completed, or each walked to the `depth` bound, so each ends at level
+    /// `depth` and they fold to that mean and no deviation. The kernels keep no behavior's
+    /// own length, so otherwise they are unknown (null)
+    fn levels(&self, depth: u64) -> Value {
+        let full = self.completed.checked_mul(depth) == Some(self.steps);
+        match (self.completed, full, i32::try_from(depth)) {
+            (0, ..) => json!({ "mean": 0, "m2": 0 }),
+            (_, true, Ok(d)) => json!({ "mean": d, "m2": 0 }),
+            _ => Value::Null,
+        }
+    }
+}
+
 /// An initial state that fails an invariant before any walk: one Init keeps, by index into
 /// its states, or one the CONSTRAINT prunes, by index into the model's `init_pruned`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -244,6 +260,7 @@ pub fn ran(
             "mean_depth": if walked.completed == 0 { 0.0 } else { walked.steps as f64 / walked.completed as f64 },
             "states_per_s": generated as f64 / seconds.max(1e-9),
             "failing_trace": failing,
+            "levels": walked.levels(plan.depth),
         },
         "extra": extra,
     });

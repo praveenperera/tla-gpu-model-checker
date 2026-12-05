@@ -293,11 +293,11 @@ fn view_unaliased(
 
 /// Rewrites the text of every trace in `draft` and `verdict` through the cfg's VIEW, as TLC's
 /// `-view` prints them; the JSON steps keep the states' variables, as TLC's `-dumpTrace`
-/// writes them. A state the generator cannot print through the VIEW prints its variables, and
-/// a note says why. With `diff`, TLC's `-difftrace`, which prints the last state whole when it
-/// holds, the trace is diffed over the states' variables first, as TLC diffs them, and only
-/// the states it prints whole print through the VIEW. Says whether it rewrote the traces, and
-/// so diffed them
+/// writes them. A state the generator cannot print through the VIEW as TLC does stops the
+/// check, with no verdict, rather than print its variables or anything else TLC would not.
+/// With `diff`, TLC's `-difftrace`, which prints the last state whole when it holds, the trace
+/// is diffed over the states' variables first, as TLC diffs them, and only the states it
+/// prints whole print through the VIEW. Says whether it rewrote the traces, and so diffed them
 pub fn apply_view(
     check: &AfterCheck,
     diff: Option<bool>,
@@ -308,20 +308,41 @@ pub fn apply_view(
     if req.steps.is_empty() {
         return false;
     }
+    // the counterexample TLC prints is not known, so the check stops without one
+    let unprinted = |why: String, draft: &mut Draft, verdict: &mut Verdict| {
+        let why = match why.starts_with("-view") {
+            true => why,
+            false => format!("-view: {why}"),
+        };
+        *verdict = Verdict::Stopped(
+            Stop::new(
+                StopKind::Generation,
+                format!("{why}; the counterexample is not printed rather than printed other than as TLC prints it"),
+            )
+            .with_hint("rerun without -view to print the counterexample's variables"),
+        );
+        draft.trace = None;
+        draft.lasso_trace = None;
+        draft.trace_text = None;
+        false
+    };
     let results = match evaluate(check, "-view", &req, true) {
         Ok(r) => r,
-        Err(e) => {
-            draft
-                .notes
-                .push(format!("{e}; the trace prints the states' variables"));
-            return false;
-        }
+        Err(e) => return unprinted(e, draft, verdict),
     };
     // TLC stops printing a trace at the first state it prints through the VIEW that fails to
     // evaluate, with that error, which a safety counterexample prints after the states
     // before it; any other is refused rather than printed differently
     let printed =
         |i: usize, n: usize| diff.is_none_or(|whole_last| i == 0 || (whole_last && i + 1 == n));
+    // a state that prints through the VIEW in a way the generator does not know stops the
+    // check, wherever it is, as which states TLC prints whole is decided after
+    if let Some(m) = (results.iter())
+        .find(|r| r["kind"] == "refused")
+        .and_then(|r| r["message"].as_str())
+    {
+        return unprinted(m.to_string(), draft, verdict);
+    }
     let failed_at = |from: usize, n: usize| {
         (0..n).find(|&i| printed(i, n) && results[from + i]["kind"] == "eval_error")
     };
@@ -408,21 +429,7 @@ pub fn apply_view(
     let rewritten = rewrite();
     if let Err(e) = rewritten {
         (draft.trace_text, *verdict) = saved;
-        draft.notes.push(format!(
-            "-view could not be applied to the trace: {e}; the trace prints the states' variables"
-        ));
-        return false;
-    }
-    let refused: Vec<&str> = results
-        .iter()
-        .filter(|r| r["kind"] == "refused")
-        .filter_map(|r| r["message"].as_str())
-        .collect();
-    if let Some(m) = refused.first() {
-        draft.notes.push(format!(
-            "{m}; {} state(s) print their variables",
-            refused.len()
-        ));
+        return unprinted(e, draft, verdict);
     }
     draft.trace_bare_end = bare_end;
     true

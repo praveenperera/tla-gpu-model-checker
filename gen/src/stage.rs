@@ -9383,9 +9383,10 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `TLCGet("config").f`, read as that one field, so a field TLC picks at random that the
-    /// run did not give, the fingerprint polynomial without `-fp`, refuses only what reads
-    /// it; None for anything else, which the rest of the evaluator reads
+    /// `TLCGet("config").f` or, in a POSTCONDITION, `TLCGet("stats").f`, read as that one
+    /// field, so a field the run does not know, the fingerprint polynomial TLC picks at random
+    /// without `-fp` or a simulation's `behavior` record, refuses only what reads it; None for
+    /// anything else, which the rest of the evaluator reads
     fn config_field(&self, env: &Env<'a>, r: &'a Ast, f: &str) -> Option<R<CV>> {
         let Ast::Apply(n, args) = r else {
             return None;
@@ -9401,6 +9402,7 @@ impl<'a> Gen<'a> {
         };
         match args.as_slice() {
             [Ast::Str(k)] if builtin && k == "config" => self.builtins.config_field(f),
+            [Ast::Str(k)] if builtin && k == "stats" => self.builtins.stats_field(f),
             _ => None,
         }
     }
