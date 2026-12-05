@@ -33,22 +33,25 @@ const FORK_SITE: u64 = u64::MAX - 2;
 
 /// The first build of a state that stops the search, as [`TracedModel::first_failure`] finds
 /// it
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum FirstFailure {
     /// The build left the state encoding or raised an error: the `FAULT_*` code the model's
-    /// `fault` gives (None for a model without it) and the overflow site its failed check left
+    /// `fault` gives (None for a model without it), the overflow site its failed check left,
+    /// and the cursor its slot started from (empty for a slot without one), from which the
+    /// model's `pruned_var` decodes the successor a `FAULT_PRUNING` check stopped on
     Overflow {
         slot: u32,
         fault: Option<u32>,
         site: u64,
+        it: Vec<u64>,
     },
     /// The build's successor was pruned, and its checks failed with the code asked for
     Pruned { slot: u32 },
 }
 
 impl FirstFailure {
-    pub fn slot(self) -> u32 {
-        match self {
+    pub fn slot(&self) -> u32 {
+        match *self {
             Self::Overflow { slot, .. } | Self::Pruned { slot } => slot,
         }
     }
@@ -330,6 +333,7 @@ impl TracedModel {
                     slot: k,
                     fault,
                     site,
+                    it: from.to_vec(),
                 });
             }
             if r >> 2 == 0 {

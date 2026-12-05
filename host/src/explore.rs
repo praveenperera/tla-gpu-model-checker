@@ -25,7 +25,7 @@ use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::witness::WitnessLog;
 use crate::generated::{
-    Fault, GenArgs, GenSink, OverflowAction, PrunedFail, Raised, Spec, Stopped, check, first_failure, init_error,
+    Fault, GenArgs, GenSink, OverflowAction, PrunedFail, Raised, Spec, Stage, Stopped, check, first_failure, init_error,
     init_pruned_inv, summary,
 };
 use crate::liveness::{ActionFail, StepTo};
@@ -729,20 +729,29 @@ impl Others<'_> {
     }
 }
 
-/// Where TLC stops at `o`, a successor of `from` that is not kept, with `at` its totals
-/// there, when it stops; and whether `o` failed to evaluate or left the encoding, which TLC
-/// meets again as it prints a trace through `from`. A successor that failed is the first of
-/// `from`'s to, so the first action the model names failing from `from` is its own: an error
-/// TLC raises there stops TLC, while a value past the encoding, or a failure the model does
-/// not name, leaves where TLC stops unknown
-fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: AtStop) -> (Option<FirstStop<P::St>>, bool) {
-    let placed = |failure| Some(FirstStop::Placed(Stop { failure, at, rebuild: Rebuild::Clean }));
+/// Where TLC stops at `o`, a successor of `from` that is not kept, with `at` its totals there
+/// once TLC generated as many successors as it is given, when it stops; and whether `o` failed
+/// to evaluate or left the encoding, which TLC meets again as it prints a trace through
+/// `from`. A successor that failed is the first of `from`'s to, so the first action the model
+/// names failing from `from` is its own: an error TLC raises there stops TLC, while a value
+/// past the encoding, or a failure the model does not name, leaves where TLC stops unknown.
+/// TLC counts a pruned successor it generated, and one whose CONSTRAINT or ACTION_CONSTRAINT
+/// check failed, but not one whose evaluation in Next failed, which it never generated
+fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: &dyn Fn(u64) -> AtStop) -> (Option<FirstStop<P::St>>, bool) {
     match o {
-        Other::Failed(_) => match P::overflow_action(from, PrunedChecks::Checked).and_then(OverflowAction::failed) {
-            Some(f) if Raised::of(Some(f.fault)).is_some() => (placed(Failure::Raised), true),
+        Other::Failed(g) => match P::overflow_action(from, PrunedChecks::Checked) {
+            Some(OverflowAction::Slot { fault, stage, .. }) if Raised::of(Some(fault)).is_some() => {
+                let generated = match stage {
+                    Stage::Next => g.saturating_sub(1),
+                    Stage::Pruning => g,
+                };
+                (Some(FirstStop::Placed(Stop { failure: Failure::Raised, at: at(generated), rebuild: Rebuild::Clean })), true)
+            }
             _ => (Some(FirstStop::Unplaced), true),
         },
-        Other::Pruned(_, code) => match PrunedFail::parse::<P>(code) {
+        Other::Pruned(g, code) => {
+            let placed = |failure| Some(FirstStop::Placed(Stop { failure, at: at(g), rebuild: Rebuild::Clean }));
+            match PrunedFail::parse::<P>(code) {
             PrunedFail::Invariant(c) => (placed(Failure::Invariant(c)), false),
             PrunedFail::Truncated => (Some(FirstStop::Unplaced), true),
             // a [][A]_v conjunct is checked only when the liveness pass ran
@@ -750,7 +759,8 @@ fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: AtStop) -> (Op
                 Some((fail, to)) => (placed(Failure::Action { fail, from: *from, to }), false),
                 None => (None, false),
             },
-        },
+            }
+        }
     }
 }
 
@@ -1078,13 +1088,7 @@ fn search<P: Spec>(
                         failed: e.failed_gen,
                     };
                     let meet = |o: Other, found: usize, dump: &mut Dump<P::St>, here: &mut bool, tail: &mut bool| -> Result<()> {
-                        // TLC counts a pruned successor it generated, but not one whose
-                        // evaluation failed, which it never generated
-                        let g = match o {
-                            Other::Pruned(g, _) => g,
-                            Other::Failed(g) => g.saturating_sub(1),
-                        };
-                        let (stop, failing) = other_stop::<P>(o, from, bound.actions, at(g, found, false));
+                        let (stop, failing) = other_stop::<P>(o, from, bound.actions, &|g| at(g, found, false));
                         *tail |= failing && *here;
                         if let Some(stop) = stop
                             && dump.first.clear()

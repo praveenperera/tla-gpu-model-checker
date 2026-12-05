@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 10, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 11, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -20,7 +20,9 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was; a runner reads all ten
+ * check was. Version 11 lets overflow_fault flag WS_FAULT_PRUNING, a failed check of the
+ * CONSTRAINT or ACTION_CONSTRAINT on the successor Next built, and appends
+ * decode_overflow_var, which decodes that successor; a runner reads all eleven
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -29,7 +31,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 10u
+#define WS_ABI_VERSION 11u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -42,6 +44,10 @@
 /* flags in a pruned state's code, beside an invariants_hold code or 1 + a property's index */
 #define WS_PRUNED_PROPERTY (1u << 28)
 #define WS_PRUNED_TRUNCATED (1u << 27)
+
+/* version 11: a flag in an overflow_fault code whose check is the CONSTRAINT's or
+   ACTION_CONSTRAINT's, on the successor Next built, which TLC counts as generated */
+#define WS_FAULT_PRUNING 4u
 
 /* flags in an invariants_hold code, beside 1 + the failing invariant's index */
 #define WS_INV_EVAL_ERROR (1u << 30)
@@ -227,7 +233,9 @@ typedef struct {
     /* version 7: for a model whose states hold interned handles, else NULL */
     const ws_model_intern *intern;
     /* version 8, optional: what stopped the slot overflow_slot names from state, 1 an encoding
-       overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell */
+       overflow, 2 an evaluation error, 3 a false Assert, or 0 when the model cannot tell; from
+       version 11 with WS_FAULT_PRUNING set when the check was the CONSTRAINT's or
+       ACTION_CONSTRAINT's */
     uint32_t (*overflow_fault)(void *ctx, const uint64_t *state);
     /* version 8, optional: the code, as overflow_fault's, of the first check that fails among
        the PROPERTY's [][A]_v conjuncts on s -> t, or 0 when none does or the model cannot tell */
@@ -244,6 +252,11 @@ typedef struct {
        short, UINT64_MAX - 2 for a branch count past MULT_MAX, else an entry of the
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
+    /* version 11, optional: variable var of the successor Next built from state whose
+       CONSTRAINT or ACTION_CONSTRAINT check stopped the slot overflow_slot names (overflow_fault
+       flags WS_FAULT_PRUNING), visited as decode_var visits a state's; nonzero when the model
+       cannot decode it or the check was Next's */
+    uint32_t (*decode_overflow_var)(void *ctx, const uint64_t *state, size_t var, const ws_value_visitor *v, void *user);
 } ws_model_vtable;
 
 #endif

@@ -47,6 +47,8 @@ pub mod trace;
 mod witness;
 
 pub use color_eyre::eyre::Result as ModelResult;
+/// The error a generated model's decoders give
+pub use color_eyre::eyre::Report as ModelError;
 pub use generated::{Registry, WithModel};
 
 // model/cset.rs asks cuda-oxide to unroll its scan; nothing to do on the CPU

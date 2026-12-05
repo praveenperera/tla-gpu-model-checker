@@ -22,7 +22,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use color_eyre::eyre::{Result, WrapErr, bail, eyre};
 use serde_json::{Map, Value, json};
 
-use crate::generated::{Failed, Fault, GenSink, InvFailure, OverflowAction, Spec};
+use crate::generated::{Failed, Fault, GenSink, InvFailure, OverflowAction, Spec, Stage};
 
 /// The kind of a compound TLA+ value, as a model's `trace::Kind`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -75,7 +75,6 @@ impl Val {
         }
     }
 
-    #[cfg(any(feature = "dynamic", test))]
     /// Appends the value as TLA+ text, the way TLC prints it and a generated model's
     /// `trace::Text` writes it
     pub fn write_tla(&self, out: &mut String) {
@@ -898,11 +897,15 @@ enum Shown<'a, St> {
         it: &'a [u64],
     },
     Init(usize),
+    /// The successor Next built whose CONSTRAINT or ACTION_CONSTRAINT check raised an error,
+    /// decoded as the run met it, one value per variable
+    Raised(&'a [Val]),
 }
 
 impl<St> Shown<'_, St> {
     fn decode<P: Spec<St = St>>(&self, i: usize) -> Result<Val> {
         match *self {
+            Shown::Raised(vals) => vals.get(i).cloned().ok_or_else(|| eyre!("the successor has no variable {i}")),
             Shown::Kept(s) => P::decode_var(s, i),
             // the generator leaves a value it cannot print undecoded, so its decoder visits nothing
             Shown::Pruned { from, slot, it } => P::decode_pruned_var(from, slot, it, i)
@@ -925,6 +928,10 @@ impl<St> Shown<'_, St> {
                 P::fmt_pruned_var(from, slot, it, i, out)
             }
             Shown::Init(j) => P::fmt_init_pruned_var(j, i, out),
+            Shown::Raised(_) => {
+                self.decode::<P>(i)?.write_tla(out);
+                Ok(())
+            }
         }
     }
 
@@ -981,6 +988,17 @@ fn action<P: Spec>(slot: Option<u32>) -> &'static str {
 /// The action that overflows from `last`, the `n`th state of a behavior, expanded again at
 /// its level as the search expanded it
 fn overflow_from<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks) -> Option<OverflowAction> {
+    overflow_and_successor::<P>(last, n, checks, false).0
+}
+
+/// The action that overflows from a state, and the variables of the successor TLC's trace
+/// ends at when one was asked for and the action raised its error on it
+type OverflowSuccessor = (Option<OverflowAction>, Option<Result<Vec<Val>>>);
+
+/// [`overflow_from`], and with `successor`, for an error TLC raised in a CONSTRAINT or
+/// ACTION_CONSTRAINT check on a successor Next built, that successor's variables, decoded under
+/// the same registers
+fn overflow_and_successor<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks, successor: bool) -> OverflowSuccessor {
     // naming the action expands the last state again, which prints nothing a second time,
     // from the registers the search expanded it with; a slot reads what a sibling before it
     // wrote, as in the search, so its Assert fails as it did there, and the registers are
@@ -992,9 +1010,19 @@ fn overflow_from<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks) -> Optio
     crate::rt::set_level(n as u64);
     crate::rt::expand_begin();
     let action = P::overflow_action(last, checks);
+    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval, stage: Stage::Pruning, .. }));
+    let vals = (successor && raised_in_pruning).then(|| {
+        (0..P::meta().var_names.len())
+            .map(|i| {
+                crate::rt::restore(&regs);
+                crate::rt::expand_begin();
+                P::decode_overflow_var(last, checks, i).wrap_err_with(|| format!("the successor whose CONSTRAINT or ACTION_CONSTRAINT check failed cannot print its {}", P::meta().var_names[i]))
+            })
+            .collect()
+    });
     crate::rt::mute(was);
     crate::rt::restore(&regs);
-    action
+    (action, vals)
 }
 
 /// How the successor of the last of `states` failed, for a behavior that stopped on an
@@ -1043,20 +1071,29 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
     crate::progress::pause();
     // an overflow's site: what its failed check was, when the model names it
     let mut site = None;
+    // the successor TLC's trace ends at when a CONSTRAINT or ACTION_CONSTRAINT check on it
+    // raised the error, with the slot that built it
+    let mut raised: Option<(Vec<Val>, u32)> = None;
     let (kind, name, head) = match (path.target, inv) {
         (Target::Deadlock, _) => ("deadlock", None, "Error: Deadlock reached.".to_string()),
         (Target::Overflow, _) => {
             let last = path.states.last().ok_or_else(|| eyre!("an empty trace"))?;
             let n = path.states.len();
-            match overflow_from::<P>(last, n, checks).ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
-                OverflowAction::Slot { slot, fault, site: s } => {
+            let (action, vals) = overflow_and_successor::<P>(last, n, checks, true);
+            match action.ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
+                OverflowAction::Slot { slot, fault, site: s, stage } => {
                     site = s;
                     let a = op_name(slot_name::<P>(slot));
-                    let head = match fault {
-                        Fault::Overflow => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
+                    if let Some(vals) = vals {
+                        raised = Some((vals?, slot));
+                    }
+                    let head = match (fault, stage) {
+                        (Fault::Overflow, _) => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
-                        Fault::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
-                        Fault::Eval => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
+                        (Fault::Assert, Stage::Next) => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
+                        (Fault::Eval, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
+                        (Fault::Assert, Stage::Pruning) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT or ACTION_CONSTRAINT on the successor of state {n} that action {a} built"),
+                        (Fault::Eval, Stage::Pruning) => format!("Error: Evaluating the CONSTRAINT or ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
                     };
                     (fault.kind(), Some(a), head)
                 }
@@ -1072,7 +1109,10 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
     };
     // TLC words a false invariant or initial-state property on an initial state apart
     let lone_initial = matches!(inv, Some(InvFailure::Violated(_))) || matches!(path.target, Target::Property(PropertyKind::Initial, _));
-    let shown = shown_of::<P>(path)?;
+    let mut shown = shown_of::<P>(path)?;
+    if let Some((vals, slot)) = &raised {
+        shown.push((Shown::Raised(vals), Some(*slot)));
+    }
     let n = shown.len();
     // TLC reports an initial state's error evaluating an invariant as one computing the
     // initial states

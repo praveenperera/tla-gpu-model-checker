@@ -1890,8 +1890,9 @@ impl<'a> Tr<'a, '_> {
                 self.b.ins().store(fl, g, sink, sink_layout::GENERATED);
             }
             SinkCall::Overflow => {
-                // counted, with the states emitted before the first, so the host places the
-                // first failure among the successors and counts the rest
+                // counted, with the states emitted and the successors generated before the
+                // first, so the host places the first failure among the kept successors and
+                // the pruned ones, and counts the rest
                 let ov = self
                     .b
                     .ins()
@@ -1904,6 +1905,18 @@ impl<'a> Tr<'a, '_> {
                 let first = self.b.ins().icmp_imm_s(IntCC::Equal, ov, 0);
                 let at = self.b.ins().select(first, len, at);
                 self.b.ins().store(fl, at, sink, sink_layout::OVERFLOW_AT);
+                let generated = self
+                    .b
+                    .ins()
+                    .load(types::I64, fl, sink, sink_layout::GENERATED);
+                let gen_at = self
+                    .b
+                    .ins()
+                    .load(types::I64, fl, sink, sink_layout::OVERFLOW_GEN);
+                let gen_at = self.b.ins().select(first, generated, gen_at);
+                self.b
+                    .ins()
+                    .store(fl, gen_at, sink, sink_layout::OVERFLOW_GEN);
                 let ov = self.b.ins().iadd_imm_s(ov, 1);
                 self.b.ins().store(fl, ov, sink, sink_layout::OVERFLOW);
             }

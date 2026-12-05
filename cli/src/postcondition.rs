@@ -12,8 +12,9 @@
 //!
 //! What warpspec cannot count as TLC does, it leaves unknown, and a POSTCONDITION reading it
 //! is refused rather than given a different number: the counts of a breadth-first search
-//! stopped by a violation (TLC's depend on its workers' timing), and the `behavior` and
-//! `actions` records of a simulation's `TLCGet("stats")`
+//! stopped by a violation (TLC's depend on its workers' timing), and what a simulation's
+//! `TLCGet("stats")` counts of the walks themselves: `generated`, `levelmean`,
+//! `levelvariance`, `behavior` and `actions`
 //!
 //! The cfg's `_POSSIBLE` predicates are checked here too, before the POSTCONDITIONs, as TLC
 //! checks them: the runner's labeled search writes what TLC evaluates them on, up to where
@@ -390,7 +391,7 @@ pub fn replay_witnesses(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<bool, Stop> {
-    let mut req = request(possible_log, check.flags.workers.get(), draft, verdict);
+    let mut req = request(possible_log, draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
     }
@@ -448,7 +449,7 @@ pub fn apply_finalizers(
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) -> Result<(), Stop> {
-    let mut req = request(possible_log, check.flags.workers.get(), draft, verdict);
+    let mut req = request(possible_log, draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
     }
@@ -588,18 +589,13 @@ fn stop_before(why: String, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdic
 
 /// What the generator reads: `{"counters", "stats", "stats_unknown", "missing",
 /// "counterexample", "possible_log"}`, to which `apply` adds the generation's I/O record as
-/// `assumed_io`. `workers` are TLC's
-fn request(
-    possible_log: Option<&std::path::Path>,
-    workers: u32,
-    draft: &Draft,
-    verdict: &Verdict,
-) -> Value {
+/// `assumed_io`
+fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verdict) -> Value {
     let mut unknown = json!({});
     let (counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
             Some(r) => {
-                let (stats, why) = simulation_stats(r, workers);
+                let (stats, why) = simulation_stats(r);
                 unknown = why;
                 // TLC's simulator counts no distinct states and keeps no queue
                 let duration = r.seconds as i64;
@@ -637,49 +633,55 @@ fn request(
     })
 }
 
-/// TLC's simulator's `TLCGet("stats")` (`Simulator.getStatistics`) for run `r` on TLC's
-/// `workers`: the fields it gives as TLC counts them, and why it cannot give each other field
-/// of TLC's record. Its `behavior` and `actions` records are TLC's action statistics, which
-/// warpspec does not keep, and its levels fold in the order TLC's workers finish behaviors in,
-/// which only one worker fixes
-fn simulation_stats(r: &crate::outcome::SimRun, workers: u32) -> (Value, Value) {
+/// The fields of TLC's simulator's `TLCGet("stats")` that count what its walks did, which
+/// warpspec's walks do not reproduce, each with why. TLC picks an action, then a successor of
+/// it, with its own generator, and counts only the successors of the actions it tried, while
+/// warpspec draws among all of Next's successors with its own: even on one worker with the same
+/// seed the behaviors, their lengths and the states generated differ, so these are unknown
+/// rather than warpspec's own numbers posing as TLC's
+const SIMULATION_UNKNOWN: [(&str, &str); 5] = [
+    (
+        "generated",
+        "TLC's simulator counts the successors of the actions it picks at random, which warpspec's walks do not reproduce",
+    ),
+    (
+        "levelmean",
+        "TLC's simulator folds the lengths of the behaviors it picks at random, which warpspec's walks do not reproduce",
+    ),
+    (
+        "levelvariance",
+        "TLC's simulator folds the lengths of the behaviors it picks at random, which warpspec's walks do not reproduce",
+    ),
+    (
+        "behavior",
+        "TLC's record of the actions its worker took in the behavior it walked last, which warpspec does not keep",
+    ),
+    (
+        "actions",
+        "TLC's statistics of the actions its simulation took, which warpspec does not keep",
+    ),
+];
+
+/// TLC's simulator's `TLCGet("stats")` (`Simulator.getStatistics`) for run `r`: the fields it
+/// gives as TLC counts them, and why it cannot give each other field of TLC's record
+/// ([`SIMULATION_UNKNOWN`])
+fn simulation_stats(r: &crate::outcome::SimRun) -> (Value, Value) {
     let duration = r.seconds as i64;
-    // TLC counts the failing behavior it started, which no level is folded for
+    // TLC counts the failing behavior it started too
     let traces = r.traces_completed + u64::from(r.failing_trace.is_some());
-    let mut stats = json!({
+    let stats = json!({
         "traces": traces,
         "duration": duration,
-        "generated": r.states_generated,
         "worker": 0,
         "distinct": -1,
         "distinctvalues": -1,
         "retries": -1,
     });
-    let mut unknown = json!({
-        "behavior": "TLC's record of the actions its worker took in the behavior it walked last, which warpspec does not keep",
-        "actions": "TLC's statistics of the actions its simulation took, which warpspec does not keep",
-    });
-    let levels = match (r.levels, workers) {
-        (Some(l), 1) => Ok(l),
-        (None, _) => Err(
-            "the run kept no behavior's own length, which TLC folds into the mean and variance of its behaviors' levels"
-                .to_string(),
-        ),
-        (Some(_), n) => Err(format!(
-            "each of TLC's {n} workers folds its behaviors' levels into the mean and variance as it finishes them, in an order warpspec does not reproduce; run with -workers 1"
-        )),
-    };
-    match levels {
-        Ok(l) => {
-            stats["levelmean"] = l.level_mean().into();
-            stats["levelvariance"] = l.level_variance(traces).into();
-        }
-        Err(why) => {
-            unknown["levelmean"] = why.clone().into();
-            unknown["levelvariance"] = why.into();
-        }
-    }
-    (stats, unknown)
+    let unknown = SIMULATION_UNKNOWN
+        .iter()
+        .map(|&(field, why)| (field.to_string(), Value::from(why)))
+        .collect();
+    (stats, Value::Object(unknown))
 }
 
 /// `TLCGet`'s counters and `TLCGet("stats")` for a search that ran to the end

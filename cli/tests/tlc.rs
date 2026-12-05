@@ -4426,7 +4426,8 @@ struct Agree {
 }
 
 /// What TLC and both CPU backends agree on where warpspec once answered differently: Init's
-/// Boolean disjunctions, the stop a witness search meets first and its totals, the startup
+/// Boolean disjunctions, the stop a witness search meets first and its totals, an error
+/// among pruned successors or in a CONSTRAINT or ACTION_CONSTRAINT, the startup
 /// values a VIEW and an ALIAS read, the simulator's behaviors per worker, a `-postCondition`
 /// module's scope and a `-userFile`'s offset (TLC 2026.11.28)
 const AGREE: &[Agree] = &[
@@ -4642,6 +4643,50 @@ const AGREE: &[Agree] = &[
         leaves: Some(("user.json", "2\n]")),
         backends: &BACKENDS,
     },
+    // Next keeps x = 1 and builds x = 2 for the CONSTRAINT to prune before its Assert fails,
+    // then x = 3 after it: TLC counts x = 2 and not x = 3, and the error's trace ends at x = 0
+    Agree {
+        files: &["FaultBetween.tla", "FaultBetween.cfg"],
+        seed: None,
+        args: &["FaultBetween"],
+        exit: 14,
+        says: &[
+            "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\n",
+            "3 states generated, 2 distinct states found, 1 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["State 2", "[Witness |->"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the CONSTRAINT's Assert fails on the x = 1 Next built, which TLC counts as generated and
+    // ends its trace at, before the _POSSIBLE predicate's own Assert reads the step
+    Agree {
+        files: &["ConstraintFault.tla", "ConstraintFault.cfg"],
+        seed: None,
+        args: &["ConstraintFault"],
+        exit: 14,
+        says: &[
+            "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["action possible", "State 3"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the same for the ACTION_CONSTRAINT's Assert on the step to x = 1
+    Agree {
+        files: &["ConstraintFault.tla", "ActionConstraintFault.cfg"],
+        seed: None,
+        args: &["-config", "ActionConstraintFault.cfg", "ConstraintFault"],
+        exit: 14,
+        says: &[
+            "Error: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["action possible", "State 3"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
 ];
 
 /// `text` with the location TLC gives each state's action, which warpspec does not, dropped
@@ -4765,6 +4810,113 @@ fn what_tlc_would_answer_unknowably_is_refused() {
             for s in lacks {
                 assert!(!text.contains(s), "{backend} {args:?}: {text}");
             }
+        }
+    }
+}
+
+/// A simulation whose POSTCONDITION reads what TLC's own walks counted: its files, the command
+/// line, and TLC's exit code and words for it
+struct WalkRead {
+    files: &'static [&'static str],
+    args: &'static [&'static str],
+    field: &'static str,
+    tlc_exit: i32,
+    tlc_says: &'static [&'static str],
+}
+
+/// TLC picks an action and then a successor with its own generator, so on one worker with the
+/// same seed it walks other behaviors than warpspec and counts other states: its levels vary
+/// where warpspec's happen not to (TLC exits 10 on VarianceZero), and it counts 3 states where
+/// warpspec's walk of both actions counts 4 (TLC exits 0)
+const WALK_READS: [WalkRead; 2] = [
+    WalkRead {
+        files: &["SimWalkStats.tla", "SimWalkStats.cfg"],
+        args: &[
+            "-simulate",
+            "num=10",
+            "-depth",
+            "3",
+            "-seed",
+            "1",
+            "-deadlock",
+            "SimWalkStats",
+        ],
+        field: "generated",
+        tlc_exit: 10,
+        tlc_says: &[
+            "<<14, 10, 3, 1>>\n",
+            "Error: Postcondition VarianceZero at line 9, col 17 to line 9, col 49 of module SimWalkStats is false.\n",
+        ],
+    },
+    WalkRead {
+        files: &[
+            "SimTwoActions.tla",
+            "SimTwoActions.cfg",
+            "SimTwoActionsOps.tla",
+        ],
+        args: &[
+            "-simulate",
+            "num=1",
+            "-depth",
+            "2",
+            "-seed",
+            "5",
+            "-postCondition",
+            "SimTwoActionsOps!OnlyThree",
+            "SimTwoActions",
+        ],
+        field: "generated",
+        tlc_exit: 0,
+        tlc_says: &["The number of states generated: 3\n"],
+    },
+];
+
+/// Each of [`WALK_READS`] stops on both CPU backends rather than answer from warpspec's walks
+#[test]
+fn a_simulation_s_walk_counts_are_not_tlcs() {
+    for c in &WALK_READS {
+        for backend in BACKENDS {
+            let work = workdir(c.files);
+            let args = [&["-workers", "1"][..], c.args].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {args:?}: {text}");
+            assert!(
+                text.contains(&format!(
+                    "TLCGet(\"stats\").{} in a POSTCONDITION: ",
+                    c.field
+                )) && text.contains("which warpspec's walks do not reproduce")
+                    && !text.contains("is false"),
+                "{backend} {args:?}: {text}"
+            );
+        }
+    }
+}
+
+/// TLC answers [`WALK_READS`] as they say, where TLC is at hand
+#[test]
+fn the_walk_counts_tlc_reads_are_its_own() {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
+        return;
+    };
+    for c in &WALK_READS {
+        let work = workdir(c.files);
+        let meta = work.path().join("meta");
+        let out = tlc_from(&cp, work.path(), &meta, c.args);
+        let text = stdout(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(c.tlc_exit),
+            "TLC {:?}: {text}",
+            c.args
+        );
+        for s in c.tlc_says {
+            assert!(
+                text.contains(s),
+                "TLC {:?} should say {s:?}: {text}",
+                c.args
+            );
         }
     }
 }

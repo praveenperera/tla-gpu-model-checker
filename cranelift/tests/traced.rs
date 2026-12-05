@@ -28,7 +28,7 @@ fn compare(
     name: &str,
     init: &[Vec<u64>],
     limit: usize,
-    rust: impl Fn(&[u64]) -> (Edges, Option<(u32, u32, u64)>),
+    rust: impl Fn(&[u64]) -> (Edges, Option<(u32, u32, u64, Vec<u64>)>),
 ) -> usize {
     let src = std::fs::read_to_string(format!(
         "{}/../model/gen/{name}.rs",
@@ -47,12 +47,17 @@ fn compare(
         assert_eq!(got, want, "{name}: state {s:x?}");
         // these models check no pruned state, so only a build that overflows fails
         let first = traced.first_failure(&s, None).map(|f| match f {
-            FirstFailure::Overflow { slot, fault, site } => (slot, fault, site),
+            FirstFailure::Overflow {
+                slot,
+                fault,
+                site,
+                it,
+            } => (slot, fault, site, it),
             FirstFailure::Pruned { .. } => panic!("{name}: asked for no pruned code"),
         });
         assert_eq!(
             first,
-            overflow.map(|(k, f, site)| (k, Some(f), site)),
+            overflow.map(|(k, f, site, it)| (k, Some(f), site, it)),
             "{name}: state {s:x?}"
         );
         compared += 1;
@@ -67,13 +72,13 @@ fn compare(
 
 macro_rules! rust_edges {
     ($m:ident) => {
-        |s: &[u64]| -> (Edges, Option<(u32, u32, u64)>) {
+        |s: &[u64]| -> (Edges, Option<(u32, u32, u64, Vec<u64>)>) {
             let st: $m::State = s.try_into().expect("a state");
             let mut out = Edges::new();
             $m::trace::successors(&st, |k, t| out.push((k, t.to_vec())));
             let mut first = None;
-            $m::trace::overflows(&st, false, |k, f, site| {
-                first.get_or_insert((k, f, site));
+            $m::trace::overflows(&st, false, |k, f, site, it| {
+                first.get_or_insert_with(|| (k, f, site, it.to_vec()));
             });
             (out, first)
         }

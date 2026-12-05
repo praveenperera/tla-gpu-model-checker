@@ -85,34 +85,6 @@ pub struct SimRun {
     /// Simulation time, without setup or compilation
     pub seconds: f64,
     pub states_per_s: f64,
-    /// TLC's fold of the completed behaviors' levels, when the run knows each behavior's;
-    /// only `TLCGet("stats")` reads it, so the JSON report leaves it out
-    #[serde(skip)]
-    pub levels: Option<LevelFold>,
-}
-
-/// TLC's running mean and sum of squared deviations of a simulation's levels, a behavior's
-/// level its last state's, capped at the depth (`Simulator.welfordM2AndMean`), folded in TLC's
-/// integer arithmetic over the completed behaviors in order, as the runner gives them
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct LevelFold {
-    /// The mean, as TLC reads it back: its low 32 bits, unsigned
-    pub mean: u32,
-    /// The sum, as TLC reads it back: its low 32 bits, unsigned
-    pub m2: u32,
-}
-
-impl LevelFold {
-    /// `TLCGet("stats").levelmean`
-    pub fn level_mean(self) -> i64 {
-        i64::from(self.mean)
-    }
-
-    /// `TLCGet("stats").levelvariance` once TLC started `traces` behaviors, the failing one
-    /// included: the sum over one more than them, rounded as Java's `Math.round`
-    pub fn level_variance(self, traces: u64) -> i64 {
-        (f64::from(self.m2) / (traces as f64 + 1.0) + 0.5).floor() as i64
-    }
 }
 
 /// Lasso dimensions for a temporal/liveness counterexample
@@ -1429,13 +1401,6 @@ fn simulation_of(v: &Value) -> Option<SimRun> {
         failing_trace: u("failing_trace"),
         seconds: v.get("seconds").and_then(Value::as_f64)?,
         states_per_s: f("states_per_s").unwrap_or(0.0),
-        levels: s.get("levels").and_then(|l| {
-            let w = |k: &str| l.get(k)?.as_u64().and_then(|n| u32::try_from(n).ok());
-            Some(LevelFold {
-                mean: w("mean")?,
-                m2: w("m2")?,
-            })
-        }),
     })
 }
 

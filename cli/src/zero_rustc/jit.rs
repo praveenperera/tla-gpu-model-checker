@@ -24,7 +24,7 @@ use std::sync::{Mutex, OnceLock};
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
-use tla_gpu_host::generated::{Fault, ModelCode, TRUNCATED_SITE};
+use tla_gpu_host::generated::{FAULT_PRUNING, Fault, ModelCode, TRUNCATED_SITE};
 use tla_gpu_host::model_abi::{
     self, ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Fairness, INV_EVAL_ERROR,
     INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LivenessCheck, LivenessTables,
@@ -101,9 +101,17 @@ impl JitModel {
         self.pruned_trace.get_or_init(|| match self.module() {
             // the decoders clone the module's functions, which recurses as deeply as compiling
             // them, on a search or trace thread
-            Some(module) => {
+            Some(module) if module.pruned_trace.is_some() => {
                 on_big_stack(|| Ok(Decoder::new(module))).unwrap_or_else(|e| Err(format!("{e:#}")))
             }
+            // a model that checks no pruned state lowers without the decoders, which a
+            // successor its CONSTRAINT raised an error on still needs
+            Some(_) => on_big_stack(|| {
+                let m = warpspec_lir::rust::lower_checking_pruned(self.src)
+                    .map_err(|b| eyre!("lower the model: {b}"))?;
+                Ok(Decoder::new(&m))
+            })
+            .unwrap_or_else(|e| Err(format!("{e:#}"))),
             None => Err("the model's IR did not lower again for the trace".into()),
         })
     }
@@ -541,6 +549,7 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
+        decode_overflow_var: Some(decode_overflow_var),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
@@ -720,21 +729,19 @@ unsafe extern "C" fn successors(
         if m.entry.rt_start.is_some() {
             // a model that calls the runtime hands each successor on as it builds it, so the
             // runner checks it before the next one prints or sets anything, as TLC does
-            let mut met = 0u64;
-            let mut each = |x: Forwarded<'_>| {
-                met += 1;
-                match x {
-                    // SAFETY: the ABI's emit contract; an overflow carries no state
-                    Forwarded::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
-                    // SAFETY: the ABI's emit contract; `t` is one aligned state
-                    Forwarded::State(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
-                    Forwarded::Pruned(code) => {
-                        // a failed check is no successor
-                        met -= 1;
-                        let word = u64::from(code);
-                        // SAFETY: the ABI's emit contract; the event's state is one word
-                        unsafe { emit(user, SUCC_PRUNED, &word) }
-                    }
+            // each in Next's order, the pruned successors too, so the first overflow comes
+            // after those generated before it
+            let mut each = |x: Forwarded<'_>| match x {
+                // SAFETY: the ABI's emit contract; an overflow carries no state
+                Forwarded::Overflow => unsafe { emit(user, SUCC_OVERFLOW, std::ptr::null()) },
+                // SAFETY: the ABI's emit contract; `t` is one aligned state
+                Forwarded::State(t) => unsafe { emit(user, SUCC_KEPT, t.as_ptr()) },
+                // SAFETY: the ABI's emit contract; a pruned successor carries no state
+                Forwarded::Constrained => unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) },
+                Forwarded::Pruned(code) => {
+                    let word = u64::from(code);
+                    // SAFETY: the ABI's emit contract; the event's state is one word
+                    unsafe { emit(user, SUCC_PRUNED, &word) }
                 }
             };
             // SAFETY: the ABI passes one state, which is not the buffer's, and the compiled
@@ -744,11 +751,6 @@ unsafe extern "C" fn successors(
                     (m.entry.successors)(s, sink);
                 })
             };
-            // the ones the CONSTRAINT pruned
-            for _ in 0..buf.generated_count().saturating_sub(met) {
-                // SAFETY: as above
-                unsafe { emit(user, SUCC_CONSTRAINED, std::ptr::null()) };
-            }
             return;
         }
         // SAFETY: the ABI passes one state, which is not the buffer's; the compiled code
@@ -843,11 +845,15 @@ enum Event<'a> {
 }
 
 /// The events of the successors in `buf`, in the order Next generated them: the kept ones
-/// with the overflows where the first came among them (the sink places only the first), the
-/// failed checks on pruned successors where they came, and the ones the CONSTRAINT pruned
-/// where the generated count at each kept state and failed check puts them
+/// with the overflows where the first came among them and among the pruned ones (the sink
+/// places only the first), the failed checks on pruned successors where they came, and the
+/// ones the CONSTRAINT pruned where the generated count at each kept state, failed check and
+/// first overflow puts them
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
     let at = buf.overflow_at().unwrap_or(usize::MAX);
+    // the successors generated before the first overflow, which the CONSTRAINT pruned unless
+    // an event before it counts them
+    let before_overflow = buf.overflow_generated().unwrap_or(0).saturating_sub(1);
     let mut pruned = buf.pruned().iter().peekable();
     // the successors the events so far count as generated
     let mut counted = 0u64;
@@ -869,6 +875,7 @@ fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
             }
         };
     let overflows = |f: &mut dyn FnMut(Event<'_>), counted: &mut u64| {
+        constrained(f, counted, before_overflow);
         for _ in 0..buf.overflow_count() {
             *counted += 1;
             f(Event::Overflow);
@@ -1018,6 +1025,45 @@ unsafe extern "C" fn decode_pruned_var(
     }
 }
 
+unsafe extern "C" fn decode_overflow_var(
+    ctx: *mut c_void,
+    s: *const u64,
+    var: usize,
+    v: *const ValueVisitor,
+    user: *mut c_void,
+) -> u32 {
+    let m = model(ctx);
+    let (Some(traced), Ok(decoder)) = (m.traced(), m.pruned_trace()) else {
+        return 1;
+    };
+    // SAFETY: the ABI passes one state and a valid visitor
+    let (st, v) = unsafe { (state(m, s), &*v) };
+    // the build `overflow_slot` names, which `overflow_fault` flags FAULT_PRUNING when its
+    // check ran on the successor Next built
+    let Some(FirstFailure::Overflow {
+        slot,
+        fault: Some(code),
+        it,
+        ..
+    }) = traced.first_failure(st, Some(PRUNED_TRUNCATED))
+    else {
+        return 1;
+    };
+    if code & FAULT_PRUNING == 0 {
+        return 1;
+    }
+    let arena = m.hosts.arena.as_deref().map(JitArena);
+    let host = arena.as_ref().map(|a| a as &dyn ArenaHost);
+    match decoder.successor_var_in(st, slot, &it, var, host) {
+        Ok(ops) => {
+            let sink = VisitSink { v, user };
+            ops.iter().for_each(|op| sink.op(op));
+            0
+        }
+        Err(_) => 1,
+    }
+}
+
 unsafe extern "C" fn decode_init_pruned_var(
     ctx: *mut c_void,
     j: usize,
@@ -1060,7 +1106,9 @@ unsafe extern "C" fn overflow_site(ctx: *mut c_void, s: *const u64) -> u64 {
 /// what stopped it as a `FAULT_*` code, and the site its failed check names
 fn first_overflow(traced: &TracedModel, st: &[u64]) -> Option<(u32, Option<u32>, Option<u64>)> {
     Some(match traced.first_failure(st, Some(PRUNED_TRUNCATED))? {
-        FirstFailure::Overflow { slot, fault, site } => (slot, fault, Some(site)),
+        FirstFailure::Overflow {
+            slot, fault, site, ..
+        } => (slot, fault, Some(site)),
         // a cut is a value the encoding cannot hold, whatever error a later build raises
         FirstFailure::Pruned { slot } => (slot, Some(Fault::Overflow.code()), Some(TRUNCATED_SITE)),
     })

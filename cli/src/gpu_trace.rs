@@ -209,9 +209,22 @@ pub fn finish(
         (Failure::Overflow, End::Overflow(_, site), Some(last))
             if *site != Some(tla_gpu_host::generated::TRUNCATED_SITE) =>
         {
-            match cpu_fault(rs, last) {
-                Some(warpspec_trace::FAULT_ASSERT) => Some(Failure::Raised { assert: true }),
-                Some(warpspec_trace::FAULT_EVAL) => Some(Failure::Raised { assert: false }),
+            let pruning = tla_gpu_host::generated::FAULT_PRUNING;
+            match cpu_fault(rs, last).map(|c| (c & !pruning, c & pruning != 0)) {
+                // TLC generated the successor whose CONSTRAINT or ACTION_CONSTRAINT check
+                // raised the error, and its trace ends there, at a state the GPU trace does not
+                // decode
+                Some((warpspec_trace::FAULT_ASSERT | warpspec_trace::FAULT_EVAL, true)) => {
+                    return Err(NoTrace::Gpu(
+                        "the error came from a CONSTRAINT or ACTION_CONSTRAINT check on a successor, which the GPU trace does not show".into(),
+                    ));
+                }
+                Some((warpspec_trace::FAULT_ASSERT, false)) => {
+                    Some(Failure::Raised { assert: true })
+                }
+                Some((warpspec_trace::FAULT_EVAL, false)) => {
+                    Some(Failure::Raised { assert: false })
+                }
                 _ => None,
             }
         }

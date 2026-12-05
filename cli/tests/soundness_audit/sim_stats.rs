@@ -1,8 +1,11 @@
 //! A simulation's `TLCGet("stats")` in a postcondition was a partial record that passed for
 //! TLC's: it lacked `behavior`, `actions` and `levelvariance`, and its `levelmean` was the
-//! states of a behavior rather than TLC's integer running mean of their levels. A field
-//! warpspec knows now reads as TLC's, and the whole record, its `DOMAIN` or a field warpspec
-//! does not know stops the check rather than answer what TLC does not
+//! states of a behavior rather than TLC's integer running mean of their levels. Then its
+//! `generated`, `levelmean` and `levelvariance` read warpspec's own walks, which are not TLC's:
+//! TLC picks an action and then a successor with its own generator, so even on one worker with
+//! the same seed it walks other behaviors and counts other states. A field warpspec knows now
+//! reads as TLC's, and the whole record, its `DOMAIN` or a field of TLC's walks stops the check
+//! rather than answer what TLC does not
 
 use crate::support::{BACKENDS, tlc, write_module};
 
@@ -19,48 +22,54 @@ fn simulate(
     tlc(dir, backend, &args)
 }
 
-/// TLC (2026.12.04): two behaviors of 3 states each fold to `levelmean` 3 and
-/// `levelvariance` 0, so `levelmean = 4` is false (exit 10) and the true statement holds
-/// (exit 0), with 7 states generated
+/// TLC (2026.12.04): two behaviors of 3 states each fold to `levelmean` 3, so `levelmean = 4`
+/// is false (exit 10), and its `traces` is 2 (exit 0), with 7 states generated. warpspec
+/// cannot know TLC's levels or generated states in general, so it stops on `levelmean` and
+/// `generated` (exit 1) and answers `traces` as TLC does
 #[test]
-fn a_simulation_s_levels_read_as_tlc_folds_them() {
+fn a_simulation_s_walk_counts_are_refused() {
     let dir = tempfile::tempdir().expect("temp dir");
     let d = dir.path();
     let spec = "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n";
+    for (name, post) in [
+        ("SimLevelMean", "TLCGet(\"stats\").levelmean = 4"),
+        ("SimLevelVariance", "TLCGet(\"stats\").levelvariance = 0"),
+        ("SimGeneratedStat", "TLCGet(\"stats\").generated = 7"),
+    ] {
+        write_module(d, name, &format!("{spec}Post == {post}"));
+        std::fs::write(
+            d.join(format!("{name}.cfg")),
+            "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+        )
+        .unwrap();
+    }
     write_module(
         d,
-        "SimLevelMean",
-        &format!("{spec}Post == TLCGet(\"stats\").levelmean = 4"),
+        "SimTracesOk",
+        &format!("{spec}Post == TLCGet(\"stats\").traces = 2"),
     );
     std::fs::write(
-        d.join("SimLevelMean.cfg"),
-        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
-    )
-    .unwrap();
-    write_module(
-        d,
-        "SimLevelOk",
-        &format!(
-            "{spec}Post == /\\ TLCGet(\"stats\").levelmean = 3\n\
-             \x20       /\\ TLCGet(\"stats\").levelvariance = 0\n\
-             \x20       /\\ TLCGet(\"stats\").traces = 2"
-        ),
-    );
-    std::fs::write(
-        d.join("SimLevelOk.cfg"),
+        d.join("SimTracesOk.cfg"),
         "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
     )
     .unwrap();
     for b in BACKENDS {
-        let (code, text) = simulate(d, b, "SimLevelMean", &[]);
-        assert_eq!(code, Some(10), "{b}: {text}");
-        assert!(
-            text.contains("Postcondition Post at line 6, col 9 to line 6, col 37 of module SimLevelMean is false.")
-                && text.contains("The number of states generated: 7"),
-            "{b}: {text}"
-        );
+        for (name, field) in [
+            ("SimLevelMean", "levelmean"),
+            ("SimLevelVariance", "levelvariance"),
+            ("SimGeneratedStat", "generated"),
+        ] {
+            let (code, text) = simulate(d, b, name, &[]);
+            assert_eq!(code, Some(1), "{b} {name}: {text}");
+            assert!(
+                text.contains(&format!("TLCGet(\"stats\").{field} in a POSTCONDITION: "))
+                    && text.contains("which warpspec's walks do not reproduce")
+                    && !text.contains("is false"),
+                "{b} {name}: {text}"
+            );
+        }
 
-        let (code, text) = simulate(d, b, "SimLevelOk", &[]);
+        let (code, text) = simulate(d, b, "SimTracesOk", &[]);
         assert_eq!(code, Some(0), "{b}: {text}");
         assert!(
             text.contains("The number of states generated: 7") && !text.contains("Postcondition"),

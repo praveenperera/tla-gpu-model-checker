@@ -218,81 +218,22 @@ struct Tally {
     steps: u64,
     generated: u64,
     max_depth: u64,
-    /// The steps of each completed behavior, in the order of their numbers, as runs of
-    /// `(steps, behaviors)`, which TLC's `levelmean` and `levelvariance` fold in that order
-    runs: Vec<(u64, u64)>,
 }
 
 impl Tally {
-    /// Counts a behavior that completed after `steps` steps, the next after those counted
+    /// Counts a behavior that completed after `steps` steps
     fn done(&mut self, steps: u64) {
         self.completed += 1;
         self.steps += steps;
         self.max_depth = self.max_depth.max(steps);
-        match self.runs.last_mut() {
-            Some((s, n)) if *s == steps => *n += 1,
-            _ => self.runs.push((steps, 1)),
-        }
     }
 
-    /// Adds the totals of the behaviors numbered after these
+    /// Adds the totals of other behaviors
     fn add(&mut self, o: &Tally) {
         self.completed += o.completed;
         self.steps += o.steps;
         self.generated += o.generated;
         self.max_depth = self.max_depth.max(o.max_depth);
-        for &(steps, n) in &o.runs {
-            match self.runs.last_mut() {
-                Some((s, m)) if *s == steps => *m += n,
-                _ => self.runs.push((steps, n)),
-            }
-        }
-    }
-}
-
-/// TLC's running mean and sum of squared deviations of its behaviors' levels
-/// (`Simulator.welfordM2AndMean`), which `TLCGet("stats")` reports as `levelmean` and
-/// `levelvariance`: Welford's algorithm in TLC's integer arithmetic, its mean a Java `int`
-/// and its sum the low 32 bits of a Java `long`, as TLC packs both into one `long`
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Levels {
-    mean: i32,
-    m2: u32,
-}
-
-impl Levels {
-    /// Folds in the behaviors of `runs`, numbered from 1 in order, each ending at TLC's level
-    /// of its last state: its steps plus one, as an initial state is level 1, but no more than
-    /// `depth` (`SimulationWorker.collectPostTrace`)
-    fn of(runs: &[(u64, u64)], depth: u64) -> Self {
-        let mut l = Self::default();
-        let mut n: u64 = 0;
-        for &(steps, count) in runs {
-            let level = i64::try_from(steps.saturating_add(1).min(depth)).unwrap_or(i64::MAX);
-            for _ in 0..count {
-                n += 1;
-                l.add(n, level);
-            }
-        }
-        l
-    }
-
-    /// Folds in the level `tl` of behavior `n`, as TLC's one worker does once that behavior
-    /// ends: `numOfGenTraces` is then `n`
-    fn add(&mut self, n: u64, tl: i64) {
-        let delta = tl.wrapping_sub(i64::from(self.mean));
-        // Java's `int += long` keeps the low 32 bits, and its long division truncates
-        let mean = (i64::from(self.mean).wrapping_add(delta / i64::try_from(n.max(1)).unwrap_or(i64::MAX))) as i32;
-        let m2 = i64::from(self.m2).wrapping_add(delta.wrapping_mul(tl.wrapping_sub(i64::from(mean))));
-        // `m2 << 32` keeps its low 32 bits, which `>>> 32` reads back unsigned
-        *self = Self { mean, m2: m2 as u32 };
-    }
-
-    /// The summary's `levels`: the mean's low 32 bits and the sum, both read unsigned as TLC
-    /// reads them, from which the CLI gives `levelmean` and, over the behaviors TLC started,
-    /// `levelvariance`
-    fn json(self) -> Value {
-        json!({ "mean": self.mean as u32, "m2": self.m2 })
     }
 }
 
@@ -542,9 +483,6 @@ fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<F
     let last = stop.into_inner();
     let mut total = Tally::default();
     let mut failure = None;
-    // in block order, so the behaviors' levels fold in the order of their numbers
-    let mut outs = outs;
-    outs.sort_by_key(|o| o.block);
     for o in outs.into_iter().filter(|o| o.block <= last) {
         total.add(&o.tally);
         if o.block == last {
@@ -604,8 +542,6 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
                 "mean_depth": if t.completed == 0 { 0.0 } else { t.steps as f64 / t.completed as f64 },
                 "states_per_s": generated as f64 / secs.max(1e-9),
                 "failing_trace": failing,
-                // a replayed behavior is not the run's, whose levels it does not know
-                "levels": sim.replay.is_none().then(|| Levels::of(&t.runs, plan.depth).json()),
             },
             "extra": {"threads": threads.get(), "inline": args.inline},
         })
@@ -878,22 +814,6 @@ mod tests {
 
     /// A seed's behaviors are fixed: these counts are the GPU tests' expectations too
     /// (metal/tests/sim.rs, lir/tests/cuda_host.rs), so CPU and GPU walk the same behaviors
-    /// TLC's integer Welford, worked by hand: levels 3, 1, 1 (the first capped at the depth)
-    /// leave a mean of 3, then 3 + (-2 / 2) = 2, then 2 + (-1 / 3) = 2, and a sum of 0, 2, 3
-    #[test]
-    fn levels_fold_as_tlc_folds_them() {
-        assert_eq!(Levels::of(&[(9, 1), (0, 2)], 3), Levels { mean: 2, m2: 3 });
-        // equal levels leave the mean at that level and no deviation
-        assert_eq!(Levels::of(&[(3, 2)], 3), Levels { mean: 3, m2: 0 });
-        assert_eq!(Levels::of(&[], 3), Levels::default());
-        let mut t = Tally::default();
-        for steps in [1, 0, 0, 1] {
-            t.done(steps);
-        }
-        assert_eq!(t.runs, [(1, 1), (0, 2), (1, 1)]);
-        assert_eq!(Levels::of(&t.runs, 5), Levels { mean: 2, m2: 2 });
-    }
-
     #[test]
     fn seeded_counts_are_fixed() {
         let sim = SimArgs { num_traces: 2000, depth: 30, seed: Some(7), replay: None };

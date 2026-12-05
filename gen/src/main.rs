@@ -2111,6 +2111,11 @@ pub struct Slot {
     /// What TLC still checks on the successor when CONSTRAINT or ACTION_CONSTRAINT prunes it;
     /// None for a slot whose successor is never pruned or has nothing to check
     pub pruned: Option<Pruned>,
+    /// The successor's values as a trace prints them, staged before they are packed, for a
+    /// trace that ends at a successor this slot built and never packed: one CONSTRAINT or
+    /// ACTION_CONSTRAINT prunes with a check that fails, or one whose evaluation raised an
+    /// error TLC stops on. None for a slot that builds no such successor
+    pub shown: Option<ShownSuccessor>,
     /// The CONSTRAINT conjuncts not compiled into bounds, staged over the successor's values
     /// before they are packed; None where they hold on every successor the slot builds
     pub constraint: Option<SlotConstraint>,
@@ -2154,12 +2159,18 @@ pub struct Pruned {
     /// Each `[][A]_v` conjunct, in `live::ACTION` order: its value and the checks that must
     /// hold for it to be defined, each with the kind of error its failure raises
     pub actions: Vec<(String, Vec<(String, stage::Kind)>)>,
-    /// The successor's value of each variable as a trace prints it, every runtime set literal
-    /// placed in a universe so its members print once and in order, or why it cannot be
-    /// printed, which costs only a trace ending in this successor
-    pub shown: BTreeMap<String, Result<V, String>>,
-    /// `stmts`, then those `shown` adds, which only the trace module runs
-    pub shown_stmts: Vec<String>,
+}
+
+/// A successor a slot builds as a trace prints it, from the values the slot computes rather
+/// than its packed form, since one a CONSTRAINT or ACTION_CONSTRAINT stops at need not fit
+/// the layout
+pub struct ShownSuccessor {
+    /// Each variable's value, every runtime set literal placed in a universe so its members
+    /// print once and in order, or why it cannot be printed, which costs only a trace ending
+    /// in this successor
+    pub vars: BTreeMap<String, Result<V, String>>,
+    /// The slot's statements, then those `vars` add, which only the trace module runs
+    pub stmts: Vec<String>,
 }
 
 impl Pruned {
@@ -4192,6 +4203,7 @@ fn compile_staged(
                 cx: p,
                 writes: Vec::new(),
                 pruned: None,
+                shown: None,
                 constraint: None,
                 ac_from,
             });
@@ -4210,6 +4222,7 @@ fn compile_staged(
                     cx: p,
                     writes: Vec::new(),
                     pruned: None,
+                    shown: None,
                     constraint: None,
                     ac_from,
                 });
@@ -4337,6 +4350,18 @@ fn compile_staged(
         } else {
             None
         };
+        let ac_from = ac_from.unwrap_or(b.checks.len());
+        // TLC's trace ends at the successor its CONSTRAINT or ACTION_CONSTRAINT raised an
+        // error on, which was never packed
+        let raises = rt_checks
+            || constraint
+                .as_ref()
+                .is_some_and(|c| c.checks.iter().any(|(_, k)| k.raises()))
+            || b.checks[ac_from..].iter().any(|(_, k)| k.raises());
+        let shown = (builds && (pruned.is_some() || raises)).then(|| {
+            let after = pruned.as_ref().map_or(&b.stmts, |p| &p.stmts);
+            stage_shown(&g, &b, after)
+        });
         // a family slot's guards over the subset it is at hold for some subsets only, so
         // they leave the enabled mask for the builder
         if !b.family.is_empty() {
@@ -4346,12 +4371,12 @@ fn compile_staged(
             b.pre = pre;
             b.post.splice(0..0, dep);
         }
-        let ac_from = ac_from.unwrap_or(b.checks.len());
         slots.push(Slot {
             label,
             cx: b,
             writes,
             pruned,
+            shown,
             constraint,
             ac_from,
         });
@@ -4612,11 +4637,11 @@ fn compile_staged(
         ));
     }
     for s in &slots {
-        let Some(p) = &s.pruned else { continue };
-        for (n, v) in &p.shown {
+        let Some(p) = &s.shown else { continue };
+        for (n, v) in &p.vars {
             if let Err(m) = v {
                 notes.push(format!(
-                    "{}: a counterexample trace ending in a successor it builds and CONSTRAINT or ACTION_CONSTRAINT prunes cannot print {n} ({m}); the check itself still runs",
+                    "{}: a counterexample trace ending in a successor it builds and CONSTRAINT or ACTION_CONSTRAINT prunes or fails on cannot print {n} ({m}); the check itself still runs",
                     s.label
                 ));
             }
@@ -4903,23 +4928,37 @@ fn stage_pruned<'a>(
         )?;
         actions.push(a);
     }
-    let stmts = cx.stmts.clone();
-    let mut shown = BTreeMap::new();
+    Ok(Pruned {
+        stmts: cx.stmts,
+        invs: each,
+        actions,
+    })
+}
+
+/// The successor slot `b` builds as a trace prints it, staged after the statements `after`,
+/// which start with the slot's own
+fn stage_shown(g: &Gen, b: &Cx, after: &[String]) -> ShownSuccessor {
+    let mut cx = Cx {
+        src: b.src,
+        stmts: after.to_vec(),
+        assigns: b.assigns.clone(),
+        primed: true,
+        no_family: true,
+        ..Default::default()
+    };
+    let mut vars = BTreeMap::new();
     for (n, v) in &b.assigns {
         let at = cx.stmts.len();
         let v = show(g, &mut cx, v);
         if v.is_err() {
             cx.stmts.truncate(at);
         }
-        shown.insert(n.clone(), v);
+        vars.insert(n.clone(), v);
     }
-    Ok(Pruned {
-        stmts,
-        invs: each,
-        actions,
-        shown,
-        shown_stmts: cx.stmts,
-    })
+    ShownSuccessor {
+        vars,
+        stmts: cx.stmts,
+    }
 }
 
 /// Why `show` gives no value for a set kept as sparse slots

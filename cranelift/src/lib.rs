@@ -156,8 +156,9 @@ impl std::error::Error for Error {}
 /// `states`). Code compiled with a [`Runtime`] also calls `grow` after each append, and reads
 /// `len` again after each call, so its `grow` may take the states out and set `len` to 0. It
 /// adds one to `generated` per successor Next generates, and one to `overflow` per successor
-/// whose value leaves the range its encoding holds, setting `overflow_at` to `len` at the first
-/// of those, so a host can place it among the states. It calls `pruned` with the code of each
+/// whose value leaves the range its encoding holds, setting `overflow_at` to `len` and
+/// `overflow_gen` to `generated` at the first of those, so a host can place it among the states
+/// and among the successors the CONSTRAINT pruned before it. It calls `pruned` with the code of each
 /// failed check on a successor the CONSTRAINT or ACTION_CONSTRAINT pruned, which only code
 /// lowered with its pruned checks reports. With each state it appends it writes `generated`,
 /// which counts that state, at `gen_at + len`, so a host can place the successors the
@@ -178,6 +179,9 @@ pub struct Sink {
     pub overflow_at: u64,
     pub pruned: unsafe extern "C" fn(*mut Sink, u32),
     pub gen_at: *mut u64,
+    /// The successors generated up to the first overflow, its own included; meaningful once
+    /// `overflow` is nonzero
+    pub overflow_gen: u64,
 }
 
 /// Byte offsets of [`Sink`]'s fields, as the compiled code addresses them
@@ -191,6 +195,7 @@ pub(crate) mod sink_layout {
     pub const OVERFLOW_AT: i32 = 48;
     pub const PRUNED: i32 = 56;
     pub const GEN_AT: i32 = 64;
+    pub const OVERFLOW_GEN: i32 = 72;
 }
 
 const _: () = {
@@ -203,6 +208,7 @@ const _: () = {
     assert!(std::mem::offset_of!(Sink, overflow_at) == sink_layout::OVERFLOW_AT as usize);
     assert!(std::mem::offset_of!(Sink, pruned) == sink_layout::PRUNED as usize);
     assert!(std::mem::offset_of!(Sink, gen_at) == sink_layout::GEN_AT as usize);
+    assert!(std::mem::offset_of!(Sink, overflow_gen) == sink_layout::OVERFLOW_GEN as usize);
 };
 
 /// A growable buffer of states behind a [`Sink`], for one `successors` call at a time
@@ -218,6 +224,8 @@ pub struct StateBuf {
     forward: Option<Forward>,
     /// The overflows `forward` has handed on
     forwarded_overflows: u64,
+    /// The successors `forward` has handed on as generated: kept, overflowed or pruned
+    forwarded_generated: u64,
     /// The failed checks on pruned successors since the last clear, in order
     pruned: Vec<PrunedAt>,
 }
@@ -243,6 +251,8 @@ pub enum Forwarded<'a> {
     Overflow,
     /// A successor the CONSTRAINT kept
     State(&'a [u64]),
+    /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned
+    Constrained,
     /// A successor the CONSTRAINT or ACTION_CONSTRAINT pruned failed a check TLC still makes
     /// on it, with this code
     Pruned(u32),
@@ -272,12 +282,14 @@ impl StateBuf {
                 overflow_at: 0,
                 pruned: pruned_state_buf,
                 gen_at: gens.as_mut_ptr(),
+                overflow_gen: 0,
             },
             words,
             store,
             gens,
             forward: None,
             forwarded_overflows: 0,
+            forwarded_generated: 0,
             pruned: Vec::new(),
         }
     }
@@ -290,6 +302,7 @@ impl StateBuf {
         self.sink.generated = 0;
         self.sink.overflow = 0;
         self.sink.overflow_at = 0;
+        self.sink.overflow_gen = 0;
         self.pruned.clear();
     }
 
@@ -325,9 +338,10 @@ impl StateBuf {
     }
 
     /// Runs `run` on an empty buffer's sink, handing `each` every state the compiled code
-    /// appends and every overflow it meets, in order, as soon as a model compiled with a
-    /// [`Runtime`] has appended the state after it, and the rest once `run` returns; the
-    /// buffer holds no states afterwards, and its counts are the call's
+    /// appends, every overflow it meets and every successor the CONSTRAINT prunes, in order,
+    /// as soon as a model compiled with a [`Runtime`] has appended the state after it, and the
+    /// rest once `run` returns; the buffer holds no states afterwards, and its counts are the
+    /// call's
     ///
     /// # Safety
     /// `run` may only call compiled code on the sink, which keeps the [`Sink`] contract
@@ -344,6 +358,7 @@ impl StateBuf {
         }
         self.clear();
         self.forwarded_overflows = 0;
+        self.forwarded_generated = 0;
         self.forward = Some(Forward {
             ctx: std::ptr::from_mut(each).cast(),
             each: call::<F>,
@@ -353,23 +368,46 @@ impl StateBuf {
         // SAFETY: the caller's contract
         unsafe { self.finish() };
         // code compiled without a runtime hands nothing on during the call, so its first
-        // overflow goes where it met it among the states
+        // overflow goes where it met it among the states and the pruned successors
         let pending = self.sink.overflow - self.forwarded_overflows;
         let at = match pending {
             0 => usize::MAX,
             _ => (self.sink.overflow_at as usize).min(self.len()),
         };
-        for (i, s) in self.store.chunks_exact(self.words).enumerate() {
-            if i == at {
-                (0..pending).for_each(|_| each(Forwarded::Overflow));
+        let first = self.forwarded_overflows == 0;
+        let mut counted = self.forwarded_generated;
+        let gen_first = self.sink.overflow_gen;
+        let overflows = |each: &mut F, counted: &mut u64| {
+            if first {
+                constrained_until(each, counted, gen_first.saturating_sub(1));
             }
+            for _ in 0..pending {
+                *counted += 1;
+                each(Forwarded::Overflow);
+            }
+        };
+        for (i, (s, &g)) in self
+            .store
+            .chunks_exact(self.words)
+            .zip(&self.gens)
+            .enumerate()
+        {
+            if i == at {
+                overflows(each, &mut counted);
+            }
+            constrained_until(each, &mut counted, g.saturating_sub(1));
+            counted += 1;
             each(Forwarded::State(s));
         }
         if at == self.len() {
-            (0..pending).for_each(|_| each(Forwarded::Overflow));
+            overflows(each, &mut counted);
         }
+        // the successors pruned after the last event
+        constrained_until(each, &mut counted, self.sink.generated);
         self.forwarded_overflows = self.sink.overflow;
+        self.forwarded_generated = counted;
         self.store.clear();
+        self.gens.clear();
     }
 
     /// Appends one state, as a Rust sink does
@@ -386,6 +424,7 @@ impl StateBuf {
     pub fn overflow(&mut self) {
         if self.sink.overflow == 0 {
             self.sink.overflow_at = self.len() as u64;
+            self.sink.overflow_gen = self.sink.generated;
         }
         self.sink.overflow += 1;
     }
@@ -413,6 +452,12 @@ impl StateBuf {
     /// The states emitted before the first overflow, or None without one
     pub fn overflow_at(&self) -> Option<usize> {
         self.overflowed().then_some(self.sink.overflow_at as usize)
+    }
+
+    /// The successors generated up to the first overflow, its own included, or None without
+    /// one: its place among every successor Next generated, kept or pruned, counted from 1
+    pub fn overflow_generated(&self) -> Option<u64> {
+        self.overflowed().then_some(self.sink.overflow_gen)
     }
 
     pub fn len(&self) -> usize {
@@ -444,9 +489,11 @@ unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
     let buf = unsafe { &mut *(sink as *mut StateBuf) };
     match buf.forward {
         Some(f) => {
-            // what came before it goes first
+            // what came before it goes first, its own slot's pruned successors included
             // SAFETY: the compiled code calls this only on the sink StateBuf::sink handed out
             unsafe { hand_on(buf, f) };
+            // SAFETY: as below
+            unsafe { hand_on_constrained(buf, f, buf.sink.generated) };
             // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
             unsafe { (f.each)(f.ctx, Forwarded::Pruned(code)) };
         }
@@ -467,19 +514,51 @@ unsafe extern "C" fn pruned_state_buf(sink: *mut Sink, code: u32) {
 unsafe fn hand_on(buf: &mut StateBuf, f: Forward) {
     let words = buf.words;
     // every state before this call was handed on, so the overflows since came before the
-    // states appended since
+    // states appended since; the first comes after the successors pruned before it
+    if buf.forwarded_overflows == 0 && buf.sink.overflow != 0 {
+        // SAFETY: the caller's contract
+        unsafe { hand_on_constrained(buf, f, buf.sink.overflow_gen.saturating_sub(1)) };
+    }
     for _ in buf.forwarded_overflows..buf.sink.overflow {
+        buf.forwarded_generated += 1;
         // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
         unsafe { (f.each)(f.ctx, Forwarded::Overflow) };
     }
     buf.forwarded_overflows = buf.sink.overflow;
     for k in 0..buf.sink.len as usize {
+        // SAFETY: the compiled code wrote each appended state's count at `gen_at`
+        let g = unsafe { *buf.sink.gen_at.add(k) };
+        // SAFETY: the caller's contract
+        unsafe { hand_on_constrained(buf, f, g.saturating_sub(1)) };
         // SAFETY: the caller's contract
         let s = unsafe { std::slice::from_raw_parts(buf.sink.states.add(k * words), words) };
+        buf.forwarded_generated += 1;
         // SAFETY: as above
         unsafe { (f.each)(f.ctx, Forwarded::State(s)) };
     }
     buf.sink.len = 0;
+}
+
+/// Hands on, through `f`, a [`Forwarded::Constrained`] for each successor generated before
+/// the `upto`th that is not handed on yet: those the CONSTRAINT pruned
+///
+/// # Safety
+/// As [`hand_on`]'s
+unsafe fn hand_on_constrained(buf: &mut StateBuf, f: Forward, upto: u64) {
+    while buf.forwarded_generated < upto {
+        buf.forwarded_generated += 1;
+        // SAFETY: `forward` set `f` from the callback it holds borrowed for the call
+        unsafe { (f.each)(f.ctx, Forwarded::Constrained) };
+    }
+}
+
+/// Hands `each` a [`Forwarded::Constrained`] for each successor generated before the `upto`th
+/// past the `counted` handed on, counting them
+fn constrained_until<F: FnMut(Forwarded<'_>)>(each: &mut F, counted: &mut u64, upto: u64) {
+    while *counted < upto {
+        *counted += 1;
+        each(Forwarded::Constrained);
+    }
 }
 
 unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {

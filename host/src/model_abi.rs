@@ -30,7 +30,10 @@
 //! `successors_batch`, which hands over a state's successors in one call, its kept states back
 //! to back, rather than an `emit` call per event. Version 10 appends `overflow_site`, which
 //! names what an overflowing action's failed check was; an older table loads with no site
-//! named
+//! named. Version 11 lets `overflow_fault` flag `FAULT_PRUNING` (4), a failed check of the
+//! CONSTRAINT or ACTION_CONSTRAINT on the successor Next built, and appends
+//! `decode_overflow_var`, which decodes that successor, so its trace ends at it as TLC's does;
+//! an older table names every failure as Next's
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -64,13 +67,13 @@ use crate::generated::{Fault, GenSink, InitStop, LiveCheck, LiveMeta, ModelCode,
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
 /// 6 with `intern`, version 8 is version 7 with `overflow_fault`, `action_fault` and
-/// `init_error`, version 9 is version 8 with `successors_batch`, and version 10 is version 9
-/// with `overflow_site`
+/// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9
+/// with `overflow_site`, and version 11 is version 10 with `decode_overflow_var`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -302,7 +305,9 @@ pub struct ModelVTable {
     pub intern: *const ModelIntern,
     /// Version 8, optional: what stopped the slot `overflow_slot` names from `state`, as
     /// `FAULT_*` (1 an encoding overflow, 2 an evaluation error, 3 a false Assert), or 0 when
-    /// the model cannot tell, which the runner reports as an overflow
+    /// the model cannot tell, which the runner reports as an overflow. From version 11 the code
+    /// may carry `FAULT_PRUNING` (4): the check was the CONSTRAINT's or ACTION_CONSTRAINT's, on
+    /// the successor Next built
     pub overflow_fault: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u32>,
     /// Version 8, optional: the `FAULT_*` code of the first check that fails among the
     /// PROPERTY's `[][A]_v` conjuncts on the transition `s -> t`, as `overflow_fault`'s, or 0
@@ -325,6 +330,11 @@ pub struct ModelVTable {
     /// `MULT_MAX`, and else an entry of the generator's `site:` table, from 1; or 0 when the
     /// model cannot name one
     pub overflow_site: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
+    /// Version 11, optional: variable `var` of the successor Next built from `state` whose
+    /// CONSTRAINT or ACTION_CONSTRAINT check stopped the slot `overflow_slot` names, as
+    /// `overflow_fault`'s `FAULT_PRUNING` says, visited as `decode_var` visits a state's; 0, or
+    /// nonzero when the model cannot decode it or the check was Next's
+    pub decode_overflow_var: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, var: usize, v: *const ValueVisitor, user: *mut c_void) -> u32>,
 }
 
 /// Where `ModelIntern::export` writes the arena's snapshot, in one or more pieces
@@ -410,6 +420,26 @@ type TracedPrunedFn = unsafe extern "C" fn(*mut c_void, *const u64, EmitPruned, 
 type DecodePrunedFn = unsafe extern "C" fn(*mut c_void, *const u64, u32, *const u64, usize, usize, *const ValueVisitor, *mut c_void) -> u32;
 type DecodeInitPrunedFn = unsafe extern "C" fn(*mut c_void, usize, usize, *const ValueVisitor, *mut c_void) -> u32;
 
+/// A model's `overflow_fault`, and whether its table's version lets the code flag a stage
+#[derive(Clone, Copy)]
+struct OverflowFault {
+    f: OverflowSlotFn,
+    stages: bool,
+}
+
+impl OverflowFault {
+    /// What stopped the build `overflow_slot` names from `s`, and where its check ran
+    ///
+    /// # Safety
+    /// The ABI's overflow_fault contract
+    unsafe fn of(self, ctx: *mut c_void, s: *const u64) -> (Fault, crate::generated::Stage) {
+        // SAFETY: the caller's contract
+        let code = unsafe { (self.f)(ctx, s) };
+        let code = if self.stages { code } else { code & !crate::generated::FAULT_PRUNING };
+        (Fault::from_code(code).unwrap_or(Fault::Overflow), crate::generated::Stage::of_code(code))
+    }
+}
+
 /// The callbacks of a model that checks pruned states
 #[derive(Clone, Copy)]
 struct PrunedFns {
@@ -448,7 +478,7 @@ struct Loaded {
     fingerprint: Fingerprint,
     live: Option<LiveFns>,
     overflow_slot: Option<OverflowSlotFn>,
-    overflow_fault: Option<OverflowSlotFn>,
+    overflow_fault: Option<OverflowFault>,
     action_fault: Option<ActionFaultFn>,
     /// The model's `runtime.start`, for a model that calls the checker's runtime
     rt_start: Option<unsafe extern "C" fn(*mut c_void)>,
@@ -457,6 +487,7 @@ struct Loaded {
     /// For a model whose states hold handles into an interned-value arena
     intern: Option<InternFns>,
     overflow_site: Option<OverflowSiteFn>,
+    decode_overflow_var: Option<DecodeFn>,
     meta: &'static SpecMeta,
     /// Init's states, `words` words each
     init: Vec<u64>,
@@ -664,6 +695,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         7 => std::mem::offset_of!(ModelVTable, overflow_fault),
         8 => std::mem::offset_of!(ModelVTable, successors_batch),
         9 => std::mem::offset_of!(ModelVTable, overflow_site),
+        10 => std::mem::offset_of!(ModelVTable, decode_overflow_var),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -687,11 +719,13 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     ensure!(vt.runtime.is_null() || vt.successors_batch.is_none(), "a model with a runtime table sets successors_batch");
     let decode = vt.decode_var.ok_or_else(|| required("decode_var"))?;
     let overflow_slot = vt.overflow_slot;
-    let overflow_fault = vt.overflow_fault;
+    // before version 11 a code's bits past `FAULT_*` meant nothing, so none flags a stage
+    let overflow_fault = vt.overflow_fault.map(|f| OverflowFault { f, stages: version >= 11 });
     let action_fault = vt.action_fault;
     // SAFETY: the caller's contract; an older table's zeroed field reads as no error
     let init_error = unsafe { text(vt.init_error, "init_error")? };
     let overflow_site = vt.overflow_site;
+    let decode_overflow_var = vt.decode_overflow_var;
     let fingerprint = match (vt.fingerprint, vt.canonicalize) {
         (Some(f), _) => Fingerprint::Model(f),
         (None, Some(c)) => Fingerprint::Canonical(c),
@@ -800,6 +834,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         pruned,
         intern,
         overflow_site,
+        decode_overflow_var,
         meta,
         init: init.states,
         padded: Mutex::new(HashMap::new()),
@@ -1508,6 +1543,13 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         Ok(())
     }
 
+    fn decode_overflow_var(s: &[u64; W], _: crate::trace::PrunedChecks, i: usize) -> Result<trace::Val> {
+        let l = model::<W>();
+        let f = l.decode_overflow_var.ok_or_else(|| eyre!("model library {} cannot decode the successor its CONSTRAINT or ACTION_CONSTRAINT stopped on", l.meta.name))?;
+        // SAFETY: the ABI's decode_overflow_var contract; the visitor's user outlives the call
+        decode_with(l, i, |user| unsafe { f(l.ctx, s.as_ptr(), i, &VISITOR, user) })
+    }
+
     fn overflow_action(s: &[u64; W], checks: crate::trace::PrunedChecks) -> Option<OverflowAction> {
         /// Whether a state's successors include an overflow event, or, in a run that checks
         /// pruned states, a pruned successor whose sequence its slot cut short, which leaves
@@ -1544,8 +1586,8 @@ impl<const W: usize> Spec for DynamicSpec<W> {
             }
             k => {
                 // SAFETY: the ABI's overflow_fault contract
-                let fault = l.overflow_fault.map_or(0, |f| unsafe { f(l.ctx, s.as_ptr()) });
-                Some(OverflowAction::Slot { slot: k - 1, fault: Fault::from_code(fault).unwrap_or(Fault::Overflow), site })
+                let (fault, stage) = l.overflow_fault.map_or((Fault::Overflow, crate::generated::Stage::Next), |f| unsafe { f.of(l.ctx, s.as_ptr()) });
+                Some(OverflowAction::Slot { slot: k - 1, fault, site, stage })
             }
         }
     }
@@ -1813,7 +1855,10 @@ mod tests {
         unsafe extern "C" fn overflow_fault(_: *mut c_void, s: *const u64) -> u32 {
             enter();
             match P::overflow_action(&Self::state(s), crate::trace::PrunedChecks::Checked) {
-                Some(OverflowAction::Slot { fault, .. }) => fault.code(),
+                Some(OverflowAction::Slot { fault, stage, .. }) => match stage {
+                    crate::generated::Stage::Next => fault.code(),
+                    crate::generated::Stage::Pruning => fault.code() | crate::generated::FAULT_PRUNING,
+                },
                 Some(OverflowAction::Unnamed) | None => 0,
             }
         }
@@ -1919,6 +1964,11 @@ mod tests {
             Self::visit(P::decode_init_pruned_var(j, i), v, user)
         }
 
+        unsafe extern "C" fn decode_overflow(_: *mut c_void, s: *const u64, i: usize, v: *const ValueVisitor, user: *mut c_void) -> u32 {
+            enter();
+            Self::visit(P::decode_overflow_var(&Self::state(s), crate::trace::PrunedChecks::Checked, i), v, user)
+        }
+
         /// The table, fingerprinting through the model's own hash when `own_fp` is set and
         /// through the runner's default otherwise
         fn vtable(own_fp: bool) -> *const ModelVTable {
@@ -1999,6 +2049,7 @@ mod tests {
                 intern: std::ptr::null(),
                 successors_batch: None,
                 overflow_site: Some(Self::overflow_site),
+                decode_overflow_var: Some(Self::decode_overflow),
             }))
         }
     }
