@@ -1806,7 +1806,7 @@ pub struct SlotConstraint {
 /// fit the layout
 pub struct Pruned {
     /// The slot's statements, then those these checks add
-    pub stmts: Vec<String>,
+    pub stmts: Vec<stage::Stmt>,
     /// The invariants, then the `[]P` properties, in `INVARIANT_NAMES` order
     pub invs: Vec<Invariant>,
     /// Each `[][A]_v` conjunct, in `live::ACTION` order: its value and the checks that must
@@ -1817,7 +1817,7 @@ pub struct Pruned {
     /// printed, which costs only a trace ending in this successor
     pub shown: BTreeMap<String, Result<V, String>>,
     /// `stmts`, then those `shown` adds, which only the trace module runs
-    pub shown_stmts: Vec<String>,
+    pub shown_stmts: Vec<stage::Stmt>,
 }
 
 impl Pruned {
@@ -1898,7 +1898,7 @@ pub struct Model {
 pub struct ViewCode {
     /// The definition the cfg's VIEW names, after substitution
     pub name: String,
-    pub stmts: Vec<String>,
+    pub stmts: Vec<stage::Stmt>,
     pub ok: String,
     pub writes: Vec<(usize, u32, u32, String)>,
     pub words: usize,
@@ -1911,7 +1911,7 @@ pub struct ViewCode {
 /// The cfg's INVARIANTs, then its `[]P` PROPERTIES, staged over `s`: the shared statements,
 /// then one entry per invariant in the order TLC checks them
 pub struct Invariants {
-    pub stmts: Vec<String>,
+    pub stmts: Vec<stage::Stmt>,
     pub each: Vec<Invariant>,
 }
 
@@ -2628,6 +2628,7 @@ fn new_gen<'a>(
         unrolled_members: std::cell::Cell::new(false),
         branch_cap: std::cell::Cell::new(usize::MAX),
         over_cap: std::cell::Cell::new(false),
+        unroll_sites: Default::default(),
         natives,
         evaluated,
         vars,
@@ -3485,6 +3486,20 @@ fn compile_staged(
     g.dead_actions.borrow_mut().clear();
     g.note_action(&cx);
     let brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
+    // no family loop level may span multiple slots, as each slot walks its loop in full before
+    // the next slot runs
+    {
+        let mut seen_levels: std::collections::HashSet<usize> = Default::default();
+        for b in &brs {
+            for l in &b.family {
+                if !seen_levels.insert(l.id) {
+                    bail!(
+                        "internal error: a runtime loop level was split across multiple action slots"
+                    );
+                }
+            }
+        }
+    }
     let actions = g.actions.take();
     let dead_actions = g.dead_actions.take();
     let mut slots = Vec::new();
@@ -4260,7 +4275,7 @@ fn stage_pruned<'a>(
         });
     }
     cx.primed = false;
-    let mut seen: std::collections::HashSet<String> = cx.stmts.iter().cloned().collect();
+    let mut seen: std::collections::HashSet<stage::Stmt> = cx.stmts.iter().cloned().collect();
     let mut actions = Vec::new();
     for (n, k) in &live.actions {
         let base = Cx {
@@ -8910,8 +8925,15 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
             .stack_size(crate::GEN_STACK)
             .spawn(move || {
                 let (m, _) = compile_model("recassert", &[("Main", body)], cfg).expect("generates");
-                let next: Vec<String> = m.slots.iter().flat_map(|s| s.cx.stmts.clone()).collect();
-                (next.join(" "), m.invariants.stmts.join(" "))
+                let next: Vec<String> = m
+                    .slots
+                    .iter()
+                    .flat_map(|s| s.cx.stmts.iter().map(ToString::to_string))
+                    .collect();
+                (
+                    next.join(" "),
+                    crate::stage::Stmt::join_rendered(&m.invariants.stmts),
+                )
             })
             .unwrap()
             .join()

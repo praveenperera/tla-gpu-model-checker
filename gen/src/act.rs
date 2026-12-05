@@ -271,8 +271,14 @@ impl<'a> Gen<'a> {
     /// normalized enumeration does: its cursor is 0 before the empty set and after each
     /// subset holds the next with bit 63 set. A range level's cursor is 0 before `a`, or
     /// one more than the offset from `a`
-    fn family(&self, br: &Cx, env: &Env<'a>, bounds: &'a [Bound]) -> R<Option<(Cx, Env<'a>)>> {
-        if br.init || br.no_family {
+    fn family(
+        &self,
+        br: &Cx,
+        env: &Env<'a>,
+        bounds: &'a [Bound],
+        site: usize,
+    ) -> R<Option<(Cx, Env<'a>)>> {
+        if br.init || br.no_family || self.unroll_sites.borrow().contains(&site) {
             return Ok(None);
         }
         let [b] = bounds else { return Ok(None) };
@@ -340,7 +346,8 @@ impl<'a> Gen<'a> {
                 let V::I(cur) = &x else { unreachable!() };
                 let has = self.t(&mut b0, "bool", format!("{lo} <= {hi}"));
                 let next = format!("if {cur} < {hi} {{ ({cur} - {lo} + 2) as u64 }} else {{ 0 }}");
-                b0.family.push(self.loop_level(cur.clone(), has, next));
+                b0.family
+                    .push(self.loop_level(site, cur.clone(), has, next));
                 xs.push(x);
             }
             if xs.len() == 1 {
@@ -354,7 +361,7 @@ impl<'a> Gen<'a> {
             }
             let set = self.ev(&mut b0, env, &b.set)?;
             if let V::Set(u, ws) = &set {
-                let Some((b1, x)) = self.member_level(br, b0, u, ws, it)? else {
+                let Some((b1, x)) = self.member_level(br, b0, u, ws, it, site)? else {
                     return Ok(None);
                 };
                 return Ok(Some(self.family_branch(br, b1, env, name, x)));
@@ -388,7 +395,7 @@ impl<'a> Gen<'a> {
                 _ => None,
             };
             if let Some(h) = listed {
-                let (cur, level) = self.h_level(&mut b0, &h);
+                let (cur, level) = self.h_level(&mut b0, &h, site);
                 b0.family.push(level);
                 cur
             } else {
@@ -417,7 +424,7 @@ impl<'a> Gen<'a> {
                     "if {sub} == {avail} {{ 0 }} else {{ (({sub} | !{avail}).wrapping_add(1) & {avail}) | (1u64 << 63) }}"
                 );
                 b0.family
-                    .push(self.loop_level(sub.clone(), "true".into(), next));
+                    .push(self.loop_level(site, sub.clone(), "true".into(), next));
                 V::Set(u, vec![(sub, may)])
             }
         };
@@ -454,6 +461,7 @@ impl<'a> Gen<'a> {
         u: &Rc<crate::cv::Univ>,
         ws: &[(String, u64)],
         it: &str,
+        site: usize,
     ) -> R<Option<(Cx, V)>> {
         let may: u32 = ws.iter().map(|(_, m)| m.count_ones()).sum();
         let unroll = if br.cursor.is_some() {
@@ -461,7 +469,13 @@ impl<'a> Gen<'a> {
         } else {
             self.action_unroll
         };
-        let copies = || b0.stmts.iter().map(String::len).sum::<usize>() * may as usize;
+        let copies = || {
+            b0.stmts
+                .iter()
+                .map(crate::stage::Stmt::rendered_len)
+                .sum::<usize>()
+                * may as usize
+        };
         if (may <= unroll && copies() <= FAMILY_COPY_BYTES) || br.family.len() >= FAMILY_LEVELS {
             if may > WITNESS_ELEMS && br.cursor.is_none() {
                 self.unrolled_members.set(true);
@@ -513,7 +527,7 @@ impl<'a> Gen<'a> {
             )
         });
         b0.family
-            .push(self.loop_level(cur.clone(), format!("({has})"), next));
+            .push(self.loop_level(site, cur.clone(), format!("({has})"), next));
         Ok(Some((b0, V::E(u.clone(), cur))))
     }
 
@@ -578,7 +592,7 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
-            Ast::Quant(false, bounds, body) => self.enumerate_exists(bounds, body, env, br),
+            Ast::Quant(false, bounds, body) => self.enumerate_exists(e, bounds, body, env, br),
             Ast::Quant(true, bounds, body) => self.enumerate_every(bounds, body, env, br),
             Ast::If(c, a, b) => self.enumerate_if(br, env, c, a, Some(b)),
             // TLC walks Q as an action where P holds, so a fork in Q is searched with the
@@ -708,22 +722,212 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
-    fn enumerate_and(&self, xs: &'a [Ast], env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
-        let outer = self.cont.get();
-        let mut br = br;
+    /// Whether enumerating `e` may introduce a family loop level on a branch
+    fn may_introduce_family(&self, e: &Ast) -> bool {
+        match e {
+            Ast::Bool(_)
+            | Ast::Unchanged(_)
+            | Ast::Temporal("ENABLED", _)
+            | Ast::Bin("=", _, _) => false,
+            Ast::Bin("\\in", _, _) => self.interned(),
+            _ => true,
+        }
+    }
+
+    /// Runs `f` with `sites` added to `unroll_sites`, restoring the prior set on return
+    fn with_unroll_sites<T>(&self, sites: &[usize], f: impl FnOnce() -> T) -> T {
+        let mut added = Vec::new();
+        {
+            let mut set = self.unroll_sites.borrow_mut();
+            for &s in sites {
+                if set.insert(s) {
+                    added.push(s);
+                }
+            }
+        }
+        let r = f();
+        let mut set = self.unroll_sites.borrow_mut();
+        for s in added {
+            set.remove(&s);
+        }
+        r
+    }
+
+    /// Snapshot of action-enumeration side state, restored when a speculative family loop
+    /// attempt is discarded in favor of unrolling
+    fn snap_enum(&self) -> (Vec<String>, BTreeSet<String>, bool, bool) {
+        (
+            self.actions.borrow().clone(),
+            self.dead_actions.borrow().clone(),
+            self.unrolled_members.get(),
+            self.over_cap.get(),
+        )
+    }
+
+    fn restore_enum(&self, snap: &(Vec<String>, BTreeSet<String>, bool, bool)) {
+        *self.actions.borrow_mut() = snap.0.clone();
+        *self.dead_actions.borrow_mut() = snap.1.clone();
+        self.unrolled_members.set(snap.2);
+        self.over_cap.set(snap.3);
+    }
+
+    /// Finishes `rest` after a step that introduced new family levels past `outer_len`: if
+    /// `rest` splits any new level across multiple branches, collapses or fails a branch holding
+    /// one, or hits `branch_cap`, bans those levels' sites for `rerun_first` and retries so
+    /// TLC's per-member order holds across the whole conjunction
+    fn finish_family_conj(
+        &self,
+        saved: Cx,
+        mut mid: Vec<Cx>,
+        outer_len: usize,
+        snap: (Vec<String>, BTreeSet<String>, bool, bool),
+        mut rerun_first: impl FnMut(Cx) -> R<Vec<Cx>>,
+        mut run_rest: impl FnMut(Cx) -> R<Vec<Cx>>,
+    ) -> R<Vec<Cx>> {
+        let mut banned: Vec<usize> = Vec::new();
+        loop {
+            let mut new_bans: Vec<usize> = Vec::new();
+            let mut out = Vec::new();
+            let mut failed_err: Option<String> = None;
+            for m in mid {
+                let added: Vec<(usize, usize)> = m.family[outer_len..]
+                    .iter()
+                    .map(|l| (l.id, l.site))
+                    .collect();
+                let prev_cap = self.over_cap.get();
+                match run_rest(m) {
+                    Ok(ts) => {
+                        if !added.is_empty() {
+                            let bad_branch = ts.iter().any(|b| b.collapsed || b.failed.is_some());
+                            for &(id, site) in &added {
+                                let split = ts
+                                    .iter()
+                                    .filter(|b| b.family.iter().any(|l| l.id == id))
+                                    .count()
+                                    > 1;
+                                if (split || bad_branch)
+                                    && !banned.contains(&site)
+                                    && !new_bans.contains(&site)
+                                {
+                                    new_bans.push(site);
+                                }
+                            }
+                        }
+                        if new_bans.is_empty() {
+                            out.extend(ts);
+                            if let Err(err) = self.within_cap(&out) {
+                                failed_err = Some(err);
+                                break;
+                            }
+                        }
+                    }
+                    Err(err) => {
+                        if !added.is_empty() && self.over_cap.get() {
+                            self.over_cap.set(prev_cap);
+                            for &(_, site) in &added {
+                                if !banned.contains(&site) && !new_bans.contains(&site) {
+                                    new_bans.push(site);
+                                }
+                            }
+                            if !new_bans.is_empty() {
+                                break;
+                            }
+                        }
+                        failed_err = Some(err);
+                        break;
+                    }
+                }
+            }
+            if new_bans.is_empty() {
+                return match failed_err {
+                    Some(err) => Err(err),
+                    None => Ok(out),
+                };
+            }
+            self.restore_enum(&snap);
+            banned.extend(new_bans);
+            mid = self.with_unroll_sites(&banned, || rerun_first(saved.clone()))?;
+        }
+    }
+
+    fn enumerate_and(&self, xs: &'a [Ast], env: &Env<'a>, mut br: Cx) -> R<Vec<Cx>> {
         br.act.fixed |= xs.len() > 1;
+        self.enumerate_conj(xs, env, br)
+    }
+
+    fn enumerate_conj(&self, xs: &'a [Ast], env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
+        let outer = self.cont.get();
         let mut brs = vec![br];
         for (i, x) in xs.iter().enumerate() {
+            let rest = &xs[i + 1..];
+            let has_rest = !rest.is_empty();
+            let may_fam = has_rest && self.may_introduce_family(x);
             let mut next = Vec::new();
+            let mut finished_rest = false;
             for b in brs {
                 if b.failed.is_some() || b.dead {
                     next.push(b);
                     continue;
                 }
-                self.cont.set(outer || i + 1 < xs.len());
+                if !may_fam || b.witness || b.no_family {
+                    self.cont.set(outer || has_rest);
+                    let r = self.enumerate(x, env, b);
+                    self.cont.set(outer);
+                    let r = r?;
+                    if finished_rest {
+                        for m in r {
+                            next.extend(self.enumerate_conj(rest, env, m)?);
+                            self.within_cap(&next)?;
+                        }
+                    } else {
+                        next.extend(r);
+                    }
+                    continue;
+                }
+                let outer_len = b.family.len();
+                let saved = b.clone();
+                let snap = self.snap_enum();
+                self.cont.set(true);
                 let r = self.enumerate(x, env, b);
                 self.cont.set(outer);
-                next.extend(r?);
+                let mid = r?;
+                if !mid.iter().any(|m| m.family.len() > outer_len) {
+                    if finished_rest {
+                        for m in mid {
+                            next.extend(self.enumerate_conj(rest, env, m)?);
+                            self.within_cap(&next)?;
+                        }
+                    } else {
+                        next.extend(mid);
+                    }
+                    continue;
+                }
+                if !finished_rest {
+                    let prev = std::mem::take(&mut next);
+                    for p in prev {
+                        next.extend(self.enumerate_conj(rest, env, p)?);
+                        self.within_cap(&next)?;
+                    }
+                    finished_rest = true;
+                }
+                let tail = self.finish_family_conj(
+                    saved,
+                    mid,
+                    outer_len,
+                    snap,
+                    |b0| {
+                        self.cont.set(true);
+                        let r = self.enumerate(x, env, b0);
+                        self.cont.set(outer);
+                        r
+                    },
+                    |m| self.enumerate_conj(rest, env, m),
+                )?;
+                next.extend(tail);
+                self.within_cap(&next)?;
+            }
+            if finished_rest {
+                return Ok(next);
             }
             brs = next;
             self.within_cap(&brs)?;
@@ -779,31 +983,35 @@ impl<'a> Gen<'a> {
     /// An action-level \\E: one fork per binding, staged as a loop where it can be
     fn enumerate_exists(
         &self,
+        e: &'a Ast,
         bounds: &'a [Bound],
         body: &'a Ast,
         env: &Env<'a>,
         br: Cx,
     ) -> R<Vec<Cx>> {
+        let site = e as *const Ast as usize;
         // a body the loop cannot stage, or whose forks it would undercount, or that
         // hits a fatal evaluation error on one iteration, unrolls
-        let fam = match self.family(&br, env, bounds) {
+        let fam = match self.family(&br, env, bounds, site) {
             // a domain TLC fails to evaluate fails the branch below
             Err(m) if m.starts_with(EVAL_ERROR) => None,
             r => r?,
         };
         let (outer, witness) = (br.family.len(), br.witness);
         if let Some((b, e2)) = fam {
+            let snap = self.snap_enum();
             let new: Vec<usize> = b.family[outer..].iter().map(|l| l.id).collect();
             // each branch is a slot that walks the domain on its own, all its members before
             // the next branch's, where TLC tries every branch at a member before the next
             // member; a witness search's loop tries them as TLC does
             let one_slot = |out: &[Cx]| {
                 witness
-                    || out
-                        .iter()
-                        .filter(|b| !b.dead && b.family.iter().any(|l| new.contains(&l.id)))
-                        .count()
-                        <= 1
+                    || new.iter().all(|&id| {
+                        out.iter()
+                            .filter(|b| b.family.iter().any(|l| l.id == id))
+                            .count()
+                            <= 1
+                    })
             };
             if let Ok(out) = self.enumerate(body, &e2, b)
                 && !out.iter().any(|b| b.collapsed || b.failed.is_some())
@@ -811,6 +1019,7 @@ impl<'a> Gen<'a> {
             {
                 return Ok(out);
             }
+            self.restore_enum(&snap);
         }
         let mut b0 = br;
         let mark = (b0.checks.len(), b0.err_at.len());
@@ -1032,7 +1241,7 @@ impl<'a> Gen<'a> {
                 return Ok(vec![b0]);
             };
             if let V::H(h) = &s {
-                return self.assign_h_member(b0, &v, h);
+                return self.assign_h_member(e, b0, &v, h);
             }
             let mark = (b0.checks.len(), b0.err_at.len());
             if let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
@@ -1173,14 +1382,20 @@ impl<'a> Gen<'a> {
 
     /// `v' \\in S` for an interned set `S`: a family level walks its members in TLC's
     /// order. Apart from `enumerate` so its frame stays small for deep recursion
-    fn assign_h_member(&self, mut b0: Cx, v: &str, h: &str) -> R<Vec<Cx>> {
+    fn assign_h_member(&self, e: &'a Ast, mut b0: Cx, v: &str, h: &str) -> R<Vec<Cx>> {
+        let site = e as *const Ast as usize;
+        if b0.no_family || self.unroll_sites.borrow().contains(&site) {
+            return Err(format!(
+                "{v}' \\in S over a set of interned values cannot be kept as a loop here without reordering successors"
+            ));
+        }
         if b0.family.len() >= FAMILY_LEVELS {
             return Err(format!(
                 "{v}' \\in S over a set of interned values needs a loop level, \
                  past the {FAMILY_LEVELS} levels of an action"
             ));
         }
-        let (cur, level) = self.h_level(&mut b0, h);
+        let (cur, level) = self.h_level(&mut b0, h, site);
         b0.family.push(level);
         b0.act.fixed = true;
         b0.label.push(format!("{v}'=*"));
@@ -1471,29 +1686,95 @@ impl<'a> Gen<'a> {
         combos: Vec<(Env<'a>, V, Vec<String>)>,
         b0: Cx,
     ) -> R<Vec<Cx>> {
+        self.enumerate_all_slice(body, &combos, b0)
+    }
+
+    fn enumerate_all_one(&self, body: &'a Ast, e2: &Env<'a>, g: &V, b: Cx) -> R<Vec<Cx>> {
+        let mut out = Vec::new();
+        match g {
+            V::C(CV::Bool(true)) => out.extend(self.enumerate(body, e2, b)?),
+            V::C(CV::Bool(false)) => out.push(b),
+            _ => {
+                // an element outside a runtime domain has no instance
+                if let Some(x) = self.guard(b.clone(), g.clone())? {
+                    out.extend(self.enumerate(body, e2, x)?);
+                }
+                let mut b1 = b;
+                let used = b1.used_prime;
+                let ng = self.not(&mut b1, g.clone())?;
+                b1.used_prime = used;
+                out.extend(self.guard(b1, ng)?);
+            }
+        }
+        Ok(out)
+    }
+
+    fn enumerate_all_slice(
+        &self,
+        body: &'a Ast,
+        combos: &[(Env<'a>, V, Vec<String>)],
+        b0: Cx,
+    ) -> R<Vec<Cx>> {
         let mut brs = vec![b0];
-        for (e2, g, _) in combos {
+        let may_fam = self.may_introduce_family(body);
+        for (i, (e2, g, _)) in combos.iter().enumerate() {
+            let rest = &combos[i + 1..];
+            let has_rest = !rest.is_empty();
             let mut next = Vec::new();
+            let mut finished_rest = false;
             for b in brs {
                 if b.failed.is_some() || b.dead {
                     next.push(b);
                     continue;
                 }
-                match &g {
-                    V::C(CV::Bool(true)) => next.extend(self.enumerate(body, &e2, b)?),
-                    V::C(CV::Bool(false)) => next.push(b),
-                    _ => {
-                        // an element outside a runtime domain has no instance
-                        if let Some(x) = self.guard(b.clone(), g.clone())? {
-                            next.extend(self.enumerate(body, &e2, x)?);
+                if !has_rest || !may_fam || b.witness || b.no_family {
+                    let r = self.enumerate_all_one(body, e2, g, b)?;
+                    if finished_rest {
+                        for m in r {
+                            next.extend(self.enumerate_all_slice(body, rest, m)?);
+                            self.within_cap(&next)?;
                         }
-                        let mut b1 = b;
-                        let used = b1.used_prime;
-                        let ng = self.not(&mut b1, g.clone())?;
-                        b1.used_prime = used;
-                        next.extend(self.guard(b1, ng)?);
+                    } else {
+                        next.extend(r);
                     }
+                    continue;
                 }
+                let outer_len = b.family.len();
+                let saved = b.clone();
+                let snap = self.snap_enum();
+                let mid = self.enumerate_all_one(body, e2, g, b)?;
+                if !mid.iter().any(|m| m.family.len() > outer_len) {
+                    if finished_rest {
+                        for m in mid {
+                            next.extend(self.enumerate_all_slice(body, rest, m)?);
+                            self.within_cap(&next)?;
+                        }
+                    } else {
+                        next.extend(mid);
+                    }
+                    continue;
+                }
+                if !finished_rest {
+                    let prev = std::mem::take(&mut next);
+                    for p in prev {
+                        next.extend(self.enumerate_all_slice(body, rest, p)?);
+                        self.within_cap(&next)?;
+                    }
+                    finished_rest = true;
+                }
+                let tail = self.finish_family_conj(
+                    saved,
+                    mid,
+                    outer_len,
+                    snap,
+                    |b0| self.enumerate_all_one(body, e2, g, b0),
+                    |m| self.enumerate_all_slice(body, rest, m),
+                )?;
+                next.extend(tail);
+                self.within_cap(&next)?;
+            }
+            if finished_rest {
+                return Ok(next);
             }
             brs = next;
             self.within_cap(&brs)?;

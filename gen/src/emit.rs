@@ -6,7 +6,7 @@
 //! and `fingerprint`. Constants are baked in, so `Params` is empty, and Init is a table
 
 use crate::cv::{CV, Sym, Univ};
-use crate::stage::{Kind, SparseHelpers, V};
+use crate::stage::{Kind, SparseHelpers, Stmt, V};
 use crate::text;
 use crate::ty::{Lay, Pos, Ty};
 use crate::{InitFail, InitStop, Model, Pruned, Report, Slot};
@@ -14,46 +14,41 @@ use std::collections::{BTreeSet, HashMap, HashSet};
 use std::fmt::Write;
 use std::rc::Rc;
 
-/// The statements of `stmts` that `roots` depend on, in order
-pub fn needed(stmts: &[String], roots: &[&str]) -> Vec<String> {
-    fn temps(s: &str) -> Vec<String> {
-        let b = s.as_bytes();
-        let mut out = Vec::new();
-        let mut i = 0;
-        while i < b.len() {
-            if b[i] == b'v' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
-                let mut j = i + 1;
-                while j < b.len() && b[j].is_ascii_digit() {
-                    j += 1;
-                }
-                if j > i + 1 && (j == b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_')) {
-                    out.push(s[i..j].to_string());
-                }
-                i = j;
-            } else {
-                i += 1;
+/// Temp references (`v` followed by ASCII digits) appearing in `s`
+fn temps(s: &str) -> Vec<String> {
+    let b = s.as_bytes();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < b.len() {
+        if b[i] == b'v' && (i == 0 || !(b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_')) {
+            let mut j = i + 1;
+            while j < b.len() && b[j].is_ascii_digit() {
+                j += 1;
             }
+            if j > i + 1 && (j == b.len() || !(b[j].is_ascii_alphanumeric() || b[j] == b'_')) {
+                out.push(s[i..j].to_string());
+            }
+            i = j;
+        } else {
+            i += 1;
         }
-        out
     }
-    let mut def: HashMap<String, usize> = HashMap::new();
+    out
+}
+
+/// The statements of `stmts` that `roots` depend on, in order
+pub fn needed(stmts: &[Stmt], roots: &[&str]) -> Vec<Stmt> {
+    let mut def: HashMap<&str, usize> = HashMap::new();
     for (i, s) in stmts.iter().enumerate() {
-        let name = s
-            .trim_start_matches("let ")
-            .split(':')
-            .next()
-            .unwrap()
-            .to_string();
-        def.entry(name).or_insert(i);
+        def.entry(s.name.as_str()).or_insert(i);
     }
     let mut want: HashSet<usize> = HashSet::new();
     let mut stack: Vec<String> = roots.iter().flat_map(|r| temps(r)).collect();
     while let Some(t) = stack.pop() {
-        if let Some(&i) = def.get(&t)
+        if let Some(&i) = def.get(t.as_str())
             && want.insert(i)
         {
-            let rhs = stmts[i].split_once('=').map(|x| x.1).unwrap_or("");
-            stack.extend(temps(rhs));
+            stack.extend(temps(&stmts[i].expr));
         }
     }
     let mut idx: Vec<usize> = want.into_iter().collect();
@@ -65,47 +60,41 @@ pub fn needed(stmts: &[String], roots: &[&str]) -> Vec<String> {
 const ENABLED_LETS: usize = 512;
 
 /// Straight-line statements written into one block, each temp defined once: a statement
-/// another list already wrote is skipped, as a temp's name is its definition, and a `let`
-/// whose type and value repeat an earlier one's is dropped for the earlier temp, which the
-/// statements and roots after it read instead. The atoms of a liveness pass and the guards of
-/// the slots each restage what they read from a fresh staging, so most of their statements
+/// another list already wrote is skipped, as a temp's name is its definition, and a reusable
+/// binding whose type and value repeat an earlier one's is dropped for the earlier temp, which
+/// the statements and roots after it read instead. The atoms of a liveness pass and the guards
+/// of the slots each restage what they read from a fresh staging, so most of their statements
 /// repeat
 #[derive(Clone, Default)]
 pub struct Block {
     /// each dropped temp, and the temp that holds its value
     ren: HashMap<String, String>,
     defined: HashSet<String>,
-    /// each `type = value` written, and its temp
-    values: HashMap<String, String>,
+    /// each `(type, value)` written, and its temp
+    values: HashMap<(String, String), String>,
 }
 
 impl Block {
     /// `stmt` with the dropped temps it reads renamed, or None where it is not written
-    pub fn push(&mut self, stmt: &str) -> Option<String> {
-        let s = self.rename(stmt);
-        let Some(def) = s.strip_prefix("let ") else {
-            return Some(s);
-        };
-        let Some((name, rest)) = def.split_once(": ") else {
-            return Some(s);
-        };
-        if !self.defined.insert(name.to_string()) {
+    pub fn push(&mut self, stmt: &Stmt) -> Option<String> {
+        if !self.defined.insert(stmt.name.clone()) {
             return None;
         }
-        // a call into the runtime is its own each time (`rt::Gen::fresh`), and any call
-        // other than a pure method is kept as it is
-        let value = rest.strip_suffix(';').unwrap_or(rest);
-        if !is_temp(name) || !pure(value) {
-            return Some(s);
+        let expr = self.rename(&stmt.expr);
+        // runtime effects and local loops are marked non-reusable when staged (`Stmt::impure`)
+        if !stmt.reusable {
+            return Some(format!("let {}: {} = {};", stmt.name, stmt.ty, expr));
         }
-        match self.values.get(value) {
+        let key = (stmt.ty.clone(), expr);
+        match self.values.get(&key) {
             Some(t) => {
-                self.ren.insert(name.to_string(), t.clone());
+                self.ren.insert(stmt.name.clone(), t.clone());
                 None
             }
             None => {
-                self.values.insert(value.to_string(), name.to_string());
-                Some(s)
+                let rendered = format!("let {}: {} = {};", stmt.name, key.0, key.1);
+                self.values.insert(key, stmt.name.clone());
+                Some(rendered)
             }
         }
     }
@@ -144,52 +133,11 @@ impl Block {
     }
 }
 
-/// Whether `name` is a staging temp, `v` and digits
-fn is_temp(name: &str) -> bool {
-    name.len() > 1 && name.starts_with('v') && name[1..].bytes().all(|c| c.is_ascii_digit())
-}
-
-/// Whether `value` calls nothing but the pure integer methods the staging writes
-fn pure(value: &str) -> bool {
-    const PURE: &[&str] = &[
-        "wrapping_add",
-        "wrapping_sub",
-        "wrapping_mul",
-        "wrapping_shl",
-        "wrapping_shr",
-        "count_ones",
-        "trailing_zeros",
-        "leading_zeros",
-        "reverse_bits",
-        "min",
-        "max",
-        "abs",
-        "rem_euclid",
-        "div_euclid",
-    ];
-    let b = value.as_bytes();
-    let mut i = 0;
-    while i < b.len() {
-        if b[i] == b'(' && i > 0 && (b[i - 1].is_ascii_alphanumeric() || b[i - 1] == b'_') {
-            let mut j = i;
-            while j > 0 && (b[j - 1].is_ascii_alphanumeric() || b[j - 1] == b'_') {
-                j -= 1;
-            }
-            if j == 0 || b[j - 1] != b'.' || !PURE.contains(&&value[j..i]) {
-                return false;
-            }
-        }
-        i += 1;
-    }
-    true
-}
-
 /// Whether `root`, through the statements it depends on, reads temp `t`
-pub fn reads(stmts: &[String], root: &str, t: &str) -> bool {
-    let p = format!("let {t}:");
+pub fn reads(stmts: &[Stmt], root: &str, t: &str) -> bool {
     root.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_'))
         .any(|w| w == t)
-        || needed(stmts, &[root]).iter().any(|s| s.starts_with(&p))
+        || needed(stmts, &[root]).iter().any(|s| s.name == t)
 }
 
 fn conj(xs: &[String]) -> String {
@@ -1049,7 +997,7 @@ pub const FAULT_ASSERT: u32 = 3;
         writeln!(o, "{}", line.trim_end()).unwrap();
         for s in needed(&sl.cx.stmts, &roots) {
             if let Some(s) = block.push(&s) {
-                lets += usize::from(s.starts_with("let "));
+                lets += 1;
                 writeln!(o, "    {s}").unwrap();
             }
         }
@@ -1265,7 +1213,7 @@ pub fn invariants_hold(s: &State, p: &Params) -> u32 {
             let mut roots = roots_of(i);
             roots.extend(r.invariants[k].iter().map(String::as_str));
             for s in needed(&inv.stmts, &roots) {
-                if emitted.insert(s.clone()) {
+                if emitted.insert(s.name.clone()) {
                     writeln!(o, "    {s}").unwrap();
                 }
             }
@@ -2910,3 +2858,47 @@ pub mod trace {
     }
 }
 "#;
+
+#[cfg(test)]
+mod tests {
+    use super::{Block, needed, reads};
+    use crate::stage::Stmt;
+
+    #[test]
+    fn block_reuses_pure_stmts_and_keeps_impure_ones() {
+        let mut block = Block::default();
+        let a = Stmt::pure("v0".into(), "i64".into(), "s[0] as i64".into());
+        let b = Stmt::pure("v1".into(), "i64".into(), "s[0] as i64".into());
+        let c = Stmt::pure("v2".into(), "i64".into(), "v1.wrapping_add(1)".into());
+        let d = Stmt::impure("v3".into(), "u64".into(), "rt::pr_begin(true, 1u64)".into());
+        let e = Stmt::impure("v4".into(), "u64".into(), "rt::pr_begin(true, 1u64)".into());
+
+        assert_eq!(
+            block.push(&a).as_deref(),
+            Some("let v0: i64 = s[0] as i64;")
+        );
+        // repeated pure expression aliases v1 onto v0
+        assert_eq!(block.push(&b), None);
+        assert_eq!(
+            block.push(&c).as_deref(),
+            Some("let v2: i64 = v0.wrapping_add(1);")
+        );
+        // identical impure statements are never deduplicated
+        assert_eq!(
+            block.push(&d).as_deref(),
+            Some("let v3: u64 = rt::pr_begin(true, 1u64);")
+        );
+        assert_eq!(
+            block.push(&e).as_deref(),
+            Some("let v4: u64 = rt::pr_begin(true, 1u64);")
+        );
+        assert_eq!(block.rename("v1 + v2 + v4"), "v0 + v2 + v4");
+
+        let stmts = vec![a, b, c, d, e];
+        let keep = needed(&stmts, &["v2"]);
+        let names: Vec<&str> = keep.iter().map(|s| s.name.as_str()).collect();
+        assert_eq!(names, vec!["v1", "v2"]);
+        assert!(reads(&stmts, "v2", "v1"));
+        assert!(!reads(&stmts, "v2", "v0"));
+    }
+}

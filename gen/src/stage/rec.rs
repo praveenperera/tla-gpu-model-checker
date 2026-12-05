@@ -247,7 +247,7 @@ enum Comp {
 
 /// One step of the loop, staged over its packed state
 struct Step {
-    stmts: Vec<String>,
+    stmts: Vec<crate::stage::Stmt>,
     /// whether the base arm is taken
     stop: String,
     /// each component's next value
@@ -260,7 +260,7 @@ struct Step {
 
 /// What staging a loop body saves of the context around it
 struct Outer {
-    stmts: Vec<String>,
+    stmts: Vec<crate::stage::Stmt>,
     checks: Vec<(String, Kind)>,
     check_ix: HashMap<(String, CheckClass), CheckIx>,
     err_at: Vec<(String, usize, usize, usize, Kind)>,
@@ -313,7 +313,7 @@ impl Outer {
     }
 
     /// Restores the context, returning the body's statements and checks
-    fn leave(self, cx: &mut Cx) -> (Vec<String>, Vec<(String, Kind)>, bool) {
+    fn leave(self, cx: &mut Cx) -> (Vec<crate::stage::Stmt>, Vec<(String, Kind)>, bool) {
         let stmts = std::mem::replace(&mut cx.stmts, self.stmts);
         let checks = std::mem::replace(&mut cx.checks, self.checks);
         // a body that ended its branch or forked cannot be a loop's step, nor one that
@@ -870,7 +870,7 @@ impl<'a> Gen<'a> {
             let looped = format!(
                 "{{ let mut {src}: [u64; {w}] = [{first}]; let mut {fl}: u64 = 0; let mut {it}: u64 = 0; loop {{ {body} {flags}if {fl} != 0 || {stop} {{ break; }} {it} += 1; if {it} >= {MAX_ITERS} {{ {fl} |= 1 << {DEEP_BIT}; break; }} {src} = [{next}]; }} [{outs}] }}",
                 first = words(&first),
-                body = step.stmts.join(" "),
+                body = crate::stage::Stmt::join_rendered(&step.stmts),
                 stop = step.stop,
                 next = words(&step.words),
                 outs = outs.join(", "),
@@ -886,8 +886,11 @@ impl<'a> Gen<'a> {
                 self.mark_guarded();
                 format!("if {reach} {looped} else {{ [0u64; {}] }}", w + 1)
             };
-            cx.stmts
-                .push(format!("let {res}: [u64; {}] = {rhs};", w + 1));
+            cx.stmts.push(crate::stage::Stmt::impure(
+                res.clone(),
+                format!("[u64; {}]", w + 1),
+                rhs,
+            ));
             let fword = format!("{res}[{w}]");
             for (bit, kind) in kinds.iter().enumerate() {
                 self.check(cx, format!("(({fword} >> {bit}) & 1) == 0"), *kind);

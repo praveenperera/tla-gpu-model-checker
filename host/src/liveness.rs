@@ -934,13 +934,13 @@ fn explore<P: Spec>(
                             run.dedup_by(|b, a| a.0 == b.0 && a.0 < src);
                         }
                     } else {
-                        // TLC keeps an edge per successor, the stutter after the generated ones,
-                        // and which of several edges to one state of the graph counts depends on
-                        // their order (`product::Product::first_edge`): under VIEW they can lead
-                        // to different states of the view, with different atoms. An edge whose
-                        // atoms repeat an earlier one's to the same state, such as one step
-                        // reached through several actions, adds nothing
-                        let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw]);
+                        // TLC keeps an edge per successor, the stutter after the generated ones.
+                        // Under VIEW several edges to one view can lead to different states of
+                        // it, with different step or tableau atoms (or another concrete state of
+                        // the view, tracked by `chash` when `dw > 0`), which `product::check`
+                        // checks for order-dependent ambiguity or late tableau expansion. An edge
+                        // repeating an earlier one's atoms and concrete target hash adds nothing
+                        let bits = |e: usize| (&p.ebits[e * ew..(e + 1) * ew], &p.dbits[e * dw..(e + 1) * dw], p.chash.get(e).copied().unwrap_or(0));
                         run.sort_by_key(|&(id, e)| (id, e == first));
                         let (mut kept, mut group) = (0, 0);
                         for i in 0..run.len() {

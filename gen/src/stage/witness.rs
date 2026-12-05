@@ -61,10 +61,16 @@ impl<'a> Gen<'a> {
     }
 
     /// A loop level of a fresh `\\E` binding, at the value in `cur`
-    pub fn loop_level(&self, cur: String, has: String, next: String) -> Level {
+    pub fn loop_level(&self, site: usize, cur: String, has: String, next: String) -> Level {
         let id = self.tmp.get();
         self.tmp.set(id + 1);
-        Level { id, cur, has, next }
+        Level {
+            id,
+            site,
+            cur,
+            has,
+            next,
+        }
     }
 
     /// The branches of a witness search in `group` (see `witness_groups`), as one loop over
@@ -76,7 +82,7 @@ impl<'a> Gen<'a> {
         &self,
         out: &mut Cx,
         group: &[Cx],
-        seen: &HashSet<String>,
+        seen: &HashSet<crate::stage::Stmt>,
         open: &V,
     ) -> R<(V, Vec<(String, Kind)>)> {
         let first = group.first().ok_or("an empty witness search")?;
@@ -146,8 +152,8 @@ impl<'a> Gen<'a> {
             .chain(&inner.stmts)
         {
             if put.insert(st) {
-                stmts.push_str(st);
-                stmts.push(' ');
+                use std::fmt::Write;
+                let _ = write!(stmts, "{st} ");
             }
         }
         let n = group.iter().map(|b| b.family.len()).max().unwrap_or(0);
@@ -160,7 +166,7 @@ impl<'a> Gen<'a> {
             body
         };
         let zeros = vec!["0"; n].join(", ");
-        let w = self.t(
+        let w = self.fresh(
             out,
             "u64",
             format!(

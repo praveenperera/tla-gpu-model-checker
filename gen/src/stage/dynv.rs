@@ -193,7 +193,7 @@ impl Gen<'_> {
     /// A family slot's loop level over the members of the handle `h` (`act::family`): the
     /// member the level is at, and the level. Its cursor is the index of the member after the
     /// current one, 0 past the last
-    pub fn h_level(&self, cx: &mut Cx, h: &str) -> (V, Level) {
+    pub fn h_level(&self, cx: &mut Cx, h: &str, site: usize) -> (V, Level) {
         let j = cx.family.len();
         // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
         let it = cx.cursor.clone().unwrap_or_else(|| "it".into());
@@ -211,6 +211,7 @@ impl Gen<'_> {
             format!("{ms}.0.get({at} as usize).copied().unwrap_or(0)"),
         );
         let level = self.loop_level(
+            site,
             cur.clone(),
             format!("{n} > 0"),
             format!("if {at} + 1 < {n} {{ {at} + 2 }} else {{ 0 }}"),
@@ -436,7 +437,7 @@ impl Gen<'_> {
                     if inner.checks != cx.checks {
                         return Err("interning a function whose values raise errors".into());
                     }
-                    let body = inner.stmts.join(" ");
+                    let body = crate::stage::Stmt::join_rendered(&inner.stmts);
                     pushes.push_str(&format!("if {gc} {{ {body} m.push(({kh}, {xh})); }} "));
                 }
                 self.h_call(
@@ -473,7 +474,7 @@ impl Gen<'_> {
                     if inner.checks != cx.checks {
                         return Err("interning a function whose values raise errors".into());
                     }
-                    let body = inner.stmts.join(" ");
+                    let body = crate::stage::Stmt::join_rendered(&inner.stmts);
                     pushes.push_str(&format!(
                         "if (({code}) >> {}) & 1 != 0 {{ {body} m.push(({kh}, {xh})); }} ",
                         i % 64
@@ -895,7 +896,7 @@ impl Gen<'_> {
             Kind::Assert => 4,
         };
         oks.sort_by_key(|(k, _)| rank(k));
-        let mut stmts = sub.stmts.join(" ");
+        let mut stmts = crate::stage::Stmt::join_rendered(&sub.stmts);
         // the member's checks: the first member that fails one stops the loop
         for (k, (_, cs)) in oks.iter().enumerate() {
             if !cs.is_empty() {
@@ -972,7 +973,7 @@ impl Gen<'_> {
             _ => ("u32", out.to_string()),
         };
         let flags = (0..oks.len()).map(|k| format!("ok{k}")).collect::<Vec<_>>();
-        let t = self.t(
+        let t = self.fresh(
             cx,
             &format!("({ty}, bool, {})", vec!["bool"; oks.len()].join(", ")),
             format!(
@@ -1222,7 +1223,7 @@ impl<'a> Gen<'a> {
             let mut start = sub.clone();
             start.used_prime = false;
             let brs = self.enumerate(body, &env2, start)?;
-            let mut seen: HashSet<String> = sub.stmts.iter().cloned().collect();
+            let mut seen: HashSet<crate::stage::Stmt> = sub.stmts.iter().cloned().collect();
             let mut acc = V::C(CV::Bool(false));
             for b in brs {
                 for st in &b.stmts {

@@ -226,10 +226,71 @@ impl Kind {
     }
 }
 
+/// One straight-line `let` binding staged into a context: its temp name, Rust type, right-hand
+/// expression, and whether `emit::Block` may deduplicate and alias it onto an earlier identical
+/// binding
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub struct Stmt {
+    /// Bound identifier (`v0`, `v1`, ...)
+    pub name: String,
+    /// Rust type annotation
+    pub ty: String,
+    /// Right-hand expression, without a trailing semicolon
+    pub expr: String,
+    /// Whether the expression is pure and reusable across statements in one emitted block
+    pub reusable: bool,
+}
+
+impl Stmt {
+    /// A pure staging temp binding eligible for reuse in an emitted block
+    pub fn pure(name: String, ty: String, expr: String) -> Self {
+        Self {
+            name,
+            ty,
+            expr,
+            reusable: true,
+        }
+    }
+
+    /// A one-shot temp binding (runtime effect, witness/recursive loop) kept as emitted
+    pub fn impure(name: String, ty: String, expr: String) -> Self {
+        Self {
+            name,
+            ty,
+            expr,
+            reusable: false,
+        }
+    }
+
+    /// Approximate rendered byte length for code-size heuristics
+    pub fn rendered_len(&self) -> usize {
+        self.name.len() + self.ty.len() + self.expr.len() + 9
+    }
+
+    /// Renders `stmts` separated by spaces for inline block bodies
+    pub fn join_rendered(stmts: &[Stmt]) -> String {
+        let mut out = String::new();
+        for (i, st) in stmts.iter().enumerate() {
+            if i > 0 {
+                out.push(' ');
+            }
+            use std::fmt::Write;
+            let _ = write!(out, "{st}");
+        }
+        out
+    }
+}
+
+impl std::fmt::Display for Stmt {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "let {}: {} = {};", self.name, self.ty, self.expr)
+    }
+}
+
 /// One evaluation context: a block of statements, plus, in an action, the branch so far
 #[derive(Clone, Default)]
 pub struct Cx {
-    pub stmts: Vec<String>,
+    pub stmts: Vec<Stmt>,
     /// the state array the unprimed variables are read from
     pub src: Option<&'static str>,
     /// primed variables assigned so far (in Init: the variables themselves)
@@ -468,6 +529,9 @@ pub struct Level {
     /// Which `\\E` binding the level walks, shared by the branches its body forks into, so a
     /// witness search walks them in one loop (see `Gen::witness_groups`)
     pub id: usize,
+    /// AST node address of the quantifier or membership that introduced this level, used to
+    /// force unrolling when a later conjunct splits it across multiple slots
+    pub site: usize,
     /// The temp holding the value the level is at
     pub cur: String,
     /// Whether the domain has a value at all
@@ -615,6 +679,9 @@ pub struct Gen<'a> {
     /// the walk fails and sets `over_cap`; unbounded but for a liveness step's action
     pub branch_cap: Cell<usize>,
     pub over_cap: Cell<bool>,
+    /// AST addresses of quantifiers or memberships forced to unroll during the current
+    /// conjunction retry because a later conjunct split their family loop across slots
+    pub unroll_sites: RefCell<HashSet<usize>>,
     /// The operators in scope that are the ones TLC overrides in Java and the evaluator
     /// implements itself (`bundled::NATIVE`); any other definition of such a name is staged
     /// as written
@@ -783,7 +850,7 @@ pub fn mask(width: u32) -> u64 {
 }
 
 /// Whether the code of value `v` reads temp `t`, through the statements that define it
-pub fn v_reads(stmts: &[String], v: &V, t: &str) -> bool {
+pub fn v_reads(stmts: &[Stmt], v: &V, t: &str) -> bool {
     let r = |c: &str| crate::emit::reads(stmts, c, t);
     match v {
         V::C(_) => false,
@@ -2707,9 +2774,11 @@ impl<'a> Gen<'a> {
         }
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        cx.stmts.push(format!("let v{n}: {ty} = {expr};"));
-        cx.cse.insert(key, format!("v{n}"));
-        format!("v{n}")
+        let name = format!("v{n}");
+        cx.stmts
+            .push(Stmt::pure(name.clone(), ty.to_string(), expr));
+        cx.cse.insert(key, name.clone());
+        name
     }
 
     /// A runtime integer temp, with the bounds known for it at generation time
@@ -6802,7 +6871,7 @@ impl<'a> Gen<'a> {
 
     /// Moves the check of each value cut short that `reads` says the next guard reads to
     /// `err_at`, at that guard's position, as `raise_cuts_read_by` does
-    pub fn raise_cuts(&self, cx: &mut Cx, reads: impl Fn(&[String], &str) -> bool) {
+    pub fn raise_cuts(&self, cx: &mut Cx, reads: impl Fn(&[Stmt], &str) -> bool) {
         let pos = (cx.pre.len(), cx.post.len(), cx.family.len());
         for c in &cx.cut {
             let Some((code, kind)) = cx.checks.get(c.ix).cloned() else {
@@ -13190,7 +13259,7 @@ impl<'a> Gen<'a> {
             ..Default::default()
         };
         let brs = self.enumerate(a, env, base)?;
-        let mut seen: std::collections::HashSet<String> = cx.stmts.iter().cloned().collect();
+        let mut seen: std::collections::HashSet<Stmt> = cx.stmts.iter().cloned().collect();
         // TLC searches A only where the IF and CASE conditions around the ENABLED hold
         let mut reach = V::C(CV::Bool(true));
         for c in cx.conds.clone() {

@@ -425,13 +425,13 @@ pub struct Live<'a> {
 
 /// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
 /// error its failure raises
-pub type StepAtom = (Vec<String>, String, Vec<(String, Kind)>);
+pub type StepAtom = (Vec<crate::stage::Stmt>, String, Vec<(String, Kind)>);
 
 /// The lowered liveness section of a model
 #[derive(Default)]
 pub struct LiveCode {
     /// statements shared by the state atoms, over `s`
-    pub state_stmts: Vec<String>,
+    pub state_stmts: Vec<crate::stage::Stmt>,
     /// each state atom's value and the checks that must hold for it to be defined
     pub state: Vec<(String, Vec<String>)>,
     /// each step atom
@@ -517,7 +517,7 @@ pub fn implied_step<'a>(
     at: &Atom<'a>,
     base: Cx,
     out: &mut Cx,
-    seen: &mut std::collections::HashSet<String>,
+    seen: &mut std::collections::HashSet<crate::stage::Stmt>,
 ) -> R<(String, Vec<(String, Kind)>)> {
     match at.kind {
         AtomKind::Implied(v) => action(g, at, v, base, Form::Implied, out, seen),
@@ -537,10 +537,12 @@ fn action<'a>(
     base: Cx,
     form: Form,
     out: &mut Cx,
-    seen: &mut std::collections::HashSet<String>,
+    seen: &mut std::collections::HashSet<crate::stage::Stmt>,
 ) -> R<(String, Vec<(String, Kind)>)> {
     let unch = leak(Ast::Unchanged(Box::new(v.clone())));
-    let merge = |out: &mut Cx, seen: &mut std::collections::HashSet<String>, stmts: &[String]| {
+    let merge = |out: &mut Cx,
+                 seen: &mut std::collections::HashSet<crate::stage::Stmt>,
+                 stmts: &[crate::stage::Stmt]| {
         for st in stmts {
             if seen.insert(st.clone()) {
                 out.stmts.push(st.clone());
@@ -706,8 +708,8 @@ fn implied_tail<'a>(
     mut acc: V,
     mut oks: Vec<(String, Kind)>,
     out: &mut Cx,
-    seen: &mut std::collections::HashSet<String>,
-    merge: impl Fn(&mut Cx, &mut std::collections::HashSet<String>, &[String]),
+    seen: &mut std::collections::HashSet<crate::stage::Stmt>,
+    merge: impl Fn(&mut Cx, &mut std::collections::HashSet<crate::stage::Stmt>, &[crate::stage::Stmt]),
 ) -> R<(String, Vec<(String, Kind)>)> {
     if form == Form::Implied {
         let mut b = base;
@@ -1161,7 +1163,7 @@ impl<'a> Live<'a> {
 
         // state predicates share one staging, as the invariants do
         let mut cx = Cx::on("s");
-        let mut seen: std::collections::HashSet<String> = Default::default();
+        let mut seen: std::collections::HashSet<crate::stage::Stmt> = Default::default();
         // each ENABLED atom searches its action from a staging of its own, which starts from
         // the state's variables read once here rather than reading them again per atom
         if self

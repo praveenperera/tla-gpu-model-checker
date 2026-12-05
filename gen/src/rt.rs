@@ -304,7 +304,7 @@ pub struct RtModel {
 /// The CONSTRAINT conjuncts not compiled into bounds, staged on the packed successor `t`
 #[derive(Clone, Debug)]
 pub struct RtConstraint {
-    pub stmts: Vec<String>,
+    pub stmts: Vec<crate::stage::Stmt>,
     /// Whether the conjuncts hold, which prunes the successor where they do not
     pub holds: String,
     /// The checks evaluating them raised, each of which stops the run where it fails, in
@@ -643,8 +643,13 @@ impl<'a> Gen<'a> {
     pub(crate) fn fresh(&self, cx: &mut Cx, ty: &str, expr: String) -> String {
         let n = self.tmp.get();
         self.tmp.set(n + 1);
-        cx.stmts.push(format!("let v{n}: {ty} = {expr};"));
-        format!("v{n}")
+        let name = format!("v{n}");
+        cx.stmts.push(crate::stage::Stmt::impure(
+            name.clone(),
+            ty.to_string(),
+            expr,
+        ));
+        name
     }
 
     /// Appends `s` to the print, printed where `on` holds

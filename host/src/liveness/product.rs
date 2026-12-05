@@ -412,13 +412,72 @@ fn late_pairs_reach_their_views(p: &Product, mem: &Mem) -> Result<()> {
     }
     drop(queue);
     for v in 0..p.len() as u32 {
+        let (s, q) = (p.st[v as usize], p.q[v as usize] as usize);
         let mut late = false;
-        p.each(v, |w, e, t| {
-            let at = t as usize * kw * 64 + usize::from(p.q[w as usize]);
-            late |= !bit(&timely, at) && !g.reaches_own(e, t);
-        });
+        // check every arriving edge, not only `first_edge`, so an earlier own-state edge cannot
+        // hide a parallel step to another state of the view that TLC may keep instead
+        for e in g.edges(s) {
+            if !p.step_ok(q, e) {
+                continue;
+            }
+            let t = g.dst[e];
+            for &q2 in p.nodes[q].2 {
+                if p.held(t, q2).is_some() && p.arrives(q2 as usize, e, t) {
+                    let at = t as usize * kw * 64 + q2 as usize;
+                    late |= !bit(&timely, at) && !g.reaches_own(e, t);
+                }
+            }
+        }
         if late {
             bail!("liveness under the cfg's VIEW is not supported here: a step reaches a view the search has explored at a state other than the one the view stands for")
+        }
+    }
+    Ok(())
+}
+
+/// Refuses a VIEW product where one state has two steps to the same (view, tableau node) that
+/// disagree on the step atoms the check reads (the tableau's step literals or the
+/// SPECIFICATION's fairness). TLC keeps only one of those edges — chosen by its
+/// fingerprint-dependent order, not by Next's slot order — for every target when the check uses
+/// a tableau, and for an already-explored target (`t < s`) without one, so TLC's own verdict
+/// can flip with `-fp`
+fn check_view_edges(p: &Product, fair: &[(bool, u32, u32)]) -> Result<()> {
+    let g = p.g;
+    if !g.view {
+        return Ok(());
+    }
+    for v in 0..p.len() {
+        let (s, q) = (p.st[v], p.q[v] as usize);
+        let r = g.edges(s);
+        let mut a = r.start;
+        while a < r.end {
+            let t = g.dst[a];
+            let mut b = a + 1;
+            while b < r.end && g.dst[b] == t {
+                b += 1;
+            }
+            // edges to one target view are contiguous; without a tableau TLC keeps every edge
+            // to an unexplored or self target (`t >= s`)
+            if b - a > 1 && (p.tableau || t < s) {
+                for &q2 in p.nodes[q].2 {
+                    let mut first: Option<(bool, usize)> = None;
+                    for e in a..b {
+                        if !p.arrives(q2 as usize, e, t) {
+                            continue;
+                        }
+                        let ok = p.step_ok(q, e);
+                        match first {
+                            None => first = Some((ok, e)),
+                            Some((ok0, e0)) => {
+                                if ok != ok0 || (ok && fair.iter().any(|&(_, _, step)| g.step_bit(e, step) != g.step_bit(e0, step))) {
+                                    bail!("liveness under the cfg's VIEW is not supported here: two steps from one state reach the same view with different action atoms, where TLC's verdict depends on which edge it keeps");
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            a = b;
         }
     }
     Ok(())
@@ -759,6 +818,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     if p.tableau {
         late_pairs_reach_their_views(&p, mem).map_err(|e| eyre!("{e}: TLC expands {property}'s tableau there from that state, which the graph of views does not hold (--skip-liveness checks safety only)"))?;
     }
+    check_view_edges(&p, fair).map_err(|e| eyre!("{e} while checking {property} (--skip-liveness checks safety only)"))?;
     let m = p.len();
     if m == 0 {
         return Ok(Outcome { nodes: 0, lasso: None });

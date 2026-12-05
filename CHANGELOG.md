@@ -69,7 +69,7 @@ Most checks no longer need a Rust toolchain. CPU checks compile the model in-pro
 - `--int-bits` accepts only 1 to 32, matching TLC's 32-bit integers, and `--slots` accepts at most 2^32.
 - Counterexample steps are named by the bare operator, as TLC prints them (`RMPrepare`, not `RMPrepare(r1)`). `--json` keeps the full call in each step's new `call` field.
 - Inputs TLC rejects are now rejected too: cfg substitutions of a variable or of an undefined name, substitution chains and cycles, and INSTANCEs that leave a constant or variable unsubstituted or substitute one twice.
-- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 8. Versions 1 to 7 still load, but `--dump-dot` and `--coverage` need version 3 or later, and a library before version 8 lists no tableau atoms, so under a VIEW its liveness PROPERTIES test the tableau on the state standing for each view rather than on each successor, as TLC does.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 11. Versions 1 to 10 still load, but `--dump-dot` and `--coverage` need version 3 or later, and liveness `PROPERTIES` under a `VIEW` need version 11 or later (which lists tableau atoms and provides `live_tableau`) and are refused on pre-11 libraries.
 - `--json` reports no longer carry `unchecked_assumptions`. An ASSUME the generator cannot evaluate now stops the check (exit 1) instead of passing with a warning.
 
 ### Zero-toolchain execution and backends

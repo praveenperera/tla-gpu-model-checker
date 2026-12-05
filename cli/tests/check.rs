@@ -5098,15 +5098,15 @@ fn loops_wide_steps_and_view_liveness_match_tlc() {
     assert_eq!(v["violation"]["property"], "Fails", "{v}");
 }
 
-/// Under a VIEW a step and a stutter to one view stay apart in the graph of views, the
-/// tableau reads each successor Next generates rather than its view's state, a tableau node
-/// first reached at an explored view through another of its states is refused, only the first
-/// of parallel steps to a view is kept, and a lasso closes on a state of its first state's
-/// view with the step TLC takes; a witness search tries every disjunct at a value, with the
-/// conjuncts after it, before the next value; `[A]_v` and `<<A>>_v` in an action skip the
-/// subscript A decides, `<<A>>_v` walks A first, and `ENABLED [A]_v` reads v only where A
-/// has no witness; and an inferred set widens past its integer room for a few rounds. Each
-/// verdict and pass's counts are TLC's, from specs/regress/manifest.json
+/// Under a VIEW the tableau reads each successor Next generates rather than its view's state,
+/// a tableau node first reached at an explored view through another of its states is refused,
+/// parallel steps to a view with different action atoms (where TLC's verdict flips with `-fp`)
+/// are refused, and a lasso closes on a state of its first state's view with the step TLC
+/// takes; a witness search tries every disjunct at a value, with the conjuncts after it,
+/// before the next value; `[A]_v` and `<<A>>_v` in an action skip the subscript A decides,
+/// `<<A>>_v` walks A first, and `ENABLED [A]_v` reads v only where A has no witness; and an
+/// inferred set widens past its integer room for a few rounds. Each verdict and pass's counts
+/// are TLC's, from specs/regress/manifest.json
 #[test]
 fn view_edges_witness_order_and_subscripts_match_tlc() {
     enum Tlc {
@@ -5116,17 +5116,19 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         EvalError(&'static str),
         /// An error evaluating the named action property
         ActionEvalError(&'static str),
-        /// The named temporal property violated, with distinct states, states generated and
-        /// depth
-        Live(&'static str, (u64, u64, u64)),
         /// The named invariant violated by a trace of the given length
         Violation(&'static str, usize),
         /// TLC's verdict on the named temporal property rests on a tableau node it expands
         /// from a successor the graph of views does not hold, so the check refuses it
         Refused(&'static str),
+        /// Two steps from one state reach the same (view, tableau) node with different action
+        /// atoms, where TLC's verdict depends on `-fp`, so the check refuses it
+        RefusedEdge(&'static str),
     }
     for (spec, cfg, want) in [
-        ("ViewEdge", "ViewEdge", Tlc::Live("ReachesTwo", (2, 4, 2))),
+        // TLC flips on ViewEdge between -fp 0 (violated) and -fp 34 (passes) because Left and
+        // the stutter both reach (view 0, q0) with different <<Next>>_x bits
+        ("ViewEdge", "ViewEdge", Tlc::RefusedEdge("ReachesTwo")),
         // TLC reports Response violated with 1 distinct state: x = 1 reaches the node
         // pending x = 2 at x = 0's view, explored already, which TLC expands from x = 1
         (
@@ -5140,11 +5142,13 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
             "ViewTableauError",
             Tlc::EvalError("ReachesOneError"),
         ),
-        ("ViewEdgeOrder", "ViewEdgeOrder", Tlc::Pass(2, 4, 2)),
+        // TLC flips on both ViewEdgeOrder configs between -fp 0 and -fp 34 because Wrong and
+        // Right both reach (view 0, q0) with different <<Right>>_x bits
+        ("ViewEdgeOrder", "ViewEdgeOrder", Tlc::RefusedEdge("Live")),
         (
             "ViewEdgeOrder",
             "ViewEdgeOrderFirst",
-            Tlc::Live("Live", (2, 4, 2)),
+            Tlc::RefusedEdge("Live"),
         ),
         ("WitnessOrder", "WitnessOrder", Tlc::EvalError("Inv")),
         (
@@ -5199,11 +5203,6 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
                 );
                 assert_eq!(v["error"]["property"], name, "{cfg}: {v}");
             }
-            Tlc::Live(name, want) => {
-                assert_eq!(o.status.code(), Some(13), "{cfg}: {v}");
-                assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
-                assert_eq!(counts(&v), want, "{cfg}: {v}");
-            }
             Tlc::Violation(name, len) => {
                 assert_eq!(o.status.code(), Some(12), "{cfg}: {v}");
                 assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
@@ -5213,6 +5212,14 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
                 assert_eq!(o.status.code(), Some(1), "{cfg}: {v}");
                 let message = v["error"]["message"].as_str().unwrap_or_default();
                 assert!(message.contains(&format!("{name}'s tableau")), "{cfg}: {v}");
+            }
+            Tlc::RefusedEdge(name) => {
+                assert_eq!(o.status.code(), Some(1), "{cfg}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(
+                    message.contains("different action atoms") && message.contains(name),
+                    "{cfg}: {v}"
+                );
             }
         }
     }
@@ -5245,34 +5252,6 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
     assert_eq!(lasso["stem"], serde_json::json!([]), "{v}");
     assert_eq!(lasso["back_to"]["state"], 1, "{v}");
     assert_eq!(lasso["back_to"]["action"], "Next", "{v}");
-    // TLC's lasso: Go steps from x = 0 to x = 2, and Right, the first step Next generates
-    // back to the view of x = 0, closes it, which strong fairness on Right then cannot excuse
-    let v = json(&run(&[
-        "check",
-        "specs/regress/ViewEdgeOrder.tla",
-        "specs/regress/ViewEdgeOrderFirst.cfg",
-        "--cpu",
-        "--threads",
-        "1",
-        "--json",
-    ]));
-    let lasso = &v["lasso_trace"];
-    let steps: Vec<_> = lasso["cycle"]
-        .as_array()
-        .expect("a cycle")
-        .iter()
-        .map(|s| (s["action"].clone(), s["vars"]["x"].clone()))
-        .collect();
-    assert_eq!(
-        steps,
-        [
-            (serde_json::json!("Initial predicate"), serde_json::json!(0)),
-            (serde_json::json!("Go"), serde_json::json!(2))
-        ],
-        "{v}"
-    );
-    assert_eq!(lasso["back_to"]["state"], 1, "{v}");
-    assert_eq!(lasso["back_to"]["action"], "Right", "{v}");
 }
 
 #[test]

@@ -102,3 +102,33 @@ fn a_tableau_node_reached_late_at_another_state_of_its_view_is_refused() {
         }
     }
 }
+
+/// On ViewEdgeOrder / ViewEdgeOrderFirst (and ViewEdge), TLC with 1 worker flips its verdict
+/// between `-fp 0` and `-fp 34` because two edges from one state reach the same (view,
+/// tableau) node with different action atoms, so whichever edge TLC's fingerprint order keeps
+/// decides fairness. Refused across exact, spilled, and labeled searches on both CPU backends
+#[test]
+fn same_view_edges_with_differing_action_atoms_are_refused() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for (spec, cfg, prop) in [
+        ("ViewEdgeOrder", "ViewEdgeOrder", "Live"),
+        ("ViewEdgeOrder", "ViewEdgeOrderFirst", "Live"),
+        ("ViewEdge", "ViewEdge", "ReachesTwo"),
+    ] {
+        for backend in BACKENDS {
+            for mode in modes(dir.path()) {
+                let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+                let (code, v) = check(spec, cfg, backend, &mode);
+                let at = format!("{cfg} {backend} {mode:?}");
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_ne!(v["result"], "violation", "{at}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains("VIEW"), "{at}: {v}");
+                if backend == "rustc" {
+                    assert!(message.contains("different action atoms"), "{at}: {v}");
+                    assert!(message.contains(prop), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
