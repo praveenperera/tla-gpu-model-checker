@@ -125,6 +125,17 @@ shrinks any module and cfg on which a check fails. It needs `java`, `tla2tools.j
 out and `.github/workflows/fuzztla-nightly.yml` runs each night before a 300-spec campaign.
 See [docs/fuzzing.md](../docs/fuzzing.md#generated-campaigns-fuzz-diff).
 
+## Crate packaging
+
+`cargo xtask package-check` checks that each workspace crate's `cargo package` tarball would
+build on its own. It lists each crate's files with `cargo package --list` and fails on a path
+dependency with no version, a `#[path]`, `include!`, `include_str!`, `include_bytes!` or
+`CARGO_MANIFEST_DIR/..` path that leaves the crate or names a file the tarball omits, and a
+crate whose files pass crates.io's 10 MiB limit. Includes in tests, examples and inline test
+modules are counted but do not fail the check (`--verbose` lists them). Blockers left for the
+final rename and fold sit in `KNOWN_BLOCKERS` in `xtask/src/package_check.rs`. The check also
+fails when a listed blocker is gone, so the list only shrinks.
+
 ## PlusCal translation parity
 
 `cargo xtask verify pcal-parity` translates every module under `corpus/examples` and `specs`
