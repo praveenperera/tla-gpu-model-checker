@@ -571,8 +571,7 @@ fn path_candidates(dir: &Path, name: &Path, pathext_env: Option<&std::ffi::OsStr
     }
     #[cfg(windows)]
     {
-        let mut out = Vec::new();
-        out.push(dir.join(name));
+        let mut out = vec![dir.join(name)];
         let default = std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD");
         let raw = pathext_env.filter(|v| !v.is_empty()).unwrap_or(default);
         let raw_text = raw.to_string_lossy();
@@ -1785,7 +1784,7 @@ impl Swapped {
             &staged.path,
             dest,
             Spare::Previous.path(dest),
-            std::fs::rename,
+            |from, to| std::fs::rename(from, to),
         )?;
         Ok(Self {
             dest: dest.clone(),

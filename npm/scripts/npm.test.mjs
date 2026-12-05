@@ -150,7 +150,15 @@ warpspec-lir = { path = "../lir" }
         encoding: "utf8",
       }),
     read: (/** @type {string} */ rel) => fs.readFileSync(path.join(dir, rel), "utf8"),
-    snapshot: () => Object.fromEntries(trackedFiles.map((f) => [f, fs.readFileSync(path.join(dir, f), "utf8")])),
+    exists: (/** @type {string} */ rel) => fs.existsSync(path.join(dir, rel)),
+    remove: (/** @type {string} */ rel) => fs.rmSync(path.join(dir, rel)),
+    snapshot: () =>
+      Object.fromEntries(
+        trackedFiles.map((f) => {
+          const full = path.join(dir, f);
+          return [f, fs.existsSync(full) ? fs.readFileSync(full, "utf8") : null];
+        })
+      ),
     cleanup: () => fs.rmSync(dir, { recursive: true, force: true }),
   };
 }
@@ -271,6 +279,27 @@ edition.workspace = true
       assert.notEqual(bump.status, 0);
       assert.match(bump.stderr, /runtime dependencies/);
       assert.match(bump.stderr, /all files were restored/);
+      assert.deepEqual(ws.snapshot(), before);
+    } finally {
+      ws.cleanup();
+    }
+  });
+
+  it("deletes an xtask lockfile the failed bump created", () => {
+    const ws = makeWorkspace({
+      mainPkgPatch: (pkg) => {
+        pkg.dependencies = { "bad-dependency": "1.0.0" };
+      },
+    });
+    try {
+      ws.remove("xtask/Cargo.lock");
+      const before = ws.snapshot();
+      assert.equal(before["xtask/Cargo.lock"], null);
+      const bump = ws.run(["version", "0.3.0-rc.1"]);
+      assert.equal(bump.status, 1, bump.stderr);
+      assert.match(bump.stderr, /runtime dependencies/);
+      assert.match(bump.stderr, /all files were restored/);
+      assert.equal(ws.exists("xtask/Cargo.lock"), false);
       assert.deepEqual(ws.snapshot(), before);
     } finally {
       ws.cleanup();
