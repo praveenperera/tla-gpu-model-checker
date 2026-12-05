@@ -299,6 +299,8 @@ pub fn run(mut opts: CheckOptions) -> Report {
     }
     let mut log = widen::Log::default();
     let mut narrow: Option<Narrow> = None;
+    // every layout the check tries runs the generator its first run pinned
+    let mut generator = generator::CheckGenerator::default();
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
         draft.mode = match (opts.simulate, opts.dfid) {
@@ -307,7 +309,8 @@ pub fn run(mut opts: CheckOptions) -> Report {
             (None, None) => Mode::Exhaustive,
         };
         let mut after = None;
-        let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
+        let mut verdict = run_into(&opts, &mut generator, &mut draft, &mut after)
+            .unwrap_or_else(Verdict::Stopped);
         let unbuilt = match &verdict {
             Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(s.message.clone()),
             _ => None,
@@ -549,15 +552,17 @@ fn next_room(
         .map_err(Some)
 }
 
-/// Runs the check into `report`, setting `after` once the generator and the inputs that
-/// evaluate the finished check's traces and POSTCONDITIONs are known
+/// Runs the check into `report` with the check's `generator`, setting `after` once the
+/// generator and the inputs that evaluate the finished check's traces and POSTCONDITIONs are
+/// known
 fn run_into(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Verdict, Stop> {
     // `ready` keeps the scratch space the runner reads until this function returns
-    let mut ready = match prepare(opts, report, after)? {
+    let mut ready = match prepare(opts, generator, report, after)? {
         Prep::Ready(r) => r,
         Prep::Done(v) => return Ok(v),
     };
@@ -704,10 +709,11 @@ pub(crate) enum Prep {
     Done(Verdict),
 }
 
-/// Resolves the inputs, generates the model and builds (or finds) what runs it, recording
-/// what it learns in `report`; `after` as for `run_into`
+/// Resolves the inputs, generates the model with the check's `generator` and builds (or
+/// finds) what runs it, recording what it learns in `report`; `after` as for `run_into`
 pub(crate) fn prepare(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Prep, Stop> {
@@ -720,7 +726,7 @@ pub(crate) fn prepare(
         return Err(usage(format!("--lib {} is not a directory", dir.display())));
     }
     // one generator for the whole check: its generation and every evaluation after the search
-    let generator = generator::Generator::pin()?;
+    let generator = generator.get()?;
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
@@ -1193,11 +1199,6 @@ fn generate_for(
             usable.then_some((g, model))
         });
     if let Some((generated, model_src)) = recorded {
-        if let Some(id) = generated.generator_id.as_deref() {
-            plan.generator
-                .observe_recorded(id)
-                .map_err(|s| generator::Failed::from(Verdict::from(s)))?;
-        }
         return Ok(Generation {
             files,
             generated,
@@ -1841,7 +1842,6 @@ mod tests {
             effects: Default::default(),
             under_symmetry: None,
             sites: Vec::new(),
-            generator_id: None,
             seconds: 0.0,
             io_record: None,
             actions: Vec::new(),

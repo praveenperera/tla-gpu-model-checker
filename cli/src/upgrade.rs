@@ -349,7 +349,7 @@ enum WorkspaceTarget {
         members: Vec<String>,
     },
     /// Some workspace patterns use glob syntax this matcher does not read (extglobs, escapes,
-    /// POSIX classes), so the members they name, and so who declares warpspec, are unknown
+    /// POSIX classes, braces it does not expand), so the members they name, and so who declares warpspec, are unknown
     Unresolved {
         includes_root: bool,
         /// The members the patterns it could read name that declare warpspec
@@ -1023,14 +1023,15 @@ fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Workspac
 
 /// Whether the brace-expanded `pattern` uses only glob syntax this matcher reads as npm's
 /// glob does: `*`, `?`, `**`, and bracket classes such as `[ab]`, `[a-z]` and `[!a]`. An
-/// extglob (`@(a|b)`, `!(a)`, `+(a)`, `*(a)`, `?(a)`), an escape, a POSIX class (`[[:alpha:]]`)
-/// or an unclosed bracket is not read
+/// extglob (`@(a|b)`, `!(a)`, `+(a)`, `*(a)`, `?(a)`), an escape, a POSIX class (`[[:alpha:]]`),
+/// an unclosed bracket or a brace [`expand_braces`] left in place (a sequence it does not
+/// expand, such as `{01..10}`) is not read
 fn glob_supported(pattern: &str) -> bool {
     let chars: Vec<char> = pattern.chars().collect();
     let mut i = 0;
     while i < chars.len() {
         match chars[i] {
-            '\\' | '(' | ')' | '|' => return false,
+            '\\' | '(' | ')' | '|' | '{' | '}' => return false,
             '[' => match class_end(&chars, i) {
                 Some(end) if !chars[i..end].contains(&'/') => {
                     let body: String = chars[i + 1..end].iter().collect();
@@ -1061,9 +1062,87 @@ fn class_end(chars: &[char], open: usize) -> Option<usize> {
     (i..chars.len()).find(|&j| chars[j] == ']')
 }
 
+/// The most items one brace sequence expands to; a larger one is left unexpanded, so its
+/// pattern is unresolved rather than listed
+const MAX_BRACE_SEQUENCE: u64 = 1024;
+
+/// The items of a brace sequence's `body` as npm's brace expansion lists them: an integer
+/// range `1..3` (`1`, `2`, `3`) or a range of letters of one case `a..c`, either with an
+/// optional step (`1..9..2`), counting down when the end is below the start. None for any
+/// other body, including a zero-padded range such as `01..10` and a letter range across
+/// cases, whose items this matcher does not list as npm does
+fn brace_sequence(body: &str) -> Option<Vec<String>> {
+    let parts: Vec<&str> = body.split("..").collect();
+    let (from, to, step) = match parts.as_slice() {
+        [from, to] => (*from, *to, None),
+        [from, to, step] => (*from, *to, Some(*step)),
+        _ => return None,
+    };
+    let step = match step {
+        None => 1,
+        // npm never finishes a sequence with a zero step
+        Some(s) => match parse_brace_int(s)?.unsigned_abs() {
+            0 => return None,
+            n => n,
+        },
+    };
+    if let (Some(a), Some(b)) = (parse_brace_int(from), parse_brace_int(to)) {
+        // a padded endpoint pads every item, which this matcher leaves to npm
+        let padded = |s: &str| {
+            s.trim_start_matches('-').len() > 1 && s.trim_start_matches('-').starts_with('0')
+        };
+        if padded(from) || padded(to) || a.abs_diff(b) / step >= MAX_BRACE_SEQUENCE {
+            return None;
+        }
+        return Some(stepped(a, b, step).map(|n| n.to_string()).collect());
+    }
+    let letter = |s: &str| {
+        let mut chars = s.chars();
+        match (chars.next(), chars.next()) {
+            (Some(c), None) if c.is_ascii_alphabetic() => Some(c),
+            _ => None,
+        }
+    };
+    let (a, b) = (letter(from)?, letter(to)?);
+    if a.is_ascii_lowercase() != b.is_ascii_lowercase() {
+        return None;
+    }
+    Some(
+        stepped(i64::from(a as u8), i64::from(b as u8), step)
+            .map(|n| char::from(n as u8).to_string())
+            .collect(),
+    )
+}
+
+/// A brace sequence endpoint or step: an optional `-` and ASCII digits
+fn parse_brace_int(s: &str) -> Option<i64> {
+    let digits = s.strip_prefix('-').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    s.parse().ok()
+}
+
+/// `from` to `to` inclusive by `step`, counting down when `to` is below `from`
+fn stepped(from: i64, to: i64, step: u64) -> impl Iterator<Item = i64> {
+    let count = from.abs_diff(to) / step;
+    let down = to < from;
+    // each item lies between `from` and `to`, so it fits back in an i64
+    (0..=count).map(move |k| {
+        let off = i128::from(k) * i128::from(step);
+        let n = if down {
+            i128::from(from) - off
+        } else {
+            i128::from(from) + off
+        };
+        i64::try_from(n).expect("an item between the endpoints")
+    })
+}
+
 /// The patterns `pattern` stands for after brace expansion, as npm's glob expands them: each
-/// `{a,b}` with a top-level comma becomes one pattern per alternative, nested braces included.
-/// Braces without a comma, or without a match, stay literal
+/// `{a,b}` with a top-level comma becomes one pattern per alternative, nested braces included,
+/// and each sequence [`brace_sequence`] reads becomes one pattern per item. Other braces, and
+/// braces without a match, stay literal, which [`glob_supported`] then refuses
 fn expand_braces(pattern: &str) -> Vec<String> {
     for (open, _) in pattern.match_indices('{') {
         let mut depth = 0usize;
@@ -1086,10 +1165,16 @@ fn expand_braces(pattern: &str) -> Vec<String> {
         let Some(close) = close else {
             break;
         };
-        if commas.is_empty() {
-            continue;
-        }
         let (pre, post) = (&pattern[..open], &pattern[close + 1..]);
+        if commas.is_empty() {
+            let Some(items) = brace_sequence(&pattern[open + 1..close]) else {
+                continue;
+            };
+            return items
+                .iter()
+                .flat_map(|item| expand_braces(&format!("{pre}{item}{post}")))
+                .collect();
+        }
         let starts = std::iter::once(open + 1).chain(commas.iter().map(|c| c + 1));
         let ends = commas.iter().copied().chain(std::iter::once(close));
         return starts
@@ -3309,6 +3394,87 @@ mod tests {
                 target: WorkspaceTarget::Ambiguous {
                     includes_root: false,
                     members: Vec::new(),
+                },
+            })
+        );
+    }
+
+    /// npm expands brace sequences such as `p{1..2}` too, so a member one names is never
+    /// hidden behind another pattern's; a brace or extglob the matcher does not expand leaves
+    /// the target unresolved rather than naming one member
+    #[test]
+    fn workspace_brace_sequences_and_unread_braces_never_hide_a_member() {
+        assert_eq!(
+            expand_braces("packages/p{1..3}"),
+            ["packages/p1", "packages/p2", "packages/p3"]
+        );
+        assert_eq!(expand_braces("p{3..1}"), ["p3", "p2", "p1"]);
+        assert_eq!(expand_braces("p{-1..1}"), ["p-1", "p0", "p1"]);
+        assert_eq!(expand_braces("p{1..7..3}"), ["p1", "p4", "p7"]);
+        assert_eq!(expand_braces("{a..c}"), ["a", "b", "c"]);
+        assert_eq!(expand_braces("{x,{1..2}}"), ["x", "1", "2"]);
+        for literal in [
+            "p{01..10}",
+            "p{Z..a}",
+            "p{1..2..0}",
+            "p{a..1}",
+            "p{1..2000}",
+        ] {
+            assert_eq!(expand_braces(literal), [literal]);
+            assert!(!glob_supported(literal), "{literal}");
+        }
+        for extglob in ["p/+(a)", "p/*(a)", "p/?(a)", "p/@(a)", "p/!(a)"] {
+            assert!(!glob_supported(extglob), "{extglob}");
+        }
+
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("ws");
+        let bin_dir = ws.join("node_modules/@warpspec/linux-x64-gnu");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        for member in ["p1", "p2"] {
+            std::fs::create_dir_all(ws.join("packages").join(member)).unwrap();
+            std::fs::write(
+                ws.join("packages").join(member).join("package.json"),
+                format!(r#"{{"name":"{member}","dependencies":{{"warpspec":"0.2.1"}}}}"#),
+            )
+            .unwrap();
+        }
+        let owner = |workspaces: &str| {
+            std::fs::write(
+                ws.join("package.json"),
+                format!(r#"{{"name":"root","private":true,"workspaces":{workspaces}}}"#),
+            )
+            .unwrap();
+            owner_of(&at(&bin_dir), &env_with(Vec::new()))
+        };
+        let both = Owner::Npm(NpmScope::Workspace {
+            root: ws.clone(),
+            target: WorkspaceTarget::Ambiguous {
+                includes_root: false,
+                members: vec!["p1".to_owned(), "p2".to_owned()],
+            },
+        });
+        assert_eq!(owner(r#"["packages/p1","packages/p{1..2}"]"#), both);
+        assert_eq!(owner(r#"["packages/{p1,p2}"]"#), both);
+        assert_eq!(
+            owner(r#"["packages/p1","packages/p{01..2}"]"#),
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Unresolved {
+                    includes_root: false,
+                    members: vec!["p1".to_owned()],
+                    patterns: vec!["packages/p{01..2}".to_owned()],
+                },
+            })
+        );
+        assert_eq!(
+            owner(r#"["packages/p1","packages/+(p2)"]"#),
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Unresolved {
+                    includes_root: false,
+                    members: vec!["p1".to_owned()],
+                    patterns: vec!["packages/+(p2)".to_owned()],
                 },
             })
         );

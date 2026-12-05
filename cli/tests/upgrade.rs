@@ -1676,3 +1676,141 @@ fn sibling_cli_replaced_before_lock_acquired_stops_cleanly() {
         text(&out)
     );
 }
+
+/// A generator reinstalled with the same bytes (a new inode and times) still answers a check
+/// whose model it finds in the cache: the cache key names the generator by its bytes, and the
+/// running file's identity is held only within one check, so the warm retry's ALIAS trace is
+/// the cold run's on both CPU backends
+#[cfg(unix)]
+#[test]
+fn byte_identical_reinstall_keeps_warm_alias_checks() {
+    let t = tmp();
+    let spec = harness::repo().join("cli/tests/specs/AliasTraceLen.tla");
+    for backend in ["jit", "rustc"] {
+        let work = t.path().join(format!("work-{backend}"));
+        let bindir = work.join("bin");
+        let exe = install(&bindir);
+        let gen_path = bindir.join(format!("tla-gpu-gen{EXE}"));
+        std::fs::copy(harness::generator(), &gen_path).unwrap();
+        let cache = work.join("cache");
+        let check = || {
+            let out = Command::new(&exe)
+                .arg("check")
+                .arg(&spec)
+                .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
+                .args(["--json", "--cache-dir"])
+                .arg(&cache)
+                .env_remove("WARPSPEC_GEN")
+                .output()
+                .unwrap();
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|e| panic!("{backend}: {e}: {}", text(&out)));
+            (out, report)
+        };
+        let (cold_out, cold) = check();
+        assert_eq!(
+            cold_out.status.code(),
+            Some(12),
+            "{backend}: {}",
+            text(&cold_out)
+        );
+        assert_eq!(cold["result"], "violation", "{backend}: {cold}");
+        assert_ne!(cold["alias"], serde_json::Value::Null, "{backend}: {cold}");
+
+        // reinstall the same bytes through a rename, as an installer does
+        let staged = bindir.join("tla-gpu-gen.new");
+        std::fs::copy(harness::generator(), &staged).unwrap();
+        std::fs::rename(&staged, &gen_path).unwrap();
+
+        for attempt in 0..2 {
+            let (out, warm) = check();
+            assert_eq!(
+                out.status.code(),
+                Some(12),
+                "{backend} retry {attempt}: {}",
+                text(&out)
+            );
+            assert_eq!(warm["cache"]["hit"], true, "{backend}: {warm}");
+            for field in ["result", "trace", "alias"] {
+                assert_eq!(warm[field], cold[field], "{backend} {field}: {warm}");
+            }
+        }
+    }
+}
+
+/// Auto-widening generates each wider layout with the generator the narrow one came from, so
+/// a `WARPSPEC_GEN` launcher that runs another generator binary for the wider layout stops
+/// the check (exit 1, no verdict or trace) on both CPU backends, and one that runs the same
+/// binary for both widens to TLC's count
+#[cfg(unix)]
+#[test]
+fn widening_never_switches_generators() {
+    let t = tmp();
+    let specs = harness::repo().join("cli/tests/specs");
+    let gen_a = t.path().join("gen-a");
+    let gen_b = t.path().join("gen-b");
+    std::fs::copy(harness::generator(), &gen_a).unwrap();
+    std::fs::copy(harness::generator(), &gen_b).unwrap();
+    // the wider layout's generator reads a spec that counts to 64 rather than 100
+    let alternate = t.path().join("alternate");
+    std::fs::create_dir_all(&alternate).unwrap();
+    let original = std::fs::read_to_string(specs.join("WidenCount.tla")).unwrap();
+    let edited = original.replace("x < 100", "x < 64");
+    assert_ne!(edited, original, "WidenCount counts to 100");
+    std::fs::write(alternate.join("WidenCount.tla"), edited).unwrap();
+    std::fs::copy(
+        specs.join("WidenCount.cfg"),
+        alternate.join("WidenCount.cfg"),
+    )
+    .unwrap();
+
+    for (wide, code) in [(&gen_b, 1), (&gen_a, 0)] {
+        let launcher = t.path().join("launcher");
+        let wide_args = if wide == &gen_b {
+            format!(
+                "shift 2; exec \"{}\" \"{}\" \"{}\" \"$@\"",
+                wide.display(),
+                alternate.join("WidenCount.tla").display(),
+                alternate.join("WidenCount.cfg").display()
+            )
+        } else {
+            format!("exec \"{}\" \"$@\"", wide.display())
+        };
+        write_exe(
+            &launcher,
+            &format!(
+                "#!/bin/sh\n\
+                 case \" $* \" in\n\
+                   *' --int-bits 10 '*) {wide_args} ;;\n\
+                   *) exec \"{}\" \"$@\" ;;\n\
+                 esac\n",
+                gen_a.display()
+            ),
+        );
+        for backend in ["jit", "rustc"] {
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .arg("check")
+                .arg(specs.join("WidenCount.tla"))
+                .args(["--cpu", "--cpu-backend", backend, "--threads", "1"])
+                .args(["--json", "--cache-dir"])
+                .arg(t.path().join("cache"))
+                .env("WARPSPEC_GEN", &launcher)
+                .output()
+                .unwrap();
+            let what = format!("{backend} wide={}: {}", wide.display(), text(&out));
+            assert_eq!(out.status.code(), Some(code), "{what}");
+            let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+            if code == 0 {
+                assert_eq!(report["result"], "ok", "{what}");
+                assert_eq!(report["stats"]["distinct"], 101, "{what}");
+            } else {
+                assert_eq!(report["result"], "stopped", "{what}");
+                assert_eq!(report["trace"], serde_json::Value::Null, "{what}");
+                assert!(
+                    report.to_string().contains("changed while the check ran"),
+                    "{what}"
+                );
+            }
+        }
+    }
+}
