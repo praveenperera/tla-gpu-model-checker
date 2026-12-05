@@ -77,7 +77,43 @@ pub struct Found {
     pub replay: Option<u64>,
 }
 
+/// Who settles the verdict of a GPU search handed to the CPU runner
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settles {
+    /// The GPU search: the CPU runner reruns only for the trace, so the verdict stands
+    /// without it
+    Gpu,
+    /// The CPU runner: the search's last level failed an invariant and also overflowed or
+    /// errored computing a successor, and only a search in TLC's order tells which of them
+    /// TLC meets first, so the GPU's invariant is no verdict until the CPU names it
+    Cpu,
+}
+
 impl Found {
+    /// Who settles the verdict: the CPU runner when the last level failed an invariant
+    /// beside a failure in Next
+    pub fn settles(&self) -> Settles {
+        if is_invariant_failure(&self.verdict) && self.level.iter().any(is_next_failure) {
+            Settles::Cpu
+        } else {
+            Settles::Gpu
+        }
+    }
+
+    /// The stop a check ends on when the CPU runner stopped with `stop` before it settled a
+    /// level only it settles, or None when the GPU's verdict stands without the CPU
+    pub fn unsettled(&self, stop: &Stop) -> Option<Stop> {
+        (self.settles() == Settles::Cpu).then(|| Stop {
+            kind: stop.kind,
+            message: format!(
+                "the {} search's last level failed an invariant and computing a successor, and the CPU runner, which tells which TLC meets first, stopped before it did: {}",
+                self.gpu.name(),
+                stop.message
+            ),
+            hint: stop.hint.clone(),
+        })
+    }
+
     /// The check's verdict once the CPU runner, rerun for the trace, reported `cpu`, with the
     /// notes that say where the verdict and its trace came from. Both searches are exact, so
     /// the CPU stops on the GPU's failure or, when the GPU's last level failed more than one
@@ -90,8 +126,12 @@ impl Found {
             "search"
         };
         // the trace is extra: a rerun that stopped before a verdict of the model, out of memory
-        // or on a limit of its own, leaves the GPU's verdict standing
+        // or on a limit of its own, leaves the GPU's verdict standing, unless only the CPU
+        // settles it
         if let Verdict::Stopped(stop) = &cpu.verdict {
+            if let Some(unsettled) = self.unsettled(stop) {
+                return Err(unsettled);
+            }
             return Ok((
                 self.verdict,
                 vec![format!(
@@ -1234,6 +1274,85 @@ mod tests {
             .settle(&cpu)
             .expect_err("no same-level overflow to settle");
         assert!(err.message.contains("disagree"), "{}", err.message);
+    }
+
+    /// A last level that failed an invariant beside a failure in Next, as each GPU hands it
+    /// to the CPU runner: an encoding overflow, or an Assert TLC may raise first
+    fn mixed_levels(gpu: Gpu) -> [Found; 2] {
+        let inv = Verdict::Violated {
+            property: "Inv".into(),
+        };
+        let overflowed = level_failures(
+            "Error: \n   0: checker error: invariant violated: Inv, encoding overflow\n",
+        );
+        assert_eq!(overflowed.len(), 2, "{overflowed:?}");
+        let asserted = vec![
+            inv.clone(),
+            Verdict::Error(EvalError::Next {
+                action: Some("Crash".into()),
+                raised: crate::outcome::Raised::Assert,
+            }),
+        ];
+        [overflowed, asserted].map(|level| Found {
+            gpu,
+            verdict: inv.clone(),
+            level,
+            replay: None,
+        })
+    }
+
+    #[test]
+    fn a_mixed_level_stays_unsettled_when_the_cpu_stops_first() {
+        // the CPU runner fills its table before it reaches the level
+        let cpu = parse_runner(false, "", "Error: \n   0: checker error: table full\n");
+        let Verdict::Stopped(stop) = &cpu.verdict else {
+            panic!("a capacity stop: {:?}", cpu.verdict)
+        };
+        let stop_kind = stop.kind;
+        for gpu in [Gpu::Cuda, Gpu::Metal] {
+            for found in mixed_levels(gpu) {
+                assert_eq!(found.settles(), Settles::Cpu);
+                let err = found
+                    .settle(&cpu)
+                    .expect_err("the GPU's invariant is no verdict until the CPU names it");
+                assert_eq!(err.kind, stop_kind);
+                assert!(
+                    err.message.contains(gpu.name())
+                        && err.message.contains("stopped before it did")
+                        && err.message.contains("table full"),
+                    "{gpu:?}: {}",
+                    err.message
+                );
+            }
+        }
+        // a verdict the GPU settled alone keeps standing without its trace
+        let (v, _) = found().settle(&cpu).expect("the GPU's verdict stands");
+        assert!(matches!(v, Verdict::Violated { ref property } if property == "Inv"));
+    }
+
+    #[test]
+    fn a_mixed_level_stays_unsettled_when_the_cpu_runner_never_runs() {
+        let opts = check(&[]);
+        for gpu in [Gpu::Cuda, Gpu::Metal] {
+            for found in mixed_levels(gpu) {
+                let mut report = crate::report::Draft::new(None);
+                let stop = Stop::new(StopKind::Build, "cargo build failed".to_string());
+                let err = crate::check::without_trace(&opts, &mut report, Some(&found), stop, "")
+                    .expect_err("only the CPU settles the level");
+                assert_eq!(err.kind, StopKind::Build);
+                assert!(
+                    err.message.contains("cargo build failed"),
+                    "{gpu:?}: {}",
+                    err.message
+                );
+                assert!(report.notes.is_empty(), "{:?}", report.notes);
+            }
+        }
+        let mut report = crate::report::Draft::new(None);
+        let stop = Stop::new(StopKind::Build, "cargo build failed".to_string());
+        let v = crate::check::without_trace(&opts, &mut report, Some(&found()), stop, "")
+            .expect("the GPU's verdict stands without its trace");
+        assert!(matches!(v, Verdict::Violated { ref property } if property == "Inv"));
     }
 
     #[test]

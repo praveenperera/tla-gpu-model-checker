@@ -794,9 +794,10 @@ pub(crate) fn prepare(
     let generation = match speculative.filter(|_| zero).and_then(Speculative::finish) {
         Some(g) => g,
         // constants that need what a skipped effect gives, such as IOExec's output, build
-        // only by performing it
+        // only by performing it; a print or write the build skipped changes nothing it
+        // computes, so a failure without such a need stands
         None if opts.build_only => match generate_for(&plan, &backend, zero, Run::Build) {
-            Err(f) if f.effects.any_skipped() => generate_for(&plan, &backend, zero, Run::Check),
+            Err(f) if f.withheld => generate_for(&plan, &backend, zero, Run::Check),
             r => r,
         },
         None => generate_for(&plan, &backend, zero, Run::Check),
@@ -1187,8 +1188,22 @@ fn generate_for(
         });
     }
     let (effects, cancel) = match run {
-        Run::Speculative(c) => (EffectMode::Skip { replay: None }, Some(c)),
-        Run::Build => (EffectMode::Skip { replay: None }, None),
+        // the check adopts a speculative run that skipped nothing, so its evaluations after
+        // the check replay what it read
+        Run::Speculative(c) => (
+            EffectMode::Skip {
+                replay: None,
+                record: Some(files.scratch.path().join("io.json")),
+            },
+            Some(c),
+        ),
+        Run::Build => (
+            EffectMode::Skip {
+                replay: None,
+                record: None,
+            },
+            None,
+        ),
         // what the constants' files held before this run wrote them stays in the scratch
         // directory, for a second run that lowers the model for the CPU
         Run::Check => (
@@ -1271,6 +1286,7 @@ fn lower_for_cpu(
     // one reads the files as that one found them
     let effects = EffectMode::Skip {
         replay: first.io_record.clone(),
+        record: None,
     };
     let g = generator::generate(
         &plan.gen_bin,
@@ -1631,7 +1647,8 @@ fn store_model(model_dir: &Path, model_src: &Path, inputs: &Inputs) -> Result<()
 
 /// A step of handing a GPU check's model to the CPU that stopped with `stop`: a GPU check's
 /// verdict stands without the trace the CPU runner would have given, with a note saying why
-/// (after `why`), as the trace is extra; a check with no GPU verdict stops
+/// (after `why`), as the trace is extra; a check with no GPU verdict, or one only the CPU
+/// runner settles, stops
 pub(crate) fn without_trace(
     opts: &CheckOptions,
     report: &mut Draft,
@@ -1639,6 +1656,9 @@ pub(crate) fn without_trace(
     stop: Stop,
     why: &str,
 ) -> Result<Verdict, Stop> {
+    if let Some(unsettled) = found.and_then(|f| f.unsettled(&stop)) {
+        return Err(unsettled);
+    }
     match found {
         Some(found) => {
             note_to(

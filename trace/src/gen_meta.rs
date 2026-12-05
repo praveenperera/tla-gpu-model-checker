@@ -46,6 +46,10 @@ pub struct GenMeta {
     /// Why the run failed, None for a run that succeeded or crashed
     #[serde(default)]
     pub failure: Option<GenFailure>,
+    /// Whether `--no-effects` refused a process, or a write before one, whose result the
+    /// evaluation needed: only then may a run that performs the effects get further
+    #[serde(default)]
+    pub withheld: bool,
 }
 
 impl GenMeta {

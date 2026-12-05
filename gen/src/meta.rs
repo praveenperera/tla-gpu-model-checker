@@ -66,6 +66,11 @@ pub fn effects(effects: &[Effect]) {
     with(|m| m.effects = Some(effects.to_vec()));
 }
 
+/// Notes that `--no-effects` refused an effect whose result the evaluation needed
+pub fn withheld() {
+    with(|m| m.withheld = true);
+}
+
 /// The written model's size
 pub fn summary(out: &Path, s: Summary) {
     eprintln!("{}: {s}", out.display());

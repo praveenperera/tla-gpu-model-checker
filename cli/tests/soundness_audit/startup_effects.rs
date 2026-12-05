@@ -150,3 +150,44 @@ fn build_only_makes_no_writes_the_check_makes() {
         assert_eq!(rows(dir.path(), "G1.csv"), 1, "{b}");
     }
 }
+
+/// The ASSUME's command takes the time as an argument it ignores and sleeps past the second,
+/// so an after-check evaluation that read the clock again missed the recorded run and started
+/// the process a second time, leaving 2 rows and a false `Post` (exit 10). TLC 2.19 runs it
+/// once: no error, 3 distinct of 3 generated states, depth 3, 1 row
+#[test]
+fn a_postcondition_replays_the_startup_process_and_clock() {
+    let tla = "---- MODULE RT1 ----\nEXTENDS Naturals, TLC, CSV, IOUtils\nVARIABLE x\nASSUME IOExec(<<\"/bin/sh\", \"-c\", \"sleep 2; echo row >> RT1.csv\", ToString(JavaTime)>>).exitValue = 0\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == TLCGet(\"distinct\") = 3 /\\ CSVRecords(\"RT1.csv\") = 1\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "RT1", tla, cfg);
+        std::fs::write(dir.path().join("RT1.csv"), "").unwrap();
+        let (code, v) = check_in(dir.path(), "RT1", b, &[]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(counts(&v), (3, 3, 3), "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "true",
+            "{b}: {v}"
+        );
+        assert_eq!(rows(dir.path(), "RT1.csv"), 1, "{b}");
+    }
+}
+
+/// A false ASSUME fails the build whatever the build skipped, so `--build-only` stops with
+/// TLC's assumption error (exit 10) without printing or writing: it retried with the effects
+/// performed whenever it had skipped any, and printed "assume" and wrote the row
+#[test]
+fn a_failed_build_only_makes_no_prints_or_writes() {
+    let tla = "---- MODULE BF1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nASSUME PrintT(\"assume\") /\\ CSVWrite(\"%1$s\", <<\"row\">>, \"BF1.csv\") /\\ FALSE\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "BF1", tla, cfg);
+        std::fs::write(dir.path().join("BF1.csv"), "").unwrap();
+        let (code, v) = check_in(dir.path(), "BF1", b, &["--build-only"]);
+        assert_eq!(code, Some(10), "{b}: {v}");
+        assert_eq!(v["prints"], Value::Array(Vec::new()), "{b}: {v}");
+        assert_eq!(rows(dir.path(), "BF1.csv"), 0, "{b}");
+    }
+}

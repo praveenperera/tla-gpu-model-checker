@@ -70,6 +70,9 @@ pub enum EffectMode {
         /// The record of a run that performed them (`--io-replay`), so this one reads the
         /// files as that one found them
         replay: Option<PathBuf>,
+        /// Where to record what this run read (`--io-record`), for the evaluations after a
+        /// check that adopts this run's model
+        record: Option<PathBuf>,
     },
 }
 
@@ -254,6 +257,7 @@ pub fn generate(
         verdict: Box::new(verdict),
         prints: said.prints,
         effects: said.effects,
+        withheld: said.withheld,
     })
 }
 
@@ -265,6 +269,9 @@ pub struct Failed {
     pub verdict: Box<Verdict>,
     pub prints: Vec<String>,
     pub effects: Effects,
+    /// Whether `--no-effects` refused a process, or a write before one, that the run
+    /// needed the result of, so a run that performs the effects may get further
+    pub withheld: bool,
 }
 
 impl From<Verdict> for Failed {
@@ -273,6 +280,7 @@ impl From<Verdict> for Failed {
             verdict: Box::new(verdict),
             prints: Vec::new(),
             effects: Effects::default(),
+            withheld: false,
         }
     }
 }
@@ -282,6 +290,7 @@ impl From<Verdict> for Failed {
 struct Said {
     prints: Vec<String>,
     effects: Effects,
+    withheld: bool,
 }
 
 /// [`generate`], with what the run said of the constants collected into `said`
@@ -338,12 +347,15 @@ fn run(
             cmd.arg("--io-record").arg(r);
             Some(r.as_path())
         }
-        EffectMode::Skip { replay } => {
+        EffectMode::Skip { replay, record } => {
             cmd.arg("--no-effects");
             if let Some(r) = replay {
                 cmd.arg("--io-replay").arg(r);
             }
-            None
+            record.as_deref().inspect(|r| {
+                let _ = std::fs::remove_file(r);
+                cmd.arg("--io-record").arg(r);
+            })
         }
     };
     java_io_args(&mut cmd);
@@ -379,6 +391,7 @@ fn run(
     *said = Said {
         prints: meta.prints.clone(),
         effects: Effects::of(meta.effects.clone()),
+        withheld: meta.withheld,
     };
     if !output.status.success() {
         let v = generator_failure(&meta, &output.stderr, output.status.code());

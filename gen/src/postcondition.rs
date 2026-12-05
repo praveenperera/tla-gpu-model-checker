@@ -76,7 +76,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         order.clone(),
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
-    let startup = replay_startup(&mut g, &modules);
+    let startup = replay_startup(&mut g, &modules)?;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");

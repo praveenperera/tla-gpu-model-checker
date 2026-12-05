@@ -141,9 +141,10 @@ struct Args {
     /// After performing the file writes, record here what a second run needs to see what
     /// this one saw, as a JSON object of `files` (each written file's bytes before this run
     /// wrote it, null when it did not exist), `ran` (each process's exit value and output),
-    /// `seen` (each file read, as the read found it, by the processes run before it) and
+    /// `seen` (each file read, as the read found it, by the processes run before it),
     /// `probed` (each lookup of a directory, link or permission that resolving or checking
-    /// a path made, likewise)
+    /// a path made, likewise) and `times` (each `JavaTime` read, by the frame that read it).
+    /// With --no-effects, `files` is empty, as the run wrote nothing
     #[arg(long)]
     io_record: Option<PathBuf>,
     /// Read files and process results from an `--io-record`, as they were for that run, so a
@@ -1568,18 +1569,27 @@ fn startup_pass(g: &Gen) {
 /// For an evaluation after the check (ALIAS, POSTCONDITION, `--explain-error`): computes
 /// the definitions TLC computed at startup and then its ASSUMEs as the check's generation
 /// did, reading files as its `--io-replay` record says they were, so a definition keeps the
-/// value TLC gave it rather than one read after the check's own writes. What that pass
-/// printed and wrote is left out of the returned mark's [`const_eval::Io::since`], as TLC did
-/// it once, before its search; the evaluation that follows still sees those writes, an
-/// ASSUME's included, when it reads the file
-pub(crate) fn replay_startup<'a>(g: &mut Gen<'a>, modules: &'a [Module]) -> const_eval::IoMark {
+/// value TLC gave it rather than one read after the check's own writes. The pass reads the
+/// clock and each process's result from the record and never starts a process, as TLC did
+/// both once, before its search; one the record lacks stops the evaluation. What the pass
+/// printed and wrote is left out of the returned mark's [`const_eval::Io::since`]; the
+/// evaluation that follows still sees those writes, an ASSUME's included, when it reads the
+/// file
+pub(crate) fn replay_startup<'a>(
+    g: &mut Gen<'a>,
+    modules: &'a [Module],
+) -> Result<const_eval::IoMark> {
     g.startup = startup_defs(modules, g)
         .into_iter()
         .map(String::from)
         .collect();
+    g.builtins.set_replay(const_eval::Replay::Startup);
     // the check passed its ASSUMEs, so only what they did outside the spec matters here
     let _ = check_assumes(g, modules);
-    g.builtins.io_mark()
+    if let Some(m) = g.builtins.set_replay(const_eval::Replay::Live) {
+        bail!("{m}");
+    }
+    Ok(g.builtins.io_mark())
 }
 
 /// The operators that print, draw, or read or write a file through TLC's Java
@@ -1683,12 +1693,15 @@ fn read_io_record(p: &Path) -> Result<const_eval::Record> {
 }
 
 /// Prints and writes what evaluating the constants printed and wrote, as TLC does before its
-/// search, and records what the writes replaced for `--io-record`
+/// search, and records what the writes replaced for `--io-record`. With `--no-effects` it
+/// writes nothing but the record of what the run read, which an evaluation after the check
+/// replays
 fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
-    if args.no_effects {
-        return Ok(());
-    }
-    let before = io.apply().map_err(|m| eyre!(m))?;
+    let before = if args.no_effects {
+        io.reads()
+    } else {
+        io.apply().map_err(|m| eyre!(m))?
+    };
     if let Some(p) = &args.io_record {
         let text = before.to_json().map_err(|m| eyre!(m))?;
         std::fs::write(p, text).map_err(|e| eyre!("{}: {e}", p.display()))?;
@@ -4781,7 +4794,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         order.clone(),
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
-    replay_startup(&mut g, &modules);
+    replay_startup(&mut g, &modules)?;
     let name = cfg
         .alias
         .as_deref()
@@ -4906,16 +4919,27 @@ fn distinct_outputs(inputs: &[(&str, &Path)], outputs: &[(&str, &Path)]) -> Resu
 /// main thread's 8 MiB; the pages are only reserved until touched
 pub(crate) const GEN_STACK: usize = 1 << 30;
 
-/// Refuses a run whose outputs, the I/O record included, would overwrite SPEC, CFG, `--io-replay`
-/// or each other
+/// Every file the command line names to read, each `(flag, path)`: SPEC, CFG, the
+/// `--io-replay` record and an evaluation's request
+fn inputs(args: &Args) -> Vec<(&'static str, &Path)> {
+    let read = [
+        ("--io-replay", &args.io_replay),
+        ("--explain-error", &args.explain_error),
+        ("--eval-postcondition", &args.eval_postcondition),
+        ("--eval-alias", &args.eval_alias),
+    ];
+    let mut inputs: Vec<(&str, &Path)> = vec![("SPEC", &args.spec), ("CFG", &args.cfg)];
+    inputs.extend(
+        read.into_iter()
+            .filter_map(|(flag, p)| Some((flag, p.as_deref()?))),
+    );
+    inputs
+}
+
+/// Refuses a run, a generation or an evaluation after the check, whose outputs would
+/// overwrite one of its [`inputs`] or each other
 fn refuse_shared_outputs(args: &Args) -> Result<()> {
-    with_outputs(args, |outputs| {
-        let mut inputs: Vec<(&str, &Path)> = vec![("SPEC", &args.spec), ("CFG", &args.cfg)];
-        if let Some(p) = args.io_replay.as_deref() {
-            inputs.push(("--io-replay", p));
-        }
-        distinct_outputs(&inputs, outputs)
-    })
+    with_outputs(args, |outputs| distinct_outputs(&inputs(args), outputs))
 }
 
 /// Refuses a `--meta-out` that is the same file as an input or another output: the record is
@@ -4923,17 +4947,7 @@ fn refuse_shared_outputs(args: &Args) -> Result<()> {
 /// the file before the run checks its other paths
 fn refuse_shared_meta(args: &Args, meta: &Path) -> Result<()> {
     with_outputs(args, |outputs| {
-        let read = [
-            ("--io-replay", &args.io_replay),
-            ("--explain-error", &args.explain_error),
-            ("--eval-postcondition", &args.eval_postcondition),
-            ("--eval-alias", &args.eval_alias),
-        ];
-        let mut others: Vec<(&str, &Path)> = vec![("SPEC", &args.spec), ("CFG", &args.cfg)];
-        others.extend(
-            read.iter()
-                .filter_map(|(flag, p)| Some((*flag, p.as_deref()?))),
-        );
+        let mut others = inputs(args);
         others.extend_from_slice(outputs);
         distinct_outputs(&others, &[("--meta-out", meta)])
     })
@@ -4998,26 +5012,13 @@ fn dispatch(mut args: Args) -> Result<()> {
     if args.tlc_ints {
         args.int_bits = Some(32);
     }
+    // the same check for a generation and each evaluation after the check, so none of them
+    // writes over what it reads, its --io-replay record included
+    refuse_shared_outputs(&args)?;
     if let Some(input) = &args.explain_error {
-        distinct_outputs(
-            &[
-                ("SPEC", &args.spec),
-                ("CFG", &args.cfg),
-                ("--explain-error", input),
-            ],
-            &[("OUT", &args.out)],
-        )?;
         return explain::explain_error(&args, input);
     }
     if let Some(input) = &args.eval_postcondition {
-        distinct_outputs(
-            &[
-                ("SPEC", &args.spec),
-                ("CFG", &args.cfg),
-                ("--eval-postcondition", input),
-            ],
-            &[("OUT", &args.out)],
-        )?;
         let args = args.clone();
         let input = input.clone();
         // staging recurses deeply, as when generating
@@ -5031,17 +5032,8 @@ fn dispatch(mut args: Args) -> Result<()> {
         };
     }
     if let Some(input) = &args.eval_alias {
-        distinct_outputs(
-            &[
-                ("SPEC", &args.spec),
-                ("CFG", &args.cfg),
-                ("--eval-alias", input),
-            ],
-            &[("OUT", &args.out)],
-        )?;
         return eval_alias(&args, input);
     }
-    refuse_shared_outputs(&args)?;
     let lowerings = lowerings(&args);
     // the file lists one backend's blockers, so it cannot say which of two lowerings refused
     if args.gpu_eligibility.is_some() && lowerings.len() > 1 {
