@@ -477,14 +477,9 @@ impl Setup<'_> {
 
 /// Holds the lock on `<cache>/nvrtc` until dropped, waiting for another holder
 pub fn lock(cache_root: &Path) -> Result<std::fs::File, String> {
-    let dir = cache_root.join(crate::cache::NVRTC);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let path = dir.join("install.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
+    let rel = Path::new(crate::cache::NVRTC).join(crate::cache::NVRTC_INSTALL_LOCK);
+    let path = cache_root.join(&rel);
+    let file = warpspec_cachefile::open_or_create_lock_under(cache_root, &rel)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     file.lock()
         .map_err(|e| format!("lock {}: {e}", path.display()))?;
@@ -509,6 +504,13 @@ fn wanted(entry: &str, top: &str) -> bool {
     else {
         return false;
     };
+    is_library_name(name)
+}
+
+/// Whether `name` is an NVRTC or NVRTC builtins library an install unpacks: `libnvrtc.so*` and
+/// `libnvrtc-builtins.so*` on Linux, `nvrtc64_*.dll` and `nvrtc-builtins64_*.dll` (not the
+/// `.alt` builds) on Windows
+pub fn is_library_name(name: &str) -> bool {
     let linux = name.starts_with("libnvrtc.so") || name.starts_with("libnvrtc-builtins.so");
     let windows = (name.starts_with("nvrtc64_") || name.starts_with("nvrtc-builtins64_"))
         && name.ends_with(".dll")
@@ -573,7 +575,8 @@ pub fn install(
 ) -> Result<PathBuf, String> {
     let dest = install_dir(cache_root, release);
     let parent = dest.parent().expect("install_dir has a parent");
-    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    warpspec_cachefile::ensure_real_dir_under(cache_root, Path::new(crate::cache::NVRTC))
+        .map_err(|e| format!("create {}: {e}", parent.display()))?;
     recover(cache_root, release)?;
     let backup = backup_dir(cache_root, release);
     // staging sits beside the destination so the final rename stays on one file system
@@ -630,10 +633,29 @@ pub fn install(
 
     let from = unpacked.join(top);
     // a copy already there failed discovery; it waits outside staging, which the error paths
-    // delete, until the new one is in place, and goes back if the new one cannot be
-    let moved_old = dest.exists();
+    // delete, until the new one is in place, and goes back if the new one cannot be. Refuse a
+    // symlink or a directory with foreign files rather than deleting user data
+    let moved_old = match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.is_symlink() || !meta.is_dir() || !crate::cache::is_nvrtc_tree(&dest) {
+                return Err(format!(
+                    "refusing to replace foreign entry {}",
+                    dest.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("read {}: {e}", dest.display())),
+    };
     if moved_old {
-        if backup.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&backup) {
+            if meta.is_symlink() || !meta.is_dir() || !crate::cache::is_nvrtc_tree(&backup) {
+                return Err(format!(
+                    "refusing to remove foreign entry {}",
+                    backup.display()
+                ));
+            }
             std::fs::remove_dir_all(&backup)
                 .map_err(|e| format!("remove {}: {e}", backup.display()))?;
         }
@@ -1160,10 +1182,19 @@ mod tests {
         assert!(!backup.exists());
         assert_eq!(tree(&dir).len(), 6);
         // reinstalling over a copy replaces it and leaves no backup
-        std::fs::write(dir.join("lib/stale"), "old").unwrap();
+        std::fs::write(dir.join("lib/libnvrtc.so.76"), "old").unwrap();
         assert_eq!(install(&release, &cache, &fetch).unwrap(), dir);
-        assert!(!dir.join("lib/stale").exists() && !backup.exists());
+        assert!(!dir.join("lib/libnvrtc.so.76").exists() && !backup.exists());
         assert_eq!(tree(&dir).len(), 6);
+        // but a copy holding a file no install writes is a user's, and is kept
+        std::fs::write(dir.join("notes.txt"), "mine").unwrap();
+        let err = install(&release, &cache, &fetch).unwrap_err();
+        assert!(err.contains("refusing to replace foreign entry"), "{err}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("notes.txt")).unwrap(),
+            "mine"
+        );
+        std::fs::remove_file(dir.join("notes.txt")).unwrap();
 
         // an archive without the builtins is refused before anything is unpacked
         let (bare, bare_archive) = mock_release(r.path(), false);
