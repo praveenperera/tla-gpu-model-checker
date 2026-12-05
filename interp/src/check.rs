@@ -226,14 +226,16 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
             _ => continue,
         }
     }
-    // TLC checks the value each constant invariant computed to as it reads the cfg, before
-    // the ASSUMEs (SpecProcessor.processConfigInvariants); one that failed to compute is
-    // checked on each state instead
-    for (n, id) in &prog.constant_invariants {
-        match m.call_global(*id, &[], &None, &Ctx::CONSTANT) {
+    // TLC checks the value each constant invariant, then each constant property, computed
+    // to as it reads the cfg, before the ASSUMEs; one that failed to compute is checked on
+    // each state instead
+    for c in &prog.constant_checks {
+        match m.call_global(c.op, &[], &None, &Ctx::CONSTANT) {
             Ok(Value::Bool(false)) => {
                 return Err(Stop::Config(format!(
-                    "The invariant of {n} is equal to FALSE"
+                    "The {} of {} is equal to FALSE",
+                    c.kind.word(),
+                    c.name
                 )));
             }
             // a value that is no Boolean is TLC's evaluation error on the first state

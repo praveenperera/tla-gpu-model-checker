@@ -377,3 +377,97 @@ fn init_without_variables_is_a_constant() {
         "The initial predicate Init cannot be a constant."
     );
 }
+
+/// The verdict and distinct, generated states and depth of a check that passed
+fn passed(name: &str) -> (u64, u64, u64) {
+    let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+    assert_eq!(r.verdict, Verdict::Passed, "{name}");
+    (r.stats.distinct, r.stats.generated, r.stats.depth)
+}
+
+#[test]
+fn a_let_keeps_its_values_only_where_tlc_reads_it_as_an_expression() {
+    // read as an expression (an invariant, a CONSTRAINT, an ASSUME, a LET inside x' = ..),
+    // TLC evaluates `A == TLCSet(..)` once per LET, so `A /\ A` counts 1; walked as an action
+    // in Init or Next it evaluates A at each use and counts 2, even where A sits inside an
+    // expression; the violations stop at x = 2 or where x = 1 needs a count of 2
+    for name in ["LetTrace", "LetGlobal", "LetAct", "LetInit", "LetActExpr"] {
+        assert_eq!(violated(run(name)), "Inv", "{name}");
+    }
+    assert_eq!(passed("LetActIn"), (2, 2, 2));
+    assert_eq!(passed("LetConstraint"), (4, 4, 4));
+    assert_eq!(passed("LetAssume"), (1, 2, 1));
+    // an action-level LET re-evaluates `x' = x'` as a test of the x' already assigned
+    assert_eq!(passed("LetPrimed"), (2, 2, 2));
+    let r = run("LetPrint").expect("LetPrint checks");
+    assert_eq!(r.prints, vec![vec!["\"once\"".to_string()]]);
+}
+
+#[test]
+fn a_string_cut_inside_a_character_outside_the_bmp_is_refused() {
+    // TLC keeps the lone UTF-16 surrogates of `Tail("😀")` and `SubSeq("😀", 1, 1)`, which
+    // a Rust string cannot hold (TLC: exit 12 on both)
+    for name in ["TailSurrogate", "SubSeqSurrEq"] {
+        let m = refused(name);
+        assert!(m.contains("lone UTF-16 surrogate"), "{name}: {m}");
+    }
+}
+
+#[test]
+fn a_constant_false_property_and_a_replacement_of_another_arity_are_cfg_errors() {
+    for name in ["PropFalse", "PropFalseEmpty"] {
+        assert_eq!(
+            config_error(run(name)),
+            "The property of Prop is equal to FALSE",
+            "{name}"
+        );
+    }
+    // whether or not the replaced operator is used, and for a constant replaced by an
+    // operator with parameters
+    for (name, what) in [
+        ("ArityOverride", "F with G"),
+        ("ArityUnused", "F with G"),
+        ("ArityConst", "C with G"),
+    ] {
+        assert_eq!(
+            config_error(run(name)),
+            format!(
+                "The configuration file substitutes for {what} of different number of arguments."
+            ),
+            "{name}"
+        );
+    }
+}
+
+#[test]
+fn a_recursive_specification_or_property_is_refused_without_overflow() {
+    // TLC overflows its stack on each (exit 255); `R == R` in a SPECIFICATION holds no
+    // temporal operator, so it is an initial predicate the evaluator's depth limit stops
+    for (name, why) in [
+        ("RecSpec", "recursed deeper than the interpreter allows"),
+        (
+            "RecSpecBox",
+            "a SPECIFICATION whose definitions name each other more than 64 deep",
+        ),
+        (
+            "RecProp",
+            "a PROPERTY whose definitions name each other more than 64 deep",
+        ),
+    ] {
+        let m = refused(name);
+        assert!(m.contains(why), "{name}: {m}");
+    }
+}
+
+#[test]
+fn a_boxed_property_is_an_invariant_only_one_box_deep() {
+    // TLC checks `[][](x = 0)` through its tableau as it expands each state, so the deadlock
+    // at x = 1 comes first (exit 11); the interpreter leaves it to the compiled tier, which
+    // refuses it
+    let m = refused("BoxBox");
+    assert!(m.contains("PROPERTY Prop"), "{m}");
+    // TLC names `[]P` by P whenever P is a bare name, TRUE and FALSE among them
+    assert_eq!(violated(run("BoxFalse")), "FALSE");
+    assert_eq!(violated(run("BoxVar")), "b");
+    assert_eq!(violated(run("BoxConst")), "C");
+}

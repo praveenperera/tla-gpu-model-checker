@@ -68,9 +68,9 @@ pub struct Program {
     pub(crate) next: Expr,
     /// The cfg's INVARIANTs, then each `[]P` of a PROPERTY, with the name a violation reports
     pub(crate) invariants: Vec<(String, Expr)>,
-    /// The cfg's INVARIANTs that are constant definitions TLC computes at startup, which
-    /// fail the cfg when the value computed is not TRUE
-    pub(crate) constant_invariants: Vec<(String, OpId)>,
+    /// The cfg's INVARIANTs, then its PROPERTYs, that are constant definitions TLC computes
+    /// at startup, which fail the cfg when the value computed is FALSE
+    pub(crate) constant_checks: Vec<ConstantCheck>,
     /// Each state predicate a PROPERTY conjoins outside `[]`, which TLC checks on the initial
     /// states, with the PROPERTY's name
     pub(crate) init_props: Vec<(String, Expr)>,
@@ -88,6 +88,32 @@ pub struct Program {
     pub(crate) check_deadlock: bool,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
+}
+
+/// An INVARIANT or PROPERTY whose definition is constant, which TLC computes as it reads
+/// the cfg (`SpecProcessor.processConfigInvariants` and `processConfigProps`)
+pub(crate) struct ConstantCheck {
+    pub(crate) kind: CheckKind,
+    /// The name the cfg gives it
+    pub(crate) name: String,
+    pub(crate) op: OpId,
+}
+
+/// Which cfg entry a [`ConstantCheck`] is, as TLC's message names it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CheckKind {
+    Invariant,
+    Property,
+}
+
+impl CheckKind {
+    /// How TLC's message names the entry
+    pub(crate) fn word(self) -> &'static str {
+        match self {
+            CheckKind::Invariant => "invariant",
+            CheckKind::Property => "property",
+        }
+    }
 }
 
 /// A conjunct of a PROPERTY that TLC checks as it searches, rather than in its liveness pass,
@@ -131,6 +157,17 @@ fn unsupported(why: impl Into<String>) -> Stop {
 /// An error in the cfg, which TLC reports before it checks anything (exit 151)
 fn config(why: impl Into<String>) -> Stop {
     Stop::Config(why.into())
+}
+
+/// How many definitions deep a walk of a SPECIFICATION or PROPERTY formula follows names: a
+/// recursive definition there overflows TLC's own stack, so tier 0 refuses it
+const UNFOLD_DEPTH: u32 = 64;
+
+/// The refusal of a SPECIFICATION or PROPERTY that names itself through its definitions
+fn cyclic(what: &str) -> Stop {
+    unsupported(format!(
+        "a {what} whose definitions name each other more than {UNFOLD_DEPTH} deep"
+    ))
 }
 
 fn value_err(f: Fault) -> Stop {
@@ -577,6 +614,15 @@ impl<'a> Loader<'a> {
                             "the cfg replaces {name} by {by}, which the spec does not define"
                         )));
                     }
+                    // TLC refuses a replacement that takes another number of arguments than
+                    // what it replaces, whether or not the spec applies it
+                    if let (Some(a), Some(b)) = (self.arity(&name.name), self.arity(&by.name))
+                        && a != b
+                    {
+                        return Err(config(format!(
+                            "The configuration file substitutes for {name} with {by} of different number of arguments."
+                        )));
+                    }
                     self.replace.insert(name.name.clone(), by.name.clone());
                 }
                 _ => {
@@ -662,6 +708,22 @@ impl<'a> Loader<'a> {
     }
 
     /// The definition a name means, after the cfg's replacements
+    /// How many arguments `n` takes as the spec defines or declares it, or as a standard
+    /// operator, before any replacement
+    fn arity(&self, n: &str) -> Option<usize> {
+        if let Some(&id) = self.index.get(n) {
+            return Some(self.defs[id as usize].params.len());
+        }
+        if let Some(m) = self
+            .modules
+            .iter()
+            .find(|m| m.constants.iter().any(|c| c == n))
+        {
+            return Some(m.constant_arity.get(n).copied().unwrap_or(0));
+        }
+        crate::compile::builtin(n).map(|(_, k)| k)
+    }
+
     fn def_named(&self, n: &str) -> Option<(OpId, &Rc<Def>)> {
         if self.consts.contains_key(n) || self.ambiguous.contains_key(n) {
             return None;
@@ -888,20 +950,24 @@ impl<'a> Loader<'a> {
                 _ => Ok(false),
             }
         };
-        let mut constant_invariants = Vec::new();
+        // TLC computes a constant definition at startup and checks the value it got as it
+        // reads the cfg; one whose computation fails stays a predicate checked per state, as
+        // does a constant the cfg replaces by a definition
+        let startup_check = |kind: CheckKind, n: &cfg::Name, id: OpId| {
+            (ops[id as usize].kept && !self.replace.contains_key(&n.name)).then(|| ConstantCheck {
+                kind,
+                name: n.name.clone(),
+                op: id,
+            })
+        };
+        let mut constant_checks = Vec::new();
         for n in &cfg.invariants {
             if valued("invariant", n)? {
                 continue;
             }
             let e = state_level("INVARIANT", n)?;
-            // TLC computes a constant definition at startup and checks the value it got as it
-            // reads the cfg; one whose computation fails stays a predicate checked per state,
-            // as does a constant the cfg replaces by a definition
-            if let Expr::Call(id, _) = e
-                && ops[id as usize].kept
-                && !self.replace.contains_key(&n.name)
-            {
-                constant_invariants.push((n.name.clone(), id));
+            if let Expr::Call(id, _) = e {
+                constant_checks.extend(startup_check(CheckKind::Invariant, n, id));
             }
             invariants.push((n.name.clone(), e));
         }
@@ -912,7 +978,7 @@ impl<'a> Loader<'a> {
             if valued("property", n)? {
                 continue;
             }
-            let (_, d) = self
+            let (id, d) = self
                 .def_named(n.as_str())
                 .filter(|(_, d)| d.params.is_empty())
                 .ok_or_else(|| {
@@ -920,13 +986,14 @@ impl<'a> Loader<'a> {
                         "the PROPERTY {n} named in the cfg is not defined in the spec"
                     ))
                 })?;
+            constant_checks.extend(startup_check(CheckKind::Property, n, id));
             let liveness = || {
                 unsupported(format!(
                     "the PROPERTY {n}, which conjoins more than []P, [][A]_v and state predicates"
                 ))
             };
             let mut parts = Vec::new();
-            self.safety_parts(n.as_str(), &d.body, &mut parts);
+            self.safety_parts(n.as_str(), &d.body, &mut parts, 0)?;
             if opts.skip_liveness {
                 // only []P stays checked, as an invariant; initial, action and temporal
                 // conjuncts are left to a check with liveness on, as the compiled tier does
@@ -1051,7 +1118,7 @@ impl<'a> Loader<'a> {
             init,
             next,
             invariants,
-            constant_invariants,
+            constant_checks,
             init_props,
             action_props,
             constraints,
@@ -1071,7 +1138,7 @@ impl<'a> Loader<'a> {
     fn spec_parts<'b>(&'b self, body: &'b Ast) -> L<(Vec<&'b Ast>, &'b Ast)> {
         let mut inits = Vec::new();
         let mut next = None;
-        self.walk_spec(body, &mut inits, &mut next)?;
+        self.walk_spec(body, &mut inits, &mut next, 0)?;
         let next = next.ok_or_else(|| unsupported("a SPECIFICATION with no [][Next]_vars"))?;
         Ok((inits, next))
     }
@@ -1081,12 +1148,18 @@ impl<'a> Loader<'a> {
         a: &'b Ast,
         inits: &mut Vec<&'b Ast>,
         next: &mut Option<&'b Ast>,
+        depth: u32,
     ) -> L<()> {
-        if self.fairness(a) {
+        if depth > UNFOLD_DEPTH {
+            return Err(cyclic("SPECIFICATION"));
+        }
+        if self.fairness(a, 0) {
             return Ok(());
         }
         match a {
-            Ast::And(xs) => xs.iter().try_for_each(|x| self.walk_spec(x, inits, next)),
+            Ast::And(xs) => xs
+                .iter()
+                .try_for_each(|x| self.walk_spec(x, inits, next, depth + 1)),
             Ast::Temporal("[]", xs) => match xs.as_slice() {
                 [Ast::BoxAction(n, _)] => {
                     if next.is_some() {
@@ -1108,7 +1181,7 @@ impl<'a> Loader<'a> {
                     .is_some_and(|d| self.has_temporal(&d.body, 0)) =>
             {
                 let d = self.spec_def(n).expect("checked just above");
-                self.walk_spec(&d.body, inits, next)
+                self.walk_spec(&d.body, inits, next, depth + 1)
             }
             _ => {
                 inits.push(a);
@@ -1123,16 +1196,21 @@ impl<'a> Loader<'a> {
             .filter(|d| d.params.is_empty())
     }
 
-    fn fairness(&self, a: &Ast) -> bool {
+    fn fairness(&self, a: &Ast, depth: u32) -> bool {
+        if depth > UNFOLD_DEPTH {
+            return false;
+        }
         match a {
             Ast::Temporal("WF" | "SF", _) => true,
             Ast::Temporal("<>", xs) => matches!(
                 xs.as_slice(),
                 [Ast::Temporal("[]", ys)] if matches!(ys.as_slice(), [Ast::BoxAction(..)])
             ),
-            Ast::And(xs) => xs.iter().all(|x| self.fairness(x)),
-            Ast::Quant(_, _, body) => self.fairness(body),
-            Ast::Ident(n) => self.spec_def(n).is_some_and(|d| self.fairness(&d.body)),
+            Ast::And(xs) => xs.iter().all(|x| self.fairness(x, depth + 1)),
+            Ast::Quant(_, _, body) => self.fairness(body, depth + 1),
+            Ast::Ident(n) => self
+                .spec_def(n)
+                .is_some_and(|d| self.fairness(&d.body, depth + 1)),
             _ => false,
         }
     }
@@ -1154,20 +1232,36 @@ impl<'a> Loader<'a> {
     /// The conjuncts of `a`, through definitions without parameters, as TLC checks them: `[]P`
     /// and state predicates P, free of temporal operators and primes, `[][A]_v`, and
     /// [`Part::Live`] for each other conjunct, which only a liveness check decides
-    fn safety_parts<'b>(&'b self, name: &'b str, a: &'b Ast, out: &mut Vec<Part<'b>>) {
+    fn safety_parts<'b>(
+        &'b self,
+        name: &'b str,
+        a: &'b Ast,
+        out: &mut Vec<Part<'b>>,
+        depth: u32,
+    ) -> L<()> {
+        if depth > UNFOLD_DEPTH {
+            return Err(cyclic("PROPERTY"));
+        }
         match a {
-            Ast::And(xs) => xs.iter().for_each(|x| self.safety_parts(name, x, out)),
+            Ast::And(xs) => xs
+                .iter()
+                .try_for_each(|x| self.safety_parts(name, x, out, depth + 1))?,
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
                 // the name of the definition `[]` is applied to, through any others
                 let (inner, x) = self.unfold_named(name, &xs[0]);
                 match x {
-                    Ast::Temporal("[]", _) => self.safety_parts(inner, x, out),
+                    // TLC checks `[][]P` through its tableau as it expands each state, so a
+                    // deadlock or an error there comes first; it is not the invariant `[]P`
+                    Ast::Temporal("[]", _) => out.push(Part::Live),
                     Ast::BoxAction(..) => out.push(Part::Action(inner, x)),
                     _ if self.primeless(&xs[0], 0) => {
-                        // TLC names a violated []P by P when P is a definition's name, one step
-                        // only, and otherwise by the definition holding the `[]`
+                        // TLC names a violated []P by P when P is a bare name, one step only,
+                        // be it a definition, variable, constant or TRUE and FALSE, and
+                        // otherwise by the definition holding the `[]`
                         let by = match &xs[0] {
-                            Ast::Ident(n) if self.is_def(n) => n.as_str(),
+                            Ast::Ident(n) => n.as_str(),
+                            Ast::Bool(true) => "TRUE",
+                            Ast::Bool(false) => "FALSE",
                             _ => name,
                         };
                         out.push(Part::Always(by, &xs[0]));
@@ -1177,17 +1271,13 @@ impl<'a> Loader<'a> {
             }
             Ast::Ident(_) if !std::ptr::eq(self.unfold(a), a) => {
                 let (inner, x) = self.unfold_named(name, a);
-                self.safety_parts(inner, x, out)
+                self.safety_parts(inner, x, out, depth + 1)?
             }
             Ast::Temporal(..) | Ast::BoxAction(..) => out.push(Part::Live),
             _ if self.primeless(a, 0) => out.push(Part::Init(name, a)),
             _ => out.push(Part::Live),
         }
-    }
-
-    /// Whether `n` names a zero-parameter definition rather than a variable
-    fn is_def(&self, n: &str) -> bool {
-        !self.vars.contains_key(n) && self.def_named(n).is_some_and(|(_, d)| d.params.is_empty())
+        Ok(())
     }
 
     /// [`Self::unfold`], with the name of the last definition it unfolded, else `name`
@@ -1382,7 +1472,7 @@ impl Program {
         match b {
             Binding::Val(_) | Binding::Op(_) => true,
             Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => self.konst(x, tenv, 0, fuel + 1),
-            Binding::Let(d, _) => {
+            Binding::Let(d, ..) => {
                 d.params.is_empty() && self.konst(&d.body, &Some(frame.clone()), 0, fuel + 1)
                     || !d.params.is_empty()
             }
@@ -1398,7 +1488,7 @@ impl Program {
                 let ps = u32::from(!d.params.is_empty());
                 self.konst(&d.body, &Some(f.clone()), ps, fuel + 1)
             }
-            Binding::Let(d, _) => {
+            Binding::Let(d, ..) => {
                 let ps = u32::from(!d.params.is_empty());
                 self.konst(&d.body, &Some(frame.clone()), ps, fuel + 1)
             }

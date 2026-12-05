@@ -14,7 +14,8 @@ use std::rc::Rc;
 
 use crate::error::{Fault, R};
 use crate::eval::{
-    Binding, Closure, Ctx, Defer, Effects, Env, Machine, Members, St, let_frame, lookup, push,
+    Binding, Closure, Ctx, Defer, Effects, Env, LetFrom, Machine, Members, St, let_frame, lookup,
+    push,
 };
 use crate::ir::{Expr, OpId};
 use crate::value::{self, Value};
@@ -257,7 +258,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         Ok(match f {
             Expr::FuncCons(binds, body) => Some((binds, body, env.clone())),
             Expr::Local(s) => match lookup(env, *s) {
-                (Binding::Let(d, _), frame) if d.params.is_empty() => {
+                (Binding::Let(d, ..), frame) if d.params.is_empty() => {
                     self.lambda_of(&d.body, &Some(frame.clone()), fuel + 1)?
                 }
                 _ => None,
@@ -431,7 +432,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let tenv = tenv.clone();
                         self.go(x, &tenv, k, act)
                     }
-                    Binding::Let(d, _) if d.params.is_empty() => {
+                    Binding::Let(d, ..) if d.params.is_empty() => {
                         let fenv = Some(frame.clone());
                         let act = act.enter(&d.name);
                         self.go(&d.body, &fenv, k, &act)
@@ -461,7 +462,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                         let (d, f) = (*d, f.clone());
                         self.call_let(d, f, args, env, k, act)
                     }
-                    Binding::Let(d, _) if !d.params.is_empty() => {
+                    Binding::Let(d, ..) if !d.params.is_empty() => {
                         let (d, f) = (*d, frame.clone());
                         self.call_let(d, f, args, env, k, act)
                     }
@@ -469,7 +470,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 }
             }
             Expr::Let(g, body) => {
-                let env = let_frame(g, env);
+                let env = let_frame(g, env, LetFrom::Action);
                 self.go(body, &env, k, act)
             }
             Expr::Quant(false, binds, body) => {
@@ -729,7 +730,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             Expr::Local(s) => {
                 let (b, frame) = lookup(env, *s);
                 match b {
-                    Binding::Let(d, _) if d.params.is_empty() => {
+                    Binding::Let(d, ..) if d.params.is_empty() => {
                         self.flatten_unchanged(&d.body, &Some(frame.clone()), out);
                     }
                     Binding::Thunk(y, tenv) | Binding::Arg(y, tenv, _) => {

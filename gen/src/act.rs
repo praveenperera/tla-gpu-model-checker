@@ -1340,8 +1340,14 @@ impl<'a> Gen<'a> {
         let mut inits = Vec::new();
         let mut next = None;
         let mut fair = Vec::new();
+        // how many definitions deep the walks follow names: TLC overflows its stack on a
+        // recursive definition here
+        const DEPTH: u32 = 64;
         // fairness matters only for liveness, which liveness.rs lowers when a property needs it
-        fn fairness<'b>(g: &Gen<'b>, a: &'b Ast) -> bool {
+        fn fairness<'b>(g: &Gen<'b>, a: &'b Ast, depth: u32) -> bool {
+            if depth > DEPTH {
+                return false;
+            }
             match a {
                 Ast::Temporal("WF" | "SF", _) => true,
                 // <>[][A]_v constrains only infinite behaviors' suffixes, as fairness does
@@ -1349,9 +1355,11 @@ impl<'a> Gen<'a> {
                     xs.as_slice(),
                     [Ast::Temporal("[]", ys)] if matches!(ys.as_slice(), [Ast::BoxAction(..)])
                 ),
-                Ast::And(xs) => xs.iter().all(|x| fairness(g, x)),
-                Ast::Quant(_, _, body) => fairness(g, body),
-                Ast::Ident(n) => g.spec_def(n).is_some_and(|d| fairness(g, &d.body)),
+                Ast::And(xs) => xs.iter().all(|x| fairness(g, x, depth + 1)),
+                Ast::Quant(_, _, body) => fairness(g, body, depth + 1),
+                Ast::Ident(n) => g
+                    .spec_def(n)
+                    .is_some_and(|d| fairness(g, &d.body, depth + 1)),
                 _ => false,
             }
         }
@@ -1361,13 +1369,21 @@ impl<'a> Gen<'a> {
             inits: &mut Vec<&'b Ast>,
             next: &mut Option<&'b Ast>,
             fair: &mut Vec<&'b Ast>,
+            depth: u32,
         ) -> R<()> {
-            if fairness(g, a) {
+            if depth > DEPTH {
+                return Err(format!(
+                    "a SPECIFICATION whose definitions name each other more than {DEPTH} deep"
+                ));
+            }
+            if fairness(g, a, 0) {
                 fair.push(a);
                 return Ok(());
             }
             match a {
-                Ast::And(xs) => xs.iter().try_for_each(|x| walk(g, x, inits, next, fair)),
+                Ast::And(xs) => xs
+                    .iter()
+                    .try_for_each(|x| walk(g, x, inits, next, fair, depth + 1)),
                 Ast::Temporal("[]", xs) => match &xs[0] {
                     Ast::BoxAction(n, _) => {
                         if next.is_some() {
@@ -1382,8 +1398,15 @@ impl<'a> Gen<'a> {
                     "unsupported temporal operator {op} in SPECIFICATION"
                 )),
                 // a named conjunction of Init, [][Next]_v and fairness, such as Spec == Init /\\ Live
-                Ast::Ident(n) if g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body)) => {
-                    walk(g, &g.spec_def(n).unwrap().body, inits, next, fair)
+                Ast::Ident(n) if g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body, 0)) => {
+                    walk(
+                        g,
+                        &g.spec_def(n).unwrap().body,
+                        inits,
+                        next,
+                        fair,
+                        depth + 1,
+                    )
                 }
                 // anything else is a state predicate, which TLC conjoins into Init
                 _ => {
@@ -1393,16 +1416,21 @@ impl<'a> Gen<'a> {
             }
         }
         // through names, so `LiveSpec == Spec /\ Liveness` with `Spec == Init /\ [][Next]_v`
-        // is a conjunction of temporal parts too; a definition cannot name itself
-        fn has_temporal(g: &Gen, a: &Ast) -> bool {
+        // is a conjunction of temporal parts too
+        fn has_temporal(g: &Gen, a: &Ast, depth: u32) -> bool {
+            if depth > DEPTH {
+                return false;
+            }
             match a {
                 Ast::Temporal(..) => true,
-                Ast::And(xs) => xs.iter().any(|x| has_temporal(g, x)),
-                Ast::Ident(n) => g.spec_def(n).is_some_and(|d| has_temporal(g, &d.body)),
+                Ast::And(xs) => xs.iter().any(|x| has_temporal(g, x, depth + 1)),
+                Ast::Ident(n) => g
+                    .spec_def(n)
+                    .is_some_and(|d| has_temporal(g, &d.body, depth + 1)),
                 _ => false,
             }
         }
-        walk(self, &d.body, &mut inits, &mut next, &mut fair)?;
+        walk(self, &d.body, &mut inits, &mut next, &mut fair, 0)?;
         let init: Option<&'a Ast> = match inits.len() {
             0 => None,
             1 => Some(inits[0]),

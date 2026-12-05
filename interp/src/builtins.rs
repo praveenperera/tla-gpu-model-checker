@@ -25,9 +25,17 @@ enum Chars {
 
 impl Machine<'_> {
     /// The string of the UTF-16 units `units`, interned when first built, as TLC interns
-    /// the strings its operators build, which orders them
-    fn string(&self, units: &[u16]) -> Value {
-        Value::Str(self.prog.interner.atom(&String::from_utf16_lossy(units)))
+    /// the strings its operators build, which orders them. TLC keeps a lone surrogate, as
+    /// `Tail` or `SubSeq` leave of a character outside the BMP, which no Rust string holds,
+    /// so such a string is refused rather than replaced by U+FFFD, which would compare equal
+    /// to other such strings and unequal to what TLC compares it with
+    fn string(&self, units: &[u16]) -> R<Value> {
+        let s = String::from_utf16(units).map_err(|_| {
+            Fault::unsupported(
+                "a string Tail or SubSeq cuts inside a character outside the BMP, which TLC keeps as a lone UTF-16 surrogate",
+            )
+        })?;
+        Ok(Value::Str(self.prog.interner.atom(&s)))
     }
 }
 
@@ -51,7 +59,7 @@ impl<'p> Machine<'p> {
                 let (b, frame) = lookup(env, *s);
                 match b {
                     Binding::Op(c) => Ok(c.clone()),
-                    Binding::Let(d, _) => Ok(Closure::Let(d, frame.clone())),
+                    Binding::Let(d, ..) => Ok(Closure::Let(d, frame.clone())),
                     _ => Err(Fault::unsupported("a value passed for an operator")),
                 }
             }
@@ -249,7 +257,7 @@ impl<'p> Machine<'p> {
                             "Attempted to apply Tail to the empty sequence.",
                         ));
                     }
-                    return Ok(self.string(&units[1..]));
+                    return self.string(&units[1..]);
                 }
                 let xs = seq_of(&v, "Tail")?;
                 if xs.is_empty() {
@@ -284,10 +292,10 @@ impl<'p> Machine<'p> {
                 } else {
                     m as usize - 1..n as usize
                 };
-                Ok(match whole {
+                match whole {
                     Chars::Str(u) => self.string(&u[range]),
-                    Chars::Seq(xs) => Value::Seq(Rc::from(&xs[range])),
-                })
+                    Chars::Seq(xs) => Ok(Value::Seq(Rc::from(&xs[range]))),
+                }
             }
             Bi::SelectSeq => {
                 let xs = seq_of(&ev(0)?, "SelectSeq")?;

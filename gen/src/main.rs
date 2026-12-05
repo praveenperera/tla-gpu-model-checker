@@ -284,6 +284,52 @@ impl std::error::Error for Rejected {}
 /// TLC's words for a numeral outside its 32-bit integers
 pub const TOO_BIG: &str = "TLC can't handle a number this big";
 
+/// The first LET definition without parameters, in `m` or a module nested in it, whose value
+/// writes a TLC register. TLC evaluates such a definition once per LET when it reads the LET as
+/// an expression, and again at each use when it walks the LET as an action; the staged model
+/// evaluates it once per LET everywhere, and an ASSUME's at each use
+fn let_register_write<'m>(m: &'m Module, defs: &HashMap<String, &Def>) -> Option<&'m str> {
+    fn writes(a: &Ast, defs: &HashMap<String, &Def>, seen: &mut HashSet<String>) -> bool {
+        if let Ast::Apply(n, args) = a
+            && n.strip_prefix(stage::STANDARD).unwrap_or(n) == "TLCSet"
+            && !matches!(args.first(), Some(Ast::Str(_)))
+        {
+            return true;
+        }
+        let called = match a {
+            Ast::Ident(n) | Ast::Apply(n, _) if seen.insert(n.clone()) => defs.get(n.as_str()),
+            _ => None,
+        };
+        called.is_some_and(|d| writes(&d.body, defs, seen))
+            || warpspec_syntax::lower::children(a)
+                .into_iter()
+                .any(|c| writes(c, defs, seen))
+    }
+    fn walk<'m>(a: &'m Ast, defs: &HashMap<String, &Def>) -> Option<&'m str> {
+        if let Ast::Let(ds, _) = a
+            && let Some(d) = ds
+                .iter()
+                .find(|d| d.params.is_empty() && writes(&d.body, defs, &mut HashSet::new()))
+        {
+            return Some(&d.name);
+        }
+        warpspec_syntax::lower::children(a)
+            .into_iter()
+            .find_map(|c| walk(c, defs))
+    }
+    m.defs
+        .iter()
+        .map(|d| &d.body)
+        .chain(m.assumes.iter().map(|a| &a.expr))
+        .chain(
+            m.instances
+                .iter()
+                .flat_map(|i| i.subs.iter().map(|(_, e)| e)),
+        )
+        .find_map(|a| walk(a, defs))
+        .or_else(|| m.inner.iter().find_map(|m| let_register_write(m, defs)))
+}
+
 /// `--tlc-ints`: the first numeral of `m`, or of a module nested in it, outside TLC's 32-bit
 /// integers; a numeral is never negative, as `-` is an operator
 fn too_big(m: &Module) -> Option<i64> {
@@ -1713,6 +1759,25 @@ fn check_constants(
             format!("the cfg substitutes {y}, which is not defined, for {x}")
         }));
     }
+    // TLC refuses a replacement that takes another number of arguments than what it
+    // replaces, whether or not the spec applies it; a standard operator's is left to it
+    let arity = |n: &str| {
+        defs.get(n).map(|d| d.params.len()).or_else(|| {
+            modules
+                .iter()
+                .find(|m| m.constants.iter().any(|c| c == n))
+                .map(|m| m.constant_arity.get(n).copied().unwrap_or(0))
+        })
+    };
+    if let Some((x, y)) = cfg
+        .substitutions
+        .iter()
+        .find(|(x, y)| matches!((arity(x), arity(y)), (Some(a), Some(b)) if a != b))
+    {
+        return Err(config_error(format!(
+            "The configuration file substitutes for {x} with {y} of different number of arguments."
+        )));
+    }
     Ok(())
 }
 
@@ -1896,45 +1961,39 @@ type BoundAtom = ((String, Vec<Step>), Measure, Option<i64>, Option<i64>);
 
 impl<'a> Gen<'a> {
     /// Whether `a` is a conjunction of `[]P` with each P a state predicate, collecting the Ps
-    /// with the names TLC reports them by; `inner` is the innermost definition holding `a`
-    fn boxed_state_preds(&self, inner: &str, a: &'a Ast, out: &mut Vec<(String, &'a Ast)>) -> bool {
+    /// with the names TLC reports them by; `inner` is the innermost definition holding `a`,
+    /// and `depth` how many conjunctions and names deep `a` is, past which a recursive
+    /// definition is left to the liveness split, which refuses it
+    fn boxed_state_preds(
+        &self,
+        inner: &str,
+        a: &'a Ast,
+        out: &mut Vec<(String, &'a Ast)>,
+        depth: u32,
+    ) -> bool {
+        if depth > 64 {
+            return false;
+        }
         match a {
-            Ast::And(xs) => xs.iter().all(|x| self.boxed_state_preds(inner, x, out)),
+            Ast::And(xs) => xs
+                .iter()
+                .all(|x| self.boxed_state_preds(inner, x, out, depth + 1)),
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
-                // [][]P is []P, which TLC checks as an invariant too, also through a name
-                // such as `Q == []P` in `[]Q`
-                let (def, x) = self.unfold_named(inner, &xs[0]);
-                if matches!(x, Ast::Temporal("[]", _)) {
-                    return self.boxed_state_preds(&def, x, out);
-                }
+                // TLC checks `[][]P`, also through a name such as `Q == []P` in `[]Q`,
+                // through its tableau as it expands each state, which the liveness split
+                // refuses
+                let (_, x) = self.unfold_named(inner, &xs[0]);
                 if self.temporal(x) || !self.is_primeless(&xs[0], &None) {
                     return false;
                 }
-                out.push((self.always_name(inner, &xs[0]), &xs[0]));
+                out.push((liveness::always_name(inner, &xs[0]).to_string(), &xs[0]));
                 true
             }
             Ast::Ident(_) => {
                 let (def, x) = self.unfold_named(inner, a);
-                !std::ptr::eq(x, a) && self.boxed_state_preds(&def, x, out)
+                !std::ptr::eq(x, a) && self.boxed_state_preds(&def, x, out, depth + 1)
             }
             _ => false,
-        }
-    }
-
-    /// The name TLC reports a violated `[]p` by: p's when p names a definition without
-    /// parameters, one step only, else `inner`, the innermost definition holding the `[]`
-    fn always_name(&self, inner: &str, p: &Ast) -> String {
-        match p {
-            Ast::Ident(n)
-                if !self.vars.contains(n)
-                    && self
-                        .defs
-                        .get(n.as_str())
-                        .is_some_and(|d| d.params.is_empty()) =>
-            {
-                n.clone()
-            }
-            _ => inner.to_string(),
         }
     }
 
@@ -2681,6 +2740,13 @@ fn compile_staged(
     );
     g.tlc_ints = args.tlc_ints;
     check_constants(&modules, &g.defs, &cfg)?;
+    if let Some(n) = modules.iter().find_map(|m| let_register_write(m, &g.defs)) {
+        bail!(
+            "the LET definition {n} writes a TLC register with TLCSet, which TLC evaluates once \
+             per LET read as an expression but at each use in a LET walked as an action; \
+             only tier 0 follows that"
+        );
+    }
     let e = |s: String| eyre!(s);
     // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
     if cfg.spec.is_some() && (cfg.init.is_some() || cfg.next.is_some()) {
@@ -2804,7 +2870,7 @@ fn compile_staged(
     for n in &cfg.properties {
         let d = g.cfg_def(n).ok_or_else(|| undefined("PROPERTY", n))?;
         let mut ps = Vec::new();
-        if d.params.is_empty() && g.boxed_state_preds(n, &d.body, &mut ps) {
+        if d.params.is_empty() && g.boxed_state_preds(n, &d.body, &mut ps, 0) {
             notes.push(format!(
                 "PROPERTY {n} is []P with P a state predicate, checked as an invariant"
             ));

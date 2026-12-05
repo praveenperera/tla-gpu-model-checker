@@ -31,9 +31,21 @@ pub(crate) enum Binding<'p> {
     Arg(&'p Expr, Env<'p>, RefCell<Option<Value>>),
     /// An operator argument
     Op(Closure<'p>),
-    /// A LET definition of the group whose frame holds it; a kept value is for the primed
-    /// context it was computed in
-    Let(&'p LetDef, RefCell<Option<(bool, Value)>>),
+    /// A LET definition of the group whose frame holds it, with how the frame was entered; a
+    /// kept value is for the primed context it was computed in
+    Let(&'p LetDef, LetFrom, RefCell<Option<(bool, Value)>>),
+}
+
+/// How a LET's frame was entered, which decides whether TLC keeps the values of its
+/// zero-argument definitions
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LetFrom {
+    /// Evaluated as an expression: TLC keeps each definition's value once computed in the
+    /// frame, so an effect in it (`TLCSet`, `Print`, `TLCGet`) runs once however often it is
+    /// read
+    Expression,
+    /// Walked as part of Init or an action: TLC evaluates a definition again at each use
+    Action,
 }
 
 /// When an operator's argument is evaluated
@@ -272,7 +284,7 @@ impl<'p> Machine<'p> {
                         let c = c.clone();
                         self.call_closure(&c, args, env, cx)
                     }
-                    Binding::Let(d, _) => {
+                    Binding::Let(d, ..) => {
                         let c = Closure::Let(d, frame.clone());
                         self.call_closure(&c, args, env, cx)
                     }
@@ -349,7 +361,7 @@ impl<'p> Machine<'p> {
                 }
             }
             Expr::Let(g, body) => {
-                let env = let_frame(g, env);
+                let env = let_frame(g, env, LetFrom::Expression);
                 self.eval(body, &env, cx)
             }
             Expr::Quant(forall, binds, body) => {
@@ -597,11 +609,14 @@ impl<'p> Machine<'p> {
                 *memo.borrow_mut() = Some(v.clone());
                 Ok(v)
             }
-            Binding::Let(d, memo) => {
+            Binding::Let(d, from, memo) => {
                 if !d.params.is_empty() {
                     return Err(Fault::unsupported("an operator used as a value"));
                 }
-                if d.memo
+                // an expression's LET keeps every value, as TLC keeps it, effects and all;
+                // one an action walks keeps only a value that cannot differ between uses
+                let keep = d.memo || *from == LetFrom::Expression;
+                if keep
                     && let Some((p, v)) = &*memo.borrow()
                     && *p == cx.primed
                 {
@@ -609,7 +624,7 @@ impl<'p> Machine<'p> {
                 }
                 let fenv = Some(frame.clone());
                 let v = self.eval(&d.body, &fenv, cx)?;
-                if d.memo {
+                if keep {
                     *memo.borrow_mut() = Some((cx.primed, v.clone()));
                 }
                 Ok(v)
@@ -646,7 +661,7 @@ impl<'p> Machine<'p> {
                 }
             }
             Expr::Local(s) => match lookup(env, *s) {
-                (Binding::Let(d, _), frame) if d.params.is_empty() => match &d.body {
+                (Binding::Let(d, ..), frame) if d.params.is_empty() => match &d.body {
                     Expr::FuncCons(binds, body) => (binds, body, Some(frame.clone())),
                     _ => return Ok(None),
                 },
@@ -697,7 +712,7 @@ impl<'p> Machine<'p> {
                 let (b, frame) = lookup(env, *s);
                 return match b {
                     Binding::Op(c) => Ok(Binding::Op(c.clone())),
-                    Binding::Let(d, _) => Ok(Binding::Op(Closure::Let(d, frame.clone()))),
+                    Binding::Let(d, ..) => Ok(Binding::Op(Closure::Let(d, frame.clone()))),
                     _ => Err(Fault::unsupported("a value passed for an operator")),
                 };
             }
@@ -977,12 +992,12 @@ impl Drop for DepthGuard<'_> {
 }
 
 /// The frame of a LET's definitions
-pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>) -> Env<'p> {
+pub(crate) fn let_frame<'p>(g: &'p LetGroup, env: &Env<'p>, from: LetFrom) -> Env<'p> {
     push(
         env,
         g.defs
             .iter()
-            .map(|d| Binding::Let(d, RefCell::new(None)))
+            .map(|d| Binding::Let(d, from, RefCell::new(None)))
             .collect(),
     )
 }

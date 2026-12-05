@@ -111,14 +111,6 @@ const CASES: &[Case] = &[
     case(
         &[
             "-config",
-            "CounterBoxBoxProperty.cfg",
-            "cli/tests/specs/tlc/Counter",
-        ],
-        12,
-    ),
-    case(
-        &[
-            "-config",
             "CounterInitProperty.cfg",
             "cli/tests/specs/tlc/Counter",
         ],
@@ -201,15 +193,6 @@ const CASES: &[Case] = &[
         &["-config", "TableReplaced.cfg", "cli/tests/specs/tlc/Table"],
         0,
     ),
-    // []Q, with Q == []P, through Q's name
-    case(
-        &[
-            "-config",
-            "CounterBoxName.cfg",
-            "cli/tests/specs/tlc/Counter",
-        ],
-        12,
-    ),
     case(&["cli/tests/specs/tlc/AssertAssume"], 10),
     case(
         &[
@@ -251,15 +234,6 @@ const CASES: &[Case] = &[
             "cli/tests/specs/tlc/Missing",
         ],
         151,
-    ),
-    // []Q, with Q == []P and P replaced in the cfg, checks the replacement
-    case(
-        &[
-            "-config",
-            "CounterBoxReplaced.cfg",
-            "cli/tests/specs/tlc/Counter",
-        ],
-        12,
     ),
     // the cfg's own errors come before a false ASSUME
     case(
@@ -528,6 +502,37 @@ const CONTINUE_CASES: &[Case] = &[
     case(&["-continue", "cli/tests/specs/tlc/InitPruned"], 75),
 ];
 
+/// `[]Q` with Q a `[]` formula, which TLC checks through its tableau as it expands each state,
+/// so a deadlock or an error there comes first, and warpspec refuses
+const TABLEAU_CASES: &[Case] = &[
+    case(
+        &[
+            "-config",
+            "CounterBoxBoxProperty.cfg",
+            "cli/tests/specs/tlc/Counter",
+        ],
+        12,
+    ),
+    // []Q, with Q == []P, through Q's name
+    case(
+        &[
+            "-config",
+            "CounterBoxName.cfg",
+            "cli/tests/specs/tlc/Counter",
+        ],
+        12,
+    ),
+    // []Q, with Q == []P and P replaced in the cfg
+    case(
+        &[
+            "-config",
+            "CounterBoxReplaced.cfg",
+            "cli/tests/specs/tlc/Counter",
+        ],
+        12,
+    ),
+];
+
 /// `warpspec tlc` with TLC's command line `args`, on the CPU, sharing the tests' cache
 fn tlc(args: &[&str]) -> Output {
     Command::new(env!("CARGO_BIN_EXE_warpspec"))
@@ -698,6 +703,30 @@ fn tlc_and_check_exit_as_tlc_does() {
     });
 }
 
+#[test]
+fn a_box_of_a_box_is_refused_where_tlc_checks_it_through_its_tableau() {
+    for c in TABLEAU_CASES {
+        let out = tlc(c.args);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "warpspec tlc {:?}: {}",
+            c.args,
+            stdout(&out)
+        );
+        let out = check(c.args);
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(1),
+            "warpspec check {:?}: {v}",
+            c.args
+        );
+        let m = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(m.contains("[]Q with Q a [] formula"), "{:?}: {m}", c.args);
+    }
+}
+
 /// TLC's jar, when it is at hand
 fn tlc_jar() -> Option<PathBuf> {
     let jar = std::env::var_os("TLA2TOOLS_JAR")
@@ -718,6 +747,7 @@ fn the_codes_are_tlcs() {
         let runs: Vec<_> = CASES
             .iter()
             .chain(CONTINUE_CASES)
+            .chain(TABLEAU_CASES)
             .map(|c| {
                 let (jar, meta) = (&jar, meta.path());
                 s.spawn(move || {
