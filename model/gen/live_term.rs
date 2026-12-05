@@ -812,6 +812,43 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
+    /// evaluating no other atom; returns as `state` on a state that is not initial
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
+        let v33: u64 = (s[0] >> 0) & 0x1f;
+        let v34: i64 = (v33 as i64) + 0;
+        let v35: u64 = (s[0] >> 5) & 0x1;
+        let v36: bool = v35 != 0;
+        let v37: u64 = (s[0] >> 6) & 0x1;
+        let v38: bool = v37 != 0;
+        let v39: u64 = (s[0] >> 7) & 0x1;
+        let v40: bool = v39 != 0;
+        let v41: bool = v34 == 2i64;
+        let v42: bool = v34 == 0i64;
+        let v43: bool = v36 | v41;
+        let v44: bool = v38 | v41;
+        let v45: bool = v40 | v41;
+        if v42 {
+            out[0] |= 1 << 1;
+        }
+        if v43 {
+            out[0] |= 1 << 2;
+        }
+        if v42 {
+            out[0] |= 1 << 3;
+        }
+        if v44 {
+            out[0] |= 1 << 4;
+        }
+        if v42 {
+            out[0] |= 1 << 5;
+        }
+        if v45 {
+            out[0] |= 1 << 6;
+        }
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next

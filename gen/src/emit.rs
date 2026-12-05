@@ -1537,6 +1537,50 @@ fn sp_keep_SP_K(a: [u64; SP_K], keep: [bool; SP_K]) -> ([u64; SP_K], u64) {
 }
 "#;
 
+/// The body of a `live` function that sets the bits of state atoms `ks`, in order, each
+/// guarded by its definedness checks; `init` where the function takes the `init` flag, else
+/// the atoms only initial-state conjuncts read are skipped
+fn state_atoms(o: &mut String, l: &crate::liveness::LiveCode, ks: &[usize], init: bool) {
+    let only = |k: usize| l.init_only.get(k).copied().unwrap_or(false);
+    let ks: Vec<usize> = ks.iter().copied().filter(|&k| init || !only(k)).collect();
+    let mut roots: Vec<&str> = Vec::new();
+    for &k in &ks {
+        let (h, oks) = &l.state[k];
+        roots.push(h);
+        roots.extend(oks.iter().map(|c| c.as_str()));
+    }
+    let mut block = Block::default();
+    for st in needed(&l.state_stmts, &roots) {
+        if let Some(st) = block.push(&st) {
+            writeln!(o, "        {st}").unwrap();
+        }
+    }
+    for k in ks {
+        let (h, oks) = &l.state[k];
+        let h = &block.rename(h);
+        let oks: &Vec<String> = &oks.iter().map(|c| block.rename(c)).collect();
+        // TLC evaluates an initial-state conjunct on the initial states alone
+        let only = if only(k) { "init && " } else { "" };
+        if !oks.is_empty() {
+            writeln!(
+                o,
+                "        if {only}!({}) {{\n            return {};\n        }}",
+                conj(oks),
+                k + 1
+            )
+            .unwrap();
+        }
+        writeln!(
+            o,
+            "        if {only}{h} {{\n            out[{}] |= 1 << {};\n        }}",
+            k / 64,
+            k % 64
+        )
+        .unwrap();
+    }
+    writeln!(o, "        0\n    }}\n").unwrap();
+}
+
 /// The `live` module: the liveness pass's atoms, fairness and tableaux. The host's liveness
 /// pass reads all of it; the GPU's (host/src/fair.rs, kernels/src/lib.rs) evaluates the atoms
 /// on the device, so they are inlined like the successor function
@@ -1587,44 +1631,18 @@ pub mod live {{
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {{"
     )
     .unwrap();
-    let mut roots: Vec<&str> = Vec::new();
-    for (h, oks) in &l.state {
-        roots.push(h);
-        roots.extend(oks.iter().map(|c| c.as_str()));
-    }
-    let mut block = Block::default();
-    for st in needed(&l.state_stmts, &roots) {
-        if let Some(st) = block.push(&st) {
-            writeln!(o, "        {st}").unwrap();
-        }
-    }
-    for (k, (h, oks)) in l.state.iter().enumerate() {
-        let h = &block.rename(h);
-        let oks: &Vec<String> = &oks.iter().map(|c| block.rename(c)).collect();
-        // TLC evaluates an initial-state conjunct on the initial states alone
-        let only = if l.init_only.get(k).copied().unwrap_or(false) {
-            "init && "
-        } else {
-            ""
-        };
-        if !oks.is_empty() {
-            writeln!(
-                o,
-                "        if {only}!({}) {{\n            return {};\n        }}",
-                conj(oks),
-                k + 1
-            )
-            .unwrap();
-        }
-        writeln!(
-            o,
-            "        if {only}{h} {{\n            out[{}] |= 1 << {};\n        }}",
-            k / 64,
-            k % 64
-        )
-        .unwrap();
-    }
-    writeln!(o, "        0\n    }}\n").unwrap();
+    let all: Vec<usize> = (0..l.state.len()).collect();
+    state_atoms(o, l, &all, true);
+
+    // the tableaux's atoms alone, which TLC tests on each successor under a VIEW
+    writeln!(
+        o,
+        "    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
+    /// evaluating no other atom; returns as `state` on a state that is not initial
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {{"
+    )
+    .unwrap();
+    state_atoms(o, l, &l.tableau_atoms, false);
 
     // step atoms, each staged on its own
     writeln!(

@@ -508,6 +508,8 @@ fn install_ready(ready: Ready) -> Result<()> {
         overflow_slot: Some(overflow_slot),
         overflow_fault: Some(overflow_fault),
         action_fault: jit._live.as_ref().and_then(LiveModel::step_fault_entry),
+        // the JIT runs no model with a VIEW, the only one that tests tableau atoms alone
+        live_tableau: None,
         init_error: leak_str(&image_meta.init_error),
         runtime: match &meta.runtime {
             Some(rt) => Box::leak(Box::new(ModelRuntime {

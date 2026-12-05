@@ -5312,6 +5312,57 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
+    /// evaluating no other atom; returns as `state` on a state that is not initial
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
+        let v1459: u64 = (s[0] >> 12) & 0x1;
+        let v1460: bool = v1459 != 0;
+        let v1461: u64 = (s[0] >> 13) & 0x1;
+        let v1462: bool = v1461 != 0;
+        let v1463: u64 = (s[0] >> 14) & 0x1;
+        let v1464: bool = v1463 != 0;
+        let v1465: u64 = (s[0] >> 15) & 0x1;
+        let v1466: bool = v1465 != 0;
+        let v1467: u64 = (s[0] >> 0) & 0x7;
+        let v1468: i64 = (v1467 as i64) + -1;
+        let v1469: u64 = (s[0] >> 3) & 0x7;
+        let v1470: i64 = (v1469 as i64) + -1;
+        let v1471: u64 = (s[0] >> 6) & 0x7;
+        let v1472: i64 = (v1471 as i64) + -1;
+        let v1473: u64 = (s[0] >> 9) & 0x7;
+        let v1474: i64 = (v1473 as i64) + -1;
+        let v1475: u64 = (s[0] >> 16) & 0x1;
+        let v1476: bool = v1475 != 0;
+        let v1477: bool = !v1460;
+        let v1478: bool = v1468 == 0i64;
+        let v1479: bool = v1477 & v1478;
+        let v1480: bool = !v1462;
+        let v1481: bool = v1470 == 0i64;
+        let v1482: bool = v1480 & v1481;
+        let v1483: bool = v1479 & v1482;
+        let v1484: bool = !v1464;
+        let v1485: bool = v1472 == 0i64;
+        let v1486: bool = v1484 & v1485;
+        let v1487: bool = v1483 & v1486;
+        let v1488: bool = !v1466;
+        let v1489: bool = v1474 == 0i64;
+        let v1490: bool = v1488 & v1489;
+        let v1491: bool = v1487 & v1490;
+        if v1491 {
+            out[0] |= 1 << 0;
+        }
+        if v1491 {
+            out[0] |= 1 << 1;
+        }
+        if v1491 {
+            out[0] |= 1 << 2;
+        }
+        if v1476 {
+            out[0] |= 1 << 3;
+        }
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next

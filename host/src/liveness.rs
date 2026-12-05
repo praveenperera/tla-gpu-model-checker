@@ -81,6 +81,8 @@ struct Expansion<St> {
     ebits: Vec<u64>,
     /// each successor's own state atom bits, when the graph keeps them (`EdgeSink::dw`)
     dbits: Vec<u64>,
+    /// each successor's own words' hash ([`state_fp`]), when the graph keeps its atoms
+    chash: Vec<u64>,
     gen_all: u64,
     gen_in: u64,
     err: u64,
@@ -97,11 +99,11 @@ struct Expansion<St> {
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, succ_err: 0 }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), dbits: Vec::new(), chash: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, atom_err: 0, succ_err: 0 }
     }
 
     fn bytes(&self) -> usize {
-        self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() + self.ebits.capacity() + self.dbits.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
+        self.runs.capacity() * size_of::<(u32, usize, usize)>() + (self.fps.capacity() + self.ebits.capacity() + self.dbits.capacity() + self.chash.capacity()) * 8 + self.fresh_ix.capacity() * 4 + self.fresh.capacity() * size_of::<St>()
     }
 }
 
@@ -229,12 +231,13 @@ impl<P: Spec> EdgeSink<'_, P> {
         if self.dw > 0 {
             let at = self.out.dbits.len();
             self.out.dbits.resize(at + self.dw, 0);
-            // an error stops the atoms after it, so one TLC's tableau would not read stops the
-            // run too, where TLC would go on
-            let e = P::live_state(t, false, &mut self.out.dbits[at..]);
+            // only the atoms the tableaux read, which TLC evaluates on every successor: one
+            // only the PROPERTY's other parts read raises no error on a state the graph drops
+            let e = P::live_tableau(t, &mut self.out.dbits[at..]);
             if e != 0 && self.out.succ_err == 0 {
                 self.out.succ_err = e;
             }
+            self.out.chash.push(state_fp(t.as_ref()));
         }
         if real && self.out.action.is_none() {
             // the model evaluates the conjuncts first and in order, stopping at an error, so
@@ -357,7 +360,8 @@ impl Violation {
 
 /// The graph as the level loop records it: `w` words per state, `sbw` bytes of state atom
 /// bits per state, state i's successors at `dst[off[i]..off[i + 1]]`, `ebw` bytes of step
-/// atom bits per edge and `dbw` bytes of the successor's own state atom bits per edge
+/// atom bits per edge and `dbw` bytes of the successor's own state atom bits per edge, with
+/// the hash of that successor's words in `ch`
 struct Rec {
     states: Column<u64>,
     sb: Column<u8>,
@@ -365,6 +369,7 @@ struct Rec {
     dst: Column<u32>,
     eb: Column<u8>,
     db: Column<u8>,
+    ch: Column<u64>,
     init: Vec<u32>,
     w: usize,
     sbw: usize,
@@ -376,7 +381,7 @@ impl Rec {
     fn new(w: usize, sbw: usize, ebw: usize, dbw: usize) -> Self {
         let mut off = Column::new();
         off.push(0);
-        Self { states: Column::new(), sb: Column::new(), off, dst: Column::new(), eb: Column::new(), db: Column::new(), init: Vec::new(), w, sbw, ebw, dbw }
+        Self { states: Column::new(), sb: Column::new(), off, dst: Column::new(), eb: Column::new(), db: Column::new(), ch: Column::new(), init: Vec::new(), w, sbw, ebw, dbw }
     }
 
     fn states(&self) -> usize {
@@ -388,7 +393,7 @@ impl Rec {
     }
 
     fn ram_bytes(&self) -> usize {
-        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes() + self.db.ram_bytes() + self.init.capacity() * 4
+        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes() + self.db.ram_bytes() + self.ch.ram_bytes() + self.init.capacity() * 4
     }
 
     fn flush(&mut self, mem: &Mem) -> Result<()> {
@@ -397,7 +402,8 @@ impl Rec {
         self.off.flush(mem)?;
         self.dst.flush(mem)?;
         self.eb.flush(mem)?;
-        self.db.flush(mem)
+        self.db.flush(mem)?;
+        self.ch.flush(mem)
     }
 
     fn flush_if_full(&mut self, mem: &Mem) -> Result<()> {
@@ -406,7 +412,8 @@ impl Rec {
         self.off.flush_if_full(mem)?;
         self.dst.flush_if_full(mem)?;
         self.eb.flush_if_full(mem)?;
-        self.db.flush_if_full(mem)
+        self.db.flush_if_full(mem)?;
+        self.ch.flush_if_full(mem)
     }
 
     fn state_bit(&self, s: u32, atom: u32) -> Result<bool> {
@@ -414,7 +421,7 @@ impl Rec {
     }
 
     fn finish(self, mem: &Mem) -> Result<Graph> {
-        Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, db: self.db.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw, dbw: self.dbw })
+        Ok(Graph { states: self.states.finish(mem)?, sb: self.sb.finish(mem)?, off: self.off.finish(mem)?, dst: self.dst.finish(mem)?, eb: self.eb.finish(mem)?, db: self.db.finish(mem)?, ch: self.ch.finish(mem)?, init: self.init, w: self.w, sbw: self.sbw, ebw: self.ebw, dbw: self.dbw })
     }
 }
 
@@ -426,6 +433,7 @@ struct Graph {
     dst: Arr<u32>,
     eb: Arr<u8>,
     db: Arr<u8>,
+    ch: Arr<u64>,
     init: Vec<u32>,
     w: usize,
     sbw: usize,
@@ -440,12 +448,12 @@ impl Graph {
 
     fn view<P: Spec>(&self) -> product::Graph<'_> {
         let m = P::meta();
-        product::Graph { off: &self.off, dst: &self.dst, eb: &self.eb, ebw: self.ebw, sb: &self.sb, sbw: self.sbw, db: &self.db, dbw: self.dbw, init: &self.init, view: m.view, tableau: m.live.tableau }
+        product::Graph { off: &self.off, dst: &self.dst, eb: &self.eb, ebw: self.ebw, sb: &self.sb, sbw: self.sbw, db: &self.db, dbw: self.dbw, ch: &self.ch, states: &self.states, w: self.w, init: &self.init, view: m.view, tableau: m.live.tableau.unwrap_or(&[]) }
     }
 
     /// Bytes it holds in memory, not in files
     fn ram_bytes(&self) -> usize {
-        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes() + self.db.ram_bytes()
+        self.states.ram_bytes() + self.sb.ram_bytes() + self.off.ram_bytes() + self.dst.ram_bytes() + self.eb.ram_bytes() + self.db.ram_bytes() + self.ch.ram_bytes()
     }
 }
 
@@ -597,7 +605,7 @@ pub(crate) fn check_behavior<P: Spec>(path: &[P::St], spill: &LiveSpill) -> Resu
     }
 
     // a behavior's states are its own, with no VIEW to stand for others
-    let g = product::Graph { off: &off, dst: &dst, eb: &eb, ebw, sb: &sb, sbw, db: &[], dbw: 0, init: &[0], view: false, tableau: &[] };
+    let g = product::Graph { off: &off, dst: &dst, eb: &eb, ebw, sb: &sb, sbw, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: false, tableau: &[] };
     let graph_ram = (sb.len() + eb.len() + off.len() * 8 + dst.len() * 4) as u64;
     let mem = Mem::new(spill);
     for (check, c) in live.checks.iter().enumerate() {
@@ -712,7 +720,7 @@ fn explore<P: Spec>(
     let (sbw, ebw) = (P::meta().live.state_atoms.div_ceil(8).max(1), P::meta().live.step_atoms.div_ceil(8).max(1));
     // under VIEW, TLC tests a tableau node on each successor as Next generates it, so each
     // edge keeps that state's atoms
-    let dw = if P::meta().view && checks != Checks::Safety && !P::meta().live.tableau.is_empty() { sw } else { 0 };
+    let dw = if P::meta().view && checks != Checks::Safety && P::meta().live.tableau.is_some_and(|t| !t.is_empty()) { sw } else { 0 };
     let dbw = if dw > 0 { sbw } else { 0 };
     let mut g = Rec::new(P::W, sbw, ebw, dbw);
     let mut index = Index::new();
@@ -952,6 +960,7 @@ fn explore<P: Spec>(
                         pack(&p.ebits[e * ew..(e + 1) * ew], ebw, &mut g.eb);
                         if dw > 0 {
                             pack(&p.dbits[e * dw..(e + 1) * dw], dbw, &mut g.db);
+                            g.ch.push(p.chash[e]);
                         }
                     }
 

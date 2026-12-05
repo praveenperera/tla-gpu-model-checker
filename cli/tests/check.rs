@@ -5099,7 +5099,8 @@ fn loops_wide_steps_and_view_liveness_match_tlc() {
 }
 
 /// Under a VIEW a step and a stutter to one view stay apart in the graph of views, the
-/// tableau reads each successor Next generates rather than its view's state, only the first
+/// tableau reads each successor Next generates rather than its view's state, a tableau node
+/// first reached at an explored view through another of its states is refused, only the first
 /// of parallel steps to a view is kept, and a lasso closes on a state of its first state's
 /// view with the step TLC takes; a witness search tries every disjunct at a value, with the
 /// conjuncts after it, before the next value; `[A]_v` and `<<A>>_v` in an action skip the
@@ -5120,13 +5121,18 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         Live(&'static str, (u64, u64, u64)),
         /// The named invariant violated by a trace of the given length
         Violation(&'static str, usize),
+        /// TLC's verdict on the named temporal property rests on a tableau node it expands
+        /// from a successor the graph of views does not hold, so the check refuses it
+        Refused(&'static str),
     }
     for (spec, cfg, want) in [
         ("ViewEdge", "ViewEdge", Tlc::Live("ReachesTwo", (2, 4, 2))),
+        // TLC reports Response violated with 1 distinct state: x = 1 reaches the node
+        // pending x = 2 at x = 0's view, explored already, which TLC expands from x = 1
         (
             "ViewTableau",
             "ViewTableauResponse",
-            Tlc::Live("Response", (1, 2, 1)),
+            Tlc::Refused("Response"),
         ),
         ("ViewTableau", "ViewTableauReaches", Tlc::Pass(1, 2, 1)),
         (
@@ -5202,6 +5208,11 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
                 assert_eq!(o.status.code(), Some(12), "{cfg}: {v}");
                 assert_eq!(v["violation"]["property"], name, "{cfg}: {v}");
                 assert_eq!(v["trace"].as_array().map(Vec::len), Some(len), "{cfg}: {v}");
+            }
+            Tlc::Refused(name) => {
+                assert_eq!(o.status.code(), Some(1), "{cfg}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains(&format!("{name}'s tableau")), "{cfg}: {v}");
             }
         }
     }

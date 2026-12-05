@@ -401,8 +401,11 @@ impl<'a> Gen<'a> {
                 let V::Set(u, ws) = self.materialize(&mut b0, &inner)? else {
                     return Ok(None);
                 };
-                // bit 63 of the cursor marks a walk in progress
-                if u.len() > 63 || ws.len() != 1 || ws[0].1.count_ones() <= FAMILY_MIN {
+                // bit 63 of the cursor marks a walk in progress. The cursor counts submasks
+                // up, where TLC searches a powerset for a witness by size first, so a witness
+                // search unrolls it in TLC's order
+                if u.len() > 63 || ws.len() != 1 || ws[0].1.count_ones() <= FAMILY_MIN || br.witness
+                {
                     return Ok(None);
                 }
                 let j = b0.family.len();
@@ -788,11 +791,26 @@ impl<'a> Gen<'a> {
             Err(m) if m.starts_with(EVAL_ERROR) => None,
             r => r?,
         };
-        if let Some((b, e2)) = fam
-            && let Ok(out) = self.enumerate(body, &e2, b)
-            && !out.iter().any(|b| b.collapsed || b.failed.is_some())
-        {
-            return Ok(out);
+        let (outer, witness) = (br.family.len(), br.witness);
+        if let Some((b, e2)) = fam {
+            let new: Vec<usize> = b.family[outer..].iter().map(|l| l.id).collect();
+            // each branch is a slot that walks the domain on its own, all its members before
+            // the next branch's, where TLC tries every branch at a member before the next
+            // member; a witness search's loop tries them as TLC does
+            let one_slot = |out: &[Cx]| {
+                witness
+                    || out
+                        .iter()
+                        .filter(|b| !b.dead && b.family.iter().any(|l| new.contains(&l.id)))
+                        .count()
+                        <= 1
+            };
+            if let Ok(out) = self.enumerate(body, &e2, b)
+                && !out.iter().any(|b| b.collapsed || b.failed.is_some())
+                && one_slot(&out)
+            {
+                return Ok(out);
+            }
         }
         let mut b0 = br;
         let mark = (b0.checks.len(), b0.err_at.len());

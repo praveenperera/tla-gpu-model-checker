@@ -20,8 +20,9 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was. Version 11 appends tableau_atoms to the liveness tables, which a model with a
- * VIEW gives; a runner reads all eleven
+ * check was. Version 11 appends tableau_atoms to the liveness tables and live_tableau to the
+ * table, which a model with a VIEW gives; a runner checks no temporal property under a VIEW
+ * for an older model. A runner reads all eleven
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -249,6 +250,11 @@ typedef struct {
        short, UINT64_MAX - 2 for a branch count past MULT_MAX, else an entry of the
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
+    /* version 11, required with a has_view model's liveness tables that list tableau_atoms:
+       sets bit k of out for each of those state atoms that holds in state, evaluating no
+       other atom, and returns as live_state. TLC tests only its tableaux on a successor whose
+       view another state stands for, so an atom it never evaluates there raises no error */
+    uint32_t (*live_tableau)(void *ctx, const uint64_t *state, uint64_t *out);
 } ws_model_vtable;
 
 #endif

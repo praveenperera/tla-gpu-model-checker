@@ -24,6 +24,9 @@ pub(crate) fn view_liveness_ok<P: Spec>() -> Result<()> {
     if P::meta().view && P::meta().symmetry {
         bail!("liveness PROPERTIES under both the cfg's VIEW and SYMMETRY are not supported: the liveness pass under SYMMETRY walks single states, which a VIEW would merge (--skip-liveness checks safety only)");
     }
+    if P::meta().view && P::meta().live.tableau.is_none() {
+        bail!("liveness PROPERTIES under the cfg's VIEW need a model library of ABI version 11 or later, which lists the state atoms TLC tests on each successor (regenerate the library, or --skip-liveness checks safety only)");
+    }
     Ok(())
 }
 
@@ -94,6 +97,9 @@ pub trait Spec: 'static {
     /// Sets the bits of the step atoms that hold on `s -> t`, a transition Next generated when
     /// `real` is set; nonzero names an atom that failed
     fn live_step(s: &Self::St, t: &Self::St, real: bool, out: &mut [u64]) -> u32;
+    /// Sets the bits of the state atoms [`LiveMeta::tableau`] lists that hold in `s`, evaluating
+    /// no other atom; nonzero names an atom that failed
+    fn live_tableau(s: &Self::St, out: &mut [u64]) -> u32;
     /// The `FAULT_*` code of the first check that fails among the PROPERTY's `[][A]_v`
     /// conjuncts on the transition `s -> t`, which `live_step` reports only as an error; 0
     /// when none does or the model cannot tell
@@ -310,8 +316,9 @@ pub struct LiveMeta {
     pub checks: &'static [LiveCheck],
     /// The state atoms the tableaux read, which TLC tests on each successor as Next generates
     /// it: under VIEW, a state other than the one its view stands for, whose atoms the graph's
-    /// node holds
-    pub tableau: &'static [u32],
+    /// node holds. `None` for a model library older than ABI version 11, which does not list
+    /// them
+    pub tableau: Option<&'static [u32]>,
 }
 
 /// A liveness check as a generated model lists it: the property, the tableau's nodes as
@@ -900,7 +907,7 @@ macro_rules! models {
                             init: $name::live::INIT,
                             action: $name::live::ACTION,
                             checks: $name::live::CHECKS,
-                            tableau: $name::live::TABLEAU_ATOMS,
+                            tableau: Some($name::live::TABLEAU_ATOMS),
                         },
                         intern: $crate::intern_of!($name),
                         runtime: $crate::__runtime_meta!($name $($rt)?),
@@ -1029,6 +1036,10 @@ macro_rules! models {
 
                 fn live_step(s: &Self::St, t: &Self::St, real: bool, out: &mut [u64]) -> u32 {
                     $name::live::step(s, t, real, out)
+                }
+
+                fn live_tableau(s: &Self::St, out: &mut [u64]) -> u32 {
+                    $name::live::tableau(s, out)
                 }
             }
         )*
@@ -2155,6 +2166,8 @@ fn cpu_live<P: Spec>(args: &GenArgs, threads: usize, slots: u64, live: &dyn Fn()
         Some(match args.liveness_engine {
             LiveEngine::Tarjan => live().and_then(|l| crate::liveness::run::<P>(inline, threads, decode, deadlock, &l, args.symmetry_liveness)),
             _ if P::meta().symmetry => Err(eyre!("the coloring pass does not check liveness under SYMMETRY; use --liveness-engine tarjan")),
+            // its graph's nodes are states, where TLC's under a VIEW are views
+            _ if P::meta().view => Err(eyre!("the coloring pass does not check liveness under a VIEW; use --liveness-engine tarjan")),
             LiveEngine::Coloring => crate::fair::cpu::<P>(inline, threads, slots, caps, deadlock),
             LiveEngine::Cross => live().and_then(|l| crate::fair::cross::<P>(inline, threads, slots, caps, decode, deadlock, &l)),
         })
@@ -2188,6 +2201,7 @@ impl WithModel for GpuLiveness<'_> {
             (LiveEngine::Tarjan, ..) => bail!("the GPU driver checks safety only, and liveness with --liveness-engine coloring (not yet verified on a GPU); run gen-cpu-bfs for the model's liveness PROPERTIES, or pass --skip-liveness"),
             (LiveEngine::Cross, ..) => bail!("--liveness-engine cross runs both CPU passes; use it with gen-cpu-bfs"),
             _ if P::meta().symmetry => bail!("the coloring pass does not check liveness under SYMMETRY; run gen-cpu-bfs, or pass --skip-liveness"),
+            _ if P::meta().view => bail!("the coloring pass does not check liveness under a VIEW; run gen-cpu-bfs, or pass --skip-liveness"),
             // the pass would miss a failure only a pruned state shows, and report ok
             _ if P::meta().pruned_checks && checks == trace::PrunedChecks::Unchecked => bail!("{}'s CONSTRAINT or ACTION_CONSTRAINT prunes states TLC still checks, which these kernels skip (built without --cfg warpspec_gpu_pruned_checks); run gen-cpu-bfs, or pass --skip-liveness", P::meta().name),
             (LiveEngine::Coloring, Some(_), _) => bail!("the GPU liveness pass keeps its own state graph; --compact needs --skip-liveness"),

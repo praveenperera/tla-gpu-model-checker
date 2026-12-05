@@ -105,7 +105,9 @@ fn bag_keys_built_by_arithmetic_settle_at_the_integer_room() {
 
 /// EWD998PCal's token passes on q + counter in a bag of messages, which widened until the
 /// round limit, past five minutes; settled, its keys are the payload message and a token of
-/// either color for each q in the default encoding's room
+/// either color for each q in the default encoding's room. The key count is the check; the
+/// time limit only stops a run that widens to the round limit, with room for a slow debug
+/// build
 #[test]
 fn ewd998_pcal_bag_keys_settle() {
     let dir =
@@ -118,7 +120,7 @@ fn ewd998_pcal_bag_keys_settle() {
         &dir.join("EWD998PCal.tla"),
         &dir.join("EWD998PCal.cfg"),
         None,
-        Duration::from_secs(120),
+        Duration::from_secs(240),
     );
     assert!(src.contains("function over a subset of 65 keys"));
 }

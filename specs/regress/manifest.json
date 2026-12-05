@@ -6552,6 +6552,96 @@
           "stateDepth": 1
         }
       ]
+    },
+    {
+      "path": "specs/regress/ViewLatePair.tla",
+      "models": [
+        {
+          "path": "specs/regress/ViewLatePair.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ViewMixedAtoms.tla",
+      "models": [
+        {
+          "path": "specs/regress/ViewMixedAtoms.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        },
+        {
+          "path": "specs/regress/ViewMixedAtomsRecurring.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/SplitPrime.tla",
+      "models": [
+        {
+          "path": "specs/regress/SplitPrime.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 4,
+          "stateDepth": 1
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/MemberOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/MemberOrder.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 5,
+          "stateDepth": 2
+        },
+        {
+          "path": "specs/regress/MemberOrderTrace.cfg",
+          "result": "safety failure: Unmoved"
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/WitnessPowersetOrder.tla",
+      "models": [
+        {
+          "path": "specs/regress/WitnessPowersetOrder.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 3,
+          "stateDepth": 2
+        }
+      ]
+    },
+    {
+      "path": "specs/regress/ViewAbi.tla",
+      "models": [
+        {
+          "path": "specs/regress/ViewAbi.cfg",
+          "result": "success",
+          "distinctStates": 1,
+          "totalStates": 2,
+          "stateDepth": 1
+        },
+        {
+          "path": "specs/regress/ViewAbiPlain.cfg",
+          "result": "success",
+          "distinctStates": 2,
+          "totalStates": 2,
+          "stateDepth": 2
+        }
+      ]
     }
   ]
 }

@@ -3619,6 +3619,73 @@ pub mod live {
         0
     }
 
+    /// Sets bit k of `out` for each state atom k in [`TABLEAU_ATOMS`] that holds in `s`,
+    /// evaluating no other atom; returns as `state` on a state that is not initial
+    pub fn tableau(s: &State, out: &mut [u64]) -> u32 {
+        let v1275: u64 = (s[0] >> 46) & 0x7;
+        let v1276: u64 = (s[0] >> 49) & 0x7;
+        let v1277: u64 = (s[0] >> 52) & 0x7;
+        let v1278: u64 = (s[0] >> 55) & 0x7;
+        let v1279: bool = v1275 == 4;
+        let v1280: bool = v1276 == 4;
+        let v1281: bool = v1279 & v1280;
+        let v1282: bool = v1277 == 4;
+        let v1283: bool = v1281 & v1282;
+        let v1284: bool = v1278 == 4;
+        let v1285: bool = v1283 & v1284;
+        let v1286: bool = v1275 == 0;
+        let v1287: bool = !v1286;
+        let v1288: bool = v1276 == 0;
+        let v1289: bool = !v1288;
+        let v1290: bool = v1287 & v1289;
+        let v1291: bool = v1277 == 0;
+        let v1292: bool = !v1291;
+        let v1293: bool = v1290 & v1292;
+        let v1294: bool = v1278 == 0;
+        let v1295: bool = !v1294;
+        let v1296: bool = v1293 & v1295;
+        let v1297: bool = v1275 == 5;
+        let v1298: bool = v1276 == 5;
+        let v1299: bool = v1297 & v1298;
+        let v1300: bool = v1277 == 5;
+        let v1301: bool = v1299 & v1300;
+        let v1302: bool = v1278 == 5;
+        let v1303: bool = v1301 & v1302;
+        let v1304: bool = v1286 | v1288;
+        let v1305: bool = v1304 | v1291;
+        let v1306: bool = v1305 | v1294;
+        let v1307: bool = v1275 == 1;
+        let v1308: bool = v1286 | v1307;
+        let v1309: bool = v1276 == 1;
+        let v1310: bool = v1288 | v1309;
+        let v1311: bool = v1308 & v1310;
+        let v1312: bool = v1277 == 1;
+        let v1313: bool = v1291 | v1312;
+        let v1314: bool = v1311 & v1313;
+        let v1315: bool = v1278 == 1;
+        let v1316: bool = v1294 | v1315;
+        let v1317: bool = v1314 & v1316;
+        if v1285 {
+            out[0] |= 1 << 0;
+        }
+        if v1296 {
+            out[0] |= 1 << 1;
+        }
+        if v1303 {
+            out[0] |= 1 << 2;
+        }
+        if v1306 {
+            out[0] |= 1 << 3;
+        }
+        if v1306 {
+            out[0] |= 1 << 4;
+        }
+        if v1317 {
+            out[0] |= 1 << 5;
+        }
+        0
+    }
+
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next

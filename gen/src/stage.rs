@@ -9615,6 +9615,11 @@ impl<'a> Gen<'a> {
         if !matches!(lookup(env, n), Some(Bind::Lazy(..) | Bind::Val(_))) {
             return Ok(None);
         }
+        // each case binds the domain's name to its current value, which a primed read of the
+        // name must not see: TLC evaluates `D'` from the definition in the next state
+        if !self.is_primeless(e, env) {
+            return Ok(None);
+        }
         let dv = self.ev(cx, env, d)?;
         if matches!(dv, V::C(_)) {
             return Ok(None);

@@ -9,7 +9,7 @@
 //! Components come from Pearce's space-efficient variant of Tarjan's algorithm, one index
 //! word and one bit per node, and each is judged as it is found
 
-use color_eyre::eyre::{Result, bail};
+use color_eyre::eyre::{Result, bail, eyre};
 
 use super::store::{Arr, Column, Mem, SpillDeque, SpillQueue, SpillStack, bit, clear_bit, set_bit};
 use crate::generated::LiveCheck;
@@ -18,7 +18,8 @@ use crate::generated::LiveCheck;
 /// `dst[off[s]..off[s + 1]]`, with `ebw` bytes of step atom bits per edge in `eb` and `sbw`
 /// bytes of state atom bits per state in `sb`. Under a VIEW a state stands for every state of
 /// its view, and `dbw` bytes per edge in `db` hold the atoms of the state the edge's step
-/// reached, when a tableau reads one of the `tableau` atoms
+/// reached, when a tableau reads one of the `tableau` atoms, and `ch` the hash of that state's
+/// words, which tells it from the state of `w` words in `states` its view stands for
 pub(super) struct Graph<'a> {
     pub off: &'a [u64],
     pub dst: &'a [u32],
@@ -28,6 +29,9 @@ pub(super) struct Graph<'a> {
     pub sbw: usize,
     pub db: &'a [u8],
     pub dbw: usize,
+    pub ch: &'a [u64],
+    pub states: &'a [u64],
+    pub w: usize,
     pub init: &'a [u32],
     pub view: bool,
     pub tableau: &'a [u32],
@@ -51,6 +55,13 @@ impl Graph<'_> {
     #[inline]
     fn reached_bit(&self, e: usize, atom: u32) -> bool {
         self.db[e * self.dbw + atom as usize / 8] >> (atom % 8) & 1 != 0
+    }
+
+    /// Whether edge `e`'s step reached the state its target `t` stands for, rather than
+    /// another of its view
+    fn reaches_own(&self, e: usize, t: u32) -> bool {
+        let t = t as usize;
+        self.ch.is_empty() || super::state_fp(&self.states[t * self.w..(t + 1) * self.w]) == self.ch[e]
     }
 
     #[inline]
@@ -360,6 +371,57 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
     (p.base, p.st, p.q) = (base, st, qa);
     p.held = graph_ram + per_state + m * 26;
     Ok(p)
+}
+
+/// Refuses a product TLC would expand differently under a VIEW. TLC records a pair (view,
+/// tableau node) as a step reaches it, and expands it when it explores the view, from the
+/// state the view stands for; a pair first reached once its view is explored it expands at
+/// once, from the state the step reached, its successors and atoms that state's. The product
+/// takes every pair's from the view's state, so a pair a search one worker makes reaches only
+/// after its view, through a step to another state of the view, is refused. A pair counts as
+/// reached in time where a pair reached in time steps to it from a view explored before its
+/// own, as a one-worker search explores views in id order; one only a late pair steps to
+/// counts as late, which may refuse a product TLC expands as this one does, never pass one it
+/// does not
+fn late_pairs_reach_their_views(p: &Product, mem: &Mem) -> Result<()> {
+    let g = p.g;
+    let kw = p.kw;
+    let mut timely: Arr<u64> = mem.zeroed(g.states() * kw)?;
+    let mut queue = SpillQueue::<u64>::new(mem);
+    for v in p.inits() {
+        let (s, q) = (p.st[v as usize], p.q[v as usize]);
+        set_bit(&mut timely, s as usize * kw * 64 + usize::from(q));
+        queue.push(u64::from(v), mem)?;
+    }
+    while let Some(v) = queue.pop()? {
+        let v = v as u32;
+        let s = p.st[v as usize];
+        let mut next = Vec::new();
+        p.each(v, |w, _, t| {
+            let at = t as usize * kw * 64 + usize::from(p.q[w as usize]);
+            if t > s && !bit(&timely, at) {
+                next.push((w, at));
+            }
+        });
+        for (w, at) in next {
+            if !bit(&timely, at) {
+                set_bit(&mut timely, at);
+                queue.push(u64::from(w), mem)?;
+            }
+        }
+    }
+    drop(queue);
+    for v in 0..p.len() as u32 {
+        let mut late = false;
+        p.each(v, |w, e, t| {
+            let at = t as usize * kw * 64 + usize::from(p.q[w as usize]);
+            late |= !bit(&timely, at) && !g.reaches_own(e, t);
+        });
+        if late {
+            bail!("liveness under the cfg's VIEW is not supported here: a step reaches a view the search has explored at a state other than the one the view stands for")
+        }
+    }
+    Ok(())
 }
 
 /// Calls its argument on each node a pass starts from
@@ -692,8 +754,11 @@ pub(super) fn check_all(g: &Graph, checks: &[LiveCheck], fair: &[(bool, u32, u32
 /// as graph states when there is one;
 /// `graph_ram` is the bytes of the graph in memory, not in files
 pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_ram: u64, mem: &Mem) -> Result<Outcome> {
-    let (_, nodes, accept) = *c;
+    let (property, nodes, accept) = *c;
     let p = build(g, nodes, graph_ram, mem)?;
+    if p.tableau {
+        late_pairs_reach_their_views(&p, mem).map_err(|e| eyre!("{e}: TLC expands {property}'s tableau there from that state, which the graph of views does not hold (--skip-liveness checks safety only)"))?;
+    }
     let m = p.len();
     if m == 0 {
         return Ok(Outcome { nodes: 0, lasso: None });
@@ -1071,7 +1136,7 @@ mod tests {
         let n = 200u32;
         let off: Vec<u64> = (0..=u64::from(n)).map(|s| s * u64::from(n)).collect();
         let dst: Vec<u32> = (0..n).flat_map(|_| 0..n).collect();
-        let g = Graph { off: &off, dst: &dst, eb: &[], ebw: 0, sb: &[], sbw: 0, db: &[], dbw: 0, init: &[0], view: false, tableau: &[] };
+        let g = Graph { off: &off, dst: &dst, eb: &[], ebw: 0, sb: &[], sbw: 0, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: false, tableau: &[] };
         const NODES: &[TNode] = &[(true, &[], &[0])];
         let checks: Vec<LiveCheck> = vec![("P", NODES, &[]); 4];
         let worst = worst_bytes(&g, &checks[0]);
