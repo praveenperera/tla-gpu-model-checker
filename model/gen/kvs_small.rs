@@ -165,7 +165,7 @@ pub const VIEW: bool = false;
 pub const INIT_PRUNED: &[u32] = &[];
 
 /// The place in Init's order of each of `INIT`'s states, then of each `INIT_PRUNED` entry:
-/// how many distinct states Init generated before its state, so the run checks them, and runs
+/// how many initial states Init generated before its state, so the run checks them, and runs
 /// the effects `rt_start` numbers by the same places, in the order TLC does. Empty when the
 /// places are the states' own indices
 pub const INIT_AT: &[u32] = &[];
