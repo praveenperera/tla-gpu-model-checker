@@ -16,6 +16,11 @@ use serde::{Deserialize, Serialize};
 pub struct GenMeta {
     /// `GENERATOR_CONTRACT` of the generator that wrote it
     pub contract: u32,
+    /// The identity of the running generator executable (its file's device, inode, size,
+    /// times and path), which warpspec compares across a check's generator runs so one
+    /// replaced partway through is refused; None where the platform gives none
+    #[serde(default)]
+    pub generator_id: Option<String>,
     /// Whether the run reached its end, failed or not; a crashed run's record says false
     #[serde(default)]
     pub finished: bool,

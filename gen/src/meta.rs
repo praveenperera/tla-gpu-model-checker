@@ -44,9 +44,64 @@ fn write(path: &Path, meta: &GenMeta) -> Result<()> {
     })
 }
 
-/// Starts the record at `path`, writing the contract it is read under
+/// Identifies this running `tla-gpu-gen` executable, so `warpspec` can check that every
+/// generation and evaluation after the search in one check ran the same binary, even behind a
+/// `WARPSPEC_GEN` launcher; None where the platform gives no metadata for it
+fn identity() -> Option<String> {
+    let exe = std::env::current_exe().ok()?;
+    #[cfg(target_os = "linux")]
+    let meta = std::fs::metadata("/proc/self/exe")
+        .or_else(|_| std::fs::metadata(&exe))
+        .ok()?;
+    #[cfg(not(target_os = "linux"))]
+    let meta = std::fs::metadata(&exe).ok()?;
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?
+        .as_nanos();
+    let path_hex: String = exe
+        .as_os_str()
+        .as_encoded_bytes()
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        Some(format!(
+            "v1:{}:{}:{}:{modified}:{}.{}:{path_hex}",
+            meta.dev(),
+            meta.ino(),
+            meta.len(),
+            meta.ctime(),
+            meta.ctime_nsec(),
+        ))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        Some(format!(
+            "v1:{}:{}:{}:{modified}:{path_hex}",
+            meta.creation_time(),
+            meta.last_write_time(),
+            meta.file_size(),
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Some(format!("v1:{}:{modified}:{path_hex}", meta.len()))
+    }
+}
+
+/// Starts the record at `path`, writing the contract it is read under and the running
+/// executable's identity
 pub fn start(path: &Path) -> Result<()> {
-    let meta = GenMeta::started();
+    let meta = GenMeta {
+        generator_id: identity(),
+        ..GenMeta::started()
+    };
     write(path, &meta)?;
     *META.lock().unwrap_or_else(|p| p.into_inner()) = Some((path.to_path_buf(), meta));
     Ok(())
