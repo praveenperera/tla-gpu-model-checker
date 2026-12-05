@@ -773,6 +773,9 @@ impl Invocation {
             no_trace: false,
             trace_limit: None,
             continue_search: self.continue_search,
+            // TLC's own integers and sequences need no layout, so an overflow of the inferred
+            // one widens it as `warpspec check` does
+            auto_widen: true,
             cache_dir: None,
             no_cache: false,
             build_only: false,
@@ -1431,7 +1434,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         // -continue reports an initial state's failure as Init finds it, before its total
         if let Verdict::Violations { found, .. } = verdict {
             for f in found.tlc_reported().into_iter().filter(|f| at_init(f)) {
-                found_failure(out, f, dfid, &draft.notes);
+                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
         }
         if let (false, Some(init)) = (
@@ -1504,7 +1507,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         Verdict::Violations { found, .. } => {
             let init = searched && !dfid && draft.mode != Mode::Simulate;
             for f in found.tlc_reported().into_iter().filter(|f| !(init && at_init(f))) {
-                found_failure(out, f, dfid, &draft.notes);
+                found_failure(out, f, dfid, report.overflow_cause(), &draft.notes);
             }
             // TLC's -continue claims no error once the search ends past its violations
             if verdict.continued_exit_code() == 0 && draft.mode != Mode::Simulate {
@@ -1554,6 +1557,7 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
                 view_error: draft.view_error.as_ref(),
             },
             dfid,
+            report.overflow_cause(),
             &draft.notes,
         ),
     }
@@ -1796,7 +1800,13 @@ fn at_init(f: &Found) -> bool {
 }
 
 /// TLC's messages for one of `-continue`'s failures, and why it has no trace when it has none
-fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
+fn found_failure(
+    out: &mut Lines,
+    f: &Found,
+    dfid: bool,
+    cause: Option<&crate::widen::Cause>,
+    notes: &[String],
+) {
     failure(
         out,
         &f.failure.verdict(),
@@ -1807,6 +1817,7 @@ fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
             view_error: None,
         },
         dfid,
+        cause,
         notes,
     );
     if let Some(e) = &f.trace_error {
@@ -1828,8 +1839,16 @@ struct Trace<'a> {
     view_error: Option<&'a ViewError>,
 }
 
-/// TLC's messages for one failure: what failed, then its counterexample
-fn failure(out: &mut Lines, v: &Verdict, trace: Trace, dfid: bool, notes: &[String]) {
+/// TLC's messages for one failure: what failed, with the layout overflow `cause` behind it,
+/// then its counterexample
+fn failure(
+    out: &mut Lines,
+    v: &Verdict,
+    trace: Trace,
+    dfid: bool,
+    cause: Option<&crate::widen::Cause>,
+    notes: &[String],
+) {
     let Trace {
         text: trace_text,
         bare_end,
@@ -2000,7 +2019,7 @@ fn failure(out: &mut Lines, v: &Verdict, trace: Trace, dfid: bool, notes: &[Stri
                     error(CODE_GENERAL, text)
                 }
             };
-            if let Some(h) = report::eval_hint(e, notes) {
+            if let Some(h) = report::eval_hint(e, cause, notes) {
                 msg.text.push_str(&format!("\nhint: {h}"));
             }
             out.push(msg);
