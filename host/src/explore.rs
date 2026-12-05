@@ -450,14 +450,8 @@ struct Bound {
 /// Whether the step `s -> t` fails a PROPERTY's `[][A]_v` conjunct or cannot evaluate one,
 /// as the liveness pass decides it; `bits` is scratch space
 fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
-    bits.clear();
     bits.resize(P::meta().live.step_atoms.div_ceil(64).max(1), 0);
-    let e = P::live_step(s, t, true, bits);
-    P::meta()
-        .live
-        .action
-        .iter()
-        .any(|&(_, a)| e == a + 1 || bits[a as usize / 64] >> (a % 64) & 1 == 0)
+    crate::generated::fails_action::<P>(s, t, bits)
 }
 
 /// The liveness pass when the model needs one, then the search; the runner's JSON object,
@@ -465,11 +459,9 @@ fn fails_action<P: Spec>(s: &P::St, t: &P::St, bits: &mut Vec<u64>) -> bool {
 /// `live` gives the liveness pass's budget, read only when the run has a liveness pass, so a
 /// bad budget stops only a run that uses it
 pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn Fn() -> Result<crate::liveness::LiveSpill>) -> Result<Value> {
-    // the plain search refuses these too, and a model library's `has_view` is checked here
-    if P::meta().view && P::meta().live.on && !args.skip_liveness {
-        return Err(eyre!(
-            "liveness PROPERTIES under the cfg's VIEW are not supported: TLC checks them on the graph of views, whose cycles need not be behaviors' (--skip-liveness checks safety only)"
-        ));
+    // the liveness pass below is the plain search's, with its refusals
+    if P::meta().live.on && !args.skip_liveness {
+        crate::generated::view_liveness_ok::<P>()?;
     }
     if !P::meta().labels_each_copy {
         return Err(eyre!(

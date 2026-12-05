@@ -101,8 +101,8 @@ impl Description {
 pub struct ModelFiles {
     /// The generated Rust model, which the JIT lowers when the generator wrote no IR
     pub rust: PathBuf,
-    /// The IR the generator lowered it to (`--emit-lir`), which the JIT loads rather than
-    /// lowering the Rust model again; a model with a liveness pass has none
+    /// The IR the generator lowered it to (`--emit-lir`), liveness atoms included, which the
+    /// JIT loads rather than lowering the Rust model again
     pub lir: PathBuf,
     /// The description beside it: the metadata and the state layout
     pub description: PathBuf,
