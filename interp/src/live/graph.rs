@@ -10,13 +10,14 @@
 //! interpreter declines the spec rather than word it
 
 use std::cell::RefCell;
-use std::collections::HashMap;
 use std::rc::Rc;
 
-use crate::action::{Label, Sink, enumerate_named};
+use crate::action::{Act, Label, Sink, Succ, enumerate_named};
+use crate::early::Known;
 use crate::error::{Fault, R};
-use crate::eval::{Binding, Closure, Ctx, Effects, Env, Frame, Machine};
-use crate::list::{Build, List};
+use crate::eval::{Binding, Closure, Ctx, Effects, Env, Frame, Machine, St};
+use crate::ir::Expr;
+use crate::list::List;
 use crate::value::{self, Value};
 
 use super::formula::{Atom, AtomKind, Plan};
@@ -24,8 +25,6 @@ use super::formula::{Atom, AtomKind, Plan};
 /// The graph as far as the search has gone, and the checks it is for
 pub(crate) struct Recorder<'p> {
     pub plan: Plan<'p>,
-    /// Each state by its key, which a successor found before is looked up by
-    ids: HashMap<Value, u32, Build>,
     pub states: Vec<List<Value>>,
     /// The initial states, in the order the search kept them
     pub init: Vec<u32>,
@@ -49,7 +48,6 @@ impl<'p> Recorder<'p> {
         let ew = plan.step.len().div_ceil(64).max(1);
         Recorder {
             plan,
-            ids: HashMap::default(),
             states: Vec::new(),
             init: Vec::new(),
             sbits: Vec::new(),
@@ -63,17 +61,9 @@ impl<'p> Recorder<'p> {
         }
     }
 
-    /// Records state `id`, the search's newest, with its key, and evaluates its atoms
-    pub fn state(
-        &mut self,
-        m: &Machine<'p>,
-        id: u32,
-        key: Value,
-        t: &List<Value>,
-        initial: bool,
-    ) -> R<()> {
+    /// Records state `id`, the search's newest, and evaluates its atoms
+    pub fn state(&mut self, m: &Machine<'p>, id: u32, t: &List<Value>, initial: bool) -> R<()> {
         debug_assert_eq!(id as usize, self.states.len());
-        self.ids.insert(key, id);
         self.states.push(t.clone());
         if initial {
             self.init.push(id);
@@ -88,14 +78,10 @@ impl<'p> Recorder<'p> {
         Ok(())
     }
 
-    /// Records the step Next generated from state `from` to the kept state with key `key`,
-    /// through the action `label`
-    pub fn edge(&mut self, from: u32, key: &Value, label: Label) {
+    /// Records the step Next generated from state `from` to kept state `to`, through the
+    /// action `label`
+    pub fn edge(&mut self, from: u32, to: u32, label: Label) {
         debug_assert_eq!(from as usize + 1, self.off.len());
-        let to = *self
-            .ids
-            .get(key)
-            .expect("a successor's key is recorded once it is kept");
         self.pending.push((to, Some(label)));
     }
 
@@ -168,7 +154,7 @@ fn eval_state<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value]) -> R<bool> {
     guarded(m, a, || {
         let env = fresh(&a.env);
         match a.kind {
-            AtomKind::Pred(e) => match m.eval(e, &env, &Ctx::state(s))? {
+            AtomKind::Pred(e) => match m.eval(e, &env, &Ctx::succ(None, St::Full(s)))? {
                 Value::Bool(b) => Ok(b),
                 v => Err(Fault::eval(format!("its value is a {}", v.describe()))),
             },
@@ -193,23 +179,17 @@ fn eval_step<'p>(m: &Machine<'p>, a: &Atom<'p>, s: &[Value], t: &[Value]) -> R<b
                 unreachable!("a state atom among the step atoms")
             }
         };
-        if same(m, sub, &env, s, t)? {
+        if same(m, sub, &env, St::Full(s), St::Full(t))? {
             return Ok(square);
         }
-        m.bool(act, &env, &Ctx::step(s, t))
+        m.bool(act, &env, &Ctx::succ(Some(s), St::Full(t)))
     })
 }
 
 /// Whether `sub` has one value on `s` and on `t`
-fn same<'p>(
-    m: &Machine<'p>,
-    sub: &'p crate::ir::Expr,
-    env: &Env<'p>,
-    s: &[Value],
-    t: &[Value],
-) -> R<bool> {
-    let a = m.eval(sub, env, &Ctx::state(s))?;
-    let b = m.eval(sub, env, &Ctx::state(t))?;
+fn same<'p>(m: &Machine<'p>, sub: &'p Expr, env: &Env<'p>, s: St<'_>, t: St<'_>) -> R<bool> {
+    let a = m.eval(sub, env, &Ctx::succ(None, s))?;
+    let b = m.eval(sub, env, &Ctx::succ(None, t))?;
     value::eq(&a, &b)
 }
 
@@ -217,15 +197,15 @@ fn same<'p>(
 /// `sub`, searched in TLC's order up to the first that does
 fn enabled<'p>(
     m: &Machine<'p>,
-    act: &'p crate::ir::Expr,
-    sub: &'p crate::ir::Expr,
+    act: &'p Expr,
+    sub: &'p Expr,
     env: &Env<'p>,
     s: &[Value],
 ) -> R<bool> {
     let mut found = false;
     let mut next = vec![None; m.prog.vars.len()];
-    let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
-        if !same(m, sub, env, s, t)? {
+    let mut emit = |t: Succ<'_>, _: &Act, _: &Known| -> R<bool> {
+        if !same(m, sub, env, St::Full(s), t.st())? {
             found = true;
         }
         Ok(!found)
