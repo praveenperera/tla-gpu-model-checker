@@ -464,22 +464,39 @@ impl Owner {
     }
 }
 
-/// `path` as a shell argument: bare when it holds only characters no shell treats specially,
-/// else quoted (single quotes on Unix, double quotes on Windows, whose paths cannot hold `"`)
+/// `path` as a shell argument for this platform's shells
 fn shell_quote(path: &Path) -> String {
-    let text = path.to_string_lossy();
-    // canonical Windows paths carry the verbatim prefix, which cmd and PowerShell need not see
-    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    quote_arg(&path.to_string_lossy(), cfg!(windows))
+}
+
+/// `text` as one shell argument: bare when it holds only characters no shell treats specially,
+/// else quoted (single quotes on Unix, double quotes on Windows, whose paths cannot hold `"`)
+fn quote_arg(text: &str, windows: bool) -> String {
+    let text = if windows {
+        plain_windows_path(text)
+    } else {
+        text.to_owned()
+    };
     let safe = !text.is_empty()
         && text.chars().all(|c| {
-            c.is_ascii_alphanumeric() || "/._-+:,@%".contains(c) || (cfg!(windows) && c == '\\')
+            c.is_ascii_alphanumeric() || "/._-+:,@%".contains(c) || (windows && c == '\\')
         });
     if safe {
-        text.to_owned()
-    } else if cfg!(windows) {
+        text
+    } else if windows {
         format!("\"{text}\"")
     } else {
         format!("'{}'", text.replace('\'', r"'\''"))
+    }
+}
+
+/// A canonical Windows path without the verbatim prefix, which cmd and PowerShell need not
+/// see: `\\?\UNC\server\share` is the network path `\\server\share`, and `\\?\C:\x` is `C:\x`
+fn plain_windows_path(text: &str) -> String {
+    if let Some(unc) = text.strip_prefix(r"\\?\UNC\") {
+        format!(r"\\{unc}")
+    } else {
+        text.strip_prefix(r"\\?\").unwrap_or(text).to_owned()
     }
 }
 
@@ -588,17 +605,14 @@ fn is_executable_file(path: &Path) -> bool {
     let Ok(meta) = std::fs::metadata(path) else {
         return false;
     };
-    if !meta.is_file() {
-        return false;
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
-        meta.permissions().mode() & 0o111 != 0
+        meta.is_file() && meta.permissions().mode() & 0o111 != 0
     }
     #[cfg(not(unix))]
     {
-        true
+        meta.is_file()
     }
 }
 
@@ -741,18 +755,21 @@ fn owner_of(place: &Place, env: &Env) -> Owner {
         Owner::Nix
     } else if let Some(at) = names.iter().position(|n| *n == "node_modules") {
         Owner::Npm(npm_scope(dir.components().take(at).collect(), &names))
-    } else if let Some(c) = env.cargo_roots.iter().find(|c| c.bin == *dir) {
-        // the root as configured, which a linked bin/ resolves away from
-        Owner::Cargo {
-            root: c.root.clone(),
-        }
     } else if let Some(root) = place
         .invoked
         .iter()
         .chain([dir])
         .find_map(|d| cargo_root_recording(d))
     {
+        // the root whose records list this install wins over a configured root whose bin/
+        // only links to the same directory: upgrading through that one would leave these
+        // records stale
         Owner::Cargo { root }
+    } else if let Some(c) = env.cargo_roots.iter().find(|c| c.bin == *dir) {
+        // the root as configured, which a linked bin/ resolves away from
+        Owner::Cargo {
+            root: c.root.clone(),
+        }
     } else {
         Owner::Standalone
     }
@@ -788,6 +805,7 @@ fn npm_scope(parent: PathBuf, names: &[&std::ffi::OsStr]) -> NpmScope {
         (parent.file_name().is_some_and(|n| n == "lib"))
             .then(|| parent.parent().map(Path::to_path_buf))
             .flatten()
+            .filter(|prefix| links_global_command(prefix, &parent))
     };
     match global_prefix {
         Some(prefix) => NpmScope::Global { prefix },
@@ -796,6 +814,19 @@ fn npm_scope(parent: PathBuf, names: &[&std::ffi::OsStr]) -> NpmScope {
             manifest: Manifest::Absent,
         },
     }
+}
+
+/// Whether `prefix`/bin/warpspec is the command of the warpspec package in `lib`/node_modules,
+/// as `npm install -g` links it. A project directory that happens to be named lib has no such
+/// command beside it, and a global upgrade command there would install a separate copy
+fn links_global_command(prefix: &Path, lib: &Path) -> bool {
+    let (Ok(command), Ok(package)) = (
+        std::fs::canonicalize(prefix.join("bin").join(BIN)),
+        std::fs::canonicalize(lib.join("node_modules").join(BIN)),
+    ) else {
+        return false;
+    };
+    command.starts_with(package)
 }
 
 /// Identifies the workspace member(s) depending on warpspec when `manifest_path` defines npm
@@ -844,21 +875,25 @@ fn package_depends_on_warpspec(pkg: &serde_json::Value) -> bool {
 }
 
 fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Vec<String> {
-    let mut positives = Vec::new();
-    let mut negatives = Vec::new();
+    // npm matches workspaces with brace expansion, so `packages/{a,b}` names two patterns
+    let mut included = Vec::new();
+    let mut excluded = Vec::new();
     for raw in patterns {
-        if let Some(rest) = raw.strip_prefix('!') {
-            let segs = normalize_pattern(rest);
-            if !segs.is_empty() {
-                negatives.push(segs);
-            }
-        } else {
-            let segs = normalize_pattern(raw);
-            if !segs.is_empty() {
-                positives.push(segs);
-            }
+        match raw.strip_prefix('!') {
+            Some(rest) => excluded.extend(expand_braces(rest)),
+            None => included.extend(expand_braces(raw)),
         }
     }
+    let positives: Vec<Vec<&str>> = included
+        .iter()
+        .map(|p| normalize_pattern(p))
+        .filter(|segs| !segs.is_empty())
+        .collect();
+    let negatives: Vec<Vec<&str>> = excluded
+        .iter()
+        .map(|p| normalize_pattern(p))
+        .filter(|segs| !segs.is_empty())
+        .collect();
 
     let mut dirs = BTreeSet::new();
     for pat in &positives {
@@ -898,6 +933,45 @@ fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Vec<Stri
         }
     }
     selectors.into_iter().collect()
+}
+
+/// The patterns `pattern` stands for after brace expansion, as npm's glob expands them: each
+/// `{a,b}` with a top-level comma becomes one pattern per alternative, nested braces included.
+/// Braces without a comma, or without a match, stay literal
+fn expand_braces(pattern: &str) -> Vec<String> {
+    for (open, _) in pattern.match_indices('{') {
+        let mut depth = 0usize;
+        let mut commas = Vec::new();
+        let mut close = None;
+        for (i, c) in pattern[open..].char_indices() {
+            match c {
+                '{' => depth += 1,
+                '}' => {
+                    depth -= 1;
+                    if depth == 0 {
+                        close = Some(open + i);
+                        break;
+                    }
+                }
+                ',' if depth == 1 => commas.push(open + i),
+                _ => {}
+            }
+        }
+        let Some(close) = close else {
+            break;
+        };
+        if commas.is_empty() {
+            continue;
+        }
+        let (pre, post) = (&pattern[..open], &pattern[close + 1..]);
+        let starts = std::iter::once(open + 1).chain(commas.iter().map(|c| c + 1));
+        let ends = commas.iter().copied().chain(std::iter::once(close));
+        return starts
+            .zip(ends)
+            .flat_map(|(s, e)| expand_braces(&format!("{pre}{}{post}", &pattern[s..e])))
+            .collect();
+    }
+    vec![pattern.to_owned()]
 }
 
 fn normalize_pattern(raw: &str) -> Vec<&str> {
@@ -1296,6 +1370,21 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
     let release = fetch_release(&source, &wanted, target, &scratch)?;
     // one upgrade at a time per install, so two never interleave their renames
     let lock = InstallLock::acquire(&install.dir)?;
+    // another upgrade may have installed a release at or past this one while this one waited
+    // or downloaded, and a bare upgrade never moves the install back; a named tag still does
+    if requested.is_none()
+        && let Some(now) = version_report(&install.exe, BIN).version
+        && now >= wanted
+    {
+        println!(
+            "warpspec {now} is up to date (latest release {}); another upgrade installed it",
+            wanted.tag()
+        );
+        if args.remove_legacy_gen && gen_dest.is_file() {
+            remove_companion(&lock, &install.exe, &gen_dest)?;
+        }
+        return Ok(());
+    }
     remove_spares(&lock, &gen_dest);
     remove_spares(&lock, &install.exe);
     // both new binaries are written beside the old ones before either is replaced, and a
@@ -1405,8 +1494,7 @@ fn fetch_release(
     }
 
     let unpacked = scratch.path().join(format!("unpacked-{}", version.tag()));
-    std::fs::create_dir_all(&unpacked)
-        .map_err(|e| format!("create {}: {e}", unpacked.display()))?;
+    std::fs::create_dir(&unpacked).map_err(|e| format!("create {}: {e}", unpacked.display()))?;
     extract(&archive_path, &unpacked)?;
     let exe = target.exe_suffix();
     let bin = archive_entry(&unpacked, &format!("{BIN}{exe}"), &archive)?
@@ -1458,15 +1546,42 @@ fn handle_legacy_gen(
 
 /// A staging directory in the system's temporary directory
 fn scratch_dir() -> Result<download::TempDir, String> {
-    let dir = std::env::temp_dir().join(format!(
-        "warpspec-upgrade-{}-{}",
-        std::process::id(),
-        std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map_or(0, |d| d.as_nanos())
-    ));
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    Ok(download::TempDir(dir))
+    private_dir_in(&std::env::temp_dir())
+}
+
+/// A new directory in `parent` that only this user can enter (mode 0700 on Unix, whatever the
+/// umask), so nobody else can swap the release files between their checksum and their
+/// install. The name is created exclusively, never reusing a directory someone made first
+fn private_dir_in(parent: &Path) -> Result<download::TempDir, String> {
+    #[cfg(unix)]
+    let builder = {
+        use std::os::unix::fs::DirBuilderExt;
+        let mut builder = std::fs::DirBuilder::new();
+        builder.mode(0o700);
+        builder
+    };
+    #[cfg(not(unix))]
+    let builder = std::fs::DirBuilder::new();
+    let stamp = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let mut last = None;
+    for attempt in 0..100u32 {
+        let dir = parent.join(format!(
+            "warpspec-upgrade-{}-{stamp}-{attempt}",
+            std::process::id()
+        ));
+        match builder.create(&dir) {
+            Ok(()) => return Ok(download::TempDir(dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
+            Err(e) => return Err(format!("create {}: {e}", dir.display())),
+        }
+    }
+    Err(format!(
+        "create a directory in {}: {}",
+        parent.display(),
+        last.map_or_else(String::new, |e| e.to_string())
+    ))
 }
 
 /// The unpacked archive's entry `name`: a regular file, or none when the archive has no such
@@ -1507,23 +1622,44 @@ fn extract(archive: &Path, into: &Path) -> Result<(), String> {
     }
 }
 
+/// What a binary's `--version` printed
+struct VersionReport {
+    text: String,
+    /// The version, when the binary ran, succeeded and printed `<name> <version>`
+    version: Option<Version>,
+}
+
+/// Runs `bin --version`; failing to start it is an error, any other failure a report without
+/// a version
+fn try_version_report(bin: &Path, name: &str) -> std::io::Result<VersionReport> {
+    let out = crate::proc::output(Command::new(bin).arg("--version"))?;
+    let text = String::from_utf8_lossy(&out.stdout).trim().to_owned();
+    let version = text
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .and_then(|v| Version::parse(v).ok())
+        .filter(|_| out.status.success());
+    Ok(VersionReport { text, version })
+}
+
+/// The version `bin` reports, none when it cannot run or names none
+fn version_report(bin: &Path, name: &str) -> VersionReport {
+    try_version_report(bin, name).unwrap_or(VersionReport {
+        text: String::new(),
+        version: None,
+    })
+}
+
 /// Runs a new binary's `--version` before anything is replaced, so a binary that cannot run
 /// here, or is another version than the tag, never lands
 fn check_runs(bin: &Path, name: &str, want: &Version) -> Result<(), String> {
     make_executable(bin)?;
-    let out = crate::proc::output(Command::new(bin).arg("--version"))
-        .map_err(|e| format!("run the new {name}: {e}"))?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let reported = text
-        .trim()
-        .strip_prefix(name)
-        .and_then(|rest| rest.strip_prefix(' '))
-        .map(Version::parse);
-    match reported {
-        Some(Ok(v)) if out.status.success() && v == *want => Ok(()),
+    let report = try_version_report(bin, name).map_err(|e| format!("run the new {name}: {e}"))?;
+    match report.version {
+        Some(v) if v == *want => Ok(()),
         _ => Err(format!(
             "the downloaded {name} reports {:?}, not {name} {want}; nothing was replaced",
-            text.trim()
+            report.text
         )),
     }
 }
@@ -1658,21 +1794,35 @@ struct Staged {
 
 impl Staged {
     fn write(new: &Path, dest: &Path) -> Result<Self, String> {
+        let path = Spare::Staged.path(dest);
+        copy_new(new, &path).map_err(|e| format!("write {}: {e}", path.display()))?;
+        // owned, and so removed when dropped, only once this upgrade created it
         let staged = Self {
-            path: Spare::Staged.path(dest),
+            path,
             dest: dest.to_path_buf(),
         };
-        let write = || -> std::io::Result<()> {
-            let mut from = std::fs::File::open(new)?;
-            // a writable handle: Windows flushes a file only through one
-            let mut to = std::fs::File::create(&staged.path)?;
-            std::io::copy(&mut from, &mut to)?;
-            to.sync_all()
-        };
-        write().map_err(|e| format!("write {}: {e}", staged.path.display()))?;
         make_executable(&staged.path)?;
         Ok(staged)
     }
+}
+
+/// Copies `from` into a file this call creates at `to` and syncs it. An existing file or link
+/// at `to` is an error, never written through or removed; on Unix the file starts readable
+/// only by this user until its mode is set. A copy that fails after creating `to` removes it
+fn copy_new(from: &Path, to: &Path) -> std::io::Result<()> {
+    let mut source = std::fs::File::open(from)?;
+    // a writable handle: Windows flushes a file only through one
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut dest = options.open(to)?;
+    let copied = std::io::copy(&mut source, &mut dest).and_then(|_| dest.sync_all());
+    if copied.is_err() {
+        drop(dest);
+        let _ = std::fs::remove_file(to);
+    }
+    copied
 }
 
 impl Drop for Staged {
@@ -1749,8 +1899,12 @@ impl Swapped {
         let backup = if dest.is_file() {
             let backup = Spare::Previous.path(dest);
             let _ = std::fs::remove_file(&backup);
+            // a copy keeps the old binary's mode, so a rollback leaves it runnable
             std::fs::hard_link(dest, &backup)
-                .or_else(|_| std::fs::copy(dest, &backup).map(|_| ()))
+                .or_else(|_| {
+                    copy_new(dest, &backup)?;
+                    std::fs::set_permissions(&backup, std::fs::metadata(dest)?.permissions())
+                })
                 .map_err(|e| SwapError {
                     message: format!("keep a copy of {}: {e}", dest.display()),
                     intact: true,
@@ -1950,14 +2104,6 @@ mod tests {
             }
         );
         assert_eq!(owner("/home/u/.local/bin"), Owner::Standalone);
-        if cfg!(unix) {
-            assert_eq!(
-                owner("/usr/lib/node_modules/@warpspec/linux-x64-gnu"),
-                Owner::Npm(NpmScope::Global {
-                    prefix: PathBuf::from("/usr")
-                })
-            );
-        }
 
         let t = tempfile::tempdir().unwrap();
         // a project's own dependency, which has a package.json beside its node_modules
@@ -2586,5 +2732,224 @@ mod tests {
         );
         let msg = format_pair_failure(err, Ok(()));
         assert!(!msg.contains("nothing was replaced"), "{msg}");
+    }
+
+    /// A manifest-free node_modules under a directory named lib is a global install only when
+    /// the prefix's bin/warpspec is that package's command; a project named lib is local
+    #[cfg(unix)]
+    #[test]
+    fn npm_lib_dir_is_global_only_with_the_prefix_command() {
+        let t = tempfile::tempdir().unwrap();
+        let prefix = std::fs::canonicalize(t.path()).unwrap();
+        let lib = prefix.join("lib");
+        let dir = lib.join("node_modules/warpspec/node_modules/@warpspec/linux-x64-gnu");
+        std::fs::create_dir_all(&dir).unwrap();
+        let local = Owner::Npm(NpmScope::Local {
+            project: lib.clone(),
+            manifest: Manifest::Absent,
+        });
+        let env = env_with(Vec::new());
+        assert_eq!(owner_of(&at(&dir), &env), local);
+
+        // a command of another package in prefix/bin is not this install's
+        std::fs::create_dir_all(prefix.join("bin")).unwrap();
+        std::fs::create_dir_all(prefix.join("other")).unwrap();
+        std::fs::write(prefix.join("other/warpspec.js"), "").unwrap();
+        std::os::unix::fs::symlink(
+            prefix.join("other/warpspec.js"),
+            prefix.join("bin/warpspec"),
+        )
+        .unwrap();
+        assert_eq!(owner_of(&at(&dir), &env), local);
+
+        // `npm install -g` links prefix/bin/warpspec into the package
+        std::fs::remove_file(prefix.join("bin/warpspec")).unwrap();
+        std::fs::create_dir_all(lib.join("node_modules/warpspec/bin")).unwrap();
+        std::fs::write(lib.join("node_modules/warpspec/bin/warpspec.js"), "").unwrap();
+        std::os::unix::fs::symlink(
+            "../lib/node_modules/warpspec/bin/warpspec.js",
+            prefix.join("bin/warpspec"),
+        )
+        .unwrap();
+        let owner = owner_of(&at(&dir), &env);
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Global {
+                prefix: prefix.clone()
+            })
+        );
+        assert_eq!(
+            owner.upgrade_command(Wanted::Latest),
+            format!(
+                "npm install -g --prefix {} warpspec@latest",
+                shell_quote(&prefix)
+            )
+        );
+    }
+
+    /// When two cargo roots link bin/ to one directory, the root whose records list the
+    /// install it was started through wins over a configured root that only links there
+    #[cfg(unix)]
+    #[test]
+    fn recording_cargo_root_wins_over_a_configured_link() {
+        let t = tempfile::tempdir().unwrap();
+        let shared = t.path().join("shared-bin");
+        let actual = t.path().join("actual-root");
+        let configured = t.path().join("unrelated-cargo-home");
+        for d in [&shared, &actual, &configured] {
+            std::fs::create_dir_all(d).unwrap();
+        }
+        for root in [&actual, &configured] {
+            std::os::unix::fs::symlink(&shared, root.join("bin")).unwrap();
+        }
+        std::fs::write(
+            actual.join(".crates.toml"),
+            "[v1]\n\"warpspec 0.2.1 (git+https://example.test/repo#1234)\" = [\"warpspec\"]\n",
+        )
+        .unwrap();
+        let env = env_with(vec![CargoRoot::new(configured.clone()).unwrap()]);
+        let real = std::fs::canonicalize(&shared).unwrap();
+        let through_actual = Place {
+            dir: real.clone(),
+            invoked: vec![real.clone(), actual.join("bin")],
+        };
+        assert_eq!(
+            owner_of(&through_actual, &env),
+            Owner::Cargo {
+                root: actual.clone()
+            }
+        );
+        // without records in the root it was started through, the configured root names it
+        let through_configured = Place {
+            dir: real.clone(),
+            invoked: vec![real, configured.join("bin")],
+        };
+        assert_eq!(
+            owner_of(
+                &through_configured,
+                &env_with(vec![CargoRoot::new(configured.clone()).unwrap()])
+            ),
+            Owner::Cargo { root: configured }
+        );
+    }
+
+    /// Canonical Windows paths lose their verbatim prefix but keep their root: a network share
+    /// stays a UNC path, and each path stays one argument
+    #[test]
+    fn windows_paths_keep_their_root() {
+        let win = |p| quote_arg(p, true);
+        assert_eq!(win(r"\\?\UNC\server\share\tools"), r"\\server\share\tools");
+        assert_eq!(
+            win(r"\\?\UNC\server\my share\tools"),
+            r#""\\server\my share\tools""#
+        );
+        assert_eq!(
+            win(r"\\?\C:\Program Files\npm"),
+            r#""C:\Program Files\npm""#
+        );
+        assert_eq!(win(r"\\?\C:\npm"), r"C:\npm");
+        assert_eq!(win(r"\\server\share"), r"\\server\share");
+        // Unix paths are never rewritten
+        assert_eq!(quote_arg("/srv/a b", false), "'/srv/a b'");
+        assert_eq!(quote_arg(r"\\?\UNC\x", false), r"'\\?\UNC\x'");
+    }
+
+    /// npm expands braces in workspace patterns, so the one member they name is found
+    #[test]
+    fn workspace_brace_patterns_find_the_member() {
+        assert_eq!(
+            expand_braces("packages/{checker,other}"),
+            ["packages/checker", "packages/other"]
+        );
+        assert_eq!(
+            expand_braces("{apps,libs/{a,b}}/*"),
+            ["apps/*", "libs/a/*", "libs/b/*"]
+        );
+        assert_eq!(expand_braces("x/{a}"), ["x/{a}"]);
+        assert_eq!(expand_braces("x/{a,b"), ["x/{a,b"]);
+
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("brace-glob");
+        let bin_dir = ws.join("node_modules/@warpspec/linux-x64-gnu");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(ws.join("packages/checker")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/{checker,other}"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/checker/package.json"),
+            r#"{"name":"checker","version":"1.0.0","dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        let owner = owner_of(&at(&bin_dir), &env_with(Vec::new()));
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Member("checker".to_owned()),
+            })
+        );
+        assert_eq!(
+            owner.upgrade_command(Wanted::Latest),
+            format!(
+                "cd {} && npm install --workspace=checker warpspec@latest",
+                shell_quote(&ws)
+            )
+        );
+
+        // a braced exclusion removes the member too
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/*","!packages/{checker,x}"]}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            owner_of(&at(&bin_dir), &env_with(Vec::new())),
+            Owner::Npm(NpmScope::Workspace {
+                root: ws,
+                target: WorkspaceTarget::Ambiguous {
+                    includes_root: false,
+                    members: Vec::new(),
+                },
+            })
+        );
+    }
+
+    /// The upgrade's scratch directory is created fresh and private, and staged files never
+    /// write through a path that already exists
+    #[cfg(unix)]
+    #[test]
+    fn scratch_is_private_and_staging_is_exclusive() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let scratch = private_dir_in(t.path()).unwrap();
+        let mode = std::fs::metadata(scratch.path())
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        let other = private_dir_in(t.path()).unwrap();
+        assert_ne!(scratch.path(), other.path());
+
+        let new = t.path().join("new");
+        std::fs::write(&new, "new").unwrap();
+        let victim = t.path().join("victim");
+        std::fs::write(&victim, "keep").unwrap();
+        let dest = t.path().join("warpspec");
+        std::os::unix::fs::symlink(&victim, Spare::Staged.path(&dest)).unwrap();
+        assert!(Staged::write(&new, &dest).is_err());
+        assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
+        // the refused path is someone else's, so it stays
+        assert!(Spare::Staged.path(&dest).is_symlink());
+
+        std::fs::remove_file(Spare::Staged.path(&dest)).unwrap();
+        let staged = Staged::write(&new, &dest).unwrap();
+        let mode = std::fs::metadata(&staged.path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o755);
     }
 }

@@ -31,7 +31,11 @@ struct Server {
     /// Paths answered with an HTTP error instead of their file
     errors: Arc<Mutex<HashMap<String, u16>>>,
     requests: Arc<Mutex<Vec<String>>>,
+    /// Runs on each request's path before it is answered
+    hook: Arc<Mutex<Option<Hook>>>,
 }
+
+type Hook = Box<dyn FnMut(&str) + Send>;
 
 impl Server {
     fn start() -> Self {
@@ -40,7 +44,13 @@ impl Server {
         let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
         let requests: Arc<Mutex<Vec<String>>> = Arc::default();
         let errors: Arc<Mutex<HashMap<String, u16>>> = Arc::default();
-        let (f, r, e) = (files.clone(), requests.clone(), errors.clone());
+        let hook: Arc<Mutex<Option<Hook>>> = Arc::default();
+        let (f, r, e, h) = (
+            files.clone(),
+            requests.clone(),
+            errors.clone(),
+            hook.clone(),
+        );
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -57,6 +67,9 @@ impl Server {
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
                 r.lock().unwrap().push(path.clone());
+                if let Some(hook) = h.lock().unwrap().as_mut() {
+                    hook(&path);
+                }
                 let error = e.lock().unwrap().get(&path).copied();
                 let body = match error {
                     Some(_) => None,
@@ -83,7 +96,13 @@ impl Server {
             files,
             errors,
             requests,
+            hook,
         }
+    }
+
+    /// Runs `hook` on each later request's path before the server answers it
+    fn on_request(&self, hook: impl FnMut(&str) + Send + 'static) {
+        *self.hook.lock().unwrap() = Some(Box::new(hook));
     }
 
     /// Answers `path` with HTTP `code`, whatever file it has
@@ -614,6 +633,16 @@ fn package_manager_installs_get_their_own_command() {
     let git = "--git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen";
     std::fs::create_dir_all(t.path().join("app")).unwrap();
     std::fs::write(t.path().join("app/package.json"), "{}").unwrap();
+    // `npm install -g` links prefix/bin/warpspec into the package it installed
+    let global = t.path().join("npm-prefix");
+    std::fs::create_dir_all(global.join("lib/node_modules/warpspec/bin")).unwrap();
+    std::fs::create_dir_all(global.join("bin")).unwrap();
+    std::fs::write(global.join("lib/node_modules/warpspec/bin/warpspec.js"), "").unwrap();
+    std::os::unix::fs::symlink(
+        "../lib/node_modules/warpspec/bin/warpspec.js",
+        global.join("bin/warpspec"),
+    )
+    .unwrap();
     let cases = [
         (
             t.path().join("Cellar/warpspec/0.2.1/bin"),
@@ -1083,6 +1112,103 @@ fn upgrade_waits_for_the_install_lock() {
         std::fs::read_to_string(&exe).unwrap(),
         fake_binary("warpspec", "99.0.0")
     );
+}
+
+/// A bare upgrade that finds a newer release installed while it waited for the lock leaves it
+/// in place, as it would had that release been installed before it started
+#[cfg(unix)]
+#[test]
+fn bare_upgrade_never_replaces_a_newer_concurrent_install() {
+    let server = Server::start();
+    let t = tmp();
+    server.latest("v99.0.0");
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
+    let bin = t.path().join("bin");
+    let exe = install(&bin);
+    let held = std::fs::File::create(bin.join(".warpspec-upgrade.lock")).unwrap();
+    held.lock().unwrap();
+
+    let child = upgrade_cmd(&server, &exe, t.path(), &["--yes"])
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while !server.requested(".tar.gz") && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    assert!(server.requested(".tar.gz"), "the upgrade never downloaded");
+    // another upgrade installs a newer pair while this one holds its stale decision; renamed
+    // into place, as an upgrade does, so the running binary is never written through
+    let newer = [
+        ("warpspec", fake_binary("warpspec", "100.0.0")),
+        ("tla-gpu-gen", fake_binary("tla-gpu-gen", "100.0.0")),
+    ];
+    for (name, text) in &newer {
+        let staged = bin.join(format!(".{name}.newer"));
+        write_exe(&staged, text);
+        std::fs::rename(&staged, bin.join(name)).unwrap();
+    }
+    drop(held);
+
+    let out = child.wait_with_output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stdout).contains("warpspec 100.0.0 is up to date"),
+        "{}",
+        text(&out)
+    );
+    for (name, text) in &newer {
+        assert_eq!(&std::fs::read_to_string(bin.join(name)).unwrap(), text);
+    }
+}
+
+/// Under a group-writable umask the scratch directory holding the release files is still
+/// private to the user, from the checksum download on
+#[cfg(unix)]
+#[test]
+fn scratch_stays_private_under_a_group_umask() {
+    let server = Server::start();
+    let t = tmp();
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
+    let temp = t.path().join("tmp");
+    std::fs::create_dir(&temp).unwrap();
+    std::fs::set_permissions(&temp, std::fs::Permissions::from_mode(0o700)).unwrap();
+    let seen: Arc<Mutex<Vec<(String, u32)>>> = Arc::default();
+    let (record, dir) = (seen.clone(), temp.clone());
+    server.on_request(move |path| {
+        if path.ends_with("SHA256SUMS.txt") || path.ends_with(".tar.gz") {
+            for entry in std::fs::read_dir(&dir).unwrap() {
+                let meta = entry.unwrap().metadata().unwrap();
+                record
+                    .lock()
+                    .unwrap()
+                    .push((path.to_owned(), meta.permissions().mode() & 0o777));
+            }
+        }
+    });
+    let exe = install(&t.path().join("bin"));
+    let inner = upgrade_cmd(&server, &exe, t.path(), &["--yes", "--version", "v99.0.0"]);
+    let mut cmd = Command::new("sh");
+    cmd.arg("-c")
+        .arg("umask 002 && exec \"$@\"")
+        .arg("sh")
+        .arg(inner.get_program())
+        .args(inner.get_args())
+        .env("TMPDIR", &temp);
+    for (key, value) in inner.get_envs() {
+        match value {
+            Some(v) => cmd.env(key, v),
+            None => cmd.env_remove(key),
+        };
+    }
+    let out = cmd.output().unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let seen = seen.lock().unwrap();
+    assert_eq!(seen.len(), 2, "{seen:?}");
+    for (path, mode) in seen.iter() {
+        assert_eq!(*mode, 0o700, "scratch mode at {path}");
+    }
 }
 
 /// The release as release.yml packs it, with the real warpspec and tla-gpu-gen: the upgrade
