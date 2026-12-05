@@ -394,3 +394,44 @@ Inv == v \in {0, 1}",
         }
     }
 }
+
+/// A constructor an operator returns, applied at a key wider than the generator lists (`v`
+/// may take 101 values), is built whole, in the operator's own scope: `F(x)` reaches
+/// `G(y, 1)`, whose `x` is 1, while the `x` the call `F(x)` passes is the `LET`'s 2. The
+/// generator once rebuilt the function by evaluating the call `F(x)` in `G`'s scope, so
+/// `F(2)[1]` read 1, passing where TLC finds the violation and failing where TLC passes. The
+/// same held through an EXCEPT of the call and an `@` standing for it
+#[test]
+fn a_wide_key_builds_the_function_in_its_own_scope() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let cases = [
+        ("WideCall", r"F(x)[v]"),
+        ("WideExcept", r"[F(x) EXCEPT ![2] = 7][v]"),
+        ("WideAt", r"[[k \in {1, 2} |-> F(x)] EXCEPT ![1] = @][1][v]"),
+    ];
+    for (name, app) in cases {
+        // TLC: `F(2)[1]` is 2, so `= 1` is violated at `v = 1` (exit 12) and `= 2` holds
+        for (rhs, violated) in [(1, true), (2, false)] {
+            let name = format!("{name}{rhs}");
+            let tla = format!(
+                "---- MODULE {name} ----\nEXTENDS Integers, TLC\nVARIABLE v\nG(y, x) == [i \\in 1..100 |-> y]\nF(y) == G(y, 1)\nTypeOK == v \\in 0..100\nInit == v = 0\nNext == v = 0 /\\ v' = 1\nInv == IF v = 0 THEN TRUE ELSE (LET x == 2 IN {app} = {rhs})\n====\n"
+            );
+            check_all_modes(dir.path(), &name, &tla, cfg, |at, code, v| {
+                if violated {
+                    assert_eq!(code, Some(12), "{at}: {v}");
+                    assert_eq!(v["result"], "violation", "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                    let trace = v["trace"].as_array().expect("a trace");
+                    assert_eq!(trace.len(), 2, "{at}: {v}");
+                    assert_eq!(trace[0]["tla"]["v"], "0", "{at}: {v}");
+                    assert_eq!(trace[1]["tla"]["v"], "1", "{at}: {v}");
+                } else {
+                    assert_eq!(code, Some(0), "{at}: {v}");
+                    assert_eq!(v["result"], "ok", "{at}: {v}");
+                    assert_eq!(counts(v), (2, 2, 2), "{at}: {v}");
+                }
+            });
+        }
+    }
+}

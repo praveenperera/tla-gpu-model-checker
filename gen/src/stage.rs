@@ -21,7 +21,7 @@ use warpspec_syntax::lower::{Ast, Bound, Def, PathEl};
 pub mod dynv;
 mod map;
 mod member;
-use member::Members;
+use member::{Members, Search};
 mod rec;
 mod words;
 use map::holds_map;
@@ -617,11 +617,22 @@ pub struct Frame<'a> {
 
 pub type Env<'a> = Option<Rc<Frame<'a>>>;
 
+/// A constructor `[x \in S, ... |-> e]` as written: the node itself with its bounds and
+/// body. Building the whole function evaluates this node, in the scope `Gen::lazy_fn` found
+/// it in, never the expression (a call, a name, `@`) that led there, whose names mean
+/// something else in that scope
+#[derive(Clone, Copy)]
+struct Cons<'a> {
+    node: &'a Ast,
+    bounds: &'a [Bound],
+    body: &'a Ast,
+}
+
 /// A function expression `Gen::lazy_fn` applies at one key without building the function
 #[derive(Clone, Copy)]
 enum LazyFn<'a> {
-    /// `[x \in S, ... |-> e]`: its bounds and its body
-    Cons(&'a [Bound], &'a Ast),
+    /// `[x \in S, ... |-> e]`
+    Cons(Cons<'a>),
     /// `IF c THEN a ELSE b`, each arm applied under its condition
     If(&'a Ast, &'a Ast, &'a Ast),
     /// `CASE c1 -> a1 [] ... [] OTHER -> o`, each arm applied where it is taken
@@ -769,11 +780,10 @@ impl ExceptDom {
 #[derive(Clone)]
 enum ExceptVal<'a> {
     Val(V),
+    /// Constructor `cons` in its own scope `env`, its bounds' sets `sets`
     LazyCons {
         env: Env<'a>,
-        ast: &'a Ast,
-        bounds: &'a [Bound],
-        body: &'a Ast,
+        cons: Cons<'a>,
         sets: Vec<V>,
     },
     Branches(Vec<(V, ExceptVal<'a>)>),
@@ -6572,6 +6582,11 @@ impl<'a> Gen<'a> {
 
     /// x \in s
     pub fn mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
+        self.mem_by(cx, x, s, Search::Either)
+    }
+
+    /// `x \in s`, where TLC searches a listed `s` as `search` says
+    pub(crate) fn mem_by(&self, cx: &mut Cx, x: &V, s: &V, search: Search) -> R<V> {
         use V::*;
         if Self::any_h(x, s) {
             return self.h_mem(cx, x, s);
@@ -6582,7 +6597,8 @@ impl<'a> Gen<'a> {
         match s {
             C(sc) => {
                 if let C(xc) = x {
-                    return Ok(C(CV::Bool(self.cv_mem(cx, xc, sc)?)));
+                    let m = Members::searched(sc, search);
+                    return Ok(C(CV::Bool(self.cv_mem_in(cx, xc, &m)?)));
                 }
                 if let CV::Sym(sym) = sc {
                     if let Map { .. } = x {
@@ -6594,7 +6610,7 @@ impl<'a> Gen<'a> {
                 if let Map { keys, dom, vals } = x {
                     return self.map_in_listed(cx, keys, dom, vals, xs);
                 }
-                self.listed_set_stops(cx, x, &xs, |_, _, _| C(CV::Bool(true)))?;
+                self.listed_set_stops(cx, x, &xs, |_, _, _| C(CV::Bool(true)), search)?;
                 match x {
                     I(c) => {
                         let ints: Vec<i64> = xs
@@ -6654,7 +6670,8 @@ impl<'a> Gen<'a> {
                         g.bit(cx, code, (i % 64) as u32)
                     }
                 };
-                self.listed_set_stops(cx, x, &u.list, held)?;
+                // a state's set, which TLC normalizes for its fingerprint
+                self.listed_set_stops(cx, x, &u.list, held, Search::Either)?;
                 self.holds(cx, x, s)
             }
             Set(u, ws) => {
@@ -14661,12 +14678,9 @@ impl<'a> Gen<'a> {
         self.depth.set(d + hops);
         let arm = |cx: &mut Cx, x: &'a Ast| self.apply_then(cx, env, &lenv, x, args, then);
         let r = match lazy {
-            LazyFn::Cons(bounds, body) => {
-                self.key_values(cx, env, &lenv, bounds, args)
-                    .and_then(|(sets, ks)| {
-                        self.apply_cons_at(cx, &lenv, f, bounds, body, sets, ks, then)
-                    })
-            }
+            LazyFn::Cons(cons) => self
+                .key_values(cx, env, &lenv, cons.bounds, args)
+                .and_then(|(sets, ks)| self.apply_cons_at(cx, &lenv, cons, sets, ks, then)),
             LazyFn::If(c, a, b) => self.ev_if(cx, &lenv, c, a, b, &arm),
             LazyFn::Case(arms, other) => self.ev_case(cx, &lenv, arms, other, &arm),
             LazyFn::App(g, inner) => {
@@ -14707,20 +14721,18 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Constructor `f`, `[x \in S, ... |-> body]` in scope `fenv` with its bounds' sets
-    /// `sets` evaluated, applied at the evaluated arguments `ks`, then as `then` asks
-    #[allow(clippy::too_many_arguments)]
+    /// Constructor `cons`, `[x \in S, ... |-> body]` in its own scope `fenv` with its bounds'
+    /// sets `sets` evaluated, applied at the evaluated arguments `ks`, then as `then` asks
     fn apply_cons_at(
         &self,
         cx: &mut Cx,
         fenv: &Env<'a>,
-        f: &'a Ast,
-        bounds: &'a [Bound],
-        body: &'a Ast,
+        cons: Cons<'a>,
         sets: Vec<V>,
         ks: Vec<V>,
         then: Then<'_, 'a>,
     ) -> R<V> {
+        let Cons { node, bounds, body } = cons;
         let (sets, ks) = match self.apply_at(cx, fenv, bounds, body, sets, ks, then)? {
             AtKey::Value(v) => return Ok(v),
             AtKey::Build(sets, ks) => (sets, ks),
@@ -14729,7 +14741,7 @@ impl<'a> Gen<'a> {
         // one that raises an error or runs an effect at some key may do so where TLC,
         // evaluating e at the applied key alone, does not
         let mut probe = cx.clone();
-        let (built, effects) = self.rt.probe(|| self.ev(&mut probe, fenv, f));
+        let (built, effects) = self.rt.probe(|| self.ev(&mut probe, fenv, node));
         let why = match built {
             Ok(fv) if !effects && !Self::adds_checks(cx, &probe) => {
                 *cx = probe;
@@ -14811,9 +14823,10 @@ impl<'a> Gen<'a> {
         then: Then<'_, 'a>,
     ) -> R<V> {
         use V::C;
-        let Some((genv, LazyFn::Cons(bounds, body), _)) = self.lazy_fn(cx, xenv, g, 0)? else {
+        let Some((genv, LazyFn::Cons(cons), _)) = self.lazy_fn(cx, xenv, g, 0)? else {
             unreachable!("lazy_fn takes an EXCEPT of a constructor alone")
         };
+        let Cons { bounds, body, .. } = cons;
         let mut sets = Vec::with_capacity(bounds.len());
         for b in bounds {
             sets.push(self.ev(cx, &genv, &b.set)?);
@@ -14867,8 +14880,8 @@ impl<'a> Gen<'a> {
             } else {
                 let with_at = match &old {
                     ExceptVal::Val(v) => bind(xenv, "@", Bind::Val(v.clone())),
-                    ExceptVal::LazyCons { env: le, ast, .. } => {
-                        bind(xenv, "@", Bind::Lazy(ast, le.clone()))
+                    ExceptVal::LazyCons { env: le, cons, .. } => {
+                        bind(xenv, "@", Bind::Lazy(cons.node, le.clone()))
                     }
                     ExceptVal::Branches(_) => {
                         let Some(v) = self.reached_with(cx, &kept, true, |cx| {
@@ -14899,7 +14912,7 @@ impl<'a> Gen<'a> {
         let (matched, picked) = self.except_hits(cx, &excepts, &key)?;
         let rest = self.not(cx, matched)?;
         let applied = self.reached_with(cx, &rest, true, |cx| {
-            self.apply_cons_at(cx, &genv, g, bounds, body, sets, ks, then)
+            self.apply_cons_at(cx, &genv, cons, sets, ks, then)
         })?;
         let mut applied_picked = Vec::with_capacity(picked.len());
         for (hit, ev_val) in picked {
@@ -14926,11 +14939,9 @@ impl<'a> Gen<'a> {
         if matches!(reached, V::C(CV::Bool(false))) {
             return Ok(None);
         }
-        if allow_lazy
-            && let Some((lenv, LazyFn::Cons(bounds, body), _)) = self.lazy_fn(cx, env, ast, 0)?
-        {
+        if allow_lazy && let Some((lenv, LazyFn::Cons(cons), _)) = self.lazy_fn(cx, env, ast, 0)? {
             let eval_sets = |cx: &mut Cx| {
-                bounds
+                cons.bounds
                     .iter()
                     .map(|b| self.ev(cx, &lenv, &b.set))
                     .collect::<R<Vec<_>>>()
@@ -14951,9 +14962,7 @@ impl<'a> Gen<'a> {
             };
             return Ok(Some(ExceptVal::LazyCons {
                 env: lenv,
-                ast,
-                bounds,
-                body,
+                cons,
                 sets,
             }));
         }
@@ -15004,20 +15013,14 @@ impl<'a> Gen<'a> {
     fn apply_except_val(&self, cx: &mut Cx, val: ExceptVal<'a>, then: Then<'_, 'a>) -> R<V> {
         match val {
             ExceptVal::Val(v) => self.apply_rest(cx, v, then),
-            ExceptVal::LazyCons {
-                env,
-                ast,
-                bounds,
-                body,
-                sets,
-            } => match then.split_first() {
-                None => self.ev(cx, &env, ast),
+            ExceptVal::LazyCons { env, cons, sets } => match then.split_first() {
+                None => self.ev(cx, &env, cons.node),
                 Some(((aenv, aargs), rest)) => {
                     let mut ks = Vec::with_capacity(aargs.len());
                     for a in *aargs {
                         ks.push(self.ev(cx, aenv, a)?);
                     }
-                    self.apply_cons_at(cx, &env, ast, bounds, body, sets, ks, rest)
+                    self.apply_cons_at(cx, &env, cons, sets, ks, rest)
                 }
             },
             ExceptVal::Branches(bs) => {
@@ -15165,7 +15168,11 @@ impl<'a> Gen<'a> {
         }
         let found = |l| Ok(Some((env.clone(), l, hops)));
         match f {
-            Ast::FuncCons(bounds, body) => found(LazyFn::Cons(bounds, body)),
+            Ast::FuncCons(bounds, body) => found(LazyFn::Cons(Cons {
+                node: f,
+                bounds,
+                body,
+            })),
             Ast::If(c, a, b) => found(LazyFn::If(c, a, b)),
             Ast::Case(arms, other) => found(LazyFn::Case(arms, other.as_deref())),
             Ast::App(g, args) if self.lazy_fn(cx, env, g, hops)?.is_some() => {
@@ -15579,6 +15586,31 @@ impl<'a> Gen<'a> {
     /// or `s` itself; None where a name is no such definition or the chain is too long
     fn set_form(&self, env: &Env<'a>, s: &'a Ast) -> Option<&'a Ast> {
         self.set_form_env(env, s).map(|(a, _)| a)
+    }
+
+    /// How TLC searches the set `s` evaluates to, `y`, testing a value against it in place:
+    /// as built where `s` is a literal or TLC's own `Permutations` of a nonempty set, the
+    /// sets TLC leaves unnormalized, and either way for any other, a definition's included,
+    /// which TLC may have evaluated once and normalized
+    fn search_of(&self, env: &Env<'a>, s: &'a Ast, y: &V) -> Search {
+        let as_built = match s {
+            Ast::SetEnum(_) => true,
+            // TLC builds `Permutations({})` as `{<<>>}` already normalized
+            Ast::Apply(n, args) if n.strip_prefix(STANDARD).unwrap_or(n) == "Permutations" => {
+                // `apply_op`'s own route to the evaluator's operator
+                let standard =
+                    n.starts_with(STANDARD) || matches!(self.user_call(env, n, args), Ok(None));
+                standard
+                    && crate::const_eval::permutations(&CV::Set(Vec::new()))
+                        .is_ok_and(|none| !matches!(y, V::C(c) if *c == none))
+            }
+            _ => false,
+        };
+        if as_built {
+            Search::AsBuilt
+        } else {
+            Search::Either
+        }
     }
 
     /// `set_form` with the environment the resolved expression is evaluated in
@@ -16478,9 +16510,13 @@ impl<'a> Gen<'a> {
                 self.not(cx, e)
             }
             "<=>" | "\\equiv" => self.eq(cx, &x, &y),
-            "\\in" => self.mem(cx, &x, &y),
+            "\\in" => {
+                let search = self.search_of(env, b, &y);
+                self.mem_by(cx, &x, &y, search)
+            }
             "\\notin" => {
-                let m = self.mem(cx, &x, &y)?;
+                let search = self.search_of(env, b, &y);
+                let m = self.mem_by(cx, &x, &y, search)?;
                 self.not(cx, m)
             }
             "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | "<=" | "=<" | ">" | ">=" | "\\leq"

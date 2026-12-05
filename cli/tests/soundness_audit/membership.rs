@@ -1265,3 +1265,35 @@ Inv == msgs \subseteq Msg";
         },
     );
 }
+
+/// TLC searches a set it has just built, a literal or `Permutations` of a nonempty set,
+/// member by member, asking each member whether it equals `x`, and a normalized one, such
+/// as a constant definition's or a state's, by asking `x`. A function on `1..2` finds itself
+/// unequal to a record, while the record stops TLC comparing it with the function, so TLC
+/// passes the first (exit 0) and stops on the second (exit 76). The generator once took
+/// every set as searched either way and stopped on all of them
+#[test]
+fn a_set_as_built_is_searched_member_by_member() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let holds = Tlc::Holds((2, 3, 2));
+    let mut stored_rec = Step::new("PermStoredRec", r"f \notin Permutations(1..2)", holds);
+    stored_rec.f = Some(("[a |-> 1]", "[a |-> 1]"));
+    let mut def = Step::new("PermDefRec", r"[a |-> 1] \notin P", Tlc::StopsUnsure);
+    def.defs = "P == Permutations(1..2)";
+    let mut stored_set = Step::new("PermStoredSet", r"[a |-> 1] \notin f", Tlc::StopsUnsure);
+    stored_set.f = Some(("Permutations(1..2)", "Permutations(1..2)"));
+    steps_follow_tlc(
+        dir.path(),
+        &[
+            Step::new("PermRec", r"[a |-> 1] \notin Permutations(1..2)", holds),
+            stored_rec,
+            Step::new("LitTupRec", r"[a |-> 1] \notin {<<1, 2>>, <<2, 1>>}", holds),
+            // the record asked stops TLC whichever way it searches
+            Step::new("LitRecTup", r"<<1, 2>> \in {[a |-> 1]}", Tlc::Errs),
+            // TLC builds `Permutations({})` normalized
+            Step::new("PermEmptyRec", r"[a |-> 1] \notin Permutations({})", holds),
+            def,
+            stored_set,
+        ],
+    );
+}

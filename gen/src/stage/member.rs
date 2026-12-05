@@ -8,7 +8,9 @@
 //! TLC searches a listed set's members in an order the generator does not always know: the
 //! order a literal lists them in, or the order it sorts them in. Where every member TLC may
 //! compare `x` with stops it, TLC stops whatever the order; where none does, it never stops.
-//! Anything between depends on that order, and the run stops as one it cannot reproduce
+//! Anything between depends on that order, and the run stops as one it cannot reproduce.
+//! A set TLC tests as it was just built, by a literal or `Permutations`, it searches member
+//! by member, asking each member (see [`Search`])
 
 use super::{
     Clash, Cx, Gen, IntDomain, Kind, TlcOrder, Top, V, Why, bv, clash, clash_error, cv_tlc_eq,
@@ -241,18 +243,39 @@ impl Shape {
     }
 }
 
+/// How TLC searches a listed set for `x` (`SetEnumValue.member`): one it has not normalized
+/// member by member, asking each member (`e.equals(x)`), and a normalized one by binary
+/// search, asking `x` (`x.compareTo(e)`). The two can differ, as a function on `1..2` is
+/// unequal to a record while the record stops TLC comparing itself with the function
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Search {
+    /// The set as an expression TLC evaluates in place just built it: a literal or
+    /// `Permutations` of a nonempty set, which TLC leaves unnormalized
+    AsBuilt,
+    /// A set TLC may have normalized first, such as a constant definition's, which TLC
+    /// normalizes when it evaluates it once, or a state's, normalized for its fingerprint
+    Either,
+}
+
 /// A set prepared for testing many values against it, as `\subseteq` and SUBSET do: the
 /// shape a listed set's members share, found once, so a value of that shape is searched
 /// for in the sorted members, as no comparison with any of them stops TLC
 pub(crate) struct Members<'c> {
     s: &'c CV,
+    search: Search,
     shape: std::cell::OnceCell<Option<Option<Shape>>>,
 }
 
 impl<'c> Members<'c> {
     pub(crate) fn new(s: &'c CV) -> Self {
+        Self::searched(s, Search::Either)
+    }
+
+    /// `s`, which TLC searches as `search` says
+    pub(crate) fn searched(s: &'c CV, search: Search) -> Self {
         Members {
             s,
+            search,
             shape: std::cell::OnceCell::new(),
         }
     }
@@ -267,7 +290,7 @@ impl<'c> Members<'c> {
                         .as_ref()
                         .map(|s| s.as_ref())
                 };
-                listed_mem(x, xs, shape, ord)
+                listed_mem(x, xs, shape, self.search, ord)
             }
             s => cv_tlc_mem(x, s, ord),
         }
@@ -279,7 +302,7 @@ impl<'c> Members<'c> {
 /// stops whatever the order
 pub(crate) fn cv_tlc_mem(x: &CV, s: &CV, ord: &TlcOrder) -> R<Option<bool>> {
     match s {
-        CV::Set(xs) => listed_mem(x, xs, || None, ord),
+        CV::Set(xs) => listed_mem(x, xs, || None, Search::Either, ord),
         CV::Sym(sym) => sym_mem(x, s, sym, ord),
         _ => x.member(s).map(Some),
     }
@@ -390,11 +413,13 @@ pub(crate) fn cv_subset_in(x: &CV, b: &CV, ord: &TlcOrder) -> R<Option<bool>> {
     Ok(Some(!out))
 }
 
-/// `x` against a listed set's members `xs`, which TLC compares with `x` until one equals it
+/// `x` against a listed set's members `xs`, which TLC compares with `x` until one equals it,
+/// searching the set as `search` says
 fn listed_mem<'s>(
     x: &CV,
     xs: &[CV],
     shape: impl FnOnce() -> Option<Option<&'s Shape>>,
+    search: Search,
     ord: &TlcOrder,
 ) -> R<Option<bool>> {
     let (Some(lo), Some(hi)) = (xs.first(), xs.last()) else {
@@ -425,7 +450,11 @@ fn listed_mem<'s>(
     for e in xs {
         // TLC asks the member (`e.equals(x)`) searching a literal, and x (`x.compareTo(e)`)
         // searching a sorted set
-        let (lin, bin) = (cv_tlc_eq(e, x, ord), cv_tlc_eq(x, e, ord));
+        let lin = cv_tlc_eq(e, x, ord);
+        let bin = match search {
+            Search::AsBuilt => lin.clone(),
+            Search::Either => cv_tlc_eq(x, e, ord),
+        };
         for r in [&lin, &bin] {
             if let Err(m) = r
                 && !m.starts_with(EVAL_ERROR)
@@ -594,13 +623,9 @@ impl<'a> Gen<'a> {
         !self.quiet_mem.get()
     }
 
-    /// TLC's `x \in s` of two constants, its errors raised: an evaluation error where TLC
-    /// stops, and a check that stops the run where its stopping depends on its order
-    pub(crate) fn cv_mem(&self, cx: &mut Cx, x: &CV, s: &CV) -> R<bool> {
-        self.cv_mem_in(cx, x, &Members::new(s))
-    }
-
-    /// `cv_mem` against a set prepared for many tests
+    /// TLC's `x \in s` of two constants, `s` prepared for many tests, its errors raised: an
+    /// evaluation error where TLC stops, and a check that stops the run where its stopping
+    /// depends on its order
     pub(crate) fn cv_mem_in(&self, cx: &mut Cx, x: &CV, m: &Members) -> R<bool> {
         if !self.raising() {
             return x.member(m.s);
@@ -620,8 +645,8 @@ impl<'a> Gen<'a> {
 
     /// Whether TLC stops comparing `x` with member `e`: in both directions and in either,
     /// as TLC compares the two one way searching a literal and the other searching a sorted
-    /// set
-    fn pair_stops(&self, cx: &mut Cx, x: &V, tx: Option<Top>, e: &V) -> R<(V, V)> {
+    /// set, and only the first way searching a set as `Search::AsBuilt`
+    fn pair_stops(&self, cx: &mut Cx, x: &V, tx: Option<Top>, e: &V, search: Search) -> R<(V, V)> {
         let no = || V::C(CV::Bool(false));
         let yes = || V::C(CV::Bool(true));
         let scalar = |t: Top| matches!(t, Top::Int | Top::Bool | Top::Str | Top::Model(_));
@@ -629,7 +654,10 @@ impl<'a> Gen<'a> {
             V::C(c) if surely_comparable(x, tx, c, &self.order) => return Ok((no(), no())),
             V::C(c) if let V::C(xc) = x => {
                 let lin = cv_tlc_eq(c, xc, &self.order);
-                let bin = cv_tlc_eq(xc, c, &self.order);
+                let bin = match search {
+                    Search::AsBuilt => lin.clone(),
+                    Search::Either => cv_tlc_eq(xc, c, &self.order),
+                };
                 for r in [&lin, &bin] {
                     if let Err(m) = r
                         && !m.starts_with(EVAL_ERROR)
@@ -651,17 +679,26 @@ impl<'a> Gen<'a> {
             }
         }
         let lin = self.tri(cx, e, x)?.err;
-        let bin = self.tri(cx, x, e)?.err;
+        let bin = match search {
+            Search::AsBuilt => lin.clone(),
+            Search::Either => self.tri(cx, x, e)?.err,
+        };
         let both = self.and(cx, lin.clone(), bin.clone())?;
         let either = self.or(cx, lin, bin)?;
         Ok((both, either))
     }
 
-    /// TLC's errors testing runtime `x` against a listed set: `items` pairs each member
-    /// with whether the set holds it. An evaluation error where TLC stops however it
-    /// searches the set, checks where that holds at run time, and a check that stops the
-    /// run where whether TLC stops depends on its order
-    pub(crate) fn listed_stops(&self, cx: &mut Cx, x: &V, items: &[(V, V)]) -> R<()> {
+    /// TLC's errors testing runtime `x` against a listed set TLC searches as `search` says:
+    /// `items` pairs each member with whether the set holds it. An evaluation error where
+    /// TLC stops however it searches the set, checks where that holds at run time, and a
+    /// check that stops the run where whether TLC stops depends on its order
+    pub(crate) fn listed_stops(
+        &self,
+        cx: &mut Cx,
+        x: &V,
+        items: &[(V, V)],
+        search: Search,
+    ) -> R<()> {
         use V::C;
         if !self.raising() {
             return Ok(());
@@ -674,7 +711,7 @@ impl<'a> Gen<'a> {
             if matches!(held, C(CV::Bool(false))) {
                 continue;
             }
-            let (both, either) = self.pair_stops(cx, x, tx, e)?;
+            let (both, either) = self.pair_stops(cx, x, tx, e, search)?;
             if first.is_none() && matches!(both, C(CV::Bool(true))) {
                 first = Some(clash_error(e, x));
             }
@@ -687,6 +724,11 @@ impl<'a> Gen<'a> {
             if matches!(all, C(CV::Bool(false))) && matches!(any, C(CV::Bool(true))) {
                 break;
             }
+        }
+        // a pair stopping TLC in both orders stops it in either, so TLC stops nowhere where
+        // no held member can stop it at all; the guards below would only restate that
+        if matches!(any, C(CV::Bool(false))) {
+            return Ok(());
         }
         let all = self.and(cx, all, some)?;
         match &all {
@@ -712,14 +754,15 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
-    /// TLC's errors testing runtime `x` against the members `list` of a listed set, where
-    /// `held(i)` holds when the set holds `list[i]`
+    /// TLC's errors testing runtime `x` against the members `list` of a listed set TLC
+    /// searches as `search` says, where `held(i)` holds when the set holds `list[i]`
     pub(crate) fn listed_set_stops(
         &self,
         cx: &mut Cx,
         x: &V,
         list: &[CV],
         held: impl Fn(&Self, &mut Cx, usize) -> V,
+        search: Search,
     ) -> R<()> {
         use V::C;
         let (Some(lo), Some(hi)) = (list.first(), list.last()) else {
@@ -760,7 +803,7 @@ impl<'a> Gen<'a> {
         for (i, e) in list.iter().enumerate() {
             items.push((held(self, cx, i), C(e.clone())));
         }
-        self.listed_stops(cx, x, &items)
+        self.listed_stops(cx, x, &items, search)
     }
 
     /// Whether testing `x \subseteq y` member by member may stop TLC, which the generator
