@@ -575,3 +575,177 @@ fn an_initial_tableau_atom_error_stops_where_tlcs_replay_of_init_does() {
         }
     }
 }
+
+/// `<>P \/ <>Q` negates to `[]~P /\ []~Q`: TLC's tableau node checks `~P` before `~Q`, so on
+/// `x = 0` where `P` holds, `~P` makes the node inconsistent without evaluating `Q`
+const TABLEAU_MASKED: &str = r#"---- MODULE TableauMasked ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+P == x = 0
+Q == IF x = 0 THEN Assert(FALSE, "skipped atom") ELSE FALSE
+R == IF x = 1 THEN Assert(FALSE, "R evaluated in tableau") ELSE FALSE
+Inv == x # 0
+Short1 == <>P \/ <>Q
+Short2 == <>Q \/ <>P
+Short3 == <>P \/ <>R
+Short4 == []~P ~> <>Q
+Short5 == <>P \/ (P ~> Q)
+NonInit == (~P) ~> Q
+====
+"#;
+
+/// TLC (`LiveCheck.java:640`, `TBGraphNode.java:106`):
+/// - `Short1` with `Inv`: `~P` short-circuits on `x = 0`, so `Inv` fails (exit 12, trace `x = 0`)
+/// - `Short1` without `Inv`: passes (exit 0, 3 generated, 2 distinct)
+/// - `Short2` (`<>Q \/ <>P`): `~Q` runs first on `x = 0`, stopping on `Short2: state predicate 0`
+/// - `Short3` (`<>P \/ <>R`): `~P` skips `~R` on `x = 0`; on `x = 1` `~P` holds and `~R` fails
+///   (2 generated, 2 distinct, 1 queued)
+/// - `Short4` (`[]~P ~> <>Q`): `~P` skips `~Q` on `x = 0`; violated at `0 -> 1 -> 1...` (exit 13)
+/// - `Short5` (`<>P \/ (P ~> Q)`): `P` and `~P` clash, so `Q` is in no consistent node (exit 0)
+/// - `NonInit` (`~P ~> Q`) with `Inv`: `~P` is false on `x = 0` in the initial node, and the
+///   non-initial `[~Q]` node is only checked on expansion, so `Inv` still fails first (exit 12)
+#[test]
+fn a_skipped_tableau_predicate_does_not_mask_an_invariant_or_pass() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            // with Inv: Inv must win (exit 12, trace x = 0)
+            for prop in ["Short1", "NonInit"] {
+                let cfg = format!("INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY {prop}\n");
+                let (code, v) = check(dir.path(), "TableauMasked", TABLEAU_MASKED, &cfg, b, extra);
+                let at = format!("{prop}+Inv {b} {extra:?}: {v}");
+                assert_eq!(code, Some(12), "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(trace(&v), [json!({"x": 0})], "{at}");
+                assert!(v["error"].is_null(), "{at}");
+            }
+            // without Inv: Short1 and Short5 pass (exit 0, 3 generated, 2 distinct)
+            for prop in ["Short1", "Short5"] {
+                let cfg = format!("INIT Init\nNEXT Next\nPROPERTY {prop}\n");
+                let (code, v) = check(dir.path(), "TableauMasked", TABLEAU_MASKED, &cfg, b, extra);
+                let at = format!("{prop} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(0), "{at}");
+                assert_eq!(v["result"], "ok", "{at}");
+                assert_eq!(v["stats"]["generated"], 3, "{at}");
+                assert_eq!(v["stats"]["distinct"], 2, "{at}");
+            }
+            // Short2: Q comes before P, so Q errors on the initial state
+            let (code, v) = check(
+                dir.path(),
+                "TableauMasked",
+                TABLEAU_MASKED,
+                "INIT Init\nNEXT Next\nPROPERTY Short2\n",
+                b,
+                extra,
+            );
+            let at = format!("Short2 {b} {extra:?}: {v}");
+            assert_eq!(code, Some(76), "{at}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Short2: state predicate 0")),
+                "{at}"
+            );
+            // Short3: R is skipped on x = 0, reached on x = 1 (2 generated, 2 distinct, 1 queued)
+            let (code, v) = check(
+                dir.path(),
+                "TableauMasked",
+                TABLEAU_MASKED,
+                "INIT Init\nNEXT Next\nPROPERTY Short3\n",
+                b,
+                extra,
+            );
+            let at = format!("Short3 {b} {extra:?}: {v}");
+            assert_eq!(code, Some(76), "{at}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("Short3: state predicate 1")),
+                "{at}"
+            );
+            assert_eq!(v["runner"]["stopped_bfs"]["generated"], 2, "{at}");
+            assert_eq!(v["runner"]["stopped_bfs"]["distinct"], 2, "{at}");
+            assert_eq!(v["runner"]["stopped_bfs"]["queue"], 1, "{at}");
+            // Short4: violated (exit 13, 3 generated, 2 distinct)
+            let (code, v) = check(
+                dir.path(),
+                "TableauMasked",
+                TABLEAU_MASKED,
+                "INIT Init\nNEXT Next\nPROPERTY Short4\n",
+                b,
+                extra,
+            );
+            let at = format!("Short4 {b} {extra:?}: {v}");
+            assert_eq!(code, Some(13), "{at}");
+            assert_eq!(v["violation"]["property"], "Short4", "{at}");
+            assert_eq!(v["stats"]["generated"], 3, "{at}");
+            assert_eq!(v["stats"]["distinct"], 2, "{at}");
+        }
+    }
+}
+
+/// TLC's `LiveCheck.addNextState` finishes each solution's `checkAction`, `checkState`, and
+/// tableau checks before moving on to the next solution, and keeps `<>[]S` state predicates
+/// in `checkAction` in property order alongside `<>[]<<A>>_v` step predicates
+const ATOM_ORDER: &str = r#"---- MODULE AtomOrder ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+NextLevel == TLCGet("level") >= 1 /\ x' = 1
+StepTwo == x' = 1 \/ x' = 2
+StateAtom == IF x = 0 THEN Assert(FALSE, "state atom first") ELSE FALSE
+StepAtom == x' = 1 /\ Assert(FALSE, "step atom second")
+TargetAtom == IF x = 1 THEN Assert(FALSE, "target atom first") ELSE FALSE
+StateGoal == []<>StateAtom
+StepGoal == []<><<StepAtom>>_x
+TargetGoal == <>TargetAtom
+====
+"#;
+
+/// TLC selects `StateGoal` before `StepGoal` in `AtomOrder` (both in solution 0's
+/// `checkAction`, in property order), `TargetGoal` before `StepGoal` in `target-step`
+/// (solution 0's tableau finishes before solution 1's `checkAction`), and reverses the choice
+/// when the cfg lists `StepGoal` first; holds on exact, forced spill, and the ordered runtime
+/// search (`TLCGet("level")` in Next)
+#[test]
+fn liveness_atom_errors_keep_each_solutions_checks_together() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cases = [
+        ("Next", "StateGoal StepGoal", "StateGoal: ", 2, 2, 1),
+        ("NextLevel", "StateGoal StepGoal", "StateGoal: ", 2, 2, 1),
+        ("Next", "StepGoal StateGoal", "StepGoal: ", 2, 2, 1),
+        ("StepTwo", "TargetGoal StepGoal", "TargetGoal: ", 3, 3, 2),
+        ("StepTwo", "StepGoal TargetGoal", "StepGoal: ", 3, 3, 2),
+    ];
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            for (next, props, want, generated, dist, queue) in cases {
+                let cfg = format!("INIT Init\nNEXT {next}\nPROPERTIES {props}\n");
+                let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, &cfg, b, extra);
+                let at = format!("{next} [{props}] {b} {extra:?}: {v}");
+                assert_eq!(code, Some(76), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains(want)),
+                    "expected {want:?} in error message: {at}"
+                );
+                // unordered runs record exact stopped_bfs counts from replay_level
+                if next != "NextLevel" {
+                    assert_eq!(v["runner"]["stopped_bfs"]["generated"], generated, "{at}");
+                    assert_eq!(v["runner"]["stopped_bfs"]["distinct"], dist, "{at}");
+                    assert_eq!(v["runner"]["stopped_bfs"]["queue"], queue, "{at}");
+                }
+            }
+        }
+    }
+}

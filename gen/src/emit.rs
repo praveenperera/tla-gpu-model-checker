@@ -1403,76 +1403,250 @@ pub mod live {{
     writeln!(
         o,
         "    /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. The atoms in `TABLEAU` come first, as
-    /// TLC evaluates them as it finds a state; then, where `init` is set, the PROPERTIES'
-    /// initial predicates, in their order; then the atoms TLC evaluates as it expands a state.
-    /// Atoms only initial-state conjuncts read are evaluated where `init` is set
+    /// the first atom whose evaluation raised an error. Error-capable atoms are evaluated in
+    /// TLC's order: initial tableau nodes (or all tableau nodes when `!init`) short-circuiting
+    /// each node at its first false literal, then where `init` is set the PROPERTIES' initial
+    /// predicates, then each solution's expansion-time atoms in solution order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {{"
     )
     .unwrap();
+    let can_err = |k: usize| !l.state[k].1.is_empty();
+    let any_err = (0..l.state.len()).any(can_err);
+    // track which error-capable atoms are actually reached by any solution or initial predicate
+    let mut used_err = vec![false; l.state.len()];
+    if any_err {
+        for &(_, k) in &l.inits {
+            if can_err(k) {
+                used_err[k] = true;
+            }
+        }
+        for sol in &l.solutions {
+            for &a in &sol.action {
+                if a & 1 == 0 && can_err((a >> 1) as usize) {
+                    used_err[(a >> 1) as usize] = true;
+                }
+            }
+            for &a in &sol.state {
+                if can_err(a as usize) {
+                    used_err[a as usize] = true;
+                }
+            }
+            for node in &sol.nodes {
+                for &lit in node {
+                    if can_err((lit >> 1) as usize) {
+                        used_err[(lit >> 1) as usize] = true;
+                    }
+                }
+            }
+        }
+    }
     let mut roots: Vec<&str> = Vec::new();
-    for (h, oks) in &l.state {
-        roots.push(h);
-        roots.extend(oks.iter().map(|c| c.as_str()));
+    for (k, (h, oks)) in l.state.iter().enumerate() {
+        if oks.is_empty() || used_err[k] {
+            roots.push(h);
+            roots.extend(oks.iter().map(|c| c.as_str()));
+        }
     }
     for st in needed(&l.state_stmts, &roots) {
         writeln!(o, "        {st}").unwrap();
     }
-    let atom = |o: &mut String, k: usize, only: &str, pad: &str| {
-        let (h, oks) = &l.state[k];
-        if !oks.is_empty() {
+    if !any_err {
+        for k in 0..l.state.len() {
+            let (h, _) = &l.state[k];
+            let only = if l.init_only.get(k).copied().unwrap_or(false) {
+                "init && "
+            } else {
+                ""
+            };
             writeln!(
                 o,
-                "{pad}if {only}!({}) {{\n{pad}    return {};\n{pad}}}",
-                conj(oks),
-                k + 1
+                "        if {only}{h} {{\n            out[{}] |= 1 << {};\n        }}",
+                k / 64,
+                k % 64
             )
             .unwrap();
         }
-        writeln!(
-            o,
-            "{pad}if {only}{h} {{\n{pad}    out[{}] |= 1 << {};\n{pad}}}",
-            k / 64,
-            k % 64
-        )
-        .unwrap();
-    };
-    let tableau = |k: usize| l.tableau[k];
-    // TLC evaluates a tableau's atoms on a state as it finds it, an initial state before its
-    // invariants, so their errors come before any other atom's
-    for k in (0..l.state.len()).filter(|&k| tableau(k)) {
-        atom(o, k, "", "        ");
-    }
-    // TLC checks each PROPERTY's initial predicate on an initial state in turn, after its
-    // invariants, and stops at the first that raises, so on an initial state those atoms
-    // come next, in that order, and every predicate before one that raised has its bit
-    let mut first: Vec<usize> = Vec::new();
-    for &(_, k) in &l.inits {
-        if !first.contains(&k) && !tableau(k) {
-            first.push(k);
+    } else {
+        // atoms that cannot raise an error set their bits first so tableau short-circuiting
+        // reads them directly from `out`
+        for k in (0..l.state.len()).filter(|&k| !can_err(k)) {
+            let (h, _) = &l.state[k];
+            let only = if l.init_only.get(k).copied().unwrap_or(false) {
+                "init && "
+            } else {
+                ""
+            };
+            writeln!(
+                o,
+                "        if {only}{h} {{\n            out[{}] |= 1 << {};\n        }}",
+                k / 64,
+                k % 64
+            )
+            .unwrap();
         }
-    }
-    if !first.is_empty() {
-        writeln!(o, "        if init {{").unwrap();
-        for &k in &first {
-            atom(o, k, "", "            ");
+        let mut init_preds: Vec<usize> = Vec::new();
+        for &(_, k) in &l.inits {
+            if can_err(k) && !init_preds.contains(&k) {
+                init_preds.push(k);
+            }
         }
-        writeln!(o, "        }}").unwrap();
-    }
-    // the rest TLC evaluates on a state only as it expands it, after its successors
-    for k in (0..l.state.len()).filter(|&k| !tableau(k)) {
-        // TLC evaluates an initial-state conjunct on the initial states alone
-        let only = match (
-            first.contains(&k),
-            l.init_only.get(k).copied().unwrap_or(false),
+        // build the ordered schedule of steps for one branch (`init` or `!init`): either a
+        // single error-capable atom or a tableau node with at least one error-capable literal
+        enum Step<'a> {
+            Atom(usize),
+            Node(&'a [u32], usize),
+        }
+        fn push_node<'a>(
+            steps: &mut Vec<Step<'a>>,
+            node: &'a [u32],
+            can_err: &impl Fn(usize) -> bool,
         ) {
-            (true, true) => continue,
-            (true, false) => "!init && ",
-            (false, true) => "init && ",
-            (false, false) => "",
+            if let Some(last) = node.iter().rposition(|&lit| can_err((lit >> 1) as usize)) {
+                if last == 0 {
+                    steps.push(Step::Atom((node[0] >> 1) as usize));
+                } else {
+                    steps.push(Step::Node(node, last));
+                }
+            }
+        }
+        let push_expanded = |steps: &mut Vec<Step<'_>>, sol: &crate::liveness::Solution| {
+            for &a in &sol.action {
+                if a & 1 == 0 && can_err((a >> 1) as usize) {
+                    steps.push(Step::Atom((a >> 1) as usize));
+                }
+            }
+            for &a in &sol.state {
+                if can_err(a as usize) {
+                    steps.push(Step::Atom(a as usize));
+                }
+            }
         };
-        atom(o, k, only, "        ");
+        let emit_branch = |o: &mut String, steps: &[Step<'_>], pad: &str| {
+            let mut uses = vec![0usize; l.state.len()];
+            for st in steps {
+                match *st {
+                    Step::Atom(k) => uses[k] += 1,
+                    Step::Node(node, last) => {
+                        for &lit in &node[..=last] {
+                            let a = (lit >> 1) as usize;
+                            if can_err(a) {
+                                uses[a] += 1;
+                            }
+                        }
+                    }
+                }
+            }
+            for (k, &n) in uses.iter().enumerate() {
+                if n > 1 {
+                    writeln!(o, "{pad}let mut done_{k}: bool = false;").unwrap();
+                }
+            }
+            let mut seen = vec![0usize; l.state.len()];
+            let mut emit_atom = |o: &mut String, k: usize, apad: &str| {
+                let (h, oks) = &l.state[k];
+                let idx = seen[k];
+                seen[k] += 1;
+                let guarded = uses[k] > 1 && idx > 0;
+                let mark = uses[k] > 1 && idx + 1 < uses[k];
+                let body = if guarded {
+                    writeln!(o, "{apad}if !done_{k} {{").unwrap();
+                    format!("{apad}    ")
+                } else {
+                    apad.to_string()
+                };
+                writeln!(
+                    o,
+                    "{body}if !({}) {{\n{body}    return {};\n{body}}}",
+                    conj(oks),
+                    k + 1
+                )
+                .unwrap();
+                writeln!(
+                    o,
+                    "{body}if {h} {{\n{body}    out[{}] |= 1 << {};\n{body}}}",
+                    k / 64,
+                    k % 64
+                )
+                .unwrap();
+                if mark {
+                    writeln!(o, "{body}done_{k} = true;").unwrap();
+                }
+                if guarded {
+                    writeln!(o, "{apad}}}").unwrap();
+                }
+            };
+            for st in steps {
+                match *st {
+                    Step::Atom(k) => emit_atom(o, k, pad),
+                    Step::Node(node, last) => {
+                        writeln!(o, "{pad}{{\n{pad}    let mut ok: bool = true;").unwrap();
+                        let inner = format!("{pad}    ");
+                        let deeper = format!("{pad}        ");
+                        for (j, &lit) in node[..=last].iter().enumerate() {
+                            let a = (lit >> 1) as usize;
+                            let pos = lit & 1;
+                            if can_err(a) {
+                                if j == 0 {
+                                    emit_atom(o, a, &inner);
+                                } else {
+                                    writeln!(o, "{inner}if ok {{").unwrap();
+                                    emit_atom(o, a, &deeper);
+                                    writeln!(o, "{inner}}}").unwrap();
+                                }
+                            }
+                            if j < last {
+                                let test =
+                                    format!("((out[{}] >> {}) & 1) == {pos}", a / 64, a % 64);
+                                if j == 0 {
+                                    writeln!(o, "{inner}ok = {test};").unwrap();
+                                } else {
+                                    writeln!(o, "{inner}if ok {{\n{deeper}ok = {test};\n{inner}}}")
+                                        .unwrap();
+                                }
+                            }
+                        }
+                        writeln!(o, "{pad}}}").unwrap();
+                    }
+                }
+            }
+        };
+
+        let mut init_steps = Vec::new();
+        // 1. LiveCheck.addInitState: initial tableau nodes in solution order
+        for sol in &l.solutions {
+            for node in &sol.nodes[..sol.init_nodes] {
+                push_node(&mut init_steps, node, &can_err);
+            }
+        }
+        // 2. PROPERTIES' initial predicates in cfg order
+        for &k in &init_preds {
+            init_steps.push(Step::Atom(k));
+        }
+        // 3. expansion-time checks for each solution in order, including non-initial tableau
+        // nodes reached when this initial state is later expanded (stuttering or as successor)
+        for sol in &l.solutions {
+            push_expanded(&mut init_steps, sol);
+            for node in &sol.nodes[sol.init_nodes..] {
+                push_node(&mut init_steps, node, &can_err);
+            }
+        }
+        let mut other_steps = Vec::new();
+        // 1. LiveCheck.addNextState: all tableau nodes in solution order
+        for sol in &l.solutions {
+            for node in &sol.nodes {
+                push_node(&mut other_steps, node, &can_err);
+            }
+        }
+        // 2. expansion-time checks for each solution in order
+        for sol in &l.solutions {
+            push_expanded(&mut other_steps, sol);
+        }
+        writeln!(o, "        if init {{").unwrap();
+        emit_branch(o, &init_steps, "            ");
+        writeln!(o, "        }} else {{").unwrap();
+        emit_branch(o, &other_steps, "            ");
+        writeln!(o, "        }}").unwrap();
     }
     writeln!(o, "        0\n    }}\n").unwrap();
 
@@ -1482,7 +1656,7 @@ pub mod live {{
         "    /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
-    /// generated
+    /// generated; remaining step atoms follow TLC's solution order
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {{"
     )
@@ -1497,7 +1671,22 @@ pub mod live {{
     }
     // the [][A]_v conjuncts' atoms come first
     let actions = order.len();
-    order.extend((0..l.step.len()).filter(|k| !l.actions.iter().any(|&(_, a)| a == *k)));
+    // remaining step atoms follow TLC's solution order so each solution's first error wins
+    for sol in &l.solutions {
+        for &a in &sol.action {
+            if a & 1 != 0 {
+                let k = (a >> 1) as usize;
+                if !order.contains(&k) {
+                    order.push(k);
+                }
+            }
+        }
+    }
+    for k in 0..l.step.len() {
+        if !order.contains(&k) {
+            order.push(k);
+        }
+    }
     for &k in &order {
         let (stmts, h, oks) = &l.step[k];
         let oks: Vec<String> = oks.iter().map(|(c, _)| c.clone()).collect();
@@ -1582,17 +1771,30 @@ pub mod live {{
     .unwrap();
     writeln!(
         o,
-        "    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on a
-    /// state as it finds it, an initial state before its invariants; TLC evaluates any other
-    /// on a state as it expands it, or as a PROPERTY's initial predicate
-    pub const TABLEAU: &[bool] = &[{}];",
-        l.tableau
-            .iter()
-            .map(|b| b.to_string())
-            .collect::<Vec<_>>()
-            .join(", ")
+        "    /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,
+    /// tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each `check_state`
+    /// entry is a state atom, and the first `init_nodes` of `tableau_nodes` are initial, each
+    /// node an ordered slice of state literals `atom << 1 | positive`
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &["
     )
     .unwrap();
+    for sol in &l.solutions {
+        let nodes: Vec<String> = sol
+            .nodes
+            .iter()
+            .map(|n| format!("&[{}]", nums(n)))
+            .collect();
+        writeln!(
+            o,
+            "        (&[{}], &[{}], {}, &[{}]),",
+            nums(&sol.action),
+            nums(&sol.state),
+            sol.init_nodes,
+            nodes.join(", ")
+        )
+        .unwrap();
+    }
+    writeln!(o, "    ];").unwrap();
     // the kernels take no constant holding a string, so they read the atoms from here
     let atoms: Vec<u32> = l.actions.iter().map(|&(_, k)| k as u32).collect();
     writeln!(

@@ -34,19 +34,22 @@ pub enum Tf {
 }
 
 impl Tf {
-    /// The conjunction of `xs`, flattened and with constants folded
+    /// The conjunction of `xs`, flattened in operand order and with constants folded
     pub fn and(xs: Vec<Tf>) -> Tf {
         let mut out: Vec<Tf> = Vec::new();
+        let mut push = |x: Tf| {
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        };
         for x in xs {
             match x {
                 Tf::Bool(true) => {}
                 Tf::Bool(false) => return Tf::Bool(false),
-                Tf::And(ys) => out.extend(ys),
-                x => out.push(x),
+                Tf::And(ys) => ys.into_iter().for_each(&mut push),
+                x => push(x),
             }
         }
-        out.sort();
-        out.dedup();
         match out.len() {
             0 => Tf::Bool(true),
             1 => out.pop().unwrap(),
@@ -54,19 +57,22 @@ impl Tf {
         }
     }
 
-    /// The disjunction of `xs`, flattened and with constants folded
+    /// The disjunction of `xs`, flattened in operand order and with constants folded
     pub fn or(xs: Vec<Tf>) -> Tf {
         let mut out: Vec<Tf> = Vec::new();
+        let mut push = |x: Tf| {
+            if !out.contains(&x) {
+                out.push(x);
+            }
+        };
         for x in xs {
             match x {
                 Tf::Bool(false) => {}
                 Tf::Bool(true) => return Tf::Bool(true),
-                Tf::Or(ys) => out.extend(ys),
-                x => out.push(x),
+                Tf::Or(ys) => ys.into_iter().for_each(&mut push),
+                x => push(x),
             }
         }
-        out.sort();
-        out.dedup();
         match out.len() {
             0 => Tf::Bool(false),
             1 => out.pop().unwrap(),
@@ -152,26 +158,41 @@ impl Tf {
         }
     }
 
-    /// The state atoms a tableau of TLC's for this check reads: all but those of each conjunct
-    /// `[]<>A` or `<>[]A` with A non-temporal, which TLC checks on each state as it expands
-    /// it rather than in a tableau (Liveness.classifyExpr, LiveCheck.addNextState). TLC splits
-    /// a check into its disjunctive normal form first, which leaves each of those conjuncts as
-    /// it is, so the connectives above them are walked through
-    fn tableau_atoms(&self, out: &mut BTreeSet<usize>) {
-        let flat = |x: &Tf| !matches!(x, Tf::Always(_) | Tf::Eventually(_)) && x.non_temporal();
-        match self {
-            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.tableau_atoms(out)),
-            Tf::Always(x) if matches!(&**x, Tf::Eventually(y) if flat(y)) => {}
-            Tf::Eventually(x) if matches!(&**x, Tf::Always(y) if flat(y)) => {}
-            x => x.atoms(out, &mut BTreeSet::new()),
-        }
-    }
-
     fn non_temporal(&self) -> bool {
         match self {
             Tf::Bool(_) | Tf::State(..) | Tf::Step(..) => true,
             Tf::And(xs) | Tf::Or(xs) => xs.iter().all(Tf::non_temporal),
             Tf::Always(_) | Tf::Eventually(_) => false,
+        }
+    }
+
+    fn has_step(&self) -> bool {
+        match self {
+            Tf::Step(..) => true,
+            Tf::Bool(_) | Tf::State(..) => false,
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().any(Tf::has_step),
+            Tf::Always(x) | Tf::Eventually(x) => x.has_step(),
+        }
+    }
+
+    /// Atoms in `self` in left-to-right order, encoded as `atom << 1 | step`
+    fn ordered_atoms(&self, out: &mut Vec<u32>) {
+        match self {
+            Tf::Bool(_) => {}
+            Tf::State(a, _) => push_uniq(out, (*a as u32) << 1),
+            Tf::Step(a, _) => push_uniq(out, ((*a as u32) << 1) | 1),
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.ordered_atoms(out)),
+            Tf::Always(x) | Tf::Eventually(x) => x.ordered_atoms(out),
+        }
+    }
+
+    /// State atoms in `self` in left-to-right order
+    fn ordered_state_atoms(&self, out: &mut Vec<u32>) {
+        match self {
+            Tf::State(a, _) => push_uniq(out, *a as u32),
+            Tf::Bool(_) | Tf::Step(..) => {}
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.ordered_state_atoms(out)),
+            Tf::Always(x) | Tf::Eventually(x) => x.ordered_state_atoms(out),
         }
     }
 
@@ -429,6 +450,412 @@ pub struct Live<'a> {
 /// error its failure raises
 pub type StepAtom = (Vec<String>, String, Vec<(String, Kind)>);
 
+/// One TLC `OrderOfSolution`, matching `Liveness.processLiveness` and `LiveCheck`:
+/// its `checkAction` atoms (`atom << 1 | step`, 0 for a state atom and 1 for a step atom),
+/// its `checkState` state atoms, and its particle tableau nodes (the first `init_nodes`
+/// initial), each an ordered list of state literals `atom << 1 | positive`
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Solution {
+    pub action: Vec<u32>,
+    pub state: Vec<u32>,
+    pub init_nodes: usize,
+    pub nodes: Vec<Vec<u32>>,
+}
+
+fn push_uniq(out: &mut Vec<u32>, v: u32) {
+    if !out.contains(&v) {
+        out.push(v);
+    }
+}
+
+/// DNF expansion of `f` (matching TLC `LNConj.toDNF` / `LNDisj.toDNF`), preserving operand
+/// order, with a cap so pathological formulas fail cleanly instead of exhausting memory
+fn to_dnf(f: &Tf) -> R<Vec<Vec<Tf>>> {
+    match f {
+        Tf::Bool(false) => Ok(Vec::new()),
+        Tf::Bool(true) => Ok(vec![Vec::new()]),
+        Tf::Or(xs) => {
+            let mut out = Vec::new();
+            for x in xs {
+                out.extend(to_dnf(x)?);
+                if out.len() > MAX_NODES {
+                    return Err(format!("liveness DNF has more than {MAX_NODES} disjuncts"));
+                }
+            }
+            Ok(out)
+        }
+        Tf::And(xs) => {
+            let mut acc: Vec<Vec<Tf>> = vec![Vec::new()];
+            for x in xs {
+                let rhs = to_dnf(x)?;
+                if rhs.is_empty() {
+                    return Ok(Vec::new());
+                }
+                let mut next =
+                    Vec::with_capacity(acc.len().saturating_mul(rhs.len()).min(MAX_NODES + 1));
+                for a in &acc {
+                    for b in &rhs {
+                        let mut c = a.clone();
+                        for t in b {
+                            if !c.contains(t) {
+                                c.push(t.clone());
+                            }
+                        }
+                        next.push(c);
+                        if next.len() > MAX_NODES {
+                            return Err(format!(
+                                "liveness DNF has more than {MAX_NODES} disjuncts"
+                            ));
+                        }
+                    }
+                }
+                acc = next;
+            }
+            Ok(acc)
+        }
+        x => Ok(vec![vec![x.clone()]]),
+    }
+}
+
+/// A binary particle-tableau formula, matching TLC's `TBPar` / `TBGraph` (`LiveExprNode` in
+/// positive form with `LNNext`)
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum PForm {
+    Bool(bool),
+    State(usize, bool),
+    Step(usize, bool),
+    And(Box<PForm>, Box<PForm>),
+    Or(Box<PForm>, Box<PForm>),
+    Always(Box<PForm>),
+    Eventually(Box<PForm>),
+    Next(Box<PForm>),
+}
+
+impl PForm {
+    /// Converts `f` into TLC's binary form (`LNConj.makeBinary` / `LNDisj.makeBinary`),
+    /// splitting multi-way junctions at `len / 2` to match TLC's expansion order
+    fn make_binary(f: &Tf) -> Self {
+        fn split(xs: &[Tf], conj: bool) -> PForm {
+            debug_assert!(!xs.is_empty());
+            if xs.len() == 1 {
+                return PForm::make_binary(&xs[0]);
+            }
+            let mid = xs.len() / 2;
+            let l = Box::new(split(&xs[..mid], conj));
+            let r = Box::new(split(&xs[mid..], conj));
+            if conj {
+                PForm::And(l, r)
+            } else {
+                PForm::Or(l, r)
+            }
+        }
+        match f {
+            Tf::Bool(b) => PForm::Bool(*b),
+            Tf::State(a, p) => PForm::State(*a, *p),
+            Tf::Step(a, p) => PForm::Step(*a, *p),
+            Tf::And(xs) => split(xs, true),
+            Tf::Or(xs) => split(xs, false),
+            Tf::Always(x) => PForm::Always(Box::new(Self::make_binary(x))),
+            Tf::Eventually(x) => PForm::Eventually(Box::new(Self::make_binary(x))),
+        }
+    }
+}
+
+/// Builds TLC's particle tableau (`TBGraph.java`, `TBPar.java`, `TBGraphNode.java`) for `tf`,
+/// returning `(init_nodes, nodes)` where each node is its ordered `statePreds` as
+/// `(atom << 1) | positive`
+fn tb_graph(tf: &Tf) -> R<(usize, Vec<Vec<u32>>)> {
+    fn par_eq(a: &[PForm], b: &[PForm]) -> bool {
+        a.iter().all(|x| b.contains(x)) && b.iter().all(|x| a.contains(x))
+    }
+    fn locally_consistent(par: &[PForm]) -> bool {
+        for (i, x) in par.iter().enumerate() {
+            match x {
+                PForm::Bool(false) => return false,
+                PForm::State(a, p) if par[i + 1..].contains(&PForm::State(*a, !*p)) => {
+                    return false;
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+    fn positive_closure(init: &[PForm]) -> Vec<PForm> {
+        let mut stack: Vec<PForm> = init.to_vec();
+        let mut res: Vec<PForm> = Vec::new();
+        while let Some(ln) = stack.pop() {
+            match &ln {
+                PForm::State(a, false) => stack.push(PForm::State(*a, true)),
+                PForm::Step(a, false) => stack.push(PForm::Step(*a, true)),
+                PForm::Next(body) => {
+                    let b = (**body).clone();
+                    res.push(ln);
+                    stack.push(b);
+                }
+                PForm::Eventually(body) | PForm::Always(body) => {
+                    let b = (**body).clone();
+                    let nxt = PForm::Next(Box::new(ln.clone()));
+                    res.push(ln);
+                    res.push(nxt);
+                    stack.push(b);
+                }
+                PForm::And(l, r) | PForm::Or(l, r) => {
+                    let (l, r) = ((**l).clone(), (**r).clone());
+                    res.push(ln);
+                    stack.push(l);
+                    stack.push(r);
+                }
+                PForm::State(_, true) | PForm::Step(_, true) | PForm::Bool(_) => res.push(ln),
+            }
+        }
+        res
+    }
+    fn closure(
+        terms: Vec<PForm>,
+        alphas: &[(PForm, PForm, PForm)],
+        betas: &[(PForm, PForm, PForm)],
+        out: &mut Vec<Vec<PForm>>,
+    ) -> R<()> {
+        if !locally_consistent(&terms) {
+            return Ok(());
+        }
+        let mut t = terms;
+        let orig_len = t.len();
+        // alpha expansion (TBPar.java:134)
+        let mut i = 0;
+        while i < t.len() {
+            let pair = match &t[i] {
+                PForm::Always(body) => {
+                    Some(((**body).clone(), PForm::Next(Box::new(t[i].clone()))))
+                }
+                PForm::And(l, r) => Some(((**l).clone(), (**r).clone())),
+                _ => None,
+            };
+            if let Some((k1, k2)) = pair {
+                if !t.contains(&k1) {
+                    t.push(k1);
+                }
+                if !t.contains(&k2) {
+                    t.push(k2);
+                }
+            }
+            i += 1;
+        }
+        // alpha^-1 closure (TBPar.java:159)
+        loop {
+            let mut changed = false;
+            for (a, b, c) in alphas {
+                if t.contains(b) && t.contains(c) && !t.contains(a) {
+                    t.push(a.clone());
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        if t.len() > orig_len && !locally_consistent(&t) {
+            return Ok(());
+        }
+        // beta expansion (TBPar.java:180)
+        for i in 0..t.len() {
+            let pair = match &t[i] {
+                PForm::Eventually(body) => {
+                    Some(((**body).clone(), PForm::Next(Box::new(t[i].clone()))))
+                }
+                PForm::Or(l, r) => Some(((**l).clone(), (**r).clone())),
+                _ => None,
+            };
+            if let Some((k1, k2)) = pair
+                && !t.contains(&k1)
+                && !t.contains(&k2)
+            {
+                let mut t1 = t.clone();
+                t1.push(k1);
+                closure(t1, alphas, betas, out)?;
+                let mut t2 = t;
+                t2.push(k2);
+                closure(t2, alphas, betas, out)?;
+                return Ok(());
+            }
+        }
+        // beta^-1 closure (TBPar.java:199)
+        for (a, b, c) in betas {
+            if (t.contains(b) || t.contains(c)) && !t.contains(a) {
+                t.push(a.clone());
+                return closure(t, alphas, betas, out);
+            }
+        }
+        if !out.iter().any(|p| par_eq(p, &t)) {
+            if out.len() >= MAX_NODES {
+                return Err(format!(
+                    "the tableau of a liveness check has more than {MAX_NODES} nodes"
+                ));
+            }
+            out.push(t);
+        }
+        Ok(())
+    }
+    fn particle_closure(init: Vec<PForm>) -> R<Vec<Vec<PForm>>> {
+        let pos = positive_closure(&init);
+        let mut alphas = Vec::new();
+        let mut betas = Vec::new();
+        for ln in &pos {
+            match ln {
+                PForm::Always(body) => {
+                    alphas.push((
+                        ln.clone(),
+                        (**body).clone(),
+                        PForm::Next(Box::new(ln.clone())),
+                    ));
+                }
+                PForm::And(l, r) => alphas.push((ln.clone(), (**l).clone(), (**r).clone())),
+                PForm::Eventually(body) => {
+                    betas.push((
+                        ln.clone(),
+                        (**body).clone(),
+                        PForm::Next(Box::new(ln.clone())),
+                    ));
+                }
+                PForm::Or(l, r) => betas.push((ln.clone(), (**l).clone(), (**r).clone())),
+                _ => {}
+            }
+        }
+        let mut out = Vec::new();
+        closure(init, &alphas, &betas, &mut out)?;
+        Ok(out)
+    }
+
+    let root = PForm::make_binary(tf);
+    let mut pars = particle_closure(vec![root])?;
+    let init_cnt = pars.len();
+    let mut i = 0;
+    while i < pars.len() {
+        let imps: Vec<PForm> = pars[i]
+            .iter()
+            .filter_map(|ln| match ln {
+                PForm::Next(body) => Some((**body).clone()),
+                _ => None,
+            })
+            .collect();
+        let succs = particle_closure(imps)?;
+        for s in succs {
+            if !pars.iter().any(|p| par_eq(p, &s)) {
+                if pars.len() >= MAX_NODES {
+                    return Err(format!(
+                        "the tableau of a liveness check has more than {MAX_NODES} nodes"
+                    ));
+                }
+                pars.push(s);
+            }
+        }
+        i += 1;
+    }
+    let mut nodes: Vec<Vec<u32>> = Vec::new();
+    let mut init_nodes = 0usize;
+    for (idx, par) in pars.into_iter().enumerate() {
+        let preds: Vec<u32> = par
+            .into_iter()
+            .filter_map(|ln| match ln {
+                PForm::State(a, pos) => Some(((a as u32) << 1) | u32::from(pos)),
+                _ => None,
+            })
+            .collect();
+        if preds.is_empty() || nodes.contains(&preds) {
+            continue;
+        }
+        nodes.push(preds);
+        if idx < init_cnt {
+            init_nodes += 1;
+        }
+    }
+    Ok((init_nodes, nodes))
+}
+
+/// Builds TLC's `OrderOfSolution[]` schedule (`Liveness.processLiveness`) over the compacted
+/// atom indices, grouping DNF disjuncts by their tableau formula `tf`
+fn build_solutions(fair: &[Fair], checks_tf: &[Tf]) -> R<Vec<Solution>> {
+    #[derive(Default)]
+    struct Pem {
+        ae_action: Vec<u32>,
+        ae_state: Vec<u32>,
+        ea_action: Vec<u32>,
+        tfs: Vec<Tf>,
+    }
+    let mut tfbin: Vec<Option<Tf>> = Vec::new();
+    let mut pembin: Vec<Vec<Pem>> = Vec::new();
+    for f in checks_tf {
+        for conj in to_dnf(f)? {
+            let mut pem = Pem::default();
+            for c in conj {
+                if let Tf::Eventually(inner) = &c
+                    && let Tf::Always(body) = &**inner
+                    && body.non_temporal()
+                {
+                    body.ordered_atoms(&mut pem.ea_action);
+                } else if let Tf::Always(inner) = &c
+                    && let Tf::Eventually(body) = &**inner
+                    && body.non_temporal()
+                {
+                    if body.has_step() {
+                        body.ordered_atoms(&mut pem.ae_action);
+                    } else {
+                        body.ordered_state_atoms(&mut pem.ae_state);
+                    }
+                } else {
+                    pem.tfs.push(c);
+                }
+            }
+            let tf = match pem.tfs.len() {
+                0 => None,
+                1 => Some(pem.tfs.pop().unwrap()),
+                _ => Some(Tf::And(std::mem::take(&mut pem.tfs))),
+            };
+            let idx = match tfbin.iter().position(|t| *t == tf) {
+                Some(j) => j,
+                None => {
+                    tfbin.push(tf);
+                    pembin.push(Vec::new());
+                    tfbin.len() - 1
+                }
+            };
+            pembin[idx].push(pem);
+        }
+    }
+    let mut solutions = Vec::with_capacity(tfbin.len());
+    for (tf, pems) in tfbin.into_iter().zip(pembin) {
+        let mut action = Vec::new();
+        let mut state = Vec::new();
+        // SPECIFICATION's WF/SF fairness precedes the property conjuncts in TLC's livespec /\ ~prop
+        for f in fair {
+            push_uniq(&mut action, (f.enabled as u32) << 1);
+            push_uniq(&mut action, ((f.step as u32) << 1) | 1);
+        }
+        for pem in pems {
+            for a in pem.ae_action {
+                push_uniq(&mut action, a);
+            }
+            for s in pem.ae_state {
+                push_uniq(&mut state, s);
+            }
+            for a in pem.ea_action {
+                push_uniq(&mut action, a);
+            }
+        }
+        let (init_nodes, nodes) = match tf {
+            Some(tf) => tb_graph(&tf)?,
+            None => (0, Vec::new()),
+        };
+        solutions.push(Solution {
+            action,
+            state,
+            init_nodes,
+            nodes,
+        });
+    }
+    Ok(solutions)
+}
+
 /// The lowered liveness section of a model
 #[derive(Default)]
 pub struct LiveCode {
@@ -451,12 +878,10 @@ pub struct LiveCode {
     /// for each state atom, whether only initial-state conjuncts read it, so it is evaluated
     /// on the initial states alone, as TLC evaluates them
     pub init_only: Vec<bool>,
-    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on each
-    /// state as it finds it: on an initial state before its invariants, and on a successor
-    /// once its source state's successors are checked. TLC evaluates any other atom on a state
-    /// only as it expands the state, after its successors, or as a PROPERTY's initial
-    /// predicate on an initial state, after its invariants
-    pub tableau: Vec<bool>,
+    /// TLC's liveness solutions (`OrderOfSolution[]`), in evaluation order, giving each
+    /// solution's `checkAction` atoms, `checkState` atoms, and ordered particle-tableau
+    /// predicates so errors are raised only when TLC's walk reaches them and in TLC's order
+    pub solutions: Vec<Solution>,
     /// for each step atom, whether it is a PROPERTY's `[][A]_v` conjunct, which TLC evaluates
     /// on generated transitions only, never on the stuttering steps behaviors add
     pub real_only: Vec<bool>,
@@ -1251,10 +1676,6 @@ impl<'a> Live<'a> {
             }
         }
         let graph_st = used_st.clone();
-        let mut tableau_st = BTreeSet::new();
-        for (_, f) in &checks_tf {
-            f.tableau_atoms(&mut tableau_st);
-        }
         for (_, k) in &self.inits {
             used_st.insert(*k);
         }
@@ -1286,9 +1707,11 @@ impl<'a> Live<'a> {
             UnderSymmetry { tableau }
         });
         let mut checks = Vec::new();
+        let mut folded_tf = Vec::with_capacity(checks_tf.len());
         for (name, f) in &checks_tf {
             let f = f.fold(&st_re, &sp_re);
             checks.push((name.clone(), tableau(&f)?));
+            folded_tf.push(f);
         }
         let mut names: Vec<String> = used_st
             .iter()
@@ -1306,6 +1729,7 @@ impl<'a> Live<'a> {
                 })
                 .collect()
         };
+        let solutions = build_solutions(&fair, &folded_tf)?;
         let mut by_prop: HashMap<&str, usize> = HashMap::new();
         for (n, _) in &checks {
             *by_prop.entry(n.as_str()).or_default() += 1;
@@ -1357,7 +1781,7 @@ impl<'a> Live<'a> {
                 .collect(),
             checks,
             init_only: used_st.iter().map(|k| !graph_st.contains(k)).collect(),
-            tableau: used_st.iter().map(|k| tableau_st.contains(k)).collect(),
+            solutions,
             real_only: used_sp
                 .iter()
                 .map(|&k| matches!(self.step[k].kind, AtomKind::Implied(_)))
@@ -1544,5 +1968,102 @@ mod tests {
             ]))
         );
         assert_eq!(f.neg().neg(), f);
+    }
+
+    #[test]
+    fn solutions_preserve_tableau_predicate_order_and_solution_grouping() {
+        let p = Tf::State(0, true);
+        let q = Tf::State(1, true);
+        let a = Tf::Step(0, true);
+
+        // <>P \/ <>Q -> []~P /\ []~Q: single initial node [~P, ~Q]
+        let short1 = Tf::or(vec![Tf::eventually(p.clone()), Tf::eventually(q.clone())]).neg();
+        let sols1 = build_solutions(&[], &[short1]).unwrap();
+        assert_eq!(
+            sols1,
+            vec![Solution {
+                action: vec![],
+                state: vec![],
+                init_nodes: 1,
+                nodes: vec![vec![0, 2]],
+            }]
+        );
+
+        // <>Q \/ <>P -> []~Q /\ []~P: keeps Q before P even though atom 0 < atom 1
+        let short2 = Tf::or(vec![Tf::eventually(q.clone()), Tf::eventually(p.clone())]).neg();
+        let sols2 = build_solutions(&[], &[short2]).unwrap();
+        assert_eq!(
+            sols2,
+            vec![Solution {
+                action: vec![],
+                state: vec![],
+                init_nodes: 1,
+                nodes: vec![vec![2, 0]],
+            }]
+        );
+
+        // P ~> Q -> <>(P /\ []~Q): initial node [P, ~Q], non-initial node [~Q]
+        let leads = Tf::eventually(Tf::and(vec![p.clone(), Tf::always(q.neg())]));
+        let sols_leads = build_solutions(&[], &[leads]).unwrap();
+        assert_eq!(
+            sols_leads,
+            vec![Solution {
+                action: vec![],
+                state: vec![],
+                init_nodes: 1,
+                nodes: vec![vec![1, 2], vec![2]],
+            }]
+        );
+
+        // <>P \/ (P ~> Q) -> []~P /\ <>(P /\ []~Q): P /\ ~P clashes, so Q appears in no node
+        let short5 = Tf::and(vec![
+            Tf::always(p.neg()),
+            Tf::eventually(Tf::and(vec![p.clone(), Tf::always(q.neg())])),
+        ]);
+        let sols5 = build_solutions(&[], &[short5]).unwrap();
+        assert_eq!(
+            sols5,
+            vec![Solution {
+                action: vec![],
+                state: vec![],
+                init_nodes: 1,
+                nodes: vec![vec![0]],
+            }]
+        );
+
+        // AtomOrder: []<>P and []<><<A>>_x -> both in solution 0 checkAction, P before A
+        let state_goal = Tf::always(Tf::eventually(p.clone())).neg();
+        let step_goal = Tf::always(Tf::eventually(a.clone())).neg();
+        let sols_atom = build_solutions(&[], &[state_goal, step_goal.clone()]).unwrap();
+        assert_eq!(
+            sols_atom,
+            vec![Solution {
+                action: vec![0, 1],
+                state: vec![],
+                init_nodes: 0,
+                nodes: vec![],
+            }]
+        );
+
+        // target-step: <>P (solution 0 tableau) before []<><<A>>_x (solution 1 checkAction)
+        let target_goal = Tf::eventually(p).neg();
+        let sols_ts = build_solutions(&[], &[target_goal, step_goal]).unwrap();
+        assert_eq!(
+            sols_ts,
+            vec![
+                Solution {
+                    action: vec![],
+                    state: vec![],
+                    init_nodes: 1,
+                    nodes: vec![vec![0]],
+                },
+                Solution {
+                    action: vec![1],
+                    state: vec![],
+                    init_nodes: 0,
+                    nodes: vec![],
+                },
+            ]
+        );
     }
 }

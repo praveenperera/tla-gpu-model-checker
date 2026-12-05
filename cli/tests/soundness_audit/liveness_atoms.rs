@@ -288,3 +288,80 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
         }
     }
 }
+
+/// `ENABLED [A]_v` searches `A` first and only evaluates `UNCHANGED v` if `A` has no witness
+/// (`Tool.java` `enabled` `OPCODE_sa`), so a witness `x' = 1` masks the failing subscript
+/// `1 \div x`, while a failing `A` reaches the subscript and stops the run
+const SQUARE_WITNESS: &str = r"---- MODULE SquareWitness ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+NextWitness == (ENABLED [x' = 1]_(1 \div x)) /\ x' = 1
+NextNoWitness == (ENABLED [x = 1 /\ x' = 1]_(1 \div x)) /\ x' = 1
+====
+";
+
+/// TLC passes `NextWitness` (exit 0, 3 generated, 2 distinct) and stops with an evaluation
+/// error on `NextNoWitness` (warpspec exit 75, `next_evaluation`) where `A` has no witness at
+/// `x = 0`
+#[test]
+fn enabled_square_action_masks_failing_subscript_when_action_has_witness() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--compact", "128"],
+        &["--compact", "128", "--spill", spill, "--spill-ram", "0"],
+    ];
+    for b in BACKENDS {
+        for extra in modes {
+            let (spec, conf) = write_spec(
+                dir.path(),
+                "SquareWitness",
+                SQUARE_WITNESS,
+                "INIT Init\nNEXT NextWitness\n",
+            );
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(*extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("NextWitness {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(0), "{at}");
+            assert_eq!(v["result"], "ok", "{at}");
+            assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
+
+            let (spec, conf) = write_spec(
+                dir.path(),
+                "SquareWitness",
+                SQUARE_WITNESS,
+                "INIT Init\nNEXT NextNoWitness\n",
+            );
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(*extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("NextNoWitness {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(75), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "next_evaluation", "{at}");
+            assert_eq!(v["runner"]["violation"]["kind"], "evaluation error", "{at}");
+        }
+    }
+}

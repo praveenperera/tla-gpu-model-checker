@@ -371,8 +371,9 @@ struct FirstSink<'a, P: Spec> {
     seen: &'a mut HashSet<u64>,
     next: &'a mut Vec<P::St>,
     bits: Vec<u64>,
-    /// First non-action step atom error met on a real step from `cur`
-    step_atom_err: u64,
+    /// Distinct kept successors of `cur` in generation order (TLC's `liveNextStates`)
+    cur_next: Vec<P::St>,
+    cur_fps: HashSet<u64>,
     f: Firsts,
     checks: PrunedChecks,
 }
@@ -406,8 +407,6 @@ impl<P: Spec> FirstSink<'_, P> {
             });
             if matches!(self.f.action, Some((_, false))) {
                 self.f.action_fault = Fault::from_code(P::step_fault(&self.cur, t));
-            } else if e != 0 && self.step_atom_err == 0 {
-                self.step_atom_err = u64::from(e);
             }
         }
     }
@@ -427,7 +426,8 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
         }
         // TLC checks a new successor's invariants as it adds it, before the `[][A]_v`
         // conjuncts on the step to it (Worker.addElement)
-        if self.seen.insert(P::fingerprint(t)) {
+        let fp = P::fingerprint(t);
+        if self.seen.insert(fp) {
             self.next.push(*t);
             if counted {
                 self.f.distinct += 1;
@@ -438,6 +438,9 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
             }
         }
         self.step(t, true);
+        if !self.failed() && self.cur_fps.insert(fp) {
+            self.cur_next.push(*t);
+        }
     }
 
     fn overflow(&mut self) {
@@ -473,17 +476,6 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
         .filter(|s| seen.insert(P::fingerprint(s)))
         .copied()
         .collect();
-    let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
-    // the first error among `states`' atoms TLC evaluates `at` the time it reaches them, an
-    // initial state's where `init` is set
-    let first_state = |states: &[P::St], init: bool, at: AtomAt, bits: &mut Vec<u64>| {
-        states.iter().find_map(|s| {
-            bits.fill(0);
-            let e = P::live_state(s, init, bits);
-            (P::meta().live.atom_at(e, init) == Some(at)).then_some(u64::from(e))
-        })
-    };
-
     let mut f = Firsts::default();
     for d in 0..depth {
         let mut next = Vec::new();
@@ -492,31 +484,31 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             seen: &mut seen,
             next: &mut next,
             bits: vec![0u64; words(P::meta().live.step_atoms)],
-            step_atom_err: 0,
+            cur_next: Vec::new(),
+            cur_fps: HashSet::new(),
             f: Firsts::default(),
             checks,
         };
         let target = d + 1 == depth;
         for s in &level {
             sink.cur = *s;
-            sink.step_atom_err = 0;
-            let start = sink.next.len();
+            sink.cur_next.clear();
+            sink.cur_fps.clear();
             if P::successors(s, false, &mut sink) == 0 && deadlock {
                 sink.stop(SafetyStop::Deadlock);
             }
-            // finish this source state's temporal graph checks before expanding the next: its
-            // steps' atoms, its own other atoms, then its new successors' tableau atoms
+            // finish this source state's temporal graph checks before expanding the next,
+            // keeping each solution's action, source-state and tableau checks together
             if !sink.failed() {
-                sink.bits.fill(0);
-                let e = P::live_step(s, s, false, &mut sink.bits);
-                if e != 0 {
-                    sink.f.step = u64::from(e);
-                } else if sink.step_atom_err != 0 {
-                    sink.f.step = sink.step_atom_err;
-                } else if let Some(e) = first_state(std::slice::from_ref(s), d == 0, AtomAt::Expanded, &mut bits) {
-                    sink.f.state = e;
-                } else if let Some(e) = first_state(&sink.next[start..], false, AtomAt::Found, &mut bits) {
-                    sink.f.state = e;
+                if sink.cur_fps.insert(P::fingerprint(s)) {
+                    sink.cur_next.push(*s);
+                }
+                if let Some((base, code)) = crate::liveness::first_next_state_atom_err::<P>(s, d == 0, &sink.cur_next) {
+                    if base == 0 {
+                        sink.f.state = u64::from(code);
+                    } else {
+                        sink.f.step = u64::from(code);
+                    }
                 }
             }
             if target && sink.failed() {
@@ -616,7 +608,7 @@ pub fn run<P: Spec, D: Dev>(
             found_at = Some(*s);
             break;
         }
-        pending |= P::meta().live.atom_at(e, true) == Some(AtomAt::Expanded);
+        pending |= P::meta().live.atom_at(e, true, bit) == Some(AtomAt::Expanded);
     }
     let err = mask_deadlock(c[ctl::ERR], deadlock);
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {

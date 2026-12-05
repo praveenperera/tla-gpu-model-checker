@@ -20,8 +20,9 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was. Version 11 appends live_tableau, which says which state atoms TLC evaluates as it
- * finds a state; a runner reads all eleven
+ * check was. Version 11 appends live_solutions, which gives TLC's liveness solutions in
+ * evaluation order (checkAction, checkState, and ordered tableau node predicates); a runner
+ * reads all eleven
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -201,6 +202,19 @@ typedef struct {
 } ws_successor_batch;
 
 typedef struct {
+    ws_u32_slice action;
+    ws_u32_slice state;
+    size_t init_nodes;
+    const ws_u32_slice *nodes;
+    size_t n_nodes;
+} ws_live_solution;
+
+typedef struct {
+    const ws_live_solution *solutions;
+    size_t n_solutions;
+} ws_live_solutions;
+
+typedef struct {
     uint32_t abi_version; /* first in every version, so a runner reads it before the rest */
     const ws_model_meta *meta;
     void *ctx;
@@ -245,12 +259,11 @@ typedef struct {
        short, UINT64_MAX - 2 for a branch count past MULT_MAX, else an entry of the
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
-    /* version 11, with liveness: n_state_atoms flags, nonzero where a tableau of TLC's reads the
-       state atom, so TLC evaluates it on a state as it finds it (an initial state before its
-       invariants) and live_state evaluates it before every other atom; TLC evaluates any
-       other only as it expands a state, or as a PROPERTY's initial predicate. NULL reads as
-       every atom found but the initial predicates */
-    const uint8_t *live_tableau;
+    /* version 11, with liveness: TLC's liveness solutions, in evaluation order, giving each
+       solution's checkAction (atom << 1 | step), checkState (state atoms), and ordered tableau
+       node predicates (first init_nodes initial, each literal atom << 1 | positive). NULL reads
+       as every non-initial state atom found on admission */
+    const ws_live_solutions *live_solutions;
 } ws_model_vtable;
 
 #endif

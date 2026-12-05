@@ -1306,12 +1306,18 @@ impl<'a> Gen<'a> {
                 None => {
                     b.assigns.insert(v, old);
                 }
-                Some(new) => guards.push(self.eq(&mut b, &new, &old)?),
+                Some(new) => {
+                    let mark = (b.checks.len(), b.err_at.len());
+                    match self.eq(&mut b, &new, &old) {
+                        Ok(g) => guards.push(g),
+                        Err(m) if b.witness => {
+                            self.fail_branch(&mut b, mark, m)?;
+                            return Ok(vec![b]);
+                        }
+                        Err(m) => return Err(m),
+                    }
+                }
             }
-        }
-        // a state function that is no variable is compared once the variables are set
-        for (e2, env2) in exprs {
-            guards.push(self.same_after(&mut b, &env2, e2)?);
         }
         let mut out = Some(b);
         for g in guards {
@@ -1319,7 +1325,29 @@ impl<'a> Gen<'a> {
             b.used_prime = true;
             out = self.guard(b, g)?;
         }
-        Ok(out.into_iter().collect())
+        let Some(mut b) = out else {
+            return Ok(Vec::new());
+        };
+        // a state function that is no variable is compared once the variables are set
+        for (e2, env2) in exprs {
+            let mark = (b.checks.len(), b.err_at.len());
+            let g = match self.same_after(&mut b, &env2, e2) {
+                Ok(g) => g,
+                // in ENABLED, keep a failing subscript on its branch so a witness in A masks it
+                // (Tool.java enabled, OPCODE_sa); Next's successor walk stays separate
+                Err(m) if b.witness => {
+                    self.fail_branch(&mut b, mark, m)?;
+                    return Ok(vec![b]);
+                }
+                Err(m) => return Err(m),
+            };
+            b.used_prime = true;
+            let Some(b1) = self.guard(b, g)? else {
+                return Ok(Vec::new());
+            };
+            b = b1;
+        }
+        Ok(vec![b])
     }
 
     /// IF `c` THEN `a` ELSE `b` as an action, where a missing `b` holds without assigning

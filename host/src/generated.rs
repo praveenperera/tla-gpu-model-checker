@@ -272,9 +272,16 @@ pub struct LiveMeta {
     pub action: &'static [(&'static str, u32)],
     /// One tableau per liveness check
     pub checks: &'static [LiveCheck],
-    /// For each state atom, whether a tableau of TLC's reads it ([`AtomAt::Found`])
-    pub tableau: &'static [bool],
+    /// TLC's liveness solutions, in evaluation order, giving each solution's `checkAction`,
+    /// `checkState`, and ordered particle-tableau predicates
+    pub solutions: &'static [LiveSolution],
 }
+
+/// One TLC liveness solution as a generated model lists it: `(check_action, check_state,
+/// init_nodes, tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each
+/// `check_state` entry is a state atom, and the first `init_nodes` of `tableau_nodes` are
+/// initial, each node an ordered slice of state literals `atom << 1 | positive`
+pub type LiveSolution = (&'static [u32], &'static [u32], usize, &'static [&'static [u32]]);
 
 /// When TLC first evaluates a state atom on a state, which places an error evaluating it among
 /// the search's other failures
@@ -291,12 +298,32 @@ pub enum AtomAt {
     Expanded,
 }
 
+/// Whether walking `node`'s ordered state literals `atom << 1 | positive` reaches `atom`
+/// before any earlier literal evaluates false according to `bit` (`TBGraphNode.isConsistent`)
+pub fn node_reaches(node: &[u32], atom: u32, bit: &impl Fn(u32) -> bool) -> bool {
+    for &lit in node {
+        let a = lit >> 1;
+        if a == atom {
+            return true;
+        }
+        if bit(a) != (lit & 1 != 0) {
+            return false;
+        }
+    }
+    false
+}
+
 impl LiveMeta {
     /// When TLC first evaluates the state atom of `code`, a live function's 1-based error
-    /// code, on an initial state (`initial`) or another; `None` for no error
-    pub fn atom_at(&self, code: u32, initial: bool) -> Option<AtomAt> {
+    /// code, on an initial state (`initial`) or another, given `bit` reading the atoms
+    /// evaluated before it; `None` for no error
+    pub fn atom_at(&self, code: u32, initial: bool, bit: impl Fn(u32) -> bool) -> Option<AtomAt> {
         let a = code.checked_sub(1)?;
-        Some(if self.tableau.get(a as usize).copied().unwrap_or(false) {
+        let in_tableau = self.solutions.iter().any(|&(_, _, init_nodes, nodes)| {
+            let slice = if initial { &nodes[..init_nodes.min(nodes.len())] } else { nodes };
+            slice.iter().any(|node| node_reaches(node, a, &bit))
+        });
+        Some(if in_tableau {
             AtomAt::Found
         } else if initial && self.init.iter().any(|&(_, k)| k == a) {
             AtomAt::Initial
@@ -920,7 +947,7 @@ macro_rules! models {
                             init: $name::live::INIT,
                             action: $name::live::ACTION,
                             checks: $name::live::CHECKS,
-                            tableau: $name::live::TABLEAU,
+                            solutions: $name::live::SOLUTIONS,
                         },
                         intern: $crate::intern_of!($name),
                         runtime: $crate::__runtime_meta!($name $($rt)?),

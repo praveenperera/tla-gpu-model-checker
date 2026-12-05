@@ -30,9 +30,10 @@
 //! `successors_batch`, which hands over a state's successors in one call, its kept states back
 //! to back, rather than an `emit` call per event. Version 10 appends `overflow_site`, which
 //! names what an overflowing action's failed check was; an older table loads with no site
-//! named. Version 11 appends `live_tableau`, which says which state atoms TLC evaluates as it
-//! finds a state and which only as it expands one, so an error evaluating one stops the run
-//! where TLC's does
+//! named. Version 11 appends `live_solutions`, which gives TLC's liveness solutions in
+//! evaluation order (each solution's `checkAction`, `checkState`, and ordered tableau node
+//! predicates), so an error evaluating an atom stops the run only where TLC's walk reaches it
+//! and in TLC's order
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -72,7 +73,7 @@ pub const ABI_VERSION: u32 = 11;
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
 /// 6 with `intern`, version 8 is version 7 with `overflow_fault`, `action_fault` and
 /// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9 with
-/// `overflow_site`, and version 11 is version 10 with `live_tableau`
+/// `overflow_site`, and version 11 is version 10 with `live_solutions`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -327,13 +328,31 @@ pub struct ModelVTable {
     /// `MULT_MAX`, and else an entry of the generator's `site:` table, from 1; or 0 when the
     /// model cannot name one
     pub overflow_site: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
-    /// Version 11, with `liveness`: `n_state_atoms` flags, nonzero where a tableau of TLC's
-    /// reads the state atom, so TLC evaluates it on a state as it finds it, an initial state
-    /// before its invariants, and `live_state` evaluates it before every other atom; TLC
-    /// evaluates any other on a state only as it expands it, or as a PROPERTY's initial
-    /// predicate. Null in an older table, whose atoms are taken as found, each PROPERTY's
-    /// initial predicate excepted
-    pub live_tableau: *const u8,
+    /// Version 11, with `liveness`: TLC's liveness solutions, in evaluation order, giving each
+    /// solution's `checkAction`, `checkState`, and ordered tableau node predicates. Null in an
+    /// older table, whose non-initial state atoms are taken as found on admission
+    pub live_solutions: *const LiveSolutions,
+}
+
+/// One TLC liveness solution in the ABI: its `checkAction` entries (`atom << 1 | step`), its
+/// `checkState` state atoms, and its particle-tableau nodes (the first `init_nodes` initial),
+/// each an ordered slice of state literals `atom << 1 | positive`
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LiveSolutionAbi {
+    pub action: U32Slice,
+    pub state: U32Slice,
+    pub init_nodes: usize,
+    pub nodes: *const U32Slice,
+    pub n_nodes: usize,
+}
+
+/// Version 11: TLC's liveness solutions, in evaluation order
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct LiveSolutions {
+    pub solutions: *const LiveSolutionAbi,
+    pub n_solutions: usize,
 }
 
 /// Where `ModelIntern::export` writes the arena's snapshot, in one or more pieces
@@ -673,7 +692,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         7 => std::mem::offset_of!(ModelVTable, overflow_fault),
         8 => std::mem::offset_of!(ModelVTable, successors_batch),
         9 => std::mem::offset_of!(ModelVTable, overflow_site),
-        10 => std::mem::offset_of!(ModelVTable, live_tableau),
+        10 => std::mem::offset_of!(ModelVTable, live_solutions),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -715,12 +734,12 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let invariant_names = unsafe { names(m.invariant_names, m.n_invariants, "invariant_names")? };
     ensure!(m.n_invariants < INV_OVERFLOW as usize, "{} invariants overlap the invariant code's flags", m.n_invariants);
     let (live, live_fns) = if m.liveness.is_null() {
-        (LiveMeta { on: false, state_atoms: 0, step_atoms: 0, atom_names: &[], fair: &[], init: &[], action: &[], checks: &[], tableau: &[] }, None)
+        (LiveMeta { on: false, state_atoms: 0, step_atoms: 0, atom_names: &[], fair: &[], init: &[], action: &[], checks: &[], solutions: &[] }, None)
     } else {
         ensure!(m.liveness.is_aligned(), "the liveness tables' pointer is misaligned");
         let fns = LiveFns { state: vt.live_state.ok_or_else(|| required("live_state"))?, step: vt.live_step.ok_or_else(|| required("live_step"))? };
         // SAFETY: the caller's contract
-        (unsafe { parse_live(&*m.liveness, vt.live_tableau)? }, Some(fns))
+        (unsafe { parse_live(&*m.liveness, vt.live_solutions)? }, Some(fns))
     };
 
     let runtime = if vt.runtime.is_null() {
@@ -818,8 +837,8 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
 }
 
 /// # Safety
-/// Every pointer in `t`, and `tableau` where it is not null, must follow the ABI
-unsafe fn parse_live(t: &LivenessTables, tableau: *const u8) -> Result<LiveMeta> {
+/// Every pointer in `t`, and `solutions` where it is not null, must follow the ABI
+unsafe fn parse_live(t: &LivenessTables, solutions_ptr: *const LiveSolutions) -> Result<LiveMeta> {
     let (sa, ea) = (t.n_state_atoms, t.n_step_atoms);
     ensure!(sa < 1 << 30 && ea < 1 << 30, "{sa} state atoms and {ea} step atoms are too many");
     let atom = |a: u32, step: bool, what: &str| -> Result<()> {
@@ -871,15 +890,49 @@ unsafe fn parse_live(t: &LivenessTables, tableau: *const u8) -> Result<LiveMeta>
         }
         checks.push((property, Vec::leak(nodes), Vec::leak(accepting)));
     }
-    let tableau: Vec<bool> = if tableau.is_null() {
-        // an older table's atoms, as its runner took them: each found as TLC finds a state,
-        // each PROPERTY's initial predicate checked after the invariants
-        (0..sa as u32).map(|a| !init.iter().any(|&(_, k)| k == a)).collect()
+    let solutions: Vec<crate::generated::LiveSolution> = if solutions_ptr.is_null() {
+        // an older table's atoms, as its runner took them: every step atom in action order,
+        // and every state atom but the initial predicates found as TLC finds a state
+        if checks.is_empty() {
+            Vec::new()
+        } else {
+            let act: Vec<u32> = (0..ea as u32).map(|a| (a << 1) | 1).collect();
+            let nodes: Vec<&'static [u32]> = (0..sa as u32)
+                .filter(|a| !init.iter().any(|&(_, k)| k == *a))
+                .map(|a| &*Vec::leak(vec![a << 1]))
+                .collect();
+            let n = nodes.len();
+            vec![(Vec::leak(act), &[], n, Vec::leak(nodes))]
+        }
     } else {
+        ensure!(solutions_ptr.is_aligned(), "the liveness solutions pointer is misaligned");
         // SAFETY: the caller's contract
-        unsafe { items(tableau, sa, "live_tableau")? }.iter().map(|&b| b != 0).collect()
+        let tbl = unsafe { &*solutions_ptr };
+        let mut out = Vec::with_capacity(tbl.n_solutions);
+        for (k, s) in unsafe { items(tbl.solutions, tbl.n_solutions, "live_solutions")? }.iter().enumerate() {
+            let what = format!("live_solutions[{k}]");
+            let act = unsafe { items(s.action.ptr, s.action.len, &what)? };
+            for &entry in act {
+                atom(entry >> 1, entry & 1 != 0, &what)?;
+            }
+            let st = unsafe { items(s.state.ptr, s.state.len, &what)? };
+            for &a in st {
+                atom(a, false, &what)?;
+            }
+            ensure!(s.init_nodes <= s.n_nodes, "{what}: {} initial nodes past {} total nodes", s.init_nodes, s.n_nodes);
+            let mut nodes: Vec<&'static [u32]> = Vec::with_capacity(s.n_nodes);
+            for n in unsafe { items(s.nodes, s.n_nodes, &what)? } {
+                let lits = unsafe { items(n.ptr, n.len, &what)? };
+                for &lit in lits {
+                    atom(lit >> 1, false, &what)?;
+                }
+                nodes.push(Vec::leak(lits.to_vec()));
+            }
+            out.push((&*Vec::leak(act.to_vec()), &*Vec::leak(st.to_vec()), s.init_nodes, &*Vec::leak(nodes)));
+        }
+        out
     };
-    Ok(LiveMeta { on: !checks.is_empty() || !init.is_empty() || !action.is_empty(), state_atoms: sa, step_atoms: ea, atom_names, fair: Vec::leak(fair), init, action, checks: Vec::leak(checks), tableau: Vec::leak(tableau) })
+    Ok(LiveMeta { on: !checks.is_empty() || !init.is_empty() || !action.is_empty(), state_atoms: sa, step_atoms: ea, atom_names, fair: Vec::leak(fair), init, action, checks: Vec::leak(checks), solutions: Vec::leak(solutions) })
 }
 
 struct InitSink {
@@ -2017,7 +2070,30 @@ mod tests {
                 intern: std::ptr::null(),
                 successors_batch: None,
                 overflow_site: Some(Self::overflow_site),
-                live_tableau: if l.on { Vec::leak(l.tableau.iter().map(|&b| u8::from(b)).collect()).as_ptr() } else { std::ptr::null() },
+                live_solutions: if l.on {
+                    let sols: Vec<LiveSolutionAbi> = l
+                        .solutions
+                        .iter()
+                        .map(|&(action, state, init_nodes, nodes)| {
+                            let nodes: Vec<U32Slice> = nodes.iter().map(|n| u32s(n)).collect();
+                            let n_nodes = nodes.len();
+                            LiveSolutionAbi {
+                                action: u32s(action),
+                                state: u32s(state),
+                                init_nodes,
+                                nodes: Vec::leak(nodes).as_ptr(),
+                                n_nodes,
+                            }
+                        })
+                        .collect();
+                    let n_solutions = sols.len();
+                    Box::leak(Box::new(LiveSolutions {
+                        solutions: Vec::leak(sols).as_ptr(),
+                        n_solutions,
+                    }))
+                } else {
+                    std::ptr::null()
+                },
             }))
         }
     }
@@ -2321,6 +2397,15 @@ mod tests {
         // parsed, not installed, so no other test's model is replaced
         let loaded = unsafe { parse(vt, None, ModelCode::Library(0)) }.expect("a symmetric liveness model");
         assert!(loaded.meta.symmetry && !loaded.meta.live.checks.is_empty());
+        assert!(!loaded.meta.live.solutions.is_empty());
+        // ABI 10 omits `live_solutions`, falling back to non-initial state atoms found on admission
+        let vt10 = Bridge::<generated::live_weak::Params>::vtable(true).cast_mut();
+        unsafe {
+            (*vt10).abi_version = 10;
+            (*vt10).live_solutions = std::ptr::null();
+        }
+        let loaded10 = unsafe { parse(vt10, None, ModelCode::Library(0)) }.expect("ABI 10 liveness fallback");
+        assert_eq!(loaded10.meta.live.solutions.len(), 1);
     }
 
     unsafe extern "C" fn noop_export(_: *mut c_void, _: WriteBytes, _: *mut c_void) -> u32 {

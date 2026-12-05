@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use crate::generated::{
     AtomAt, Fault, GenSink, PrunedFail, SafetyStop, Spec, check, first_failure, init_error, init_eval_error,
-    init_pruned_inv, summary,
+    init_pruned_inv, node_reaches, summary,
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
@@ -97,16 +97,16 @@ struct Expansion<St> {
     err_at: Option<At>,
     /// a step atom whose evaluation raised an error (1-based)
     atom_err: u32,
-    /// in an ordered search, a state atom whose evaluation raised an error on a new successor
-    /// (1-based), recorded before the search moves on to the next source state
-    state_atom_err: u32,
+    /// in an ordered search, the first liveness atom error `(base, code)` TLC's
+    /// `LiveCheck.addNextState` raises while expanding the halted source state
+    ordered_atom: Option<(usize, u32)>,
     /// The first error reading the spilled runs, which ends the search
     io: Option<color_eyre::eyre::Report>,
 }
 
 impl<St> Expansion<St> {
     fn new() -> Self {
-        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, events: 0, action_at: (0, 0), err_at: None, atom_err: 0, state_atom_err: 0, io: None }
+        Self { runs: Vec::new(), fps: Vec::new(), fresh_ix: Vec::new(), fresh: Vec::new(), ebits: Vec::new(), gen_all: 0, gen_in: 0, err: 0, inv: 0, action: None, events: 0, action_at: (0, 0), err_at: None, atom_err: 0, ordered_atom: None, io: None }
     }
 
     fn bytes(&self) -> usize {
@@ -219,9 +219,12 @@ struct EdgeSink<'a, P: Spec> {
     /// The new successors whose invariants an ordered search checked as it met them, across
     /// every expansion of the chunk, as the map gains them only once the chunk is merged
     checked: &'a Mutex<FpSet>,
-    /// New successors discovered from `cur` in an ordered search, whose state atoms are
-    /// evaluated once `cur`'s safety and action checks finish, before the next source state
+    /// New successors discovered from `cur` in an ordered search, checked for tableau errors
+    /// once `cur`'s safety and action checks finish
     ordered_fresh: Vec<P::St>,
+    /// Distinct kept successors of `cur` in generation order (for an ordered search)
+    ordered_next: Vec<P::St>,
+    ordered_next_fps: FpSet,
     out: &'a mut Expansion<P::St>,
     ew: usize,
 }
@@ -257,6 +260,9 @@ impl<P: Spec> EdgeSink<'_, P> {
                 return;
             }
             self.ordered_fresh.push(*t);
+        }
+        if real && self.ordered && self.ordered_next_fps.insert(fp) {
+            self.ordered_next.push(*t);
         }
         let e = P::live_step(&self.cur, t, real && self.safety, &mut self.out.ebits[at..]);
         if e != 0 && self.out.atom_err == 0 {
@@ -405,12 +411,9 @@ struct ReplaySink<'a, P: Spec> {
     new: &'a FpSet,
     met: FpSet,
     bits: Vec<u64>,
-    sbits: Vec<u64>,
-    /// New states discovered from `cur`, whose state atoms run once `cur`'s safety and action
-    /// checks finish, before the next source state
-    fresh: Vec<P::St>,
-    /// First non-action step atom error met on a real step from `cur`
-    step_atom_err: u32,
+    /// Distinct kept successors of `cur` in generation order (TLC's `liveNextStates`)
+    next: Vec<P::St>,
+    next_fps: FpSet,
     out: Replayed<P::St>,
 }
 
@@ -443,7 +446,6 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
             if c != 0 {
                 return self.stop(Stop::Safety(SafetyStop::Invariant(c)));
             }
-            self.fresh.push(*t);
         }
         self.bits.fill(0);
         let e = P::live_step(&self.cur, t, true, &mut self.bits);
@@ -459,8 +461,8 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
         });
         if let Some(f) = fail {
             self.stop(Stop::Action(f, self.cur_id, StepTo::Kept(*t)));
-        } else if e != 0 && self.step_atom_err == 0 {
-            self.step_atom_err = e;
+        } else if self.next_fps.insert(fp) {
+            self.next.push(*t);
         }
     }
 
@@ -480,11 +482,80 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
     }
 }
 
+/// The first liveness atom error TLC's `LiveCheck.addNextState` raises while expanding `s0`
+/// into `next_states` (its distinct kept successors in generation order, then `s0` if not
+/// already among them): each solution's `checkAction` across `next_states`, its `checkState`
+/// on `s0`, and its tableau's nodes across `next_states`, before moving on to the next
+/// solution (`LiveCheck.java:95,121,675`). Returns `(base, code)` with `base` 0 for a state
+/// atom and `live.state_atoms` for a step atom
+pub(crate) fn first_next_state_atom_err<P: Spec>(
+    s0: &P::St,
+    s0_init: bool,
+    next_states: &[P::St],
+) -> Option<(usize, u32)> {
+    let live = &P::meta().live;
+    if live.solutions.is_empty() {
+        return None;
+    }
+    let sw = live.state_atoms.div_ceil(64).max(1);
+    let ew = live.step_atoms.div_ceil(64).max(1);
+    let mut s0_bits = vec![0u64; sw];
+    let s0_err = P::live_state(s0, s0_init, &mut s0_bits);
+    let mut step_errs = Vec::with_capacity(next_states.len());
+    let mut ebits = vec![0u64; ew];
+    for s1 in next_states {
+        ebits.fill(0);
+        step_errs.push(P::live_step(s0, s1, false, &mut ebits));
+    }
+    let mut st_evals: Vec<Option<(u32, Vec<u64>)>> = vec![None; next_states.len()];
+
+    for &(action, state, _, nodes) in live.solutions {
+        // 1. oos.checkAction across each s1 in next_states (LiveCheck.java:122)
+        if !action.is_empty() {
+            for &step_err in &step_errs {
+                for &entry in action {
+                    let atom = entry >> 1;
+                    if entry & 1 == 0 {
+                        if s0_err == atom + 1 {
+                            return Some((0, s0_err));
+                        }
+                    } else if step_err == atom + 1 {
+                        return Some((live.state_atoms, step_err));
+                    }
+                }
+            }
+        }
+        // 2. oos.checkState on s0 (LiveCheck.java:128)
+        for &atom in state {
+            if s0_err == atom + 1 {
+                return Some((0, s0_err));
+            }
+        }
+        // 3. TableauLiveChecker.addNextState: every tableau node across every s1 in
+        // next_states (LiveCheck.java:675), short-circuiting each node at its first false literal
+        for &node in nodes {
+            for sidx in 0..next_states.len() {
+                let (e, bits) = st_evals[sidx].get_or_insert_with(|| {
+                    let mut bits = vec![0u64; sw];
+                    let e = P::live_state(&next_states[sidx], false, &mut bits);
+                    (e, bits)
+                });
+                if *e != 0 {
+                    let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 != 0;
+                    if node_reaches(node, *e - 1, &bit) {
+                        return Some((0, *e));
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
 /// Replays the expansions of states `lo..hi`, the level the graph's states from `hi` on were
-/// found from, in id order on one thread, up to the first failure TLC meets; `src` is the
-/// state of the level whose own atoms raise an error as it is expanded, and that error's code.
-/// The model has no TLC runtime operator, so the replay has no effect
-fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: bool, src: Option<(u32, u32)>) -> Result<Replayed<P::St>> {
+/// found from, in id order on one thread, up to the first failure TLC meets. The model has no
+/// TLC runtime operator, so the replay has no effect
+fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: bool) -> Result<Replayed<P::St>> {
     const CHUNK: usize = 1 << 16;
     let mut new = FpSet::default();
     let mut a = hi;
@@ -502,9 +573,8 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
         new: &new,
         met: FpSet::default(),
         bits: vec![0u64; P::meta().live.step_atoms.div_ceil(64).max(1)],
-        sbits: vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)],
-        fresh: Vec::new(),
-        step_atom_err: 0,
+        next: Vec::new(),
+        next_fps: FpSet::default(),
         out: Replayed { stop: None, gen_all: 0, gen_in: 0, distinct: 0, queue: 0 },
     };
     let mut a = lo;
@@ -515,34 +585,21 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
             let s = P::load(w);
             sink.cur = s;
             sink.cur_id = (a + i) as u32;
-            sink.fresh.clear();
-            sink.step_atom_err = 0;
+            sink.next.clear();
+            sink.next_fps.clear();
             if P::successors(&s, false, &mut sink) == 0 && deadlock {
                 sink.stop(Stop::Safety(SafetyStop::Deadlock));
             }
             // TLC calls LiveCheck.addNextState for this source state before expanding the next
-            // state in the level, so a step or state atom error here stops the search before
-            // any later source state's invariant or action failure: the steps' atoms first,
-            // then the state's own other atoms, then its new successors' tableau atoms
+            // state in the level, keeping each solution's action, source-state and tableau
+            // checks together (`LiveCheck.java:95,121,675`)
             if sink.out.stop.is_none() {
-                sink.bits.fill(0);
-                let e = P::live_step(&s, &s, false, &mut sink.bits);
-                if e != 0 {
-                    sink.stop(Stop::Atom { base: P::meta().live.state_atoms, code: e });
-                } else if sink.step_atom_err != 0 {
-                    sink.stop(Stop::Atom { base: P::meta().live.state_atoms, code: sink.step_atom_err });
-                } else if let Some((_, e)) = src.filter(|&(id, _)| id as usize == a + i) {
-                    sink.stop(Stop::Atom { base: 0, code: e });
-                } else {
-                    for t in &sink.fresh {
-                        sink.sbits.fill(0);
-                        let e = P::live_state(t, false, &mut sink.sbits);
-                        // an atom TLC evaluates only as it expands the state waits
-                        if P::meta().live.atom_at(e, false) == Some(AtomAt::Found) {
-                            sink.stop(Stop::Atom { base: 0, code: e });
-                            break;
-                        }
-                    }
+                let fp0 = nodes.fp::<P>(&s);
+                if sink.next_fps.insert(fp0) {
+                    sink.next.push(s);
+                }
+                if let Some((base, code)) = first_next_state_atom_err::<P>(&s, lo == 0, &sink.next) {
+                    sink.stop(Stop::Atom { base, code });
                 }
             }
             if sink.out.stop.is_some() {
@@ -786,7 +843,7 @@ impl InitFailure {
     /// invariants only then. The model evaluates the tableau atoms, then the initial
     /// predicates in order, so each one before a predicate that raised has its bit
     pub(crate) fn of<P: Spec>(atom: u32, inv: impl FnOnce() -> u32, bit: impl Fn(u32) -> bool) -> Option<Self> {
-        let at = P::meta().live.atom_at(atom, true);
+        let at = P::meta().live.atom_at(atom, true, &bit);
         if at == Some(AtomAt::Found) {
             return Some(Self::Found(atom));
         }
@@ -1168,6 +1225,7 @@ fn explore<P: Spec>(
         // where the level's first action failure and first error were met
         let (mut action_at, mut err_at): (Option<At>, Option<At>) = (None, None);
         let mut atom_err = 0;
+        let mut ordered_atom = None;
         let (mut ierr, mut iinv, mut iaerr) = (0, 0, 0);
         let mut a = lo;
         while a < hi {
@@ -1200,6 +1258,8 @@ fn explore<P: Spec>(
                             known,
                             checked,
                             ordered_fresh: Vec::new(),
+                            ordered_next: Vec::new(),
+                            ordered_next_fps: FpSet::default(),
                             out,
                             ew,
                         };
@@ -1209,25 +1269,30 @@ fn explore<P: Spec>(
                             sink.fail(ERR_DEADLOCK);
                         }
                         // in an ordered search, finish this source state's atom checks before
-                        // moving on to the next source state in the level: its steps', its
-                        // own other atoms', then its new successors' tableau atoms
+                        // moving on to the next source state in the level, keeping each
+                        // solution's action, source-state and tableau checks together
                         if ordered && !crate::rt::halted() {
-                            if sink.out.atom_err != 0 {
-                                crate::rt::halt();
-                            } else if let Some((_, e)) = src_here.filter(|&(src, _)| src == id) {
-                                sink.out.state_atom_err = e;
-                                crate::rt::halt();
-                            } else if !sink.ordered_fresh.is_empty() {
+                            let mut fresh_found = false;
+                            if sink.out.atom_err == 0 && src_here.is_none() && !sink.ordered_fresh.is_empty() {
                                 let mut sbits = vec![0u64; sw];
                                 for t in &sink.ordered_fresh {
                                     sbits.fill(0);
                                     let e = P::live_state(t, false, &mut sbits);
-                                    // an atom TLC evaluates only as it expands the state waits
-                                    if P::meta().live.atom_at(e, false) == Some(AtomAt::Found) {
-                                        sink.out.state_atom_err = e;
-                                        crate::rt::halt();
+                                    let bit = |a: u32| sbits[a as usize / 64] >> (a % 64) & 1 == 1;
+                                    if P::meta().live.atom_at(e, false, bit) == Some(AtomAt::Found) {
+                                        fresh_found = true;
                                         break;
                                     }
+                                }
+                            }
+                            if sink.out.atom_err != 0 || src_here.is_some() || fresh_found {
+                                let fp0 = nodes.fp::<P>(&s);
+                                if sink.ordered_next_fps.insert(fp0) {
+                                    sink.ordered_next.push(s);
+                                }
+                                if let Some(err) = first_next_state_atom_err::<P>(&s, lo == 0, &sink.ordered_next) {
+                                    sink.out.ordered_atom = Some(err);
+                                    crate::rt::halt();
                                 }
                             }
                         }
@@ -1263,9 +1328,7 @@ fn explore<P: Spec>(
                 if atom_err == 0 {
                     atom_err = p.atom_err;
                 }
-                if iaerr == 0 {
-                    iaerr = p.state_atom_err;
-                }
+                ordered_atom = ordered_atom.or(p.ordered_atom);
             }
 
             // a spilled map makes room before the chunk's new states go in; the successors it
@@ -1349,7 +1412,7 @@ fn explore<P: Spec>(
             // TLC stops at the first failure it meets, in the order one worker generates the
             // level, finishing each source state's temporal graph checks before expanding the
             // next source state, and counts the states up to it
-            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock, src_here)?;
+            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock)?;
             tot.gen_all = gen_all0 + r.gen_all;
             tot.gen_in = gen_in0 + r.gen_in;
             tot.distinct = (hi as u64) + r.distinct;
@@ -1444,6 +1507,9 @@ fn explore<P: Spec>(
                 return Ok(out);
             }
             None => {}
+        }
+        if let Some((base, code)) = ordered_atom {
+            atom_error::<P>(base, code, false)?;
         }
         atom_error::<P>(P::meta().live.state_atoms, atom_err, false)?;
         // a search for the temporal checks alone keeps no order within the level; an ordered
@@ -1565,7 +1631,8 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
                 // checks alone evaluates no atom only an initial-state conjunct reads, which
                 // could fail on a state the search by orbits never kept
                 let e = P::live_state(&s, initial, &mut bits[at..]);
-                let when = P::meta().live.atom_at(e, initial);
+                let bit = |a: u32| bits[at + a as usize / 64] >> (a % 64) & 1 == 1;
+                let when = P::meta().live.atom_at(e, initial, bit);
                 // TLC adds a new initial state to the liveness graph, evaluating its tableaux'
                 // atoms, before it checks the state's invariants; a search for the temporal
                 // checks alone evaluates no invariant

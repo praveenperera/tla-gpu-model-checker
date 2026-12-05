@@ -930,7 +930,7 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     // an error in an atom TLC evaluates only as it expands a state, not as it finds it nor as
     // a PROPERTY's initial predicate, comes in an order the seed keeps no record of
     let expanded =
-        |e: u32| !live.found_on_admission(e) && !live.init.iter().any(|(_, a)| a + 1 == e);
+        |e: u32| !live.only_found_on_init(e) && !live.init.iter().any(|(_, a)| a + 1 == e);
     if init_err.iter().any(|&e| e != 0 && expanded(e)) {
         return Ok(Some(Verdict::Unordered(
             "an initial state raises an error in an atom TLC evaluates only as it expands the state".into(),
@@ -999,7 +999,7 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
         // TLC evaluates an atom no tableau reads on a state only as it expands the state, an
         // order the recording keeps no record of
         if let Some((a, b)) = state_err
-            && !(live.found_on_admission(a) && live.found_on_admission(b))
+            && !(live.only_found_on_admission(a) && live.only_found_on_admission(b))
         {
             return Ok(Some(Verdict::Unordered(format!(
                 "at depth {} a new state {}, which TLC evaluates only as it expands the state",

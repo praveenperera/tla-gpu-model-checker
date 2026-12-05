@@ -27,10 +27,11 @@ use color_eyre::eyre::{Result, WrapErr, eyre};
 use tla_gpu_host::generated::{Fault, ModelCode, TRUNCATED_SITE};
 use tla_gpu_host::model_abi::{
     self, ABI_VERSION, EmitPruned, EmitState, EmitSuccessor, EmitTraced, Fairness, INV_EVAL_ERROR,
-    INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LivenessCheck, LivenessTables,
-    ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime, ModelVTable, PRUNED_PROPERTY,
-    PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT, SUCC_OVERFLOW, SUCC_PRUNED,
-    StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor, WriteBytes,
+    INV_OVERFLOW, KIND_FUN, KIND_REC, KIND_SEQ, KIND_SET, LiveSolutionAbi, LiveSolutions,
+    LivenessCheck, LivenessTables, ModelAbiMeta, ModelIntern, ModelPruned, ModelRuntime,
+    ModelVTable, PRUNED_PROPERTY, PRUNED_TRUNCATED, PropertyAtom, SUCC_CONSTRAINED, SUCC_KEPT,
+    SUCC_OVERFLOW, SUCC_PRUNED, StrRef, SuccessorBatch, TableauNode, U32Slice, ValueVisitor,
+    WriteBytes,
 };
 use tla_gpu_host::rt::{HOOKS, Hooks};
 use warpspec_cranelift::wscode::Artifact;
@@ -541,9 +542,29 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
-        live_tableau: match &meta.liveness {
+        live_solutions: match &meta.liveness {
             Some(Liveness::Lowered(tables)) => {
-                Vec::leak(tables.tableau.iter().map(|&b| u8::from(b)).collect()).as_ptr()
+                let sols: &'static [LiveSolutionAbi] = Vec::leak(
+                    tables
+                        .solutions
+                        .iter()
+                        .map(|s| {
+                            let nodes: &'static [U32Slice] =
+                                Vec::leak(s.nodes.iter().map(|n| leak_u32s(n)).collect());
+                            LiveSolutionAbi {
+                                action: leak_u32s(&s.action),
+                                state: leak_u32s(&s.state),
+                                init_nodes: s.init_nodes,
+                                nodes: nodes.as_ptr(),
+                                n_nodes: nodes.len(),
+                            }
+                        })
+                        .collect(),
+                );
+                Box::leak(Box::new(LiveSolutions {
+                    solutions: sols.as_ptr(),
+                    n_solutions: sols.len(),
+                }))
             }
             _ => std::ptr::null(),
         },

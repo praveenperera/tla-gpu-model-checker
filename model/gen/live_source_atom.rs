@@ -647,10 +647,10 @@ pub mod live {
     pub const ATOM_NAMES: &[&str] = &["Goal: state predicate 0"];
 
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. The atoms in `TABLEAU` come first, as
-    /// TLC evaluates them as it finds a state; then, where `init` is set, the PROPERTIES'
-    /// initial predicates, in their order; then the atoms TLC evaluates as it expands a state.
-    /// Atoms only initial-state conjuncts read are evaluated where `init` is set
+    /// the first atom whose evaluation raised an error. Error-capable atoms are evaluated in
+    /// TLC's order: initial tableau nodes (or all tableau nodes when `!init`) short-circuiting
+    /// each node at its first false literal, then where `init` is set the PROPERTIES' initial
+    /// predicates, then each solution's expansion-time atoms in solution order
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         let v5: u64 = (s[0] >> 0) & 0x1f;
@@ -662,11 +662,20 @@ pub mod live {
         let v11: i64 = if v9 == 0 { 0 } else { 1i64.div_euclid(v9) - ((v9 < 0 && 1i64.rem_euclid(v9) != 0) as i64) };
         let v12: bool = v11 == 1i64;
         let v13: bool = v8 | v12;
-        if !((!v10 || (v9 != 0))) {
-            return 1;
-        }
-        if v13 {
-            out[0] |= 1 << 0;
+        if init {
+            if !((!v10 || (v9 != 0))) {
+                return 1;
+            }
+            if v13 {
+                out[0] |= 1 << 0;
+            }
+        } else {
+            if !((!v10 || (v9 != 0))) {
+                return 1;
+            }
+            if v13 {
+                out[0] |= 1 << 0;
+            }
         }
         0
     }
@@ -674,7 +683,7 @@ pub mod live {
     /// Sets bit k of `out` when step atom k holds on the step `s -> t`; returns 0, or 1 +
     /// the index of the first atom whose evaluation raised an error. A PROPERTY's `[][A]_v`
     /// conjuncts are evaluated first, in order, where `real` is set, on a transition Next
-    /// generated
+    /// generated; remaining step atoms follow TLC's solution order
     #[inline(always)]
     pub fn step(s: &State, t: &State, real: bool, out: &mut [u64]) -> u32 {
         0
@@ -692,10 +701,13 @@ pub mod live {
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[];
-    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on a
-    /// state as it finds it, an initial state before its invariants; TLC evaluates any other
-    /// on a state as it expands it, or as a PROPERTY's initial predicate
-    pub const TABLEAU: &[bool] = &[false];
+    /// TLC's liveness solutions, in order: `(check_action, check_state, init_nodes,
+    /// tableau_nodes)`. Each `check_action` entry is `atom << 1 | step`, each `check_state`
+    /// entry is a state atom, and the first `init_nodes` of `tableau_nodes` are initial, each
+    /// node an ordered slice of state literals `atom << 1 | positive`
+    pub const SOLUTIONS: &[(&[u32], &[u32], usize, &[&[u32]])] = &[
+        (&[0], &[], 0, &[]),
+    ];
     /// The step atoms of `ACTION`, in order
     pub const ACTION_ATOMS: [u32; 0] = [];
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with
