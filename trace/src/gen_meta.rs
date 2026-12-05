@@ -71,16 +71,20 @@ impl GenMeta {
     }
 }
 
-/// What a model whose initial states end at the first that fails an invariant leaves out,
-/// which a run that checks Init's states in another order than TLC's search cannot use it for
+/// What a model whose initial states end at the first that fails an invariant, as TLC's
+/// search stops there, leaves out, which a run that goes on past it, or computes all of Init
+/// before checking a state, cannot do without
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct InitCut {
     /// Init's later states, which TLC's `-continue` checks too
     pub later_states: bool,
-    /// What TLC's simulation does there that its search does not: it computes all of Init
-    /// before it checks a state, and checks a state's invariants before its CONSTRAINT, so it
-    /// makes the later states' effects and errors but not the failing state's CONSTRAINT's
-    pub simulation_differs: bool,
+    /// Prints, writes or checks the generator cannot settle in Init's later branches, which
+    /// TLC's `-dfid` and `-simulate` meet as they compute all of Init before checking a
+    /// state, and its `-continue` as it goes on to them
+    pub later_init: bool,
+    /// Effects the CONSTRAINT made on the failing state, which TLC's simulation never makes,
+    /// as it checks a state's invariants before its CONSTRAINT
+    pub constraint_effects: bool,
 }
 
 /// One thing evaluating the constants did outside the spec and cfg

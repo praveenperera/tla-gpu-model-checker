@@ -1969,6 +1969,42 @@ struct InitCheck<'g, 'a, 's> {
 /// a kept state it is [`InitChecked::Undecided`], as is one that reads or sets TLC's
 /// registers, which the run reads as it checks the state, or one whose evaluation would
 /// print, read or write a file through TLC's Java a second time
+/// Where the generator stops reading Init's branches
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitEnd {
+    /// Every branch is read
+    All,
+    /// At this branch, which raises TLC's error, or whose state's CONSTRAINT does
+    Raised(usize),
+    /// Before branch `next`, after the state whose invariant TLC's search stops on;
+    /// `constrained` is whether the CONSTRAINT made effects on that state
+    Violated { next: usize, constrained: bool },
+}
+
+/// TLC's error an Init branch raises, where Init is constant and a check that fails is a
+/// constant false one; None for a branch without checks, and an error for a check that may
+/// fail, which the generator cannot settle
+fn init_branch_raises(b: &Cx) -> Result<Option<String>> {
+    let Some((c, _)) = b.checks.first() else {
+        return Ok(None);
+    };
+    let raised = b.checks.iter().find_map(|(c, k)| match k {
+        stage::Kind::Assert if c == "false" => {
+            Some("the first argument of Assert evaluated to FALSE")
+        }
+        stage::Kind::Error if c == "false" => Some(
+            b.failed
+                .as_deref()
+                .unwrap_or("an evaluation error, such as a function applied outside its domain"),
+        ),
+        _ => None,
+    });
+    match raised {
+        Some(why) => Ok(Some(why.to_string())),
+        None => bail!("Init raises a check that may fail: {c}"),
+    }
+}
+
 fn init_checks(c: InitCheck<'_, '_, '_>) -> Result<InitChecked> {
     let InitCheck {
         g,
@@ -3546,14 +3582,10 @@ fn compile_staged(
     // TLC checks each initial state's CONSTRAINT and invariants as Init finds it, so they read
     // the registers as Init's effects up to that state and the checks before it left them
     g.rt.restart();
-    // the first Init branch TLC never evaluates: the one that raises TLC's error after the
-    // states before it, or the one after the state whose invariant TLC stops on
-    let mut cut = None;
+    // where the generator stops reading Init's branches
+    let mut end = InitEnd::All;
     // where TLC's checks of Init's states stop, as far as the generator can tell
     let mut order = InitOrder::default();
-    // whether the CONSTRAINT made effects on the state whose invariant TLC stops on, which
-    // TLC's simulation, checking the invariants first, never makes
-    let mut cut_constrained = false;
     for (i, b) in init_brs.iter().enumerate() {
         if !b.pre.is_empty() || !b.post.is_empty() {
             bail!("Init has a guard that is not constant");
@@ -3574,22 +3606,10 @@ fn compile_staged(
         // an Init that fails an Assert or a range check is a TLC error, not a state; Init is
         // constant, so a check that fails is constant false. TLC stops on it where no initial
         // state came before it, since an earlier one's failed invariant would be reported first
-        if let Some((c, _)) = b.checks.first() {
-            let raised = b.checks.iter().find_map(|(c, k)| match k {
-                stage::Kind::Assert if c == "false" => {
-                    Some("the first argument of Assert evaluated to FALSE")
-                }
-                stage::Kind::Error if c == "false" => Some(b.failed.as_deref().unwrap_or(
-                    "an evaluation error, such as a function applied outside its domain",
-                )),
-                _ => None,
-            });
-            let Some(why) = raised else {
-                bail!("Init raises a check that may fail: {c}");
-            };
+        if let Some(why) = init_branch_raises(b)? {
             if init.is_empty() && init_pruned.is_empty() {
                 flush_init_prints(&g.builtins, &start);
-                return Err(init_eval_error(why));
+                return Err(init_eval_error(&why));
             }
             // TLC checks each initial state as Init finds it, so the run checks the states
             // before this branch and then stops on its error, as TLC's -continue does after
@@ -3598,7 +3618,7 @@ fn compile_staged(
                 "Init raises TLC's error after its first initial states, so the run checks those and then stops on it, as TLC does".to_string(),
             );
             init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
-            cut = Some(i);
+            end = InitEnd::Raised(i);
             break;
         }
         // a branch false after its effects ran is no state, though TLC ran them
@@ -3652,7 +3672,7 @@ fn compile_staged(
                 "a CONSTRAINT raises TLC's error on an initial state after the first, so the run checks those and then stops on it, as TLC does".to_string(),
             );
             init_error = Some(InitStop::Constraint(format!("{INIT_FAILED}{why}")));
-            cut = Some(i);
+            end = InitEnd::Raised(i);
             break;
         }
         if let Some((c, _)) = cx.checks.first() {
@@ -3685,8 +3705,10 @@ fn compile_staged(
                     .collect();
                 init_pruned.push((f, vals));
                 if order.met(f, InitClass::Pruned, start.len()) {
-                    cut = Some(i + 1);
-                    cut_constrained = made_effects;
+                    end = InitEnd::Violated {
+                        next: i + 1,
+                        constrained: made_effects,
+                    };
                     break;
                 }
             }
@@ -3769,8 +3791,10 @@ fn compile_staged(
                 }
             };
             if stops {
-                cut = Some(i + 1);
-                cut_constrained = made_effects;
+                end = InitEnd::Violated {
+                    next: i + 1,
+                    constrained: made_effects,
+                };
                 break;
             }
         }
@@ -3779,27 +3803,39 @@ fn compile_staged(
         property_first: init_property_first,
         unsettled_seeds: init_unsettled_seeds,
     } = order.settle(start.len(), !live.inits.is_empty())?;
-    // what stopping on an invariant left out: TLC's search never evaluates the later
-    // branches, but its simulation computes all of Init, with the effects and errors of
-    // those branches, before it checks the first state
-    let init_cut = match (cut, init_error.is_none()) {
-        (Some(i), true) => {
-            let later = &init_brs[i..];
-            InitCut {
-                later_states: !later.is_empty(),
-                simulation_differs: cut_constrained
-                    || later.iter().any(|b| {
-                        !b.checks.is_empty()
-                            || !b.err_at.is_empty()
-                            || b.effects.start().iter().any(|x| !started.contains(&x.id))
-                    }),
+    // what stopping on an invariant left out. TLC's search never evaluates the later
+    // branches, but its -continue goes on to them, and its -dfid and -simulate compute all of
+    // Init, with its effects and errors, before they check the first state. The first later
+    // branch that raises TLC's error is kept as Init's error, which the run reports after the
+    // states' checks as TLC's search does, or before them where TLC computes Init first
+    let mut init_cut = InitCut::default();
+    if let InitEnd::Violated { next, constrained } = end {
+        init_cut.constraint_effects = constrained;
+        for b in &init_brs[next..] {
+            init_cut.later_init |= b.effects.start().iter().any(|x| !started.contains(&x.id));
+            match init_branch_raises(b) {
+                Ok(Some(why)) => {
+                    notes.push(
+                        "Init raises TLC's error after its first initial states, so the run checks those and then stops on it, as TLC does".to_string(),
+                    );
+                    init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
+                    break;
+                }
+                Ok(None) if b.dead && b.err_at.is_empty() => {}
+                Ok(None) if !b.dead => init_cut.later_states = true,
+                // a check that may fail, which only a run that goes on to the branch meets
+                _ => {
+                    init_cut.later_states = true;
+                    init_cut.later_init = true;
+                    break;
+                }
             }
         }
-        _ => InitCut::default(),
-    };
-    // TLC never evaluates the branches from the one that raised its error
+    }
+    // TLC never evaluates the branches from the one that raised its error, or after the
+    // state whose invariant it stops on
     let mut init_brs = init_brs;
-    if let Some(i) = cut {
+    if let InitEnd::Raised(i) | InitEnd::Violated { next: i, .. } = end {
         init_brs.truncate(i);
     }
 
@@ -6489,9 +6525,10 @@ mod tests {
         };
         let cfg = |rest: &str| format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n{rest}");
         let base = "EXTENDS Integers, TLC\nVARIABLE x\nInit == x \\in 0..2\nNext == UNCHANGED x\n";
-        let cut = |later_states, simulation_differs| InitCut {
+        let cut = |later_states, later_init, constraint_effects| InitCut {
             later_states,
-            simulation_differs,
+            later_init,
+            constraint_effects,
         };
 
         // the CONSTRAINT prunes x = 0, which fails B first, so x = 1's failure of A is never
@@ -6513,7 +6550,7 @@ mod tests {
             }
         );
         assert_eq!(m.init_error, None);
-        assert_eq!(m.init_cut, cut(true, false));
+        assert_eq!(m.init_cut, cut(true, false, false));
         assert!(!src.contains("INIT_CONSTRAINT_ERROR"), "{src}");
 
         // x = 0 fails Inv, so neither later state prints in the CONSTRAINT
@@ -6526,7 +6563,7 @@ mod tests {
         );
         assert_eq!((m.init.len(), prints(&m)), (1, 1));
         // TLC's simulation checks x = 0's invariant before its CONSTRAINT, and never prints
-        assert_eq!(m.init_cut, cut(true, true));
+        assert_eq!(m.init_cut, cut(true, false, true));
 
         // Early fails on x = 0 before Inv fails on x = 1: the search stops on Early, while a
         // simulation, which checks no PROPERTY on Init's states, goes on to x = 1
@@ -6537,7 +6574,7 @@ mod tests {
             ),
             &cfg("CONSTRAINT Keep\nPROPERTY Early\nINVARIANT Inv\n"),
         );
-        assert_eq!((m.init.len(), m.init_cut), (2, cut(true, false)));
+        assert_eq!((m.init.len(), m.init_cut), (2, cut(true, false, false)));
         assert_eq!(m.init_property_first, Some(InitClass::Kept));
         assert!(
             src.contains("pub const INIT_PROPERTY_FIRST: u32 = 1;"),
@@ -6573,7 +6610,22 @@ mod tests {
             &cfg("INVARIANT Inv\n"),
         );
         assert_eq!((m.init.len(), prints(&m)), (1, 0));
-        assert_eq!(m.init_cut, cut(true, true));
+        assert_eq!(m.init_cut, cut(true, true, false));
+
+        // x = 0 fails Inv before the branch that raises TLC's error: the search stops on Inv,
+        // while -continue, -dfid and -simulate meet the error, which the model keeps
+        let (m, _) = model(
+            "init-fault-order",
+            "EXTENDS Naturals\nVARIABLE x\nInit == x = 0 \\/ x = (1 \\div 0)\nNext == UNCHANGED x\nInv == x # 0",
+            &cfg("INVARIANT Inv\n"),
+        );
+        assert_eq!(m.init.len(), 1);
+        assert!(
+            matches!(m.init_error, Some(InitStop::Eval(_))),
+            "{:?}",
+            m.init_error
+        );
+        assert_eq!(m.init_cut, cut(false, false, false));
 
         // an unchanged model writes none of the constants
         let (m, src) = model(

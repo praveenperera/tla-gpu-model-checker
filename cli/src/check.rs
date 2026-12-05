@@ -882,21 +882,32 @@ pub(crate) fn prepare(
         .filter(|_| liveness_pass)
         .and_then(|r| SymmetryRun::resolve(r, generated.under_symmetry.as_ref()));
     // the generator settled where TLC's search of the initial states stops and left out
-    // what follows, which TLC's -continue checks too, and which TLC's simulation, computing
-    // all of Init and checking a state's invariants before its CONSTRAINT, partly does
-    if opts.continue_search && generated.init_cut.later_states {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "unsupported: an initial state fails an invariant before Init's later states, which the model leaves out, as TLC stops there; TLC's -continue goes on to check them".to_string(),
-        )
-        .with_hint("check it without --continue, or with TLC"));
-    }
-    if opts.simulate.is_some() && generated.init_cut.simulation_differs {
-        return Err(Stop::new(
-            StopKind::Generation,
-            "unsupported: an initial state fails an invariant where TLC's search stops before effects or errors its simulation makes: the simulation computes all of Init first, and checks a state's invariants before its CONSTRAINT".to_string(),
-        )
-        .with_hint("check it without --simulate, or with TLC"));
+    // what follows, which TLC's -continue checks too, and which its -dfid and -simulate,
+    // computing all of Init first, partly do
+    let cut = generated.init_cut;
+    let refused = if opts.continue_search && (cut.later_states || cut.later_init) {
+        Some((
+            "--continue",
+            "TLC's -continue goes on to Init's later states, which the model leaves out, as TLC's search stops at an initial state that fails an invariant",
+        ))
+    } else if opts.dfid.is_some() && cut.later_init {
+        Some((
+            "--dfid",
+            "TLC's -dfid computes all of Init first, with prints, writes or checks in its later branches that the model leaves out, as TLC's search stops at an initial state that fails an invariant",
+        ))
+    } else if opts.simulate.is_some() && (cut.later_init || cut.constraint_effects) {
+        Some((
+            "--simulate",
+            "TLC's simulation computes all of Init first, and checks a state's invariants before its CONSTRAINT, so it makes prints, writes or errors the model leaves out, as TLC's search stops at an initial state that fails an invariant",
+        ))
+    } else {
+        None
+    };
+    if let Some((flag, why)) = refused {
+        return Err(
+            Stop::new(StopKind::Generation, format!("unsupported: {why}"))
+                .with_hint(format!("check it without {flag}, or with TLC")),
+        );
     }
     report.prints = generated.prints.clone();
     report.overflow_sites = generated.sites.clone();
