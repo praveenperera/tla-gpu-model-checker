@@ -723,13 +723,15 @@ fn doctor_fails_with_a_generator_that_is_not_tla_gpu_gen() {
 fn doctor_fails_with_a_cache_that_cannot_be_written() {
     let t = tempfile::tempdir().unwrap();
     let plain = file(t.path(), "plain", 1, 0);
-    let mut broken: Vec<PathBuf> = vec![plain, t.path().join("plain/below")];
+    let broken: Vec<PathBuf> = vec![plain, t.path().join("plain/below")];
     #[cfg(unix)]
-    {
+    let broken = {
         let link = t.path().join("dangling");
         std::os::unix::fs::symlink(t.path().join("gone"), &link).unwrap();
+        let mut broken = broken;
         broken.push(link);
-    }
+        broken
+    };
     for dir in broken {
         let o = doctor(generator(), true, &dir);
         assert_eq!(

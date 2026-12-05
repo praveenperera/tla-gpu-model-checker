@@ -54,6 +54,8 @@ pub fn acquire_shared(model_dir: &Path) -> io::Result<File> {
 /// directory
 #[derive(Debug)]
 pub struct Exclusive {
+    /// The lock file, which only Unix unlinks
+    #[cfg(unix)]
     path: PathBuf,
     _file: File,
 }
@@ -65,14 +67,19 @@ impl Exclusive {
         let path = path_for(model_dir);
         let file = open(&path).ok()?;
         file.try_lock().ok()?;
-        is_current(&file, &path).then_some(Self { path, _file: file })
+        is_current(&file, &path).then_some(Self {
+            #[cfg(unix)]
+            path,
+            _file: file,
+        })
     }
 
-    /// Unlinks the lock file while still holding it, once its model directory is gone, so
-    /// evicted models leave no lock files behind; a waiting holder then reopens a fresh one
+    /// Unlinks the lock file while still holding it (on Unix), once its model directory is
+    /// gone, so evicted models leave no lock files behind; a waiting holder then reopens a
+    /// fresh one
     pub fn release_removed(self) {
-        // off Unix an open file's identity cannot be checked against its path, so the file
-        // stays and `cache clean` or `prune` remove it once no check runs
+        // off Unix an open file's identity cannot be checked against its path, so a holder
+        // could keep a lock on an unlinked file; there the empty lock file stays instead
         #[cfg(unix)]
         let _ = std::fs::remove_file(&self.path);
     }
