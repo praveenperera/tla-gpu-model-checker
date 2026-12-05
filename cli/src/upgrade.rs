@@ -140,17 +140,25 @@ struct Version {
 }
 
 impl Version {
+    /// Parses `v?MAJOR.MINOR.PATCH(-PRERELEASE)?` strictly: numbers without leading zeros and
+    /// prerelease identifiers of `[0-9A-Za-z-]`. Build metadata is refused, as dropping it
+    /// would fetch another release than the tag named
     fn parse(text: &str) -> Result<Self, String> {
-        let bad = || format!("{text:?} is not a version such as 0.3.0 or v0.3.0");
+        let bad = || format!("{text:?} is not a version such as 0.3.0, v0.3.0 or v0.3.0-rc.1");
         let bare = text.strip_prefix('v').unwrap_or(text);
-        // build metadata never orders versions
-        let bare = bare.split_once('+').map_or(bare, |(v, _)| v);
         let (core, pre) = bare
             .split_once('-')
             .map_or((bare, None), |(c, p)| (c, Some(p)));
+        let number = |n: &str| {
+            let digits = !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit());
+            let leading_zero = n.len() > 1 && n.starts_with('0');
+            (digits && !leading_zero)
+                .then(|| n.parse::<u64>().ok())
+                .flatten()
+        };
         let nums: Vec<u64> = core
             .split('.')
-            .map(|n| n.parse().map_err(|_| bad()))
+            .map(|n| number(n).ok_or_else(bad))
             .collect::<Result<_, _>>()?;
         let [major, minor, patch] = nums[..] else {
             return Err(bad());
@@ -160,10 +168,11 @@ impl Version {
             Some(p) => p
                 .split('.')
                 .map(|id| {
-                    if id.is_empty() {
+                    let allowed = |b: u8| b.is_ascii_alphanumeric() || b == b'-';
+                    if id.is_empty() || !id.bytes().all(allowed) {
                         Err(bad())
-                    } else if let Ok(n) = id.parse() {
-                        Ok(PreIdent::Num(n))
+                    } else if id.bytes().all(|b| b.is_ascii_digit()) {
+                        number(id).map(PreIdent::Num).ok_or_else(bad)
                     } else {
                         Ok(PreIdent::Name(id.to_owned()))
                     }
@@ -547,17 +556,19 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
         }
         return Ok(());
     }
+    let gen_dest = install.dir.join(format!("{GEN}{}", target.exe_suffix()));
     // only the latest release is skipped when not newer; a named tag is installed as asked
     if args.tag.is_none() && state != Status::Available {
         println!(
             "warpspec {installed} is up to date (latest release {})",
             wanted.tag()
         );
+        if args.remove_legacy_gen && gen_dest.is_file() {
+            remove_legacy_gen_when_current(&source, &wanted, &state, target, &scratch, &gen_dest)?;
+        }
         return Ok(());
     }
 
-    let base = format!("{BIN}-{}-{}", wanted.tag(), target.triple());
-    let archive = format!("{base}.{}", target.archive_ext());
     if !args.yes
         && download::interactive()
         && !prompt.confirm(&format!(
@@ -569,43 +580,24 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
         return Err("upgrade cancelled".to_owned());
     }
 
-    let expected = source.expected_digest(&wanted, &base, &archive, scratch.path())?;
-    let archive_path = scratch.path().join(&archive);
-    eprintln!("warpspec: downloading {archive}");
-    source.fetch(&source.asset_url(&wanted, &archive), &archive_path)?;
-    let actual = download::sha256_file(&archive_path)?;
-    if actual != expected.to_string() {
-        return Err(format!(
-            "checksum mismatch for {archive}: expected {expected}, got {actual}; nothing was replaced"
-        ));
-    }
-
-    let unpacked = scratch.path().join("unpacked");
-    std::fs::create_dir_all(&unpacked)
-        .map_err(|e| format!("create {}: {e}", unpacked.display()))?;
-    extract(&archive_path, &unpacked)?;
-    let exe = target.exe_suffix();
-    let new_bin = regular_file(&unpacked.join(format!("{BIN}{exe}")))
-        .ok_or_else(|| format!("{archive} holds no {BIN}{exe}"))?;
-    let new_gen = regular_file(&unpacked.join(format!("{GEN}{exe}")));
-    check_runs(&new_bin, &wanted)?;
-
-    // warpspec finds tla-gpu-gen beside itself, so the generator goes first: a new warpspec
-    // never sits beside an old generator
-    let gen_dest = install.dir.join(format!("{GEN}{exe}"));
-    if let Some(new_gen) = &new_gen {
-        replace(new_gen, &gen_dest)?;
-    }
-    replace(&new_bin, &install.exe)?;
+    let release = fetch_release(&source, &wanted, target, &scratch)?;
+    // both new binaries are written beside the old ones before either is replaced, and a
+    // failure replacing warpspec puts the old generator back, so the pair never mixes releases
+    let staged_gen = match &release.generator {
+        Some(new_gen) => Some(Staged::write(new_gen, &gen_dest)?),
+        None => None,
+    };
+    let staged_bin = Staged::write(&release.bin, &install.exe)?;
+    install_pair(staged_gen, staged_bin)?;
     eprintln!(
         "warpspec: upgraded {installed} to {} in {}",
         wanted.tag(),
         install.dir.display()
     );
 
-    if new_gen.is_none() && gen_dest.is_file() {
+    if release.generator.is_none() && gen_dest.is_file() {
         handle_legacy_gen(&gen_dest, args.remove_legacy_gen, prompt)?;
-    } else if args.remove_legacy_gen && new_gen.is_some() {
+    } else if args.remove_legacy_gen && release.generator.is_some() {
         eprintln!(
             "warpspec: kept {}: {} still ships it and warpspec runs it",
             gen_dest.display(),
@@ -613,6 +605,76 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
         );
     }
     Ok(())
+}
+
+/// `--remove-legacy-gen` on an install already at the latest release: the generator goes only
+/// once that release's verified archive shows it no longer ships one
+fn remove_legacy_gen_when_current(
+    source: &Source,
+    latest: &Version,
+    state: &Status,
+    target: Target,
+    scratch: &download::TempDir,
+    gen_dest: &Path,
+) -> Result<(), String> {
+    if *state == Status::Ahead {
+        return Err(format!(
+            "kept {}: this warpspec is newer than release {}, so no release says whether it still needs the generator",
+            gen_dest.display(),
+            latest.tag()
+        ));
+    }
+    let release = fetch_release(source, latest, target, scratch)?;
+    if release.generator.is_some() {
+        return Err(format!(
+            "kept {}: {} still ships it and warpspec runs it",
+            gen_dest.display(),
+            latest.tag()
+        ));
+    }
+    std::fs::remove_file(gen_dest).map_err(|e| format!("remove {}: {e}", gen_dest.display()))?;
+    eprintln!("warpspec: removed {}", gen_dest.display());
+    Ok(())
+}
+
+/// A release archive's binaries, unpacked after its checksum matched
+struct Release {
+    bin: PathBuf,
+    /// The release's tla-gpu-gen, or none when the release no longer ships one
+    generator: Option<PathBuf>,
+}
+
+/// Downloads `version`'s archive for `target`, checks it against the release's checksums,
+/// unpacks it and runs the new warpspec's `--version`
+fn fetch_release(
+    source: &Source,
+    version: &Version,
+    target: Target,
+    scratch: &download::TempDir,
+) -> Result<Release, String> {
+    let base = format!("{BIN}-{}-{}", version.tag(), target.triple());
+    let archive = format!("{base}.{}", target.archive_ext());
+    let expected = source.expected_digest(version, &base, &archive, scratch.path())?;
+    let archive_path = scratch.path().join(&archive);
+    eprintln!("warpspec: downloading {archive}");
+    source.fetch(&source.asset_url(version, &archive), &archive_path)?;
+    let actual = download::sha256_file(&archive_path)?;
+    if actual != expected.to_string() {
+        return Err(format!(
+            "checksum mismatch for {archive}: expected {expected}, got {actual}; nothing was replaced"
+        ));
+    }
+
+    let unpacked = scratch.path().join(format!("unpacked-{}", version.tag()));
+    std::fs::create_dir_all(&unpacked)
+        .map_err(|e| format!("create {}: {e}", unpacked.display()))?;
+    extract(&archive_path, &unpacked)?;
+    let exe = target.exe_suffix();
+    let bin = archive_entry(&unpacked, &format!("{BIN}{exe}"), &archive)?
+        .ok_or_else(|| format!("{archive} holds no {BIN}{exe}"))?;
+    let generator = archive_entry(&unpacked, &format!("{GEN}{exe}"), &archive)?;
+    check_runs(&bin, version)?;
+    Ok(Release { bin, generator })
 }
 
 fn handle_legacy_gen(
@@ -654,12 +716,19 @@ fn scratch_dir() -> Result<download::TempDir, String> {
     Ok(download::TempDir(dir))
 }
 
-/// `path` when it is a regular file, not a link or a directory
-fn regular_file(path: &Path) -> Option<PathBuf> {
-    std::fs::symlink_metadata(path)
-        .ok()
-        .filter(|m| m.file_type().is_file())
-        .map(|_| path.to_path_buf())
+/// The unpacked archive's entry `name`: a regular file, or none when the archive has no such
+/// entry. A link, directory or anything else is an error, never read as the release leaving
+/// the file out
+fn archive_entry(dir: &Path, name: &str, archive: &str) -> Result<Option<PathBuf>, String> {
+    let path = dir.join(name);
+    match std::fs::symlink_metadata(&path) {
+        Ok(m) if m.file_type().is_file() => Ok(Some(path)),
+        Ok(_) => Err(format!(
+            "{archive}'s {name} is not a regular file; nothing was replaced"
+        )),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(format!("read {}: {e}", path.display())),
+    }
 }
 
 /// Unpacks a release archive; tar on Windows is the system's bsdtar, which reads .zip
@@ -714,56 +783,145 @@ fn make_executable(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A file written beside `dest` with a name no other upgrade uses
-fn staged_path(dest: &Path) -> PathBuf {
+/// A file beside `dest` named `.<name>.<what>-<pid>`, which no other upgrade uses
+fn sibling(dest: &Path, what: &str) -> PathBuf {
     let name = dest.file_name().unwrap_or_default().to_string_lossy();
-    dest.with_file_name(format!(".{name}.upgrade-{}", std::process::id()))
+    dest.with_file_name(format!(".{name}.{what}-{}", std::process::id()))
 }
 
-/// Copies `new` beside `dest` and renames it over `dest`, so a failure keeps the old file
-#[cfg(unix)]
-fn replace(new: &Path, dest: &Path) -> Result<(), String> {
-    let staged = staged_path(dest);
-    let result = (|| {
-        std::fs::copy(new, &staged).map_err(|e| format!("write {}: {e}", staged.display()))?;
-        make_executable(&staged)?;
-        std::fs::File::open(&staged)
+/// A new binary written, made executable and synced beside the one it replaces; removed when
+/// dropped, which after a successful swap finds nothing left to remove
+struct Staged {
+    path: PathBuf,
+    dest: PathBuf,
+}
+
+impl Staged {
+    fn write(new: &Path, dest: &Path) -> Result<Self, String> {
+        let staged = Self {
+            path: sibling(dest, "upgrade"),
+            dest: dest.to_path_buf(),
+        };
+        std::fs::copy(new, &staged.path)
+            .map_err(|e| format!("write {}: {e}", staged.path.display()))?;
+        make_executable(&staged.path)?;
+        std::fs::File::open(&staged.path)
             .and_then(|f| f.sync_all())
-            .map_err(|e| format!("sync {}: {e}", staged.display()))?;
-        std::fs::rename(&staged, dest).map_err(|e| format!("replace {}: {e}", dest.display()))
-    })();
-    if result.is_err() {
-        let _ = std::fs::remove_file(&staged);
+            .map_err(|e| format!("sync {}: {e}", staged.path.display()))?;
+        Ok(staged)
     }
-    result
 }
 
-/// Windows cannot rename over a running executable but can rename it away, so the old file
-/// moves to `<name>.old` (removed by the next upgrade) and the new one takes its name; a
-/// failure moves the old one back
-#[cfg(not(unix))]
-fn replace(new: &Path, dest: &Path) -> Result<(), String> {
-    let staged = staged_path(dest);
-    let old = dest.with_file_name(format!(
-        "{}.old",
-        dest.file_name().unwrap_or_default().to_string_lossy()
-    ));
-    // left by an earlier upgrade whose process has since exited
-    let _ = std::fs::remove_file(&old);
-    std::fs::copy(new, &staged).map_err(|e| format!("write {}: {e}", staged.display()))?;
-    let had_old = dest.exists();
-    if had_old && let Err(e) = std::fs::rename(dest, &old) {
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("move {} aside: {e}", dest.display()));
+impl Drop for Staged {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
     }
-    if let Err(e) = std::fs::rename(&staged, dest) {
-        if had_old {
-            let _ = std::fs::rename(&old, dest);
+}
+
+/// A staged binary moved into place, holding the old one until the upgrade commits or rolls back
+struct Swapped {
+    dest: PathBuf,
+    /// The replaced binary, or none when `dest` did not exist
+    backup: Option<PathBuf>,
+}
+
+impl Swapped {
+    /// Unix renames over `dest` atomically; the old file stays reachable through a hard link
+    /// (or a copy where links fail) so a rollback can put it back
+    #[cfg(unix)]
+    fn install(staged: &Staged) -> Result<Self, String> {
+        let dest = &staged.dest;
+        let backup = if dest.is_file() {
+            let backup = sibling(dest, "previous");
+            let _ = std::fs::remove_file(&backup);
+            std::fs::hard_link(dest, &backup)
+                .or_else(|_| std::fs::copy(dest, &backup).map(|_| ()))
+                .map_err(|e| format!("keep a copy of {}: {e}", dest.display()))?;
+            Some(backup)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(&staged.path, dest) {
+            if let Some(b) = &backup {
+                let _ = std::fs::remove_file(b);
+            }
+            return Err(format!("replace {}: {e}", dest.display()));
         }
-        let _ = std::fs::remove_file(&staged);
-        return Err(format!("replace {}: {e}", dest.display()));
+        Ok(Self {
+            dest: dest.clone(),
+            backup,
+        })
     }
-    Ok(())
+
+    /// Windows cannot rename over a running executable but can rename it away, so the old
+    /// file moves to `<name>.old` (removed by the next upgrade) and the new one takes its name
+    #[cfg(not(unix))]
+    fn install(staged: &Staged) -> Result<Self, String> {
+        let dest = &staged.dest;
+        let old = dest.with_file_name(format!(
+            "{}.old",
+            dest.file_name().unwrap_or_default().to_string_lossy()
+        ));
+        // left by an earlier upgrade whose process has since exited
+        let _ = std::fs::remove_file(&old);
+        let backup = if dest.exists() {
+            std::fs::rename(dest, &old)
+                .map_err(|e| format!("move {} aside: {e}", dest.display()))?;
+            Some(old)
+        } else {
+            None
+        };
+        if let Err(e) = std::fs::rename(&staged.path, dest) {
+            if let Some(b) = &backup {
+                let _ = std::fs::rename(b, dest);
+            }
+            return Err(format!("replace {}: {e}", dest.display()));
+        }
+        Ok(Self {
+            dest: dest.clone(),
+            backup,
+        })
+    }
+
+    /// Puts the old binary back, or removes the new one when there was none
+    fn rollback(self) -> Result<(), String> {
+        let restored = match &self.backup {
+            Some(b) => {
+                if cfg!(not(unix)) {
+                    let _ = std::fs::remove_file(&self.dest);
+                }
+                std::fs::rename(b, &self.dest)
+            }
+            None => std::fs::remove_file(&self.dest),
+        };
+        restored.map_err(|e| format!("restore {}: {e}", self.dest.display()))
+    }
+
+    /// Drops the old binary; on Windows a running one stays as `.old` until the next upgrade
+    fn commit(self) {
+        if let Some(b) = &self.backup {
+            let _ = std::fs::remove_file(b);
+        }
+    }
+}
+
+/// Moves the staged generator, then warpspec, into place; when warpspec fails, the generator
+/// is rolled back, so both old binaries stay
+fn install_pair(generator: Option<Staged>, bin: Staged) -> Result<(), String> {
+    let gen_swap = generator.as_ref().map(Swapped::install).transpose()?;
+    match Swapped::install(&bin) {
+        Ok(bin_swap) => {
+            bin_swap.commit();
+            if let Some(g) = gen_swap {
+                g.commit();
+            }
+            Ok(())
+        }
+        Err(e) => match gen_swap.map(Swapped::rollback).transpose() {
+            Ok(_) => Err(format!("{e}; nothing was replaced")),
+            Err(r) => Err(format!("{e}; {r}, so tla-gpu-gen is from the new release")),
+        },
+    }
 }
 
 #[cfg(test)]
@@ -780,7 +938,23 @@ mod tests {
         assert!(v("0.3.0-rc.1") < v("0.3.0-rc.1.x"));
         assert_eq!(v("v1.2.3"), v("1.2.3"));
         assert_eq!(v("1.2.3").tag(), "v1.2.3");
-        for bad in ["", "1.2", "1.2.3.4", "v1.x.3", "1.2.3-", "1.2.3-a..b"] {
+        for bad in [
+            "",
+            "1.2",
+            "1.2.3.4",
+            "v1.x.3",
+            "1.2.3-",
+            "1.2.3-a..b",
+            "1.2.3+build.1",
+            "99.0.0-rc/name",
+            "1.2.3 ",
+            " 1.2.3",
+            "01.2.3",
+            "1.+2.3",
+            "1.2.3-rc.01",
+            "1.2.3-\"x",
+            "vv1.2.3",
+        ] {
             assert!(Version::parse(bad).is_err(), "{bad} parsed");
         }
         assert_eq!(status(&v("0.2.1"), &v("0.3.0")), Status::Available);
@@ -827,6 +1001,75 @@ mod tests {
         assert_eq!(legacy_gen_choice(true, false), LegacyGen::Remove);
         assert_eq!(legacy_gen_choice(false, true), LegacyGen::Ask);
         assert_eq!(legacy_gen_choice(false, false), LegacyGen::Keep);
+    }
+
+    /// A failure moving warpspec into place puts the old generator back, or removes the new one
+    /// when there was none, so the two binaries never come from different releases
+    #[cfg(unix)]
+    #[test]
+    fn failed_second_swap_keeps_both_old_binaries() {
+        for had_gen in [true, false] {
+            let t = tempfile::tempdir().unwrap();
+            let new = t.path().join("new");
+            let dir = t.path().join("bin");
+            std::fs::create_dir_all(&new).unwrap();
+            // a non-empty directory where warpspec goes: renaming a file over it fails
+            std::fs::create_dir_all(dir.join("warpspec")).unwrap();
+            std::fs::write(dir.join("warpspec/keep"), "old warpspec").unwrap();
+            if had_gen {
+                std::fs::write(dir.join("tla-gpu-gen"), "old gen").unwrap();
+            }
+            std::fs::write(new.join("tla-gpu-gen"), "new gen").unwrap();
+            std::fs::write(new.join("warpspec"), "new warpspec").unwrap();
+
+            let generator =
+                Staged::write(&new.join("tla-gpu-gen"), &dir.join("tla-gpu-gen")).unwrap();
+            let bin = Staged::write(&new.join("warpspec"), &dir.join("warpspec")).unwrap();
+            let err = install_pair(Some(generator), bin).unwrap_err();
+            assert!(err.contains("nothing was replaced"), "{err}");
+
+            let mut names: Vec<_> = std::fs::read_dir(&dir)
+                .unwrap()
+                .map(|e| e.unwrap().file_name().into_string().unwrap())
+                .collect();
+            names.sort();
+            if had_gen {
+                assert_eq!(names, ["tla-gpu-gen", "warpspec"]);
+                assert_eq!(
+                    std::fs::read_to_string(dir.join("tla-gpu-gen")).unwrap(),
+                    "old gen"
+                );
+            } else {
+                assert_eq!(names, ["warpspec"]);
+            }
+            assert_eq!(
+                std::fs::read_to_string(dir.join("warpspec/keep")).unwrap(),
+                "old warpspec"
+            );
+        }
+    }
+
+    /// A link or directory named tla-gpu-gen in an archive is an error, not a release that
+    /// dropped the generator
+    #[cfg(unix)]
+    #[test]
+    fn non_file_archive_entries_are_refused() {
+        let t = tempfile::tempdir().unwrap();
+        std::fs::write(t.path().join("warpspec"), "bin").unwrap();
+        std::os::unix::fs::symlink("/etc/passwd", t.path().join("tla-gpu-gen")).unwrap();
+        std::fs::create_dir(t.path().join("dir")).unwrap();
+        assert!(
+            archive_entry(t.path(), "warpspec", "a.tar.gz")
+                .unwrap()
+                .is_some()
+        );
+        assert!(
+            archive_entry(t.path(), "missing", "a.tar.gz")
+                .unwrap()
+                .is_none()
+        );
+        assert!(archive_entry(t.path(), "tla-gpu-gen", "a.tar.gz").is_err());
+        assert!(archive_entry(t.path(), "dir", "a.tar.gz").is_err());
     }
 
     #[test]

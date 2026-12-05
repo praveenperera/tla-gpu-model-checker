@@ -16,13 +16,12 @@ tag=$1
 version=${tag#v}
 dir=$(cd "$(dirname "$0")" && pwd)
 
-case "$version" in
-    [0-9]*.[0-9]*.[0-9]*) ;;
-    *)
-        echo "render.sh: $tag is not a release tag such as v0.3.0" >&2
-        exit 1
-        ;;
-esac
+# the version goes into Ruby strings, URLs and a sed replacement, so only a whole release
+# version passes: MAJOR.MINOR.PATCH with an optional -PRERELEASE of [0-9A-Za-z.-]
+if ! printf '%s\n' "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'; then
+    echo "render.sh: $tag is not a release tag such as v0.3.0 or v0.3.0-rc.1" >&2
+    exit 1
+fi
 
 td=$(mktemp -d)
 trap 'rm -rf "$td"' EXIT
@@ -40,8 +39,7 @@ for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu
     # sha256sum lines, "<hash>  <file>" or "<hash> *<file>" in binary mode
     sha=$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1 }' "$sums")
     case "$sha" in
-        [0-9a-f]*) ;;
-        *) sha="" ;;
+        "" | *[!0-9a-f]*) sha="" ;;
     esac
     if [ "${#sha}" -ne 64 ]; then
         echo "render.sh: $sums lists no single SHA-256 for $archive" >&2

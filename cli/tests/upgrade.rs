@@ -117,20 +117,36 @@ fn fake_binary(name: &str, version: &str) -> String {
     format!("#!/bin/sh\necho \"{name} {version}\"\n")
 }
 
-/// Publishes `tag` for this target: a .tar.gz holding a fake warpspec and, with `with_gen`, a
-/// fake tla-gpu-gen, and SHA256SUMS.txt listing it. Returns the archive's bytes
-fn publish(server: &Server, work: &Path, tag: &str, with_gen: bool) -> Vec<u8> {
+/// What a published archive holds under the name tla-gpu-gen
+#[derive(Clone, Copy)]
+enum Gen {
+    Shipped,
+    Omitted,
+    /// A symbolic link, which is neither a generator nor its absence
+    Link,
+}
+
+/// Publishes `tag` for this target: a .tar.gz holding a fake warpspec and `generator`, and
+/// SHA256SUMS.txt listing it. Returns the archive's bytes
+fn publish(server: &Server, work: &Path, tag: &str, generator: Gen) -> Vec<u8> {
     let version = tag.trim_start_matches('v');
     let stage = work.join(format!("stage-{tag}"));
     std::fs::create_dir_all(&stage).unwrap();
     let mut members = vec!["warpspec"];
     write_exe(&stage.join("warpspec"), &fake_binary("warpspec", version));
-    if with_gen {
-        write_exe(
-            &stage.join("tla-gpu-gen"),
-            &fake_binary("tla-gpu-gen", version),
-        );
-        members.push("tla-gpu-gen");
+    match generator {
+        Gen::Shipped => {
+            write_exe(
+                &stage.join("tla-gpu-gen"),
+                &fake_binary("tla-gpu-gen", version),
+            );
+            members.push("tla-gpu-gen");
+        }
+        Gen::Omitted => {}
+        Gen::Link => {
+            std::os::unix::fs::symlink("warpspec", stage.join("tla-gpu-gen")).unwrap();
+            members.push("tla-gpu-gen");
+        }
     }
     let name = format!("warpspec-{tag}-{}.tar.gz", triple());
     let archive = work.join(&name);
@@ -245,7 +261,7 @@ fn verified_release_replaces_both_binaries() {
     let exe = install(&bin);
     write_exe(&bin.join("tla-gpu-gen"), "old generator");
     server.latest("v99.0.0");
-    publish(&server, t.path(), "v99.0.0", true);
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
 
     let out = upgrade(&server, &exe, t.path(), &["--yes"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -298,7 +314,7 @@ fn tampered_archive_leaves_the_install_alone() {
     write_exe(&bin.join("tla-gpu-gen"), "old generator");
     let before = std::fs::read(&exe).unwrap();
     server.latest("v99.0.0");
-    let mut bytes = publish(&server, t.path(), "v99.0.0", true);
+    let mut bytes = publish(&server, t.path(), "v99.0.0", Gen::Shipped);
     // a flipped byte after the checksums were published
     let last = bytes.len() - 1;
     bytes[last] ^= 0xff;
@@ -328,7 +344,7 @@ fn archive_missing_from_the_checksums_is_refused() {
     let exe = install(&t.path().join("bin"));
     let before = std::fs::read(&exe).unwrap();
     server.latest("v99.0.0");
-    publish(&server, t.path(), "v99.0.0", true);
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
     server.put(
         "/download/v99.0.0/SHA256SUMS.txt",
         format!("{}  something-else.tar.gz\n", "1".repeat(64)),
@@ -349,7 +365,7 @@ fn older_release_checks_its_own_sha256() {
     let server = Server::start();
     let t = tmp();
     let exe = install(&t.path().join("bin"));
-    let bytes = publish(&server, t.path(), "v0.0.1", true);
+    let bytes = publish(&server, t.path(), "v0.0.1", Gen::Shipped);
     server
         .files
         .lock()
@@ -374,7 +390,7 @@ fn legacy_generator_is_kept_unless_asked() {
     let t = tmp();
     server.latest("v99.0.0");
     // the release after the fold ships warpspec alone
-    publish(&server, t.path(), "v99.0.0", false);
+    publish(&server, t.path(), "v99.0.0", Gen::Omitted);
 
     let bin = t.path().join("kept");
     let exe = install(&bin);
@@ -410,7 +426,7 @@ fn shipped_generator_is_never_removed() {
     let server = Server::start();
     let t = tmp();
     server.latest("v99.0.0");
-    publish(&server, t.path(), "v99.0.0", true);
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
     let bin = t.path().join("bin");
     let exe = install(&bin);
     write_exe(&bin.join("tla-gpu-gen"), "old generator");
@@ -427,7 +443,7 @@ fn package_manager_installs_get_their_own_command() {
     let server = Server::start();
     let t = tmp();
     server.latest("v99.0.0");
-    publish(&server, t.path(), "v99.0.0", true);
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
 
     let cases = [
         (
@@ -489,4 +505,86 @@ fn package_manager_installs_get_their_own_command() {
     );
     let out = upgrade(&server, &link, t.path(), &["--yes", "--force"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+}
+
+/// `--remove-legacy-gen` on an install at the latest release removes the generator only once
+/// that release's verified archive shows it ships none
+#[test]
+fn legacy_generator_removed_at_the_current_version() {
+    let server = Server::start();
+    let t = tmp();
+    let tag = format!("v{INSTALLED}");
+    server.latest(&tag);
+    publish(&server, t.path(), &tag, Gen::Omitted);
+    let bin = t.path().join("bin");
+    let exe = install(&bin);
+    let before = std::fs::read(&exe).unwrap();
+    write_exe(&bin.join("tla-gpu-gen"), "legacy generator");
+
+    let out = upgrade(&server, &exe, t.path(), &["--remove-legacy-gen"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert!(!bin.join("tla-gpu-gen").exists(), "{}", text(&out));
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
+
+    // a current release that still ships the generator keeps it, and says so
+    let server = Server::start();
+    server.latest(&tag);
+    publish(&server, &t.path().join("shipped"), &tag, Gen::Shipped);
+    write_exe(&bin.join("tla-gpu-gen"), "generator");
+    let out = upgrade(&server, &exe, t.path(), &["--remove-legacy-gen"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("still ships it"));
+    assert_eq!(
+        std::fs::read_to_string(bin.join("tla-gpu-gen")).unwrap(),
+        "generator"
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
+}
+
+/// A tla-gpu-gen entry that is a link is refused before anything changes, never read as a
+/// release without a generator that `--remove-legacy-gen` may act on
+#[test]
+fn linked_generator_entry_is_refused() {
+    let server = Server::start();
+    let t = tmp();
+    server.latest("v99.0.0");
+    publish(&server, t.path(), "v99.0.0", Gen::Link);
+    let bin = t.path().join("bin");
+    let exe = install(&bin);
+    let before = std::fs::read(&exe).unwrap();
+    write_exe(&bin.join("tla-gpu-gen"), "old generator");
+
+    let out = upgrade(&server, &exe, t.path(), &["--yes", "--remove-legacy-gen"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("tla-gpu-gen is not a regular file"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
+    assert_eq!(
+        std::fs::read_to_string(bin.join("tla-gpu-gen")).unwrap(),
+        "old generator"
+    );
+}
+
+/// A tag with build metadata names no release asset, so it is refused rather than fetched as
+/// the release without it
+#[test]
+fn tag_with_build_metadata_is_refused() {
+    let server = Server::start();
+    let t = tmp();
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
+    let exe = install(&t.path().join("bin"));
+    let before = std::fs::read(&exe).unwrap();
+    let out = upgrade(
+        &server,
+        &exe,
+        t.path(),
+        &["--yes", "--version", "v99.0.0+build.1"],
+    );
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(String::from_utf8_lossy(&out.stderr).contains("is not a version"));
+    assert!(!server.requested(".tar.gz"));
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
 }

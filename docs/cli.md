@@ -150,13 +150,13 @@ warpspec upgrade --check    # only report whether a newer release exists
 warpspec upgrade --version v0.3.0
 ```
 
-`warpspec upgrade` downloads this platform's archive from the GitHub release, checks its SHA-256 against the release's `SHA256SUMS.txt` (or, for releases before 0.3, the archive's own `.sha256`), runs the new `warpspec --version`, and only then replaces `tla-gpu-gen` and `warpspec` where they are installed. Each binary is written beside the old one and renamed over it, so a failed or interrupted upgrade leaves the old command working. A checksum mismatch, or an archive the checksums do not list, stops it before anything is replaced.
+`warpspec upgrade` downloads this platform's archive from the GitHub release, checks its SHA-256 against the release's `SHA256SUMS.txt` (or, for releases before 0.3, the archive's own `.sha256`), runs the new `warpspec --version`, and only then replaces `tla-gpu-gen` and `warpspec` where they are installed. Both new binaries are written beside the old ones before either is replaced, and if `warpspec` cannot be replaced, the old `tla-gpu-gen` is put back, so the two always come from the same release. A checksum mismatch, an archive the checksums do not list, or a `tla-gpu-gen` in the archive that is not a regular file stops it before anything is replaced. A tag must be `vMAJOR.MINOR.PATCH` with an optional `-PRERELEASE`.
 
 It asks before replacing anything when run at a terminal; `--yes` (`-y`) skips the question. Without `--version` it does nothing when the installed version is already the latest release. `--version TAG` installs that release even if it is older.
 
 An install a package manager owns is left to it, and `upgrade` prints the command to run instead: `brew upgrade warpspec` for Homebrew, `npm install -g warpspec@latest` for npm, and `cargo install --locked --force ...` for `~/.cargo/bin`, which `--force` replaces anyway.
 
-A release that no longer ships `tla-gpu-gen` leaves the old one beside `warpspec`. `--remove-legacy-gen` removes it, and at a terminal `upgrade` asks; `--yes` never removes it.
+A release that no longer ships `tla-gpu-gen` leaves the old one beside `warpspec`. `--remove-legacy-gen` removes it, and at a terminal `upgrade` asks; `--yes` never removes it. Once `warpspec` is already at the latest release, `warpspec upgrade --remove-legacy-gen` removes it only after checking that release's archive ships no `tla-gpu-gen`.
 
 `WARPSPEC_UPGRADE_API` and `WARPSPEC_UPGRADE_DOWNLOAD` point the release lookup (`{api}/releases/latest`) and the downloads (`{download}/{tag}/{asset}`) at a mirror.
 

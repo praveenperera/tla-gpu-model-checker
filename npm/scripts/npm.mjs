@@ -139,8 +139,11 @@ function crateVersions() {
   return out;
 }
 
-/** The root Cargo.toml's [workspace.dependencies] table, up to the next table */
-const WORKSPACE_DEPS = /\[workspace\.dependencies\][^[]*/;
+/**
+ * The root Cargo.toml's [workspace.dependencies] table, from its header line to the next
+ * table header (a line starting with `[`), so a bracket in a comment or an array never ends it
+ */
+const WORKSPACE_DEPS = /^[ \t]*\[workspace\.dependencies\][ \t]*(?:#.*)?$[\s\S]*?(?=^[ \t]*\[|(?![\s\S]))/m;
 
 /** Every mismatch between the crates, the packages and `want` */
 function versionProblems(/** @type {string} */ want) {
