@@ -333,3 +333,308 @@ fn the_first_failure_in_tlc_order_names_the_verdict_with_or_without_a_trace() {
         }
     }
 }
+
+/// A duplicate SYMMETRY orbit or VIEW in the same level whose copy fails `C` is discarded by
+/// TLC after keeping the representative; ordered replay must continue to the next level where
+/// `x = 2` fails `B` before `x = 3` fails `A` (exit 12, trace `x = 0, 1, 2`, 4 generated, 3
+/// distinct, 0 queued, depth 3)
+#[test]
+fn duplicate_orbit_and_view_do_not_cut_replay_short() {
+    let orbit_tla = "---- MODULE DuplicateOrbit ----\n\
+EXTENDS Naturals, TLC\n\
+CONSTANTS S, a, b\n\
+VARIABLE x, y\n\
+Init == x = 0 /\\ y = a\n\
+D1 == x = 0 /\\ x' = 1 /\\ y' = a\n\
+D2 == x = 0 /\\ x' = 1 /\\ y' = b\n\
+First == x = 1 /\\ x' = 2 /\\ y' = a\n\
+Second == x = 1 /\\ x' = 3 /\\ y' = a\n\
+A == x # 3\n\
+B == x # 2\n\
+C == x # 1 \\/ y = a\n\
+V == x\n\
+Sym == Permutations(S)\n\
+Next == D1 \\/ D2 \\/ First \\/ Second\n\
+====\n";
+    let orbit_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANTS A B C\nCONSTANTS S = {a, b} a = a b = b\nSYMMETRY Sym\n";
+    let view_tla = "---- MODULE DuplicateView ----\n\
+EXTENDS Naturals, TLC\n\
+VARIABLE x, y\n\
+Init == x = 0 /\\ y = 0\n\
+D1 == x = 0 /\\ x' = 1 /\\ y' = 0\n\
+D2 == x = 0 /\\ x' = 1 /\\ y' = 1\n\
+First == x = 1 /\\ x' = 2 /\\ y' = 0\n\
+Second == x = 1 /\\ x' = 3 /\\ y' = 0\n\
+A == x # 3\n\
+B == x # 2\n\
+C == x # 1 \\/ y = 0\n\
+V == x\n\
+Next == D1 \\/ D2 \\/ First \\/ Second\n\
+====\n";
+    let view_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANTS A B C\nVIEW V\n";
+    let orbit_modes: [&[&str]; 4] = [
+        &["--threads", "1"],
+        &["--threads", "2"],
+        &["--threads", "1", "--compact", "16", "--slots", "64"],
+        &[
+            "--threads",
+            "1",
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill-ram",
+            "0",
+            "--spill",
+            "SPILL",
+        ],
+    ];
+    for b in BACKENDS {
+        for mode in orbit_modes {
+            for no_trace in [false, true] {
+                let at = format!("DuplicateOrbit {b} {mode:?} no_trace={no_trace}");
+                let dir = tempfile::tempdir().expect("a temp dir");
+                let (p, c) = write_spec(dir.path(), "DuplicateOrbit", orbit_tla, orbit_cfg);
+                let spill = dir.path().join("spill");
+                let mut args = vec![
+                    "check",
+                    arg(&p),
+                    arg(&c),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                for a in mode {
+                    args.push(if *a == "SPILL" { arg(&spill) } else { a });
+                }
+                if no_trace {
+                    args.push("--no-trace");
+                }
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
+                if !no_trace {
+                    let xs: Vec<i64> = v["trace"]
+                        .as_array()
+                        .expect("a trace")
+                        .iter()
+                        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                        .collect();
+                    assert_eq!(xs, [0, 1, 2], "{at}: {v}");
+                }
+                let stop = &v["runner"]["stopped_bfs"];
+                let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
+                    .iter()
+                    .map(|k| stop[*k].clone())
+                    .collect();
+                assert_eq!(got, [4, 3, 0, 3].map(Value::from), "{at}: {v}");
+            }
+        }
+        // VIEW is supported on the rustc CPU backend in exact mode
+        if b == "rustc" {
+            for threads in ["1", "2"] {
+                for no_trace in [false, true] {
+                    let at = format!("DuplicateView {b} threads={threads} no_trace={no_trace}");
+                    let dir = tempfile::tempdir().expect("a temp dir");
+                    let (p, c) = write_spec(dir.path(), "DuplicateView", view_tla, view_cfg);
+                    let mut args = vec![
+                        "check",
+                        arg(&p),
+                        arg(&c),
+                        "--cpu",
+                        "--cpu-backend",
+                        b,
+                        "--threads",
+                        threads,
+                        "--json",
+                    ];
+                    if no_trace {
+                        args.push("--no-trace");
+                    }
+                    let out = run(&args);
+                    let v = json(&out);
+                    assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                    assert_eq!(v["violation"]["property"], "B", "{at}: {v}");
+                    if !no_trace {
+                        let xs: Vec<i64> = v["trace"]
+                            .as_array()
+                            .expect("a trace")
+                            .iter()
+                            .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                            .collect();
+                        assert_eq!(xs, [0, 1, 2], "{at}: {v}");
+                    }
+                    let stop = &v["runner"]["stopped_bfs"];
+                    let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
+                        .iter()
+                        .map(|k| stop[*k].clone())
+                        .collect();
+                    assert_eq!(got, [4, 3, 0, 3].map(Value::from), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// An ordinary pruned successor that passes checks before a kept failing successor must still
+/// be counted in the closing generated total on both JIT and rustc across exact, compact and
+/// spill (TLC: exit 12, trace `x = 0, 2`, 3 generated, 2 distinct, 0 queued, depth 2)
+#[test]
+fn pruned_successor_before_kept_failure_counts_as_generated() {
+    let tla = "---- MODULE PruneBeforeKept ----\n\
+EXTENDS Naturals, TLC\n\
+VARIABLE x\n\
+Init == x = 0\n\
+Prune == x' = 1\n\
+Bad == x' = 2\n\
+Keep == x # 1\n\
+Inv == x # 2\n\
+Next == Prune \\/ Bad\n\
+====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\nCONSTRAINT Keep\n";
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "16", "--slots", "64"],
+        &[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill-ram",
+            "0",
+            "--spill",
+            "SPILL",
+        ],
+    ];
+    for b in BACKENDS {
+        for mode in modes {
+            for no_trace in [false, true] {
+                let at = format!("PruneBeforeKept {b} {mode:?} no_trace={no_trace}");
+                let dir = tempfile::tempdir().expect("a temp dir");
+                let (p, c) = write_spec(dir.path(), "PruneBeforeKept", tla, cfg);
+                let spill = dir.path().join("spill");
+                let mut args = vec![
+                    "check",
+                    arg(&p),
+                    arg(&c),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                for a in mode {
+                    args.push(if *a == "SPILL" { arg(&spill) } else { a });
+                }
+                if no_trace {
+                    args.push("--no-trace");
+                }
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(12), "{at}: {v}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+                if !no_trace {
+                    let xs: Vec<i64> = v["trace"]
+                        .as_array()
+                        .expect("a trace")
+                        .iter()
+                        .map(|s| s["vars"]["x"].as_i64().expect("x"))
+                        .collect();
+                    assert_eq!(xs, [0, 2], "{at}: {v}");
+                }
+                let stop = &v["runner"]["stopped_bfs"];
+                let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
+                    .iter()
+                    .map(|k| stop[*k].clone())
+                    .collect();
+                assert_eq!(got, [3, 2, 0, 2].map(Value::from), "{at}: {v}");
+            }
+        }
+    }
+}
+
+/// When the first action of Next raises Assert before a second action that fails an invariant,
+/// TLC exits 14 with 1 generated, 1 distinct, 0 queued, depth 1 (in both `check` and `tlc`)
+#[test]
+fn earliest_next_fault_reports_tlc_stop_totals() {
+    let tla = "---- MODULE EarlyFault ----\n\
+EXTENDS Naturals, TLC\n\
+VARIABLE x\n\
+Init == x = 0\n\
+Early == x = 0 /\\ Assert(FALSE, \"early\") /\\ x' = 1\n\
+Bad == x = 0 /\\ x' = 2\n\
+Inv == x # 2\n\
+Next == Early \\/ Bad\n\
+====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    let modes: [&[&str]; 3] = [
+        &[],
+        &["--compact", "16", "--slots", "64"],
+        &[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill-ram",
+            "0",
+            "--spill",
+            "SPILL",
+        ],
+    ];
+    for b in BACKENDS {
+        for mode in modes {
+            for no_trace in [false, true] {
+                let at = format!("EarlyFault {b} {mode:?} no_trace={no_trace}");
+                let dir = tempfile::tempdir().expect("a temp dir");
+                let (p, c) = write_spec(dir.path(), "EarlyFault", tla, cfg);
+                let spill = dir.path().join("spill");
+                let mut args = vec![
+                    "check",
+                    arg(&p),
+                    arg(&c),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                for a in mode {
+                    args.push(if *a == "SPILL" { arg(&spill) } else { a });
+                }
+                if no_trace {
+                    args.push("--no-trace");
+                }
+                let out = run(&args);
+                let v = json(&out);
+                assert_eq!(out.status.code(), Some(14), "{at}: {v}");
+                let stop = &v["runner"]["stopped_bfs"];
+                let got: Vec<Value> = ["generated", "distinct", "queue", "depth"]
+                    .iter()
+                    .map(|k| stop[*k].clone())
+                    .collect();
+                assert_eq!(got, [1, 1, 0, 1].map(Value::from), "{at}: {v}");
+            }
+        }
+        let dir = tempfile::tempdir().expect("a temp dir");
+        write_spec(dir.path(), "EarlyFault", tla, cfg);
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(["tlc", "-config", "EarlyFault.cfg", "EarlyFault"])
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", cache_dir())
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", b)
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec tlc");
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(14), "{b}: {text}");
+        assert!(
+            text.contains("1 states generated, 1 distinct states found, 0 states left on queue."),
+            "{b}: {text}"
+        );
+        assert!(
+            text.contains("The depth of the complete state graph search is 1."),
+            "{b}: {text}"
+        );
+    }
+}

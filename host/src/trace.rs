@@ -875,8 +875,9 @@ pub enum LevelFirst {
     /// A new successor that fails an invariant with `code` at `end`, with the search's
     /// totals where TLC stops on it
     Invariant { code: u32, end: InvariantEnd, at: StopCounts },
-    /// An error TLC raises too, such as a false Assert, which every layout raises
-    Error,
+    /// An error TLC raises too, such as a false Assert, which every layout raises, with the
+    /// search's totals where TLC stops on it and how it failed
+    Error { at: StopCounts, fault: Failed },
     /// A value outside the state encoding, which a wider layout may hold and TLC carries on
     /// past, or a failure the level's ranking does not weigh, so a wider run settles it
     Unsettled,
@@ -943,6 +944,10 @@ impl<P: Spec> GenSink<P::St> for FirstMet<'_, P> {
     }
 
     fn overflow(&mut self) {
+        if self.met.is_none() {
+            // an evaluation error or overflow while building a successor produces no state
+            self.generated = self.generated.saturating_sub(1);
+        }
         self.meet(Met::Fault);
     }
 
@@ -986,6 +991,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
             let mut here = FpSet::default();
             // the new states the level's successors found before the one the search stops on
             let mut found = 0u64;
+            let mut level_generated = generated;
             for (i, (s, _)) in level.iter().enumerate() {
                 // each state's slots read the registers the search expanded it with
                 let restore = || {
@@ -997,7 +1003,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
                 restore();
                 let mut first = FirstMet::<P> { met: None, weigh_property: over, generated: 0, new: 0, checks, seen: &seen, here: &mut here, spec: std::marker::PhantomData };
                 P::successors(s, false, &mut first);
-                generated = generated.saturating_add(first.generated);
+                level_generated = level_generated.saturating_add(first.generated);
                 found += first.new;
                 // TLC's totals where it stops on a successor of the level's state `i`: the
                 // states found so far, the failing one if kept, the depth of states actually
@@ -1005,7 +1011,7 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
                 // its queue the level's states after `i` and the new ones before the failing one
                 let at = |failing_kept: bool| StopCounts {
                     depth: if found > 0 { d + 2 } else { d + 1 },
-                    generated,
+                    generated: level_generated,
                     distinct: seen.len() as u64 + found,
                     queue: (level.len() - i - 1) as u64 + found - u64::from(failing_kept),
                 };
@@ -1030,13 +1036,14 @@ pub fn level_first<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<Leve
                         restore();
                         // the first slot that fails is the one its first fault came from
                         return Some(match P::overflow_action(s, checks).and_then(|a| a.failed()) {
-                            Some(f) if f.fault != Fault::Overflow => LevelFirst::Error,
+                            Some(fault) if fault.fault != Fault::Overflow => LevelFirst::Error { at: at(false), fault },
                             _ => LevelFirst::Unsettled,
                         });
                     }
                 }
             }
-            return Some(LevelFirst::Unsettled);
+            // every candidate failure disappeared after representative deduplication (e.g. a
+            // duplicate SYMMETRY orbit or VIEW in the same level), so continue to the next level
         }
         let mut next = Vec::new();
         for o in expanded.chunks {
@@ -2482,6 +2489,7 @@ pub(crate) mod tests {
                 summary: None,
                 initial: false,
                 at: None,
+                settled_target: None,
             };
             let err = traced::<MultiInv>(
                 Err(color_eyre::Report::new(initial_stop)),

@@ -174,9 +174,9 @@ enum End {
 enum Fault<St> {
     /// The error bits of its last step and the code of the first invariant that failed
     Safety { err: u64, code: u32 },
-    /// A PROPERTY conjunct false on its initial state or on its last step, by index into the
-    /// model's initial-state or `[][A]_v` conjuncts
-    Property(PropertyKind, usize),
+    /// A `[][A]_v` PROPERTY conjunct false on its last step, by index into the model's
+    /// `[][A]_v` conjuncts (TLC's simulator does not check initial-state PROPERTY predicates)
+    ActionProperty(usize),
     /// Evaluating the `[][A]_v` conjunct at this index on its last step raised an error TLC
     /// raises too, a false Assert or another
     PropertyError(usize, Raised),
@@ -302,13 +302,13 @@ fn action_fault<P: Spec>(cur: &P::St, ex: &Expansion<P::St>, bits: &mut Vec<u64>
                 return Some((StepTo::Kept(j), error(k, crate::generated::Fault::from_code(P::step_fault(cur, t)))));
             }
             if !bit(bits, a) {
-                return Some((StepTo::Kept(j), Fault::Property(PropertyKind::Action, k)));
+                return Some((StepTo::Kept(j), Fault::ActionProperty(k)));
             }
         }
     }
     ex.pruned.iter().find_map(|&p| match PrunedFail::parse::<P>(p) {
         PrunedFail::Property { k, error: Some(f) } => Some((StepTo::Pruned(p), error(k, Some(f)))),
-        PrunedFail::Property { k, error: None } => Some((StepTo::Pruned(p), Fault::Property(PropertyKind::Action, k))),
+        PrunedFail::Property { k, error: None } => Some((StepTo::Pruned(p), Fault::ActionProperty(k))),
         PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
     })
 }
@@ -586,20 +586,8 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         return finish::<P>(f, traced, summary(&Tally::default(), None));
     }
 
-    // so are the state predicates of the PROPERTIES on the kept initial states, as the search
-    // checks them. TLC's simulator never starts a behavior from a state the CONSTRAINT prunes,
-    // so it checks no PROPERTY there, unlike the breadth-first and depth-first searches
-    if props && !live.init.is_empty() {
-        let mut bits = vec![0; live.state_atoms.div_ceil(64).max(1)];
-        for s in P::init() {
-            bits.fill(0);
-            liveness::atom_error::<P>(0, P::live_state(s, true, &mut bits), false)?;
-            if let Some(k) = live.init.iter().position(|&(_, a)| !bit(&bits, a)) {
-                let f = Failure { trace_id: 0, fault: Fault::Property(PropertyKind::Initial, k), states: vec![*s], end: End::Kept, regs: Vec::new() };
-                return finish::<P>(f, traced, summary(&Tally::default(), None));
-            }
-        }
-    }
+    // TLC's simulator checks invariants on initial states, never initial-state PROPERTY
+    // predicates (neither on kept nor on pruned initial states)
 
     // a CONSTRAINT or VIEW error on a later initial state stops once earlier ones are checked
     crate::generated::init_error::<P>()?;
@@ -646,16 +634,13 @@ fn finish<P: Spec>(f: Failure<P::St>, traced: bool, mut summary: Value) -> Resul
     match f.fault {
         Fault::Safety { err, code } => Err(stopped::<P>(err, code, f.states, f.end, &f.regs, traced, summary)),
         Fault::Atom(e) => Err(e),
-        Fault::Property(kind, k) => {
-            let property = match kind {
-                PropertyKind::Initial => live.init[k].0,
-                PropertyKind::Action => live.action[k].0,
-            };
+        Fault::ActionProperty(k) => {
+            let property = live.action[k].0;
             summary["status"] = json!("property_violated");
-            summary["kind"] = json!(kind.name());
+            summary["kind"] = json!(PropertyKind::Action.name());
             summary["property"] = json!(property);
             if traced {
-                match failure_path::<P>(Target::Property(kind, property), f.states, f.end, &f.regs).and_then(|p| trace::render::<P>(&p, None, trace::PrunedChecks::Checked)) {
+                match failure_path::<P>(Target::Property(PropertyKind::Action, property), f.states, f.end, &f.regs).and_then(|p| trace::render::<P>(&p, None, trace::PrunedChecks::Checked)) {
                     Ok(r) => {
                         eprint!("{}", r.text);
                         summary["violation"] = r.json["violation"].clone();
@@ -747,7 +732,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
     };
 
     // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, at: None })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, at: None, settled_target: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

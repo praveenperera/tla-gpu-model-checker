@@ -371,3 +371,85 @@ fn an_initial_property_error_does_not_hide_an_earlier_false_one() {
         }
     }
 }
+
+/// On one initial state `x = 0`, `P` is false and `Q` raises Assert. TLC checks PROPERTIES in
+/// cfg order per state, so `PROPERTIES P Q` reports `P` (exit 13) while `PROPERTIES Q P`
+/// reports `Q`'s error (exit 75); a temporal atom that errs on `x = 0` also must not hide an
+/// initial-state predicate `P` that is false on `x = 0`
+#[test]
+fn initial_properties_respect_cfg_order_on_one_state() {
+    let tla = "---- MODULE InitPropOrder ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nP == x # 0\nQ == IF x = 0 THEN Assert(FALSE, \"later property\") ELSE TRUE\n====\n";
+    let pq_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES P Q\n";
+    let qp_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES Q P\n";
+    let temp_tla = "---- MODULE InitPropAfterTemporal ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nT == <>(IF x = 0 THEN Assert(FALSE, \"temporal\") ELSE TRUE)\nP == x # 0\n====\n";
+    let temp_cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTIES T P\n";
+    for b in BACKENDS {
+        for mode in [&[][..], &["--no-trace"][..]] {
+            let at = format!("PQ {b} {mode:?}");
+            let (code, v) = check("InitPropOrder", tla, pq_cfg, b, mode);
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["kind"], "initial", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+            if mode.is_empty() {
+                assert_eq!(xs(&v), [0], "{at}: {v}");
+            }
+
+            let at = format!("QP {b} {mode:?}");
+            let (code, v) = check("InitPropOrder", tla, qp_cfg, b, mode);
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+
+            let at = format!("TP {b} {mode:?}");
+            let (code, v) = check("InitPropAfterTemporal", temp_tla, temp_cfg, b, mode);
+            assert_eq!(code, Some(13), "{at}: {v}");
+            assert_eq!(v["violation"]["kind"], "initial", "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+        }
+    }
+}
+
+/// TLC `-simulate num=5 -depth 5 -seed 1` does not check initial-state PROPERTY predicates
+/// on kept initial states either: it completes 5 traces (27 generated states) and exits 0
+#[test]
+fn simulation_skips_kept_initial_state_property() {
+    let tla = "---- MODULE SimProps ----\nEXTENDS Naturals, TLC\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nP == x # 0\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nPROPERTY P\n";
+    for b in BACKENDS {
+        let (code, v) = check("SimProps", tla, cfg, b, MODES[5]);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        assert_eq!(v["result"], "ok", "{b}: {v}");
+        assert_eq!(v["simulation"]["traces_completed"], 5, "{b}: {v}");
+        assert_eq!(v["simulation"]["states_generated"], 27, "{b}: {v}");
+    }
+}
+
+/// `warpspec conform` requests `--all-init`, so an earlier initial state failing an invariant
+/// must not cut `Init` before later initial states that the observation log matches
+#[test]
+fn conform_preserves_initial_states_past_failing_invariant() {
+    let tla = "---- MODULE ConformInit ----\nEXTENDS Naturals\nVARIABLE x\nInit == x \\in 0..1\nNext == UNCHANGED x\nInv == x = 1\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nINVARIANT Inv\n";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (p, c) = write_spec(dir.path(), "ConformInit", tla, cfg);
+    let log = dir.path().join("log.jsonl");
+    std::fs::write(&log, "{\"x\":1}\n").expect("write observation log");
+    for b in BACKENDS {
+        for extra in [&[][..], &["--no-invariants"][..]] {
+            let mut args = vec![
+                "conform",
+                arg(&p),
+                arg(&c),
+                arg(&log),
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(0), "{b} {extra:?}: {v}");
+            assert_eq!(v["verdict"], "conforms", "{b} {extra:?}: {v}");
+            assert_eq!(v["matched"], 1, "{b} {extra:?}: {v}");
+        }
+    }
+}

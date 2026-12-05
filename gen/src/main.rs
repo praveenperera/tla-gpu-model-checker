@@ -96,8 +96,8 @@ struct Args {
     /// lowered for the liveness pass; the model's header and the generator's output name them
     #[arg(long)]
     skip_liveness: bool,
-    /// Keep every initial state, not only the first with each VIEW, so that a conformance
-    /// check (`warpspec conform`) can match any state Init allows
+    /// Keep every initial state, without VIEW deduplication or early stops on failing checks,
+    /// so that a conformance check (`warpspec conform`) can match any state Init allows
     #[arg(long)]
     all_init: bool,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
@@ -1987,6 +1987,17 @@ struct InitCheck<'g, 'a, 's> {
 /// a kept state it is [`InitChecked::Undecided`], as is one that reads or sets TLC's
 /// registers, which the run reads as it checks the state, or one whose evaluation would
 /// print, read or write a file through TLC's Java a second time
+/// How Init handles VIEW deduplication and early stops on failing checks
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitPolicy {
+    /// TLC search order: deduplicate by VIEW and cut Init after the first state whose check
+    /// stops TLC
+    Search,
+    /// Complete initial-state list (`--all-init`, for `conform`): keep every initial state
+    /// regardless of VIEW collisions or failing checks on earlier initial states
+    Complete,
+}
+
 /// Where the generator stops reading Init's branches
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum InitEnd {
@@ -3672,6 +3683,11 @@ fn compile_staged(
     // the registers as Init's effects up to that state and the checks before it left them
     g.rt.restart();
     // where the generator stops reading Init's branches
+    let init_policy = if args.all_init {
+        InitPolicy::Complete
+    } else {
+        InitPolicy::Search
+    };
     let mut end = InitEnd::All;
     // where TLC's checks of Init's states stop, as far as the generator can tell
     let mut order = InitOrder::default();
@@ -3837,37 +3853,40 @@ fn compile_staged(
             }
             // an initial state the CONSTRAINT prunes need not fit bounds the CONSTRAINT set,
             // but TLC still checks the invariants and the PROPERTIES' initial-state conjuncts
-            // on it, so the first that fails is recorded for the run to report
+            // on it, so the first that fails is recorded for the run to report; `--all-init`
+            // keeps the full initial-state list without cutting Init on earlier failures
             if !ok {
                 unpacked = true;
-                let checked = init_checks(InitCheck {
-                    g: &g,
-                    assigns,
-                    invariants: &inv_list,
-                    live: &live,
-                    start: Some(&mut start),
-                })?;
-                if let InitChecked::Fails(f) = checked {
-                    let vals = lay
-                        .vars
-                        .iter()
-                        .map(|(n, _)| match assigns.get(n) {
-                            Some(V::C(c)) => c.clone(),
-                            _ => unreachable!("checked constant above"),
-                        })
-                        .collect();
-                    init_pruned.push((f, vals));
-                    let stops = order.met(f, InitClass::Pruned, start.len());
-                    order.seed_may_fail(stops);
-                    if stops {
-                        end = InitEnd::Violated {
-                            next: InitAt {
-                                branch: i,
-                                member: j + 1,
-                            },
-                            constrained: made_effects,
-                        };
-                        break 'brs;
+                if init_policy == InitPolicy::Search {
+                    let checked = init_checks(InitCheck {
+                        g: &g,
+                        assigns,
+                        invariants: &inv_list,
+                        live: &live,
+                        start: Some(&mut start),
+                    })?;
+                    if let InitChecked::Fails(f) = checked {
+                        let vals = lay
+                            .vars
+                            .iter()
+                            .map(|(n, _)| match assigns.get(n) {
+                                Some(V::C(c)) => c.clone(),
+                                _ => unreachable!("checked constant above"),
+                            })
+                            .collect();
+                        init_pruned.push((f, vals));
+                        let stops = order.met(f, InitClass::Pruned, start.len());
+                        order.seed_may_fail(stops);
+                        if stops {
+                            end = InitEnd::Violated {
+                                next: InitAt {
+                                    branch: i,
+                                    member: j + 1,
+                                },
+                                constrained: made_effects,
+                            };
+                            break 'brs;
+                        }
                     }
                 }
                 continue;
@@ -3875,7 +3894,9 @@ fn compile_staged(
             // TLC fingerprints an initial state the CONSTRAINT keeps, so it evaluates the view
             // there, and keeps only the first state found with each view; `--all-init` keeps
             // them all, as a log may start in any of them
-            if let (Some((n, body, _)), Some(vc), false) = (view_def, &view, args.all_init) {
+            if let (Some((n, body, _)), Some(vc), InitPolicy::Search) =
+                (view_def, &view, init_policy)
+            {
                 let mut cx = Cx {
                     init: true,
                     assigns: assigns.clone(),
@@ -3923,44 +3944,46 @@ fn compile_staged(
                 init.push(words);
                 // TLC checks the state as Init finds it, before the next, which the run cannot
                 // do in its place where the next prints or fails, so the generator settles it
-                // now
-                let checked = init_checks(InitCheck {
-                    g: &g,
-                    assigns,
-                    invariants: &inv_list,
-                    live: &live,
-                    start: None,
-                })?;
-                let stops = match checked {
-                    InitChecked::Holds => false,
-                    // under SYMMETRY TLC skips a state whose fingerprint an earlier one has,
-                    // which only the model computes, so the run settles whether TLC checks
-                    // this one
-                    InitChecked::Fails(f) if cfg.symmetry.is_some() => {
-                        order.undecided(start.len(), matches!(f, InitFail::Property { .. }));
-                        order.seed_may_fail(matches!(f, InitFail::Invariant { .. }));
-                        false
-                    }
-                    InitChecked::Fails(f) => {
-                        let stops = order.met(f, InitClass::Kept, start.len());
-                        order.seed_may_fail(stops);
-                        stops
-                    }
-                    InitChecked::Undecided { property } => {
-                        order.undecided(start.len(), property);
-                        order.seed_may_fail(!property);
-                        false
-                    }
-                };
-                if stops {
-                    end = InitEnd::Violated {
-                        next: InitAt {
-                            branch: i,
-                            member: j + 1,
-                        },
-                        constrained: made_effects,
+                // now; `--all-init` skips this cut so `conform` sees every initial state
+                if init_policy == InitPolicy::Search {
+                    let checked = init_checks(InitCheck {
+                        g: &g,
+                        assigns,
+                        invariants: &inv_list,
+                        live: &live,
+                        start: None,
+                    })?;
+                    let stops = match checked {
+                        InitChecked::Holds => false,
+                        // under SYMMETRY TLC skips a state whose fingerprint an earlier one has,
+                        // which only the model computes, so the run settles whether TLC checks
+                        // this one
+                        InitChecked::Fails(f) if cfg.symmetry.is_some() => {
+                            order.undecided(start.len(), matches!(f, InitFail::Property { .. }));
+                            order.seed_may_fail(matches!(f, InitFail::Invariant { .. }));
+                            false
+                        }
+                        InitChecked::Fails(f) => {
+                            let stops = order.met(f, InitClass::Kept, start.len());
+                            order.seed_may_fail(stops);
+                            stops
+                        }
+                        InitChecked::Undecided { property } => {
+                            order.undecided(start.len(), property);
+                            order.seed_may_fail(!property);
+                            false
+                        }
                     };
-                    break 'brs;
+                    if stops {
+                        end = InitEnd::Violated {
+                            next: InitAt {
+                                branch: i,
+                                member: j + 1,
+                            },
+                            constrained: made_effects,
+                        };
+                        break 'brs;
+                    }
                 }
             }
         }
@@ -5577,13 +5600,27 @@ fn file_identity(p: &Path) -> FileId {
     if let Ok(path) = p.canonicalize() {
         return FileId { path, node };
     }
-    let dir = match p.parent() {
+    // follow a dangling symlink so a link pointing at a searched module path (e.g. Naturals.tla)
+    // compares equal to that target path
+    let resolved;
+    let target = match std::fs::read_link(p) {
+        Ok(link) => {
+            resolved = if link.is_absolute() {
+                link
+            } else {
+                p.parent().map_or(link.clone(), |d| d.join(link))
+            };
+            resolved.as_path()
+        }
+        Err(_) => p,
+    };
+    let dir = match target.parent() {
         Some(d) if !d.as_os_str().is_empty() => d,
         _ => Path::new("."),
     };
-    let path = match (dir.canonicalize(), p.file_name()) {
+    let path = match (dir.canonicalize(), target.file_name()) {
         (Ok(d), Some(name)) => d.join(name),
-        _ => std::path::absolute(p).unwrap_or_else(|_| p.to_path_buf()),
+        _ => std::path::absolute(target).unwrap_or_else(|_| target.to_path_buf()),
     };
     FileId { path, node }
 }
@@ -5659,11 +5696,25 @@ fn refuse_shared_outputs(args: &Args) -> Result<()> {
     })
 }
 
-/// Refuses a `--meta-out` that is the same file as an input, an imported module, or another
-/// output: the record is opened first, so warpspec reads it even from a run that crashes, and
-/// opening it replaces the file before the run checks its other paths
+/// All module search-path locations for `args.spec` that `--meta-out` could either overwrite
+/// or shadow by creating a new `.tla` file before the loader runs
+fn meta_module_inputs(args: &Args, meta: &Path) -> Vec<PathBuf> {
+    let exists = std::fs::symlink_metadata(meta).is_ok();
+    let is_tla = meta
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("tla"));
+    if !exists && !is_tla {
+        return Vec::new();
+    }
+    warpspec_syntax::searched_paths(&args.spec, &spec_library(args))
+}
+
+/// Refuses a `--meta-out` that is the same file as an input, an imported module (or a search
+/// path where creating it would shadow an imported module), or another output: the record is
+/// opened first, so warpspec reads it even from a run that crashes, and opening it replaces
+/// or creates the file before the loader runs
 fn refuse_shared_meta(args: &Args, meta: &Path) -> Result<()> {
-    let modules = existing_module_inputs(args, &[meta]);
+    let modules = meta_module_inputs(args, meta);
     with_outputs(args, |outputs| {
         let mut others = inputs(args);
         others.extend(modules.iter().map(|p| ("imported module", p.as_path())));

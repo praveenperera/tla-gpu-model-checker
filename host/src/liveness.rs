@@ -784,8 +784,13 @@ fn explore<P: Spec>(
                     let state = P::load(&g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?);
                     bits.fill(0);
                     let (pred_err, _) = init_atom_errors::<P>(u64::from(P::live_state(&state, true, &mut bits)));
-                    atom_error::<P>(0, pred_err as u32, true)?;
+                    // live_state evaluates initial-state conjuncts first in cfg order and stops
+                    // at the first error, so walking cfg order reports whichever fails or errs
+                    // first on this state
                     for &(name, a) in P::meta().live.init {
+                        if pred_err == u64::from(a) + 1 {
+                            atom_error::<P>(0, pred_err as u32, true)?;
+                        }
                         if bits[a as usize / 64] >> (a % 64) & 1 != 0 {
                             continue;
                         }

@@ -108,7 +108,7 @@ const SKIP_HINT: &str =
 
 /// Why the GPU cannot simulate a model with PROPERTY `name` (declared at `at`): its kernels
 /// check the invariants and deadlock on each behavior, and the CPU runner alone checks the
-/// PROPERTIES, initial-state, `[][A]_v` and temporal alike
+/// PROPERTIES' `[][A]_v` and temporal conjuncts (TLC's simulator skips initial-state predicates)
 pub fn property_blocker(name: &str, at: Option<Location>) -> Blocker {
     Blocker::new(
         Kind::Liveness,
@@ -132,11 +132,11 @@ pub fn property_blockers(opts: &CheckOptions, meta: &ModelMeta) -> Vec<Blocker> 
         Some(Liveness::Lowered(l)) => {
             let mut names: Vec<&str> = Vec::new();
             let all = l
-                .init
+                .action
                 .iter()
                 .map(|(n, _)| n)
-                .chain(l.action.iter().map(|(n, _)| n));
-            for n in all.chain(l.checks.iter().map(|c| &c.property)) {
+                .chain(l.checks.iter().map(|c| &c.property));
+            for n in all {
                 if !names.contains(&n.as_str()) {
                     names.push(n);
                 }

@@ -917,7 +917,9 @@ fn run_cli<M: Registry>(cli: Cli) -> Result<u8> {
                     o.extend(t.clone());
                 }
                 // the kind a trace's violation carries, for a run that printed none
-                if let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault) {
+                if stop.trace.is_none()
+                    && let (Some(o), Some(f)) = (out.as_object_mut(), stop.fault)
+                {
                     o.insert("violation".into(), f.violation());
                 }
                 // a breadth-first search reports no summary: its totals at the failure a scan

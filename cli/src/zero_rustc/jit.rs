@@ -35,8 +35,8 @@ use tla_gpu_host::model_abi::{
 use tla_gpu_host::rt::{HOOKS, Hooks};
 use warpspec_cranelift::wscode::Artifact;
 use warpspec_cranelift::{
-    Arena, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel, LiveStateFn,
-    LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
+    Arena, BufEvent, EntryPoints, FirstFailure, Forwarded, Hosts, LiveImage, LiveModel,
+    LiveStateFn, LiveStepFn, ModelImage, Runtime, StateBuf, TracedModel,
 };
 use warpspec_intern::{ArenaVal, InternArena, gm};
 use warpspec_lir::interp;
@@ -819,10 +819,7 @@ unsafe extern "C" fn successors_batch(
             ..SuccessorBatch::EMPTY
         };
         // the usual case: every successor Next generated is kept
-        let plain = buf.pruned().is_empty()
-            && !buf.overflowed()
-            && buf.generated_count() == buf.len() as u64;
-        if !plain {
+        if !buf.is_plain_kept() {
             EVENTS.with_borrow_mut(|events| {
                 events.clear();
                 each_event(buf, |e| {
@@ -853,55 +850,29 @@ enum Event<'a> {
     Pruned(u32),
 }
 
-/// The events of the successors in `buf`, in the order Next generated them: the kept ones
-/// with the overflows where the first came among them (the sink places only the first) and
-/// the failed checks on pruned successors where they came, then the ones the CONSTRAINT
-/// pruned
+/// The events of the successors in `buf`, in the exact order Next generated them
 fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
-    let at = buf.overflow_at().unwrap_or(usize::MAX);
-    let mut pruned = buf.pruned().iter().peekable();
-    let mut emitted_gen = 0u64;
-    let emit_constrained_to = |f: &mut dyn FnMut(Event<'_>), emitted_gen: &mut u64, target: u64| {
-        let extra = target.saturating_sub(*emitted_gen);
-        for _ in 0..extra {
+    if let Some((events, trailing)) = buf.events() {
+        let mut states = buf.states();
+        for &e in events {
+            match e {
+                BufEvent::Kept => f(Event::Kept(states.next().expect("a kept state"))),
+                BufEvent::Constrained => f(Event::Constrained),
+                BufEvent::Overflow => f(Event::Overflow),
+                BufEvent::Pruned(code) => f(Event::Pruned(code)),
+            }
+        }
+        for _ in 0..trailing {
             f(Event::Constrained);
         }
-        *emitted_gen = (*emitted_gen).max(target);
-    };
-    let mut pruned_until =
-        |f: &mut dyn FnMut(Event<'_>), emitted_gen: &mut u64, i: usize, after_overflow: bool| {
-            while let Some(p) =
-                pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
-            {
-                // record the generated successor(s) up to and including this pruned state before
-                // its failure event, matching the rustc sink's generated()-then-pruned() order
-                emit_constrained_to(f, emitted_gen, p.generated);
-                f(Event::Pruned(p.code));
-            }
-        };
-    let overflows = |f: &mut dyn FnMut(Event<'_>), emitted_gen: &mut u64| {
-        for _ in 0..buf.overflow_count() {
-            f(Event::Overflow);
-            *emitted_gen += 1;
-        }
-    };
-    let mut overflowed = false;
-    for (i, t) in buf.states().enumerate() {
-        pruned_until(&mut f, &mut emitted_gen, i, overflowed);
-        if i == at {
-            overflows(&mut f, &mut emitted_gen);
-            overflowed = true;
-            pruned_until(&mut f, &mut emitted_gen, i, true);
-        }
+        return;
+    }
+    for t in buf.states() {
         f(Event::Kept(t));
-        emitted_gen += 1;
     }
-    pruned_until(&mut f, &mut emitted_gen, buf.len(), overflowed);
-    if at >= buf.len() && buf.overflowed() {
-        overflows(&mut f, &mut emitted_gen);
+    for _ in 0..buf.generated_count().saturating_sub(buf.len() as u64) {
+        f(Event::Constrained);
     }
-    pruned_until(&mut f, &mut emitted_gen, usize::MAX, true);
-    emit_constrained_to(&mut f, &mut emitted_gen, buf.generated_count());
 }
 
 unsafe extern "C" fn traced_successors(

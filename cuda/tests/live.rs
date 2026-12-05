@@ -370,6 +370,8 @@ fn initial_properties_fail_in_init_order() {
         property: "P".into(),
     };
     assert_eq!(check("init_prop_later_error").verdict, p);
+    // on one initial state x = 0, earlier P is false and later Q raises Assert: cfg order wins
+    assert_eq!(check("init_prop_order").verdict, p);
 }
 
 /// The same models on device 0, when this machine has an NVIDIA GPU and driver; the

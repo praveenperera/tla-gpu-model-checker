@@ -114,13 +114,30 @@ pub(crate) fn load_for_tlc(
 /// missing, fails to parse or imports itself is skipped, so the files the spec's other
 /// imports resolve to are still listed
 pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
+    probe_paths(path, library, None).0
+}
+
+/// Every on-disk path the loader probes while resolving the imports of `path` with `library`
+/// (including `_TLCTrace` and its extensions, and empty search-path slots where creating a
+/// new file would shadow a later directory or a built-in module)
+pub fn searched_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
+    let (mut paths, searched) = probe_paths(path, library, Some(TLC_TRACE));
+    paths.extend(searched);
+    paths
+}
+
+fn probe_paths(
+    path: &Path,
+    library: &Library,
+    extra: Option<&str>,
+) -> (Vec<PathBuf>, Vec<PathBuf>) {
     let stem = path
         .file_stem()
         .map(|stem| stem.to_string_lossy().into_owned())
         .unwrap_or_default();
     let root_dir = path.parent().map(Path::to_path_buf).unwrap_or_default();
     let Some(root_src) = read_source(path) else {
-        return Vec::new();
+        return (Vec::new(), Vec::new());
     };
     let mut spec = Spec {
         dirs: library
@@ -141,10 +158,11 @@ pub fn resolved_paths(path: &Path, library: &Library) -> Vec<PathBuf> {
         by_name: HashMap::new(),
         mods: Vec::new(),
         resolved_files: Vec::new(),
+        searched_files: Vec::new(),
         skipped: Some(HashSet::new()),
     };
-    let _ = spec.load(&stem, path, root_src, None);
-    spec.resolved_files
+    let _ = spec.load(&stem, path, root_src, extra);
+    (spec.resolved_files, spec.searched_files)
 }
 
 /// `load`, with the root module extending `extra` after the modules it lists
@@ -188,6 +206,7 @@ fn load_with(
         by_name: HashMap::new(),
         mods: Vec::new(),
         resolved_files: Vec::new(),
+        searched_files: Vec::new(),
         skipped: None,
     };
     spec.load(&stem, path, root_src, extra)
@@ -249,6 +268,9 @@ struct Spec {
     mods: Vec<ModPtr>,
     /// On-disk files resolved during loading, recorded before parsing so broken modules stay listed
     resolved_files: Vec<PathBuf>,
+    /// Every search-path candidate probed before resolving an imported module, including empty
+    /// slots where creating a file would shadow a later directory or a standard module
+    searched_files: Vec<PathBuf>,
     /// None loads as SANY does, stopping at the first module it cannot load; Some looks on
     /// past such a module for every file the spec's other imports resolve to, holding the
     /// names it could not load, which no context binds
@@ -348,11 +370,15 @@ impl Spec {
     fn find_unit(&mut self, name: &str, importer: ModId) -> Result<usize, Diagnostic> {
         // SANY takes the first path that exists, so one it then cannot read (a directory, say)
         // is a missing module rather than a reason to try the standard modules
-        let local = self
-            .dirs
-            .iter()
-            .map(|dir| dir.join(format!("{name}.tla")))
-            .find(|path| path.exists());
+        let mut local = None;
+        for dir in &self.dirs {
+            let candidate = dir.join(format!("{name}.tla"));
+            self.searched_files.push(candidate.clone());
+            if candidate.exists() {
+                local = Some(candidate);
+                break;
+            }
+        }
         let found = match local {
             Some(path) => read_source(&path).map(|src| (Cow::Owned(src), false, Some(path))),
             None => self

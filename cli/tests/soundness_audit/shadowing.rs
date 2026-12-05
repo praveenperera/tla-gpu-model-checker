@@ -436,3 +436,79 @@ fn java_module_with_changed_imports_or_modified_dependency_is_refused() {
         }
     }
 }
+
+/// `--meta-out Naturals.tla` (absent before the call) must be refused before creating the file
+/// so it cannot shadow the stdlib `Naturals` module during loading, while an ordinary metadata
+/// path succeeds and hard links to the spec stay refused
+#[test]
+fn meta_out_refuses_new_file_shadowing_imported_module() {
+    let tla = "---- MODULE CheckMeta ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = x + 1\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n";
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let (spec, cfg_path) = write_spec(dir.path(), "CheckMeta", tla, cfg);
+    let out_rs = dir.path().join("out.rs");
+
+    for shadowing in ["Naturals.tla", "_TLCTrace.tla"] {
+        let meta = dir.path().join(shadowing);
+        let out = std::process::Command::new(crate::harness::generator())
+            .args([
+                arg(&spec),
+                arg(&cfg_path),
+                arg(&out_rs),
+                "--meta-out",
+                arg(&meta),
+            ])
+            .current_dir(dir.path())
+            .output()
+            .expect("run tla-gpu-gen");
+        assert!(
+            !out.status.success(),
+            "{shadowing} should be refused: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        assert!(
+            !meta.exists(),
+            "{shadowing} must not be created on disk when refused"
+        );
+    }
+
+    // hard link to the root spec is also refused
+    let hard = dir.path().join("hard.json");
+    std::fs::hard_link(&spec, &hard).expect("hard link to spec");
+    let out = std::process::Command::new(crate::harness::generator())
+        .args([
+            arg(&spec),
+            arg(&cfg_path),
+            arg(&out_rs),
+            "--meta-out",
+            arg(&hard),
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(
+        !out.status.success(),
+        "hard link to spec should be refused: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+
+    // an ordinary metadata path succeeds
+    let ordinary = dir.path().join("ordinary.json");
+    let out = std::process::Command::new(crate::harness::generator())
+        .args([
+            arg(&spec),
+            arg(&cfg_path),
+            arg(&out_rs),
+            "--meta-out",
+            arg(&ordinary),
+        ])
+        .current_dir(dir.path())
+        .output()
+        .expect("run tla-gpu-gen");
+    assert!(
+        out.status.success(),
+        "ordinary.json should succeed: {}",
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(ordinary.exists());
+}

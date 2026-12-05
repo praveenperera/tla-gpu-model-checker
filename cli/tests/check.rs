@@ -7349,30 +7349,27 @@ fn simulate_checks_each_behaviors_properties() {
 }
 
 /// TLC's simulator never checks an initial-state PROPERTY (it exits 0 on this cfg), where its
-/// breadth-first search does; warpspec's simulation checks it on each initial state it walks
-/// from, and reports it as TLC's breadth-first search does
+/// breadth-first search does; warpspec's simulation matches TLC's simulator
 #[test]
-fn simulate_checks_initial_state_properties() {
+fn simulate_skips_initial_state_properties() {
     let args = [
         "check",
         "cli/tests/specs/tlc/Counter.tla",
         "cli/tests/specs/tlc/CounterInitProperty.cfg",
         "--simulate",
+        "--traces",
+        "5",
+        "--depth",
+        "5",
         "--seed",
         "1",
         "--cpu",
     ];
     let out = run(&[&args[..], &["--json"]].concat());
-    assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     let v = json(&out);
-    assert_eq!(v["violation"]["kind"], "initial", "{v}");
-    assert_eq!(v["violation"]["property"], "StartsAtOne", "{v}");
-    let text = stdout(&run(&args));
-    // TLC's breadth-first search, word for word
-    assert!(
-        text.contains("Error: Property StartsAtOne is violated by the initial state:\nx = 0"),
-        "{text}"
-    );
+    assert_eq!(v["result"], "ok", "{v}");
+    assert_eq!(v["simulation"]["traces_completed"], 5, "{v}");
 }
 
 /// Fair behaviors satisfy every PROPERTY of the cfg, temporal and action alike

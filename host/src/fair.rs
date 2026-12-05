@@ -558,10 +558,15 @@ pub fn run<P: Spec, D: Dev>(
                 init.iter().filter(|s| seen.insert(P::fingerprint(s))).find_map(|s| {
                     bits.fill(0);
                     let (pred_err, _) = crate::liveness::init_atom_errors::<P>(u64::from(P::live_state(s, true, &mut bits)));
-                    if pred_err != 0 {
-                        return Some(InitProp::Error(pred_err));
+                    for &(name, a) in P::meta().live.init {
+                        if pred_err == u64::from(a) + 1 {
+                            return Some(InitProp::Error(pred_err));
+                        }
+                        if bits[a as usize / 64] >> (a % 64) & 1 == 0 {
+                            return Some(InitProp::Violated(name));
+                        }
                     }
-                    P::meta().live.init.iter().find(|&&(_, a)| bits[a as usize / 64] >> (a % 64) & 1 == 0).map(|&(name, _)| InitProp::Violated(name))
+                    None
                 })
             }
             InitClass::Pruned => init_pruned.iter().find_map(|&code| match PrunedFail::parse::<P>(code) {
@@ -2056,5 +2061,140 @@ mod tests {
 
     fn dev_states(g: &GraphView) -> usize {
         g.sbits.len() / g.sw
+    }
+
+    #[test]
+    fn initial_properties_respect_cfg_order_in_both_passes() {
+        use crate::generated::{GenSink, LiveMeta, ModelCode, OverflowAction, SpecMeta};
+        use crate::liveness::{self, LiveSpill};
+        use crate::trace::Val;
+
+        struct InitOrderSpec<const ERROR_FIRST: bool>;
+
+        static INIT: [[u64; 1]; 1] = [[0]];
+        static META_PQ: SpecMeta = SpecMeta {
+            name: "init_order_pq",
+            code: ModelCode::Generated(b"init_order_pq"),
+            var_names: &["x"],
+            slot_names: &["Next"],
+            invariant_names: &[],
+            inv_eval_error: 1 << 31,
+            inv_overflow: 1 << 30,
+            init_generated: 1,
+            check_deadlock: false,
+            view: false,
+            symmetry: false,
+            init_error: None,
+            init_pruned: &[],
+            init_property_first: None,
+            pruned_property: 1 << 29,
+            pruned_truncated: 1 << 28,
+            pruned_checks: false,
+            intern: None,
+            runtime: None,
+            labels_each_copy: true,
+            live: LiveMeta {
+                on: true,
+                state_atoms: 2,
+                step_atoms: 0,
+                atom_names: &["P: initial predicate", "Q: initial predicate"],
+                init: &[("P", 0), ("Q", 1)],
+                action: &[],
+                fair: &[],
+                checks: &[],
+                tableau: None,
+            },
+        };
+        static META_QP: SpecMeta = SpecMeta {
+            name: "init_order_qp",
+            code: ModelCode::Generated(b"init_order_qp"),
+            live: LiveMeta {
+                atom_names: &["Q: initial predicate", "P: initial predicate"],
+                init: &[("Q", 0), ("P", 1)],
+                ..META_PQ.live
+            },
+            ..META_PQ
+        };
+
+        impl<const ERROR_FIRST: bool> Spec for InitOrderSpec<ERROR_FIRST> {
+            type St = [u64; 1];
+            const W: usize = 1;
+            const LIVE: bool = true;
+
+            fn meta() -> &'static SpecMeta {
+                if ERROR_FIRST { &META_QP } else { &META_PQ }
+            }
+            fn init() -> &'static [[u64; 1]] {
+                &INIT
+            }
+            fn load(words: &[u64]) -> [u64; 1] {
+                [words[0]]
+            }
+            fn successors<K: GenSink<[u64; 1]>>(s: &[u64; 1], _: bool, sink: &mut K) -> u32 {
+                sink.generated();
+                sink.emit(s);
+                1
+            }
+            fn invariants_hold(_: &[u64; 1]) -> u32 {
+                0
+            }
+            fn fingerprint(s: &[u64; 1]) -> u64 {
+                s[0] + 1
+            }
+            fn slot_of(fp: u64, cap: u64) -> u64 {
+                fp % cap
+            }
+            fn live_state(_: &[u64; 1], _: bool, _out: &mut [u64]) -> u32 {
+                // P is false (bit left 0) and Q raises an error
+                if ERROR_FIRST { 1 } else { 2 }
+            }
+            fn live_tableau(_: &[u64; 1], _: &mut [u64]) -> u32 {
+                0
+            }
+            fn live_step(_: &[u64; 1], _: &[u64; 1], _: bool, _: &mut [u64]) -> u32 {
+                0
+            }
+            fn step_fault(_: &[u64; 1], _: &[u64; 1]) -> u32 {
+                0
+            }
+            fn decode_var(s: &[u64; 1], _: usize) -> Result<Val> {
+                Ok(Val::Int(s[0] as i64))
+            }
+            fn fmt_var(s: &[u64; 1], _: usize, out: &mut String) -> Result<()> {
+                use std::fmt::Write;
+                write!(out, "{}", s[0])?;
+                Ok(())
+            }
+            fn traced_successors(s: &[u64; 1], f: &mut dyn FnMut(u32, &[u64; 1])) {
+                f(0, s);
+            }
+            fn traced_pruned(_: &[u64; 1], _: &mut dyn FnMut(u32, u32, &[u64])) {}
+            fn decode_pruned_var(_: &[u64; 1], _: u32, _: &[u64], _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn decode_init_pruned_var(_: usize, _: usize) -> Result<Val> {
+                unreachable!()
+            }
+            fn fmt_pruned_var(_: &[u64; 1], _: u32, _: &[u64], _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn fmt_init_pruned_var(_: usize, _: usize, _: &mut String) -> Result<()> {
+                unreachable!()
+            }
+            fn overflow_action(_: &[u64; 1], _: PrunedChecks) -> Option<OverflowAction> {
+                None
+            }
+        }
+
+        // PROPERTIES P Q: P is false before Q errs, so both Tarjan and coloring report P
+        assert_eq!(
+            agree::<InitOrderSpec<false>>(1),
+            failed("property_violated", "P", 1, 1)
+        );
+        // PROPERTIES Q P: Q errs before P is checked, so both Tarjan and coloring return an error
+        let tarjan = liveness::run::<InitOrderSpec<true>>(false, 1, false, false, &LiveSpill::auto(None).unwrap(), liveness::SymmetryLiveness::default());
+        let coloring = cpu::<InitOrderSpec<true>>(false, 1, 1 << 12, &CAPS, false);
+        assert!(tarjan.unwrap_err().to_string().contains("Q: initial predicate"));
+        assert!(coloring.unwrap_err().to_string().contains("Q: initial predicate"));
     }
 }

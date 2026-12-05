@@ -954,15 +954,19 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
         }
         (0..run.n_init).find_map(|s| {
             let e = init_err[s as usize];
-            if e != 0 && live.init.iter().any(|&(_, a)| a + 1 == e) {
-                return Some(atom(0, e));
+            for (name, a) in &live.init {
+                if e != 0 && *a + 1 == e {
+                    return Some(atom(0, e));
+                }
+                if !g.state_bit(s, *a) {
+                    return Some(Verdict::PropertyViolated {
+                        kind: PropertyKind::Initial,
+                        property: name.clone(),
+                        behavior: Vec::new(),
+                    });
+                }
             }
-            let (name, _) = live.init.iter().find(|(_, a)| !g.state_bit(s, *a))?;
-            Some(Verdict::PropertyViolated {
-                kind: PropertyKind::Initial,
-                property: name.clone(),
-                behavior: Vec::new(),
-            })
+            None
         })
     };
     // TLC checks each initial state's invariants and then its properties before the next

@@ -49,7 +49,8 @@ pub struct GenFlags {
     /// successor the CONSTRAINT prunes keeps the element TLC reads on it
     pub seq_cap_room: bool,
     pub skip_liveness: bool,
-    /// Keep every initial state, not one per VIEW (`--all-init`), as `warpspec conform` does
+    /// Keep every initial state, without VIEW deduplication or early cuts (`--all-init`), as
+    /// `warpspec conform` does
     pub all_init: bool,
 }
 

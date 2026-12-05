@@ -1586,7 +1586,8 @@ pub mod live {{
     )
     .unwrap();
 
-    // state atoms
+    // state atoms: TLC checks initial-state PROPERTY conjuncts in cfg order before any
+    // temporal atom, so their atoms come first and in cfg order
     writeln!(
         o,
         "    /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
@@ -1596,7 +1597,13 @@ pub mod live {{
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {{"
     )
     .unwrap();
-    let all: Vec<usize> = (0..l.state.len()).collect();
+    let mut all: Vec<usize> = Vec::new();
+    for &(_, k) in &l.inits {
+        if !all.contains(&k) {
+            all.push(k);
+        }
+    }
+    all.extend((0..l.state.len()).filter(|k| !l.inits.iter().any(|&(_, a)| a == *k)));
     state_atoms(o, l, &all, true);
 
     // the tableaux's atoms alone, which TLC tests on each successor under a VIEW

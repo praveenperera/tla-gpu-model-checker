@@ -1015,14 +1015,18 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
             .iter()
             .zip(bits.chunks(sw as usize))
             .find_map(|(&e, s)| {
-                if e != 0 && live.init.iter().any(|&(_, a)| a + 1 == e) {
-                    return Some(atom(0, u64::from(e)));
+                for (name, a) in &live.init {
+                    if e != 0 && *a + 1 == e {
+                        return Some(atom(0, u64::from(e)));
+                    }
+                    if !bit(s, *a) {
+                        return Some(Verdict::PropertyViolated {
+                            kind: PropertyKind::Initial,
+                            property: name.clone(),
+                        });
+                    }
                 }
-                let (name, _) = live.init.iter().find(|(_, a)| !bit(s, *a))?;
-                Some(Verdict::PropertyViolated {
-                    kind: PropertyKind::Initial,
-                    property: name.clone(),
-                })
+                None
             })
     };
     // TLC checks each initial state's invariants and then its properties before the next
