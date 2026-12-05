@@ -28,6 +28,8 @@ const INSTALLED: &str = env!("CARGO_PKG_VERSION");
 struct Server {
     base: String,
     files: Arc<Mutex<HashMap<String, Vec<u8>>>>,
+    /// Paths answered with an HTTP error instead of their file
+    errors: Arc<Mutex<HashMap<String, u16>>>,
     requests: Arc<Mutex<Vec<String>>>,
 }
 
@@ -37,7 +39,8 @@ impl Server {
         let base = format!("http://{}", listener.local_addr().unwrap());
         let files: Arc<Mutex<HashMap<String, Vec<u8>>>> = Arc::default();
         let requests: Arc<Mutex<Vec<String>>> = Arc::default();
-        let (f, r) = (files.clone(), requests.clone());
+        let errors: Arc<Mutex<HashMap<String, u16>>> = Arc::default();
+        let (f, r, e) = (files.clone(), requests.clone(), errors.clone());
         std::thread::spawn(move || {
             for stream in listener.incoming() {
                 let Ok(mut stream) = stream else { continue };
@@ -54,16 +57,20 @@ impl Server {
                 }
                 let path = first.split_whitespace().nth(1).unwrap_or("").to_owned();
                 r.lock().unwrap().push(path.clone());
-                let body = f.lock().unwrap().get(&path).cloned();
-                let head = match &body {
-                    Some(b) => format!(
+                let error = e.lock().unwrap().get(&path).copied();
+                let body = match error {
+                    Some(_) => None,
+                    None => f.lock().unwrap().get(&path).cloned(),
+                };
+                let head = match (&body, error) {
+                    (Some(b), _) => format!(
                         "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
                         b.len()
                     ),
-                    None => {
-                        "HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
-                            .to_owned()
-                    }
+                    (None, code) => format!(
+                        "HTTP/1.1 {} Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        code.unwrap_or(404)
+                    ),
                 };
                 let _ = stream.write_all(head.as_bytes());
                 if let Some(b) = body {
@@ -74,8 +81,14 @@ impl Server {
         Self {
             base,
             files,
+            errors,
             requests,
         }
+    }
+
+    /// Answers `path` with HTTP `code`, whatever file it has
+    fn fail(&self, path: &str, code: u16) {
+        self.errors.lock().unwrap().insert(path.to_owned(), code);
     }
 
     fn put(&self, path: &str, body: impl Into<Vec<u8>>) {
@@ -192,11 +205,20 @@ fn fake_builtin(version: &str) -> String {
     )
 }
 
+/// A tla-gpu-gen as releases before 0.3.0 ship it: clap rejects `--version`, and `--help`
+/// prints the usage
+#[cfg(unix)]
+fn legacy_generator() -> &'static str {
+    "#!/bin/sh\nif [ \"$1\" = --help ]; then echo 'Usage: tla-gpu-gen [OPTIONS] <SPEC> <CFG> <OUT>'; exit 0; fi\necho \"error: unexpected argument '$1' found\" >&2\nexit 2\n"
+}
+
 /// What a published archive holds under the name tla-gpu-gen
 #[cfg(unix)]
 #[derive(Clone, Copy)]
 enum Gen {
     Shipped,
+    /// A generator from before `tla-gpu-gen --version`
+    Legacy,
     /// No generator, and a warpspec with one built in
     Omitted,
     /// No generator, though the warpspec still runs one
@@ -226,6 +248,10 @@ fn publish(server: &Server, work: &Path, tag: &str, generator: Gen) -> Vec<u8> {
                 &stage.join("tla-gpu-gen"),
                 &fake_binary("tla-gpu-gen", version),
             );
+            members.push("tla-gpu-gen");
+        }
+        Gen::Legacy => {
+            write_exe(&stage.join("tla-gpu-gen"), legacy_generator());
             members.push("tla-gpu-gen");
         }
         Gen::Omitted | Gen::Missing => {}
@@ -278,6 +304,8 @@ fn upgrade_cmd(server: &Server, exe: &Path, home: &Path, args: &[&str]) -> Comma
         .env("HOME", home)
         .env("CARGO_HOME", home.join(".cargo"))
         .env("CI", "true")
+        // a stand-in store, which no test's install is in unless it asks
+        .env("NIX_STORE_DIR", home.join("nix/store"))
         .env_remove("CARGO_INSTALL_ROOT");
     cmd
 }
@@ -442,30 +470,79 @@ fn archive_missing_from_the_checksums_is_refused() {
     assert_eq!(std::fs::read(&exe).unwrap(), before);
 }
 
-/// A release from before SHA256SUMS.txt is checked against its archive's own .sha256
+/// The releases before 0.3.0 as published: a .sha256 beside the archive and no
+/// SHA256SUMS.txt, and a tla-gpu-gen without `--version`, which `--help` shows runs. From 0.3.0
+/// on the generator must report the release's version
 #[cfg(unix)]
 #[test]
-fn older_release_checks_its_own_sha256() {
+fn published_pre_0_3_release_installs() {
     let server = Server::start();
     let t = tmp();
-    let exe = install(&t.path().join("bin"));
-    let bytes = publish(&server, t.path(), "v0.0.1", Gen::Shipped);
+    let bin = t.path().join("bin");
+    let exe = install(&bin);
+    write_exe(&bin.join("tla-gpu-gen"), "old generator");
+    let bytes = publish(&server, t.path(), "v0.2.1", Gen::Legacy);
     server
         .files
         .lock()
         .unwrap()
-        .remove("/download/v0.0.1/SHA256SUMS.txt");
-    let base = format!("warpspec-v0.0.1-{}", triple());
+        .remove("/download/v0.2.1/SHA256SUMS.txt");
+    let base = format!("warpspec-v0.2.1-{}", triple());
     server.put(
-        &format!("/download/v0.0.1/{base}.sha256"),
+        &format!("/download/v0.2.1/{base}.sha256"),
         format!("{}  {base}.tar.gz\n", sha256_hex(&bytes)),
     );
-    let out = upgrade(&server, &exe, t.path(), &["--yes", "--version", "0.0.1"]);
+    let out = upgrade(&server, &exe, t.path(), &["--yes", "--version", "v0.2.1"]);
     assert!(out.status.success(), "{}", text(&out));
     assert_eq!(
         std::fs::read_to_string(&exe).unwrap(),
-        fake_binary("warpspec", "0.0.1")
+        fake_binary("warpspec", "0.2.1")
     );
+    assert_eq!(
+        std::fs::read_to_string(bin.join("tla-gpu-gen")).unwrap(),
+        legacy_generator()
+    );
+
+    let exe = install(&t.path().join("strict"));
+    let before = std::fs::read(&exe).unwrap();
+    publish(&server, t.path(), "v0.3.0", Gen::Legacy);
+    let out = upgrade(&server, &exe, t.path(), &["--yes", "--version", "v0.3.0"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the downloaded tla-gpu-gen reports"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
+}
+
+/// Only a release without SHA256SUMS.txt falls back to the archive's own .sha256; a server
+/// refusing it (here HTTP 403) stops the upgrade before the archive is fetched
+#[cfg(unix)]
+#[test]
+fn checksums_refused_by_the_server_stop_the_upgrade() {
+    let server = Server::start();
+    let t = tmp();
+    let exe = install(&t.path().join("bin"));
+    let before = std::fs::read(&exe).unwrap();
+    server.latest("v99.0.0");
+    let bytes = publish(&server, t.path(), "v99.0.0", Gen::Shipped);
+    let base = format!("warpspec-v99.0.0-{}", triple());
+    server.put(
+        &format!("/download/v99.0.0/{base}.sha256"),
+        format!("{}  {base}.tar.gz\n", sha256_hex(&bytes)),
+    );
+    server.fail("/download/v99.0.0/SHA256SUMS.txt", 403);
+    let out = upgrade(&server, &exe, t.path(), &["--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("SHA256SUMS.txt"),
+        "{}",
+        text(&out)
+    );
+    assert!(!server.requested(".sha256"), "fell back to the sidecar");
+    assert!(!server.requested(".tar.gz"), "fetched the archive");
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
 }
 
 #[cfg(unix)]
@@ -550,8 +627,24 @@ fn package_manager_installs_get_their_own_command() {
             ),
         ),
         (
-            t.path().join("lib/node_modules/@warpspec/linux-x64-gnu"),
-            "npm install -g warpspec@latest".to_owned(),
+            t.path()
+                .join("npm-prefix/lib/node_modules/@warpspec/linux-x64-gnu"),
+            format!(
+                "npm install -g --prefix {} warpspec@latest",
+                root.join("npm-prefix").display()
+            ),
+        ),
+        (
+            t.path().join("bare/node_modules/@warpspec/linux-x64-gnu"),
+            format!(
+                "cd {} && npm install --no-save --package-lock=false warpspec@latest",
+                root.join("bare").display()
+            ),
+        ),
+        (
+            t.path()
+                .join("nix/store/0123456789abcdfghijklmnpqrsvwxyz-warpspec-0.2.1/bin"),
+            "the Nix profile or configuration that installed it".to_owned(),
         ),
         (
             t.path().join("app/node_modules/@warpspec/linux-x64-gnu"),
@@ -610,6 +703,18 @@ fn package_manager_installs_get_their_own_command() {
     );
     let out = upgrade(&server, &link, t.path(), &["--yes", "--force"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let nix = t
+        .path()
+        .join("nix/store/0123456789abcdfghijklmnpqrsvwxyz-warpspec-0.2.1/bin/warpspec");
+    let before = std::fs::read(&nix).unwrap();
+    let out = upgrade(&server, &nix, t.path(), &["--yes", "--force"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("is managed by Nix"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(std::fs::read(&nix).unwrap(), before);
 }
 
 /// `--remove-legacy-gen` on an install at the latest release asks the installed warpspec, not
@@ -705,7 +810,20 @@ fn check_of_an_unpublished_tag_fails() {
         &["--check", "--version", "v99.0.0"],
     );
     assert!(out.status.success(), "{}", text(&out));
-    assert!(String::from_utf8_lossy(&out.stdout).contains("warpspec v99.0.0 is available"));
+    let stdout = String::from_utf8_lossy(&out.stdout);
+    assert!(
+        stdout.contains("warpspec v99.0.0 is available"),
+        "{}",
+        text(&out)
+    );
+    // the command repeats the tag, which a bare upgrade would not look up
+    assert!(
+        stdout
+            .lines()
+            .any(|l| l == "upgrade with: warpspec upgrade --version v99.0.0"),
+        "{}",
+        text(&out)
+    );
 
     let out = upgrade(
         &server,
@@ -760,6 +878,53 @@ fn custom_cargo_roots_are_cargos() {
         std::fs::read_to_string(&exe).unwrap(),
         fake_binary("warpspec", "99.0.0")
     );
+
+    // another package's records that mention warpspec only as a feature
+    let root = t.path().join("other-tools");
+    let exe = install(&root.join("bin"));
+    std::fs::write(
+        root.join(".crates2.json"),
+        r#"{"installs":{"other 1.0.0 (path+file:///src/other)":{"bins":["other"],"features":["warpspec"]}}}"#,
+    )
+    .unwrap();
+    let out = upgrade(&server, &exe, t.path(), &["--yes"]);
+    assert!(out.status.success(), "{}", text(&out));
+    assert_eq!(
+        std::fs::read_to_string(&exe).unwrap(),
+        fake_binary("warpspec", "99.0.0")
+    );
+
+    // a root whose bin/ links to the real directory is named as cargo knows it, whether
+    // CARGO_INSTALL_ROOT names it or the binary is started through the link
+    let exe = install(&t.path().join("shared/bin"));
+    let linked = t.path().join("linked-tools");
+    std::fs::create_dir_all(&linked).unwrap();
+    std::os::unix::fs::symlink(exe.parent().unwrap(), linked.join("bin")).unwrap();
+    std::fs::write(
+        linked.join(".crates.toml"),
+        "[v1]\n\"warpspec 0.2.1\" = [\"warpspec\"]\n",
+    )
+    .unwrap();
+    let before = std::fs::read(&exe).unwrap();
+    let want = format!("--root {} --git", linked.display());
+    let out = upgrade_cmd(&server, &exe, t.path(), &["--yes"])
+        .env("CARGO_INSTALL_ROOT", &linked)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&want),
+        "{}",
+        text(&out)
+    );
+    let out = upgrade(&server, &linked.join("bin/warpspec"), t.path(), &["--yes"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&want),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
 
     // CARGO_INSTALL_ROOT with no records yet
     let root = t.path().join("env-root");
@@ -874,14 +1039,74 @@ fn real_release_installs_a_working_pair() {
     let exe = install(&bin);
     // a generator that cannot run, so only the upgrade makes the install work
     std::fs::write(bin.join(&gen_name), "not a generator").unwrap();
+    // the user's own backups, which the swap (Windows' included) must never take
+    let backups = [format!("{bin_name}.old"), format!("{gen_name}.old")];
+    for b in &backups {
+        std::fs::write(bin.join(b), format!("user's {b}")).unwrap();
+    }
     let out = upgrade(&server, &exe, t.path(), &["--yes", "--version", &tag]);
     assert!(out.status.success(), "{}", text(&out));
+    for b in &backups {
+        assert_eq!(
+            std::fs::read_to_string(bin.join(b)).unwrap(),
+            format!("user's {b}")
+        );
+    }
     assert_eq!(
         std::fs::read(bin.join(&gen_name)).unwrap(),
         std::fs::read(harness::generator()).unwrap()
     );
 
     check_lock(&exe, t.path());
+}
+
+/// The model the Homebrew formula's `test do` block checks, taken from the template: its
+/// heredoc and its cfg string. It must pass `warpspec check`, as `brew test` runs it
+#[test]
+fn homebrew_formula_model_checks() {
+    let formula =
+        std::fs::read_to_string(harness::repo().join("packaging/homebrew/warpspec.rb.in")).unwrap();
+    let mut lines = formula.lines();
+    lines
+        .by_ref()
+        .find(|l| {
+            l.trim_end()
+                .ends_with("(testpath/\"Lock.tla\").write <<~TLA")
+        })
+        .expect("the formula writes Lock.tla from a heredoc");
+    let body: Vec<&str> = lines.by_ref().take_while(|l| l.trim() != "TLA").collect();
+    // <<~ strips the common indentation
+    let indent = body
+        .iter()
+        .filter(|l| !l.trim().is_empty())
+        .map(|l| l.len() - l.trim_start().len())
+        .min()
+        .unwrap();
+    let spec: String = body
+        .iter()
+        .map(|l| format!("{}\n", &l[indent.min(l.len())..]))
+        .collect();
+    let cfg = lines
+        .find_map(|l| l.trim().strip_prefix("(testpath/\"Lock.cfg\").write \""))
+        .and_then(|l| l.strip_suffix('"'))
+        .expect("the formula writes Lock.cfg from a string")
+        .replace("\\n", "\n");
+
+    let t = tmp();
+    std::fs::write(t.path().join("Lock.tla"), spec).unwrap();
+    std::fs::write(t.path().join("Lock.cfg"), cfg).unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(["check", "Lock.tla", "--cpu", "--json", "--cache-dir"])
+        .arg(harness::cache_dir())
+        .current_dir(t.path())
+        .env("WARPSPEC_GEN", harness::generator())
+        .output()
+        .unwrap();
+    assert!(out.status.success(), "{}", text(&out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["result"], "ok", "{}", text(&out));
+    assert_eq!(report["stats"]["distinct"], 2, "{}", text(&out));
+    assert_eq!(report["stats"]["generated"], 3, "{}", text(&out));
 }
 
 /// Checks the skill's Lock example with the warpspec at `exe`, which must find its generator

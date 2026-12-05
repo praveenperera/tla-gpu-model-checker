@@ -37,6 +37,7 @@ class Warpspec < Formula
     assert_match "warpspec #{version}", shell_output("#{bin}/warpspec --version")
     (testpath/"Lock.tla").write <<~TLA
       ---- MODULE Lock ----
+      EXTENDS Naturals
       VARIABLE x
       Init == x = 0
       Next == x' = 1 - x

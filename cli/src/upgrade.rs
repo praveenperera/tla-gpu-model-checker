@@ -3,16 +3,16 @@
 //!
 //! The archive is the one `.github/workflows/release.yml` uploads for this binary's target, and
 //! nothing is extracted or replaced until its SHA-256 matches the release's `SHA256SUMS.txt`
-//! (or, for a release from before that file, the archive's own `.sha256`). Each binary is
+//! (or, for a release that has no such file, the archive's own `.sha256`). Each binary is
 //! written beside the one it replaces and renamed over it, so a failed upgrade leaves the old
-//! command working. An install a package manager owns (Homebrew, cargo, npm) is left to it
+//! command working. An install a package manager owns (Homebrew, Nix, cargo, npm) is left to it
 //!
 //! `WARPSPEC_UPGRADE_API` and `WARPSPEC_UPGRADE_DOWNLOAD` point the release lookup and the
 //! downloads at a mirror; with either set, plain HTTP is allowed, which the tests use to serve
 //! a release from a local server
 
 use std::cmp::Ordering;
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, ExitCode};
@@ -309,7 +309,9 @@ enum Owner {
     /// install.sh, install.ps1, a release archive or a hand copy: this command replaces it
     Standalone,
     Homebrew,
-    /// `cargo install` into `root`, whose bin/ holds the binary
+    /// A Nix store path, which is read-only and changes only through Nix
+    Nix,
+    /// `cargo install` into `root`, as cargo was told it, whose bin/ holds the binary
     Cargo {
         root: PathBuf,
     },
@@ -319,32 +321,92 @@ enum Owner {
 /// Which npm install a binary under node_modules belongs to
 #[derive(Clone, Debug, PartialEq, Eq)]
 enum NpmScope {
-    /// `npm install -g`, under the global prefix
-    Global,
-    /// A project's own dependency, in `project`/node_modules
-    Local { project: PathBuf },
+    /// `npm install -g`, under `prefix` (`prefix`/lib/node_modules, or `prefix`/node_modules on
+    /// Windows), which need not be npm's current global prefix
+    Global { prefix: PathBuf },
+    /// A dependency in `project`/node_modules
+    Local {
+        project: PathBuf,
+        manifest: Manifest,
+    },
     /// npx's cache, which `npx warpspec@latest` refreshes
     Npx,
 }
 
+/// Whether a local npm install's directory has a package.json that records it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Manifest {
+    PackageJson,
+    /// Installed with `--no-save` into a directory without one, which a plain `npm install`
+    /// would give a package.json
+    Absent,
+}
+
+/// Whether `upgrade` may replace an install its owner manages
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Replace {
+    Yes,
+    /// Only with `--force`, which leaves the owner's records stale
+    Forced,
+    Never,
+}
+
+/// The release an upgrade asks for
+#[derive(Clone, Copy)]
+enum Wanted<'a> {
+    Latest,
+    Tag(&'a Version),
+}
+
 impl Owner {
-    /// The command that upgrades this install where it is, or none for a standalone one
-    fn upgrade_command(&self) -> Option<String> {
+    /// The command that installs `wanted` where this install is
+    fn upgrade_command(&self, wanted: Wanted<'_>) -> String {
+        let npm_spec = match wanted {
+            Wanted::Latest => "warpspec@latest".to_owned(),
+            Wanted::Tag(v) => format!("warpspec@{v}"),
+        };
         match self {
-            Self::Standalone => None,
-            Self::Homebrew => Some("brew upgrade warpspec".to_owned()),
+            Self::Standalone => match wanted {
+                Wanted::Latest => "warpspec upgrade".to_owned(),
+                Wanted::Tag(v) => format!("warpspec upgrade --version {}", v.tag()),
+            },
+            Self::Homebrew => "brew upgrade warpspec".to_owned(),
+            Self::Nix => "the Nix profile or configuration that installed it".to_owned(),
             // --root names this install, as CARGO_INSTALL_ROOT or install.root could send a
             // bare `cargo install` elsewhere
-            Self::Cargo { root } => Some(format!(
-                "cargo install --locked --force --root {} --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen",
-                shell_quote(root)
-            )),
-            Self::Npm(NpmScope::Global) => Some("npm install -g warpspec@latest".to_owned()),
-            Self::Npm(NpmScope::Local { project }) => Some(format!(
-                "cd {} && npm install warpspec@latest",
-                shell_quote(project)
-            )),
-            Self::Npm(NpmScope::Npx) => Some("npx warpspec@latest".to_owned()),
+            Self::Cargo { root } => {
+                let tag = match wanted {
+                    Wanted::Latest => String::new(),
+                    Wanted::Tag(v) => format!(" --tag {}", v.tag()),
+                };
+                format!(
+                    "cargo install --locked --force --root {} --git https://github.com/{REPO}{tag} warpspec tla-gpu-gen",
+                    shell_quote(root)
+                )
+            }
+            // --prefix names this install's prefix, which `npm install -g` alone may not
+            Self::Npm(NpmScope::Global { prefix }) => {
+                format!("npm install -g --prefix {} {npm_spec}", shell_quote(prefix))
+            }
+            Self::Npm(NpmScope::Local { project, manifest }) => {
+                let flags = match manifest {
+                    Manifest::PackageJson => "",
+                    Manifest::Absent => " --no-save --package-lock=false",
+                };
+                format!(
+                    "cd {} && npm install{flags} {npm_spec}",
+                    shell_quote(project)
+                )
+            }
+            Self::Npm(NpmScope::Npx) => format!("npx {npm_spec}"),
+        }
+    }
+
+    fn replace(&self) -> Replace {
+        match self {
+            Self::Standalone => Replace::Yes,
+            Self::Cargo { .. } => Replace::Forced,
+            Self::Homebrew | Self::Nix | Self::Npm(_) => Replace::Never,
         }
     }
 
@@ -352,6 +414,7 @@ impl Owner {
         match self {
             Self::Standalone => "a standalone install",
             Self::Homebrew => "Homebrew",
+            Self::Nix => "Nix",
             Self::Cargo { .. } => "cargo",
             Self::Npm(_) => "npm",
         }
@@ -386,49 +449,161 @@ struct Install {
 
 impl Install {
     fn locate() -> Result<Self, String> {
-        let exe = std::env::current_exe().map_err(|e| format!("find this executable: {e}"))?;
+        let invoked = std::env::current_exe().map_err(|e| format!("find this executable: {e}"))?;
         // Homebrew links bin/warpspec into its Cellar; replacing the link would break brew's
         // own bookkeeping, so the owner is judged by where the file really is
-        let exe =
-            std::fs::canonicalize(&exe).map_err(|e| format!("resolve {}: {e}", exe.display()))?;
+        let exe = std::fs::canonicalize(&invoked)
+            .map_err(|e| format!("resolve {}: {e}", invoked.display()))?;
         let dir = exe
             .parent()
             .ok_or_else(|| format!("{} has no directory", exe.display()))?
             .to_path_buf();
-        let owner = owner_of(&dir, &cargo_bins());
+        let env = Env::current();
+        let place = Place {
+            dir: dir.clone(),
+            invoked: invoked_dirs(&invoked),
+        };
+        let owner = owner_of(&place, &env);
         Ok(Self { exe, dir, owner })
     }
 }
 
-/// cargo's configured bin directories: `$CARGO_HOME/bin` (else `~/.cargo/bin`) and
-/// `$CARGO_INSTALL_ROOT/bin`, canonical
-fn cargo_bins() -> Vec<PathBuf> {
-    let var = |name| {
-        std::env::var_os(name)
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-    };
-    let home = var("CARGO_HOME").or_else(|| home_dir().map(|h| h.join(".cargo")));
-    [home, var("CARGO_INSTALL_ROOT")]
+/// The directories this binary was started from before symlinks were resolved: the one
+/// `current_exe` names (already resolved on Linux) and argv[0]'s, when it names a path. A
+/// cargo root reached through a linked bin/ keeps its records beside the link
+fn invoked_dirs(current: &Path) -> Vec<PathBuf> {
+    let argv0 = std::env::args_os()
+        .next()
+        .map(PathBuf::from)
+        .filter(|p| p.components().count() > 1);
+    let argv0 = argv0.and_then(|p| std::path::absolute(p).ok());
+    [Some(current.to_path_buf()), argv0]
         .into_iter()
         .flatten()
-        .filter_map(|root| std::fs::canonicalize(root.join("bin")).ok())
+        .filter_map(|p| p.parent().map(Path::to_path_buf))
         .collect()
 }
 
-/// Whether `dir` is the `bin` of a cargo install root whose records list warpspec, as
-/// `cargo install --root` writes them
-fn cargo_records_list_warpspec(dir: &Path) -> bool {
-    if dir.file_name().is_none_or(|n| n != "bin") {
-        return false;
+/// Where the installed binary is: its canonical directory, and the directories it was invoked
+/// from, which may reach it through links
+struct Place {
+    dir: PathBuf,
+    invoked: Vec<PathBuf>,
+}
+
+/// The environment the owner is judged in: cargo's configured roots and the Nix store
+struct Env {
+    cargo_roots: Vec<CargoRoot>,
+    nix_store: PathBuf,
+}
+
+impl Env {
+    fn current() -> Self {
+        let var = |name| {
+            std::env::var_os(name)
+                .filter(|v| !v.is_empty())
+                .map(PathBuf::from)
+        };
+        Self {
+            cargo_roots: cargo_roots(var("CARGO_HOME"), var("CARGO_INSTALL_ROOT")),
+            // compared with the binary's resolved directory, so resolved too where it exists
+            nix_store: var("NIX_STORE_DIR")
+                .map(|d| std::fs::canonicalize(&d).unwrap_or(d))
+                .unwrap_or_else(|| PathBuf::from("/nix/store")),
+        }
     }
-    let Some(root) = dir.parent() else {
-        return false;
-    };
-    [".crates.toml", ".crates2.json"].iter().any(|record| {
-        std::fs::read_to_string(root.join(record))
-            .is_ok_and(|text| text.contains("\"warpspec\"") || text.contains("\"warpspec.exe\""))
-    })
+}
+
+/// A cargo install root as cargo is told it, with its bin/ resolved for matching
+#[derive(Clone, Debug)]
+struct CargoRoot {
+    root: PathBuf,
+    bin: PathBuf,
+}
+
+impl CargoRoot {
+    fn new(root: PathBuf) -> Option<Self> {
+        let bin = std::fs::canonicalize(root.join("bin")).ok()?;
+        Some(Self { root, bin })
+    }
+}
+
+/// cargo's configured install roots: `$CARGO_INSTALL_ROOT`, `install.root` in cargo's own
+/// config.toml, and `$CARGO_HOME` (else `~/.cargo`), in cargo's order of precedence
+fn cargo_roots(cargo_home: Option<PathBuf>, install_root: Option<PathBuf>) -> Vec<CargoRoot> {
+    let home = cargo_home.or_else(|| home_dir().map(|h| h.join(".cargo")));
+    let configured = home.as_deref().and_then(config_install_root);
+    [install_root, configured, home]
+        .into_iter()
+        .flatten()
+        .filter_map(CargoRoot::new)
+        .collect()
+}
+
+/// `install.root` from `cargo_home`/config.toml (or the older `config`); a relative path is
+/// relative to the directory holding `cargo_home`, as cargo reads it
+fn config_install_root(cargo_home: &Path) -> Option<PathBuf> {
+    #[derive(serde::Deserialize)]
+    struct Config {
+        install: Option<InstallConfig>,
+    }
+    #[derive(serde::Deserialize)]
+    struct InstallConfig {
+        root: Option<PathBuf>,
+    }
+    let text = ["config.toml", "config"]
+        .iter()
+        .find_map(|name| std::fs::read_to_string(cargo_home.join(name)).ok())?;
+    let root = toml::from_str::<Config>(&text).ok()?.install?.root?;
+    if root.is_absolute() {
+        Some(root)
+    } else {
+        Some(cargo_home.parent().unwrap_or(cargo_home).join(root))
+    }
+}
+
+/// The binary names cargo's install records in `root` list, from `.crates.toml` and
+/// `.crates2.json` as `cargo install` writes them; a missing or unreadable record lists none
+fn cargo_recorded_bins(root: &Path) -> BTreeSet<String> {
+    #[derive(serde::Deserialize)]
+    struct CratesToml {
+        #[serde(default)]
+        v1: BTreeMap<String, Vec<String>>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Crates2 {
+        #[serde(default)]
+        installs: BTreeMap<String, Crates2Install>,
+    }
+    #[derive(serde::Deserialize)]
+    struct Crates2Install {
+        #[serde(default)]
+        bins: Vec<String>,
+    }
+    let read = |name| std::fs::read_to_string(root.join(name)).ok();
+    let v1 = read(".crates.toml")
+        .and_then(|t| toml::from_str::<CratesToml>(&t).ok())
+        .into_iter()
+        .flat_map(|c| c.v1.into_values().flatten());
+    let v2 = read(".crates2.json")
+        .and_then(|t| serde_json::from_str::<Crates2>(&t).ok())
+        .into_iter()
+        .flat_map(|c| c.installs.into_values().flat_map(|i| i.bins));
+    v1.chain(v2).collect()
+}
+
+/// The cargo root whose records list warpspec, when `dir` is that root's bin/
+fn cargo_root_recording(dir: &Path) -> Option<PathBuf> {
+    if dir.file_name().is_none_or(|n| n != "bin") {
+        return None;
+    }
+    let root = dir.parent()?;
+    let bins = cargo_recorded_bins(root);
+    // cargo records Windows binaries with their suffix
+    [BIN.to_owned(), format!("{BIN}.exe")]
+        .iter()
+        .any(|name| bins.contains(name))
+        .then(|| root.to_path_buf())
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -438,27 +613,63 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Who owns a binary in `dir` (canonical), given cargo's canonical bin directories
-fn owner_of(dir: &Path, cargo_bins: &[PathBuf]) -> Owner {
+/// Who owns a binary at `place`
+fn owner_of(place: &Place, env: &Env) -> Owner {
+    let dir = &place.dir;
     let names: Vec<_> = dir.components().map(|c| c.as_os_str()).collect();
     if names.iter().any(|n| *n == "Cellar") {
         Owner::Homebrew
+    } else if dir.starts_with(&env.nix_store) {
+        Owner::Nix
     } else if let Some(at) = names.iter().position(|n| *n == "node_modules") {
-        let project: PathBuf = dir.components().take(at).collect();
-        let scope = if names.iter().any(|n| *n == "_npx") {
-            NpmScope::Npx
-        } else if project.join("package.json").is_file() {
-            NpmScope::Local { project }
-        } else {
-            NpmScope::Global
-        };
-        Owner::Npm(scope)
-    } else if cargo_bins.iter().any(|b| b == dir) || cargo_records_list_warpspec(dir) {
+        Owner::Npm(npm_scope(dir.components().take(at).collect(), &names))
+    } else if let Some(c) = env.cargo_roots.iter().find(|c| c.bin == *dir) {
+        // the root as configured, which a linked bin/ resolves away from
         Owner::Cargo {
-            root: dir.parent().unwrap_or(dir).to_path_buf(),
+            root: c.root.clone(),
         }
+    } else if let Some(root) = place
+        .invoked
+        .iter()
+        .chain([dir])
+        .find_map(|d| cargo_root_recording(d))
+    {
+        Owner::Cargo { root }
     } else {
         Owner::Standalone
+    }
+}
+
+/// Which npm install owns a binary under `parent`/node_modules
+fn npm_scope(parent: PathBuf, names: &[&std::ffi::OsStr]) -> NpmScope {
+    if names.iter().any(|n| *n == "_npx") {
+        return NpmScope::Npx;
+    }
+    if parent.join("package.json").is_file() {
+        return NpmScope::Local {
+            project: parent,
+            manifest: Manifest::PackageJson,
+        };
+    }
+    // a global install keeps packages in prefix/lib/node_modules on Unix and links its
+    // commands into prefix/bin; on Windows the packages are in prefix/node_modules and the
+    // command shims beside them
+    let global_prefix = if cfg!(windows) {
+        parent
+            .join(format!("{BIN}.cmd"))
+            .is_file()
+            .then(|| parent.clone())
+    } else {
+        (parent.file_name().is_some_and(|n| n == "lib"))
+            .then(|| parent.parent().map(Path::to_path_buf))
+            .flatten()
+    };
+    match global_prefix {
+        Some(prefix) => NpmScope::Global { prefix },
+        None => NpmScope::Local {
+            project: parent,
+            manifest: Manifest::Absent,
+        },
     }
 }
 
@@ -484,7 +695,9 @@ impl Source {
         }
     }
 
-    fn fetch(&self, url: &str, dest: &Path) -> Result<(), String> {
+    /// Downloads `url` to `dest`. Only an HTTP 404 is `Absent`; any other HTTP or transport
+    /// failure is an error
+    fn get(&self, url: &str, dest: &Path) -> Result<Fetched, String> {
         let protocols = if self.allow_http {
             "=http,https"
         } else {
@@ -492,18 +705,34 @@ impl Source {
         };
         let out = crate::proc::output(
             Command::new("curl")
-                .args(["--proto", protocols, "-fsSL", "--retry", "2", "-o"])
+                .args(["--proto", protocols, "-fsSL", "--retry", "2"])
+                .args(["-w", "%{http_code}", "-o"])
                 .arg(dest)
                 .arg(url),
         )
         .map_err(|e| format!("run curl: {e}"))?;
         if out.status.success() {
-            Ok(())
-        } else {
-            Err(format!(
+            return Ok(Fetched::Found);
+        }
+        // curl exits 22 when -f turns an HTTP error into a failure, and -w still prints the code
+        let http = String::from_utf8_lossy(&out.stdout)
+            .trim()
+            .parse::<u16>()
+            .ok();
+        match (out.status.code(), http) {
+            (Some(22), Some(404)) => Ok(Fetched::Absent),
+            _ => Err(format!(
                 "download {url}: {}",
                 String::from_utf8_lossy(&out.stderr).trim()
-            ))
+            )),
+        }
+    }
+
+    /// Downloads `url` to `dest`, which must exist
+    fn fetch(&self, url: &str, dest: &Path) -> Result<(), String> {
+        match self.get(url, dest)? {
+            Fetched::Found => Ok(()),
+            Fetched::Absent => Err(format!("download {url}: not found (HTTP 404)")),
         }
     }
 
@@ -552,8 +781,9 @@ impl Source {
         format!("{}/{}/{asset}", self.download, version.tag())
     }
 
-    /// The archive's digest from `SHA256SUMS.txt`, else from the archive's own `.sha256`,
-    /// which releases before the combined file shipped
+    /// The archive's digest from `SHA256SUMS.txt`, else, only when the release has no such
+    /// file, from the archive's own `.sha256`, which releases before the combined file shipped.
+    /// Any other failure to fetch `SHA256SUMS.txt` stops the upgrade
     fn expected_digest(
         &self,
         version: &Version,
@@ -561,26 +791,30 @@ impl Source {
         archive: &str,
         scratch: &Path,
     ) -> Result<Digest, String> {
-        let mut tried = Vec::new();
-        for asset in [SUMS.to_owned(), format!("{base}.sha256")] {
-            let dest = scratch.join(&asset);
-            match self.fetch(&self.asset_url(version, &asset), &dest) {
-                Ok(()) => {
-                    let text =
-                        std::fs::read_to_string(&dest).map_err(|e| format!("read {asset}: {e}"))?;
-                    return Checksums::parse(&text)?
-                        .get(archive)
-                        .ok_or_else(|| format!("{asset} of {} lists no {archive}", version.tag()));
-                }
-                Err(e) => tried.push(e),
+        let sums = scratch.join(SUMS);
+        let asset = match self.get(&self.asset_url(version, SUMS), &sums)? {
+            Fetched::Found => SUMS.to_owned(),
+            Fetched::Absent => {
+                let sidecar = format!("{base}.sha256");
+                self.fetch(&self.asset_url(version, &sidecar), &scratch.join(&sidecar))
+                    .map_err(|e| format!("no checksums for {}: {e}", version.tag()))?;
+                sidecar
             }
-        }
-        Err(format!(
-            "no checksums for {}: {}",
-            version.tag(),
-            tried.join("; ")
-        ))
+        };
+        let text = std::fs::read_to_string(scratch.join(&asset))
+            .map_err(|e| format!("read {asset}: {e}"))?;
+        Checksums::parse(&text)?
+            .get(archive)
+            .ok_or_else(|| format!("{asset} of {} lists no {archive}", version.tag()))
     }
+}
+
+/// Whether a download found its file
+#[derive(Debug, PartialEq, Eq)]
+enum Fetched {
+    Found,
+    /// The server answered 404
+    Absent,
 }
 
 /// Whether the installed version needs replacing
@@ -636,20 +870,22 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
     }
     let installed = Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version parses");
     let install = Install::locate()?;
-    let managed = install.owner.upgrade_command();
-    let blocked = match install.owner {
-        Owner::Standalone => false,
-        Owner::Cargo { .. } => !args.force,
-        Owner::Homebrew | Owner::Npm(_) => true,
+    let requested = args.tag.as_deref().map(Version::parse).transpose()?;
+    let asked = requested.as_ref().map_or(Wanted::Latest, Wanted::Tag);
+    let replace = install.owner.replace();
+    let blocked = match replace {
+        Replace::Yes => false,
+        Replace::Forced => !args.force,
+        Replace::Never => true,
     };
     if blocked && !args.check {
         let mut msg = format!(
             "{} is managed by {}; upgrade it with: {}",
             install.exe.display(),
             install.owner.name(),
-            managed.as_deref().expect("a managed install has a command")
+            install.owner.upgrade_command(asked)
         );
-        if matches!(install.owner, Owner::Cargo { .. }) {
+        if replace == Replace::Forced {
             msg.push_str(" (or pass --force to replace it anyway)");
         }
         return Err(msg);
@@ -660,14 +896,14 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
 
     let source = Source::from_env();
     let scratch = scratch_dir()?;
-    let wanted = match &args.tag {
-        Some(tag) => Version::parse(tag)?,
+    let wanted = match &requested {
+        Some(v) => v.clone(),
         None => source.latest(scratch.path())?,
     };
     let state = status(&installed, &wanted);
 
     if args.check {
-        if args.tag.is_some() {
+        if requested.is_some() {
             source.require_release(&wanted, scratch.path())?;
         }
         match state {
@@ -683,17 +919,17 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
                     "warpspec {} is available (installed: {installed})",
                     wanted.tag()
                 );
-                match managed {
-                    Some(cmd) => println!("upgrade with: {cmd}"),
-                    None => println!("upgrade with: warpspec upgrade"),
-                }
+                // the tag the check named, or the latest a bare upgrade looks up
+                println!("upgrade with: {}", install.owner.upgrade_command(asked));
             }
         }
         return Ok(());
     }
     let gen_dest = install.dir.join(format!("{GEN}{}", target.exe_suffix()));
-    // only the latest release is skipped when not newer; a named tag is installed as asked
-    if args.tag.is_none() && state != Status::Available {
+    // only the latest release is skipped when not newer; a named tag is installed as asked,
+    // which is why an interrupted `--version TAG` upgrade is finished by repeating it, not by a
+    // bare upgrade that may find nothing newer
+    if requested.is_none() && state != Status::Available {
         println!(
             "warpspec {installed} is up to date (latest release {})",
             wanted.tag()
@@ -719,6 +955,8 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
     let release = fetch_release(&source, &wanted, target, &scratch)?;
     // one upgrade at a time per install, so two never interleave their renames
     let lock = InstallLock::acquire(&install.dir)?;
+    remove_spares(&lock, &gen_dest);
+    remove_spares(&lock, &install.exe);
     // both new binaries are written beside the old ones before either is replaced, and a
     // failure replacing warpspec puts the old generator back, so the pair never mixes releases
     let staged_gen = match &release.generator {
@@ -835,7 +1073,10 @@ fn fetch_release(
     check_runs(&bin, BIN, version)?;
     let generator = match archive_entry(&unpacked, &format!("{GEN}{exe}"), &archive)? {
         Some(path) => {
-            check_runs(&path, GEN, version)?;
+            match GenProbe::for_release(version) {
+                GenProbe::Version => check_runs(&path, GEN, version)?,
+                GenProbe::Usage => check_usage(&path, GEN)?,
+            }
             NewGenerator::Companion(path)
         }
         None if reports_builtin_generator(&bin) => NewGenerator::Builtin,
@@ -946,6 +1187,48 @@ fn check_runs(bin: &Path, name: &str, want: &Version) -> Result<(), String> {
     }
 }
 
+/// How a release's tla-gpu-gen shows that it runs before it is installed
+#[derive(Debug, PartialEq, Eq)]
+enum GenProbe {
+    /// `--version` reports the release's version, as from 0.3.0 on
+    Version,
+    /// Releases before 0.3.0 have no `--version`, so `--help` printing the usage shows it runs;
+    /// the archive's checksum already ties it to the release
+    Usage,
+}
+
+impl GenProbe {
+    /// The first release whose tla-gpu-gen has `--version`; its prereleases have it too
+    const VERSION_FLAG_SINCE: (u64, u64, u64) = (0, 3, 0);
+
+    fn for_release(version: &Version) -> Self {
+        if version.core < Self::VERSION_FLAG_SINCE {
+            Self::Usage
+        } else {
+            Self::Version
+        }
+    }
+}
+
+/// Runs a pre-0.3.0 generator's `--help`, which must succeed and print clap's usage line for
+/// the file's own name
+fn check_usage(bin: &Path, name: &str) -> Result<(), String> {
+    make_executable(bin)?;
+    let out = crate::proc::output(Command::new(bin).arg("--help"))
+        .map_err(|e| format!("run the new {name}: {e}"))?;
+    let text = String::from_utf8_lossy(&out.stdout);
+    let file = bin.file_name().unwrap_or_default().to_string_lossy();
+    let usage = format!("Usage: {file} ");
+    if out.status.success() && text.lines().next().is_some_and(|l| l.starts_with(&usage)) {
+        Ok(())
+    } else {
+        Err(format!(
+            "the downloaded {name} does not run: its --help printed {:?}; nothing was replaced",
+            text.trim()
+        ))
+    }
+}
+
 /// Whether a new warpspec says its generator is built in. A warpspec from before the flag
 /// fails it, and so counts as needing tla-gpu-gen
 fn reports_builtin_generator(bin: &Path) -> bool {
@@ -967,10 +1250,62 @@ fn make_executable(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A file beside `dest` named `.<name>.<what>-<pid>`, which no other upgrade uses
-fn sibling(dest: &Path, what: &str) -> PathBuf {
-    let name = dest.file_name().unwrap_or_default().to_string_lossy();
-    dest.with_file_name(format!(".{name}.{what}-{}", std::process::id()))
+/// A file an upgrade keeps beside a binary it replaces, named `.<name>.<kind>-<pid>` so it
+/// never takes a name the user's own files have, such as `<name>.old`
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Spare {
+    /// The new binary, written before the swap
+    Staged,
+    /// The old binary, kept until the upgrade commits or rolls back
+    Previous,
+}
+
+impl Spare {
+    const ALL: [Self; 2] = [Self::Staged, Self::Previous];
+
+    fn kind(self) -> &'static str {
+        match self {
+            Self::Staged => "upgrade",
+            Self::Previous => "previous",
+        }
+    }
+
+    /// This process's spare of `dest`
+    fn path(self, dest: &Path) -> PathBuf {
+        let name = dest.file_name().unwrap_or_default().to_string_lossy();
+        dest.with_file_name(format!(".{name}.{}-{}", self.kind(), std::process::id()))
+    }
+
+    /// Whether `file` is this kind of spare of the binary named `name`, from any upgrade
+    fn names(self, name: &str, file: &str) -> bool {
+        file.strip_prefix('.')
+            .and_then(|f| f.strip_prefix(name))
+            .and_then(|f| f.strip_prefix('.'))
+            .and_then(|f| f.strip_prefix(self.kind()))
+            .and_then(|f| f.strip_prefix('-'))
+            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    }
+}
+
+/// Removes the spares of `dest` that earlier upgrades left: a killed one's staged binary, or on
+/// Windows the old binary still running when its upgrade committed. Only upgrades write these
+/// names, and the lock means none is in progress; one still in use stays for the next upgrade
+fn remove_spares(_lock: &InstallLock, dest: &Path) {
+    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) else {
+        return;
+    };
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let file = entry.file_name();
+        let is_spare = file
+            .to_str()
+            .is_some_and(|f| Spare::ALL.iter().any(|s| s.names(name, f)));
+        if is_spare && entry.file_type().is_ok_and(|t| t.is_file()) {
+            let _ = std::fs::remove_file(entry.path());
+        }
+    }
 }
 
 /// A new binary written, made executable and synced beside the one it replaces; removed when
@@ -983,7 +1318,7 @@ struct Staged {
 impl Staged {
     fn write(new: &Path, dest: &Path) -> Result<Self, String> {
         let staged = Self {
-            path: sibling(dest, "upgrade"),
+            path: Spare::Staged.path(dest),
             dest: dest.to_path_buf(),
         };
         let write = || -> std::io::Result<()> {
@@ -1019,7 +1354,7 @@ impl Swapped {
     fn install(staged: &Staged) -> Result<Self, String> {
         let dest = &staged.dest;
         let backup = if dest.is_file() {
-            let backup = sibling(dest, "previous");
+            let backup = Spare::Previous.path(dest);
             let _ = std::fs::remove_file(&backup);
             std::fs::hard_link(dest, &backup)
                 .or_else(|_| std::fs::copy(dest, &backup).map(|_| ()))
@@ -1041,16 +1376,12 @@ impl Swapped {
     }
 
     /// Windows cannot rename over a running executable but can rename it away, so the old
-    /// file moves to `<name>.old` (removed by the next upgrade) and the new one takes its name
+    /// file moves to this upgrade's own spare name (removed by the next upgrade if it is still
+    /// running at commit) and the new one takes its name
     #[cfg(not(unix))]
     fn install(staged: &Staged) -> Result<Self, String> {
         let dest = &staged.dest;
-        let old = dest.with_file_name(format!(
-            "{}.old",
-            dest.file_name().unwrap_or_default().to_string_lossy()
-        ));
-        // left by an earlier upgrade whose process has since exited
-        let _ = std::fs::remove_file(&old);
+        let old = Spare::Previous.path(dest);
         let backup = if dest.exists() {
             std::fs::rename(dest, &old)
                 .map_err(|e| format!("move {} aside: {e}", dest.display()))?;
@@ -1084,7 +1415,7 @@ impl Swapped {
         restored.map_err(|e| format!("restore {}: {e}", self.dest.display()))
     }
 
-    /// Drops the old binary; on Windows a running one stays as `.old` until the next upgrade
+    /// Drops the old binary; on Windows a running one stays as its spare until the next upgrade
     fn commit(self) {
         if let Some(b) = &self.backup {
             let _ = std::fs::remove_file(b);
@@ -1093,7 +1424,9 @@ impl Swapped {
 }
 
 /// Moves the staged generator, then warpspec, into place; when warpspec fails, the generator
-/// is rolled back, so both old binaries stay
+/// is rolled back, so both old binaries stay. A process killed between the two renames leaves
+/// the new generator beside the old warpspec, which repeating the same command (with the same
+/// `--version TAG`, if it named one) completes
 fn install_pair(generator: Option<Staged>, bin: Staged) -> Result<(), String> {
     let gen_swap = generator.as_ref().map(Swapped::install).transpose()?;
     match Swapped::install(&bin) {
@@ -1162,10 +1495,28 @@ mod tests {
         assert!(Checksums::parse(&clash).is_err());
     }
 
+    /// An environment with one cargo root, as configured and as resolved
+    fn env_with(cargo_roots: Vec<CargoRoot>) -> Env {
+        Env {
+            cargo_roots,
+            nix_store: PathBuf::from("/nix/store"),
+        }
+    }
+
+    fn at(dir: impl Into<PathBuf>) -> Place {
+        Place {
+            dir: dir.into(),
+            invoked: Vec::new(),
+        }
+    }
+
     #[test]
     fn owner_follows_the_real_path() {
-        let cargo = [PathBuf::from("/home/u/.cargo/bin")];
-        let owner = |d: &str| owner_of(Path::new(d), &cargo);
+        let env = env_with(vec![CargoRoot {
+            root: PathBuf::from("/home/u/.cargo"),
+            bin: PathBuf::from("/home/u/.cargo/bin"),
+        }]);
+        let owner = |d: &str| owner_of(&at(d), &env);
         assert_eq!(
             owner("/opt/homebrew/Cellar/warpspec/0.2.1/bin"),
             Owner::Homebrew
@@ -1175,9 +1526,10 @@ mod tests {
             Owner::Homebrew
         );
         assert_eq!(
-            owner("/usr/lib/node_modules/@warpspec/linux-x64-gnu"),
-            Owner::Npm(NpmScope::Global)
+            owner("/nix/store/0123456789abcdfghijklmnpqrsvwxyz-warpspec-0.2.1/bin"),
+            Owner::Nix
         );
+        assert_eq!(owner("/home/u/nix/store/x/bin"), Owner::Standalone);
         assert_eq!(
             owner("/home/u/.npm/_npx/0123abcd/node_modules/@warpspec/linux-x64-gnu"),
             Owner::Npm(NpmScope::Npx)
@@ -1189,62 +1541,124 @@ mod tests {
             }
         );
         assert_eq!(owner("/home/u/.local/bin"), Owner::Standalone);
+        if cfg!(unix) {
+            assert_eq!(
+                owner("/usr/lib/node_modules/@warpspec/linux-x64-gnu"),
+                Owner::Npm(NpmScope::Global {
+                    prefix: PathBuf::from("/usr")
+                })
+            );
+        }
 
-        // a project's own dependency, which has a package.json beside its node_modules
         let t = tempfile::tempdir().unwrap();
+        // a project's own dependency, which has a package.json beside its node_modules
         let dir = t.path().join("app/node_modules/@warpspec/linux-x64-gnu");
         std::fs::create_dir_all(&dir).unwrap();
         std::fs::write(t.path().join("app/package.json"), "{}").unwrap();
         assert_eq!(
-            owner_of(&dir, &[]),
+            owner_of(&at(&dir), &env),
             Owner::Npm(NpmScope::Local {
-                project: t.path().join("app")
+                project: t.path().join("app"),
+                manifest: Manifest::PackageJson,
+            })
+        );
+        // `npm install --no-save` into a directory without one
+        let dir = t.path().join("bare/node_modules/@warpspec/linux-x64-gnu");
+        assert_eq!(
+            owner_of(&at(&dir), &env),
+            Owner::Npm(NpmScope::Local {
+                project: t.path().join("bare"),
+                manifest: Manifest::Absent,
             })
         );
     }
 
-    /// Each owner's command upgrades the install where it is
+    /// Each owner's command installs the asked-for release where the install is
     #[cfg(unix)]
     #[test]
     fn upgrade_commands_name_the_install() {
-        let git = "--git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen";
+        let git = "--git https://github.com/praveenperera/warpspec";
+        let pair = "warpspec tla-gpu-gen";
+        let rc = Version::parse("v0.3.0-rc.1").unwrap();
         let cases = [
-            (Owner::Standalone, None),
-            (Owner::Homebrew, Some("brew upgrade warpspec".to_owned())),
+            (
+                Owner::Standalone,
+                "warpspec upgrade".to_owned(),
+                "warpspec upgrade --version v0.3.0-rc.1".to_owned(),
+            ),
+            (
+                Owner::Homebrew,
+                "brew upgrade warpspec".to_owned(),
+                "brew upgrade warpspec".to_owned(),
+            ),
+            (
+                Owner::Nix,
+                "the Nix profile or configuration that installed it".to_owned(),
+                "the Nix profile or configuration that installed it".to_owned(),
+            ),
             (
                 Owner::Cargo {
                     root: PathBuf::from("/home/u/.cargo"),
                 },
-                Some(format!(
-                    "cargo install --locked --force --root /home/u/.cargo {git}"
-                )),
+                format!("cargo install --locked --force --root /home/u/.cargo {git} {pair}"),
+                format!(
+                    "cargo install --locked --force --root /home/u/.cargo {git} --tag v0.3.0-rc.1 {pair}"
+                ),
             ),
             (
                 Owner::Cargo {
                     root: PathBuf::from("/opt/my tools/it's"),
                 },
-                Some(format!(
-                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git}"
-                )),
+                format!(
+                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} {pair}"
+                ),
+                format!(
+                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git} --tag v0.3.0-rc.1 {pair}"
+                ),
             ),
             (
-                Owner::Npm(NpmScope::Global),
-                Some("npm install -g warpspec@latest".to_owned()),
+                Owner::Npm(NpmScope::Global {
+                    prefix: PathBuf::from("/opt/npm"),
+                }),
+                "npm install -g --prefix /opt/npm warpspec@latest".to_owned(),
+                "npm install -g --prefix /opt/npm warpspec@0.3.0-rc.1".to_owned(),
             ),
             (
                 Owner::Npm(NpmScope::Local {
                     project: PathBuf::from("/srv/app"),
+                    manifest: Manifest::PackageJson,
                 }),
-                Some("cd /srv/app && npm install warpspec@latest".to_owned()),
+                "cd /srv/app && npm install warpspec@latest".to_owned(),
+                "cd /srv/app && npm install warpspec@0.3.0-rc.1".to_owned(),
+            ),
+            (
+                Owner::Npm(NpmScope::Local {
+                    project: PathBuf::from("/srv/bare"),
+                    manifest: Manifest::Absent,
+                }),
+                "cd /srv/bare && npm install --no-save --package-lock=false warpspec@latest"
+                    .to_owned(),
+                "cd /srv/bare && npm install --no-save --package-lock=false warpspec@0.3.0-rc.1"
+                    .to_owned(),
             ),
             (
                 Owner::Npm(NpmScope::Npx),
-                Some("npx warpspec@latest".to_owned()),
+                "npx warpspec@latest".to_owned(),
+                "npx warpspec@0.3.0-rc.1".to_owned(),
             ),
         ];
-        for (owner, command) in cases {
-            assert_eq!(owner.upgrade_command(), command, "{owner:?}");
+        for (owner, latest, tagged) in cases {
+            assert_eq!(owner.upgrade_command(Wanted::Latest), latest, "{owner:?}");
+            assert_eq!(owner.upgrade_command(Wanted::Tag(&rc)), tagged, "{owner:?}");
         }
+        assert_eq!(Owner::Nix.replace(), Replace::Never);
+        assert_eq!(
+            Owner::Cargo {
+                root: PathBuf::new()
+            }
+            .replace(),
+            Replace::Forced
+        );
     }
 
     /// Only an installed warpspec that reports a built-in generator lets tla-gpu-gen go; one
@@ -1348,29 +1762,158 @@ mod tests {
         assert!(archive_entry(t.path(), "dir", "a.tar.gz").is_err());
     }
 
-    /// A `cargo install --root DIR` install is recognized by the records beside DIR/bin
+    /// A `cargo install --root DIR` install is recognized by the binaries its records list
+    /// beside DIR/bin, never by other text in them
     #[test]
     fn cargo_records_mark_a_custom_root() {
         let t = tempfile::tempdir().unwrap();
+        let env = env_with(Vec::new());
         let root = t.path().join("tools");
+        let owner = |dir: &Path| owner_of(&at(dir), &env);
         std::fs::create_dir_all(root.join("bin")).unwrap();
-        assert_eq!(owner_of(&root.join("bin"), &[]), Owner::Standalone);
+        assert_eq!(owner(&root.join("bin")), Owner::Standalone);
         std::fs::write(
             root.join(".crates.toml"),
-            "[v1]\n\"other 1.0.0\" = [\"other\"]\n",
+            "[v1]\n\"warpspec-other 1.0.0\" = [\"other\"]\n",
         )
         .unwrap();
-        assert_eq!(owner_of(&root.join("bin"), &[]), Owner::Standalone);
+        assert_eq!(owner(&root.join("bin")), Owner::Standalone);
+        // another package with a warpspec feature, which names no warpspec binary
+        std::fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"other 1.0.0 (path+file:///src/other)":{"bins":["other"],"features":["warpspec"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(owner(&root.join("bin")), Owner::Standalone);
         std::fs::write(
             root.join(".crates.toml"),
             "[v1]\n\"warpspec 0.2.1\" = [\"tla-gpu-gen\", \"warpspec\"]\n",
         )
         .unwrap();
         assert_eq!(
-            owner_of(&root.join("bin"), &[]),
+            owner(&root.join("bin")),
             Owner::Cargo { root: root.clone() }
         );
-        assert_eq!(owner_of(&root, &[]), Owner::Standalone);
+        assert_eq!(owner(&root), Owner::Standalone);
+        std::fs::remove_file(root.join(".crates.toml")).unwrap();
+        std::fs::write(
+            root.join(".crates2.json"),
+            r#"{"installs":{"warpspec 0.2.1 (git+https://github.com/praveenperera/warpspec)":{"bins":["warpspec.exe"]}}}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            owner(&root.join("bin")),
+            Owner::Cargo { root: root.clone() }
+        );
+    }
+
+    /// A cargo root whose bin/ links elsewhere is named as configured, and its records are
+    /// read beside the link the binary was started through
+    #[cfg(unix)]
+    #[test]
+    fn linked_cargo_root_keeps_its_name() {
+        let t = tempfile::tempdir().unwrap();
+        let shared = t.path().join("shared/bin");
+        std::fs::create_dir_all(&shared).unwrap();
+        let linked = t.path().join("linked-tools");
+        std::fs::create_dir_all(&linked).unwrap();
+        std::os::unix::fs::symlink(&shared, linked.join("bin")).unwrap();
+        let real = std::fs::canonicalize(&shared).unwrap();
+
+        let configured = env_with(vec![CargoRoot::new(linked.clone()).unwrap()]);
+        assert_eq!(
+            owner_of(&at(&real), &configured),
+            Owner::Cargo {
+                root: linked.clone()
+            }
+        );
+
+        std::fs::write(
+            linked.join(".crates.toml"),
+            "[v1]\n\"warpspec 0.2.1\" = [\"warpspec\"]\n",
+        )
+        .unwrap();
+        let place = Place {
+            dir: real.clone(),
+            invoked: vec![linked.join("bin")],
+        };
+        assert_eq!(
+            owner_of(&place, &env_with(Vec::new())),
+            Owner::Cargo { root: linked }
+        );
+        assert_eq!(
+            owner_of(&at(&real), &env_with(Vec::new())),
+            Owner::Standalone
+        );
+    }
+
+    /// `install.root` in cargo's config names a root, relative to the directory holding
+    /// CARGO_HOME when it is not absolute
+    #[test]
+    fn cargo_config_names_an_install_root() {
+        let t = tempfile::tempdir().unwrap();
+        let home = t.path().join(".cargo");
+        std::fs::create_dir_all(&home).unwrap();
+        assert_eq!(config_install_root(&home), None);
+        std::fs::write(home.join("config.toml"), "[install]\nroot = \"tools\"\n").unwrap();
+        assert_eq!(config_install_root(&home), Some(t.path().join("tools")));
+        std::fs::create_dir_all(t.path().join("tools/bin")).unwrap();
+        let roots = cargo_roots(Some(home.clone()), None);
+        assert_eq!(
+            roots.iter().map(|r| r.root.clone()).collect::<Vec<_>>(),
+            [t.path().join("tools")]
+        );
+    }
+
+    /// Releases before 0.3.0 ship a tla-gpu-gen without `--version`; later ones, prereleases
+    /// included, must report their version
+    #[test]
+    fn generator_probe_follows_the_release() {
+        let probe = |v| GenProbe::for_release(&Version::parse(v).unwrap());
+        for old in ["v0.1.0", "v0.2.0", "v0.2.1", "v0.2.99"] {
+            assert_eq!(probe(old), GenProbe::Usage, "{old}");
+        }
+        for new in ["v0.3.0-rc.1", "v0.3.0", "v1.0.0"] {
+            assert_eq!(probe(new), GenProbe::Version, "{new}");
+        }
+    }
+
+    /// Only names an upgrade writes are its spares; a user's `warpspec.old` never is
+    #[test]
+    fn spares_are_named_by_the_upgrade() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("warpspec");
+        for (file, spare) in [
+            (".warpspec.previous-123", true),
+            (".warpspec.upgrade-9", true),
+            ("warpspec.old", false),
+            (".warpspec.previous-", false),
+            (".warpspec.previous-12x", false),
+            (".tla-gpu-gen.previous-123", false),
+            ("warpspec", false),
+        ] {
+            std::fs::write(t.path().join(file), file).unwrap();
+            let named = Spare::ALL.iter().any(|s| s.names("warpspec", file));
+            assert_eq!(named, spare, "{file}");
+        }
+        let lock = InstallLock::acquire(t.path()).unwrap();
+        remove_spares(&lock, &dest);
+        let mut left: Vec<_> = std::fs::read_dir(t.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(
+            left,
+            [
+                ".tla-gpu-gen.previous-123",
+                ".warpspec-upgrade.lock",
+                ".warpspec.previous-",
+                ".warpspec.previous-12x",
+                "warpspec",
+                "warpspec.old"
+            ]
+        );
     }
 
     /// This build runs tla-gpu-gen, so it never tells an older warpspec it may drop it
