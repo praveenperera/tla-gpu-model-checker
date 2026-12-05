@@ -12,8 +12,8 @@
 
 use serde_json::{Value, json};
 
-use crate::generator::{After, AfterCheck};
-use crate::outcome::{EvalError, IntError, OverflowAt, OverflowSite, Raised, Verdict};
+use crate::generator::{After, AfterCheck, EvalFailure};
+use crate::outcome::{EvalError, IntError, OverflowAt, OverflowSite, Raised, Stop, Verdict};
 use crate::report::{Draft, describe};
 
 /// Where the check failed, for the generator's request
@@ -48,16 +48,17 @@ fn site(verdict: &Verdict) -> Option<Site> {
 }
 
 /// Rewrites `verdict`, and the trace's heading in `draft`, as TLC's integer overflow when that
-/// is the error TLC raises at the trace's last state
-pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
+/// is the error TLC raises at the trace's last state; stops when the check's generator can no
+/// longer evaluate it
+pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Result<(), Stop> {
     let Some(site) = site(verdict) else {
-        return;
+        return Ok(());
     };
     let Some(steps) = draft.trace.as_ref().and_then(Value::as_array) else {
-        return;
+        return Ok(());
     };
     let (Some(last), initial) = (steps.last(), steps.len() == 1) else {
-        return;
+        return Ok(());
     };
     // the trace starts at the initial state, TLC's level 1
     let level = steps.len();
@@ -69,11 +70,12 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
     };
     let found = match evaluate(run, &request) {
         Ok(v) => v,
-        Err(e) => {
+        Err(EvalFailure::Generator(stop)) => return Err(stop),
+        Err(EvalFailure::Failed(e)) => {
             draft.notes.push(format!(
                 "--tlc-ints could not tell whether the trace ends in TLC's integer overflow: {e}"
             ));
-            return;
+            return Ok(());
         }
     };
     let Some(error) = found["error"].as_str().and_then(IntError::parse) else {
@@ -82,7 +84,7 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
                 "--tlc-ints could not tell whether the trace ends in TLC's integer overflow: {r}"
             ));
         }
-        return;
+        return Ok(());
     };
     let at = match site {
         Site::Next { action } => OverflowAt::Next { action },
@@ -94,10 +96,11 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
         *t = format!("{}\n{rest}", describe(verdict));
     }
+    Ok(())
 }
 
 /// The generator's answer to `request`
-fn evaluate(run: &AfterCheck, request: &Value) -> Result<Value, String> {
+fn evaluate(run: &AfterCheck, request: &Value) -> Result<Value, EvalFailure> {
     let scratch = run.cache.scratch("explain").map_err(|e| format!("{e:#}"))?;
     let input = scratch.path().join("state.json");
     let out = scratch.path().join("explained.json");
@@ -105,5 +108,5 @@ fn evaluate(run: &AfterCheck, request: &Value) -> Result<Value, String> {
         .map_err(|e| format!("write {}: {e}", input.display()))?;
     run.eval(After::Explain, &input, &out)?;
     let text = std::fs::read_to_string(&out).map_err(|e| format!("read {}: {e}", out.display()))?;
-    serde_json::from_str(&text).map_err(|e| format!("the generator's answer: {e}"))
+    Ok(serde_json::from_str(&text).map_err(|e| format!("the generator's answer: {e}"))?)
 }

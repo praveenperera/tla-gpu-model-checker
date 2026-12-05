@@ -183,6 +183,7 @@ fn warm(opts: &CheckOptions, inputs: &Inputs) -> bool {
 /// in no error, never looks for the generator
 fn after_check(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     inputs: &Inputs,
     trace: bool,
     verdict: &Verdict,
@@ -194,12 +195,12 @@ fn after_check(
         return Ok(None);
     }
     let usage = |m: String| Stop::new(StopKind::Usage, m);
-    let gen_bin = generator::locate()?;
+    let generator = generator.get()?;
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     Ok(Some(AfterCheck {
-        gen_bin,
+        generator,
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: opts.generator.clone(),
@@ -212,6 +213,7 @@ fn after_check(
 /// `None` for the pipeline to check the spec
 pub(crate) fn before(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Option<Verdict>, Stop> {
@@ -249,7 +251,7 @@ pub(crate) fn before(
         },
     };
     let how = if only { Use::Only } else { Use::Cold };
-    run(opts, report, after, &inputs, how, limits)
+    run(opts, generator, report, after, &inputs, how, limits)
 }
 
 /// Why the compiled pipeline's verdict `v` is one the interpreter may answer instead: the
@@ -272,6 +274,7 @@ fn handed_on(v: &Verdict) -> Option<String> {
 /// interpreter's verdict, which it reaches with no limit, else `v` as it was
 pub(crate) fn fallback(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
     v: Verdict,
@@ -298,6 +301,7 @@ pub(crate) fn fallback(
     let limits = warpspec_interp::Limits::default();
     match run(
         opts,
+        generator,
         &mut tried,
         &mut tried_after,
         &inputs,
@@ -409,6 +413,7 @@ fn adopt(report: &mut Draft, tried: Draft) {
 
 fn run(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
     inputs: &Inputs,
@@ -567,7 +572,7 @@ fn run(
     }
     report.stopped_bfs = stopped(&r.verdict, &r.stats);
     let v = verdict(r.verdict, &r.stats);
-    *after = after_check(opts, inputs, report.trace.is_some(), &v)?;
+    *after = after_check(opts, generator, inputs, report.trace.is_some(), &v)?;
     // the trace's heading is the verdict's, which the JSON and the exit code read too
     if let (Verdict::Error(EvalError::Next { .. }), Some(t)) = (&v, &mut report.trace_text) {
         let rest = t.split_once('\n').map(|(_, r)| r).unwrap_or_default();
