@@ -56,11 +56,14 @@ pub struct GenFlags {
     /// TLC's `-postCondition Mod!Op`s: the root module extends each Mod, and each Op is
     /// evaluated once the check is done, before the cfg's checks
     pub postconditions: Vec<crate::postcondition::Operator>,
-    /// The run's seed (`--seed`), as the bits of TLC's Java long: what the constants draw
-    /// from and `TLCGet("config").seed` reports, as generated, searched and evaluated after
-    /// the run alike; `check` sets it from the simulation's seed or the search's `-seed`, and
-    /// leaves it None for a search without `-seed`, where TLC picks one at random
-    pub seed: Option<u64>,
+    /// The run's seed, as the bits of TLC's Java long: what the constants draw from and
+    /// `TLCGet("config").seed` reports, as generated, searched and evaluated after the run
+    /// alike; `check` sets it
+    pub seed: RunSeed,
+    /// TLC's `-simulate num=N` and `-depth`, or None for its breadth-first search: the mode
+    /// `TLCGet("config")` reports, which every generator run is given (`--simulate-traces`,
+    /// `--simulate-depth`); `check` sets it from the run's simulation
+    pub simulate: Option<SimulateMode>,
     /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports; without it TLC
     /// picks one at random, so the generator refuses to read it
     pub fp: Option<FpIndex>,
@@ -102,15 +105,49 @@ impl FpIndex {
     }
 }
 
+/// A simulation's settings `TLCGet("config")` reports
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SimulateMode {
+    /// The behaviors it walks, `-simulate num=N`
+    pub traces: u64,
+    /// The most steps each takes, `-depth N`
+    pub depth: u64,
+}
+
+/// Where the run's seed comes from, which the generator's `--seed` and `--picked-seed` pass on
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunSeed {
+    /// None: TLC picks one at random, so `TLCGet("config").seed` is refused, and a draw on
+    /// constants is one TLC's random seed could give
+    #[default]
+    Random,
+    /// warpspec picked it for a run whose seed TLC would pick, or `warpspec check --seed`
+    /// gave its own: it is reported, and a draw on constants comes from it
+    Picked(u64),
+    /// `warpspec tlc -seed N` gave TLC's: it is reported, but a draw on constants is refused,
+    /// as TLC draws from its own Java sequence for it
+    Given(u64),
+}
+
 /// The run's settings `TLCGet("config")` reports, which every generator run over the spec
 /// is given so that each evaluates as the others did
 fn run_settings(cmd: &mut Command, flags: &GenFlags) {
     cmd.arg("--workers").arg(flags.workers.0.to_string());
-    if let Some(seed) = flags.seed {
-        cmd.arg("--seed").arg(seed.to_string());
+    match flags.seed {
+        RunSeed::Random => {}
+        RunSeed::Picked(s) => {
+            cmd.arg("--picked-seed").arg(s.to_string());
+        }
+        RunSeed::Given(s) => {
+            cmd.arg("--seed").arg(s.to_string());
+        }
     }
     if let Some(fp) = flags.fp {
         cmd.arg("--fp").arg(fp.get().to_string());
+    }
+    if let Some(sim) = flags.simulate {
+        cmd.arg("--simulate-traces").arg(sim.traces.to_string());
+        cmd.arg("--simulate-depth").arg(sim.depth.to_string());
     }
     if flags.no_deadlock {
         cmd.arg("--no-deadlock");
@@ -834,7 +871,7 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {:?} {} {} {} {:?} {:?} {:?} {} {}",
+            "{:?} {:?} {} {} {} {:?} {:?} {:?} {:?} {} {}",
             flags.ints,
             flags.seq_words,
             flags.seq_cap_room,
@@ -842,6 +879,7 @@ pub fn input_key(
             flags.all_init,
             flags.postconditions,
             flags.seed,
+            flags.simulate,
             flags.fp.map(FpIndex::get),
             flags.workers.0,
             flags.no_deadlock

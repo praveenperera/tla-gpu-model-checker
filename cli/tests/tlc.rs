@@ -621,6 +621,8 @@ const CASES: &[Case] = &[
         ],
         255,
     ),
+    case(&["cli/tests/specs/tlc/BeforeInitInv"], 75),
+    case(&["cli/tests/specs/tlc/MultiStop"], 12),
 ];
 
 /// Cases under `-continue`, where TLC searches past a violated invariant only, so its exit
@@ -4044,4 +4046,168 @@ fn eval_alias_names_the_alias() {
         .expect("JSON output");
     assert_eq!(got["alias"], "Al", "{got}");
     assert_eq!(got["steps"].as_array().map(Vec::len), Some(1), "{got}");
+}
+
+/// `warpspec tlc -workers 1 ARGS SPEC` on `backend`, from the repository: its exit code and
+/// stdout
+fn one_worker(backend: &str, spec: &str, args: &[&str]) -> (Option<i32>, String) {
+    let spec = format!("{DIR}/{spec}");
+    let out = tlc_on(
+        backend,
+        &repo(),
+        &[&["-workers", "1"][..], args, &[spec.as_str()]].concat(),
+    );
+    (out.status.code(), stdout(&out))
+}
+
+/// Under -seed N TLC draws from its own Java sequence for N, which warpspec's draws do not
+/// reproduce, so a draw is refused there; without -seed TLC's draw is random, and warpspec's
+/// is one it could make (TLC 2026.11.28: SeedVerdict draws 731 under -seed 1 and exits 12)
+#[test]
+fn a_draw_under_a_given_seed_is_refused() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "SeedVerdict", &["-seed", "1", "-fp", "0"]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("RandomElement under -seed 1: TLC draws from its own random sequence for that seed, which warpspec's draws do not reproduce"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("Invariant Inv"), "{backend}: {text}");
+        let (code, text) = one_worker(backend, "SeedVerdict", &[]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Invariant Inv is violated by the initial state:\nx = "),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC reports where it is installed as `TLCGet("config").install`, which warpspec does not
+/// know, so reading it is refused rather than read as "" (TLC 2026.11.28: InstallPossible
+/// exits 10, its `_POSSIBLE` never witnessed)
+#[test]
+fn the_install_path_is_not_known() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "InstallPossible", &["-fp", "0", "-seed", "1"]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know"),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// A simulation's mode is "simulate" wherever TLC reads it: in an ASSUME at startup, which a
+/// POSTCONDITION reads back from its register, and in Init as the model is generated
+/// (TLC 2026.11.28: PostMode exits 10, ModeSim 12 with x = "simulate")
+#[test]
+fn a_simulation_reads_its_mode_from_startup() {
+    let sim = [
+        "-simulate",
+        "num=1",
+        "-seed",
+        "1",
+        "-fp",
+        "0",
+        "-depth",
+        "2",
+    ];
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "PostMode", &sim);
+        assert_eq!(code, Some(10), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Postcondition After at line 7, col 10 to line 7, col 50 of module PostMode is false.\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = one_worker(backend, "ModeSim", &sim);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains(
+                "Error: Invariant Inv is violated by the initial state:\nx = \"simulate\"\n"
+            ),
+            "{backend}: {text}"
+        );
+    }
+}
+
+/// TLC evaluates the `_POSSIBLE` predicates on each initial state as it computes it, before
+/// that state's invariants and VIEW, so a predicate that fails there is TLC's error, with no
+/// counterexample; an Init that fails after its first states leaves which ones TLC computed
+/// unknown (TLC 2026.11.28: BeforeInitInv, BeforeInitView and InitErrOrder all report the
+/// predicate's failed Assert and exit 75)
+#[test]
+fn an_initial_state_s_possible_failure_comes_before_its_checks() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "BeforeInitInv", &[]);
+        assert_eq!(code, Some(75), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
+            "{backend}: {text}"
+        );
+        assert!(
+            !text.contains("The behavior up to this point"),
+            "{backend}: {text}"
+        );
+        assert!(!text.contains("Invariant Inv"), "{backend}: {text}");
+
+        let (code, text) = one_worker(backend, "InitErrOrder", &[]);
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("_POSSIBLE Seen: which of Init's states TLC computed is not known"),
+            "{backend}: {text}"
+        );
+    }
+    // the JIT refuses a VIEW
+    let (code, text) = one_worker("rustc", "BeforeInitView", &[]);
+    assert_eq!(code, Some(75), "{text}");
+    assert!(
+        text.contains("Error: Evaluating _POSSIBLE Seen on an initial state failed: the first argument of Assert evaluated to FALSE."),
+        "{text}"
+    );
+    assert!(!text.contains("VIEW"), "{text}");
+}
+
+/// Under -view TLC prints a state whose ALIAS is no record through the VIEW, and one whose
+/// ALIAS fails as its variables and `_ALIASEvalError`, state by state (TLC 2026.11.28:
+/// AliasFallback prints its second state as 11, AliasFailView as x = 1 and the error)
+#[test]
+fn view_prints_the_states_an_alias_gives_no_record_for() {
+    // the JIT refuses a VIEW
+    let (code, text) = one_worker("rustc", "AliasFallback", &["-view"]);
+    assert_eq!(code, Some(12), "{text}");
+    assert!(
+        text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n11\n"),
+        "{text}"
+    );
+    let (code, text) = one_worker("rustc", "AliasFailView", &["-view"]);
+    assert_eq!(code, Some(12), "{text}");
+    assert!(
+        text.contains("State 1: <Initial predicate>\nalias = 0\n\nState 2: <Next>\n/\\ x = 1\n/\\ _ALIASEvalError = "),
+        "{text}"
+    );
+    let (code, text) = one_worker("jit", "AliasFallback", &["-view"]);
+    assert_eq!(code, Some(1), "{text}");
+}
+
+/// The search that writes `_POSSIBLE`'s witness log meets the states in one-worker TLC's
+/// order, so it closes with TLC's totals where TLC stopped (TLC 2026.11.28: MultiStop
+/// generates 3 states, finds 3 distinct and leaves 1 queued, at depth 2)
+#[test]
+fn a_witness_search_closes_with_tlcs_totals_at_the_stop() {
+    for backend in BACKENDS {
+        let (code, text) = one_worker(backend, "MultiStop", &[]);
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("State 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n"),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("[Seen |-> 1, Late |-> 0]"),
+            "{backend}: {text}"
+        );
+        assert!(
+            text.contains("3 states generated, 3 distinct states found, 1 states left on queue.\nThe depth of the complete state graph search is 2.\n"),
+            "{backend}: {text}"
+        );
+    }
 }

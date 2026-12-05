@@ -252,8 +252,8 @@ pub struct Invocation {
     pub trace_output: TraceOutput,
     /// `-postCondition Mod!Op`, in order
     pub postconditions: Vec<crate::postcondition::Operator>,
-    /// `-seed N` outside `-simulate`: the search draws nothing from it, but
-    /// `TLCGet("config").seed` reports it
+    /// `-seed N`, which `TLCGet("config").seed` reports and a simulation draws from; TLC's
+    /// draws on constants for it are its own, so they are refused
     pub seed: Option<u64>,
     /// `-fp N`: warpspec fingerprints the states its own way, but
     /// `TLCGet("config").fingerprint` reports TLC's polynomial N; without it TLC picks one at
@@ -574,8 +574,8 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             inv.ignored
                 .push(("-depth".into(), "it applies only to -simulate"));
         }
-        inv.seed = seed;
     }
+    inv.seed = seed;
     // TLC writes no counterexample file under either
     if (inv.continue_search || inv.dfid.is_some()) && !inv.trace_output.no_dumps() {
         inv.trace_output.clear_dumps();

@@ -370,6 +370,20 @@ struct Dump {
     witness: Option<WitnessLog>,
     /// The search passed the point where one-worker TLC stops
     stopped: bool,
+    /// TLC's totals at that point, when it is a new successor that fails an invariant and the
+    /// search knows how many successors TLC generated before it
+    at_stop: Option<AtStop>,
+}
+
+/// One-worker TLC's totals where it stops its search, which it reports after the failure
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct AtStop {
+    /// The level of the state it stopped on
+    depth: u64,
+    generated: u64,
+    distinct: u64,
+    /// States queued and not yet expanded
+    queue: u64,
 }
 
 /// How the search ended, apart from a failure of the runner itself
@@ -446,15 +460,24 @@ impl std::error::Error for Diagnosed {
     }
 }
 
-/// `e` carrying `diag`: a run the spec stopped keeps its counterexample beside it
-fn with_diag(e: Report, diag: Value) -> Report {
+/// `e` carrying `diag`: a run the spec stopped keeps its counterexample beside it, with
+/// one-worker TLC's totals where it stops (`at_stop`) when the search knows them
+fn with_diag(e: Report, diag: Value, at_stop: Option<AtStop>) -> Report {
     match e.downcast::<Stopped>() {
         Ok(mut s) => {
             // a breadth-first stop has no summary, so the runner gives TLC's totals at the stop
             // from the failing level's counts only when it has none; the diagnostics fill it,
-            // so those counts go in here
+            // so those counts go in here, TLC's own where the search knows them
             let base = s.summary.take().unwrap_or_else(|| match crate::progress::last_level() {
-                Some(at) => json!({ "stopped_bfs": at }),
+                Some(mut at) => {
+                    if let Some(a) = at_stop {
+                        at["depth"] = a.depth.into();
+                        at["generated"] = a.generated.into();
+                        at["distinct"] = a.distinct.into();
+                        at["queue"] = a.queue.into();
+                    }
+                    json!({ "stopped_bfs": at })
+                }
                 None => json!({}),
             });
             s.summary = Some(merged(base, &diag));
@@ -548,6 +571,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
             .transpose()?,
         witness: diag.possible_log.as_deref().map(WitnessLog::create).transpose()?,
         stopped: false,
+        at_stop: None,
     };
     let res = search::<P>(
         args.inline,
@@ -558,11 +582,12 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, diag: &DiagArgs, live: &dyn 
         cov.as_mut(),
         &mut dump,
     );
+    let at_stop = dump.at_stop;
     let d = diagnostics(cov.as_ref(), dump)?;
     match (live, res?) {
-        (Some(res), _) => res.map(|out| merged(out, &d)).map_err(|e| with_diag(e, d)),
+        (Some(res), _) => res.map(|out| merged(out, &d)).map_err(|e| with_diag(e, d, None)),
         (None, Ended::Done(out)) => Ok(merged(out, &d)),
-        (None, Ended::Spec(e)) => Err(with_diag(e, d)),
+        (None, Ended::Spec(e)) => Err(with_diag(e, d, at_stop)),
     }
 }
 
@@ -663,6 +688,11 @@ fn search<P: Spec>(
                 for e in &chunk.states {
                     let from = &level[src];
                     src += 1;
+                    // where TLC stops among this state's successors is known when none was
+                    // pruned or failed, whose places among them are not
+                    let gen_before = tot.gen_all;
+                    let placed = e.gen_all == e.gen_in && e.failed == 0 && e.pruned_err == 0;
+                    let mut copies_before = 0u64;
                     tot.gen_all += e.gen_all;
                     tot.gen_in += e.gen_in;
                     if let Some(c) = cov.as_deref_mut() {
@@ -734,11 +764,26 @@ fn search<P: Spec>(
                         if new {
                             next.push(s.t);
                             if stops {
+                                // one-worker TLC stops here, having generated this state's
+                                // successors up to it and queued the new ones before it
+                                if !dump.stopped && placed {
+                                    let found = next.len() as u64;
+                                    dump.at_stop = Some(AtStop {
+                                        depth: tot.depth + 1,
+                                        generated: gen_before
+                                            .saturating_add(copies_before)
+                                            .saturating_add(1),
+                                        distinct: tot.distinct.saturating_add(found),
+                                        queue: ((level.len() - src) as u64)
+                                            .saturating_add(found - 1),
+                                    });
+                                }
                                 err |= ERR_INVARIANT;
                                 inv = first_failure(inv, s.inv);
                                 dump.stopped = true;
                             }
                         }
+                        copies_before = copies_before.saturating_add(u64::from(s.mult));
                     }
                     if e.failed > 0 || e.pruned_err != 0 {
                         dump.stopped = true;
@@ -1014,6 +1059,7 @@ mod tests {
             w: Some(DumpWriter::create(&small, Format::Dot { labels: true, colorize: false }).unwrap()),
             witness: None,
             stopped: false,
+            at_stop: None,
         };
         let Ended::Done(out) =
             search::<P>(false, P::meta().check_deadlock, 4, Bound::default(), 1, Some(&mut cov), &mut dump).unwrap()

@@ -26,9 +26,8 @@ use std::path::{Path, PathBuf};
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
 pub struct Config {
-    /// The seed the run gave, which `TLCGet("config").seed` reports and `RandomElement`
-    /// draws from; None when it gave none, where TLC picks one at random
-    pub seed: Option<u64>,
+    /// The run's seed, which `TLCGet("config").seed` reports and `RandomElement` draws from
+    pub seed: Seed,
     /// The polynomial TLC fingerprints states with, which `TLCGet("config").fingerprint`
     /// reports; None when the run did not give it, where TLC picks one at random
     pub fingerprint: Option<i64>,
@@ -52,10 +51,9 @@ pub struct Config {
     pub models: BTreeSet<String>,
     /// Whether this run may write files and start processes
     pub effects: Effects,
-    /// `TLCGet("config")`'s fields a finished simulation set, such as its trace count and
-    /// depth, over the generator's own: every evaluation after the run, its `_POSSIBLE`
-    /// predicates' included, reads the settings the run had
-    pub run: Vec<(String, CV)>,
+    /// How TLC runs the spec, which `TLCGet("config")` reports to every evaluation alike: at
+    /// startup, as the model is generated, and after the run
+    pub mode: RunMode,
 }
 
 /// Whether a generator run may change what lies outside the spec
@@ -69,18 +67,52 @@ pub enum Effects {
     Withhold,
 }
 
-impl Config {
-    /// The seed `RandomElement` draws from on constants: the run's, or 0 when it gave none,
-    /// so the generator's runs over the same inputs draw the same values
-    fn draw_seed(&self) -> u64 {
-        self.seed.unwrap_or(0)
+/// How TLC runs the spec, `TLCGet("config").mode` with the settings that mode reports
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum RunMode {
+    /// TLC's breadth-first search, `bfs`
+    #[default]
+    Bfs,
+    /// TLC's random simulation, `simulate`, of `traces` behaviors of up to `depth` steps
+    Simulate { traces: u64, depth: u64 },
+}
+
+/// Where the run's seed comes from, which decides what `TLCGet("config").seed` reports and
+/// whether a draw on constants is one TLC could make
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Seed {
+    /// None was given, so TLC picks one at random: `TLCGet("config").seed` is not known,
+    /// and a draw, from seed 0's stream, is one TLC's random seed could give
+    #[default]
+    Random,
+    /// warpspec picked it, for a simulation whose command line gave none, as TLC picks its
+    /// own: it is reported, and a draw is one TLC's random seed could give
+    Picked(u64),
+    /// The command line gave TLC's seed: it is reported, but TLC's draws are its own Java
+    /// sequence for it, which warpspec's do not reproduce, so a draw is refused
+    Given(u64),
+}
+
+impl Seed {
+    /// What `TLCGet("config").seed` reports
+    fn reported(self) -> Option<u64> {
+        match self {
+            Seed::Random => None,
+            Seed::Picked(s) | Seed::Given(s) => Some(s),
+        }
+    }
+
+    /// The stream draws come from, so the generator's runs over the same inputs draw the same
+    /// values
+    fn stream(self) -> u64 {
+        self.reported().unwrap_or(0)
     }
 }
 
 impl Default for Config {
     fn default() -> Self {
         Self {
-            seed: None,
+            seed: Seed::Random,
             fingerprint: None,
             workers: NonZeroUsize::MIN,
             deadlock: true,
@@ -89,24 +121,40 @@ impl Default for Config {
             env: Vec::new(),
             models: BTreeSet::new(),
             effects: Effects::Perform,
-            run: Vec::new(),
+            mode: RunMode::Bfs,
         }
     }
 }
 
-/// Why a field of `TLCGet("config")` the run did not give cannot be read: TLC picks it at
-/// random
-fn unpicked(field: &str) -> String {
-    let (what, option) = match field {
-        "seed" => ("seed", "-seed N".to_string()),
-        _ => (
-            "fingerprint polynomial",
-            format!("-fp N (0 to {})", crate::fp64::POLYS.len() - 1),
-        ),
-    };
-    format!(
-        "TLCGet(\"config\").{field}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
-    )
+/// A field of `TLCGet("config")` whose value TLC reports but warpspec does not know
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unknown {
+    /// TLC picks its seed at random unless the command line gives one
+    Seed,
+    /// TLC picks its fingerprint polynomial at random unless the command line gives one
+    Fingerprint,
+    /// TLC reports where it is installed, which only the Java process knows
+    Install,
+}
+
+impl Unknown {
+    /// Why reading the field is refused
+    fn why(self) -> String {
+        let picked = |field: &str, what: &str, option: String| {
+            format!(
+                "TLCGet(\"config\").{field}: TLC picks its {what} at random unless the command line gives one, so the value it reports is not known; give warpspec tlc {option}"
+            )
+        };
+        match self {
+            Unknown::Seed => picked("seed", "seed", "-seed N".into()),
+            Unknown::Fingerprint => picked(
+                "fingerprint",
+                "fingerprint polynomial",
+                format!("-fp N (0 to {})", crate::fp64::POLYS.len() - 1),
+            ),
+            Unknown::Install => "TLCGet(\"config\").install: TLC reports the directory its own installation runs from, which warpspec does not know".into(),
+        }
+    }
 }
 
 /// What kind of evaluation a frame is, which decides what `TLCGet` reads there
@@ -132,8 +180,6 @@ pub struct Behavior {
 /// What a finished run tells its POSTCONDITIONs (TLC's `Tool.checkPostConditions`)
 #[derive(Clone, Debug)]
 pub struct Finished {
-    /// TLC's mode, `TLCGet("config").mode`: `bfs` or `simulate`
-    pub mode: String,
     /// The counters `TLCGet` reads by name (`distinct`, `diameter`, ...); one missing is
     /// undefined, as TLC's simulator leaves `distinct` undefined
     pub counters: BTreeMap<String, CV>,
@@ -547,7 +593,7 @@ pub const TLC_OPS: &[&str] = &[
 impl Builtins {
     pub fn new(config: Config, order: TlcOrder) -> Self {
         Self {
-            rng: Cell::new(config.draw_seed()),
+            rng: Cell::new(config.seed.stream()),
             config,
             order,
             ..Default::default()
@@ -571,7 +617,7 @@ impl Builtins {
     /// definition draws does not depend on which definition the generator evaluates first
     pub fn enter(&self, kind: FrameKind, name: &str) {
         let outer_rng = self.rng.get();
-        let mut h = self.config.draw_seed() ^ 0xcbf2_9ce4_8422_2325;
+        let mut h = self.config.seed.stream() ^ 0xcbf2_9ce4_8422_2325;
         for b in name.bytes() {
             h = (h ^ b as u64).wrapping_mul(0x0100_0000_01b3);
         }
@@ -1107,6 +1153,7 @@ impl Builtins {
                 "a new value each time TLC evaluates it, for each state",
             ));
         }
+        self.seeded("RandomElement")?;
         let v = self.draw(s)?;
         self.mark_drawn("RandomElement");
         Ok(v)
@@ -1232,7 +1279,7 @@ impl Builtins {
             ));
         };
         match s.as_str() {
-            "config" => self.config_of(&run.mode),
+            "config" => self.config(),
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
             // the named registers, each a tuple of its value on each of TLC's workers: those
@@ -1388,33 +1435,20 @@ impl Builtins {
         Ok(CV::Bool(true))
     }
 
-    /// `TLCGet("config")`: TLC's breadth-first search, as the generated model runs it
+    /// `TLCGet("config")`, refused when a field's value is not known
     fn config(&self) -> R<CV> {
-        self.config_of("bfs")
-    }
-
-    /// `TLCGet("config")` of a run in TLC's `mode`, refused when a field is one TLC picks at
-    /// random and the run did not give
-    fn config_of(&self, mode: &str) -> R<CV> {
         let mut fields = Vec::new();
-        for (k, v) in self.config_fields(mode) {
-            fields.push((k.clone(), v.ok_or_else(|| unpicked(&k))?));
+        for (k, v) in self.config_fields() {
+            fields.push((k.to_string(), v.map_err(Unknown::why)?));
         }
         Ok(CV::rec(fields))
     }
 
-    /// `TLCGet("config").name`, read on its own, so that a run that did not give a field TLC
-    /// picks at random still reads the others; None when the record has no such field
+    /// `TLCGet("config").name`, read on its own, so that a field whose value is not known
+    /// leaves the others readable; None when the record has no such field
     pub fn config_field(&self, name: &str) -> Option<R<CV>> {
-        let mode = match self.in_post() {
-            true => self.finished.borrow().as_ref()?.mode.clone(),
-            false => "bfs".to_string(),
-        };
-        let (k, v) = self
-            .config_fields(&mode)
-            .into_iter()
-            .find(|(k, _)| k == name)?;
-        Some(v.ok_or_else(|| unpicked(&k)))
+        let (_, v) = self.config_fields().into_iter().find(|(k, _)| *k == name)?;
+        Some(v.map_err(Unknown::why))
     }
 
     /// The workers the run had, which TLC keeps a copy of each register for
@@ -1422,30 +1456,44 @@ impl Builtins {
         self.config.workers.get()
     }
 
-    /// The fields of `TLCGet("config")` in TLC's `mode`, None for one TLC picks at random that
-    /// the run did not give; the simulator's has no fingerprint
-    fn config_fields(&self, mode: &str) -> Vec<(String, Option<CV>)> {
+    /// The fields of `TLCGet("config")` in the run's mode, each its value or why it is not
+    /// known; the simulator's has no fingerprint, and the search's no trace count or depth
+    fn config_fields(&self) -> Vec<(&'static str, Result<CV, Unknown>)> {
+        // TLC reports its seed and polynomial as the Java longs they are
+        let long = |v: i64| CV::Str(v.to_string());
         let mut f = vec![
-            ("mode".into(), Some(CV::Str(mode.into()))),
-            ("deadlock".into(), Some(CV::Bool(self.config.deadlock))),
-            ("worker".into(), Some(CV::Int(self.workers() as i64))),
-            // TLC reports its seed and polynomial as the Java longs they are
+            ("deadlock", Ok(CV::Bool(self.config.deadlock))),
+            ("worker", Ok(CV::Int(self.workers() as i64))),
             (
-                "seed".into(),
-                self.config.seed.map(|s| CV::Str((s as i64).to_string())),
+                "seed",
+                self.config
+                    .seed
+                    .reported()
+                    .map(|s| long(s as i64))
+                    .ok_or(Unknown::Seed),
             ),
-            ("install".into(), Some(CV::Str(String::new()))),
+            ("install", Err(Unknown::Install)),
         ];
-        if mode != "simulate" {
-            f.push((
-                "fingerprint".into(),
-                self.config.fingerprint.map(|p| CV::Str(p.to_string())),
-            ));
-        }
-        for (k, v) in &self.config.run {
-            match f.iter_mut().find(|(n, _)| n == k) {
-                Some(field) => field.1 = Some(v.clone()),
-                None => f.push((k.clone(), Some(v.clone()))),
+        match self.config.mode {
+            RunMode::Bfs => f.extend([
+                ("mode", Ok(CV::Str("bfs".into()))),
+                (
+                    "fingerprint",
+                    self.config
+                        .fingerprint
+                        .map(long)
+                        .ok_or(Unknown::Fingerprint),
+                ),
+            ]),
+            RunMode::Simulate { traces, depth } => {
+                let int = |n: u64| CV::Int(i64::try_from(n).unwrap_or(i64::MAX));
+                f.extend([
+                    ("mode", Ok(CV::Str("simulate".into()))),
+                    ("traces", Ok(int(traces))),
+                    ("depth", Ok(int(depth))),
+                    ("aril", Ok(long(0))),
+                    ("sched", Ok(CV::Str("random".into()))),
+                ])
             }
         }
         f
@@ -2516,8 +2564,21 @@ impl Builtins {
                 "a new value each time TLC evaluates it, for each state",
             ));
         }
+        self.seeded(op)?;
         self.mark_drawn(op);
         Ok(())
+    }
+
+    /// Refuses a draw under a seed the command line gave, whose values TLC draws from its own
+    /// Java sequence, which warpspec's draws do not reproduce
+    fn seeded(&self, op: &str) -> R<()> {
+        match self.config.seed {
+            Seed::Given(s) => Err(format!(
+                "{op} under -seed {}: TLC draws from its own random sequence for that seed, which warpspec's draws do not reproduce; without -seed TLC draws at random too",
+                s as i64
+            )),
+            Seed::Random | Seed::Picked(_) => Ok(()),
+        }
     }
 
     /// TLCGetOrDefault(k, d): register `k` as the ASSUMEs left it, or `d` when it was never
@@ -3814,8 +3875,23 @@ mod tests {
             b.leave(true, "ASSUME").unwrap();
             v
         };
-        assert_eq!(draw(Some(7)), draw(Some(7)));
-        assert_ne!(draw(Some(7)), draw(Some(8)));
+        assert_eq!(draw(Seed::Picked(7)), draw(Seed::Picked(7)));
+        assert_ne!(draw(Seed::Picked(7)), draw(Seed::Picked(8)));
+
+        // TLC's draws under a seed the command line gave are its own, so they are refused
+        let b = Builtins::new(
+            Config {
+                seed: Seed::Given(7),
+                ..Config::default()
+            },
+            TlcOrder::default(),
+        );
+        b.enter(FrameKind::Assume, "ASSUME");
+        let err = b
+            .tlc("RandomElement", &[CV::set(vec![CV::Int(1), CV::Int(2)])])
+            .unwrap()
+            .unwrap_err();
+        assert!(err.contains("RandomElement under -seed 7"), "{err}");
 
         let b = Builtins::default();
         let err = b

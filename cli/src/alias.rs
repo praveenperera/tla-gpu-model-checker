@@ -42,6 +42,20 @@ impl AliasReport {
 pub struct AliasRun {
     pub name: String,
     pub check: AfterCheck,
+    /// How a state the ALIAS gives no record for prints
+    pub unaliased: Unaliased,
+}
+
+/// How TLC prints a state whose ALIAS is no record
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unaliased {
+    /// Its variables
+    Variables,
+    /// Through the cfg's VIEW, under `-view`
+    View,
+    /// Through the VIEW, under `-view` with `-difftrace`, whose diff over a mix of aliased and
+    /// viewed states warpspec does not reproduce
+    ViewDiffed,
 }
 
 /// The ALIAS the cfg at `path` names, if any; a cfg that does not parse names none here, and
@@ -111,14 +125,18 @@ enum Why {
 }
 
 /// States TLC prints unaliased for one reason, by number
-struct Unaliased {
+struct UnaliasedStates {
     why: Why,
     states: Vec<u64>,
 }
 
 /// The warnings for the states TLC prints unaliased too, one per reason, and the error for
 /// those the generator could not alias, if any
-fn findings(name: &str, found: Vec<Unaliased>) -> (Vec<String>, Option<String>) {
+fn findings(
+    name: &str,
+    found: Vec<UnaliasedStates>,
+    unaliased: Unaliased,
+) -> (Vec<String>, Option<String>) {
     let mut warnings = Vec::new();
     let mut errors = Vec::new();
     for u in found {
@@ -138,9 +156,14 @@ fn findings(name: &str, found: Vec<Unaliased>) -> (Vec<String>, Option<String>) 
             Why::Failed(m) => warnings.push(format!(
                 "ALIAS {name} failed to evaluate on {on} {states} ({m}); as TLC does, {print} variables and _ALIASEvalError"
             )),
-            Why::NotRecord => warnings.push(format!(
-                "ALIAS {name} is no record on {on} {states}; as TLC does, {print} variables"
-            )),
+            Why::NotRecord => warnings.push(match unaliased {
+                Unaliased::Variables => format!(
+                    "ALIAS {name} is no record on {on} {states}; as TLC does, {print} variables"
+                ),
+                Unaliased::View | Unaliased::ViewDiffed => format!(
+                    "ALIAS {name} is no record on {on} {states}; as TLC's -view does, {print} VIEW"
+                ),
+            }),
             Why::Refused(m) => errors.push(format!("{m}; on {on} {states}, {print} variables")),
         }
     }
@@ -176,8 +199,17 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
     let req = request(draft, verdict);
     if !req.steps.is_empty() {
         let what = format!("ALIAS {}", run.name);
-        match evaluate(&run.check, &what, &req, false) {
-            Ok(results) => {
+        let results = evaluate(&run.check, &what, &req, false)
+            .map_err(Fallback::Unprinted)
+            .and_then(|r| view_unaliased(run, &req, r));
+        match results {
+            Err(Fallback::Stop(why)) => {
+                *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why));
+            }
+            Err(Fallback::Unprinted(e)) => {
+                report.error = Some(format!("{e}; the trace prints the states' variables"));
+            }
+            Ok((results, viewed)) => {
                 // a trace is aliased whole or not at all
                 let saved = (
                     draft.trace.clone(),
@@ -187,7 +219,19 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
                 );
                 let mut found = Vec::new();
                 match rewrite_all(draft, verdict, &results, &mut found) {
-                    Ok(()) => (report.warnings, report.error) = findings(&run.name, found),
+                    Ok(()) => {
+                        (report.warnings, report.error) = findings(&run.name, found, run.unaliased);
+                        // a safety trace whose last state prints through the VIEW ends where
+                        // the VIEW's text does, as `apply_view` leaves it
+                        let trace_len = draft.trace.as_ref().map_or(0, |t| trace_steps(t).len());
+                        draft.trace_bare_end = draft.lasso_trace.is_none()
+                            && trace_len
+                                .checked_sub(1)
+                                .is_some_and(|last| viewed.contains(&last))
+                            && results[trace_len - 1]["text"]
+                                .as_str()
+                                .is_some_and(|s| !s.ends_with('\n'));
+                    }
                     Err(e) => {
                         (draft.trace, draft.lasso_trace, draft.trace_text, *verdict) = saved;
                         report.error = Some(format!(
@@ -197,12 +241,54 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
                     }
                 }
             }
-            Err(e) => {
-                report.error = Some(format!("{e}; the trace prints the states' variables"));
-            }
         }
     }
     draft.alias = Some(report);
+}
+
+/// Why the states the ALIAS gives no record for could not print as TLC prints them
+enum Fallback {
+    /// Evaluating the ALIAS failed, which leaves every state printing its variables
+    Unprinted(String),
+    /// TLC prints them through the VIEW, which warpspec cannot reproduce here
+    Stop(String),
+}
+
+/// Under `-view`, the ALIAS's `results` with each state it gives no record for printed
+/// through the VIEW, as TLC prints it, and the indexes of those states
+fn view_unaliased(
+    run: &AliasRun,
+    req: &Request,
+    mut results: Vec<Value>,
+) -> Result<(Vec<Value>, Vec<usize>), Fallback> {
+    let unaliased: Vec<usize> = (results.iter().enumerate())
+        .filter(|(_, r)| r["kind"] == "not_record")
+        .map(|(i, _)| i)
+        .collect();
+    if unaliased.is_empty() || run.unaliased == Unaliased::Variables {
+        return Ok((results, Vec::new()));
+    }
+    let stop = |why: String| {
+        Fallback::Stop(format!(
+            "-view: ALIAS {} is no record on a state of the counterexample, which TLC prints through the VIEW, {why}",
+            run.name
+        ))
+    };
+    if run.unaliased == Unaliased::ViewDiffed {
+        return Err(stop(
+            "and -difftrace's diff over aliased and viewed states is not reproduced".into(),
+        ));
+    }
+    let viewed = evaluate(&run.check, "-view", req, true).map_err(stop)?;
+    for &i in &unaliased {
+        let v = &viewed[i];
+        if v["kind"] == "eval_error" || v["kind"] == "refused" {
+            let m = v["message"].as_str().unwrap_or_default();
+            return Err(stop(format!("where the VIEW cannot be printed ({m})")));
+        }
+        results[i]["text"] = v["text"].clone();
+    }
+    Ok((results, unaliased))
 }
 
 /// Rewrites the text of every trace in `draft` and `verdict` through the cfg's VIEW, as TLC's
@@ -380,7 +466,7 @@ fn rewrite_all(
     draft: &mut Draft,
     verdict: &mut Verdict,
     results: &[Value],
-    found: &mut Vec<Unaliased>,
+    found: &mut Vec<UnaliasedStates>,
 ) -> Result<(), String> {
     let mut at = 0;
     let lasso = draft.lasso_trace.is_some();
@@ -428,7 +514,7 @@ fn rewrite_steps<'v>(
     steps: impl Iterator<Item = &'v mut Value>,
     results: &[Value],
     at: &mut usize,
-    found: &mut Vec<Unaliased>,
+    found: &mut Vec<UnaliasedStates>,
 ) -> Vec<String> {
     let mut blocks = Vec::new();
     for step in steps {
@@ -452,7 +538,7 @@ fn rewrite_steps<'v>(
         if let Some(why) = why {
             match found.iter_mut().find(|u| u.why == why) {
                 Some(u) => u.states.push(number),
-                None => found.push(Unaliased {
+                None => found.push(UnaliasedStates {
                     why,
                     states: vec![number],
                 }),

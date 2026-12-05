@@ -24,7 +24,9 @@
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck};
-use crate::outcome::{AfterContinue, AfterKind, EvalError, Stats, Stop, StopKind, Verdict};
+use crate::outcome::{
+    AfterContinue, AfterKind, EvalError, PossibleBefore, Stats, Stop, StopKind, Verdict,
+};
 use crate::report::{Draft, Mode};
 use crate::trace_dump::{Rendered, Written};
 
@@ -286,9 +288,18 @@ enum Evaluation {
     /// The `_POSSIBLE` predicates and the POSTCONDITIONs, over the finished check
     Finished,
     /// Only whether a `_POSSIBLE` predicate failed where TLC evaluated it before the error
-    /// the check stopped with after its initial states: on one of them, or on a successor
-    /// the search met before the error
-    BeforeError,
+    /// the check stopped with
+    BeforeError(StoppedIn),
+}
+
+/// Where the check stopped with an error, after TLC evaluated `_POSSIBLE` predicates
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum StoppedIn {
+    /// Computing or checking the initial states, which TLC evaluates them on as it computes
+    /// each, in an order warpspec does not know
+    InitialStates,
+    /// Its search, past every initial state, which the witness log follows
+    Search,
 }
 
 /// Evaluates the POSTCONDITIONs over the finished check, when TLC would, putting what they
@@ -319,14 +330,14 @@ pub fn apply(
         {
             Evaluation::Finished
         }
-        // TLC's breadth-first search evaluated the _POSSIBLE predicates on every initial
-        // state, and every successor it met, before the error it stopped with
-        Verdict::Error(e)
-            if possible_log.is_some()
-                && draft.mode == Mode::Exhaustive
-                && e.after_initial_states() =>
-        {
-            Evaluation::BeforeError
+        // TLC's breadth-first search evaluated the _POSSIBLE predicates on each initial state
+        // as it computed it, and on every successor it met, before the error it stopped with
+        Verdict::Error(e) if possible_log.is_some() && draft.mode == Mode::Exhaustive => {
+            match e.possible_before() {
+                PossibleBefore::Nothing => return,
+                PossibleBefore::InitialStates => Evaluation::BeforeError(StoppedIn::InitialStates),
+                PossibleBefore::Search => Evaluation::BeforeError(StoppedIn::Search),
+            }
         }
         // the search did not finish, or TLC stopped before evaluating them
         _ => return,
@@ -335,8 +346,12 @@ pub fn apply(
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
     }
-    if evaluation == Evaluation::BeforeError {
-        req["after_error"] = true.into();
+    if let Evaluation::BeforeError(stopped) = evaluation {
+        req["after_error"] = match stopped {
+            StoppedIn::InitialStates => "initial_states",
+            StoppedIn::Search => "search",
+        }
+        .into();
         match evaluate(check, &req) {
             Ok((report, _)) => {
                 if let Some(e) = report.init_failure() {
@@ -462,17 +477,16 @@ fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verd
     dumps.clear();
 }
 
-/// What the generator reads: `{"mode", "config", "counters", "stats", "missing",
-/// "counterexample", "possible_log"}`, to which `apply` adds the generation's I/O record as
+/// What the generator reads: `{"counters", "stats", "missing", "counterexample",
+/// "possible_log"}`, to which `apply` adds the generation's I/O record as
 /// `assumed_io`
 fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verdict) -> Value {
-    let (mode, counters, stats, missing) = match (draft.mode, verdict) {
+    let (counters, stats, missing) = match (draft.mode, verdict) {
         (Mode::Simulate, _) => match draft.simulation.as_ref().and_then(|s| s.run.as_ref()) {
             Some(r) => {
                 let duration = r.seconds as i64;
                 let traces = r.traces_completed + u64::from(r.failing_trace.is_some());
                 (
-                    "simulate",
                     // TLC's simulator counts no distinct states and keeps no queue
                     json!({ "diameter": 0, "duration": duration }),
                     json!({
@@ -489,7 +503,6 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
                 )
             }
             None => (
-                "simulate",
                 json!({}),
                 Value::Null,
                 Some("the simulation reported no counts"),
@@ -500,10 +513,9 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
         (_, Verdict::Passed(s) | Verdict::Violations { stats: s, .. })
         | (Mode::Exhaustive, Verdict::LivenessViolated { stats: Some(s), .. }) => {
             let (counters, stats) = bfs_counts(s);
-            ("bfs", counters, stats, None)
+            (counters, stats, None)
         }
         _ => (
-            "bfs",
             json!({}),
             Value::Null,
             Some(
@@ -511,19 +523,8 @@ fn request(possible_log: Option<&std::path::Path>, draft: &Draft, verdict: &Verd
             ),
         ),
     };
-    // TLC's seed, fingerprint, workers and deadlock check are the generator's own
-    // (`GenFlags`), as each generator run is given them
-    let mut config = json!({});
-    if let Some(sim) = &draft.simulation {
-        let p = &sim.plan;
-        config["traces"] = p.traces.into();
-        config["depth"] = p.depth.into();
-        config["aril"] = "0".into();
-        config["sched"] = "random".into();
-    }
+    // `TLCGet("config")` is the generator's own (`GenFlags`), as each generator run is given it
     json!({
-        "mode": mode,
-        "config": config,
         "counters": counters,
         "stats": stats,
         "missing": missing,

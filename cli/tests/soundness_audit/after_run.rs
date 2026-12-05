@@ -1,8 +1,9 @@
 //! What TLC evaluates as it computes the states and once the check is done comes in TLC's
 //! order: a `_POSSIBLE` predicate that fails on an initial state is TLC's error there, before
-//! a PROPERTY that state breaks or an error the search meets later; one that fails on a
-//! successor is refused rather than hidden behind Next's later error; and a POSTCONDITION
-//! reads the files as the ASSUMEs left them on disk
+//! a PROPERTY that state breaks, an invariant that fails to evaluate on it, or an error the
+//! search meets later; one that fails on a successor is refused rather than hidden behind
+//! Next's later error; a POSTCONDITION reads the files as the ASSUMEs left them on disk; and
+//! a `TLCGet("config")` field whose value only TLC knows is refused
 
 use std::path::Path;
 
@@ -245,6 +246,57 @@ Inv == x = {value}
         assert!(
             v.to_string()
                 .contains("TLC picks its fingerprint polynomial at random"),
+            "{b}: {v}"
+        );
+    }
+}
+
+/// TLC (2026.11.28): the predicate's Assert on the initial state, exit 75, before the
+/// invariant that fails to evaluate there; no counterexample
+const BEFORE_INIT_INV: &str = "---- MODULE BeforeInitInv ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Inv == 1 \\div x = 0
+Seen == x = 0 /\\ Assert(FALSE, \"possible-before-invariant\")
+====
+";
+
+/// TLC (2026.11.28): `install` is where TLC is installed, never "", so Seen is never
+/// witnessed and TLC exits 10
+const INSTALL: &str = "---- MODULE Install ----
+EXTENDS TLC
+VARIABLE x
+Init == x = 0
+Next == x' = x
+Seen == x = 0 /\\ TLCGet(\"config\").install = \"\"
+====
+";
+
+#[test]
+fn an_initial_state_error_does_not_hide_the_possible_failure_before_it() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE Seen\n";
+        let (code, v) = check(dir.path(), "BeforeInitInv", BEFORE_INIT_INV, cfg, b);
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "possible_evaluation", "{b}: {v}");
+        assert!(v["trace"].is_null(), "{b}: {v}");
+    }
+}
+
+#[test]
+fn a_config_field_warpspec_does_not_know_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let cfg = "INIT Init\nNEXT Next\n_POSSIBLE Seen\n";
+        let (code, v) = check(dir.path(), "Install", INSTALL, cfg, b);
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["result"], "stopped", "{b}: {v}");
+        assert!(
+            v.to_string()
+                .contains("TLCGet(\\\"config\\\").install: TLC reports the directory"),
             "{b}: {v}"
         );
     }

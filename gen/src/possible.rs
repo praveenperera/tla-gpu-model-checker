@@ -109,6 +109,10 @@ impl Replay {
     /// it computed none
     pub fn of(g: &Gen, cfg: &Base, preds: &[Pred], counted: Result<Counts, Uncounted>) -> Self {
         match counted {
+            // `_Track` counts in TLC's 32-bit integers, which overflow past this
+            Ok(c) if c.iter().flatten().any(|&n| n > i32::MAX as u64) => Replay::Unknown(
+                "a _POSSIBLE predicate held more often than TLC's 32-bit integers count, where TLC's _Track fails with an overflow".into(),
+            ),
             Ok(c) => Replay::Clean(c),
             Err(Uncounted::Stops(s)) => Replay::Stops(s),
             Err(Uncounted::AtInitStop(why)) => Replay::Unknown(why),
@@ -215,7 +219,7 @@ pub fn count(
     let bump = |counts: &mut Counts, i: usize, held: bool, copies: u64| {
         let c = counts[i].get_or_insert(0);
         if held {
-            *c += copies;
+            *c = c.saturating_add(copies);
         }
     };
     // Init's copies, counted once the log shows the search got past its initial states
@@ -241,10 +245,7 @@ pub fn count(
             return Err(why.into());
         }
         if let Some(why) = v.get("init_violated").and_then(Value::as_str) {
-            return at_init_violation(g, cfg, preds, workers, why).map_err(|e| match e {
-                Uncounted::Inexact(why) => Uncounted::AtInitStop(why),
-                e => e,
-            });
+            return at_init_stop(g, cfg, preds, workers, why);
         }
         if let Some(s) = v.get("s") {
             states.push(State::parse(g, s, models)?);
@@ -320,8 +321,25 @@ fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>
     }
 }
 
-/// What TLC evaluated the predicates on when an initial state failed an invariant or a
-/// PROPERTY (`why`), which TLC checks after them:
+/// What TLC evaluated the predicates on when it stopped on an initial state (`why`): one
+/// that fails an invariant or a PROPERTY, or whose check or computing raised an error, as
+/// TLC evaluates the predicates on each before it checks it. When that is not known, neither
+/// is whether TLC computed the copies after it
+pub fn at_init_stop(
+    g: &Gen,
+    cfg: &Base,
+    preds: &[Pred],
+    workers: u64,
+    why: &str,
+) -> Result<Counts, Uncounted> {
+    at_init_violation(g, cfg, preds, workers, why).map_err(|e| match e {
+        Uncounted::Inexact(why) => Uncounted::AtInitStop(why),
+        e => e,
+    })
+}
+
+/// What TLC evaluated the predicates on when it stopped on an initial state (`why`), which
+/// it checks after them:
 /// each copy of Init's states the CONSTRAINTs keep, in an order warpspec does not know, up
 /// to the first that fails a predicate, where TLC stops with that error, or the check.
 /// Only what holds whatever the order is given
@@ -381,7 +399,7 @@ fn at_init_violation(
         if let Some(h) = h {
             let c = counts[p].get_or_insert(0);
             if *h {
-                *c += workers;
+                *c = c.saturating_add(workers);
             }
         }
     }
@@ -438,7 +456,7 @@ fn init_copies(g: &Gen, cfg: &Base) -> Result<InitCopies, Uncounted> {
     for b in brs {
         if !b.checks.is_empty() || !b.pre.is_empty() || !b.post.is_empty() {
             return Err(
-                "Init raises a check, so which of its states TLC computed is not known".into(),
+                "which of Init's states TLC computed is not known, as Init evaluates an expression that may raise an error".into(),
             );
         }
         if b.dead {
@@ -509,7 +527,14 @@ fn fields(preds: &[Pred], counts: &Counts) -> Vec<(String, CV)> {
     preds
         .iter()
         .zip(counts)
-        .filter_map(|(p, c)| c.map(|c| (p.name.clone(), CV::Int(c as i64))))
+        .filter_map(|(p, c)| {
+            c.map(|c| {
+                (
+                    p.name.clone(),
+                    CV::Int(i64::try_from(c).unwrap_or(i64::MAX)),
+                )
+            })
+        })
         .collect()
 }
 

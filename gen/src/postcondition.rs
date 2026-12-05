@@ -83,8 +83,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;
     // every evaluation reads the run's settings, the ASSUMEs and _POSSIBLE predicates
     // replayed here included, as TLC evaluated them under the run's
-    let mut config = builtins_config(args, &cfg, &scoped_values)?;
-    config.run = run_config(&req["config"])?;
+    let config = builtins_config(args, &cfg, &scoped_values)?;
     let mut g = new_gen(
         &modules,
         &mut uses,
@@ -129,17 +128,33 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     };
     let workers = g.builtins.workers() as u64;
     let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
-    // a run that stopped with an error after its initial states checks nothing after it, but
-    // TLC evaluated the predicates on each initial state and each successor it met first, so
-    // one that failed on any of them, which the witness log holds up to the run's error,
-    // stopped TLC before that error; a log that cannot tell leaves that unknown
-    if req["after_error"].as_bool() == Some(true) {
+    // a run that stopped with an error checks nothing after it, but TLC evaluated the
+    // predicates on each initial state as it computed it, and on each successor it met, so
+    // one that failed on any of them stopped TLC before that error: the witness log holds
+    // the search's up to the error, and Init's states those TLC computed before an error
+    // there, in an order warpspec does not know; what cannot tell leaves that unknown
+    let after_error = match &req["after_error"] {
+        Value::Null => None,
+        Value::String(s) if s == "search" => Some(StoppedIn::Search),
+        Value::String(s) if s == "initial_states" => Some(StoppedIn::InitialStates),
+        v => bail!("the request's after_error is {v}, not \"search\" or \"initial_states\""),
+    };
+    if let Some(stopped) = after_error {
         let log = req["possible_log"].as_str().map(Path::new);
         let workers = g.builtins.workers() as u64;
-        let met = log.map_or_else(
-            || Err("the run kept no witness log".into()),
-            |log| possible::count(&g, &cfg, &preds, log, &models, workers),
-        );
+        let met = match (stopped, log) {
+            (StoppedIn::InitialStates, _) => possible::at_init_stop(
+                &g,
+                &cfg,
+                &preds,
+                workers,
+                "the run stopped with an error computing or checking an initial state",
+            ),
+            (StoppedIn::Search, Some(log)) => {
+                possible::count(&g, &cfg, &preds, log, &models, workers)
+            }
+            (StoppedIn::Search, None) => Err("the run kept no witness log".into()),
+        };
         let results = match possible::Replay::of(&g, &cfg, &preds, met) {
             possible::Replay::Clean(_) => Vec::new(),
             possible::Replay::Stops(s) => vec![possible_stop(&preds, &s)],
@@ -185,7 +200,6 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         possible::Replay::of(&g, &cfg, &preds, counted)
     });
     g.builtins.set_finished(Finished {
-        mode: req["mode"].as_str().unwrap_or("bfs").to_string(),
         counters: ints(&req["counters"])?.into_iter().collect(),
         stats: match &req["stats"] {
             Value::Null => None,
@@ -627,27 +641,16 @@ fn location<'m>(modules: &'m [Module], op: &str) -> Option<(&'m str, warpspec_sy
         .find_map(|m| m.body_ranges.get(op).map(|r| (m.name.as_str(), *r)))
 }
 
-/// The integer fields of JSON object `v`, as (name, value)
-/// `TLCGet("config")`'s fields the run set, from the request's `config`
-fn run_config(v: &Value) -> Result<Vec<(String, CV)>> {
-    v.as_object()
-        .into_iter()
-        .flatten()
-        .map(|(k, v)| {
-            let v = match v {
-                Value::Bool(b) => CV::Bool(*b),
-                Value::String(t) => CV::Str(t.clone()),
-                Value::Number(n) => CV::Int(
-                    n.as_i64()
-                        .ok_or_else(|| eyre!("the run's config {k} is not an integer"))?,
-                ),
-                _ => bail!("the run's config {k} is {v}, not a Boolean, string or integer"),
-            };
-            Ok((k.clone(), v))
-        })
-        .collect()
+/// Where the run stopped with an error, after TLC evaluated `_POSSIBLE` predicates
+#[derive(Clone, Copy)]
+enum StoppedIn {
+    /// Computing or checking the initial states
+    InitialStates,
+    /// Its search, past every initial state
+    Search,
 }
 
+/// The integer fields of JSON object `v`, as (name, value)
 fn ints(v: &Value) -> Result<Vec<(String, CV)>> {
     let Some(o) = v.as_object() else {
         return Ok(Vec::new());

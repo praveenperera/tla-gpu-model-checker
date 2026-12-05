@@ -6,13 +6,15 @@ use std::time::Instant;
 
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
-use crate::alias::AliasRun;
+use crate::alias::{AliasRun, Unaliased};
 use crate::backend::{Backend, BackendChoice, GpuSetup, NoGpu};
 use crate::cache::{self, Cache};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
-use crate::generator::{self, AfterCheck, EffectMode, GenFlags, Generated, Ints, Lowering};
+use crate::generator::{
+    self, AfterCheck, EffectMode, GenFlags, Generated, Ints, Lowering, RunSeed, SimulateMode,
+};
 use crate::nvrtc_install;
 use crate::outcome::{
     Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
@@ -139,9 +141,9 @@ pub struct CheckOptions {
     pub simulate: Option<Simulate>,
     /// `--replay N`: walk behavior N of the simulation alone, on the CPU
     pub replay: Option<u64>,
-    /// TLC's `-seed` given to a search, which draws nothing from it but which
-    /// `TLCGet("config").seed` reports; the generator's seed (`GenFlags::seed`) is it, or the
-    /// simulation's
+    /// TLC's `-seed`, given on `warpspec tlc`'s command line to a search or a simulation:
+    /// `TLCGet("config").seed` reports it, but TLC's draws for it are its own, so the generator
+    /// refuses a draw on constants under it
     pub seed: Option<u64>,
     pub threads: Threads,
     pub slots: Option<u64>,
@@ -396,6 +398,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
             unsettled_level(&opts, &mut draft, &mut verdict);
             after = None;
         }
+        // an invariant that fails to evaluate on an initial state stops TLC as it computes
+        // them, which the `_POSSIBLE` replay orders against them
+        initial_invariant_error(&mut draft, &mut verdict);
         let mut trace_output = opts.trace_output.clone();
         // the counterexample files not yet written, which TLC writes among the command
         // line's POSTCONDITIONs
@@ -412,6 +417,11 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 let run = AliasRun {
                     name,
                     check: check.clone(),
+                    unaliased: match (trace_output.view && view, trace_output.diff) {
+                        (false, _) => Unaliased::Variables,
+                        (true, false) => Unaliased::View,
+                        (true, true) => Unaliased::ViewDiffed,
+                    },
                 };
                 crate::alias::apply(&run, &mut draft, &mut verdict);
             } else if trace_output.view && view {
@@ -434,7 +444,6 @@ pub fn run(mut opts: CheckOptions) -> Report {
                 crate::postcondition::apply(&check, log, dumps, &mut draft, &mut verdict);
             }
         }
-        initial_invariant_error(&mut draft, &mut verdict);
         if hide_trace {
             draft.trace = None;
             draft.lasso_trace = None;
@@ -744,7 +753,15 @@ pub(crate) fn prepare(
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     // every generator run evaluates `TLCGet("config")` as the run reports it
     let flags = GenFlags {
-        seed: opts.simulate.map_or(opts.seed, |s| Some(s.seed)),
+        seed: match (opts.seed, opts.simulate) {
+            (Some(s), _) => RunSeed::Given(s),
+            (None, Some(sim)) => RunSeed::Picked(sim.seed),
+            (None, None) => RunSeed::Random,
+        },
+        simulate: opts.simulate.map(|s| SimulateMode {
+            traces: s.traces,
+            depth: s.depth,
+        }),
         no_deadlock: opts.no_deadlock,
         ..opts.generator.clone()
     };

@@ -185,26 +185,44 @@ pub enum EvalError {
     NumberTooBig { numeral: String, in_cfg: bool },
 }
 
+/// Which of the `_POSSIBLE` predicates' evaluations TLC made before it raised an error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PossibleBefore {
+    /// None that can be replayed: it raised the error before any state (an ASSUME, a
+    /// numeral), on a predicate itself, or the error is warpspec's encoding limit on an
+    /// invariant, which TLC does not have
+    Nothing,
+    /// Those on the initial states it computed before the error, which it raised computing
+    /// them or checking one, in an order warpspec does not know
+    InitialStates,
+    /// Those on every initial state and on each successor its search met before the state or
+    /// step the error was raised on
+    Search,
+}
+
 impl EvalError {
-    /// Whether TLC raises it after it computed every initial state, on a state or step its
-    /// search reached
-    pub fn after_initial_states(&self) -> bool {
+    /// Which `_POSSIBLE` evaluations TLC made before it raised this error
+    pub fn possible_before(&self) -> PossibleBefore {
         match self {
             Self::Next { .. }
             | Self::ActionProperty { .. }
             | Self::Invariant(_)
-            | Self::EncodingOverflow(OverflowSite::Next { .. }) => true,
-            Self::Int { at, .. } => matches!(
-                at,
-                OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. }
-            ),
+            | Self::EncodingOverflow(OverflowSite::Next { .. }) => PossibleBefore::Search,
+            Self::Int { at, .. } => match at {
+                OverflowAt::Next { .. } | OverflowAt::Invariant { initial: false, .. } => {
+                    PossibleBefore::Search
+                }
+                OverflowAt::Init | OverflowAt::Invariant { initial: true, .. } => {
+                    PossibleBefore::InitialStates
+                }
+            },
+            Self::InitInvariant(_) | Self::InitView | Self::Init(_) => {
+                PossibleBefore::InitialStates
+            }
             Self::Assumption(_)
-            | Self::InitInvariant(_)
             | Self::EncodingOverflow(OverflowSite::Invariant(_))
-            | Self::InitView
-            | Self::Init(_)
             | Self::InitPossible { .. }
-            | Self::NumberTooBig { .. } => false,
+            | Self::NumberTooBig { .. } => PossibleBefore::Nothing,
         }
     }
 }

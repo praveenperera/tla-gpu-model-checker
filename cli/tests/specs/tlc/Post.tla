@@ -25,4 +25,8 @@ NotTwo == x # 2
 Totals == PrintT(<<TLCGet("distinct"), TLCGet("diameter"), TLCGet("stats").generated, Cardinality(CounterExample.state)>>)
 \* the config record's fields but the fingerprint, which TLC picks at random without -fp
 ConfigFields == PrintT(<<TLCGet("config").mode, TLCGet("config").worker, TLCGet("config").deadlock>>)
+\* a simulation's fields but where TLC is installed, which warpspec does not know
+SimFields == PrintT(<<TLCGet("config").mode, TLCGet("config").traces, TLCGet("config").depth,
+    TLCGet("config").aril, TLCGet("config").sched, TLCGet("config").seed,
+    TLCGet("config").worker, TLCGet("config").deadlock>>)
 ====

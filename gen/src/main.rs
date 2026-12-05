@@ -129,15 +129,27 @@ struct Args {
     /// --emit-cuda or --emit-lir, what that lowering refused; an empty list when nothing does
     #[arg(long)]
     gpu_eligibility: Option<PathBuf>,
-    /// The seed `RandomElement` draws from when it is evaluated on constants, which
-    /// `TLCGet("config").seed` reports; the same seed draws the same values. Without it TLC
-    /// picks one at random, so reading it is refused
-    #[arg(long)]
+    /// TLC's seed, which the command line gave: `TLCGet("config").seed` reports it, and a
+    /// draw on constants is refused, as TLC's draws for it are its own. Without it or
+    /// `--picked-seed` TLC picks one at random, so reading it is refused
+    #[arg(long, conflicts_with = "picked_seed")]
     seed: Option<u64>,
+    /// A seed warpspec picked for a simulation whose command line gave none, as TLC picks its
+    /// own: `TLCGet("config").seed` reports it, and `RandomElement` on constants draws from it
+    #[arg(long)]
+    picked_seed: Option<u64>,
     /// TLC's `-fp`: which of TLC's fingerprint polynomials `TLCGet("config").fingerprint`
     /// reports; without it TLC picks one at random, so reading it is refused
     #[arg(long, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]
     fp: Option<u8>,
+    /// TLC's `-simulate num=N`: the run is TLC's simulation of N behaviors, which
+    /// `TLCGet("config")` reports, with `--simulate-depth`; without them it is TLC's
+    /// breadth-first search
+    #[arg(long, requires = "simulate_depth")]
+    simulate_traces: Option<u64>,
+    /// TLC's `-depth N` under `-simulate`: the most steps a behavior takes
+    #[arg(long, requires = "simulate_traces")]
+    simulate_depth: Option<u64>,
     /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
     /// register
     #[arg(long, default_value_t = NonZeroUsize::MIN)]
@@ -2738,7 +2750,11 @@ fn builtins_config(
     scoped: &[cfg::ScopedValue],
 ) -> Result<const_eval::Config> {
     Ok(const_eval::Config {
-        seed: args.seed,
+        seed: match (args.seed, args.picked_seed) {
+            (Some(s), _) => const_eval::Seed::Given(s),
+            (None, Some(s)) => const_eval::Seed::Picked(s),
+            (None, None) => const_eval::Seed::Random,
+        },
         fingerprint: args.fp.map(|i| fp64::POLYS[usize::from(i)]),
         workers: args.workers,
         deadlock: cfg.check_deadlock && !args.no_deadlock,
@@ -2758,7 +2774,10 @@ fn builtins_config(
         } else {
             const_eval::Effects::Perform
         },
-        run: Vec::new(),
+        mode: match (args.simulate_traces, args.simulate_depth) {
+            (Some(traces), Some(depth)) => const_eval::RunMode::Simulate { traces, depth },
+            _ => const_eval::RunMode::Bfs,
+        },
     })
 }
 

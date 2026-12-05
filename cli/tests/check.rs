@@ -11152,7 +11152,7 @@ fn trace_validation_reads_the_diameter() {
 }
 
 /// What a POSTCONDITION reads of the run beyond its counts, each as TLC 2026.12.01 prints it
-/// for the same command line (TLC's own `install` and `fingerprint` aside)
+/// for the same command line
 #[test]
 fn postconditions_read_the_run_s_settings_and_counterexample() {
     let printed = |spec: &str, cfg: &str, extra: &[&str]| {
@@ -11165,25 +11165,30 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     };
 
     // TLCGet("config") is the run's: -simulate num=4 -depth 7 -seed 42 on one worker
-    let (code, p, v) = printed(
-        "Post",
-        "PostConfig",
-        &[
-            "--simulate",
-            "--traces",
-            "4",
-            "--depth",
-            "7",
-            "--seed",
-            "42",
-            "--threads",
-            "1",
-        ],
-    );
+    let sim = [
+        "--simulate",
+        "--traces",
+        "4",
+        "--depth",
+        "7",
+        "--seed",
+        "42",
+        "--threads",
+        "1",
+    ];
+    let (code, p, v) = printed("Post", "PostSimFields", &sim);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(
-        p[0],
-        "[aril |-> \"0\", deadlock |-> FALSE, depth |-> 7, install |-> \"\", mode |-> \"simulate\", sched |-> \"random\", seed |-> \"42\", traces |-> 4, worker |-> 1]",
+        p[0], "<<\"simulate\", 4, 7, \"0\", \"random\", \"42\", 1, FALSE>>",
+        "{v}"
+    );
+    // the whole record holds where TLC is installed, which warpspec does not know
+    let (code, _, v) = printed("Post", "PostConfig", &sim);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v.to_string().contains(
+            "TLCGet(\\\"config\\\").install: TLC reports the directory its own installation runs from"
+        ),
         "{v}"
     );
     // a search's record holds the seed and the fingerprint polynomial, which TLC picks at
