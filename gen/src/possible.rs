@@ -245,7 +245,10 @@ pub fn count(
             return Err(why.into());
         }
         if let Some(why) = v.get("init_violated").and_then(Value::as_str) {
-            return at_init_stop(g, cfg, preds, workers, why);
+            return at_init_stop(g, cfg, preds, workers, why, true);
+        }
+        if let Some(why) = v.get("init_unplaced").and_then(Value::as_str) {
+            return at_init_stop(g, cfg, preds, workers, why, false);
         }
         if let Some(s) = v.get("s") {
             states.push(State::parse(g, s, models)?);
@@ -323,16 +326,19 @@ fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>
 
 /// What TLC evaluated the predicates on when it stopped on an initial state (`why`): one
 /// that fails an invariant or a PROPERTY, or whose check or computing raised an error, as
-/// TLC evaluates the predicates on each before it checks it. When that is not known, neither
-/// is whether TLC computed the copies after it
+/// TLC evaluates the predicates on each before it checks it. When `placed` is false (more
+/// than one initial state failed, or a pruned one did), only a predicate error raised on
+/// every initial copy stands, since which failing state TLC stopped on is not known. When
+/// that is not known, neither is whether TLC computed the copies after it
 pub fn at_init_stop(
     g: &Gen,
     cfg: &Base,
     preds: &[Pred],
     workers: u64,
     why: &str,
+    placed: bool,
 ) -> Result<Counts, Uncounted> {
-    at_init_violation(g, cfg, preds, workers, why).map_err(|e| match e {
+    at_init_violation(g, cfg, preds, workers, why, placed).map_err(|e| match e {
         Uncounted::Inexact(why) => Uncounted::AtInitStop(why),
         e => e,
     })
@@ -349,6 +355,7 @@ fn at_init_violation(
     preds: &[Pred],
     workers: u64,
     why: &str,
+    placed: bool,
 ) -> Result<Counts, Uncounted> {
     let unknown = || {
         Uncounted::Inexact(format!(
@@ -360,7 +367,7 @@ fn at_init_violation(
     if copies.pruned || copies.kept.is_empty() {
         return Err(unknown());
     }
-    let mut failed = None;
+    let mut failed: Option<Stop> = None;
     let mut held = Vec::new();
     for vals in &copies.kept {
         let mut s = State {
@@ -370,23 +377,32 @@ fn at_init_violation(
         };
         match held_in(g, preds, &mut s).map_err(Uncounted::at_init) {
             Ok(h) => held.push(h),
-            Err(
-                e @ Uncounted::Stops(Stop {
+            Err(Uncounted::Stops(
+                e @ Stop {
                     cause: Cause::InitFails(_),
                     ..
-                }),
-            ) => {
-                failed.get_or_insert(e);
-            }
+                },
+            )) => match &failed {
+                None => failed = Some(e),
+                Some(f) if f.cause == e.cause => {}
+                Some(_) => {
+                    return Err(Uncounted::Inexact(
+                        "the _POSSIBLE predicates fail to evaluate on initial states with different errors, and which of them TLC computes first is not known".into(),
+                    ));
+                }
+            },
             Err(e) => return Err(e),
         }
     }
     let mut counts: Counts = vec![None; preds.len()];
     match failed {
         // whichever copy TLC computes first stops its search with the error
-        Some(e) if held.is_empty() => return Err(e),
+        Some(e) if held.is_empty() => return Err(Uncounted::Stops(e)),
         Some(_) => return Err(unknown()),
         None => {}
+    }
+    if !placed {
+        return Err(Uncounted::Inexact(why.to_string()));
     }
     let one_state = copies.kept.iter().all(|v| same_state(v, &copies.kept[0]));
     let never = held.iter().flatten().all(|h| *h != Some(true));

@@ -625,7 +625,10 @@ pub struct Gen<'a> {
     pub dead_actions: RefCell<BTreeSet<String>>,
     /// The TLC and CommunityModules operators TLC implements in Java that the generator
     /// evaluates on constants (`const_eval`), with their seed, registers and prints
-    pub builtins: crate::const_eval::Builtins,
+    pub builtins: Rc<crate::const_eval::Builtins>,
+    /// Constants declared only by an external `-postCondition` module (outside the spec's
+    /// own module graph), which the cfg never binds and whose evaluation fails in TLC
+    pub unbound: HashSet<String>,
     /// The order TLC sorts values in, which is the order it compares a set's elements and
     /// a record's or function's members in
     pub order: TlcOrder,
@@ -8549,6 +8552,11 @@ impl<'a> Gen<'a> {
                 self.memo.borrow_mut().insert(n.to_string(), c.clone());
             }
             return Ok(v);
+        }
+        if self.unbound.contains(n) {
+            return Err(crate::cv::eval_error(format!(
+                "In evaluation, the identifier {n} is either undefined or not an operator."
+            )));
         }
         self.standard_ident(n)
     }

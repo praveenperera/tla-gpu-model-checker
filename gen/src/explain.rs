@@ -61,11 +61,14 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         &cfg,
         CfgValues {
             scoped: &scoped_values,
-            tables,
+            tables: &tables,
         },
         cdot,
         order.clone(),
-        const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
+        std::rc::Rc::new(const_eval::Builtins::new(
+            builtins_config(args, &cfg, &scoped_values)?,
+            order,
+        )),
     );
     g.tlc_ints = args.tlc_ints;
     let req: Value = serde_json::from_str(&std::fs::read_to_string(input)?)?;

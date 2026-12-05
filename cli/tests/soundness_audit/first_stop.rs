@@ -78,6 +78,32 @@ Never == x = 2
 ====
 ";
 
+/// TLC (2026.11.28): x = 0 and x = 1 both break Inv while x = 2 raises an Assert in P; TLC
+/// evaluates P on x = 0, stops on Inv (exit 12) and never reaches x = 2. Because warpspec
+/// does not know TLC's initial-state enumeration order when >1 initial state fails, it must
+/// refuse cleanly (exit 1) and never report P's unreached error on x = 2 (exit 75)
+const UNKNOWN_INIT_STOP: &str = "---- MODULE UnknownInitStop ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in {0, 1, 2}
+Next == UNCHANGED x
+Inv == x = 2
+P == IF x = 2 THEN Assert(FALSE, \"later witness fault\") ELSE x = 2
+====
+";
+
+/// TLC (2026.11.28): only x = 1 breaks Inv and P never holds or fails, so exit 12 with
+/// `[P |-> 0]` regardless of initial-state order
+const ORDER_INIT_STOP: &str = "---- MODULE OrderInitStop ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == x \\in 0..3
+Next == UNCHANGED x
+Inv == x # 1
+P == x = 9
+====
+";
+
 /// TLC (2026.11.28): x = 1 breaks I before Next's Assert fails on x = 2, exit 12 with
 /// 2 / 2 / 0 at depth 2, and TLC then fails to print the trace
 const NEXT_AFTER_INVARIANT: &str = "---- MODULE NextAfterInvariant ----
@@ -273,6 +299,29 @@ fn a_stop_only_tlc_can_place_is_refused() {
             "{b}: {v}"
         );
         assert_eq!(v["postcondition"]["printed"], json!([]), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n";
+        let (code, v) = check(dir.path(), "UnknownInitStop", UNKNOWN_INIT_STOP, cfg, b);
+        assert_eq!(code, Some(1), "{b} UnknownInitStop: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b} UnknownInitStop: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "unknown",
+            "{b} UnknownInitStop: {v}"
+        );
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!([]),
+            "{b} UnknownInitStop: {v}"
+        );
+
+        let (code, v) = check(dir.path(), "OrderInitStop", ORDER_INIT_STOP, cfg, b);
+        assert_eq!(code, Some(12), "{b} OrderInitStop: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b} OrderInitStop: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[P |-> 0]"]),
+            "{b} OrderInitStop: {v}"
+        );
 
         let cfg = "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE Seen Late\n";
         let (code, v) = check(

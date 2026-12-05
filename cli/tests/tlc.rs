@@ -2611,6 +2611,73 @@ fn view_prints_the_states_as_tlc_does() {
         "{}",
         stdout(&out)
     );
+
+    // a function constructor over `1..n` is not a TLC TupleValue, so `-view` prints it on
+    // one line (`<<0, 1>>`) rather than per-variable lines (`/\ x = 0`); mixed IF branches
+    // keep the distinction per state (TLC 2026.11.28, exit 12)
+    let work = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        work.path().join("ViewBadHead.tla"),
+        "---- MODULE ViewBadHead ----\n\
+         EXTENDS Naturals\n\
+         VARIABLES x, y\n\
+         Init == /\\ x = 0 /\\ y = 1\n\
+         Next == /\\ x' = x + 1 /\\ UNCHANGED y\n\
+         Inv == x < 2\n\
+         V == [k \\in {1, 2} |-> IF k = 1 THEN x ELSE y]\n\
+         Mixed == IF x = 0 THEN <<x, y>> ELSE [k \\in {1, 2} |-> IF k = 1 THEN x ELSE y]\n\
+         ====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.path().join("ViewBadHead.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW V\n",
+    )
+    .unwrap();
+    std::fs::write(
+        work.path().join("Mixed.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nVIEW Mixed\n",
+    )
+    .unwrap();
+    let out = tlc_in(
+        work.path(),
+        &["-workers", "1", "-coverage", "1", "-view", "ViewBadHead"],
+    );
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert!(
+        behavior(&text).starts_with(
+            "State 1: <Initial predicate>\n<<0, 1>>\n\
+             State 2: <Next>\n<<1, 1>>\n\
+             State 3: <Next>\n<<2, 1>>\n"
+        ),
+        "{text}"
+    );
+    assert!(!text.contains("/\\ x = 0"), "{text}");
+    assert!(
+        text.contains("3 states generated, 3 distinct states found, 0 states left on queue.\n"),
+        "{text}"
+    );
+    let out = tlc_in(
+        work.path(),
+        &[
+            "-workers",
+            "1",
+            "-view",
+            "-config",
+            "Mixed.cfg",
+            "ViewBadHead",
+        ],
+    );
+    let text = stdout(&out);
+    assert_eq!(out.status.code(), Some(12), "{text}");
+    assert_eq!(
+        behavior(&text),
+        "State 1: <Initial predicate>\n/\\ x = 0\n/\\ y = 1\n\n\
+         State 2: <Next>\n<<1, 1>>\n\
+         State 3: <Next>\n<<2, 1>>\n",
+        "{text}"
+    );
 }
 
 /// TLC's jar, when it is at hand

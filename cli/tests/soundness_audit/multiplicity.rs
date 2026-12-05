@@ -232,3 +232,75 @@ fn init_forks_copies_only_until_every_variable_is_assigned() {
         }
     }
 }
+
+/// TLC (2026.11.28): `Init == \E i \in 1..2 : (x = 0) \/ (x = 0)` generates 4 initial states
+/// (1 distinct), 5 total generated states, and `_Counts["P"] = 5`, so `Count` (expecting
+/// `TLCGet("generated") = 2`) is false (exit 10), and `InitialBranchCount` passes (exit 0)
+/// with `[P |-> 5]` and 5 generated states
+#[test]
+fn init_generated_and_possible_agree_on_duplicate_initial_branches() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let count_verdict = "---- MODULE CountVerdict ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == \\E i \\in 1..2 : (x = 0) \\/ (x = 0)
+Next == UNCHANGED x
+P == x = 0
+Count == /\\ _Counts[\"P\"] = 5 /\\ TLCGet(\"generated\") = 2
+====
+";
+    let count_cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\nPOSTCONDITION Count\n";
+    let (cv_tla, cv_cfg) = write_spec(dir.path(), "CountVerdict", count_verdict, count_cfg);
+
+    let branch_count = "---- MODULE InitialBranchCount ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == \\E i \\in 1..2 : (x = 0) \\/ (x = 0)
+Next == UNCHANGED x
+P == x = 0
+C == PrintT(_Counts)
+====
+";
+    let branch_cfg = "INIT Init\nNEXT Next\n_POSSIBLE P\nPOSTCONDITION C\n";
+    let (bc_tla, bc_cfg) = write_spec(dir.path(), "InitialBranchCount", branch_count, branch_cfg);
+
+    for b in BACKENDS {
+        let out = run(&[
+            "check",
+            arg(&cv_tla),
+            arg(&cv_cfg),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(10), "{b} CountVerdict: {v}");
+        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
+        assert_eq!(v["stats"]["generated"], 5, "{b}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{b}: {v}");
+
+        let out = run(&[
+            "check",
+            arg(&bc_tla),
+            arg(&bc_cfg),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(0), "{b} InitialBranchCount: {v}");
+        assert_eq!(v["stats"]["generated"], 5, "{b}: {v}");
+        assert_eq!(v["stats"]["distinct"], 1, "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[P |-> 5]"]),
+            "{b}: {v}"
+        );
+    }
+}

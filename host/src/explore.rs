@@ -929,7 +929,7 @@ fn search<P: Spec>(
     if let Some(w) = dump.witness.as_mut() {
         match dump.first {
             FirstStop::Init(_) => w.init_violated("an initial state fails an invariant")?,
-            FirstStop::Unplaced => w.inexact("more than one initial state fails an invariant, or one the CONSTRAINT prunes does, and which of them TLC checks first is not known")?,
+            FirstStop::Unplaced => w.init_unplaced("more than one initial state fails an invariant, or one the CONSTRAINT prunes does, and which of them TLC checks first is not known")?,
             FirstStop::Clear if bound.levels == Some(0) => w.init_violated("an initial state fails a PROPERTY")?,
             FirstStop::Clear | FirstStop::Placed(_) => {
                 for s in P::init() {

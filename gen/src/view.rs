@@ -93,20 +93,31 @@ impl View {
         let body = &self.def.body;
         let p = Printer { g, over };
         match &v {
-            // a LET is no operator application, whose value TLC prints as itself
-            CV::Tup(xs) if xs.len() == self.params && !matches!(body, Ast::Let(..)) => Ok(self
-                .lines
-                .iter()
-                .zip(xs)
-                .enumerate()
-                .map(|(i, (name, x))| {
-                    let x = match p.element(body, i) {
-                        Some((e, scope)) => p.printed(&e, &scope, x, 0),
-                        None => to_tlc_string(x),
-                    };
-                    format!("/\\ {name} = {x}\n")
-                })
-                .collect()),
+            // a LET is no operator application, whose value TLC prints as itself; a function
+            // over `1..n` (normalized to CV::Tup) is a TLC function value rather than a
+            // TupleValue, so TLC prints it whole on one line too
+            CV::Tup(xs) if xs.len() == self.params && !matches!(body, Ast::Let(..)) => {
+                match p.is_tuple(body, &[], 0) {
+                    Some(true) => Ok(self
+                        .lines
+                        .iter()
+                        .zip(xs)
+                        .enumerate()
+                        .map(|(i, (name, x))| {
+                            let x = match p.element(body, i) {
+                                Some((e, scope)) => p.printed(&e, &scope, x, 0),
+                                None => to_tlc_string(x),
+                            };
+                            format!("/\\ {name} = {x}\n")
+                        })
+                        .collect()),
+                    Some(false) => Ok(p.printed(body, &[], &v, 0)),
+                    None => Err(Unprinted::Refused(format!(
+                        "-view: VIEW {} evaluates to a sequence of {} elements, and whether TLC produces a tuple or a function value is not known",
+                        self.name, self.params
+                    ))),
+                }
+            }
             _ => Ok(p.printed(body, &[], &v, 0)),
         }
     }
@@ -211,7 +222,11 @@ impl Printer<'_, '_> {
     /// The expression of element `i` of the tuple `body` builds, when it builds one, through
     /// the definitions, LETs and branches TLC evaluated, and the definitions it sees
     fn element(&self, body: &Ast, i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
-        let (mut body, mut scope) = (body.clone(), Vec::new());
+        self.element_in(body, &[], i)
+    }
+
+    fn element_in(&self, body: &Ast, scope: &[Rc<Def>], i: usize) -> Option<(Ast, Vec<Rc<Def>>)> {
+        let (mut body, mut scope) = (body.clone(), scope.to_vec());
         for _ in 0..PRINT_DEPTH {
             (body, scope) = match &body {
                 Ast::Tuple(es) => return Some((es.get(i)?.clone(), scope)),
@@ -245,6 +260,106 @@ impl Printer<'_, '_> {
             };
         }
         None
+    }
+
+    /// Whether `body` evaluates to a TLC `TupleValue` (as opposed to a function value whose
+    /// domain happens to be `1..n`, which TLC prints whole rather than per-parameter under
+    /// `-view`), through definitions, LETs and branches; `None` when indeterminate
+    fn is_tuple(&self, body: &Ast, scope: &[Rc<Def>], depth: usize) -> Option<bool> {
+        if depth > PRINT_DEPTH {
+            return None;
+        }
+        let next = |b: &Ast, sc: &[Rc<Def>]| self.is_tuple(b, sc, depth + 1);
+        match body {
+            Ast::Tuple(_) | Ast::Bin("\\o" | "\\circ", ..) => Some(true),
+            Ast::FuncCons(..) | Ast::Bin(":>" | "@@", ..) => Some(false),
+            Ast::Except(base, _) => next(base, scope),
+            Ast::Ident(n) => {
+                if let Some(d) = scope.iter().rev().find(|d| d.name == *n) {
+                    return match d.params.is_empty() {
+                        true => next(&d.body, scope),
+                        false => None,
+                    };
+                }
+                if let Some(b) = def_body(self.g, n) {
+                    return next(b, &[]);
+                }
+                // a cfg constant whose value is a tuple was written `<<...>>`
+                if self.g.consts.contains_key(n) {
+                    return Some(true);
+                }
+                None
+            }
+            Ast::Apply(n, args) => match applied(self.g, scope, n, args) {
+                Some((b, inner)) => next(&b, &inner),
+                None => match n.as_str() {
+                    "Append" | "Tail" | "SubSeq" | "SelectSeq" | "SortSeq" => Some(true),
+                    "Head" => {
+                        let [seq] = args.as_slice() else {
+                            return None;
+                        };
+                        let (e, sc) = self.element_in(seq, scope, 0)?;
+                        next(&e, &sc)
+                    }
+                    _ => None,
+                },
+            },
+            Ast::Let(defs, b) => {
+                let inner: Vec<Rc<Def>> = scope.iter().chain(defs).cloned().collect();
+                next(b, &inner)
+            }
+            Ast::If(c, t, e) => match self.holds(scope, c)? {
+                true => next(t, scope),
+                false => next(e, scope),
+            },
+            Ast::Case(arms, other) => {
+                for (guard, arm) in arms {
+                    if self.holds(scope, guard)? {
+                        return next(arm, scope);
+                    }
+                }
+                next(other.as_deref()?, scope)
+            }
+            Ast::Choose(bound, _) => self.set_elements_are_tuples(&bound.set, scope, depth + 1),
+            Ast::App(f, _) => match f.as_ref() {
+                Ast::FuncCons(_, body) => next(body, scope),
+                _ => None,
+            },
+            _ => None,
+        }
+    }
+
+    /// Whether every element of set expression `set` is a TLC `TupleValue` (`Some(true)`) or
+    /// a non-tuple function value (`Some(false)`)
+    fn set_elements_are_tuples(&self, set: &Ast, scope: &[Rc<Def>], depth: usize) -> Option<bool> {
+        if depth > PRINT_DEPTH {
+            return None;
+        }
+        match set {
+            Ast::Product(_) => Some(true),
+            Ast::FuncSet(..) => Some(false),
+            Ast::SetEnum(es) if !es.is_empty() => {
+                let first = self.is_tuple(&es[0], scope, depth + 1)?;
+                es[1..]
+                    .iter()
+                    .all(|e| self.is_tuple(e, scope, depth + 1) == Some(first))
+                    .then_some(first)
+            }
+            Ast::SetFilter(bound, _) => self.set_elements_are_tuples(&bound.set, scope, depth + 1),
+            Ast::SetMap(e, _) => self.is_tuple(e, scope, depth + 1),
+            Ast::Apply(n, _) if n == "Seq" => Some(true),
+            Ast::Ident(n) => {
+                if let Some(d) = scope.iter().rev().find(|d| d.name == *n) {
+                    return match d.params.is_empty() {
+                        true => self.set_elements_are_tuples(&d.body, scope, depth + 1),
+                        false => None,
+                    };
+                }
+                let b = def_body(self.g, n)?;
+                self.set_elements_are_tuples(b, &[], depth + 1)
+            }
+            _ => None,
+        }
     }
 
     /// `v`, the value of `body`, as TLC prints it without normalizing it: a record `body`

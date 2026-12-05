@@ -352,3 +352,164 @@ fn a_simulation_reports_its_traces_times_the_workers() {
         assert_eq!(v["trace"][0]["vars"]["x"], 2, "{b}: {v}");
     }
 }
+
+/// TLC (2026.11.28): `-postCondition` option modules and their transitive dependencies stay
+/// in their own scope: model CFG constants do not override option-only definitions or bind
+/// option-only CONSTANT declarations, and option-only definitions are invisible to the model
+/// CFG (while shared EXTENDS modules still share CFG constants)
+#[test]
+fn postcondition_option_scope_boundaries_match_tlc() {
+    let run_tlc = |dir: &std::path::Path, backend: &str, args: &[&str]| {
+        let mut full = vec!["tlc", "-workers", "1", "-fp", "0"];
+        full.extend_from_slice(args);
+        let out = std::process::Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .current_dir(dir)
+            .args(&full)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .env("WARPSPEC_GEN", crate::harness::generator())
+            .env("WARPSPEC_CACHE_DIR", crate::harness::cache_dir())
+            .output()
+            .expect("warpspec tlc runs");
+        let text = format!(
+            "{}{}",
+            String::from_utf8_lossy(&out.stdout),
+            String::from_utf8_lossy(&out.stderr)
+        );
+        (out.status.code(), text)
+    };
+
+    // NestedScope: model sets CONSTANT Shared = TRUE; Addon extends Support (Shared == FALSE);
+    // TLC exits 10 (Post is false)
+    let nested = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        nested.path().join("Support.tla"),
+        "---- MODULE Support ----\nShared == FALSE\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested.path().join("Addon.tla"),
+        "---- MODULE Addon ----\nEXTENDS Support\nPost == Shared\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested.path().join("NestedScope.tla"),
+        "---- MODULE NestedScope ----\nCONSTANT Shared\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        nested.path().join("NestedScope.cfg"),
+        "INIT Init\nNEXT Next\nCONSTANT Shared = TRUE\n",
+    )
+    .unwrap();
+
+    // CfgScope: model CFG names INVARIANT Hidden defined only in Addon; TLC exits 151
+    let cfg_scope = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        cfg_scope.path().join("Addon.tla"),
+        "---- MODULE Addon ----\nHidden == TRUE\nPost == TRUE\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg_scope.path().join("CfgScope.tla"),
+        "---- MODULE CfgScope ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        cfg_scope.path().join("CfgScope.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Hidden\n",
+    )
+    .unwrap();
+
+    // PostOutsideConstant: CFG assigns Foo = TRUE, only Addon declares CONSTANT Foo;
+    // TLC exits 10 (evaluating P fails)
+    let outside = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        outside.path().join("Addon.tla"),
+        "---- MODULE Addon ----\nCONSTANT Foo\nP == Foo\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        outside.path().join("PostOutsideConstant.tla"),
+        "---- MODULE PostOutsideConstant ----\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        outside.path().join("PostOutsideConstant.cfg"),
+        "INIT Init\nNEXT Next\nCONSTANT Foo = TRUE\n",
+    )
+    .unwrap();
+
+    // SharedDep: both model and Addon extend Common (CONSTANT Shared = TRUE); TLC exits 0
+    let shared = tempfile::tempdir().expect("temp dir");
+    std::fs::write(
+        shared.path().join("Common.tla"),
+        "---- MODULE Common ----\nCONSTANT Shared\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shared.path().join("Addon.tla"),
+        "---- MODULE Addon ----\nEXTENDS Common\nPost == Shared\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shared.path().join("SharedDep.tla"),
+        "---- MODULE SharedDep ----\nEXTENDS Common\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n====\n",
+    )
+    .unwrap();
+    std::fs::write(
+        shared.path().join("SharedDep.cfg"),
+        "INIT Init\nNEXT Next\nCONSTANT Shared = TRUE\n",
+    )
+    .unwrap();
+
+    for b in BACKENDS {
+        let (code, text) = run_tlc(
+            nested.path(),
+            b,
+            &["-postCondition", "Addon!Post", "NestedScope"],
+        );
+        assert_eq!(code, Some(10), "{b} NestedScope: {text}");
+        assert!(
+            text.contains("Postcondition Post") && text.contains("of module Addon is false."),
+            "{b} NestedScope: {text}"
+        );
+
+        let (code, text) = run_tlc(
+            cfg_scope.path(),
+            b,
+            &["-postCondition", "Addon!Post", "CfgScope"],
+        );
+        assert_eq!(code, Some(151), "{b} CfgScope: {text}");
+        assert!(
+            text.contains("The invariant Hidden specified in the configuration file\nis not defined in the specification."),
+            "{b} CfgScope: {text}"
+        );
+
+        let (code, text) = run_tlc(
+            outside.path(),
+            b,
+            &["-postCondition", "Addon!P", "PostOutsideConstant"],
+        );
+        assert_eq!(code, Some(10), "{b} PostOutsideConstant: {text}");
+        assert!(
+            text.contains("Evaluating postcondition P")
+                && text.contains("of module Addon failed.")
+                && text.contains(
+                    "In evaluation, the identifier Foo is either undefined or not an operator."
+                ),
+            "{b} PostOutsideConstant: {text}"
+        );
+
+        let (code, text) = run_tlc(
+            shared.path(),
+            b,
+            &["-postCondition", "Addon!Post", "SharedDep"],
+        );
+        assert_eq!(code, Some(0), "{b} SharedDep: {text}");
+        assert!(
+            text.contains("Model checking completed. No error has been found."),
+            "{b} SharedDep: {text}"
+        );
+    }
+}

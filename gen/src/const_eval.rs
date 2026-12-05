@@ -545,6 +545,10 @@ pub fn failed_io() -> Option<Io> {
 #[derive(Default)]
 pub struct Builtins {
     config: Config,
+    /// Replay record overriding `config.replay` during startup replay
+    replay: RefCell<Option<Record>>,
+    /// Effect mode overriding `config.effects` during startup replay
+    effects: Cell<Effects>,
     /// SplitMix64 state
     rng: Cell<u64>,
     frames: RefCell<Vec<Frame>>,
@@ -619,10 +623,14 @@ pub const TLC_OPS: &[&str] = &[
 ];
 
 impl Builtins {
-    pub fn new(config: Config, order: TlcOrder) -> Self {
+    pub fn new(mut config: Config, order: TlcOrder) -> Self {
+        let replay = RefCell::new(config.replay.take());
+        let effects = Cell::new(config.effects);
         Self {
             rng: Cell::new(config.seed.stream()),
             config,
+            replay,
+            effects,
             order,
             ..Default::default()
         }
@@ -929,25 +937,22 @@ impl Builtins {
 
     /// Evaluates from here on over `seen`, an earlier run's record, performing nothing, as a
     /// replay of what that run already did; gives back what [`Builtins::replayed`] restores
-    pub fn replaying(&mut self, seen: Option<Record>) -> (Option<Record>, Effects) {
+    pub fn replaying(&self, seen: Option<Record>) -> (Option<Record>, Effects) {
         self.runs.borrow_mut().clear();
         self.last_run.set(None);
-        let replay = std::mem::replace(&mut self.config.replay, seen);
-        (
-            replay,
-            std::mem::replace(&mut self.config.effects, Effects::Withhold),
-        )
+        let replay = std::mem::replace(&mut *self.replay.borrow_mut(), seen);
+        (replay, self.effects.replace(Effects::Withhold))
     }
 
     /// Ends [`Builtins::replaying`], restoring the record and effects it gave back. What is
     /// evaluated after the replay reads the disk as the run left it, and runs its processes
     /// again, as TLC does, rather than what the replayed run saw
-    pub fn replayed(&mut self, (replay, effects): (Option<Record>, Effects)) {
+    pub fn replayed(&self, (replay, effects): (Option<Record>, Effects)) {
         self.runs.borrow_mut().clear();
         self.last_run.set(None);
         forget_disk();
-        self.config.replay = replay;
-        self.config.effects = effects;
+        *self.replay.borrow_mut() = replay;
+        self.effects.set(effects);
     }
 
     /// What the constants printed, wrote and read so far, emptied
@@ -1781,7 +1786,7 @@ impl Builtins {
     fn probe(&self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
         let count = self.last_run.get().map_or(0, |l| l.count);
         let key = format!("{count}:{kind}:{}", p.display());
-        let found = (self.config.replay.as_ref())
+        let found = (self.replay.borrow().as_ref())
             .and_then(|r| r.probed.get(&key).cloned())
             .or_else(|| PROBED.with(|s| s.borrow().get(&key).cloned()))
             .unwrap_or_else(live);
@@ -1897,9 +1902,9 @@ impl Builtins {
             // a written file as it was before this run's writes, which the disk no longer
             // holds once a process run performed them
             let flushed = FLUSHED.with(|f| f.borrow().1.get(p).cloned());
-            flushed.or_else(|| self.config.replay.as_ref()?.files.get(p).cloned())
+            flushed.or_else(|| self.replay.borrow().as_ref()?.files.get(p).cloned())
         };
-        let was = (self.config.replay.as_ref())
+        let was = (self.replay.borrow().as_ref())
             .and_then(|r| r.seen.get(&key).cloned())
             .or_else(|| SEEN.with(|s| s.borrow().get(&key).cloned()))
             .or_else(|| if count == 0 { before_writes() } else { None })
@@ -2256,14 +2261,14 @@ impl Builtins {
         self.volatile();
         self.effect(format!("runs {}", argv.join(" ")));
         let known = (self
-            .config
             .replay
+            .borrow()
             .as_ref()
             .and_then(|r| r.ran.get(&key).cloned()))
         .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()));
         let ran = match known {
             Some(r) => r,
-            None if self.config.effects == Effects::Withhold => {
+            None if self.effects.get() == Effects::Withhold => {
                 return Err(format!(
                     "{op} runs {}, which --no-effects forbids and no --io-replay record holds",
                     argv.join(" ")
@@ -2315,7 +2320,7 @@ impl Builtins {
     /// Performs the file writes recorded so far that no process run has performed, as TLC
     /// has written them before it starts the next process
     fn flush_writes(&self) -> R<()> {
-        if self.config.effects == Effects::Withhold {
+        if self.effects.get() == Effects::Withhold {
             return Err("a file write before a process, which --no-effects forbids".into());
         }
         let io = self.io.borrow();

@@ -41,7 +41,10 @@ use warpspec_syntax::lower::{Ast, Def, Module};
 use crate::const_eval::{self, Finished, FrameKind};
 use crate::cv::{CV, EVAL_ERROR};
 use crate::stage::{self, Cx, V};
-use crate::{CfgValues, Front, alias, builtins_config, front, new_gen, possible};
+use crate::{
+    CfgValues, Front, OptionScope, alias, builtins_config, front, new_gen, new_option_gen,
+    possible, postcondition_scope,
+};
 
 /// How one POSTCONDITION came out
 enum Outcome {
@@ -78,6 +81,8 @@ impl Outcome {
 pub(crate) fn replay_startup<'a>(
     g: &mut stage::Gen<'a>,
     modules: &'a [Module],
+    option_scopes: &'a [OptionScope],
+    opt_gens: &mut [stage::Gen<'a>],
     req: &Value,
 ) -> Result<()> {
     g.startup = crate::startup_defs(modules, g)
@@ -90,7 +95,7 @@ pub(crate) fn replay_startup<'a>(
     };
     let performed = g.builtins.replaying(seen);
     let printed = g.builtins.take_io();
-    let assumed = crate::check_assumes(g, modules);
+    let assumed = crate::check_assumes(g, modules, option_scopes, opt_gens);
     g.builtins.replace_io(printed);
     g.builtins.replayed(performed);
     assumed
@@ -101,6 +106,7 @@ pub(crate) fn replay_startup<'a>(
 pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let Front {
         modules,
+        option_scopes,
         mut uses,
         cfg,
         scoped_values,
@@ -115,23 +121,45 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // every evaluation reads the run's settings, the ASSUMEs and _POSSIBLE predicates
     // replayed here included, as TLC evaluated them under the run's
     let config = builtins_config(args, &cfg, &scoped_values)?;
+    let builtins = Rc::new(const_eval::Builtins::new(config, order.clone()));
     let mut g = new_gen(
         &modules,
         &mut uses,
         &cfg,
         CfgValues {
             scoped: &scoped_values,
-            tables,
+            tables: &tables,
         },
         cdot,
         order.clone(),
-        const_eval::Builtins::new(config, order),
+        builtins.clone(),
     );
+    let mut opt_gens: Vec<stage::Gen<'_>> = option_scopes
+        .iter()
+        .map(|opt| {
+            let mut og = new_option_gen(
+                opt,
+                &modules,
+                &cfg,
+                CfgValues {
+                    scoped: &scoped_values,
+                    tables: &tables,
+                },
+                order.clone(),
+                builtins.clone(),
+            );
+            og.tlc_ints = args.tlc_ints;
+            og
+        })
+        .collect();
     // TLC interns `_POSSIBLE`'s register as it builds its `_Possible` module, after the spec
     if !cfg.possible.is_empty() {
         g.order.intern(const_eval::POSSIBLE_REGISTER);
+        for og in &mut opt_gens {
+            og.order.intern(const_eval::POSSIBLE_REGISTER);
+        }
     }
-    replay_startup(&mut g, &modules, &req)?;
+    replay_startup(&mut g, &modules, &option_scopes, &mut opt_gens, &req)?;
     let models = alias::model_values(&g);
     let next = cfg.next.as_deref().unwrap_or("Next");
     let at = |modules: &[Module], op: &str| {
@@ -160,6 +188,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
                 &preds,
                 workers,
                 "the run stopped with an error computing or checking an initial state",
+                true,
             ),
             (StoppedIn::Search, Some(log)) => {
                 possible::count(&g, &cfg, &preds, log, &models, workers)
@@ -264,7 +293,8 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             stopped = true;
             break;
         }
-        let found = crate::postcondition_def(&modules, &p.module, &p.op);
+        let found = postcondition_scope(&modules, &option_scopes, &p.module)
+            .and_then(|ms| crate::postcondition_def(ms, &p.module, &p.op));
         // TLC names the module that writes OP, which MOD may inherit it from
         let at = found
             .and_then(|(m, _)| Some((m, m.body_ranges.get(&p.op)?)))
@@ -272,13 +302,17 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
                 || p.op.clone(),
                 |(m, r)| format!("{r} of module {}", m.name),
             );
+        let eval_g = match option_scopes.iter().position(|o| o.module == p.module) {
+            Some(idx) => &opt_gens[idx],
+            None => &g,
+        };
         // TLC evaluates the body module MOD gives OP, past the cfg's substitutions for OP
         let outcome = match written {
             None => Outcome::Refused(format!(
                 "Could not find operator: {} in module: {}",
                 p.op, p.module
             )),
-            Some(d) => match eval_one(&g, &p.op, &unbound_params(d)) {
+            Some(d) => match eval_one(eval_g, &p.op, &unbound_params(d)) {
                 // TLC fails where it reads one, a place warpspec does not name
                 Outcome::Error(m) | Outcome::Refused(m) if m.contains(UNBOUND) => {
                     Outcome::Refused(format!(

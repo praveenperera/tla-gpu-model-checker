@@ -9,8 +9,9 @@
 //! (the generator counts Init's copies from Init itself, as the model keeps each once), each
 //! run of copies of a kept successor as `{"e": [from, to, copies]}`, and `{"inexact": why}`
 //! when the search stopped where it cannot say what TLC had evaluated, or
-//! `{"init_violated": why}` when it stopped on an initial state that fails an invariant or
-//! a PROPERTY
+//! `{"init_violated": why}` when it stopped on a known initial state that fails an invariant
+//! or a PROPERTY, and `{"init_unplaced": why}` when it stopped during the initial states
+//! without knowing which failing initial state TLC met first
 
 use std::collections::HashMap;
 use std::fs::File;
@@ -88,6 +89,17 @@ impl WitnessLog {
         if !self.inexact {
             self.inexact = true;
             self.line(&json!({ "init_violated": why }))?;
+        }
+        Ok(())
+    }
+
+    /// Says the search stopped during its initial states (`why`), with more than one failing
+    /// or a pruned one failing, so neither which initial state stopped TLC nor which later
+    /// initial states TLC reached is known
+    pub fn init_unplaced(&mut self, why: &str) -> Result<()> {
+        if !self.inexact {
+            self.inexact = true;
+            self.line(&json!({ "init_unplaced": why }))?;
         }
         Ok(())
     }
