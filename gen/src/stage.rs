@@ -10717,9 +10717,7 @@ impl<'a> Gen<'a> {
             }
         }
         // TLC's enumeration varies the first bound fastest
-        if search {
-            out.sort_by_key(|(_, _, _, pos)| pos.iter().rev().copied().collect::<Vec<_>>());
-        }
+        out.sort_by_key(|(_, _, _, pos)| pos.iter().rev().copied().collect::<Vec<_>>());
         Ok(out.into_iter().map(|(e, g, l, _)| (e, g, l)).collect())
     }
 

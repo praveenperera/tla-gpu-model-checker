@@ -1,11 +1,14 @@
 //! The order a loop over a runtime domain tries its cases in, which picks the state a VIEW
 //! keeps, the trace TLC reports and the first error a search meets. An `\E` whose body forks
 //! once walked the whole domain for each branch in turn, where TLC tries every branch at a
-//! member before the next member, and an `ENABLED` over `SUBSET` searched the subsets in
-//! numeric order, where TLC searches the smallest first; a body that forks now unrolls, and a
-//! witness search over a powerset unrolls in TLC's order. An action-level `\A` over a runtime
-//! domain walked its members in value order, where TLC takes the first, then the rest last
-//! first; it now forks on the first member wherever two members may each fork
+//! member before the next member; a multi-bound `\E` varied the first bound slowest, where TLC
+//! varies it fastest; and an `ENABLED` over `SUBSET` searched the subsets in numeric order,
+//! where TLC searches the smallest first. A body that forks now unrolls, multi-bound
+//! enumeration varies the first bound fastest, and a witness search over a powerset unrolls in
+//! TLC's order. An action-level `\A` over a runtime domain walked its members in value order,
+//! where TLC takes the first, then the rest last first; it now forks on the first member
+//! wherever two members may each fork, an instance can raise an error, or the body stages a
+//! runtime effect or register read
 
 use serde_json::{Value, json};
 
@@ -208,4 +211,158 @@ fn a_runtime_forall_forks_in_tlcs_member_order() {
             .is_some_and(|m| m.contains("VIEW")),
         "{v}"
     );
+}
+
+/// TLC varies the first bound fastest in a multi-bound action `\E i \in 0..1, j \in 0..1`,
+/// so `(x, y) = (1, 0)` is generated before `(0, 1)`. Without VIEW, BadSum fails on `(1, 0)`
+/// (results/tlc/regress/view_bounds_trace-w1.log); under VIEW V, `(1, 0)` stands for view
+/// `<<1, 1>>`, so its stutter violates P: 8 states generated, 4 distinct, depth 2
+/// (results/tlc/regress/view_bounds_order-w1.log)
+#[test]
+fn multi_bound_action_exists_preserves_tlc_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().expect("a UTF-8 path");
+    let dot = dir.path().join("bounds.dot");
+    let dot = dot.to_str().expect("a UTF-8 path");
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--compact", "16"],
+        &[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill",
+            spill,
+            "--spill-ram",
+            "0",
+        ],
+    ];
+    for backend in BACKENDS {
+        for &mode in modes {
+            let at = format!("ViewBoundsTrace {backend} {mode:?}");
+            let (code, v) = check_with("ViewBoundsOrder", "ViewBoundsTrace", backend, mode);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "BadSum", "{at}: {v}");
+            assert_eq!(
+                xy_trace(&v),
+                [(json!(0), json!(0)), (json!(1), json!(0))],
+                "{at}: {v}"
+            );
+        }
+    }
+    let view_modes: &[&[&str]] = &[
+        &[],
+        &["--spill", spill, "--spill-ram", "0"],
+        &["--coverage", "--dump-dot", dot],
+    ];
+    for &mode in view_modes {
+        let at = format!("ViewBoundsOrder rustc {mode:?}");
+        let (code, v) = check_with("ViewBoundsOrder", "ViewBoundsOrder", "rustc", mode);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+        assert_eq!(counts(&v), (4, 8, 2), "{at}: {v}");
+        let lasso = &v["lasso_trace"];
+        let states: Vec<(Value, Value, Value)> = ["stem", "cycle"]
+            .iter()
+            .flat_map(|k| {
+                lasso[k]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("a lasso trace: {at}: {v}"))
+                    .clone()
+            })
+            .map(|s| {
+                (
+                    s["action"].clone(),
+                    s["vars"]["x"].clone(),
+                    s["vars"]["y"].clone(),
+                )
+            })
+            .collect();
+        assert_eq!(
+            states,
+            [
+                (json!("Initial predicate"), json!(0), json!(0)),
+                (json!("Step"), json!(1), json!(0)),
+            ],
+            "{at}: {v}"
+        );
+        assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+    }
+    let (code, v) = check("ViewBoundsOrder", "ViewBoundsOrder", "jit");
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("VIEW")),
+        "{v}"
+    );
+}
+
+/// TLC walks `\A i \in 1..n` over a runtime `n` as member 1, then the rest last first (3, 2),
+/// so `TLCSet(1, i)` leaves 2 in register 1 rather than 3, and `Inv` fails at `x = 1, n = 3`
+/// whether the prime is inside the `\A` (results/tlc/regress/forall_register-w1.log) or after
+/// a primeless `\A` (results/tlc/regress/forall_register_before-w1.log, which also prints
+/// `1, 3, 2`). Compact and spill refuse `TLCSet`
+#[test]
+fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let spill = dir.path().join("spill");
+    let spill = spill.to_str().expect("a UTF-8 path");
+    let refused_modes: &[&[&str]] = &[
+        &["--compact", "16"],
+        &[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill",
+            spill,
+            "--spill-ram",
+            "0",
+        ],
+    ];
+    for cfg in ["ForallRegister", "ForallRegisterBefore"] {
+        for backend in BACKENDS {
+            let at = format!("{cfg} {backend} exact");
+            let (code, v) = check("ForallRegister", cfg, backend);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}: {v}");
+            let trace: Vec<(Value, Value)> = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a trace: {at}: {v}"))
+                .iter()
+                .map(|s| (s["vars"]["x"].clone(), s["vars"]["n"].clone()))
+                .collect();
+            assert_eq!(
+                trace,
+                [(json!(0), json!(3)), (json!(1), json!(3))],
+                "{at}: {v}"
+            );
+            if cfg == "ForallRegisterBefore" {
+                let prints: Vec<&str> = v["prints"]
+                    .as_array()
+                    .unwrap_or_else(|| panic!("prints: {at}: {v}"))
+                    .iter()
+                    .filter_map(Value::as_str)
+                    .collect();
+                assert!(
+                    prints.starts_with(&["1", "3", "2"]),
+                    "{at}: expected 1, 3, 2 print order: {prints:?}"
+                );
+            }
+            for &mode in refused_modes {
+                let at = format!("{cfg} {backend} {mode:?}");
+                let (code, v) = check_with("ForallRegister", cfg, backend, mode);
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("TLCSet")),
+                    "{at}: {v}"
+                );
+            }
+        }
+    }
 }

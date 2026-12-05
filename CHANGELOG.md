@@ -14,6 +14,7 @@
 - CPU checks cache the code Cranelift compiled in the cache's `code/` directory (512 MiB, `WARPSPEC_CODE_CACHE_MAX`) and run in-process, so a repeat check starts faster.
 - The CPU liveness pass spills to disk past its memory budget instead of stopping, and runs its checks on up to `--threads` workers. `--spill DIR` no longer needs `--compact` for it.
 - Removed the C99 CPU backend (`--cpu-backend c`, `WARPSPEC_CPU_BACKEND=c`, `tla-gpu-gen --emit-c`). Use `jit` or `rustc`; a checkpoint saved under `c` resumes under either.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 11. Versions 1 to 10 still load, but `--dump-dot` and `--coverage` need version 3 or later, and liveness `PROPERTIES` under a `VIEW` need version 11 or later (which lists tableau atoms and provides `live_tableau`) and are refused on pre-11 libraries.
 
 ### CLI and tools
 
@@ -51,7 +52,7 @@
 - Comparing sets of functions or records, and the keys of `@@`, raises TLC's error where TLC does.
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
-- An action's `\A` over a set known only while checking walks its members in TLC's order, the first and then the rest last first, so the first trace, and the state a `VIEW` keeps, match TLC's.
+- Multi-bound action `\E` varies its first bound fastest, and an action's `\A` over a set known only while checking walks its members in TLC's order (first, then the rest last first) when its body forks, raises, or runs effects (`TLCSet`, `Print`/`PrintT`), so the first trace, register values, and the state a `VIEW` keeps match TLC's.
 
 ## [0.2.1] - 2026-12-03
 
@@ -70,7 +71,7 @@ Most checks no longer need a Rust toolchain. CPU checks compile the model in-pro
 - `--int-bits` accepts only 1 to 32, matching TLC's 32-bit integers, and `--slots` accepts at most 2^32.
 - Counterexample steps are named by the bare operator, as TLC prints them (`RMPrepare`, not `RMPrepare(r1)`). `--json` keeps the full call in each step's new `call` field.
 - Inputs TLC rejects are now rejected too: cfg substitutions of a variable or of an undefined name, substitution chains and cycles, and INSTANCEs that leave a constant or variable unsubstituted or substitute one twice.
-- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 11. Versions 1 to 10 still load, but `--dump-dot` and `--coverage` need version 3 or later, and liveness `PROPERTIES` under a `VIEW` need version 11 or later (which lists tableau atoms and provides `live_tableau`) and are refused on pre-11 libraries.
+- Model libraries loaded with the runner's `gen-cpu-bfs --lib PATH` (not `warpspec check --lib DIR`, which adds a module search directory) use model ABI version 6. Versions 1 to 5 still load, but `--dump-dot` and `--coverage` need version 3 or later.
 - `--json` reports no longer carry `unchecked_assumptions`. An ASSUME the generator cannot evaluate now stops the check (exit 1) instead of passing with a warning.
 
 ### Zero-toolchain execution and backends

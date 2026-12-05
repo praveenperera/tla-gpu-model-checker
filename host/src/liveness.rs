@@ -1102,23 +1102,27 @@ fn explore<P: Spec>(
             // rebuilt as a behavior for its trace, which has the same steps. That can fail where
             // TLC's does not, as TLC's ignores an ACTION_CONSTRAINT that is not symmetric, and
             // the violation stands without its trace
-            let (mut lasso, trace) = match nodes {
+            let (lasso, trace) = match nodes {
                 Nodes::Orbits if text.is_some() => match lasso.behavior::<P>() {
                     Ok(b) => (b, Ok(())),
                     Err(e) => (lasso, Err(e)),
                 },
                 Nodes::Orbits | Nodes::Fingerprints | Nodes::States => (lasso, Ok(())),
             };
+            // under VIEW, refuse if the accepting component has a non-own step whose concrete
+            // target cannot follow another view step in the component, where TLC's concrete
+            // replay can fail with exit 1 depending on which edge or entry it picks
+            if P::meta().view {
+                check_view_component_replay::<P>(&g, &view, &r.comp_states, c.0)?;
+            }
             // the counterexample as TLC prints it, rendered before the report counts its steps.
-            // Under VIEW the shortest lasso's replay can step to a view's other state, whose own
-            // steps cannot close it; the lasso through the states the views stand for replays
-            let mut rendered = text.is_some().then(|| trace.and_then(|()| render_lasso::<P>(c.0, &lasso)));
-            if let (Some(Err(_)), Some((stem, cycle))) = (&rendered, r.kept) {
-                let kept = Lasso::new(at(stem), at(cycle))?;
-                if let Ok(r) = render_lasso::<P>(c.0, &kept) {
-                    lasso = kept;
-                    rendered = Some(Ok(r));
-                }
+            // Under VIEW, always validate TLC's concrete first-of-view replay (even without
+            // trace output) and stop with an error if replay fails, never substituting a stem
+            let rendered = (text.is_some() || P::meta().view).then(|| trace.and_then(|()| render_lasso::<P>(c.0, &lasso)));
+            if P::meta().view
+                && let Some(Err(e)) = &rendered
+            {
+                bail!("liveness under the cfg's VIEW: {} is violated, but TLC's concrete replay fails on its counterexample: {e}", c.0);
             }
             let v = Violation {
                 status: "liveness_violated",
@@ -1142,10 +1146,6 @@ fn explore<P: Spec>(
                         *text = Some(r.text);
                         out["counterexample"] = r.json;
                     }
-                    // under VIEW the lasso is one of views, which no replay from the states the
-                    // views stand for followed to its end, so the run stops rather than report
-                    // the violation without the counterexample TLC prints
-                    Err(e) if P::meta().view => bail!("liveness under the cfg's VIEW: {} is violated, but no behavior through the states the views stand for replays the counterexample: {e}", c.0),
                     Err(e) => eprintln!("no counterexample trace: {e}"),
                 }
             }
@@ -1162,6 +1162,50 @@ fn explore<P: Spec>(
         Some(Checked { search_s, check_s: t_live.elapsed().as_secs_f64(), product_nodes, workers }),
         mem,
     ))
+}
+
+/// Under VIEW, refuses an accepting component of two or more views when a first-of-view step
+/// between two of its views reaches a concrete state other than the view's representative that
+/// lacks a step to another view the representative reaches inside the component; TLC's concrete
+/// trace recovery fails with exit 1 whenever its edge order follows that path
+fn check_view_component_replay<P: Spec>(g: &Graph, view: &product::Graph, comp_states: &[u32], property: &str) -> Result<()> {
+    if comp_states.len() < 2 {
+        return Ok(());
+    }
+    let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
+    for &s in comp_states {
+        let rep_s = g.state::<P>(s);
+        let mut checked_t = Vec::new();
+        for e in view.edges(s) {
+            let t = view.dst[e];
+            if t == s || !in_comp(t) || view.reaches_own(e, t) || checked_t.contains(&t) {
+                continue;
+            }
+            checked_t.push(t);
+            let rep_t = g.state::<P>(t);
+            let Some((_, concrete_t)) = trace::first_of_view_step::<P>(&rep_s, &rep_t) else {
+                continue;
+            };
+            if concrete_t.as_ref() == rep_t.as_ref() {
+                continue;
+            }
+            let mut checked_w = Vec::new();
+            for e2 in view.edges(t) {
+                let w = view.dst[e2];
+                if w == t || !in_comp(w) || checked_w.contains(&w) {
+                    continue;
+                }
+                checked_w.push(w);
+                let rep_w = g.state::<P>(w);
+                if trace::first_of_view_step::<P>(&concrete_t, &rep_w).is_none() {
+                    bail!(
+                        "liveness under the cfg's VIEW: {property} is violated in a component where TLC's concrete replay can fail on a view-colliding step"
+                    );
+                }
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Checks the invariants of states `from..`, unless `safety` is unset, and records their state

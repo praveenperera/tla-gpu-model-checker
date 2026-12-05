@@ -482,8 +482,8 @@ impl<'a> Gen<'a> {
             }
             return Ok(None);
         }
-        // TLC searches a set in its own value order, which a universe need not list
-        if br.witness && !u.list.windows(2).all(|w| w[0] < w[1]) {
+        // TLC enumerates a set in its own value order, which a universe need not list
+        if !u.list.windows(2).all(|w| w[0] < w[1]) {
             return Ok(None);
         }
         let j = b0.family.len();
@@ -692,18 +692,29 @@ impl<'a> Gen<'a> {
                 || self.is_let_fn_app(env, e))
             && (self.is_primeless(e, env) || (self.interned() && self.all_assigned(br)))
         {
+            let rt_snap = self.rt.snap();
+            let rt_uses = self.rt.uses();
             let folded = self.count_guard(br.clone(), env, e);
+            let rt_changed = self.rt.uses() != rt_uses
+                || matches!(&folded, Ok(Some(b)) if b.effects.run().len() != br.effects.run().len() || b.effects.start().len() != br.effects.start().len());
             // a search for a witness stops at the first disjunct or instance that holds, so
-            // one that can fail is walked in order as a fork instead
+            // one that can fail is walked in order as a fork instead; before all variables
+            // are assigned, TLC also walks an action's \A first-then-reverse, which changes
+            // the order of runtime effects and errors
             let fails = match &folded {
                 // an error can also merge into one raised before, changing its guard
                 Ok(Some(b)) => b.failed.is_some() || b.dead || b.err_at != br.err_at,
                 Ok(None) => false,
                 Err(m) => m.starts_with(EVAL_ERROR),
             };
-            if !(br.witness && fails) {
-                return Ok(Some(folded?.into_iter().collect()));
+            if (br.witness && fails)
+                || (!self.all_assigned(br)
+                    && (rt_changed || (fails && matches!(e, Ast::Quant(true, ..)))))
+            {
+                self.rt.restore(&rt_snap);
+                return Ok(None);
             }
+            return Ok(Some(folded?.into_iter().collect()));
         }
         Ok(None)
     }
@@ -755,20 +766,39 @@ impl<'a> Gen<'a> {
 
     /// Snapshot of action-enumeration side state, restored when a speculative family loop
     /// attempt is discarded in favor of unrolling
-    fn snap_enum(&self) -> (Vec<String>, BTreeSet<String>, bool, bool) {
+    fn snap_enum(
+        &self,
+    ) -> (
+        Vec<String>,
+        BTreeSet<String>,
+        bool,
+        bool,
+        crate::rt::RuntimeSnap,
+    ) {
         (
             self.actions.borrow().clone(),
             self.dead_actions.borrow().clone(),
             self.unrolled_members.get(),
             self.over_cap.get(),
+            self.rt.snap(),
         )
     }
 
-    fn restore_enum(&self, snap: &(Vec<String>, BTreeSet<String>, bool, bool)) {
+    fn restore_enum(
+        &self,
+        snap: &(
+            Vec<String>,
+            BTreeSet<String>,
+            bool,
+            bool,
+            crate::rt::RuntimeSnap,
+        ),
+    ) {
         *self.actions.borrow_mut() = snap.0.clone();
         *self.dead_actions.borrow_mut() = snap.1.clone();
         self.unrolled_members.set(snap.2);
         self.over_cap.set(snap.3);
+        self.rt.restore(&snap.4);
     }
 
     /// Finishes `rest` after a step that introduced new family levels past `outer_len`: if
@@ -780,7 +810,13 @@ impl<'a> Gen<'a> {
         saved: Cx,
         mut mid: Vec<Cx>,
         outer_len: usize,
-        snap: (Vec<String>, BTreeSet<String>, bool, bool),
+        snap: (
+            Vec<String>,
+            BTreeSet<String>,
+            bool,
+            bool,
+            crate::rt::RuntimeSnap,
+        ),
         mut rerun_first: impl FnMut(Cx) -> R<Vec<Cx>>,
         mut run_rest: impl FnMut(Cx) -> R<Vec<Cx>>,
     ) -> R<Vec<Cx>> {
@@ -1023,12 +1059,7 @@ impl<'a> Gen<'a> {
         }
         let mut b0 = br;
         let mark = (b0.checks.len(), b0.err_at.len());
-        let found = if b0.witness {
-            self.search_bindings(&mut b0, env, bounds)
-        } else {
-            self.bindings(&mut b0, env, bounds)
-        };
-        let combos = match found {
+        let combos = match self.search_bindings(&mut b0, env, bounds) {
             Ok(c) => c,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
@@ -1070,12 +1101,7 @@ impl<'a> Gen<'a> {
         let mut b0 = br;
         b0.act.fixed = true;
         let mark = (b0.checks.len(), b0.err_at.len());
-        let found = if b0.witness {
-            self.search_bindings(&mut b0, env, bounds)
-        } else {
-            self.bindings(&mut b0, env, bounds)
-        };
-        let mut combos = match found {
+        let mut combos = match self.search_bindings(&mut b0, env, bounds) {
             Ok(c) => c,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
@@ -1261,13 +1287,12 @@ impl<'a> Gen<'a> {
                     return Ok(vec![b0]);
                 }
             };
-            // a search for a witness takes the set in TLC's order: sorted for a set
-            // TLC builds as a value, while a lazy union, such as one with a set of
-            // tuples, lists its left operand first
-            if b0.witness {
+            // take the set in TLC's order: sorted for a set TLC builds as a value, while a
+            // lazy union, such as one with a set of tuples, lists its left operand first
+            if !b0.init || b0.witness {
                 if self.normalized_set(env, rhs) {
                     dom = Self::tlc_sorted(dom);
-                } else if let Some(order) = self.lazy_order(&b0, env, rhs) {
+                } else if let Some(order) = self.rt.probe(|| self.lazy_order(&b0, env, rhs)).0 {
                     dom.sort_by_key(|(x, _)| {
                         order.iter().position(|y| y == x).unwrap_or(usize::MAX)
                     });
@@ -1509,9 +1534,10 @@ impl<'a> Gen<'a> {
     }
 
     /// Whether the order TLC walks the instances `combos` of an \\A in can change what it
-    /// finds, as far as each instance's own branches on `b0` tell: one raises an error, or,
-    /// outside a search for a witness, two may each take more than one successor, so their
-    /// nesting orders the successors. An instance that cannot be walked alone counts as both
+    /// finds, as far as each instance's own branches on `b0` tell: one raises an error, stages
+    /// a runtime effect or register read, or, outside a search for a witness, two may each
+    /// take more than one successor, so their nesting orders the successors. An instance that
+    /// cannot be walked alone counts as order-sensitive
     fn forall_order_matters(
         &self,
         body: &'a Ast,
@@ -1520,32 +1546,33 @@ impl<'a> Gen<'a> {
     ) -> bool {
         // the probes only look at the branches, so whatever they note is dropped
         let snap = self.snap_enum();
-        let mut forking = 0;
-        let mut matters = false;
-        for (e2, _, _) in combos {
-            let Ok(brs) = self.enumerate(body, e2, b0.clone()) else {
-                matters = true;
-                break;
-            };
-            if brs
-                .iter()
-                .any(|b| b.failed.is_some() || b.err_at != b0.err_at)
-            {
-                matters = true;
-                break;
-            }
-            let live = brs.iter().filter(|b| !b.dead).count();
-            let looped = brs.iter().any(|b| b.family.len() > b0.family.len());
-            if !b0.witness && (live > 1 || looped) {
-                forking += 1;
-                if forking > 1 {
-                    matters = true;
-                    break;
+        let (matters, used_rt) = self.rt.probe(|| {
+            let mut forking = 0;
+            for (e2, _, _) in combos {
+                let Ok(brs) = self.enumerate(body, e2, b0.clone()) else {
+                    return true;
+                };
+                if brs.iter().any(|b| {
+                    b.failed.is_some()
+                        || b.err_at != b0.err_at
+                        || b.effects.run().len() != b0.effects.run().len()
+                        || b.effects.start().len() != b0.effects.start().len()
+                }) {
+                    return true;
+                }
+                let live = brs.iter().filter(|b| !b.dead).count();
+                let looped = brs.iter().any(|b| b.family.len() > b0.family.len());
+                if !b0.witness && (live > 1 || looped) {
+                    forking += 1;
+                    if forking > 1 {
+                        return true;
+                    }
                 }
             }
-        }
+            false
+        });
         self.restore_enum(&snap);
-        matters
+        matters || used_rt
     }
 
     /// A search's \\A over the instances `combos`, of a domain known only at run time, whose

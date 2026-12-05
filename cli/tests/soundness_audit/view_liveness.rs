@@ -3,10 +3,11 @@
 //! a tableau node first reached at a view TLC has explored it expands from the successor that
 //! reached it. The check once evaluated every atom on each successor, raising an error TLC
 //! never raises, and expanded such a node from the view's state, reporting a violation TLC
-//! does not; it now evaluates the tableau's atoms alone there and refuses the late node. A
-//! lasso replayed from a view's other state could fail to close, leaving a violation with no
-//! counterexample; it now keeps to steps that reach the states the views stand for. Only the
-//! rustc runner checks a VIEW; the JIT refuses it
+//! does not; it now evaluates the tableau's atoms alone there and refuses the late node. Under
+//! a VIEW it selects the first fair accepting component Tarjan's search completes, matching
+//! TLC's component order, and stops with an error whenever concrete first-of-view replay fails
+//! or the component has a view-colliding step whose concrete target cannot continue replay,
+//! never substituting an alternate stem. Only the rustc runner checks a VIEW; the JIT refuses it
 
 use serde_json::Value;
 
@@ -135,21 +136,50 @@ fn same_view_edges_with_differing_action_atoms_are_refused() {
     }
 }
 
-/// TLC enters the cycle of views 1 and 2 through x = 2, the state view 2 stands for, and
-/// prints `0 -> 2 -> 1`, back to state 2 by AtoB's step to x = 3: 5 states generated, 3
-/// distinct, depth 2, under `-fp 0` and `-fp 34` (results/tlc/regress/view_lasso-w1.log). A
-/// lasso entered at view 1 replays its step to x = 3, which cannot close the cycle, so the
-/// check once reported the violation with no counterexample
+/// Under VIEW, TLC replays a lasso concretely from each printed state to the first successor
+/// in the next node's view and stops with exit 1 ("Failed to recover the next state from its
+/// fingerprint") when that concrete state cannot continue. ViewReplayTrap fails replay under
+/// every `-fp` seed (results/tlc/regress/view_replay_trap-w1.log), and ViewLasso flips between
+/// exit 13 and exit 1 across `-fp` seeds. Neither may substitute an alternate stem or report
+/// exit 13 without a matching replay; both are refused across exact, `--no-trace`, spilled,
+/// and labeled runs on both CPU backends
 #[test]
-fn a_view_lasso_replays_through_the_states_its_views_stand_for() {
+fn a_view_lasso_with_unreplayable_step_is_refused() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut all_modes = modes(dir.path());
+    all_modes.push(vec!["--no-trace".to_string()]);
+    for spec in ["ViewReplayTrap", "ViewLasso"] {
+        for backend in BACKENDS {
+            for mode in &all_modes {
+                let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+                let (code, v) = check(spec, spec, backend, &mode);
+                let at = format!("{spec} {backend} {mode:?}");
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_ne!(v["result"], "violation", "{at}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains("VIEW"), "{at}: {v}");
+                if backend == "rustc" {
+                    assert!(message.contains("replay"), "{at}: {v}");
+                }
+            }
+        }
+    }
+}
+
+/// Under VIEW, TLC checks strongly connected components in Tarjan completion (sink-first)
+/// order: on ViewSinkScc both `{1}` (sink) and `{0, 5, 3}` (upstream) are fair accepting
+/// components, and TLC always prints `0 -> 1` stuttering (10 states generated, 4 distinct,
+/// depth 3 under `-fp 0` and `-fp 34`, results/tlc/regress/view_sink_scc-w1.log)
+#[test]
+fn view_liveness_selects_tlcs_sink_component() {
     let dir = tempfile::tempdir().expect("a temp dir");
     for mode in modes(dir.path()) {
         let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
-        let (code, v) = check("ViewLasso", "ViewLasso", "rustc", &mode);
+        let (code, v) = check("ViewSinkScc", "ViewSinkScc", "rustc", &mode);
         let at = format!("{mode:?}");
         assert_eq!(code, Some(13), "{at}: {v}");
         assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
-        assert_eq!(counts(&v), (3, 5, 2), "{at}: {v}");
+        assert_eq!(counts(&v), (4, 10, 3), "{at}: {v}");
         let lasso = &v["lasso_trace"];
         let states: Vec<(Value, Value)> = ["stem", "cycle"]
             .iter()
@@ -165,16 +195,14 @@ fn a_view_lasso_replays_through_the_states_its_views_stand_for() {
             states,
             [
                 (Value::from("Initial predicate"), Value::from(0)),
-                (Value::from("ToB"), Value::from(2)),
-                (Value::from("BtoA"), Value::from(1)),
+                (Value::from("Edge0to1"), Value::from(1)),
             ],
             "{at}: {v}"
         );
         assert_eq!(lasso["stem"].as_array().map(Vec::len), Some(1), "{at}: {v}");
-        assert_eq!(lasso["back_to"]["state"], 2, "{at}: {v}");
-        assert_eq!(lasso["back_to"]["action"], "AtoB", "{at}: {v}");
+        assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
     }
-    let (code, v) = check("ViewLasso", "ViewLasso", "jit", &[]);
+    let (code, v) = check("ViewSinkScc", "ViewSinkScc", "jit", &[]);
     assert_eq!(code, Some(1), "{v}");
     assert!(
         v["error"]["message"]

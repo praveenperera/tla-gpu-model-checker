@@ -240,31 +240,59 @@ impl Runtime {
         self.sets.get()
     }
 
+    /// How many uses of runtime operators have been staged so far
+    pub fn uses(&self) -> u64 {
+        self.uses.get()
+    }
+
+    /// Snapshot of runtime-operator tracking state, restored by [`Runtime::restore`] when a
+    /// speculative staging attempt is discarded
+    pub fn snap(&self) -> RuntimeSnap {
+        RuntimeSnap {
+            ops: self.ops.borrow().clone(),
+            regs: self.regs.borrow().clone(),
+            calls: self.calls.borrow().clone(),
+            writes: self.writes.get(),
+            fx: self.fx.get(),
+            reads: self.reads.get(),
+            sets: self.sets.get(),
+            uses: self.uses.get(),
+        }
+    }
+
+    /// Restores runtime-operator tracking state from a snapshot taken by [`Runtime::snap`]
+    pub fn restore(&self, snap: &RuntimeSnap) {
+        *self.ops.borrow_mut() = snap.ops.clone();
+        *self.regs.borrow_mut() = snap.regs.clone();
+        *self.calls.borrow_mut() = snap.calls.clone();
+        self.writes.set(snap.writes);
+        self.fx.set(snap.fx);
+        self.reads.set(snap.reads);
+        self.sets.set(snap.sets);
+        self.uses.set(snap.uses);
+    }
+
     /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
     /// so a caller can choose how to stage an expression before staging it in earnest
     pub fn probe<T>(&self, f: impl FnOnce() -> T) -> (T, bool) {
-        let ops = self.ops.borrow().clone();
-        let regs = self.regs.borrow().clone();
-        let calls = self.calls.borrow().clone();
-        let (writes, fx, reads, sets, uses) = (
-            self.writes.get(),
-            self.fx.get(),
-            self.reads.get(),
-            self.sets.get(),
-            self.uses.get(),
-        );
+        let snap = self.snap();
         let r = f();
-        let used = self.uses.get() != uses;
-        *self.ops.borrow_mut() = ops;
-        *self.regs.borrow_mut() = regs;
-        *self.calls.borrow_mut() = calls;
-        self.writes.set(writes);
-        self.fx.set(fx);
-        self.reads.set(reads);
-        self.sets.set(sets);
-        self.uses.set(uses);
+        let used = self.uses.get() != snap.uses;
+        self.restore(&snap);
         (r, used)
     }
+}
+
+/// Snapshot of [`Runtime`] state for speculative probes
+pub struct RuntimeSnap {
+    ops: Vec<RtOp>,
+    regs: BTreeMap<i64, i64>,
+    calls: Vec<String>,
+    writes: bool,
+    fx: u64,
+    reads: u64,
+    sets: u64,
+    uses: u64,
 }
 
 /// A runtime operator the model runs
