@@ -3003,7 +3003,7 @@ fn compile_staged(
                         for (n, x) in &b.assigns {
                             if let V::C(c) = x {
                                 m.entry(n.clone()).or_default().push(c.clone());
-                            } else if stage::Gen::has_lazy_cap_diff(x) {
+                            } else if stage::Gen::has_deferred_set(x) {
                                 init_raised.insert(n.clone());
                             }
                         }
@@ -3330,7 +3330,8 @@ fn compile_staged(
         for (n, _) in &lay.vars {
             match b.assigns.get(n) {
                 Some(V::C(_)) => {}
-                Some(v) if stage::Gen::has_lazy_cap_diff(v) && stage::Gen::is_const_or_lazy(v) => {}
+                Some(v)
+                    if stage::Gen::has_deferred_set(v) && stage::Gen::is_const_or_deferred(v) => {}
                 _ => bail!("Init leaves {n} unassigned or not constant"),
             }
         }
@@ -3790,7 +3791,7 @@ fn compile_staged(
                 let lazy_vars: Vec<String> = lay
                     .vars
                     .iter()
-                    .filter(|(n, _)| b.assigns.get(n).is_some_and(stage::Gen::has_lazy_cap_diff))
+                    .filter(|(n, _)| b.assigns.get(n).is_some_and(stage::Gen::has_deferred_set))
                     .map(|(n, _)| n.clone())
                     .collect();
                 let mat_from = b.checks.len();
@@ -3812,7 +3813,7 @@ fn compile_staged(
                         if rt_checks {
                             rt_lazy_unpacked.extend(lazy_vars);
                             write_vars(&mut b, &mut writes, &mut missing, &|v| {
-                                !stage::Gen::has_lazy_cap_diff(v)
+                                !stage::Gen::has_deferred_set(v)
                             })?;
                         }
                         fp_from = Some(b.checks.len());
@@ -3830,7 +3831,7 @@ fn compile_staged(
                         if rt_checks {
                             rt_lazy_unpacked.extend(lazy_vars);
                             write_vars(&mut b, &mut writes, &mut missing, &|v| {
-                                !stage::Gen::has_lazy_cap_diff(v)
+                                !stage::Gen::has_deferred_set(v)
                             })?;
                         }
                         fp_from = Some(b.checks.len());

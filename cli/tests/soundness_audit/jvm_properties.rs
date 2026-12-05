@@ -291,7 +291,9 @@ fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
 /// warpspec cannot know, so it stops with exit 1 rather than read the bare key. `-D-foo=bar`
 /// sets the key `-foo`, a `\cdot` no action reaches needs no property, and the JVM reads
 /// `-D` options from `JAVA_TOOL_OPTIONS` and `JDK_JAVA_OPTIONS` before its command line and
-/// from `_JAVA_OPTIONS` after it, so the last one wins
+/// from `_JAVA_OPTIONS` after it, so the last one wins. An argument or options file, in the
+/// environment or on the command line, may set properties warpspec does not read, so it stops
+/// with exit 1
 #[test]
 fn warpspec_java_reads_system_properties_as_the_jvm_does() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -350,7 +352,7 @@ fn warpspec_java_reads_system_properties_as_the_jvm_does() {
         i32,
         &'a str,
     );
-    let cases: [Case; 11] = [
+    let cases: [Case; 14] = [
         ("EmptyKey", &[], &[], 75, "key can't be empty"),
         ("PostEmptyKey", &[], &[], 10, ""),
         ("JvmSet", &[], &[], 1, "reads a Java system property"),
@@ -368,6 +370,31 @@ fn warpspec_java_reads_system_properties_as_the_jvm_does() {
             &[("JAVA_TOOL_OPTIONS", "@opts")],
             1,
             "JAVA_TOOL_OPTIONS",
+        ),
+        // TLC 2026.11.28 run with `-Dtest.option=cli -XX:VMOptionsFile=opts`, whose file sets
+        // `-Dtest.option=from-env`, passes `Inv`, and with a file setting another value fails
+        // it (exit 12): the property a file sets cannot be read, so the command line's options
+        // files stop with exit 1 as the environment's do, though other `-X` options are skipped
+        (
+            "Option",
+            &[cli, "-XX:VMOptionsFile=opts"],
+            &[],
+            1,
+            "the command line holds -XX:VMOptionsFile=opts",
+        ),
+        (
+            "Option",
+            &[cli, "-Xoptionsfile=opts"],
+            &[],
+            1,
+            "the command line holds -Xoptionsfile=opts",
+        ),
+        (
+            "Option",
+            &["@opts", cli],
+            &[],
+            1,
+            "the command line holds @opts",
         ),
     ];
     for backend in BACKENDS {

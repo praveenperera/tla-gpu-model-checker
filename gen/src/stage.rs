@@ -98,6 +98,10 @@ pub enum SetX {
     /// `A \ B` kept lazy as TLC's `SetDiffValue(A, B)` until membership, finiteness,
     /// enumeration, or state fingerprinting forces it
     Diff(Box<V>, Box<V>),
+    /// `A \cup B` kept lazy as TLC's `SetCupValue(A, B)` while an operand holds a deferred
+    /// set, so membership, finiteness, enumeration, or state fingerprinting forces it, and
+    /// the operand with it, rather than the union's construction
+    Cup(Box<V>, Box<V>),
 }
 
 /// The most elements ranging over a described runtime set may enumerate
@@ -5258,6 +5262,9 @@ impl<'a> Gen<'a> {
                         ))
                     }
                 }
+                // TLC's SetCupValue.isFinite: both operands finite, the right one tested only
+                // when the left one is
+                SetX::Cup(a, b) => Ok(self.is_finite_v(a)? && self.is_finite_v(b)?),
                 // TLC's SetDiffValue.isFinite: true if left is finite, false if right is finite
                 SetX::Diff(a, b) => {
                     if self.is_finite_v(a)? {
@@ -5419,6 +5426,12 @@ impl<'a> Gen<'a> {
                 Ok(V::Set(u, ws))
             }
             V::X(sx) => match &**sx {
+                // TLC's SetCupValue.toSetEnum lists the left operand, then the right one
+                SetX::Cup(a, b) => {
+                    let a = self.materialize_deferred(cx, (**a).clone())?;
+                    let b = self.materialize_deferred(cx, (**b).clone())?;
+                    self.set_op(cx, "\\cup", a, b)
+                }
                 SetX::Cap(a, b) | SetX::Diff(a, b) => {
                     let is_cap = matches!(&**sx, SetX::Cap(..));
                     if Self::any_h(a, b)
@@ -5479,6 +5492,11 @@ impl<'a> Gen<'a> {
     }
 
     pub(crate) fn set_op(&self, cx: &mut Cx, op: &str, a: V, b: V) -> R<V> {
+        // TLC builds `A \cup B` as a `SetCupValue` that lists neither operand, so a deferred
+        // operand stays unforced until something reads the union or fingerprints it
+        if op == "\\cup" && (Self::has_deferred_set(&a) || Self::has_deferred_set(&b)) {
+            return Ok(V::X(Box::new(SetX::Cup(Box::new(a), Box::new(b)))));
+        }
         if Self::any_h(&a, &b) {
             return self.h_set_op(cx, op, &a, &b);
         }
@@ -6000,6 +6018,16 @@ impl<'a> Gen<'a> {
             let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
             return self.and(cx, in_a, in_b);
         }
+        // TLC's SetCupValue.member tests the right operand only where the left one misses
+        if let SetX::Cup(a, b) = sx {
+            let in_a = self.mem(cx, x, a)?;
+            if matches!(in_a, C(CV::Bool(true))) {
+                return Ok(in_a);
+            }
+            let miss = self.not(cx, in_a.clone())?;
+            let in_b = self.test_reached(cx, &miss, |cx| self.mem(cx, x, b))?;
+            return self.or(cx, in_a, in_b);
+        }
         if let SetX::Diff(a, b) = sx {
             let in_a = self.mem(cx, x, a)?;
             if matches!(in_a, C(CV::Bool(false))) {
@@ -6093,7 +6121,7 @@ impl<'a> Gen<'a> {
                 let vals = all(self, cx, g.into_iter().map(|(_, v)| (v, c)).collect())?;
                 self.and(cx, same, vals)
             }
-            SetX::Guarded(_) | SetX::Cap(..) | SetX::Diff(..) => unreachable!(),
+            SetX::Guarded(_) | SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => unreachable!(),
             SetX::Subset(s) => self.subseteq(cx, x, s),
             SetX::RecSet(fs) => {
                 let Some(rf) = rec_fields(x) else {
@@ -10631,6 +10659,21 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
+            // TLC's SetCupValue lists the left operand, then the right one; an element of both
+            // is in the union where either condition holds
+            SetX::Cup(a, b) => {
+                let mut out = self.domain_of(cx, a)?;
+                for (m, g) in self.domain_of(cx, b)? {
+                    match out.iter().position(|(x, _)| *x == m) {
+                        Some(i) => {
+                            let ga = out[i].1.clone();
+                            out[i].1 = self.or(cx, ga, g)?;
+                        }
+                        None => out.push((m, g)),
+                    }
+                }
+                Ok(out)
+            }
             SetX::Diff(a, b) => {
                 let dom = self.domain_of(cx, a)?;
                 let mut out = Vec::new();
@@ -10647,45 +10690,49 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// Whether `v` contains a deferred lazy `SetX::Cap` or `SetX::Diff` anywhere inside
-    pub fn has_lazy_cap_diff(v: &V) -> bool {
+    /// Whether `v` contains a deferred lazy `SetX::Cap`, `SetX::Diff` or `SetX::Cup` anywhere
+    /// inside
+    pub fn has_deferred_set(v: &V) -> bool {
         match v {
             V::X(sx) => match &**sx {
-                SetX::Cap(..) | SetX::Diff(..) => true,
-                SetX::Product(xs) => xs.iter().any(Self::has_lazy_cap_diff),
-                SetX::FuncSet(d, c) => Self::has_lazy_cap_diff(d) || Self::has_lazy_cap_diff(c),
-                SetX::Subset(s) => Self::has_lazy_cap_diff(s),
-                SetX::RecSet(fs) => fs.iter().any(|(_, x)| Self::has_lazy_cap_diff(x)),
+                SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => true,
+                SetX::Product(xs) => xs.iter().any(Self::has_deferred_set),
+                SetX::FuncSet(d, c) => Self::has_deferred_set(d) || Self::has_deferred_set(c),
+                SetX::Subset(s) => Self::has_deferred_set(s),
+                SetX::RecSet(fs) => fs.iter().any(|(_, x)| Self::has_deferred_set(x)),
                 SetX::Guarded(ms) => ms
                     .iter()
-                    .any(|(m, g)| Self::has_lazy_cap_diff(m) || Self::has_lazy_cap_diff(g)),
+                    .any(|(m, g)| Self::has_deferred_set(m) || Self::has_deferred_set(g)),
             },
-            V::Rec(fs) => fs.iter().any(|(_, x)| Self::has_lazy_cap_diff(x)),
-            V::Fun(kv) => kv.iter().any(|(_, x)| Self::has_lazy_cap_diff(x)),
-            V::Tup(xs) | V::Elems(xs) => xs.iter().any(Self::has_lazy_cap_diff),
+            V::Rec(fs) => fs.iter().any(|(_, x)| Self::has_deferred_set(x)),
+            V::Fun(kv) => kv.iter().any(|(_, x)| Self::has_deferred_set(x)),
+            V::Tup(xs) | V::Elems(xs) => xs.iter().any(Self::has_deferred_set),
             _ => false,
         }
     }
 
-    /// Whether `v` is constant except for any deferred lazy `SetX::Cap` or `SetX::Diff`
-    pub fn is_const_or_lazy(v: &V) -> bool {
+    /// Whether `v` is constant except for any deferred lazy `SetX::Cap`, `SetX::Diff` or
+    /// `SetX::Cup`
+    pub fn is_const_or_deferred(v: &V) -> bool {
         match v {
             V::C(_) => true,
             V::X(sx) => match &**sx {
-                SetX::Cap(a, b) | SetX::Diff(a, b) => {
-                    Self::is_const_or_lazy(a) && Self::is_const_or_lazy(b)
+                SetX::Cap(a, b) | SetX::Diff(a, b) | SetX::Cup(a, b) => {
+                    Self::is_const_or_deferred(a) && Self::is_const_or_deferred(b)
                 }
-                SetX::Product(xs) => xs.iter().all(Self::is_const_or_lazy),
-                SetX::FuncSet(d, c) => Self::is_const_or_lazy(d) && Self::is_const_or_lazy(c),
-                SetX::Subset(s) => Self::is_const_or_lazy(s),
-                SetX::RecSet(fs) => fs.iter().all(|(_, x)| Self::is_const_or_lazy(x)),
+                SetX::Product(xs) => xs.iter().all(Self::is_const_or_deferred),
+                SetX::FuncSet(d, c) => {
+                    Self::is_const_or_deferred(d) && Self::is_const_or_deferred(c)
+                }
+                SetX::Subset(s) => Self::is_const_or_deferred(s),
+                SetX::RecSet(fs) => fs.iter().all(|(_, x)| Self::is_const_or_deferred(x)),
                 SetX::Guarded(ms) => ms
                     .iter()
-                    .all(|(m, g)| Self::is_const_or_lazy(m) && Self::is_const_or_lazy(g)),
+                    .all(|(m, g)| Self::is_const_or_deferred(m) && Self::is_const_or_deferred(g)),
             },
-            V::Rec(fs) => fs.iter().all(|(_, x)| Self::is_const_or_lazy(x)),
-            V::Fun(kv) => kv.iter().all(|(_, x)| Self::is_const_or_lazy(x)),
-            V::Tup(xs) | V::Elems(xs) => xs.iter().all(Self::is_const_or_lazy),
+            V::Rec(fs) => fs.iter().all(|(_, x)| Self::is_const_or_deferred(x)),
+            V::Fun(kv) => kv.iter().all(|(_, x)| Self::is_const_or_deferred(x)),
+            V::Tup(xs) | V::Elems(xs) => xs.iter().all(Self::is_const_or_deferred),
             _ => false,
         }
     }
@@ -10695,10 +10742,11 @@ impl<'a> Gen<'a> {
         matches!(v, V::C(c) if c.elems().is_ok_and(|xs| xs.is_empty()))
     }
 
-    /// Materializes every deferred `SetX::Cap` and `SetX::Diff` inside `v`, following TLC's
-    /// lazy enumerator and membership short-circuits so unvisited operands are never forced
-    fn materialize_lazy_cap_diff(&self, cx: &mut Cx, v: V) -> R<V> {
-        if !Self::has_lazy_cap_diff(&v) {
+    /// Materializes every deferred `SetX::Cap`, `SetX::Diff` and `SetX::Cup` inside `v`,
+    /// following TLC's lazy enumerator and membership short-circuits so unvisited operands are
+    /// never forced
+    fn materialize_deferred(&self, cx: &mut Cx, v: V) -> R<V> {
+        if !Self::has_deferred_set(&v) {
             return Ok(v);
         }
         match v {
@@ -10706,11 +10754,11 @@ impl<'a> Gen<'a> {
                 // enumerate the outer intersection or difference lazily via `domain_x` and
                 // `mem` without forcing nested right-hand operands when the enumerated side
                 // yields no element or membership short-circuits
-                SetX::Cap(..) | SetX::Diff(..) => self.materialize(cx, &V::X(sx)),
+                SetX::Cap(..) | SetX::Diff(..) | SetX::Cup(..) => self.materialize(cx, &V::X(sx)),
                 SetX::Product(xs) => {
                     let mut out = Vec::with_capacity(xs.len());
                     for x in xs {
-                        let m = self.materialize_lazy_cap_diff(cx, x)?;
+                        let m = self.materialize_deferred(cx, x)?;
                         if Self::is_empty_const_set(&m) {
                             return Ok(V::C(CV::Set(Vec::new())));
                         }
@@ -10719,22 +10767,22 @@ impl<'a> Gen<'a> {
                     Ok(V::X(Box::new(SetX::Product(out))))
                 }
                 SetX::FuncSet(d, c) => {
-                    let d = self.materialize_lazy_cap_diff(cx, d)?;
+                    let d = self.materialize_deferred(cx, d)?;
                     if Self::is_empty_const_set(&d) {
                         return Ok(V::C(CV::set(vec![CV::fun(Vec::new())])));
                     }
                     Ok(V::X(Box::new(SetX::FuncSet(
                         d,
-                        self.materialize_lazy_cap_diff(cx, c)?,
+                        self.materialize_deferred(cx, c)?,
                     ))))
                 }
                 SetX::Subset(s) => Ok(V::X(Box::new(SetX::Subset(
-                    self.materialize_lazy_cap_diff(cx, s)?,
+                    self.materialize_deferred(cx, s)?,
                 )))),
                 SetX::RecSet(fs) => {
                     let mut out = Vec::with_capacity(fs.len());
                     for (k, x) in fs {
-                        let m = self.materialize_lazy_cap_diff(cx, x)?;
+                        let m = self.materialize_deferred(cx, x)?;
                         if Self::is_empty_const_set(&m) {
                             return Ok(V::C(CV::Set(Vec::new())));
                         }
@@ -10746,8 +10794,8 @@ impl<'a> Gen<'a> {
                     let mut out = Vec::with_capacity(ms.len());
                     for (m, g) in ms {
                         out.push((
-                            self.materialize_lazy_cap_diff(cx, m)?,
-                            self.materialize_lazy_cap_diff(cx, g)?,
+                            self.materialize_deferred(cx, m)?,
+                            self.materialize_deferred(cx, g)?,
                         ));
                     }
                     Ok(V::X(Box::new(SetX::Guarded(out))))
@@ -10756,28 +10804,28 @@ impl<'a> Gen<'a> {
             V::Rec(fs) => {
                 let mut out = Vec::with_capacity(fs.len());
                 for (k, x) in fs {
-                    out.push((k, self.materialize_lazy_cap_diff(cx, x)?));
+                    out.push((k, self.materialize_deferred(cx, x)?));
                 }
                 Ok(norm(V::Rec(out)))
             }
             V::Fun(kv) => {
                 let mut out = Vec::with_capacity(kv.len());
                 for (k, x) in kv {
-                    out.push((k, self.materialize_lazy_cap_diff(cx, x)?));
+                    out.push((k, self.materialize_deferred(cx, x)?));
                 }
                 Ok(norm(V::Fun(out)))
             }
             V::Tup(xs) => {
                 let mut out = Vec::with_capacity(xs.len());
                 for x in xs {
-                    out.push(self.materialize_lazy_cap_diff(cx, x)?);
+                    out.push(self.materialize_deferred(cx, x)?);
                 }
                 Ok(norm(V::Tup(out)))
             }
             V::Elems(xs) => {
                 let mut out = Vec::with_capacity(xs.len());
                 for x in xs {
-                    out.push(self.materialize_lazy_cap_diff(cx, x)?);
+                    out.push(self.materialize_deferred(cx, x)?);
                 }
                 Ok(norm(V::Elems(out)))
             }
@@ -10796,27 +10844,27 @@ impl<'a> Gen<'a> {
         Ok(())
     }
 
-    /// Whether branch `b` assigns a variable a value holding a deferred lazy `SetX::Cap` or
-    /// `SetX::Diff`, which TLC evaluates only when something reads it or fingerprints it
+    /// Whether branch `b` assigns a variable a value holding a deferred lazy set (see
+    /// [`Gen::has_deferred_set`]), which TLC evaluates only when something reads it or fingerprints it
     pub fn holds_lazy_sets(&self, b: &Cx) -> bool {
-        b.assigns.values().any(Self::has_lazy_cap_diff)
+        b.assigns.values().any(Self::has_deferred_set)
     }
 
-    /// Materializes the deferred lazy `SetX::Cap`/`SetX::Diff` values branch `b` assigns, as
+    /// Materializes the deferred lazy set values branch `b` assigns, as
     /// TLC does when it fingerprints the state: the TLC evaluation error that raises, if any,
     /// with the checks it staged dropped and the values left lazy
     pub fn materialize_assigned(&self, b: &mut Cx) -> R<Option<String>> {
         let keys: Vec<String> = b
             .assigns
             .iter()
-            .filter(|(_, v)| Self::has_lazy_cap_diff(v))
+            .filter(|(_, v)| Self::has_deferred_set(v))
             .map(|(k, _)| k.clone())
             .collect();
         let mark = (b.checks.len(), b.err_at.len());
         let mut done = Vec::with_capacity(keys.len());
         for k in keys {
             let v = b.assigns[&k].clone();
-            match self.materialize_lazy_cap_diff(b, v) {
+            match self.materialize_deferred(b, v) {
                 Ok(mat) => done.push((k, mat)),
                 Err(m) => match m.strip_prefix(crate::cv::EVAL_ERROR) {
                     Some(why) => {

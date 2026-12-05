@@ -118,3 +118,49 @@ fn lir_interpreter_and_gpu_dialects_preserve_lazy_union_repeats_and_witness() {
         assert_eq!(low.meta.init, [0, 66], "{dialect:?}");
     }
 }
+
+fn pruned_cup_src() -> String {
+    let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("../ptx/fixtures/pruned_cup.rs");
+    std::fs::read_to_string(&path).expect("read ptx/fixtures/pruned_cup.rs")
+}
+
+/// TLC 2026.11.28 on ptx/fixtures/PrunedCup.tla: 4 generated, 2 distinct, depth 2, exit 0.
+/// The CONSTRAINT prunes `Lazy \cup {}` and `{} \cup Lazy` before their fingerprints would
+/// list the lazy intersection, so neither raises its error, and only `Kept`'s x = 2 is kept
+#[test]
+fn lir_interpreter_and_gpu_dialects_prune_a_lazy_union_before_forcing_it() {
+    let src = pruned_cup_src();
+    let m = warpspec_lir::lower(&src).expect("lowers to LIR");
+    assert_eq!(m.meta.init_generated, 1);
+    assert_eq!(m.meta.init, [0]);
+
+    let it = Interp::new(&m).expect("interpreter");
+    let mut cap = Capture {
+        generated: 0,
+        kept: Vec::new(),
+        overflowed: false,
+    };
+    let n = it
+        .call(
+            "successors",
+            &mut [Value::Array(vec![Value::int(Int::U64, 0)])],
+            Some(&mut cap),
+        )
+        .expect("successors from x = 0")
+        .bits()
+        .expect("u32");
+    assert!(
+        !cap.overflowed,
+        "a pruned lazy union must not raise its error"
+    );
+    assert_eq!(n, 3);
+    assert_eq!(cap.generated, 3);
+    assert_eq!(cap.kept, [2]);
+
+    for dialect in [Dialect::Msl, Dialect::Cuda] {
+        let low = warpspec_lir::lower_model(&src, "PrunedCup", dialect)
+            .unwrap_or_else(|e| panic!("{dialect:?}: {}", e.reason));
+        assert_eq!(low.meta.init_generated, 1, "{dialect:?}");
+        assert_eq!(low.meta.init, [0], "{dialect:?}");
+    }
+}

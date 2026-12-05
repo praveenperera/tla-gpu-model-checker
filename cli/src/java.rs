@@ -59,7 +59,9 @@ TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") reads the key itself unless one sets it, 
 that reaches action composition (\\cdot) without -Dtlc2.tool.impl.Tool.cdot=true exits 1
 with an error, as TLC evaluates it only with that property. A property the JVM or TLC sets
 itself, such as java.version, exits 1 with an error unless the command line sets it.
-Other JVM options (-X..., -XX:..., -ea, -server, --add-opens, ...) are skipped. An unknown
+Other JVM options (-X..., -XX:..., -ea, -server, --add-opens, ...) are skipped. An argument
+file (@FILE) or options file (-XX:VMOptionsFile=, -XX:Flags=, -Xoptionsfile=), on the command
+line or in those variables, exits 1 with an error, as its properties go unread. An unknown
 option, or any other main class, such as tlc2.REPL, exits 1 with an error.";
 
 /// The main classes warpspec runs
@@ -140,12 +142,80 @@ pub enum ArgError {
     UnknownJar(String),
     /// A main class warpspec has no counterpart for
     UnsupportedClass(String),
-    /// An environment variable the JVM reads options from, holding an option whose system
-    /// properties warpspec cannot read: quoting, an argument file, or an options file
-    UnreadableEnv {
-        var: &'static str,
+    /// A JVM option whose system properties warpspec cannot read: an argument file or an
+    /// options file, or quoting in an environment variable
+    Unreadable {
+        source: OptionSource,
         option: String,
     },
+}
+
+/// Where the JVM read an option from
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OptionSource {
+    /// The `java` command line, before the main class
+    CommandLine,
+    /// An environment variable the JVM reads options from, such as `JDK_JAVA_OPTIONS`
+    Env(&'static str),
+}
+
+impl fmt::Display for OptionSource {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::CommandLine => f.write_str("the command line"),
+            Self::Env(var) => f.write_str(var),
+        }
+    }
+}
+
+/// What a JVM option means for the system properties
+#[derive(Debug, PartialEq, Eq)]
+enum JvmOption<'a> {
+    /// `-Dname=value`, or `-Dname`, which Java sets to the empty string
+    Property { name: &'a str, value: &'a str },
+    /// An option that reads more options from a file, which may set system properties
+    /// warpspec does not read: an `@` argument file, HotSpot's `-XX:Flags=` and
+    /// `-XX:VMOptionsFile=`, or OpenJ9's `-Xoptionsfile=`
+    OptionsFile,
+    /// Any other option, which sets no system property
+    Other,
+}
+
+impl<'a> JvmOption<'a> {
+    /// Options that name a file of further options, by prefix
+    const OPTIONS_FILES: &'static [&'static str] =
+        &["@", "-XX:Flags=", "-XX:VMOptionsFile=", "-Xoptionsfile="];
+
+    fn of(option: &'a str) -> Self {
+        if let Some(p) = option.strip_prefix("-D") {
+            let (name, value) = p.split_once('=').unwrap_or((p, ""));
+            Self::Property { name, value }
+        } else if Self::OPTIONS_FILES.iter().any(|f| option.starts_with(f)) {
+            Self::OptionsFile
+        } else {
+            Self::Other
+        }
+    }
+
+    /// Sets this option's system property, or refuses an options file read from `source`
+    fn apply(
+        option: &'a str,
+        source: OptionSource,
+        properties: &mut JvmProperties,
+    ) -> Result<Self, ArgError> {
+        let kind = Self::of(option);
+        match kind {
+            Self::Property { name, value } => properties.set(name, value),
+            Self::OptionsFile => {
+                return Err(ArgError::Unreadable {
+                    source,
+                    option: option.to_string(),
+                });
+            }
+            Self::Other => {}
+        }
+        Ok(kind)
+    }
 }
 
 impl fmt::Display for ArgError {
@@ -164,9 +234,9 @@ impl fmt::Display for ArgError {
                 f,
                 "warpspec java runs only tlc2.TLC (warpspec tlc), tla2sany.SANY (warpspec sany) and pcal.trans (warpspec pcal), not {class}; run {class} with Java and the TLA+ tools"
             ),
-            Self::UnreadableEnv { var, option } => write!(
+            Self::Unreadable { source, option } => write!(
                 f,
-                "{var} holds {option}, which may set Java system properties warpspec java cannot read; give the options without quotes, argument files or options files"
+                "{source} holds {option}, which may set Java system properties warpspec java cannot read; give the options without quotes, argument files or options files"
             ),
         }
     }
@@ -219,8 +289,8 @@ const ENV_BEFORE: &[&str] = &["JAVA_TOOL_OPTIONS", "JDK_JAVA_OPTIONS"];
 const ENV_AFTER: &str = "_JAVA_OPTIONS";
 
 /// Sets the system properties the options of environment variable `var` set, as the JVM
-/// splits them at white space; an option whose properties that split cannot tell (quoting, an
-/// `@` argument file, `-XX:Flags=` or `-XX:VMOptionsFile=`) is refused
+/// splits them at white space; an option whose properties that split cannot tell (quoting, or
+/// an options file, see [`JvmOption::OptionsFile`]) is refused
 fn env_properties(
     var: &'static str,
     env: &dyn Fn(&str) -> Option<String>,
@@ -229,21 +299,15 @@ fn env_properties(
     let Some(value) = env(var) else {
         return Ok(());
     };
+    let source = OptionSource::Env(var);
     for option in value.split_ascii_whitespace() {
-        if option.contains(['"', '\''])
-            || option.starts_with('@')
-            || option.starts_with("-XX:Flags=")
-            || option.starts_with("-XX:VMOptionsFile=")
-        {
-            return Err(ArgError::UnreadableEnv {
-                var,
+        if option.contains(['"', '\'']) {
+            return Err(ArgError::Unreadable {
+                source,
                 option: option.to_string(),
             });
         }
-        if let Some(p) = option.strip_prefix("-D") {
-            let (name, value) = p.split_once('=').unwrap_or((p, ""));
-            properties.set(name, value);
-        }
+        JvmOption::apply(option, source, properties)?;
     }
     Ok(())
 }
@@ -274,6 +338,13 @@ pub fn parse(
                 .map(|v| v.to_string_lossy().into_owned())
                 .ok_or_else(|| ArgError::MissingValue(flag.into()))
         };
+        // a property sets, and an options file is refused, before the JVM's other options are
+        // skipped: `-XX:VMOptionsFile=` and `-Xoptionsfile=` look like options to skip
+        if let JvmOption::Property { .. } =
+            JvmOption::apply(&text, OptionSource::CommandLine, &mut properties)?
+        {
+            continue;
+        }
         let class = match &*text {
             "-help" | "-h" | "-?" | "--help" => return Err(ArgError::Help),
             "-version" | "--version" | "-fullversion" => return Err(ArgError::Version),
@@ -294,13 +365,6 @@ pub fn parse(
             }
             flag if WITH_VALUE.contains(&flag) => {
                 value(flag)?;
-                continue;
-            }
-            // `-Dname=value`, or `-Dname`, which Java sets to the empty string; the last
-            // `TLA-Library` is the module search path
-            flag if flag.starts_with("-D") => {
-                let (name, value) = flag[2..].split_once('=').unwrap_or((&flag[2..], ""));
-                properties.set(name, value);
                 continue;
             }
             flag if SKIPPED.contains(&flag)
@@ -576,16 +640,53 @@ mod tests {
             "@args.txt",
             "-XX:VMOptionsFile=o.txt",
             "-XX:Flags=f",
+            "-Xoptionsfile=o.txt",
         ] {
             let env = |var: &str| (var == "_JAVA_OPTIONS").then(|| option.to_string());
             assert_eq!(
                 super::parse(&args(&["tlc2.TLC", "S"]), &env),
-                Err(ArgError::UnreadableEnv {
-                    var: "_JAVA_OPTIONS",
+                Err(ArgError::Unreadable {
+                    source: OptionSource::Env("_JAVA_OPTIONS"),
                     option: option.into()
                 })
             );
         }
+    }
+
+    /// An options file on the command line may set properties warpspec does not read, so it
+    /// is refused, though the JVM's other `-X` options are skipped
+    #[test]
+    fn refuses_command_line_options_files() {
+        for option in [
+            "-XX:VMOptionsFile=vmoptions.txt",
+            "-XX:Flags=f",
+            "-Xoptionsfile=o.txt",
+            "@args.txt",
+        ] {
+            assert_eq!(
+                parse(&args(&[
+                    "-Dcli.property=enabled",
+                    option,
+                    "-cp",
+                    "tla2tools.jar",
+                    "tlc2.TLC",
+                    "S"
+                ])),
+                Err(ArgError::Unreadable {
+                    source: OptionSource::CommandLine,
+                    option: option.into()
+                })
+            );
+        }
+        // after the main class, the arguments are the tool's own
+        let inv = parse(&args(&[
+            "tlc2.TLC",
+            "@args.txt",
+            "-XX:VMOptionsFile=o",
+            "S",
+        ]))
+        .expect("the arguments parse");
+        assert_eq!(inv.args, args(&["@args.txt", "-XX:VMOptionsFile=o", "S"]));
     }
 
     #[test]

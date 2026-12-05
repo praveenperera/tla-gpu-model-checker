@@ -518,6 +518,25 @@ fn trace_kernels_preserve_lazy_union_repeats_order_and_filter_witness() {
     assert_eq!(slots2, [(3, 66, 0), (4, 66, 0)]);
 }
 
+/// pruned_cup: from x = 0 (word 0), `Left` (slot 0) and `Right` (slot 1) build a union over
+/// a lazy intersection TLC fails to list, which the CONSTRAINT prunes before any fingerprint
+/// forces it, so neither raises its error, and only `Kept` (slot 2) emits x = 2 (word 2)
+#[test]
+fn trace_kernels_prune_a_lazy_union_before_forcing_it() {
+    let m = model("pruned_cup");
+    assert_eq!(m.meta.init, [0]);
+    let it = Interp::new(&m).expect("an interpreter");
+    let got = ptx_traced(&ptx(&m), m.meta.words, 1, &[0]).expect("no trap");
+    assert_eq!(Some(&got), interp_traced(&m, &it, &[0]).as_ref());
+    assert_eq!((got.code, got.generated, got.over), (0, 3, u32::MAX));
+    let slots: Vec<(u32, u64, u32)> = got
+        .kept
+        .iter()
+        .map(|(slot, st, _, code)| (*slot, st[0], *code))
+        .collect();
+    assert_eq!(slots, [(2, 2, 0)]);
+}
+
 // ---- the simulation kernels
 
 const GAMMA: u64 = 0x9E37_79B9_7F4A_7C15;
