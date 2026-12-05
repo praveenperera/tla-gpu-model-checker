@@ -418,9 +418,9 @@ pub fn run(mut opts: CheckOptions) -> Report {
         // no wider run settled whether the successor that overflowed beside the failed
         // invariant fails one TLC checks first, so neither that invariant nor its trace is
         // surely TLC's, and the check stops on the overflow, whatever kept it from widening
-        if log.cause == Some(widen::Cause::SameLevel) {
+        let unsettled = log.cause == Some(widen::Cause::SameLevel);
+        if unsettled {
             unsettled_level(&opts, &mut draft, &mut verdict);
-            after = None;
         }
         // an invariant that fails to evaluate on an initial state stops TLC as it computes
         // them, which the `_POSSIBLE` replay orders against them
@@ -430,43 +430,99 @@ pub fn run(mut opts: CheckOptions) -> Report {
         // line's POSTCONDITIONs
         let mut pending = None;
         if let Some(check) = after {
+            let log = opts.diagnostics.possible_log.as_deref();
             // every backend's trace is in the draft by now, so one pass explains them all,
-            // over the states' own variables, before the ALIAS rewrites them
-            if opts.generator.ints == Ints::Tlc {
+            // over the states' own variables, before witness replay or the ALIAS reads them
+            if !unsettled && opts.generator.ints == Ints::Tlc {
                 crate::explain::apply(&check, &mut draft, &mut verdict);
             }
-            let alias = crate::alias::configured(&check.cfg);
-            let view = warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
-            if let Some(name) = alias {
-                let run = AliasRun {
-                    name,
-                    check: check.clone(),
-                    unaliased: match (trace_output.view && view, trace_output.diff) {
-                        (false, _) => Unaliased::Variables,
-                        (true, false) => Unaliased::View,
-                        (true, true) => Unaliased::ViewDiffed,
-                    },
-                };
-                crate::alias::apply(&run, &mut draft, &mut verdict);
-            } else if trace_output.view && view {
-                // TLC's -view prints the states as the cfg's VIEW of them, unless an ALIAS
-                // prints them, and diffs them over their variables, so the view diffs them here
-                let diff = trace_output.diff.then_some(opts.simulate.is_none());
-                let diffed = crate::alias::apply_view(&check, diff, &mut draft, &mut verdict);
-                trace_output.diff &= !diffed;
+            let plan = crate::postcondition::Plan::for_run(
+                draft.mode,
+                &verdict,
+                log.is_some(),
+                postconditions,
+                draft.rebuild.is_some(),
+            );
+            // search-time `_POSSIBLE` witness replay runs before trace formatting and
+            // post-search finalizers whenever post-search finalizers are skipped (e.g. a
+            // trace rebuild error or search error), so a rebuild error never hides an earlier
+            // `_POSSIBLE` stop
+            let preempted = match plan {
+                crate::postcondition::Plan::WitnessOnly(scope) => {
+                    crate::postcondition::replay_witnesses(
+                        &check,
+                        scope,
+                        log,
+                        &mut draft,
+                        &mut verdict,
+                    )
+                }
+                crate::postcondition::Plan::None
+                | crate::postcondition::Plan::WitnessAndFinalizers => false,
+            };
+            if !unsettled && !preempted {
+                let alias = crate::alias::configured(&check.cfg);
+                let view =
+                    warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
+                let scope_before_format =
+                    crate::postcondition::witness_scope(draft.mode, &verdict, log.is_some());
+                if let Some(name) = alias {
+                    let run = AliasRun {
+                        name,
+                        check: check.clone(),
+                        unaliased: match (trace_output.view && view, trace_output.diff) {
+                            (false, _) => Unaliased::Variables,
+                            (true, false) => Unaliased::View,
+                            (true, true) => Unaliased::ViewDiffed,
+                        },
+                    };
+                    crate::alias::apply(&run, &mut draft, &mut verdict);
+                } else if trace_output.view && view {
+                    // TLC's -view prints the states as the cfg's VIEW of them, unless an ALIAS
+                    // prints them, and diffs them over their variables, so the view diffs them here
+                    let diff = trace_output.diff.then_some(opts.simulate.is_none());
+                    let diffed = crate::alias::apply_view(&check, diff, &mut draft, &mut verdict);
+                    trace_output.diff &= !diffed;
+                }
+                // the dumps hold the states as they print, through the ALIAS; a trace the check
+                // hides is dumped nowhere, the POSTCONDITIONs' place for the dumps included
+                let dumps = pending.insert(match hide_trace {
+                    true => Vec::new(),
+                    false => trace_output.render(&opts.generator.libs, &draft, &verdict),
+                });
+                // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it,
+                // aliased, unless it failed printing it; if ALIAS or -view stopped formatting
+                // the trace, still replay the search-time `_POSSIBLE` prefix so an earlier
+                // Init failure is not hidden
+                if plan == crate::postcondition::Plan::WitnessAndFinalizers {
+                    if matches!(verdict, Verdict::Stopped(_)) {
+                        if let Some(scope) = scope_before_format {
+                            crate::postcondition::replay_witnesses(
+                                &check,
+                                scope,
+                                log,
+                                &mut draft,
+                                &mut verdict,
+                            );
+                        }
+                    } else {
+                        crate::postcondition::apply_finalizers(
+                            &check,
+                            log,
+                            dumps,
+                            &mut draft,
+                            &mut verdict,
+                        );
+                    }
+                }
             }
-            // the dumps hold the states as they print, through the ALIAS; a trace the check
-            // hides is dumped nowhere, the POSTCONDITIONs' place for the dumps included
-            let dumps = pending.insert(match hide_trace {
-                true => Vec::new(),
-                false => trace_output.render(&opts.generator.libs, &draft, &verdict),
-            });
-            // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it,
-            // aliased, unless it failed printing it
-            if postconditions && draft.rebuild.is_none() {
-                let log = opts.diagnostics.possible_log.as_deref();
-                crate::postcondition::apply(&check, log, dumps, &mut draft, &mut verdict);
-            }
+        }
+        if let Some(r) = &draft.rebuild {
+            let n = format!(
+                "TLC raises an error rebuilding the counterexample's last step ({}), so it prints the states before that step and then the error, keeping the verdict, and checks no POSTCONDITION",
+                r.message.trim_end_matches('.')
+            );
+            note_to(&mut draft, &opts, n);
         }
         if hide_trace {
             draft.trace = None;
@@ -691,13 +747,6 @@ fn run_into(
     report.lasso_trace = parsed.lasso_trace;
     report.trace_text = parsed.trace_text;
     report.rebuild = parsed.trace_rebuild.map(crate::report::Rebuild::of);
-    if let Some(r) = &report.rebuild {
-        let n = format!(
-            "TLC raises an error rebuilding the counterexample's last step ({}), so it prints the states before that step and then the error, keeping the verdict, and checks no POSTCONDITION",
-            r.message.trim_end_matches('.')
-        );
-        note_to(report, opts, n);
-    }
     if let Some((verdict, notes)) = settled {
         for n in notes {
             note_to(report, opts, n);

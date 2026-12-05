@@ -163,6 +163,34 @@ Post == PrintT(_Counts)
 ====
 ";
 
+/// TLC (2026.12.05): on x = 1, P raises Assert("first witness fault") BEFORE TLC checks I or
+/// rebuilds the step (where the late Next fault lives): exit 14, 2 / 1 / 0; warpspec must
+/// replay P even when the trace cannot be rebuilt and refuse cleanly (exit 1) rather than
+/// reporting I + rebuild error
+const WITNESS_BEFORE_REBUILD: &str = "---- MODULE WitnessBeforeRebuild ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ (x' = 1 \\/ Assert(FALSE, \"late Next fault\"))
+I == x # 1
+P == x = 0 \\/ Assert(FALSE, \"first witness fault\")
+Post == PrintT(_Counts)
+====
+";
+
+/// TLC (2026.12.05): P raises an Assert on the initial state x = 0 BEFORE the search ever
+/// reaches x = 1 (which violates I and fails rebuilding the step): exit 75
+const WITNESS_INIT_BEFORE_REBUILD: &str = "---- MODULE WitnessInitBeforeRebuild ----
+EXTENDS Naturals, TLC, _Possible
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ (x' = 1 \\/ Assert(FALSE, \"late Next fault\"))
+I == x # 1
+P == Assert(FALSE, \"init witness fault\")
+Post == PrintT(_Counts)
+====
+";
+
 /// TLC (2026.12.04): exit 12 at x = 0 from n = 3, 4 / 3 / 2 at depth 2, `[Seen |-> 1]`; the
 /// successors Keep prunes sit between those the witness search traces, so pairing them by
 /// position alone counts a witness where TLC does not
@@ -424,8 +452,14 @@ fn an_error_rebuilding_the_last_step_keeps_the_verdict() {
             assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b} {name}: {v}");
             assert_eq!(v["postcondition"], Value::Null, "{b} {name}: {v}");
 
-            let (code, text) = crate::support::tlc(d, b, &[name]);
+            let dump = d.join(format!("{name}.{b}.trace.json"));
+            let _ = std::fs::remove_file(&dump);
+            let (code, text) = crate::support::tlc(d, b, &["-dumpTrace", "json", arg(&dump), name]);
             assert_eq!(code, Some(12), "{b} {name}: {text}");
+            assert!(
+                !dump.exists(),
+                "{b} {name}: dump written despite rebuild error"
+            );
             assert_eq!(
                 crate::support::between(
                     &text,
@@ -449,5 +483,86 @@ fn an_error_rebuilding_the_last_step_keeps_the_verdict() {
                 "{b} {name}: {text}"
             );
         }
+    }
+}
+
+#[test]
+fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE P\nPOSTCONDITION Post\n";
+    for b in BACKENDS {
+        let (code, v) = check(d, "WitnessBeforeRebuild", WITNESS_BEFORE_REBUILD, cfg, b);
+        assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(v["result"], "stopped", "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(v["trace"], Value::Null, "{b} WitnessBeforeRebuild: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "failed",
+            "{b} WitnessBeforeRebuild: {v}"
+        );
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!([]),
+            "{b} WitnessBeforeRebuild: {v}"
+        );
+        assert!(
+            !v["notes"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .any(|n| n.as_str().is_some_and(|s| s.contains("rebuilding"))),
+            "{b} WitnessBeforeRebuild: stale rebuild note in {v}"
+        );
+
+        let dump = d.join(format!("WitnessBeforeRebuild.{b}.trace.json"));
+        let _ = std::fs::remove_file(&dump);
+        let (code, text) = crate::support::tlc(
+            d,
+            b,
+            &["-dumpTrace", "json", arg(&dump), "WitnessBeforeRebuild"],
+        );
+        assert_eq!(code, Some(1), "{b} WitnessBeforeRebuild tlc: {text}");
+        assert!(!dump.exists(), "{b} WitnessBeforeRebuild: dump written");
+        assert!(
+            text.contains("_POSSIBLE P:"),
+            "{b} WitnessBeforeRebuild tlc: {text}"
+        );
+        assert!(
+            !text.contains("Invariant I is violated.")
+                && !text.contains("rebuilding the trace's last step")
+                && !text.contains("2 states generated")
+                && !text.contains("[P |->"),
+            "{b} WitnessBeforeRebuild tlc: {text}"
+        );
+
+        let (code, v) = check(
+            d,
+            "WitnessInitBeforeRebuild",
+            WITNESS_INIT_BEFORE_REBUILD,
+            cfg,
+            b,
+        );
+        assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild: {v}");
+        assert_eq!(
+            v["error"]["kind"], "possible_evaluation",
+            "{b} WitnessInitBeforeRebuild: {v}"
+        );
+        assert_eq!(
+            v["violation"],
+            Value::Null,
+            "{b} WitnessInitBeforeRebuild: {v}"
+        );
+        assert_eq!(v["trace"], Value::Null, "{b} WitnessInitBeforeRebuild: {v}");
+
+        let (code, text) = crate::support::tlc(d, b, &["WitnessInitBeforeRebuild"]);
+        assert_eq!(code, Some(75), "{b} WitnessInitBeforeRebuild tlc: {text}");
+        assert!(
+            !text.contains("Invariant I is violated.")
+                && !text.contains("rebuilding the trace's last step")
+                && !text.contains("2 states generated")
+                && !text.contains("[P |->"),
+            "{b} WitnessInitBeforeRebuild tlc: {text}"
+        );
     }
 }

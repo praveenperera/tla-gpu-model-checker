@@ -282,19 +282,9 @@ impl Configured {
     }
 }
 
-/// What the generator evaluates once the check is done
+/// Which search-time `_POSSIBLE` evaluations TLC made before a check stopped
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Evaluation {
-    /// The `_POSSIBLE` predicates and the POSTCONDITIONs, over the finished check
-    Finished,
-    /// Only whether a `_POSSIBLE` predicate failed where TLC evaluated it before the error
-    /// the check stopped with
-    BeforeError(StoppedIn),
-}
-
-/// Where the check stopped with an error, after TLC evaluated `_POSSIBLE` predicates
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum StoppedIn {
+pub enum WitnessScope {
     /// Computing or checking the initial states, which TLC evaluates them on as it computes
     /// each, in an order warpspec does not know
     InitialStates,
@@ -302,71 +292,164 @@ enum StoppedIn {
     Search,
 }
 
-/// Evaluates the POSTCONDITIONs over the finished check, when TLC would, putting what they
-/// came to into `draft` and, when the check found nothing else, `verdict`. The rendered
-/// `dumps` are written among the command line's POSTCONDITIONs, as TLC writes them, and
-/// taken from `dumps` once the evaluation has written those it reached. `possible_log` is
-/// where the run wrote what the cfg's `_POSSIBLE` predicates are counted over, when it
-/// names any; a `_POSSIBLE` predicate that fails on an initial state is TLC's error before
-/// whatever the check found after them
-pub fn apply(
+/// Which post-run phases apply to a check
+///
+/// Search-time `_POSSIBLE` witness replay checks what TLC evaluated during `Init` and `Next`,
+/// before trace reconstruction (`draft.rebuild`), `ALIAS`, `-view`, `-dumpTrace`, or
+/// post-search `POSTCONDITION`s. Post-search finalizers (`-postCondition`, `-dumpTrace`,
+/// `_Possible!_CheckName`, and cfg `POSTCONDITION`s) run only when the check finished without
+/// a search error or trace rebuild error
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Plan {
+    /// Neither search-time witness replay nor post-search finalizers apply
+    None,
+    /// Replay only the search-time `_POSSIBLE` prefix up to where the check stopped, skipping
+    /// all post-search finalizers (postconditions, `_Counts` output, and trace dumps)
+    WitnessOnly(WitnessScope),
+    /// Replay search-time `_POSSIBLE` predicates (when configured) and, if clean, run the
+    /// post-search finalizers
+    WitnessAndFinalizers,
+}
+
+impl Plan {
+    /// Decides which phases apply for a check in `mode` that ended with `verdict`
+    ///
+    /// `has_possible` is whether the cfg names any `_POSSIBLE` predicate; `has_finalizers` is
+    /// whether the mode checks postconditions and any `_POSSIBLE`, cfg `POSTCONDITION`,
+    /// `-postCondition`, or `-dumpTrace` is configured; `rebuild_failed` is whether TLC fails
+    /// rebuilding the counterexample's last step (which aborts post-search finalizers, while
+    /// search-time `_POSSIBLE` witness replay still runs)
+    pub fn for_run(
+        mode: Mode,
+        verdict: &Verdict,
+        has_possible: bool,
+        has_finalizers: bool,
+        rebuild_failed: bool,
+    ) -> Self {
+        let finalizers_eligible = has_finalizers
+            && !rebuild_failed
+            && match verdict {
+                Verdict::Passed(_)
+                | Verdict::Simulated
+                | Verdict::Violated { .. }
+                | Verdict::PropertyViolated { .. }
+                | Verdict::Deadlock
+                | Verdict::Violations { .. } => true,
+                // the simulator checks them after each behavior's liveness, and the
+                // breadth-first search once its liveness check fails; TLC's depth-first one
+                // is not known to
+                Verdict::LivenessViolated { .. } => {
+                    matches!(mode, Mode::Simulate | Mode::Exhaustive)
+                }
+                _ => false,
+            };
+        if finalizers_eligible {
+            return Self::WitnessAndFinalizers;
+        }
+        match witness_scope(mode, verdict, has_possible) {
+            Some(scope) => Self::WitnessOnly(scope),
+            None => Self::None,
+        }
+    }
+}
+
+/// Which search-time `_POSSIBLE` prefix TLC evaluated before `verdict`, when the cfg names
+/// `_POSSIBLE` predicates in a mode that runs them
+pub fn witness_scope(mode: Mode, verdict: &Verdict, has_possible: bool) -> Option<WitnessScope> {
+    if !has_possible || mode != Mode::Exhaustive {
+        return None;
+    }
+    match verdict {
+        Verdict::Passed(_)
+        | Verdict::Violated { .. }
+        | Verdict::PropertyViolated { .. }
+        | Verdict::Deadlock
+        | Verdict::LivenessViolated { .. } => Some(WitnessScope::Search),
+        // TLC's breadth-first search evaluated the _POSSIBLE predicates on each initial state
+        // as it computed it, and on every successor it met, before the error it stopped with
+        Verdict::Error(e) => match e.possible_before() {
+            PossibleBefore::Nothing => None,
+            PossibleBefore::InitialStates => Some(WitnessScope::InitialStates),
+            PossibleBefore::Search => Some(WitnessScope::Search),
+        },
+        _ => None,
+    }
+}
+
+/// Replays only the search-time `_POSSIBLE` witness prefix up to `scope`, without running any
+/// post-search finalizers (postconditions, `_Counts` output, or trace dumps)
+///
+/// Returns `true` when replay found an earlier failure or could not determine whether TLC
+/// stopped before the check's later verdict (having replaced `verdict` and cleared the later
+/// trace, rebuild error, totals, and dumps), and `false` when every replayed predicate held
+/// cleanly so the check's own verdict and rebuild error stand
+pub fn replay_witnesses(
+    check: &AfterCheck,
+    scope: WitnessScope,
+    possible_log: Option<&std::path::Path>,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> bool {
+    let mut req = request(possible_log, check.flags.workers.get(), draft, verdict);
+    if let Some(r) = &check.assumed_io {
+        req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
+    }
+    req["witness_only"] = match scope {
+        WitnessScope::InitialStates => "initial_states",
+        WitnessScope::Search => "search",
+    }
+    .into();
+    let mut no_dumps = Vec::new();
+    match evaluate(check, &req) {
+        Ok((report, _)) => {
+            if let Some(e) = report.init_failure() {
+                fail_at_init(e, &mut no_dumps, draft, verdict);
+                draft.postcondition = Some(report);
+                true
+            } else if let Some(why) = report.stopped_search().or_else(|| report.unknown()) {
+                stop_before(why, &mut no_dumps, draft, verdict);
+                draft.postcondition = Some(report);
+                true
+            } else {
+                false
+            }
+        }
+        Err(e) => {
+            stop_before(
+                format!(
+                    "the _POSSIBLE predicates could not be replayed ({e}), so whether TLC stopped evaluating them before what the check found is not known"
+                ),
+                &mut no_dumps,
+                draft,
+                verdict,
+            );
+            draft.postcondition = Some(PostconditionReport {
+                error: Some(e),
+                ..PostconditionReport::default()
+            });
+            true
+        }
+    }
+}
+
+/// Replays search-time `_POSSIBLE` predicates (when configured) and, if clean, evaluates the
+/// post-search finalizers (`-postCondition`, `-dumpTrace`, `_Possible!_CheckName`, and cfg
+/// `POSTCONDITION`s) over the finished check, putting what they came to into `draft` and,
+/// when the check found nothing else, `verdict`. The rendered `dumps` are written among the
+/// command line's POSTCONDITIONs, as TLC writes them, and taken from `dumps` once the
+/// evaluation has written those it reached. `possible_log` is where the run wrote what the
+/// cfg's `_POSSIBLE` predicates are counted over, when it names any; a `_POSSIBLE` predicate
+/// that fails on an initial state is TLC's error before whatever the check found after them
+pub fn apply_finalizers(
     check: &AfterCheck,
     possible_log: Option<&std::path::Path>,
     dumps: &mut Vec<Rendered>,
     draft: &mut Draft,
     verdict: &mut Verdict,
 ) {
-    let evaluation = match &*verdict {
-        Verdict::Passed(_)
-        | Verdict::Simulated
-        | Verdict::Violated { .. }
-        | Verdict::PropertyViolated { .. }
-        | Verdict::Deadlock
-        | Verdict::Violations { .. } => Evaluation::Finished,
-        // the simulator checks them after each behavior's liveness, and the breadth-first
-        // search once its liveness check fails; TLC's depth-first one is not known to
-        Verdict::LivenessViolated { .. }
-            if matches!(draft.mode, Mode::Simulate | Mode::Exhaustive) =>
-        {
-            Evaluation::Finished
-        }
-        // TLC's breadth-first search evaluated the _POSSIBLE predicates on each initial state
-        // as it computed it, and on every successor it met, before the error it stopped with
-        Verdict::Error(e) if possible_log.is_some() && draft.mode == Mode::Exhaustive => {
-            match e.possible_before() {
-                PossibleBefore::Nothing => return,
-                PossibleBefore::InitialStates => Evaluation::BeforeError(StoppedIn::InitialStates),
-                PossibleBefore::Search => Evaluation::BeforeError(StoppedIn::Search),
-            }
-        }
-        // the search did not finish, or TLC stopped before evaluating them
-        _ => return,
-    };
     let mut req = request(possible_log, check.flags.workers.get(), draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
-    }
-    if let Evaluation::BeforeError(stopped) = evaluation {
-        req["after_error"] = match stopped {
-            StoppedIn::InitialStates => "initial_states",
-            StoppedIn::Search => "search",
-        }
-        .into();
-        match evaluate(check, &req) {
-            Ok((report, _)) => {
-                if let Some(e) = report.init_failure() {
-                    fail_at_init(e, dumps, draft, verdict);
-                    draft.postcondition = Some(report);
-                } else if let Some(why) = report.stopped_search().or_else(|| report.unknown()) {
-                    stop_before(why, draft, verdict);
-                    draft.postcondition = Some(report);
-                }
-            }
-            Err(e) => draft.notes.push(format!(
-                "the _POSSIBLE predicates were not checked on the initial states: {e}"
-            )),
-        }
-        return;
     }
     req["dumps"] = dumps
         .iter()
@@ -425,13 +508,19 @@ pub fn apply(
     // then not TLC's verdict; a -continue search's violations stand, its refusal reported
     let found_unknown = match verdict {
         Verdict::Passed(_) | Verdict::Simulated | Verdict::Violations { .. } => None,
-        _ => report.unknown(),
+        _ => report.unknown().or_else(|| {
+            possible_log.and(report.error.as_ref()).map(|e| {
+                format!(
+                    "the _POSSIBLE predicates could not be replayed ({e}), so whether TLC stopped evaluating them before what the check found is not known"
+                )
+            })
+        }),
     };
     if let Some(e) = report.init_failure() {
         fail_at_init(e, dumps, draft, verdict);
     } else if let Some(why) = report.stopped_search().or(found_unknown) {
         // TLC would have stopped at that state, before whatever the search went on to find
-        stop_before(why, draft, verdict);
+        stop_before(why, dumps, draft, verdict);
     } else if finished_clean {
         if let Some(c) = report.failed() {
             *verdict = Verdict::PostconditionFailed {
@@ -461,27 +550,37 @@ pub fn apply(
     draft.postcondition = Some(report);
 }
 
-/// TLC stops computing the initial states with error `e`, before anything the check found
-/// after them: no counterexample is printed or dumped
-fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
-    *verdict = Verdict::Error(e);
+/// Drops counterexample, trace-formatting, rebuild, dump, and stop-total artifacts from a
+/// later stop that TLC never reached (or may not have reached) because a `_POSSIBLE`
+/// predicate stopped earlier
+fn clear_later_result(dumps: &mut Vec<Rendered>, draft: &mut Draft) {
     draft.trace = None;
     draft.lasso_trace = None;
     draft.trace_text = None;
+    draft.trace_bare_end = false;
+    draft.rebuild = None;
+    draft.view_error = None;
+    draft.alias = None;
+    draft.stopped_bfs = None;
     draft.trace_dumps.clear();
     dumps.clear();
 }
 
+/// TLC stops computing the initial states with error `e`, before anything the check found
+/// after them: no counterexample is printed or dumped
+fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
+    *verdict = Verdict::Error(e);
+    clear_later_result(dumps, draft);
+}
+
 /// TLC may stop on a `_POSSIBLE` predicate before what the check found, for `why`, so the
 /// check stops with no verdict and none of the counterexamples it found
-fn stop_before(why: String, draft: &mut Draft, verdict: &mut Verdict) {
+fn stop_before(why: String, dumps: &mut Vec<Rendered>, draft: &mut Draft, verdict: &mut Verdict) {
     *verdict = Verdict::Stopped(
         Stop::new(StopKind::Generation, why)
             .with_hint("remove the _POSSIBLE entry from the cfg to check the model without it"),
     );
-    draft.trace = None;
-    draft.lasso_trace = None;
-    draft.trace_text = None;
+    clear_later_result(dumps, draft);
 }
 
 /// What the generator reads: `{"counters", "stats", "stats_unknown", "missing",
@@ -775,6 +874,39 @@ mod tests {
         assert_eq!(
             r.refusal().as_deref(),
             Some("POSTCONDITION P: TLCGet(\"stats\") in a POSTCONDITION: unknown")
+        );
+    }
+
+    #[test]
+    fn rebuild_error_skips_finalizers_but_keeps_search_witness_replay() {
+        let violated = Verdict::Violated {
+            property: "I".into(),
+        };
+        assert_eq!(
+            Plan::for_run(Mode::Exhaustive, &violated, true, true, true),
+            Plan::WitnessOnly(WitnessScope::Search)
+        );
+        assert_eq!(
+            Plan::for_run(Mode::Exhaustive, &violated, false, true, true),
+            Plan::None
+        );
+        assert_eq!(
+            Plan::for_run(Mode::Exhaustive, &violated, true, true, false),
+            Plan::WitnessAndFinalizers
+        );
+        let init_err = Verdict::Error(EvalError::InitView);
+        assert_eq!(
+            Plan::for_run(Mode::Exhaustive, &init_err, true, true, false),
+            Plan::WitnessOnly(WitnessScope::InitialStates)
+        );
+        let assume_err = Verdict::Error(EvalError::Assumption("A".into()));
+        assert_eq!(
+            Plan::for_run(Mode::Exhaustive, &assume_err, true, true, false),
+            Plan::None
+        );
+        assert_eq!(
+            Plan::for_run(Mode::Dfid, &violated, false, false, false),
+            Plan::None
         );
     }
 }

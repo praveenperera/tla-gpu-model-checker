@@ -167,38 +167,17 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     };
     let workers = u64::from(g.builtins.workers().get());
     let preds = possible::preds(&g, &modules, &cfg.possible, &levels, at).map_err(|m| eyre!(m))?;
-    // a run that stopped with an error checks nothing after it, but TLC evaluated the
-    // predicates on each initial state as it computed it, and on each successor it met, so
-    // one that failed on any of them stopped TLC before that error: the witness log holds
-    // the search's up to the error, and Init's states those TLC computed before an error
-    // there, in an order warpspec does not know; what cannot tell leaves that unknown
-    let after_error = match &req["after_error"] {
-        Value::Null => None,
-        Value::String(s) if s == "search" => Some(StoppedIn::Search),
-        Value::String(s) if s == "initial_states" => Some(StoppedIn::InitialStates),
-        v => bail!("the request's after_error is {v}, not \"search\" or \"initial_states\""),
+    let phase = Phase::parse(&req["witness_only"])?;
+    let scope = match phase {
+        Phase::WitnessOnly(scope) => scope,
+        Phase::Full => WitnessScope::Search,
     };
-    if let Some(stopped) = after_error {
-        let log = req["possible_log"].as_str().map(Path::new);
-        let workers = u64::from(g.builtins.workers().get());
-        let met = match (stopped, log) {
-            (StoppedIn::InitialStates, _) => possible::at_init_stop(
-                &g,
-                &cfg,
-                &preds,
-                workers,
-                "the run stopped with an error computing or checking an initial state",
-                true,
-            ),
-            (StoppedIn::Search, Some(log)) => {
-                possible::count(&g, &cfg, &preds, log, &models, workers)
-            }
-            (StoppedIn::Search, None) => Err("the run kept no witness log".into()),
-        };
-        let results = match possible::Replay::of(&g, &cfg, &preds, met) {
-            possible::Replay::Clean(_) => Vec::new(),
-            possible::Replay::Stops(s) => vec![possible_stop(&preds, &s)],
-            possible::Replay::Unknown(why) => vec![possible_unknown(&preds, &why)],
+    let counts = replay_witnesses(&g, &cfg, &preds, &req, &models, workers, scope);
+    if matches!(phase, Phase::WitnessOnly(_)) {
+        let results = match counts {
+            Some(possible::Replay::Clean(_)) | None => Vec::new(),
+            Some(possible::Replay::Stops(s)) => vec![possible_stop(&preds, &s)],
+            Some(possible::Replay::Unknown(why)) => vec![possible_unknown(&preds, &why)],
         };
         std::fs::write(
             &args.out,
@@ -206,39 +185,6 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         )?;
         return Ok(());
     }
-    // `_Track` counts on from what the register holds, and TLC's `_Counts` sums a worker's
-    // value only while it is a function, not a record, a kind warpspec's values do not keep;
-    // so the counts are `_POSSIBLE`'s alone only when nothing else writes its register
-    let foreign = (!preds.is_empty()).then(|| {
-        let what = if g
-            .builtins
-            .named_register(const_eval::POSSIBLE_REGISTER)
-            .is_some()
-        {
-            "an ASSUME sets"
-        } else if search_sets_named(&g, &cfg, Some(const_eval::POSSIBLE_REGISTER)) {
-            "the spec may write"
-        } else {
-            return None;
-        };
-        Some(format!(
-            "{what} _POSSIBLE's register \"{}\", which TLC's counts start from and sum only while it holds a function rather than a record, which warpspec's values do not tell apart",
-            const_eval::POSSIBLE_REGISTER
-        ))
-    }).flatten();
-    // what TLC counted, when the cfg names a _POSSIBLE: over the run's witness log, unless
-    // the run kept none it could count as TLC does
-    let counts = (!preds.is_empty()).then(|| {
-        let counted = match (&req["possible_log"], &req["possible_missing"], foreign) {
-            (.., Some(why)) => Err(possible::Uncounted::Inexact(why)),
-            (_, Value::String(why), _) => Err(possible::Uncounted::Inexact(why.clone())),
-            (Value::String(log), ..) => {
-                possible::count(&g, &cfg, &preds, Path::new(log), &models, workers)
-            }
-            _ => Err("the run kept no witness log".into()),
-        };
-        possible::Replay::of(&g, &cfg, &preds, counted)
-    });
     g.builtins.set_finished(Finished {
         counters: ints(&req["counters"])?.into_iter().collect(),
         stats: stats_record(&req["stats"], &req["stats_unknown"])?,
@@ -683,13 +629,98 @@ fn location<'m>(modules: &'m [Module], op: &str) -> Option<(&'m str, warpspec_sy
         .find_map(|m| m.body_ranges.get(op).map(|r| (m.name.as_str(), *r)))
 }
 
-/// Where the run stopped with an error, after TLC evaluated `_POSSIBLE` predicates
+/// What phase(s) `--eval-postcondition` runs for a request
 #[derive(Clone, Copy)]
-enum StoppedIn {
-    /// Computing or checking the initial states
+enum Phase {
+    /// Replay search-time `_POSSIBLE` predicates only, up to where the check stopped; run no
+    /// post-search finalizers (`-postCondition`, `-dumpTrace`, `_CheckName`, cfg `POSTCONDITION`)
+    WitnessOnly(WitnessScope),
+    /// Replay search-time `_POSSIBLE` predicates (when configured) and, if clean, run all
+    /// post-search finalizers
+    Full,
+}
+
+impl Phase {
+    fn parse(v: &Value) -> Result<Self> {
+        match v {
+            Value::Null => Ok(Self::Full),
+            Value::String(s) if s == "search" => Ok(Self::WitnessOnly(WitnessScope::Search)),
+            Value::String(s) if s == "initial_states" => {
+                Ok(Self::WitnessOnly(WitnessScope::InitialStates))
+            }
+            v => bail!("the request's witness_only is {v}, not \"search\" or \"initial_states\""),
+        }
+    }
+}
+
+/// Which search-time `_POSSIBLE` evaluations TLC made before the check stopped
+#[derive(Clone, Copy)]
+enum WitnessScope {
+    /// Computing or checking the initial states, in an order warpspec does not know
     InitialStates,
-    /// Its search, past every initial state
+    /// Every initial state and every successor recorded in the witness log up to the stop
     Search,
+}
+
+/// Replays the cfg's `_POSSIBLE` predicates as TLC evaluated them during the search, up to
+/// `scope` (a witness-only check) or through the witness log for a full finalizer pass
+fn replay_witnesses(
+    g: &stage::Gen,
+    cfg: &crate::cfg::Base,
+    preds: &[possible::Pred],
+    req: &Value,
+    models: &HashSet<String>,
+    workers: u64,
+    scope: WitnessScope,
+) -> Option<possible::Replay> {
+    if preds.is_empty() {
+        return None;
+    }
+    // `_Track` counts on from what the register holds, and TLC's `_Counts` sums a worker's
+    // value only while it is a function, not a record, a kind warpspec's values do not keep;
+    // so the counts are `_POSSIBLE`'s alone only when nothing else writes its register
+    let foreign = if g
+        .builtins
+        .named_register(const_eval::POSSIBLE_REGISTER)
+        .is_some()
+    {
+        Some("an ASSUME sets")
+    } else if search_sets_named(g, cfg, Some(const_eval::POSSIBLE_REGISTER)) {
+        Some("the spec may write")
+    } else {
+        None
+    }
+    .map(|what| {
+        format!(
+            "{what} _POSSIBLE's register \"{}\", which TLC's counts start from and sum only while it holds a function rather than a record, which warpspec's values do not tell apart",
+            const_eval::POSSIBLE_REGISTER
+        )
+    });
+    let counted = match (
+        scope,
+        &req["possible_log"],
+        &req["possible_missing"],
+        foreign,
+    ) {
+        (WitnessScope::InitialStates, .., Some(why)) => Err(possible::Uncounted::AtInitStop(why)),
+        (WitnessScope::InitialStates, .., None) => possible::at_init_stop(
+            g,
+            cfg,
+            preds,
+            workers,
+            "the run stopped with an error computing or checking an initial state",
+            true,
+        ),
+        (WitnessScope::Search, .., Some(why)) => Err(possible::Uncounted::Inexact(why)),
+        (WitnessScope::Search, _, Value::String(why), None) => {
+            Err(possible::Uncounted::Inexact(why.clone()))
+        }
+        (WitnessScope::Search, Value::String(log), _, None) => {
+            possible::count(g, cfg, preds, Path::new(log), models, workers)
+        }
+        (WitnessScope::Search, _, _, None) => Err("the run kept no witness log".into()),
+    };
+    Some(possible::Replay::of(g, cfg, preds, counted))
 }
 
 /// The integer fields of JSON object `v`, as (name, value)
