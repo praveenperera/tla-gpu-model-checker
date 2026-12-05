@@ -11,7 +11,7 @@
 - `--gpu-device N` picks the NVIDIA GPU. warpspec finds GPUs through the CUDA driver, honoring `CUDA_VISIBLE_DEVICES`, instead of running `nvidia-smi`.
 - Metal checks models with 128-bit integers, and keeps compiled kernels in the cache. On an M4 Pro with the OS shader cache cold, a later check of the 75,000-line `WideSeq` model compiles in 3.5 s instead of 134 s.
 - Models whose values no packed layout fits (sets of sets under `SYMMETRY`, sequences of unbounded sequences), which the generator used to refuse, check on the CPU with the Cranelift JIT and no Rust toolchain.
-- The default CPU backend never runs cargo or rustc. A cold check of a small model runs on tier 0, an in-process TLA+ interpreter with TLC's search order and verdicts, which also checks specs the generator refuses or whose encoding overflows; a larger search goes to the Cranelift JIT. See [docs/cli.md](docs/cli.md#tier-0-and-the-cpu-backends).
+- The default CPU backend never runs cargo or rustc. A cold check of a small model runs on tier 0, an in-process TLA+ interpreter with TLC's search order and verdicts, which also checks specs the generator refuses or whose encoding overflows past every widening; a larger search goes to the Cranelift JIT. See [docs/cli.md](docs/cli.md#tier-0-and-the-cpu-backends).
 - CPU checks cache the code Cranelift compiled in the cache's `code/` directory (512 MiB, `WARPSPEC_CODE_CACHE_MAX`) and run in-process, so a repeat check starts faster.
 - The CPU liveness pass spills to disk past its memory budget instead of stopping, and runs its checks on up to `--threads` workers. `--spill DIR` no longer needs `--compact` for it.
 - Removed the C99 CPU backend (`--cpu-backend c`, `WARPSPEC_CPU_BACKEND=c`, `tla-gpu-gen --emit-c`). Use `jit` or `rustc`; a checkpoint saved under `c` resumes under either.
@@ -29,6 +29,7 @@
 - `warpspec check --dump-states`, `--dump-trace-json`, `--dump-trace-tla` and `--diff-trace`, and `warpspec tlc -dump`, `-dumpTrace`, `-coverage` and `-difftrace`, write TLC's formats.
 - A GitHub Action installs warpspec and can run it. See [docs/github-action.md](docs/github-action.md).
 - `cargo xtask verify tlc-suite` runs TLC's own test models against warpspec, and `tla-gpu-gen --version` prints the generator's version.
+- `warpspec check` widens the state layout and checks again when a value outgrows its encoding, instead of stopping with exit 75: integers up to 32 bits (`--int-bits`), sequences past 128 bits (the new `--seq-words`, [#26](https://github.com/praveenperera/warpspec/issues/26)) and one element past a CONSTRAINT's length cap (the new `--seq-cap-room`). `--no-auto-widen` turns it off. A failed invariant whose level also overflowed now stops the check (exit 75) unless a wider layout settles it, as TLC may meet the other failure first.
 
 ### Language and TLC parity
 

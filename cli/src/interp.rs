@@ -5,8 +5,9 @@
 //! default backend runs the interpreter first, up to a limit on distinct states and time;
 //! past it, or on a spec the interpreter does not evaluate, the check goes on to the compiled
 //! pipeline as before. `--cpu-backend interp` runs only the interpreter, with no limit. When
-//! the generator refuses a spec for its shape, the interpreter checks it with no limit, and
-//! the refusal stands only when the interpreter cannot check it either
+//! the generator refuses a spec for its shape, or its search overflows the encoding and no
+//! wider layout settles it, the interpreter checks it with no limit, and the refusal or
+//! overflow stands only when the interpreter cannot check it either
 //!
 //! The interpreter reports what the compiled pipeline would: a pass, a violated invariant or
 //! a deadlock, with the same counts and trace. A cold check hands an evaluation error to the

@@ -159,14 +159,14 @@ fn adapter_gives_tlc_verdicts() {
     assert_eq!(refused.exit_code(), adapter::EXIT_REFUSED);
     assert!(!refused.render().contains("states found"));
 
-    // TLC passes with 5 generated and 4 distinct states, outside the compiled model's
-    // encoding of x, so the tier-0 interpreter checks it in its place
+    // TLC passes with 2 generated and 1 distinct state, through a sequence past the widest
+    // carrier any widening reaches, so the tier-0 interpreter checks it in its place
     let encoding = check("specs", "Encoding");
     assert_eq!(
         encoding,
         Outcome::Passed {
-            generated: 5,
-            distinct: 4
+            generated: 2,
+            distinct: 1
         }
     );
     // with tier 0 off the compiled model's encoding stop is filed as one, never as TLC's
@@ -174,9 +174,9 @@ fn adapter_gives_tlc_verdicts() {
     let scratch = tempfile::tempdir().unwrap();
     let module = scratch.path().join("Encoding.tla");
     std::fs::copy(fixtures().join("specs/Encoding.tla"), &module).unwrap();
-    std::fs::write(
+    std::fs::copy(
+        fixtures().join("specs/Encoding.cfg"),
         module.with_extension("cfg"),
-        "SPECIFICATION Spec\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
     )
     .unwrap();
     let opts = AdapterOpts {

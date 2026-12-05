@@ -1,7 +1,7 @@
 //! The tier-0 interpreter end to end: a cold check runs in process with no generator, a
 //! search past the interpreter's limits goes to the compiled model, a compiled check that
-//! the generator refuses or whose encoding overflows falls back to the interpreter, and
-//! `--cpu-backend interp` forces it
+//! the generator refuses or whose encoding overflows past every widening falls back to the
+//! interpreter, and `--cpu-backend interp` forces it
 //!
 //! The models in `tests/specs/tier0` use what the compiled model cannot hold (LAMBDA,
 //! `Seq(Int)`, `SUBSET` of a variable, records of different shapes, domains that grow per
@@ -74,30 +74,89 @@ fn the_interpreter_reaches_tlcs_counts_where_the_compiled_model_cannot() {
 
 #[test]
 fn a_violation_past_the_compiled_encoding_is_tlcs() {
-    // without tier 0 the compiled model stops at x = 32 with an encoding overflow
+    // without tier 0 or widening the compiled model stops at x = 32 with an encoding overflow
     let s = spec("Runaway");
-    let out = warpspec(&["check", &s, "--cpu", "--no-cache", "--json"])
-        .output()
-        .expect("run warpspec");
+    let out = warpspec(&[
+        "check",
+        &s,
+        "--cpu",
+        "--no-cache",
+        "--json",
+        "--no-auto-widen",
+    ])
+    .output()
+    .expect("run warpspec");
     let v = json(&out);
     assert_eq!(out.status.code(), Some(75), "{v}");
     assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
 
     // cold, the interpreter finds TLC's violation; promoted at once, the compiled check
-    // overflows and falls back to it
-    for (env, how) in [
-        (None, "checked"),
-        (Some(("WARPSPEC_TIER0_MAX_STATES", "1")), "fallback"),
+    // overflows, widens and finds it on the JIT, a record of the promotion kept through the
+    // reruns, and with widening off falls back to the interpreter
+    let promote = ("WARPSPEC_TIER0_MAX_STATES", "1");
+    for (env, widen, how, backend) in [
+        (None, true, "checked", "interp"),
+        (Some(promote), true, "promoted", "jit"),
+        (Some(promote), false, "fallback", "interp"),
     ] {
-        let out = cold("Runaway", &env.into_iter().collect::<Vec<_>>());
+        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
+        cmd.envs(env);
+        if !widen {
+            cmd.arg("--no-auto-widen");
+        }
+        let out = cmd.output().expect("run warpspec");
         let v = json(&out);
         assert_eq!(out.status.code(), Some(12), "{v}");
         assert_eq!(outcome(&v), how, "{v}");
+        assert_eq!(v["cpu_backend"], backend, "{v}");
+        let widenings = v["auto_widen"]["steps"].as_array().map_or(0, Vec::len);
+        assert_eq!(widenings > 0, backend == "jit", "{v}");
         assert_eq!(v["violation"]["property"], "Inv", "{v}");
         let trace = v["trace"].as_array().expect("a trace");
         assert_eq!(trace.len(), 41, "TLC's trace has 41 states");
         assert_eq!(trace[40]["vars"]["x"], 40);
         assert_eq!(trace[40]["vars"]["log"].as_array().map(Vec::len), Some(40));
+    }
+}
+
+#[test]
+fn an_overflow_past_every_widening_falls_back_to_tlcs_verdict() {
+    // promoted at once, the compiled check widens --seq-words to 16, the most it gives, and
+    // still overflows, so tier 0 checks it; with tier 0 off the overflow stands
+    let s = spec("PastWidest");
+    for (tier0_on, code, how) in [(true, 12, "fallback"), (false, 75, "none")] {
+        let mut cmd = tier0(&["check", &s, "--cpu", "--no-cache", "--json"]);
+        cmd.env("WARPSPEC_TIER0_MAX_STATES", "1");
+        if !tier0_on {
+            cmd.env("WARPSPEC_TIER0", "off");
+        }
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(code), "{v}");
+        assert_eq!(outcome(&v), how, "{v}");
+        let widened: Vec<Option<u64>> = v["auto_widen"]["steps"]
+            .as_array()
+            .expect("the widenings")
+            .iter()
+            .map(|step| step["to"]["seq_words"].as_u64())
+            .collect();
+        assert_eq!(widened, [Some(4), Some(8), Some(16)], "{v}");
+        assert!(
+            v["auto_widen"]["refused"]
+                .as_str()
+                .is_some_and(|r| r.contains("--seq-words is already 16")),
+            "{v}"
+        );
+        if tier0_on {
+            assert_eq!(v["cpu_backend"], "interp", "{v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{v}");
+            let trace = v["trace"].as_array().expect("a trace");
+            assert_eq!(trace.len(), 111, "TLC's trace has 111 states");
+            assert_eq!(trace[110]["vars"]["s"].as_array().map(Vec::len), Some(110));
+            assert_eq!(trace[110]["vars"]["s"][109], 763);
+        } else {
+            assert_eq!(v["error"]["kind"], "encoding_overflow", "{v}");
+        }
     }
 }
 
@@ -288,15 +347,24 @@ fn the_default_backend_never_runs_cargo_or_rustc() {
         assert_eq!(counts(&v), (2, 3, 2));
     }
 
-    // an encoding overflow: TLC's violation
+    // an encoding overflow: TLC's violation, widened on the JIT, and with widening off from
+    // the interpreter
     let runaway = spec("Runaway");
-    let (code, v) = check(
-        &["check", &runaway, "--cpu", "--no-cache", "--json"],
-        &promote,
-    );
-    assert_eq!(code, Some(12), "{v}");
-    assert_eq!(outcome(&v), "fallback", "{v}");
-    assert_eq!(v["trace"].as_array().map(Vec::len), Some(41), "{v}");
+    for (extra, how, backend) in [
+        (None, "promoted", "jit"),
+        (Some("--no-auto-widen"), "fallback", "interp"),
+    ] {
+        let mut args = vec!["check", &runaway, "--cpu", "--no-cache", "--json"];
+        args.extend(extra);
+        let (code, v) = check(&args, &promote);
+        assert_eq!(code, Some(12), "{v}");
+        assert_eq!(
+            (outcome(&v), &v["cpu_backend"]),
+            (how, &backend.into()),
+            "{v}"
+        );
+        assert_eq!(v["trace"].as_array().map(Vec::len), Some(41), "{v}");
+    }
 
     // a variable held as handles into the interned arena, which the JIT runs, cold on tier 0
     // and promoted to the JIT: TLC's counts either way
