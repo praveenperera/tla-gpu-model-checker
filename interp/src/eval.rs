@@ -716,6 +716,10 @@ impl<'p> Machine<'p> {
                     _ => Err(Fault::unsupported("a value passed for an operator")),
                 };
             }
+            // an operator argument the compiler refused, with its reason
+            Expr::Unsupported(why) if arity > 0 => {
+                return Err(Fault::unsupported(why.to_string()));
+            }
             _ => {}
         }
         if arity > 0 {

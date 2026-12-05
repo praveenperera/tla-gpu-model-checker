@@ -4,7 +4,7 @@
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
-use warpspec_interp::{Limits, Options, Report, Stop, Verdict, check};
+use warpspec_interp::{Limits, Options, PropertyKind, Report, Stop, Verdict, check};
 
 fn spec(name: &str) -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!("tests/specs/{name}.tla"))
@@ -470,4 +470,88 @@ fn a_boxed_property_is_an_invariant_only_one_box_deep() {
     assert_eq!(violated(run("BoxFalse")), "FALSE");
     assert_eq!(violated(run("BoxVar")), "b");
     assert_eq!(violated(run("BoxConst")), "C");
+}
+
+#[test]
+fn an_operator_argument_named_in_two_modules_is_refused() {
+    // `Apply(F, x)` in the root passes its own F, `Helper(x)` the helper's LOCAL F, which
+    // one namespace cannot tell apart (TLC: exit 12 at x = 1, and exit 12 on Bad at x = 0)
+    for name in ["HigherScope", "HigherScopeOwn"] {
+        let m = refused(name);
+        assert!(
+            m.contains("F, which two loaded modules define differently"),
+            "{name}: {m}"
+        );
+    }
+}
+
+#[test]
+fn the_constraint_runs_on_every_initial_state_a_repeat_too() {
+    // the second `x = 0` passes `Allow` once the first raised the register to 1, so x = 1
+    // is reached (TLC: exit 12, 3 generated, 2 distinct)
+    let r = run("DupInitSwallow");
+    let stats = r.as_ref().map(|r| r.stats.clone()).unwrap_or_default();
+    assert_eq!(violated(r), "Safe");
+    assert_eq!((stats.init, stats.generated, stats.distinct), (1, 3, 2));
+}
+
+#[test]
+fn a_step_is_checked_at_the_level_of_the_state_it_leaves() {
+    // `[][x' = TLCGet("level")]_x` fails on 0 -> 2 at level 1 (TLC: exit 13), and an
+    // ACTION_CONSTRAINT `TLCGet("level") = 1` keeps 0 -> 1 (TLC: exit 12 at x = 2)
+    match run("ActionLevelMiss") {
+        Ok(Report {
+            verdict: Verdict::PropertyViolated { kind, property },
+            ..
+        }) => assert_eq!((kind, property.as_str()), (PropertyKind::Action, "Safe")),
+        other => panic!("expected an action property violated, got {other:?}"),
+    }
+    assert_eq!(violated(run("ActionConstraintLevel")), "Safe");
+}
+
+#[test]
+fn skipping_liveness_keeps_a_boxed_conjunct_beside_one_it_cannot_check() {
+    // `[]Safe /\ [][]Other`: TLC checks []Safe as an invariant (exit 12 at x = 1)
+    assert!(matches!(
+        run("MixedSafetySkipped"),
+        Err(Stop::Unsupported(_))
+    ));
+    let opts = Options {
+        skip_liveness: true,
+        ..Options::default()
+    };
+    let r = run_with("MixedSafetySkipped", "MixedSafetySkipped", &opts);
+    assert_eq!(violated(r), "Safe");
+}
+
+#[test]
+fn a_function_set_into_an_empty_range_is_empty() {
+    // `[Nat -> {}] = {}`, and `[{} -> R] = {<<>>}` whatever R (TLC: exit 12 at x = 1)
+    assert_eq!(violated(run("FuncSubset")), "Safe");
+    assert_eq!(violated(run("FuncSubsetMore")), "Safe");
+}
+
+#[test]
+fn a_symmetry_set_of_fewer_than_two_is_ignored() {
+    // TLC warns that the set "contains less than two elements" and checks every state,
+    // though its one member swaps A and B (TLC: exit 12 at x = B; 2 distinct, 4 generated)
+    assert_eq!(violated(run("SingleSwap")), "Safe");
+    assert_eq!(passed("SymmetricSingleton"), (2, 4, 1));
+}
+
+#[test]
+fn slots_fill_where_the_compiled_checkers_table_does() {
+    // x = 5 fails Inv as the sixth distinct state, which five slots cannot hold
+    let with = |slots| Options {
+        slots: Some(slots),
+        ..Options::default()
+    };
+    assert_eq!(
+        run_with("SlotsFull", "SlotsFull", &with(5)),
+        Err(Stop::TableFull)
+    );
+    assert_eq!(
+        violated(run_with("SlotsFull", "SlotsFull", &with(6))),
+        "Inv"
+    );
 }

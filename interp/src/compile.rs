@@ -183,16 +183,23 @@ impl<'a> Compiler<'a> {
         Box::new(self.expr(a))
     }
 
-    /// The global operator a name means, past the cfg's replacements
-    fn global_op(&self, name: &str) -> Option<OpId> {
+    /// The global operator a name means, past the cfg's replacements, or the refusal of a
+    /// name two loaded modules define differently; every use of a global name, an operator
+    /// argument's too, resolves through here
+    fn global_op(&self, name: &str) -> Result<Option<OpId>, Expr> {
         let mut n = name;
         for _ in 0..16 {
+            // a name two loaded modules define differently, as a LOCAL definition may, is
+            // each module's own, which one namespace cannot tell apart
+            if let Some(why) = self.g.ambiguous.get(n) {
+                return Err(unsupported(why.clone()));
+            }
             match self.g.replace.get(n) {
                 Some(r) => n = r,
                 None => break,
             }
         }
-        self.g.ops.get(n).copied()
+        Ok(self.g.ops.get(n).copied())
     }
 
     /// The refusal of a name qualified by an instance that was not expanded
@@ -217,10 +224,11 @@ impl<'a> Compiler<'a> {
         if let Some(v) = self.g.consts.get(name) {
             return Expr::Lit(v.clone());
         }
-        if let Some(why) = self.g.ambiguous.get(name) {
-            return unsupported(why.clone());
-        }
-        if let Some(id) = self.global_op(name) {
+        let global = match self.global_op(name) {
+            Ok(g) => g,
+            Err(refused) => return refused,
+        };
+        if let Some(id) = global {
             return if self.g.op_params[id as usize].is_empty() {
                 Expr::Call(id, Vec::new())
             } else {
@@ -257,8 +265,10 @@ impl<'a> Compiler<'a> {
                 if let Some((slot, _)) = self.lookup(n) {
                     return Expr::Local(slot);
                 }
-                if let Some(id) = self.global_op(n) {
-                    return Expr::OpRef(id);
+                match self.global_op(n) {
+                    Ok(Some(id)) => return Expr::OpRef(id),
+                    Ok(None) => {}
+                    Err(refused) => return refused,
                 }
                 if let Some((bi, k)) = builtin(unqualified(n)) {
                     // a built-in operator passed by name: a LAMBDA applying it
@@ -295,9 +305,10 @@ impl<'a> Compiler<'a> {
             };
             return Expr::CallLocal(slot, args);
         }
-        if let Some(why) = self.g.ambiguous.get(name) {
-            return unsupported(why.clone());
-        }
+        let global = match self.global_op(name) {
+            Ok(g) => g,
+            Err(refused) => return refused,
+        };
         if self.g.consts.contains_key(name) {
             return unsupported(format!(
                 "the operator constant {name}, which the cfg gives a value"
@@ -314,7 +325,7 @@ impl<'a> Compiler<'a> {
                 .collect();
             return Expr::Builtin(bi, args);
         }
-        if let Some(id) = self.global_op(name) {
+        if let Some(id) = global {
             let arities = self.g.op_params[id as usize].clone();
             let args = args
                 .iter()
@@ -357,11 +368,14 @@ impl<'a> Compiler<'a> {
                     Some((slot, Entry::LetDef(ar))) if !ar.is_empty() => return Expr::Local(slot),
                     _ => {}
                 }
-                if self.lookup(n).is_none()
-                    && let Some(id) = self.global_op(n)
-                    && !self.g.op_params[id as usize].is_empty()
-                {
-                    return Expr::OpRef(id);
+                if self.lookup(n).is_none() {
+                    match self.global_op(n) {
+                        Ok(Some(id)) if !self.g.op_params[id as usize].is_empty() => {
+                            return Expr::OpRef(id);
+                        }
+                        Ok(_) => {}
+                        Err(refused) => return refused,
+                    }
                 }
                 self.expr(a)
             }

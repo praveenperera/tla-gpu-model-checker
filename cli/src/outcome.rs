@@ -1342,6 +1342,10 @@ impl Diagnostics {
 
 /// What to do when a GPU level outgrows its frontier buffers, or under --compact its candidate
 /// buffer, which --frontier also sizes
+/// The hint of a fixed fingerprint table that filled, the compiled checker's or tier 0's
+pub const TABLE_FULL_HINT: &str =
+    "raise --slots or use --compact; on the CPU, leave out --slots to let the table grow";
+
 const FRONTIER_HINT: &str = "a GPU frontier or candidate buffer filled: raise --frontier (states per buffer; under --compact it sizes the candidate buffer too), or rerun on the CPU with --cpu in place of --gpu and without --frontier";
 
 /// One error the drivers report in a `checker error:` list
@@ -1443,7 +1447,7 @@ fn checker_errors(errs: &str) -> Verdict {
         let hint = if what == "frontier full" {
             FRONTIER_HINT
         } else {
-            "raise --slots or use --compact; on the CPU, leave out --slots to let the table grow"
+            TABLE_FULL_HINT
         };
         return Stop::new(StopKind::Capacity, what.clone())
             .with_hint(hint)

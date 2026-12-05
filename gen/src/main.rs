@@ -2055,6 +2055,52 @@ impl<'a> Gen<'a> {
         go(self, a, &mut HashSet::new())
     }
 
+    /// The members of a SYMMETRY set with fewer than two, which TLC warns of and checks
+    /// without symmetry, or `None` when it has two or more; `Permutations(S)` is listed only
+    /// for S of at most one element
+    fn sym_few(&self, env: &Env<'a>, a: &'a Ast) -> std::result::Result<Option<Vec<CV>>, String> {
+        let listed = |a: &'a Ast| -> std::result::Result<Option<Vec<CV>>, String> {
+            match self.ev(&mut Cx::default(), env, a)? {
+                V::C(s) => {
+                    let xs = s.elems()?;
+                    Ok((xs.len() < 2).then_some(xs))
+                }
+                v => Err(format!("not a constant set of permutations: {v:?}")),
+            }
+        };
+        match a {
+            Ast::Bin("\\cup", l, r) => {
+                let (Some(l), Some(r)) = (self.sym_few(env, l)?, self.sym_few(env, r)?) else {
+                    return Ok(None);
+                };
+                let mut all = l;
+                all.extend(
+                    r.into_iter()
+                        .filter(|x| !all.contains(x))
+                        .collect::<Vec<_>>(),
+                );
+                Ok((all.len() < 2).then_some(all))
+            }
+            Ast::Apply(p, args) if p == "Permutations" && args.len() == 1 => {
+                match self.ev(&mut Cx::default(), env, &args[0])? {
+                    V::C(s) if s.elems()?.len() >= 2 => Ok(None),
+                    V::C(_) => listed(a),
+                    v => Err(format!("Permutations of a non-constant set {v:?}")),
+                }
+            }
+            Ast::Ident(n)
+                if stage::lookup(env, n).is_none()
+                    && self
+                        .defs
+                        .get(n.as_str())
+                        .is_some_and(|d| d.params.is_empty()) =>
+            {
+                self.sym_few(env, &self.defs[n.as_str()].body)
+            }
+            _ => listed(a),
+        }
+    }
+
     /// Generators of a SYMMETRY set: `Permutations(S)` gives the adjacent transpositions of
     /// S, `\cup` joins, a name unfolds, and any other constant set lists the permutations
     fn sym_gens(
@@ -2863,10 +2909,7 @@ fn compile_staged(
     let mut notes = Vec::new();
     let mut prop_invs: Vec<(String, &Ast, Env)> = Vec::new();
     let mut unchecked = Vec::new();
-    let mut live = liveness::Live {
-        fair_src,
-        ..Default::default()
-    };
+    let mut live = liveness::Live::with_fairness(fair_src);
     for n in &cfg.properties {
         let d = g.cfg_def(n).ok_or_else(|| undefined("PROPERTY", n))?;
         let mut ps = Vec::new();
@@ -2877,10 +2920,16 @@ fn compile_staged(
             prop_invs.extend(ps.into_iter().map(|(by, p)| (by, p, None)));
         } else if args.skip_liveness {
             // the []P conjuncts stay checked as invariants, as TLC checks them; the rest
-            // needs the liveness pass
+            // needs the liveness pass. A formula whose conjuncts cannot be told apart is
+            // refused, since dropping it could drop a []P that fails
+            if !d.params.is_empty() {
+                bail!("PROPERTY {n} takes parameters");
+            }
             let mut scratch = liveness::Live::default();
-            let kept = d.params.is_empty() && scratch.property(&g, n, &d.body, &None).is_ok();
-            if kept && !scratch.invs.is_empty() {
+            scratch
+                .safety_property(&g, n, &d.body, &None)
+                .map_err(|m| eyre!("{m}"))?;
+            if !scratch.invs.is_empty() {
                 notes.push(format!(
                     "PROPERTY {n} has a []P conjunct with P a state predicate, checked as an invariant"
                 ));
@@ -3188,15 +3237,28 @@ fn compile_staged(
                 .defs
                 .get(n.as_str())
                 .ok_or_else(|| undefined("SYMMETRY", n))?;
-            let mut gens = Vec::new();
-            g.sym_gens(&None, &d.body, &mut gens)
+            let few = g
+                .sym_few(&None, &d.body)
                 .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
-            let group = sym::group(&gens).map_err(e)?;
-            notes.push(format!(
-                "SYMMETRY {n}: fingerprints the least of each state's {} images",
-                group.len() + 1
-            ));
-            Some(sym::canon_src(g.layout.as_ref().unwrap(), &group).map_err(e)?)
+            if few.is_some() {
+                // TLC warns that the set "contains less than two elements" and checks
+                // every state, though its one member may be a permutation other than
+                // the identity
+                notes.push(format!(
+                    "SYMMETRY {n}: the set has fewer than two elements, so TLC checks without symmetry"
+                ));
+                None
+            } else {
+                let mut gens = Vec::new();
+                g.sym_gens(&None, &d.body, &mut gens)
+                    .map_err(|m| eyre!("SYMMETRY {n}: {m}"))?;
+                let group = sym::group(&gens).map_err(e)?;
+                notes.push(format!(
+                    "SYMMETRY {n}: fingerprints the least of each state's {} images",
+                    group.len() + 1
+                ));
+                Some(sym::canon_src(g.layout.as_ref().unwrap(), &group).map_err(e)?)
+            }
         }
     };
 

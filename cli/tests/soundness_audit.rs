@@ -1,6 +1,7 @@
 //! Adversarial soundness regressions checked against TLC 2.19's verdicts, on the Cranelift JIT
 //! and the `rustc` CPU backends, and for the local modules of `shadowing` and the tier-0
-//! fixtures of the last four modules on the default backend and the interpreter too: each
+//! fixtures of the modules from `let_effects` on, on the default backend cold and warm, the
+//! interpreter, and for the later ones the JIT's `--compact` and `--spill` too: each
 //! module holds one bug class that once let a check finish with a wrong answer or a duplicated
 //! effect, so the class cannot return unnoticed
 
@@ -36,3 +37,21 @@ mod startup_errors;
 
 #[path = "soundness_audit/temporal_shape.rs"]
 mod temporal_shape;
+
+#[path = "soundness_audit/operator_scope.rs"]
+mod operator_scope;
+
+#[path = "soundness_audit/check_order.rs"]
+mod check_order;
+
+#[path = "soundness_audit/skipped_liveness.rs"]
+mod skipped_liveness;
+
+#[path = "soundness_audit/function_sets.rs"]
+mod function_sets;
+
+#[path = "soundness_audit/symmetry_sets.rs"]
+mod symmetry_sets;
+
+#[path = "soundness_audit/fixed_table.rs"]
+mod fixed_table;

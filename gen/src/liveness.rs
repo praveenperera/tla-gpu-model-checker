@@ -443,6 +443,20 @@ pub struct Live<'a> {
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
     /// such as `<>[][A]_v`, conjoined into every check
     pub assume: Vec<Tf>,
+    /// Which conjuncts the PROPERTIES are split into
+    split: Split,
+}
+
+/// Which conjuncts of a PROPERTY [`Live`] keeps
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Split {
+    /// Every conjunct, each checked as TLC checks it
+    #[default]
+    All,
+    /// Only `[]P` for a state predicate P, checked as an invariant, as `--skip-liveness`
+    /// checks a PROPERTY: initial, action and temporal conjuncts are left unchecked rather
+    /// than refused, so a refusal of one never drops the invariants of the others
+    SafetyOnly,
 }
 
 /// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
@@ -767,6 +781,16 @@ impl<'a> Live<'a> {
         })
     }
 
+    /// Adds `[]p`, for a state predicate p inside definition `inner`, as an invariant
+    fn always(&mut self, inner: &str, p: &'a Ast, env: &Env<'a>) {
+        let by = match p {
+            // a bound variable's name is no name TLC reports
+            Ast::Ident(n) if lookup(env, n).is_some() => inner,
+            _ => always_name(inner, p),
+        };
+        self.invs.push((by.to_string(), p, env.clone()));
+    }
+
     /// Whether `a`, through names, is itself `[]Q` for a formula Q
     fn boxes_a_box(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> R<bool> {
         let (mut a, mut env) = (a, env.clone());
@@ -803,6 +827,24 @@ impl<'a> Live<'a> {
             out.push(e);
         }
         Ok(out)
+    }
+
+    /// No PROPERTY yet, under a SPECIFICATION with the fairness conjuncts `fair_src`
+    pub fn with_fairness(fair_src: Vec<&'a Ast>) -> Self {
+        Self {
+            fair_src,
+            ..Self::default()
+        }
+    }
+
+    /// Adds only the `[]P` conjuncts of PROPERTY `name`'s formula `a`, with P a state
+    /// predicate, to [`Self::invs`]; an error is one in the formula's structure, never a
+    /// conjunct left unchecked
+    pub fn safety_property(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
+        let was = std::mem::replace(&mut self.split, Split::SafetyOnly);
+        let r = self.property(g, name, a, env);
+        self.split = was;
+        r
     }
 
     /// Adds PROPERTY `name`'s formula `a`, split into its conjuncts' kinds
@@ -866,6 +908,15 @@ impl<'a> Live<'a> {
             }
             _ => {}
         }
+        if self.split == Split::SafetyOnly {
+            if let Ast::Temporal("[]", xs) = a
+                && let [p] = xs.as_slice()
+                && Self::level(g, p, env) == Level::State
+            {
+                self.always(inner, p, env);
+            }
+            return Ok(());
+        }
         match level {
             Level::State => {
                 let k =
@@ -895,14 +946,7 @@ impl<'a> Live<'a> {
                         );
                         self.actions.push((inner.to_string(), k));
                     }
-                    p if Self::level(g, p, env) == Level::State => {
-                        let by = match p {
-                            // a bound variable's name is no name TLC reports
-                            Ast::Ident(n) if lookup(env, n).is_some() => inner,
-                            _ => always_name(inner, p),
-                        };
-                        self.invs.push((by.to_string(), p, env.clone()));
-                    }
+                    p if Self::level(g, p, env) == Level::State => self.always(inner, p, env),
                     _ => {
                         let f = self.tr(g, name, a, env)?;
                         self.temporal.push((name.to_string(), f));

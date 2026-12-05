@@ -86,6 +86,8 @@ pub struct Program {
     /// The constant definitions TLC evaluates at startup for what they print or set
     pub(crate) startup: Vec<OpId>,
     pub(crate) check_deadlock: bool,
+    /// The most distinct states the search keeps (`--slots`)
+    pub(crate) slots: Option<u64>,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
 }
@@ -145,6 +147,9 @@ pub struct Options {
     pub skip_liveness: bool,
     /// Report no deadlock whatever the cfg says (`--no-deadlock`)
     pub no_deadlock: bool,
+    /// Keep at most this many distinct states, as a fixed fingerprint table of this many
+    /// slots does, stopping with [`Stop::TableFull`] past it (`--slots`)
+    pub slots: Option<u64>,
 }
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
@@ -1128,6 +1133,7 @@ impl<'a> Loader<'a> {
             assumes,
             startup,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
+            slots: opts.slots,
             notes,
         })
     }

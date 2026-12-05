@@ -948,7 +948,7 @@ fn is_empty(v: &Value) -> bool {
             Lazy::Interval(a, b) => b < a,
             Lazy::Product(ss) => ss.iter().any(is_empty),
             Lazy::RecSet(fs) => fs.iter().any(|(_, s)| is_empty(s)),
-            Lazy::FunSet(d, r) => !is_empty(d) && is_empty(r),
+            Lazy::FunSet(d, r) => nonempty(d) && is_empty(r),
             Lazy::Nat
             | Lazy::Int
             | Lazy::Strings
@@ -956,6 +956,24 @@ fn is_empty(v: &Value) -> bool {
             | Lazy::Seq(_)
             | Lazy::Cup(..)
             | Lazy::Diff(..) => false,
+        },
+        _ => false,
+    }
+}
+
+/// Whether the set `v` is known to have a member, without listing it; `[{} -> R]` holds the
+/// empty function even when R is empty
+fn nonempty(v: &Value) -> bool {
+    match v {
+        Value::Set(xs) => !xs.is_empty(),
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(a, b) => a <= b,
+            Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Subset(_) | Lazy::Seq(_) => true,
+            Lazy::Product(ss) => ss.iter().all(nonempty),
+            Lazy::RecSet(fs) => fs.iter().all(|(_, s)| nonempty(s)),
+            Lazy::FunSet(d, r) => is_empty(d) || nonempty(r),
+            Lazy::Cup(a, b) => nonempty(a) || nonempty(b),
+            Lazy::Diff(..) => false,
         },
         _ => false,
     }
@@ -1103,6 +1121,8 @@ pub fn lazy_len(l: &Lazy) -> R<Option<u64>> {
         },
         Lazy::FunSet(d, r) => match (len(d)?, len(r)?) {
             (Some(0), _) => Some(1),
+            // no function maps a member of an infinite domain into an empty range
+            (_, Some(0)) if nonempty(d) => Some(0),
             (Some(n), Some(m)) => u32::try_from(n).ok().and_then(|n| m.checked_pow(n)),
             _ => None,
         },
@@ -1194,8 +1214,9 @@ pub fn materialize(l: &Lazy) -> R<Value> {
             )));
         }
         None => {
+            // written unlisted, as writing it listed would list it again
             let mut s = String::new();
-            Value::Lazy(Rc::new(l.clone())).write_tla(&mut s);
+            l.write_unlisted(&mut s);
             return Err(Fault::unsupported(format!(
                 "listing the infinite or very large set {s}"
             )));
@@ -1211,6 +1232,9 @@ pub fn materialize(l: &Lazy) -> R<Value> {
                 (0..n).map(|i| subset_at(&base, i)).collect(),
             ))
         }
+        Lazy::FunSet(d, r) if nonempty(d) && is_empty(r) => Ok(Value::empty_set()),
+        // the one function on an empty domain, whatever the range
+        Lazy::FunSet(d, _) if is_empty(d) => Value::set(vec![fun_sorted(Vec::new())]),
         Lazy::FunSet(d, r) => {
             let (dom, rng) = (d.members()?, r.members()?);
             let mut out = Vec::new();

@@ -121,6 +121,9 @@ fn unfit(opts: &CheckOptions) -> Option<&'static str> {
         "--build-only"
     } else if opts.generator.all_init {
         "--all-init"
+    } else if opts.slots.is_some() && opts.compact.is_some() {
+        // the slots size the compact set's per-level table, which tier 0 has no counterpart of
+        "--slots with --compact"
     } else {
         return None;
     })
@@ -346,6 +349,7 @@ fn run(
         libs: opts.generator.libs.clone(),
         skip_liveness: opts.generator.skip_liveness,
         no_deadlock: opts.no_deadlock,
+        slots: opts.slots,
     };
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();
@@ -365,6 +369,12 @@ fn run(
         (Ok(r), _) => r,
         (Err(warpspec_interp::Stop::Limit(why)), _) => {
             return declined(report, Outcome::Promoted, why);
+        }
+        // `--slots` fills tier 0's table where it fills the compiled checker's
+        (Err(warpspec_interp::Stop::TableFull), _) => {
+            report.tier0 = Some(tier0(Outcome::Checked, None));
+            return Err(Stop::new(StopKind::Capacity, "table full")
+                .with_hint(crate::outcome::TABLE_FULL_HINT));
         }
         (Err(warpspec_interp::Stop::Spec(m)), Use::Only) => {
             return Err(Stop::new(StopKind::Spec, m));

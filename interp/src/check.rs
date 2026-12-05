@@ -128,6 +128,9 @@ pub enum Stop {
     Spec(String),
     /// The cfg does not parse, or names what the spec does not define
     Config(String),
+    /// The search kept more distinct states than `--slots` allows, where a fixed fingerprint
+    /// table of that many slots fills
+    TableFull,
 }
 
 impl Stop {
@@ -135,6 +138,7 @@ impl Stop {
     pub fn message(&self) -> &str {
         match self {
             Stop::Limit(m) | Stop::Unsupported(m) | Stop::Spec(m) | Stop::Config(m) => m,
+            Stop::TableFull => "table full",
         }
     }
 }
@@ -182,6 +186,8 @@ struct Search<'m, 'p> {
     start: Instant,
     /// The limit the search passed
     limit: Option<String>,
+    /// Whether the search kept as many states as `--slots` allows and met another
+    full: bool,
 }
 
 /// Checks `prog`, giving up past `limits`
@@ -271,9 +277,13 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
         limits,
         start,
         limit: None,
+        full: false,
     };
     let r = s.search();
     s.stats.seconds = start.elapsed().as_secs_f64();
+    if s.full {
+        return Err(Stop::TableFull);
+    }
     if let Some(why) = s.limit.take() {
         return Err(Stop::Limit(why));
     }
@@ -281,11 +291,17 @@ fn run_with(m: &Machine<'_>, prog: &Program, limits: Limits) -> Result<Found, St
     Ok((verdict, s.stats, trace))
 }
 
-/// The SYMMETRY's permutations, each a map of model values
+/// The SYMMETRY's permutations, each a map of model values; none for a set of fewer than two,
+/// which TLC warns "contains less than two elements" and checks without symmetry, though its
+/// one member may be a permutation other than the identity
 fn permutations(m: &Machine<'_>, e: &Expr) -> R<Vec<HashMap<Atom, Value>>> {
     let set = m.eval(e, &None, &Ctx::CONSTANT)?;
+    let members = set.members()?;
+    if members.len() < 2 {
+        return Ok(Vec::new());
+    }
     let mut out = Vec::new();
-    for p in set.members()?.iter() {
+    for p in members.iter() {
         let mut map = HashMap::new();
         let graph = p
             .graph()
@@ -467,7 +483,7 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     /// The first PROPERTY part of `kind` that fails on the step from `s` to `t` (only `t`
-    /// for an initial state's), at TLC level `level`. An error evaluating one is TLC's,
+    /// for an initial state's), at TLC level `level`, `s`'s for a step. An error evaluating one is TLC's,
     /// which it words its own way, so the interpreter declines rather than word it
     fn properties(
         &self,
@@ -507,6 +523,9 @@ impl<'m, 'p> Search<'m, 'p> {
             }
         }
         if let Some(s) = s {
+            // TLC evaluates a step's ACTION_CONSTRAINT at the level of the state it leaves,
+            // as it evaluates Next
+            self.m.level.set(level.saturating_sub(1));
             for c in &self.prog.action_constraints {
                 if !self.m.bool(c, &None, &Ctx::step(s, t))? {
                     return Ok(false);
@@ -514,6 +533,18 @@ impl<'m, 'p> Search<'m, 'p> {
             }
         }
         Ok(true)
+    }
+
+    /// Keeps `node`, a distinct state, unless `--slots` has no slot left for it, where the
+    /// compiled checker's fixed table fills before it checks the state, and the search stops
+    fn keep(&mut self, node: Node) -> R<u32> {
+        let id = self.nodes.len() as u32;
+        if self.prog.slots.is_some_and(|n| u64::from(id) >= n) {
+            self.full = true;
+            return Err(Fault::Unsupported("table full".into()));
+        }
+        self.nodes.push(node);
+        Ok(id)
     }
 
     /// Stops the search past its limits
@@ -534,9 +565,9 @@ impl<'m, 'p> Search<'m, 'p> {
         let mut level: Vec<u32> = Vec::new();
 
         // Init's states, each checked as it is generated, as TLC's TLCGet and TLCSet see them;
-        // TLC counts every state Init gives as generated, a repeat too, and checks each
-        // distinct one once. TLCGet("level") is 0 computing Init and 1 checking an initial
-        // state
+        // TLC counts every state Init gives as generated, a repeat too, runs the CONSTRAINT
+        // on each, a repeat too, and checks each distinct one it keeps once.
+        // TLCGet("level") is 0 computing Init and 1 checking an initial state
         let mut uniq: HashSet<Rc<[Value]>> = HashSet::new();
         let (m, prog) = (self.m, self.prog);
         let mut next = vec![None; prog.vars.len()];
@@ -547,10 +578,9 @@ impl<'m, 'p> Search<'m, 'p> {
             let mut emit = |t: &[Value], _: &crate::action::Act| -> R<bool> {
                 let t: Rc<[Value]> = Rc::from(t);
                 this.stats.generated += 1;
-                if !uniq.insert(t.clone()) {
-                    return Ok(true);
+                if uniq.insert(t.clone()) {
+                    this.stats.init += 1;
                 }
-                this.stats.init += 1;
                 *found = this.initial(t, level)?;
                 this.m.level.set(0);
                 // the limits hold within Init, which may give more states than they allow
@@ -643,12 +673,11 @@ impl<'m, 'p> Search<'m, 'p> {
                 if !self.seen.insert(key) {
                     return Ok(None);
                 }
-                let id = self.nodes.len() as u32;
-                self.nodes.push(Node {
+                let id = self.keep(Node {
                     state: t.clone(),
                     parent: None,
                     action: None,
-                });
+                })?;
                 level.push(id);
                 At::Kept(id)
             }
@@ -694,24 +723,23 @@ impl<'m, 'p> Search<'m, 'p> {
                 action: act.label(),
             }
         } else {
-            let id = self.nodes.len() as u32;
-            self.nodes.push(Node {
+            let id = self.keep(Node {
                 state: t.clone(),
                 parent: Some(i),
                 action: Some(act.label()),
-            });
+            })?;
             next_level.push(id);
             At::Kept(id)
         };
         // TLC checks the invariants of a state it has not seen, then the PROPERTY's
-        // [][A]_v on every step it generates
+        // [][A]_v on every step it generates, at the level of the state the step leaves
         if !matches!(at, At::Seen { .. })
             && let Some((code, why)) = self.invariants(&t, depth)?
         {
             return Ok(Some(Failure::Invariant(code, at, why)));
         }
         Ok(self
-            .properties(PropertyKind::Action, Some(s), &t, depth)?
+            .properties(PropertyKind::Action, Some(s), &t, depth - 1)?
             .map(|k| Failure::Property(PropertyKind::Action, k, at)))
     }
 

@@ -63,6 +63,8 @@ impl<'p> Machine<'p> {
                     _ => Err(Fault::unsupported("a value passed for an operator")),
                 }
             }
+            // an operator argument the compiler refused, with its reason
+            Expr::Unsupported(why) => Err(Fault::unsupported(why.to_string())),
             _ => Err(Fault::unsupported("an expression passed for an operator")),
         }
     }
