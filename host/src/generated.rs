@@ -1735,6 +1735,21 @@ struct Room {
     st_bytes: u64,
 }
 
+/// What a sink does with a successor its table has no room for
+#[derive(Clone, Copy)]
+enum OnFull {
+    /// Stops the run with `table full`: a fixed table (`--slots`)
+    Stop,
+    /// Keeps it in `pending` for a bigger table; its invariants are then checked at the level's
+    /// end, after later states' successors
+    Wait,
+    /// Doubles the table here, within `room`'s budget, so its CONSTRAINT and invariants run as
+    /// Next generates it, as TLC runs them: for a model with runtime operators (whose prints
+    /// and registers follow that order) alone on its worker. Past the budget, a model that
+    /// writes registers stops, and one that only prints waits as [`OnFull::Wait`] does
+    Grow { room: Room, writes_registers: bool },
+}
+
 struct CpuSink<'a, P: Spec> {
     table: &'a FpTable,
     /// The table this sink doubled `table` into when it had no room, which holds every key
@@ -1745,12 +1760,8 @@ struct CpuSink<'a, P: Spec> {
     grow_s: f64,
     /// Probes after which an insert finds the table full
     probes: u32,
-    /// Whether a state the table has no room for waits in `pending` for a bigger table, rather
-    /// than stopping the run with `table full`
-    keep: bool,
-    /// The budget the table grows within here, mid-level, when it has no room, rather than the
-    /// state waiting: for a model that writes TLC's registers, alone on its worker
-    grow_here: Option<Room>,
+    /// What happens to a successor the table has no room for
+    on_full: OnFull,
     /// Why the table could not grow here, which stops the run
     no_room: Option<&'static str>,
     next: Vec<P::St>,
@@ -1765,18 +1776,20 @@ struct CpuSink<'a, P: Spec> {
 }
 
 impl<'a, P: Spec> CpuSink<'a, P> {
-    /// A sink inserting into `table`; `solo` says no other sink inserts into it at once
     /// A sink inserting into `table`, which may grow within `room` when it is auto-sized;
     /// `solo` says no other sink inserts into it at once
     fn new(table: &'a FpTable, room: Option<Room>, solo: bool) -> Self {
-        let keep = room.is_some();
-        // a successor left waiting for room has its invariants checked at the level's end, after
-        // every later state's TLCSet, where TLC checks it as Next generates it with the
-        // registers as they are then; a model that writes registers runs on one worker, so its
-        // sink grows the table instead and no successor of it waits
-        let grow_here = room.filter(|_| solo && writes_registers::<P>());
-        let probes = if keep { AUTO_PROBES } else { MAX_PROBE };
-        Self { table, own: None, grows: 0, grow_s: 0.0, probes, keep, grow_here, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
+        let on_full = match (room, P::meta().runtime) {
+            (None, _) => OnFull::Stop,
+            // a successor left waiting for room would have its CONSTRAINT and invariants
+            // checked at the level's end, after every later state's prints and TLCSets, where TLC
+            // checks it as Next generates it; a model that writes registers runs on one worker,
+            // and one that only prints does with --threads 1, so its sink grows the table instead
+            (Some(room), Some(rt)) if solo => OnFull::Grow { room, writes_registers: rt.one_worker },
+            (Some(_), _) => OnFull::Wait,
+        };
+        let probes = if matches!(on_full, OnFull::Stop) { MAX_PROBE } else { AUTO_PROBES };
+        Self { table, own: None, grows: 0, grow_s: 0.0, probes, on_full, no_room: None, next: Vec::new(), pending: Vec::new(), gen_all: 0, gen_in: 0, added: 0, told: 0, err: 0, inv: 0 }
     }
 
     /// Adds `s` to the table and, when it is new, to the next level
@@ -1800,9 +1813,15 @@ impl<'a, P: Spec> CpuSink<'a, P> {
 
                     self.next.push(*s);
                 }
-                _ if let Some(room) = self.grow_here => {
-                    match self.grow(room) {
+                _ => match self.on_full {
+                    OnFull::Grow { room, writes_registers } => match self.grow(room) {
                         Ok(()) => continue,
+                        // the search moves to the compact set and the spill tier at the level's
+                        // end, which run no register writes in TLC's order but print in theirs
+                        Err(_) if !writes_registers => {
+                            self.on_full = OnFull::Wait;
+                            self.pending.push(*s);
+                        }
                         Err(why) => {
                             // the first failure is the one the run reports
                             if !halted::<P>() {
@@ -1810,16 +1829,17 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                             }
                             self.fail(ERR_TABLE_FULL);
                         }
-                    }
-                }
-                _ => self.full(s),
+                    },
+                    OnFull::Wait => self.pending.push(*s),
+                    OnFull::Stop => self.err |= ERR_TABLE_FULL,
+                },
             }
             return;
         }
     }
 
-    /// Doubles the table this sink inserts into, for a model that writes registers; no other
-    /// sink inserts into it meanwhile (`grow_here`). It doubles only while the old and the
+    /// Doubles the table this sink inserts into, for a model with runtime operators; no other
+    /// sink inserts into it meanwhile ([`OnFull::Grow`]). It doubles only while the old and the
     /// doubled table and the frontier fit `room`'s budget, as between chunks; else why not
     #[cold]
     fn grow(&mut self, room: Room) -> Result<(), &'static str> {
@@ -1848,15 +1868,6 @@ impl<'a, P: Spec> CpuSink<'a, P> {
             crate::rt::halt();
         }
         self.err |= bit;
-    }
-
-    #[cold]
-    fn full(&mut self, s: &P::St) {
-        if self.keep {
-            self.pending.push(*s);
-        } else {
-            self.err |= ERR_TABLE_FULL;
-        }
     }
 }
 
