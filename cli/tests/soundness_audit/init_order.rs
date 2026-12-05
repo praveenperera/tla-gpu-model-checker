@@ -1015,7 +1015,7 @@ const SIM_ONE: [&str; 7] = [
 /// P0-1 (r6): simulation samples Init's states with their multiplicity, as TLC's simulator
 /// does, so `x = 0`, emitted twice by `SimDuplicate`'s Init, runs Inv twice: the first run
 /// passes (`<<"inv", 0>>`), the second sees the register it wrote (`<<"inv", 1>>`) and fails.
-/// TLC (2026.12.01, `-simulate num=1 -depth 1`) exits 12 with the trace `x = 0`
+/// TLC (2026.11.28, `-simulate num=1 -depth 1`) exits 12 with the trace `x = 0`
 #[test]
 fn simulation_keeps_duplicate_initial_states() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1047,7 +1047,7 @@ Inv == IF x = 0 THEN
 
 /// P1-1 (r6): simulation checks every initial state's invariants before any initial
 /// property, as TLC's simulator does, so `SimChecks` fails invariant I on `x = 1` rather than
-/// property P on `x = 0`. TLC (2026.12.01) exits 12 on I with the trace `x = 1`
+/// property P on `x = 0`. TLC (2026.11.28) exits 12 on I with the trace `x = 1`
 #[test]
 fn simulation_checks_initial_invariants_before_properties() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -1073,7 +1073,7 @@ P == (x # 0) /\\ []<>(x = 1)
 /// prints it and checks Init again with every check forced, so in `SameStateLive` the error
 /// on `x = 0` is followed by Static's violation on that state (exit 255, 1 generated, 1
 /// distinct), and in `TemporalAndInitError` the replay's error in P on `x = 1` sets the exit
-/// to 75 (2 generated, 2 distinct). Confirmed with TLC 2026.12.01
+/// to 75 (2 generated, 2 distinct). Confirmed with TLC 2026.11.28
 #[test]
 fn an_initial_temporal_atom_error_replays_init() {
     let dir = tempfile::tempdir().expect("temp dir");

@@ -9051,7 +9051,7 @@ fn cpu_backends_agree_on_liveness() {
         (t, "MiniLock", "MiniLock", &[], "ok", 0),
         (t, "MiniLock", "MiniLockWeak", &[], "violation", 13),
         (t, "MiniLock", "MiniLockWeak", &["--skip-liveness"], "ok", 0),
-        // its atom raises on the initial state, where TLC exits 255 (TLC 2026.12.01)
+        // its atom raises on the initial state, where TLC exits 255 (TLC 2026.11.28)
         (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 255),
         (
             t,
