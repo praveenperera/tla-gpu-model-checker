@@ -4687,6 +4687,103 @@ const AGREE: &[Agree] = &[
         leaves: None,
         backends: &BACKENDS,
     },
+    // x = 1 fails Inv before x = 2's state CONSTRAINT raises Assert: TLC skips CONSTRAINT
+    // while rebuilding the trace, prints x = 0 -> x = 1, runs POSTCONDITION, and exits 12
+    Agree {
+        files: &["RebuildPrune.tla", "RebuildPrune.cfg"],
+        seed: None,
+        args: &["RebuildPrune"],
+        exit: 12,
+        says: &[
+            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n<<\"REBUILD-POST\", 0>>\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["unexpected exception", "rebuilding the trace"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the same when the later error is in ACTION_CONSTRAINT
+    Agree {
+        files: &["RebuildPrune.tla", "RebuildPruneAction.cfg"],
+        seed: None,
+        args: &["-config", "RebuildPruneAction.cfg", "RebuildPrune"],
+        exit: 12,
+        says: &[
+            "Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n<<\"REBUILD-POST\", 0>>\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["unexpected exception", "rebuilding the trace"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // state CONSTRAINT overflows on x = 1 (2147483647+1); Next from x = 1 would overflow
+    // 2147483647*2, which TLC never reaches
+    Agree {
+        files: &["ConstraintIntOverflow.tla", "ConstraintIntOverflow.cfg"],
+        seed: None,
+        args: &["ConstraintIntOverflow"],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["2147483647*2"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the same for ACTION_CONSTRAINT overflowing on x = 0 -> x' = 1
+    Agree {
+        files: &[
+            "ConstraintIntOverflow.tla",
+            "ActionConstraintIntOverflow.cfg",
+        ],
+        seed: None,
+        args: &[
+            "-config",
+            "ActionConstraintIntOverflow.cfg",
+            "ConstraintIntOverflow",
+        ],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["2147483647*2"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // state CONSTRAINT overflows with a safe Next that has no overflow of its own
+    Agree {
+        files: &["ConstraintIntSafe.tla", "ConstraintIntSafe.cfg"],
+        seed: None,
+        args: &["ConstraintIntSafe"],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["Evaluating Next failed"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // ACTION_CONSTRAINT overflows with a safe Next that has no overflow of its own
+    Agree {
+        files: &["ConstraintIntSafe.tla", "ActionConstraintIntSafe.cfg"],
+        seed: None,
+        args: &[
+            "-config",
+            "ActionConstraintIntSafe.cfg",
+            "ConstraintIntSafe",
+        ],
+        exit: 255,
+        says: &[
+            "Error: Overflow when computing 2147483647+1\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n",
+            "2 states generated, 1 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 1.\n",
+        ],
+        lacks: &["Evaluating Next failed"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
 ];
 
 /// `text` with the location TLC gives each state's action, which warpspec does not, dropped

@@ -743,7 +743,7 @@ fn other_stop<P: Spec>(o: Other, from: &P::St, actions: bool, at: &dyn Fn(u64) -
             Some(OverflowAction::Slot { fault, stage, .. }) if Raised::of(Some(fault)).is_some() => {
                 let generated = match stage {
                     Stage::Next => g.saturating_sub(1),
-                    Stage::Pruning => g,
+                    Stage::Constraint | Stage::ActionConstraint => g,
                 };
                 (Some(FirstStop::Placed(Stop { failure: Failure::Raised, at: at(generated), rebuild: Rebuild::Clean })), true)
             }
@@ -1162,24 +1162,30 @@ fn search<P: Spec>(
                         meet(o, next.len(), dump, &mut here, &mut tail)?;
                     }
                     if tail && let FirstStop::Placed(stop) = &mut dump.first {
+                        // TLC rebuilds the trace's last step action by action using Next alone
+                        // (without running CONSTRAINT or ACTION_CONSTRAINT), so only a failing
+                        // build in Stage::Next can be reached during trace reconstruction
+                        let next_failed = P::next_overflow_action(from, PrunedChecks::Checked);
                         match stop.failure {
-                            // TLC meets the failure again printing the trace to the step, which
-                            // the search cannot show
+                            // TLC meets a Next failure again printing the trace to the step,
+                            // which the search cannot show
                             Failure::Action { .. } => {
-                                dump.first = FirstStop::Unplaced;
-                                if let Some(w) = dump.witness.as_mut() {
-                                    w.inexact("a successor after the step that fails a [][A]_v conjunct fails to evaluate, and how TLC prints the step's trace is not known")?;
+                                if next_failed.is_some() {
+                                    dump.first = FirstStop::Unplaced;
+                                    if let Some(w) = dump.witness.as_mut() {
+                                        w.inexact("a successor after the step that fails a [][A]_v conjunct fails to evaluate, and how TLC prints the step's trace is not known")?;
+                                    }
                                 }
                             }
                             // TLC rebuilds the trace's last step action by action, so it meets
-                            // the failure again unless that is in a later action; slots split
+                            // a Next failure again unless that is in a later action; slots split
                             // TLC's actions further but carry their names, so only a later slot
                             // of another name is surely another action. An error TLC raises
                             // there is its own, after the verdict and the states before the step
                             Failure::Deadlock | Failure::Invariant(_) => {
                                 let names = P::meta().slot_names;
-                                let failed = P::overflow_action(from, PrunedChecks::Checked);
-                                stop.rebuild = match (stop_slot, failed) {
+                                stop.rebuild = match (stop_slot, next_failed) {
+                                    (_, None) => Rebuild::Clean,
                                     (Some(k), Some(OverflowAction::Slot { slot, fault, .. })) => {
                                         let same = slot <= k || names.get(slot as usize) == names.get(k as usize);
                                         match (same, Raised::of(Some(fault))) {

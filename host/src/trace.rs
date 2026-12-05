@@ -1010,7 +1010,7 @@ fn overflow_and_successor<P: Spec>(last: &P::St, n: usize, checks: PrunedChecks,
     crate::rt::set_level(n as u64);
     crate::rt::expand_begin();
     let action = P::overflow_action(last, checks);
-    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval, stage: Stage::Pruning, .. }));
+    let raised_in_pruning = matches!(action, Some(OverflowAction::Slot { fault: Fault::Assert | Fault::Eval, stage, .. }) if stage.is_pruning());
     let vals = (successor && raised_in_pruning).then(|| {
         (0..P::meta().var_names.len())
             .map(|i| {
@@ -1066,11 +1066,23 @@ fn shown_of<P: Spec>(path: &Path<P::St>) -> Result<Vec<ShownStep<'_, P::St>>> {
 
 /// `path` as TLC prints a counterexample, and as JSON; `inv` is the failure the run reported
 /// for an invariant target. An overflow's trace names the action that overflowed from its
-/// last state
+/// last state, and appends the generated successor when a CONSTRAINT or ACTION_CONSTRAINT
+/// check failed on it (matching TLC's BFS and DFID traces)
 pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks) -> Result<Rendered> {
+    render_with::<P>(path, inv, checks, true)
+}
+
+/// As [`render`], for `--simulate`: TLC's simulator does not append a successor whose
+/// CONSTRAINT or ACTION_CONSTRAINT check failed, ending its trace at the source state
+pub fn render_simulation<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks) -> Result<Rendered> {
+    render_with::<P>(path, inv, checks, false)
+}
+
+fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: PrunedChecks, include_pruning_successor: bool) -> Result<Rendered> {
     crate::progress::pause();
-    // an overflow's site: what its failed check was, when the model names it
+    // an overflow's site and check stage, when the model names them
     let mut site = None;
+    let mut stage = None;
     // the successor TLC's trace ends at when a CONSTRAINT or ACTION_CONSTRAINT check on it
     // raised the error, with the slot that built it
     let mut raised: Option<(Vec<Val>, u32)> = None;
@@ -1079,21 +1091,29 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
         (Target::Overflow, _) => {
             let last = path.states.last().ok_or_else(|| eyre!("an empty trace"))?;
             let n = path.states.len();
-            let (action, vals) = overflow_and_successor::<P>(last, n, checks, true);
+            let (action, vals) = overflow_and_successor::<P>(last, n, checks, include_pruning_successor);
             match action.ok_or_else(|| eyre!("no action overflows from the trace's last state"))? {
-                OverflowAction::Slot { slot, fault, site: s, stage } => {
+                OverflowAction::Slot { slot, fault, site: s, stage: st } => {
                     site = s;
                     let a = op_name(slot_name::<P>(slot));
                     if let Some(vals) = vals {
                         raised = Some((vals?, slot));
                     }
-                    let head = match (fault, stage) {
+                    // when the trace ends at the source state (simulate), report Next stage so
+                    // --tlc-ints replays from the source state through Next -> CONSTRAINT -> ACTION_CONSTRAINT
+                    let effective_stage = if include_pruning_successor { st } else { Stage::Next };
+                    if effective_stage.is_pruning() {
+                        stage = Some(effective_stage);
+                    }
+                    let head = match (fault, effective_stage) {
                         (Fault::Overflow, _) => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
                         (Fault::Assert, Stage::Next) => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),
                         (Fault::Eval, Stage::Next) => format!("Error: Evaluating action {a} failed computing a successor of state {n}"),
-                        (Fault::Assert, Stage::Pruning) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT or ACTION_CONSTRAINT on the successor of state {n} that action {a} built"),
-                        (Fault::Eval, Stage::Pruning) => format!("Error: Evaluating the CONSTRAINT or ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
+                        (Fault::Assert, Stage::Constraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the CONSTRAINT on the successor of state {n} that action {a} built"),
+                        (Fault::Eval, Stage::Constraint) => format!("Error: Evaluating the CONSTRAINT failed on the successor of state {n} that action {a} built"),
+                        (Fault::Assert, Stage::ActionConstraint) => format!("Error: The first argument of Assert evaluated to FALSE evaluating the ACTION_CONSTRAINT on the successor of state {n} that action {a} built"),
+                        (Fault::Eval, Stage::ActionConstraint) => format!("Error: Evaluating the ACTION_CONSTRAINT failed on the successor of state {n} that action {a} built"),
                     };
                     (fault.kind(), Some(a), head)
                 }
@@ -1140,6 +1160,9 @@ pub fn render<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Prun
     let mut violation = json!({"kind": kind, "name": name});
     if let Some(s) = site {
         violation["site"] = json!(s);
+    }
+    if let Some(st) = stage {
+        violation["stage"] = json!(st.as_str());
     }
     Ok(Rendered { text, json: json!({"violation": violation, "trace": steps}) })
 }

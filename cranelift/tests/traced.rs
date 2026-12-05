@@ -18,6 +18,12 @@ mod trace_hanoi;
 #[rustfmt::skip]
 #[path = "../../model/gen/trace_overflow.rs"]
 mod trace_overflow;
+#[rustfmt::skip]
+#[path = "../../model/gen/trace_constraint_fault.rs"]
+mod trace_constraint_fault;
+#[rustfmt::skip]
+#[path = "../../ptx/fixtures/pruning_fault.rs"]
+mod pruning_fault;
 
 type Edges = Vec<(u32, Vec<u64>)>;
 
@@ -131,4 +137,52 @@ fn overflow_slot_matches_rustc() {
         panic!("Div fails from x = 2");
     };
     assert_eq!((fault, site), (Some(trace_overflow::FAULT_EVAL), 0));
+}
+
+/// Pruning faults carry FAULT_CONSTRAINT / FAULT_ACTION_CONSTRAINT in `first_failure`, and
+/// `first_failure_skipping(..., FAULT_PRUNING)` skips them so trace rebuild ignores pruning checks
+#[test]
+fn pruning_fault_matches_rustc() {
+    let init: Vec<Vec<u64>> = trace_constraint_fault::INIT
+        .iter()
+        .map(|s| s.to_vec())
+        .collect();
+    let n = compare(
+        "trace_constraint_fault",
+        &init,
+        100,
+        rust_edges!(trace_constraint_fault),
+    );
+    assert!(n >= 4, "compared {n} states");
+    let m =
+        warpspec_lir::lower(include_str!("../../ptx/fixtures/pruning_fault.rs")).expect("lower");
+    let traced = TracedModel::compile(&m).expect("compile");
+    let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[0], None) else {
+        panic!("state constraint fails from x = 0");
+    };
+    assert_eq!(
+        (fault, site),
+        (
+            Some(pruning_fault::FAULT_ASSERT | pruning_fault::FAULT_CONSTRAINT),
+            0
+        )
+    );
+    assert_eq!(
+        traced.first_failure_skipping(&[0], None, pruning_fault::FAULT_PRUNING),
+        None
+    );
+    let Some(FirstFailure::Overflow { fault, site, .. }) = traced.first_failure(&[1], None) else {
+        panic!("action constraint fails from x = 1");
+    };
+    assert_eq!(
+        (fault, site),
+        (
+            Some(pruning_fault::FAULT_EVAL | pruning_fault::FAULT_ACTION_CONSTRAINT),
+            0
+        )
+    );
+    assert_eq!(
+        traced.first_failure_skipping(&[1], None, pruning_fault::FAULT_PRUNING),
+        None
+    );
 }

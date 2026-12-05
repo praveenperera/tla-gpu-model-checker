@@ -550,6 +550,7 @@ fn install_ready(ready: Ready) -> Result<()> {
         },
         overflow_site: Some(overflow_site),
         decode_overflow_var: Some(decode_overflow_var),
+        overflow_next: Some(overflow_next),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());
@@ -943,6 +944,28 @@ unsafe extern "C" fn overflow_fault(ctx: *mut c_void, s: *const u64) -> u32 {
     first_overflow(traced, st)
         .and_then(|(_, fault, _)| fault)
         .unwrap_or(0)
+}
+
+unsafe extern "C" fn overflow_next(ctx: *mut c_void, s: *const u64, slot_out: *mut u32) -> u32 {
+    let m = model(ctx);
+    let Some(traced) = m.traced() else {
+        return 0;
+    };
+    // SAFETY: the ABI passes one state and a writable slot_out
+    let st = unsafe { state(m, s) };
+    match traced.first_failure_skipping(st, Some(PRUNED_TRUNCATED), FAULT_PRUNING) {
+        Some(FirstFailure::Overflow { slot, fault, .. }) => {
+            // SAFETY: the ABI's overflow_next contract
+            unsafe { *slot_out = slot };
+            fault.unwrap_or(Fault::Overflow.code())
+        }
+        Some(FirstFailure::Pruned { slot }) => {
+            // SAFETY: the ABI's overflow_next contract
+            unsafe { *slot_out = slot };
+            Fault::Overflow.code()
+        }
+        None => 0,
+    }
 }
 
 unsafe extern "C" fn traced_pruned(

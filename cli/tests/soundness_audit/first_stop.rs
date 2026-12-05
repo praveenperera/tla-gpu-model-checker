@@ -566,3 +566,250 @@ fn a_rebuild_error_does_not_hide_an_earlier_possible_failure() {
         );
     }
 }
+
+/// A later CONSTRAINT or ACTION_CONSTRAINT fault does not run during TLC's trace rebuild, so
+/// the counterexample trace stays whole and POSTCONDITION runs; a subsequent Next-stage fault
+/// in the same action after a CONSTRAINT fault still triggers trace rebuild failure
+#[test]
+fn a_later_constraint_fault_does_not_truncate_the_trace_rebuild() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let spec = |name: &str| {
+        format!(
+            "\
+---- MODULE {name} ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \\in {{1, 2, 3}}
+NextWithThird == x' \\in {{1, 2, 3}} /\\ (x' = 3 => Assert(FALSE, \"THIRD-NEXT\"))
+Inv == x # 1
+C == IF x \\in {{2, 3}} THEN Assert(FALSE, \"LATER-STATE-CONSTRAINT\") ELSE TRUE
+A == IF x' \\in {{2, 3}} THEN Assert(FALSE, \"LATER-ACTION-CONSTRAINT\") ELSE TRUE
+P == x' > 0
+Post == PrintT(<<\"REBUILD-POST\", TLCGet(\"level\")>>)
+====
+"
+        )
+    };
+    let clean_cfgs = [
+        (
+            "RebuildPruneState",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCONSTRAINT C\n_POSSIBLE P\nPOSTCONDITION Post\n",
+        ),
+        (
+            "RebuildPruneAction",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nACTION_CONSTRAINT A\n_POSSIBLE P\nPOSTCONDITION Post\n",
+        ),
+    ];
+    for (name, cfg) in clean_cfgs {
+        let src = spec(name);
+        for b in BACKENDS {
+            let (code, v) = check(d, name, &src, cfg, b);
+            assert_eq!(code, Some(12), "{b} {name}: {v}");
+            assert_eq!(v["result"], "violation", "{b} {name}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b} {name}: {v}");
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(2),
+                "{b} {name}: {v}"
+            );
+            assert_eq!(v["trace"][1]["vars"]["x"], 1, "{b} {name}: {v}");
+            assert_eq!(
+                v["postcondition"]["printed"],
+                json!(["<<\"REBUILD-POST\", 0>>"]),
+                "{b} {name}: {v}"
+            );
+            let (code, text) = crate::support::tlc(d, b, &[name]);
+            assert_eq!(code, Some(12), "{b} {name} tlc: {text}");
+            assert!(
+                text.contains("State 2: <Next>\nx = 1")
+                    && text.contains("<<\"REBUILD-POST\", 0>>")
+                    && text.contains(
+                        "2 states generated, 2 distinct states found, 0 states left on queue."
+                    )
+                    && !text.contains("unexpected exception"),
+                "{b} {name} tlc: {text}"
+            );
+        }
+    }
+    // x = 2 fails CONSTRAINT, then x = 3 fails in Next of the same action: TLC hits x = 3's
+    // Next Assert during trace rebuild, truncating to x = 0 and skipping POSTCONDITION
+    let mixed_cfg = "INIT Init\nNEXT NextWithThird\nINVARIANT Inv\nCONSTRAINT C\n_POSSIBLE P\nPOSTCONDITION Post\n";
+    let mixed_src = spec("RebuildPruneThenNext");
+    for b in BACKENDS {
+        let (code, v) = check(d, "RebuildPruneThenNext", &mixed_src, mixed_cfg, b);
+        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(v["result"], "violation", "{b} RebuildPruneThenNext: {v}");
+        assert_eq!(
+            v["runner"]["trace_rebuild"], "assert",
+            "{b} RebuildPruneThenNext: {v}"
+        );
+        assert_eq!(
+            v["postcondition"],
+            Value::Null,
+            "{b} RebuildPruneThenNext: {v}"
+        );
+        let (code, text) = crate::support::tlc(d, b, &["RebuildPruneThenNext"]);
+        assert_eq!(code, Some(12), "{b} RebuildPruneThenNext tlc: {text}");
+        assert!(
+            text.contains("rebuilding the trace's last step")
+                && !text.contains("State 2")
+                && !text.contains("REBUILD-POST"),
+            "{b} RebuildPruneThenNext tlc: {text}"
+        );
+    }
+}
+
+/// `--tlc-ints` replays a CONSTRAINT overflow on the generated successor and an
+/// ACTION_CONSTRAINT overflow on `(source, successor)` in exact, compact, spill, labeled and
+/// simulate modes, never evaluating an unreached expression in Next from the successor
+#[test]
+fn constraint_int_overflow_explains_the_constraint_across_modes() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    let spec = |name: &str| {
+        format!(
+            "\
+---- MODULE {name} ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = (IF x = 0 THEN 1 ELSE (2147483647 * (x + 1)))
+SafeNext == x' = 1 - x
+C == x = 0 \\/ 2147483647 + x > 0
+A == x' = 0 \\/ 2147483647 + x' > 0
+P == x' = 0
+====
+"
+        )
+    };
+    let cases = [
+        ("StateOnly", "INIT Init\nNEXT Next\nCONSTRAINT C\n", false),
+        (
+            "StatePossible",
+            "INIT Init\nNEXT Next\nCONSTRAINT C\n_POSSIBLE P\n",
+            true,
+        ),
+        (
+            "ActionOnly",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT A\n",
+            false,
+        ),
+        (
+            "ActionPossible",
+            "INIT Init\nNEXT Next\nACTION_CONSTRAINT A\n_POSSIBLE P\n",
+            true,
+        ),
+        (
+            "SafeStatePossible",
+            "INIT Init\nNEXT SafeNext\nCONSTRAINT C\n_POSSIBLE P\n",
+            true,
+        ),
+        (
+            "SafeActionPossible",
+            "INIT Init\nNEXT SafeNext\nACTION_CONSTRAINT A\n_POSSIBLE P\n",
+            true,
+        ),
+    ];
+    for (name, cfg, labeled) in cases {
+        let tla = d.join(format!("{name}.tla"));
+        let cfg_p = d.join(format!("{name}.cfg"));
+        std::fs::write(&tla, spec(name)).expect("write spec");
+        std::fs::write(&cfg_p, cfg).expect("write cfg");
+        for b in BACKENDS {
+            let modes: &[(&str, &[&str])] = if labeled {
+                &[("exact", &[])]
+            } else {
+                &[
+                    ("exact", &[]),
+                    ("compact", &["--compact", "64"]),
+                    ("spill", &["--compact", "64", "--spill-ram", "0"]),
+                ]
+            };
+            for (mode, extra) in modes {
+                let spill_dir = d.join(format!("spill-{name}-{b}-{mode}"));
+                let mut args = vec![
+                    "check",
+                    "--json",
+                    "--tlc-ints",
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                ];
+                let tla_s = arg(&tla);
+                let cfg_s = arg(&cfg_p);
+                args.push(tla_s);
+                args.push(cfg_s);
+                args.extend_from_slice(extra);
+                let spill_s = arg(&spill_dir);
+                if *mode == "spill" {
+                    args.push("--spill");
+                    args.push(spill_s);
+                }
+                let out = run(&args);
+                assert_eq!(
+                    out.status.code(),
+                    Some(255),
+                    "{name} {b} {mode}: {}",
+                    crate::harness::stdout(&out)
+                );
+                let v = json(&out);
+                assert_eq!(v["error"]["kind"], "int_overflow", "{name} {b} {mode}: {v}");
+                assert_eq!(
+                    v["error"]["computing"], "2147483647+1",
+                    "{name} {b} {mode}: {v}"
+                );
+                assert_eq!(
+                    v["trace"].as_array().map(Vec::len),
+                    Some(2),
+                    "{name} {b} {mode}: {v}"
+                );
+                assert_eq!(v["trace"][1]["vars"]["x"], 1, "{name} {b} {mode}: {v}");
+            }
+        }
+    }
+    // simulate mode ends the trace at State 1 (matching TLC -simulate) while still explaining
+    // the CONSTRAINT and ACTION_CONSTRAINT integer overflow
+    for name in ["StateOnly", "ActionOnly"] {
+        let tla = d.join(format!("{name}.tla"));
+        let cfg_p = d.join(format!("{name}.cfg"));
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                "--json",
+                "--tlc-ints",
+                "--simulate",
+                "--seed",
+                "1",
+                "--cpu",
+                "--threads",
+                "1",
+                "--cpu-backend",
+                b,
+                arg(&tla),
+                arg(&cfg_p),
+            ]);
+            assert_eq!(
+                out.status.code(),
+                Some(255),
+                "sim {name} {b}: {}",
+                crate::harness::stdout(&out)
+            );
+            let v = json(&out);
+            assert_eq!(v["error"]["kind"], "int_overflow", "sim {name} {b}: {v}");
+            assert_eq!(
+                v["error"]["computing"], "2147483647+1",
+                "sim {name} {b}: {v}"
+            );
+            assert_eq!(
+                v["trace"].as_array().map(Vec::len),
+                Some(1),
+                "sim {name} {b}: {v}"
+            );
+            assert_eq!(v["trace"][0]["vars"]["x"], 0, "sim {name} {b}: {v}");
+        }
+    }
+}

@@ -724,7 +724,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
         _ => None,
     };
     let trace = match target.filter(|_| traced) {
-        Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render::<P>(&p, inv, trace::PrunedChecks::Checked)) {
+        Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render_simulation::<P>(&p, inv, trace::PrunedChecks::Checked)) {
             Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("no counterexample trace: {e}");

@@ -132,9 +132,14 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
-/// Set in a `fault` code whose check is the CONSTRAINT's or ACTION_CONSTRAINT's, which run on
-/// the successor Next built, so TLC counts that successor as generated and its trace ends there
-pub const FAULT_PRUNING: u32 = 4;
+/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
+/// so TLC counts that successor as generated and its trace ends there
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
+/// built, so TLC counts that successor as generated and its trace ends there
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 
 /// Reads one state from `W` consecutive words
 ///

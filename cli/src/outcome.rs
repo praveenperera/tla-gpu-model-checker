@@ -147,6 +147,9 @@ pub enum Verdict {
     Paused { stats: Stats, checkpoint: String },
 }
 
+/// Where the check that stopped a successor ran (`Next`, `CONSTRAINT`, or `ACTION_CONSTRAINT`)
+pub use tla_gpu_host::generated::Stage as CheckStage;
+
 #[derive(Clone, Debug)]
 pub enum EvalError {
     /// An ASSUME is false, or cannot be evaluated where TLC requires it
@@ -161,10 +164,11 @@ pub enum EvalError {
     /// action's evaluation failed
     EncodingOverflow(OverflowSite),
     /// Computing a successor raised an error TLC raises too, with the action the
-    /// counterexample trace names
+    /// counterexample trace names and the check stage where it ran
     Next {
         action: Option<String>,
         raised: Raised,
+        stage: CheckStage,
     },
     /// Evaluating a PROPERTY's `[][A]_v` conjunct on a step raised an error
     ActionProperty { property: String, raised: Raised },
@@ -341,6 +345,7 @@ pub enum Failure {
     Next {
         action: Option<String>,
         raised: Raised,
+        stage: CheckStage,
     },
     Deadlock,
     /// A branch of Init raised TLC's error after the initial states before it, worded as
@@ -363,9 +368,14 @@ impl Failure {
                     site: None,
                 },
             })),
-            Self::Next { action, raised } => Verdict::Error(EvalError::Next {
+            Self::Next {
+                action,
+                raised,
+                stage,
+            } => Verdict::Error(EvalError::Next {
                 action: action.clone(),
                 raised: *raised,
+                stage: *stage,
             }),
             Self::Deadlock => Verdict::Deadlock,
             Self::Init(m) => Verdict::Error(EvalError::Init(m.clone())),
@@ -1170,14 +1180,22 @@ pub(crate) fn next_failure(raw: Option<&Value>) -> EvalError {
             .and_then(|v| v["name"].as_str())
             .map(str::to_string)
     };
+    let stage = || {
+        violation
+            .and_then(|v| v["stage"].as_str())
+            .and_then(CheckStage::parse)
+            .unwrap_or(CheckStage::Next)
+    };
     match kind {
         Some("assert") => EvalError::Next {
             action: action(),
             raised: Raised::Assert,
+            stage: stage(),
         },
         Some("evaluation error") => EvalError::Next {
             action: action(),
             raised: Raised::Error,
+            stage: stage(),
         },
         Some("encoding overflow") => EvalError::EncodingOverflow(OverflowSite::Next {
             action: action(),
@@ -1308,7 +1326,15 @@ fn found_of(v: &Value) -> Option<Found> {
         // the trace of a failure computing a successor tells an error TLC raises from an
         // overflow
         ("encoding_overflow", None) => match next_failure(Some(v)) {
-            EvalError::Next { action, raised } => Failure::Next { action, raised },
+            EvalError::Next {
+                action,
+                raised,
+                stage,
+            } => Failure::Next {
+                action,
+                raised,
+                stage,
+            },
             _ => Failure::EncodingOverflow(None),
         },
         ("encoding_overflow", n) => Failure::EncodingOverflow(n),

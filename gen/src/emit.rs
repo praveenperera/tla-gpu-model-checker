@@ -273,11 +273,21 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // the checks in order, so the first that fails names the fault and leaves its site; the
     // hot path tells an error TLC raises apart only by its site, 0, so a run of them is one
     // branch, and each encoding check is one of its own
-    // `pruning`: the checks of the CONSTRAINT or ACTION_CONSTRAINT, which run on the
-    // successor Next built and TLC counts as generated, so `fault` flags them FAULT_PRUNING
-    let stop = |o: &mut String, xs: &[(String, Kind)], pruning: bool| {
+    // `stage`: where the checks run: Next before building the successor, state CONSTRAINT on
+    // the successor Next built, or ACTION_CONSTRAINT on `(source, successor)`
+    #[derive(Clone, Copy)]
+    enum FaultStage {
+        Next,
+        Constraint,
+        ActionConstraint,
+    }
+    let stop = |o: &mut String, xs: &[(String, Kind)], stage: FaultStage| {
         if fault {
-            let flag = if pruning { " | FAULT_PRUNING" } else { "" };
+            let flag = match stage {
+                FaultStage::Next => "",
+                FaultStage::Constraint => " | FAULT_CONSTRAINT",
+                FaultStage::ActionConstraint => " | FAULT_ACTION_CONSTRAINT",
+            };
             for (c, k) in xs {
                 writeln!(
                     o,
@@ -317,20 +327,20 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             writeln!(o, "{ind}    if !({}) {{ break 'b {r}; }}", conj(xs)).unwrap();
         }
     };
-    stop(&mut o, &stops_next, false);
+    stop(&mut o, &stops_next, FaultStage::Next);
     prune(&mut o, &cons);
     if let Some(c) = &sl.constraint {
         // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
         // names it
-        stop(&mut o, &c.checks, true);
+        stop(&mut o, &c.checks, FaultStage::Constraint);
         if c.holds != "true" {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
     }
-    stop(&mut o, &stops_action, true);
+    stop(&mut o, &stops_action, FaultStage::ActionConstraint);
     prune(&mut o, &action_cons);
     if fault {
-        stop(&mut o, &ovf, false);
+        stop(&mut o, &ovf, FaultStage::Next);
         // the CONSTRAINT's runtime checks and the VIEW read the packed successor, which an
         // encoding check that passed lets them
         let rt_constraint = m.rt.as_ref().is_some_and(|r| r.constraint.is_some());
@@ -345,7 +355,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
             }
             writeln!(
                 o,
-                "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_PRUNING; }}"
+                "{ind}    let cf: u32 = constraint_fault(t);\n{ind}    if cf != 0 {{ break 'b cf | FAULT_CONSTRAINT; }}"
             )
             .unwrap();
         }
@@ -358,7 +368,7 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         }
         return o;
     }
-    stop(&mut o, &ovf, false);
+    stop(&mut o, &ovf, FaultStage::Next);
     for (w, off, width, raw) in &sl.writes {
         let mask = crate::stage::mask(*width) << off;
         writeln!(
@@ -820,9 +830,14 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
-/// Set in a `fault` code whose check is the CONSTRAINT's or ACTION_CONSTRAINT's, which run on
-/// the successor Next built, so TLC counts that successor as generated and its trace ends there
-pub const FAULT_PRUNING: u32 = 4;
+/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
+/// so TLC counts that successor as generated and its trace ends there
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
+/// built, so TLC counts that successor as generated and its trace ends there
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 
 "#,
     );

@@ -401,6 +401,45 @@ fn trace_kernels_report_trace_pruned_s_pruned_successors() {
     assert_eq!(pruned, [(1, 0), (1, 1)]);
 }
 
+/// pruning_fault: x = 0 keeps x' = 1 and hits state CONSTRAINT Assert (FAULT_ASSERT |
+/// FAULT_CONSTRAINT = 7) on x' = 2; x = 1 hits ACTION_CONSTRAINT div-by-zero (FAULT_EVAL |
+/// FAULT_ACTION_CONSTRAINT = 10) on x' = 3 and prunes x' = 4 cleanly
+#[test]
+fn trace_kernels_cover_pruning_faults() {
+    let m = model("pruning_fault");
+    let it = Interp::new(&m).expect("an interpreter");
+    let p = ptx(&m);
+    let fault_code = |s: &[u64], slot: u32| -> u32 {
+        let mut args = [state(s), state(s), Value::Int(Int::U32, i128::from(slot))];
+        scalar(&it.call("fault", &mut args, None).expect("fault runs")) as u32
+    };
+    let s0 = [0u64];
+    let want0 = interp_traced(&m, &it, &s0).expect("interp x = 0");
+    let got0 = ptx_traced(&p, m.meta.words, 1, &s0).expect("ptx x = 0");
+    assert_eq!(got0, want0);
+    agrees_with_successors(&m, &it, &s0, &want0).expect("successors agree on x = 0");
+    assert_eq!((got0.kept.len(), got0.generated, got0.site), (1, 2, 0));
+    assert_ne!(got0.over, u32::MAX);
+    assert_eq!(
+        fault_code(&s0, got0.over),
+        3 | 4,
+        "FAULT_ASSERT | FAULT_CONSTRAINT"
+    );
+
+    let s1 = [1u64];
+    let want1 = interp_traced(&m, &it, &s1).expect("interp x = 1");
+    let got1 = ptx_traced(&p, m.meta.words, 1, &s1).expect("ptx x = 1");
+    assert_eq!(got1, want1);
+    agrees_with_successors(&m, &it, &s1, &want1).expect("successors agree on x = 1");
+    assert_eq!((got1.kept.len(), got1.generated, got1.site), (0, 2, 0));
+    assert_ne!(got1.over, u32::MAX);
+    assert_eq!(
+        fault_code(&s1, got1.over),
+        2 | 8,
+        "FAULT_EVAL | FAULT_ACTION_CONSTRAINT"
+    );
+}
+
 /// wide_fork from x = 0 and from x = 2 forks 2^30 copies of one successor, past what `build`
 /// packs: the kernels keep or check one copy and name the slot as the overflow, as
 /// `successors` emits one copy and overflows

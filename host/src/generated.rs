@@ -84,9 +84,16 @@ pub trait Spec: 'static {
     /// successor whose sequence its slot cut short, so the first such slot in Next's order
     /// counts too
     fn overflow_action(s: &Self::St, checks: crate::trace::PrunedChecks) -> Option<OverflowAction>;
+    /// The first action from `s` that fails in Next itself ([`Stage::Next`]), skipping any
+    /// build whose check failed only in CONSTRAINT or ACTION_CONSTRAINT, which TLC does not
+    /// evaluate when rebuilding a trace's last step
+    fn next_overflow_action(s: &Self::St, checks: crate::trace::PrunedChecks) -> Option<OverflowAction> {
+        Self::overflow_action(s, checks).filter(|a| !matches!(a, OverflowAction::Slot { stage, .. } if stage.is_pruning()))
+    }
     /// Variable `i` of the successor whose CONSTRAINT or ACTION_CONSTRAINT check stopped the
     /// build `overflow_action` names from `s`, which Next had built
-    /// ([`Stage::Pruning`]); an error for a build stopped in Next, or a model that cannot decode it
+    /// ([`Stage::Constraint`] or [`Stage::ActionConstraint`]); an error for a build stopped in
+    /// Next, or a model that cannot decode it
     fn decode_overflow_var(s: &Self::St, checks: crate::trace::PrunedChecks, i: usize) -> Result<trace::Val>;
 }
 
@@ -102,24 +109,73 @@ pub enum Fault {
     Assert,
 }
 
-/// Set in a model's `FAULT_*` code when the check that failed is the CONSTRAINT's or
-/// ACTION_CONSTRAINT's, which run on the successor Next built ([`Stage::Pruning`])
-pub const FAULT_PRUNING: u32 = 4;
+/// Set in a model's `FAULT_*` code when the check that failed is the state CONSTRAINT's, on the
+/// successor Next built ([`Stage::Constraint`])
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a model's `FAULT_*` code when the check that failed is the ACTION_CONSTRAINT's, on
+/// `(source, successor)` Next built ([`Stage::ActionConstraint`])
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 
 /// Where the check that stopped a slot ran, which decides what TLC generated before it stopped
+/// and which predicate explains a `--tlc-ints` overflow
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Stage {
     /// In Next, before it built the successor: TLC never generated it
     Next,
-    /// In the CONSTRAINT or ACTION_CONSTRAINT, on the successor Next built: TLC counts it as
+    /// In the state CONSTRAINT, on the successor Next built: TLC counts it as generated, and
+    /// its trace ends at it
+    Constraint,
+    /// In the ACTION_CONSTRAINT, on `(source, successor)` Next built: TLC counts it as
     /// generated, and its trace ends at it
-    Pruning,
+    ActionConstraint,
 }
 
 impl Stage {
     /// The stage a model's `FAULT_*` code names
     pub fn of_code(code: u32) -> Self {
-        if code & FAULT_PRUNING == 0 { Self::Next } else { Self::Pruning }
+        if code & FAULT_ACTION_CONSTRAINT != 0 {
+            Self::ActionConstraint
+        } else if code & FAULT_CONSTRAINT != 0 {
+            Self::Constraint
+        } else {
+            Self::Next
+        }
+    }
+
+    /// The stage flag bits for a model's `FAULT_*` code
+    pub fn flag(self) -> u32 {
+        match self {
+            Self::Next => 0,
+            Self::Constraint => FAULT_CONSTRAINT,
+            Self::ActionConstraint => FAULT_ACTION_CONSTRAINT,
+        }
+    }
+
+    /// Whether the check ran on the successor Next already built (`CONSTRAINT` or
+    /// `ACTION_CONSTRAINT`)
+    pub fn is_pruning(self) -> bool {
+        matches!(self, Self::Constraint | Self::ActionConstraint)
+    }
+
+    /// The wire name in the trace's `violation.stage`
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Next => "next",
+            Self::Constraint => "constraint",
+            Self::ActionConstraint => "action_constraint",
+        }
+    }
+
+    /// Parses a wire name from the trace's `violation.stage`
+    pub fn parse(s: &str) -> Option<Self> {
+        match s {
+            "next" => Some(Self::Next),
+            "constraint" => Some(Self::Constraint),
+            "action_constraint" => Some(Self::ActionConstraint),
+            _ => None,
+        }
     }
 }
 
@@ -182,12 +238,13 @@ impl Raised {
 }
 
 /// How the successor that stopped an overflow failed, for a run whose trace does not name
-/// it: the fault, and the site of the check that failed, which picks the flag a wider layout
-/// moves just as the trace's would
+/// it: the fault, the site of the check that failed (which picks the flag a wider layout
+/// moves just as the trace's would), and the stage where the check ran
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Failed {
     pub fault: Fault,
     pub site: Option<u64>,
+    pub stage: Stage,
 }
 
 impl Failed {
@@ -196,6 +253,9 @@ impl Failed {
         let mut v = serde_json::json!({ "kind": self.fault.kind(), "name": Value::Null });
         if let Some(s) = self.site {
             v["site"] = s.into();
+        }
+        if self.stage.is_pruning() {
+            v["stage"] = self.stage.as_str().into();
         }
         v
     }
@@ -229,7 +289,7 @@ impl OverflowAction {
     /// How the named slot failed, or None when the model does not name it
     pub fn failed(self) -> Option<Failed> {
         match self {
-            Self::Slot { fault, site, .. } => Some(Failed { fault, site }),
+            Self::Slot { fault, site, stage, .. } => Some(Failed { fault, site, stage }),
             Self::Unnamed => None,
         }
     }
@@ -1031,6 +1091,20 @@ macro_rules! models {
                     first.map(|(slot, fault, site, stage)| $crate::generated::OverflowAction::Slot { slot, fault, site, stage })
                 }
 
+                fn next_overflow_action(s: &Self::St, checks: $crate::trace::PrunedChecks) -> Option<$crate::generated::OverflowAction> {
+                    let mut first: Option<(u32, $crate::generated::Fault, Option<u64>)> = None;
+                    let cuts = checks == $crate::trace::PrunedChecks::Checked;
+                    $name::trace::overflows(s, cuts, |slot, code, site, _| {
+                        if $crate::generated::Stage::of_code(code).is_pruning() {
+                            return;
+                        }
+                        let fault = $crate::generated::Fault::from_code(code).unwrap_or($crate::generated::Fault::Overflow);
+                        let site = (site != u64::MAX).then_some(site);
+                        first.get_or_insert((slot, fault, site));
+                    });
+                    first.map(|(slot, fault, site)| $crate::generated::OverflowAction::Slot { slot, fault, site, stage: $crate::generated::Stage::Next })
+                }
+
                 fn decode_overflow_var(s: &Self::St, checks: $crate::trace::PrunedChecks, i: usize) -> $crate::ModelResult<$crate::trace::Val> {
                     let mut first: Option<(u32, u32, Vec<u64>)> = None;
                     let cuts = checks == $crate::trace::PrunedChecks::Checked;
@@ -1038,7 +1112,7 @@ macro_rules! models {
                         first.get_or_insert_with(|| (slot, code, it.to_vec()));
                     });
                     match first {
-                        Some((slot, code, it)) if $crate::generated::Stage::of_code(code) == $crate::generated::Stage::Pruning => {
+                        Some((slot, code, it)) if $crate::generated::Stage::of_code(code).is_pruning() => {
                             let mut b = $crate::generated::Visitor($crate::trace::Builder::default());
                             $name::trace::pruned_var(s, slot, &it, i, &mut b);
                             b.0.finish()

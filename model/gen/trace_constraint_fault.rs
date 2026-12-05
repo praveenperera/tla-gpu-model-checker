@@ -75,9 +75,14 @@ const FORK_SITE: u64 = u64::MAX - 2;
 pub const FAULT_OVERFLOW: u32 = 1;
 pub const FAULT_EVAL: u32 = 2;
 pub const FAULT_ASSERT: u32 = 3;
-/// Set in a `fault` code whose check is the CONSTRAINT's or ACTION_CONSTRAINT's, which run on
-/// the successor Next built, so TLC counts that successor as generated and its trace ends there
-pub const FAULT_PRUNING: u32 = 4;
+/// Set in a `fault` code whose check is the state CONSTRAINT's, on the successor Next built,
+/// so TLC counts that successor as generated and its trace ends there
+pub const FAULT_CONSTRAINT: u32 = 4;
+/// Set in a `fault` code whose check is the ACTION_CONSTRAINT's, on `(source, successor)` Next
+/// built, so TLC counts that successor as generated and its trace ends there
+pub const FAULT_ACTION_CONSTRAINT: u32 = 8;
+/// Mask for either pruning check (`FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT`)
+pub const FAULT_PRUNING: u32 = FAULT_CONSTRAINT | FAULT_ACTION_CONSTRAINT;
 
 /// Reads one state from `W` consecutive words
 ///
@@ -206,7 +211,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v16: bool = v15;
             let v17: bool = v8 < 6i64;
             let v18: bool = if v15 { true } else { v17 };
-            if !(!v16 || (false)) { break 'b FAULT_ASSERT | FAULT_PRUNING; }
+            if !(!v16 || (false)) { break 'b FAULT_ASSERT | FAULT_CONSTRAINT; }
             if !((v18)) { break 'b 0; }
             if !(v8 >= 0) { break 'b FAULT_OVERFLOW; }
             if !(v8 <= 31) { break 'b FAULT_OVERFLOW; }
@@ -220,7 +225,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v20: bool = v19;
             let v21: bool = v11 < 6i64;
             let v22: bool = if v19 { true } else { v21 };
-            if !(!v20 || (false)) { break 'b FAULT_ASSERT | FAULT_PRUNING; }
+            if !(!v20 || (false)) { break 'b FAULT_ASSERT | FAULT_CONSTRAINT; }
             if !((v22)) { break 'b 0; }
             if !(v11 >= 0) { break 'b FAULT_OVERFLOW; }
             if !(v11 <= 31) { break 'b FAULT_OVERFLOW; }
@@ -234,7 +239,7 @@ pub fn fault(s: &State, t: &mut State, k: u32) -> u32 {
             let v24: bool = v23;
             let v25: bool = v14 < 6i64;
             let v26: bool = if v23 { true } else { v25 };
-            if !(!v24 || (false)) { break 'b FAULT_ASSERT | FAULT_PRUNING; }
+            if !(!v24 || (false)) { break 'b FAULT_ASSERT | FAULT_CONSTRAINT; }
             if !((v26)) { break 'b 0; }
             if !(v14 >= 0) { break 'b FAULT_OVERFLOW; }
             if !(v14 <= 31) { break 'b FAULT_OVERFLOW; }

@@ -770,7 +770,7 @@ fn found_line(f: &Found) -> String {
             "A successor overflows the state encoding, or an action fails to evaluate, in"
                 .to_string()
         }
-        Failure::Next { action, raised } => {
+        Failure::Next { action, raised, .. } => {
             let with = action
                 .as_ref()
                 .map(|a| format!(" with action {a}"))
@@ -1018,7 +1018,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
-        Verdict::Error(EvalError::Next { action, raised }) => {
+        Verdict::Error(EvalError::Next { action, raised, .. }) => {
             let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
             match raised {
                 Raised::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor{with}."),
