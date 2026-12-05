@@ -92,21 +92,100 @@ pub enum TaggedSet {
     Unknown,
 }
 
-/// How TLC holds the set a state variable holds, found once (`Gen::var_set_rep`)
+/// How TLC holds the set a state variable holds once stored, joined over every value the
+/// staged Init and Next store in it (`Gen::stored_set_rep`, `Gen::settle_var_set_reps`)
 #[derive(Clone, Debug)]
 pub(crate) enum VarSetRep {
-    /// Every assigned value is a listed `SetEnumValue`
+    /// Every stored value is the empty `SetEnumValue`
+    Empty,
+    /// Every stored value is a listed `SetEnumValue`, including a filter TLC listed when it
+    /// fingerprinted the state
     Enum,
-    /// Every assigned value is an `IntervalValue`
+    /// Every stored value is an `IntervalValue`
     Interval,
-    /// Every assigned value is a `SubsetValue`
+    /// Every stored value is a `SubsetValue`
     Subset,
-    /// Every assigned value is either `{}` or a `SubsetValue`
+    /// Every stored value is either `{}` or a `SubsetValue`
     EmptyOrSubset,
-    /// Always one constant lazy set value (e.g. `{m} \cup SUBSET {1}`)
+    /// Every stored value is this one constant lazy set (e.g. `{m} \cup SUBSET {1}`)
     ConstLazy(Box<V>),
     /// Mixed or unknown TLC set representation
     Unknown,
+}
+
+impl VarSetRep {
+    /// The representation of a variable that stores values of `self` and of `other`
+    pub(crate) fn join(self, other: VarSetRep) -> VarSetRep {
+        use VarSetRep::*;
+        match (self, other) {
+            (Unknown, _) | (_, Unknown) => Unknown,
+            (Empty, Empty) => Empty,
+            (Empty | Enum, Empty | Enum) => Enum,
+            (Interval, Interval) => Interval,
+            (Subset, Subset) => Subset,
+            (Empty | Subset | EmptyOrSubset, Empty | Subset | EmptyOrSubset) => EmptyOrSubset,
+            (ConstLazy(a), ConstLazy(b)) if same_const_set(&a, &b) => ConstLazy(a),
+            _ => Unknown,
+        }
+    }
+
+    /// Whether a read of a variable held as `self` stages as one held as `other`: `Empty`
+    /// and `Enum` both read the stored set as it is
+    pub(crate) fn reads_as(&self, other: &VarSetRep) -> bool {
+        use VarSetRep::*;
+        match (self, other) {
+            (Empty | Enum, Empty | Enum)
+            | (Interval, Interval)
+            | (Subset, Subset)
+            | (EmptyOrSubset, EmptyOrSubset)
+            | (Unknown, Unknown) => true,
+            (ConstLazy(a), ConstLazy(b)) => same_const_set(a, b),
+            _ => false,
+        }
+    }
+
+    /// The tag a set stored as `self` carries where it is read, if not plain
+    fn tag(&self) -> Option<TaggedSet> {
+        match self {
+            VarSetRep::Interval => Some(TaggedSet::Interval),
+            VarSetRep::Subset => Some(TaggedSet::Subset),
+            VarSetRep::EmptyOrSubset => Some(TaggedSet::EmptyOrSubset),
+            VarSetRep::Unknown => Some(TaggedSet::Unknown),
+            VarSetRep::Empty | VarSetRep::Enum | VarSetRep::ConstLazy(_) => None,
+        }
+    }
+}
+
+/// Whether the constant lazy sets `a` and `b` are the same set held the same way, so that
+/// TLC tests a member against them alike
+fn same_const_set(a: &V, b: &V) -> bool {
+    let pair = |(x, y): (&V, &V)| same_const_set(x, y);
+    match (a, b) {
+        (V::C(x), V::C(y)) => x == y,
+        (V::X(x), V::X(y)) => match (&**x, &**y) {
+            (SetX::Subset(p), SetX::Subset(q)) => same_const_set(p, q),
+            (SetX::Cup(a1, b1), SetX::Cup(a2, b2))
+            | (SetX::Cap(a1, b1), SetX::Cap(a2, b2))
+            | (SetX::Diff(a1, b1), SetX::Diff(a2, b2))
+            | (SetX::Filter(a1, b1), SetX::Filter(a2, b2)) => pair((a1, a2)) && pair((b1, b2)),
+            (SetX::FuncSet(a1, b1), SetX::FuncSet(a2, b2)) => pair((a1, a2)) && pair((b1, b2)),
+            (SetX::Product(xs), SetX::Product(ys)) => {
+                xs.len() == ys.len() && xs.iter().zip(ys).all(pair)
+            }
+            (SetX::RecSet(xs), SetX::RecSet(ys)) => {
+                xs.len() == ys.len()
+                    && xs
+                        .iter()
+                        .zip(ys)
+                        .all(|((n, x), (m, y))| n == m && same_const_set(x, y))
+            }
+            (SetX::Tagged { set: p, rep: r }, SetX::Tagged { set: q, rep: s }) => {
+                r == s && same_const_set(p, q)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
 }
 
 /// A set described by runtime parts; it supports membership and ranging over its elements
@@ -135,6 +214,9 @@ pub enum SetX {
     /// A set read from a state variable whose TLC representation is not plain `SetEnumValue`
     Tagged { set: Box<V>, rep: TaggedSet },
 }
+
+/// The most set expressions `Gen::member_rep` follows into
+const MEMBER_REP_DEPTH: u32 = 32;
 
 /// The most elements ranging over a described runtime set may enumerate
 const MAX_RANGE: usize = 1 << 16;
@@ -253,6 +335,9 @@ pub struct Cx {
     pub src: Option<&'static str>,
     /// primed variables assigned so far (in Init: the variables themselves)
     pub assigns: BTreeMap<String, V>,
+    /// The variables among `assigns` the branch keeps as they are (`UNCHANGED x`, `x' = x`),
+    /// which store no set TLC holds otherwise than the state already does
+    pub keeps: BTreeSet<String>,
     pub init: bool,
     /// Each check as `!(guard) || (ok)`: it must hold when the guard does. Raise them with
     /// `Gen::check`, which merges checks of one condition into one with the guards OR-ed
@@ -821,8 +906,12 @@ pub struct Gen<'a> {
     pub quiet_sets: Cell<bool>,
     /// How TLC holds the function each state variable holds, found once (`Gen::var_dom`)
     pub var_doms: RefCell<HashMap<String, IntDomain>>,
-    /// How TLC holds the set each state variable holds, found once (`Gen::var_set_rep`)
+    /// How TLC holds the set each state variable holds, joined over the values the staged
+    /// Init and Next store in it (`Gen::settle_var_set_reps`)
     pub var_set_reps: RefCell<HashMap<String, VarSetRep>>,
+    /// Whether the cfg names a VIEW, so TLC fingerprints a state's view and leaves the lazy
+    /// sets its variables store unlisted
+    pub view: bool,
     /// Whether `mem` leaves out TLC's errors, inside `Gen::holds`
     pub quiet_mem: Cell<bool>,
     /// whether more conjuncts follow the action being enumerated
@@ -1521,6 +1610,15 @@ fn shape(g: &Gen, v: &V) -> Option<CV> {
         ),
         v => return g.const_cv(v),
     })
+}
+
+/// The stored set a tagged state variable read wraps, or `v` itself: how TLC holds a set
+/// changes how it tests members, never which members it holds
+pub(crate) fn untagged(v: &V) -> &V {
+    match v {
+        V::X(sx) if let SetX::Tagged { set, .. } = &**sx => untagged(set),
+        _ => v,
+    }
 }
 
 /// The non-negative greatest common divisor, 0 only for gcd(0, 0)
@@ -4862,7 +4960,9 @@ impl<'a> Gen<'a> {
                     self.t(cx, &w.ty(), format!("if {cs} {{ {x} }} else {{ {y} }}")),
                 )
             }
-            (Set(..), _) | (_, Set(..)) => {
+            // a tagged arm keeps how TLC holds it (below), which a bitset of both arms loses
+            (Set(..), o) | (o, Set(..)) if !matches!(o, X(sx) if matches!(**sx, SetX::Tagged { .. })) =>
+            {
                 let u = self
                     .join_univ(&a, &b)
                     .ok_or("IF whose arms are a runtime set and a value with no shared universe")?;
@@ -9102,32 +9202,184 @@ impl<'a> Gen<'a> {
         Ok(x)
     }
 
-    /// Preserves TLC's set representation on a state variable read when the spec assigns a
-    /// non-`SetEnumValue` (such as `SUBSET {1}`, an interval, or a lazy union/diff/cap)
+    /// Preserves TLC's set representation on a state variable read where the values the
+    /// staged Init and Next store in it are not all listed sets (`Gen::settle_var_set_reps`)
     fn tag_state_set(&self, v: &str, x: V) -> V {
         if !matches!(x, V::Set(..) | V::C(CV::Set(_)) | V::Sparse(..)) {
             return x;
         }
-        match self.var_set_rep(v) {
-            VarSetRep::Enum => x,
-            VarSetRep::Interval => V::X(Box::new(SetX::Tagged {
-                set: Box::new(x),
-                rep: TaggedSet::Interval,
-            })),
-            VarSetRep::Subset => V::X(Box::new(SetX::Tagged {
-                set: Box::new(x),
-                rep: TaggedSet::Subset,
-            })),
-            VarSetRep::EmptyOrSubset => V::X(Box::new(SetX::Tagged {
-                set: Box::new(x),
-                rep: TaggedSet::EmptyOrSubset,
-            })),
-            VarSetRep::ConstLazy(val) => *val,
-            VarSetRep::Unknown => V::X(Box::new(SetX::Tagged {
-                set: Box::new(x),
-                rep: TaggedSet::Unknown,
-            })),
+        let rep = self.var_set_rep(v);
+        if let VarSetRep::ConstLazy(val) = rep {
+            // every value the variable stores is this constant, so it is the value read
+            return *val;
         }
+        match rep.tag() {
+            Some(rep) => V::X(Box::new(SetX::Tagged {
+                set: Box::new(x),
+                rep,
+            })),
+            None => x,
+        }
+    }
+
+    /// How TLC holds `v` once a state variable stores it, as the staging gives it: a filter
+    /// TLC lists when it fingerprints the state (`SetPredValue.convertAndCache`), unless a
+    /// VIEW fingerprints the state's view instead and leaves the filter lazy
+    pub(crate) fn stored_set_rep(&self, v: &V) -> VarSetRep {
+        match v {
+            V::C(CV::Set(xs)) if xs.is_empty() => VarSetRep::Empty,
+            V::C(CV::Set(_)) | V::Set(..) | V::Elems(_) | V::Sparse(..) => VarSetRep::Enum,
+            V::C(CV::Sym(s)) => match **s {
+                Sym::Subset(_) => VarSetRep::Subset,
+                Sym::Perms(_) => VarSetRep::Enum,
+                _ => VarSetRep::ConstLazy(Box::new(v.clone())),
+            },
+            V::X(sx) => match &**sx {
+                SetX::Guarded(_) => VarSetRep::Enum,
+                SetX::Filter(..) if !self.view => VarSetRep::Enum,
+                SetX::Subset(_) => VarSetRep::Subset,
+                SetX::Tagged { rep, .. } => match rep {
+                    TaggedSet::Interval => VarSetRep::Interval,
+                    TaggedSet::Subset => VarSetRep::Subset,
+                    TaggedSet::EmptyOrSubset => VarSetRep::EmptyOrSubset,
+                    TaggedSet::Unknown => VarSetRep::Unknown,
+                },
+                _ if self.const_cv(v).is_some() => VarSetRep::ConstLazy(Box::new(v.clone())),
+                _ => VarSetRep::Unknown,
+            },
+            // not a set, or an interned value, which a read is never tagged on
+            _ => VarSetRep::Enum,
+        }
+    }
+
+    /// The value `v` that `rhs` staged to, as a state variable stores it: a listed set TLC
+    /// holds as an interval, or lazily where the staged value lists it, tagged so a read of
+    /// the variable, and `stored_set_rep`, see how TLC holds it
+    pub(crate) fn stored_value(&self, env: &Env<'a>, rhs: &'a Ast, v: V) -> V {
+        if !matches!(
+            v,
+            V::Set(..) | V::C(CV::Set(_)) | V::Sparse(..) | V::Elems(_)
+        ) {
+            return v;
+        }
+        let rep = match self.set_form(env, rhs) {
+            Some(Ast::SetFilter(..)) if !self.view => return v,
+            _ => self.set_rep(env, rhs),
+        };
+        let rep = match rep {
+            Some(SetRep::Interval) => TaggedSet::Interval,
+            Some(SetRep::Lazy) => TaggedSet::Unknown,
+            Some(SetRep::Enum) | None => return v,
+        };
+        V::X(Box::new(SetX::Tagged {
+            set: Box::new(v),
+            rep,
+        }))
+    }
+
+    /// The member `x` of `s` that `v' \in s` stores, tagged as `stored_value` tags a value
+    /// where TLC holds the members of `s` as intervals or lazily
+    pub(crate) fn stored_member(&self, env: &Env<'a>, s: &'a Ast, x: CV) -> V {
+        if !matches!(x, CV::Set(_)) {
+            return V::C(x);
+        }
+        let rep = match self.member_rep(env, s, MEMBER_REP_DEPTH) {
+            Some(SetRep::Enum) => return V::C(x),
+            Some(SetRep::Interval) => TaggedSet::Interval,
+            Some(SetRep::Lazy) | None => TaggedSet::Unknown,
+        };
+        V::X(Box::new(SetX::Tagged {
+            set: Box::new(V::C(x)),
+            rep,
+        }))
+    }
+
+    /// How TLC holds every member of set expression `s` that is itself a set: listed for
+    /// the members of a SUBSET or of a cfg's set, and as the written sets of a literal; None
+    /// where the members differ or `s` does not show it
+    fn member_rep(&self, env: &Env<'a>, s: &'a Ast, depth: u32) -> Option<SetRep> {
+        let depth = depth.checked_sub(1)?;
+        let Some((s, env)) = self.set_form_env(env, s) else {
+            // a cfg's set of sets lists them
+            return match s {
+                Ast::Ident(n) if matches!(self.consts.get(n.as_str()), Some(CV::Set(_))) => {
+                    Some(SetRep::Enum)
+                }
+                _ => None,
+            };
+        };
+        match s {
+            // the subsets `SubsetValue` lists are `SetEnumValue`s
+            Ast::Prefix("SUBSET", _) => Some(SetRep::Enum),
+            Ast::SetEnum(xs) => {
+                let mut out: Option<SetRep> = None;
+                for x in xs {
+                    let r = match self.set_form(&env, x) {
+                        Some(Ast::SetFilter(..)) if !self.view => SetRep::Enum,
+                        _ => self.set_rep(&env, x)?,
+                    };
+                    match out {
+                        Some(o) if o != r => return None,
+                        _ => out = Some(r),
+                    }
+                }
+                out
+            }
+            Ast::SetFilter(b, _) => self.member_rep(&env, &b.set, depth),
+            Ast::Bin("\\", l, _) => self.member_rep(&env, l, depth),
+            Ast::Bin("\\cup" | "\\cap", l, r) => {
+                match (
+                    self.member_rep(&env, l, depth)?,
+                    self.member_rep(&env, r, depth)?,
+                ) {
+                    (p, q) if p == q => Some(p),
+                    _ => None,
+                }
+            }
+            _ => None,
+        }
+    }
+
+    /// How the live branches `brs` of Init or Next store each variable's set, joined
+    /// over the values they assign, leaving out those a branch keeps as they are
+    pub(crate) fn branch_set_reps(&self, brs: &[Cx]) -> HashMap<String, VarSetRep> {
+        let mut out: HashMap<String, VarSetRep> = HashMap::new();
+        for b in brs.iter().filter(|b| !b.dead) {
+            for (n, v) in &b.assigns {
+                if b.keeps.contains(n) {
+                    continue;
+                }
+                let r = self.stored_set_rep(v);
+                let r = match out.remove(n) {
+                    Some(o) => o.join(r),
+                    None => r,
+                };
+                out.insert(n.clone(), r);
+            }
+        }
+        out
+    }
+
+    /// Settles how each state variable's set is held, joining `reps` into what was assumed
+    /// while staging: true where a read of some variable now stages differently, so the
+    /// actions that read it must be staged again
+    pub(crate) fn settle_var_set_reps(&self, reps: HashMap<String, VarSetRep>) -> bool {
+        let mut map = self.var_set_reps.borrow_mut();
+        let mut changed = false;
+        for (v, r) in reps {
+            let was = map.get(&v).cloned();
+            // a variable not settled yet reads as a listed set
+            changed |= !r.reads_as(was.as_ref().unwrap_or(&VarSetRep::Enum))
+                && was
+                    .as_ref()
+                    .is_none_or(|w| !w.clone().join(r.clone()).reads_as(w));
+            let now = match was {
+                Some(w) => w.join(r),
+                None => r,
+            };
+            map.insert(v, now);
+        }
+        changed
     }
 
     /// The type the state layout stores variable `v` as, when it is stored in leaves of its
@@ -14924,7 +15176,7 @@ impl<'a> Gen<'a> {
 
     /// Whether `a` is state variable `x`, named directly or through definitions without
     /// parameters
-    fn names_var(&self, a: &Ast, x: &str) -> bool {
+    pub(crate) fn names_var(&self, a: &Ast, x: &str) -> bool {
         /// The most names followed
         const MAX_NAMES: usize = 32;
         let mut a = a;
@@ -15052,481 +15304,14 @@ impl<'a> Gen<'a> {
         })
     }
 
-    /// How TLC holds the set a state variable `x` holds, from every expression the spec sets
-    /// it to (`x = e`, `x' = e`, `x \in S`, `x' \in S`): `Enum` where every source is a listed
-    /// set (including elements drawn from `SUBSET _`), `Interval` / `Subset` / `EmptyOrSubset`
-    /// / `ConstLazy` where known, and `Unknown` where mixed or mutated through a parameter
-    /// How TLC holds the set a state variable `x` holds, solved as a monotone fixed point over
-    /// all state variables from every expression the spec equates or assigns them to: `Enum`
-    /// where every source is a listed set (including elements drawn from `SUBSET _`), `Interval`
-    /// / `Subset` / `EmptyOrSubset` / `ConstLazy` where known, and `Unknown` where mixed or
-    /// mutated through a parameter
+    /// How TLC holds the set state variable `x` holds, as `Gen::settle_var_set_reps` last
+    /// set it from the values the staged Init and Next store in it; `Enum` before then
     pub(crate) fn var_set_rep(&self, x: &str) -> VarSetRep {
-        if let Some(r) = self.var_set_reps.borrow().get(x) {
-            return r.clone();
-        }
-        enum SetSource<'a> {
-            Expr(&'a Ast),
-            ElemOf(&'a Ast),
-            Unknown,
-        }
-        #[derive(Clone)]
-        enum Origin<'a> {
-            Empty,
-            Enum,
-            KeepOrEnum,
-            Interval,
-            Subset,
-            EmptyOrSubset,
-            ConstLazy(&'a Ast),
-            Unknown,
-        }
-        fn origin_eq(a: &Option<Origin>, b: &Option<Origin>) -> bool {
-            use Origin::*;
-            match (a, b) {
-                (None, None) => true,
-                (Some(Empty), Some(Empty))
-                | (Some(Enum), Some(Enum))
-                | (Some(KeepOrEnum), Some(KeepOrEnum))
-                | (Some(Interval), Some(Interval))
-                | (Some(Subset), Some(Subset))
-                | (Some(EmptyOrSubset), Some(EmptyOrSubset))
-                | (Some(Unknown), Some(Unknown)) => true,
-                (Some(ConstLazy(p)), Some(ConstLazy(q))) => std::ptr::eq(*p, *q),
-                _ => false,
-            }
-        }
-        fn join_origin<'a>(a: Origin<'a>, b: Origin<'a>) -> Origin<'a> {
-            use Origin::*;
-            match (a, b) {
-                (Unknown, _) | (_, Unknown) => Unknown,
-                (Empty, Empty) => Empty,
-                (Empty, Enum) | (Enum, Empty) | (Enum, Enum) => Enum,
-                (KeepOrEnum, Empty)
-                | (Empty, KeepOrEnum)
-                | (KeepOrEnum, Enum)
-                | (Enum, KeepOrEnum)
-                | (KeepOrEnum, KeepOrEnum) => Enum,
-                (Empty, Subset)
-                | (Subset, Empty)
-                | (EmptyOrSubset, Empty)
-                | (Empty, EmptyOrSubset)
-                | (EmptyOrSubset, Subset)
-                | (Subset, EmptyOrSubset)
-                | (EmptyOrSubset, EmptyOrSubset) => EmptyOrSubset,
-                (Subset, Subset) => Subset,
-                (Interval, Interval) => Interval,
-                (ConstLazy(p), ConstLazy(q)) if std::ptr::eq(p, q) => ConstLazy(p),
-                _ => Unknown,
-            }
-        }
-        fn ast_has_var(g: &Gen, e: &Ast) -> bool {
-            match e {
-                Ast::Ident(n) => g.vars.iter().any(|v| v == n),
-                Ast::Prime(_) => true,
-                _ => warpspec_syntax::lower::children(e)
-                    .into_iter()
-                    .any(|c| ast_has_var(g, c)),
-            }
-        }
-        fn param_mutated(g: &Gen, body: &Ast, param: &str, depth: u32) -> bool {
-            let Some(depth) = depth.checked_sub(1) else {
-                return true;
-            };
-            let is_p = |a: &Ast| match a {
-                Ast::Prime(p) => matches!(&**p, Ast::Ident(n) if n == param),
-                Ast::Ident(n) => n == param,
-                _ => false,
-            };
-            let is_empty_lit = |a: &Ast| matches!(a, Ast::SetEnum(xs) if xs.is_empty());
-            match body {
-                Ast::If(_, t, e) => {
-                    return param_mutated(g, t, param, depth) || param_mutated(g, e, param, depth);
-                }
-                Ast::Case(arms, other) => {
-                    return arms.iter().any(|(_, e)| param_mutated(g, e, param, depth))
-                        || other
-                            .as_ref()
-                            .is_some_and(|o| param_mutated(g, o, param, depth));
-                }
-                Ast::Bin("=", l, r)
-                    if (is_p(l) && !is_empty_lit(r)) || (is_p(r) && !is_empty_lit(l)) =>
-                {
-                    return true;
-                }
-                Ast::Bin("\\in", l, _) if is_p(l) => return true,
-                Ast::Apply(op, args) if args.iter().any(is_p) => {
-                    if let Some(d) = g.defs.get(op.as_str()) {
-                        for (arg, p) in args.iter().zip(&d.params) {
-                            if is_p(arg) && param_mutated(g, &d.body, p, depth) {
-                                return true;
-                            }
-                        }
-                    }
-                    return false;
-                }
-                _ => {}
-            }
-            warpspec_syntax::lower::children(body)
-                .into_iter()
-                .any(|c| param_mutated(g, c, param, depth))
-        }
-        fn collect<'a>(g: &Gen<'a>, e: &'a Ast, x: &str, out: &mut Vec<SetSource<'a>>) {
-            let is_x = |a: &Ast| match a {
-                Ast::Prime(p) => g.names_var(p, x),
-                a => g.names_var(a, x),
-            };
-            match e {
-                Ast::If(_, t, e) => {
-                    collect(g, t, x, out);
-                    collect(g, e, x, out);
-                    return;
-                }
-                Ast::Case(arms, other) => {
-                    for (_, body) in arms {
-                        collect(g, body, x, out);
-                    }
-                    if let Some(o) = other {
-                        collect(g, o, x, out);
-                    }
-                    return;
-                }
-                Ast::Quant(_, bs, body) | Ast::FuncCons(bs, body) | Ast::SetMap(body, bs) => {
-                    for b in bs {
-                        collect(g, &b.set, x, out);
-                    }
-                    if !bs.iter().any(|b| b.names.iter().any(|n| n == x)) {
-                        collect(g, body, x, out);
-                    }
-                    return;
-                }
-                Ast::SetFilter(b, body) | Ast::Choose(b, body) => {
-                    collect(g, &b.set, x, out);
-                    if !b.names.iter().any(|n| n == x) {
-                        collect(g, body, x, out);
-                    }
-                    return;
-                }
-                Ast::Let(defs, body) => {
-                    let mut shadowed = false;
-                    for d in defs {
-                        if d.name == x {
-                            shadowed = true;
-                        }
-                        if !d.params.iter().any(|p| p == x) {
-                            collect(g, &d.body, x, out);
-                        }
-                    }
-                    if !shadowed {
-                        collect(g, body, x, out);
-                    }
-                    return;
-                }
-                Ast::Bin("=", l, r) if is_x(l) => out.push(SetSource::Expr(r)),
-                Ast::Bin("=", l, r) if is_x(r) => out.push(SetSource::Expr(l)),
-                Ast::Bin("\\in", l, r) if is_x(l) => out.push(SetSource::ElemOf(r)),
-                Ast::Apply(op, args) => {
-                    if let Some(d) = g.defs.get(op.as_str()) {
-                        for (arg, param) in args.iter().zip(&d.params) {
-                            if is_x(arg) && param_mutated(g, &d.body, param, 16) {
-                                out.push(SetSource::Unknown);
-                            }
-                        }
-                    }
-                }
-                _ => {}
-            }
-            for c in warpspec_syntax::lower::children(e) {
-                collect(g, c, x, out);
-            }
-        }
-        fn classify_elem_of<'a>(
-            g: &Gen<'a>,
-            s: &'a Ast,
-            x: &str,
-            cur: &HashMap<String, Option<Origin<'a>>>,
-            params: &[String],
-            depth: u32,
-        ) -> Origin<'a> {
-            let env: Env<'a> = None;
-            match g.set_form(&env, s) {
-                // elements drawn from `SUBSET _` are always `SetEnumValue`s in TLC
-                Some(Ast::Prefix("SUBSET", _)) => Origin::Enum,
-                Some(Ast::SetEnum(xs)) => {
-                    let mut out: Option<Origin<'a>> = None;
-                    for elem in xs {
-                        if let Some(o) = classify(g, elem, x, cur, params, depth) {
-                            out = Some(match out.take() {
-                                None => o,
-                                Some(prev) => join_origin(prev, o),
-                            });
-                        }
-                    }
-                    out.unwrap_or(Origin::Empty)
-                }
-                _ if matches!(
-                    s,
-                    Ast::Ident(n)
-                        if !params.contains(n)
-                            && matches!(g.consts.get(n.as_str()), Some(CV::Set(_)))
-                ) =>
-                {
-                    Origin::Enum
-                }
-                _ => Origin::Unknown,
-            }
-        }
-        fn classify<'a>(
-            g: &Gen<'a>,
-            e: &'a Ast,
-            x: &str,
-            cur: &HashMap<String, Option<Origin<'a>>>,
-            params: &[String],
-            depth: u32,
-        ) -> Option<Origin<'a>> {
-            let depth = depth.checked_sub(1)?;
-            if !params.iter().any(|p| p == x) && g.names_var(e, x) {
-                return None;
-            }
-            let env: Env<'a> = None;
-            let lazy_or = |node: &'a Ast| {
-                if params.is_empty() && !ast_has_var(g, node) {
-                    Origin::ConstLazy(node)
-                } else {
-                    Origin::Unknown
-                }
-            };
-            Some(match e {
-                Ast::SetEnum(xs) => {
-                    if xs.is_empty() {
-                        Origin::Empty
-                    } else {
-                        Origin::Enum
-                    }
-                }
-                Ast::SetMap(..) => Origin::Enum,
-                Ast::Bin("..", ..) => Origin::Interval,
-                Ast::Prefix("SUBSET", _) => Origin::Subset,
-                Ast::Product(_) | Ast::RecordSet(_) | Ast::FuncSet(..) => lazy_or(e),
-                Ast::Choose(b, _) => classify_elem_of(g, &b.set, x, cur, params, depth),
-                Ast::Bin("\\cup", l, r) => {
-                    let cl = classify(g, l, x, cur, params, depth);
-                    let cr = classify(g, r, x, cur, params, depth);
-                    let is_enum_like = |o: &Option<Origin<'a>>| {
-                        matches!(
-                            o,
-                            None | Some(Origin::Empty | Origin::Enum | Origin::KeepOrEnum)
-                        )
-                    };
-                    if is_enum_like(&cl) && is_enum_like(&cr) {
-                        if cl.is_none()
-                            || cr.is_none()
-                            || matches!(cl, Some(Origin::KeepOrEnum))
-                            || matches!(cr, Some(Origin::KeepOrEnum))
-                        {
-                            Origin::KeepOrEnum
-                        } else {
-                            Origin::Enum
-                        }
-                    } else if matches!(cl, Some(Origin::Empty)) {
-                        return cr;
-                    } else if matches!(cr, Some(Origin::Empty)) {
-                        return cl;
-                    } else if matches!(
-                        cl,
-                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
-                    ) || matches!(
-                        cr,
-                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
-                    ) {
-                        lazy_or(e)
-                    } else {
-                        Origin::Unknown
-                    }
-                }
-                Ast::Bin("\\", l, _) => match classify(g, l, x, cur, params, depth) {
-                    None | Some(Origin::KeepOrEnum) => Origin::KeepOrEnum,
-                    Some(Origin::Empty | Origin::Enum | Origin::Interval) => Origin::Enum,
-                    Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_)) => {
-                        lazy_or(e)
-                    }
-                    Some(Origin::Unknown) => Origin::Unknown,
-                },
-                Ast::Bin("\\cap", l, r) => {
-                    let cl = classify(g, l, x, cur, params, depth);
-                    let cr = classify(g, r, x, cur, params, depth);
-                    let is_red = |o: &Option<Origin<'a>>| {
-                        matches!(o, Some(Origin::Empty | Origin::Enum | Origin::Interval))
-                    };
-                    if is_red(&cl) || is_red(&cr) {
-                        Origin::Enum
-                    } else if matches!(cl, None | Some(Origin::KeepOrEnum))
-                        && matches!(cr, None | Some(Origin::KeepOrEnum))
-                    {
-                        Origin::KeepOrEnum
-                    } else if matches!(
-                        cl,
-                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
-                    ) && matches!(
-                        cr,
-                        Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_))
-                    ) {
-                        lazy_or(e)
-                    } else {
-                        Origin::Unknown
-                    }
-                }
-                Ast::SetFilter(b, _) => match classify(g, &b.set, x, cur, params, depth) {
-                    None | Some(Origin::KeepOrEnum) => Origin::KeepOrEnum,
-                    Some(Origin::Empty | Origin::Enum | Origin::Interval) => Origin::Enum,
-                    Some(Origin::Subset | Origin::EmptyOrSubset | Origin::ConstLazy(_)) => {
-                        lazy_or(e)
-                    }
-                    Some(Origin::Unknown) => Origin::Unknown,
-                },
-                Ast::Let(_, body) => return classify(g, body, x, cur, params, depth),
-                Ast::If(_, a, b) => {
-                    match (
-                        classify(g, a, x, cur, params, depth),
-                        classify(g, b, x, cur, params, depth),
-                    ) {
-                        (Some(p), Some(q)) => join_origin(p, q),
-                        (Some(p), None) | (None, Some(p)) => p,
-                        (None, None) => return None,
-                    }
-                }
-                Ast::Case(arms, other) => {
-                    let mut acc: Option<Origin<'a>> = None;
-                    for (_, body) in arms {
-                        if let Some(o) = classify(g, body, x, cur, params, depth) {
-                            acc = Some(match acc.take() {
-                                None => o,
-                                Some(prev) => join_origin(prev, o),
-                            });
-                        }
-                    }
-                    if let Some(o) = other
-                        && let Some(c) = classify(g, o, x, cur, params, depth)
-                    {
-                        acc = Some(match acc.take() {
-                            None => c,
-                            Some(prev) => join_origin(prev, c),
-                        });
-                    }
-                    return acc;
-                }
-                Ast::Apply(op, _) => {
-                    let base = op.strip_prefix(STANDARD).unwrap_or(op);
-                    if base == "Range" {
-                        Origin::Enum
-                    } else if let Some(d) = g.defs.get(op.as_str()) {
-                        return classify(g, &d.body, x, cur, &d.params, depth);
-                    } else {
-                        Origin::Unknown
-                    }
-                }
-                Ast::Ident(n) => {
-                    if params.contains(n) {
-                        return Some(Origin::Unknown);
-                    }
-                    if let Some((body, _)) = g.nullary_body(&env, n) {
-                        return classify(g, body, x, cur, &[], depth);
-                    }
-                    if matches!(g.consts.get(n.as_str()), Some(CV::Set(_))) {
-                        Origin::Enum
-                    } else if let Some(val) = cur.get(n) {
-                        return val.clone();
-                    } else {
-                        Origin::Unknown
-                    }
-                }
-                _ => Origin::Unknown,
-            })
-        }
-        let mut defs: Vec<&'a Def> = self.defs.values().copied().collect();
-        defs.sort_by(|a, b| a.name.cmp(&b.name));
-        let mut all_sources: HashMap<String, Vec<SetSource<'a>>> = HashMap::new();
-        for v in &self.vars {
-            let mut sources = Vec::new();
-            for d in &defs {
-                if !d.params.iter().any(|p| p == v) {
-                    collect(self, &d.body, v, &mut sources);
-                }
-            }
-            all_sources.insert(v.clone(), sources);
-        }
-        let mut cur: HashMap<String, Option<Origin<'a>>> =
-            self.vars.iter().map(|v| (v.clone(), None)).collect();
-        let max_iters = self.vars.len() + 2;
-        for _ in 0..max_iters {
-            let mut changed = false;
-            for v in &self.vars {
-                let mut out: Option<Origin<'a>> = None;
-                for src in &all_sources[v] {
-                    let mut push = |o: Option<Origin<'a>>| {
-                        if let Some(o) = o {
-                            out = Some(match out.take() {
-                                None => o,
-                                Some(prev) => join_origin(prev, o),
-                            });
-                        }
-                    };
-                    match src {
-                        SetSource::Expr(e) => push(classify(self, e, v, &cur, &[], 32)),
-                        SetSource::ElemOf(s) => {
-                            push(Some(classify_elem_of(self, s, v, &cur, &[], 32)))
-                        }
-                        SetSource::Unknown => push(Some(Origin::Unknown)),
-                    }
-                }
-                if !origin_eq(&cur[v], &out) {
-                    cur.insert(v.clone(), out);
-                    changed = true;
-                }
-            }
-            if !changed {
-                break;
-            }
-        }
-        // insert non-ConstLazy results first so evaluating ConstLazy ASTs below cannot recurse
-        let mut lazy_asts: Vec<(String, &'a Ast)> = Vec::new();
-        {
-            let mut map = self.var_set_reps.borrow_mut();
-            for v in &self.vars {
-                let rep = match cur.get(v).and_then(|o| o.as_ref()) {
-                    None | Some(Origin::Empty | Origin::Enum | Origin::KeepOrEnum) => {
-                        VarSetRep::Enum
-                    }
-                    Some(Origin::Interval) => VarSetRep::Interval,
-                    Some(Origin::Subset) => VarSetRep::Subset,
-                    Some(Origin::EmptyOrSubset) => VarSetRep::EmptyOrSubset,
-                    Some(Origin::ConstLazy(ast)) => {
-                        lazy_asts.push((v.clone(), *ast));
-                        VarSetRep::Unknown
-                    }
-                    Some(Origin::Unknown) => VarSetRep::Unknown,
-                };
-                map.insert(v.clone(), rep);
-            }
-        }
-        for (v, ast) in lazy_asts {
-            let mut probe = Cx::default();
-            let (res, effects) = self.rt.probe(|| self.ev(&mut probe, &None, ast));
-            if let Ok(val) = res
-                && !effects
-                && probe.checks.is_empty()
-                && surely_set(&val)
-            {
-                self.var_set_reps
-                    .borrow_mut()
-                    .insert(v, VarSetRep::ConstLazy(Box::new(val)));
-            }
-        }
         self.var_set_reps
             .borrow()
             .get(x)
             .cloned()
-            .unwrap_or(VarSetRep::Unknown)
+            .unwrap_or(VarSetRep::Enum)
     }
 
     /// How TLC holds the set a cfg's `C = {...}` gives constant `C`, or a state variable's
@@ -15542,7 +15327,7 @@ impl<'a> Gen<'a> {
             if lookup_frame(&env, n).is_none() {
                 if self.vars.iter().any(|v| v == n) {
                     return match self.var_set_rep(n) {
-                        VarSetRep::Enum => Some(SetRep::Enum),
+                        VarSetRep::Empty | VarSetRep::Enum => Some(SetRep::Enum),
                         VarSetRep::Interval => Some(SetRep::Interval),
                         VarSetRep::Subset | VarSetRep::ConstLazy(_) => Some(SetRep::Lazy),
                         VarSetRep::EmptyOrSubset | VarSetRep::Unknown => None,

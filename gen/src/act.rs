@@ -506,6 +506,10 @@ impl<'a> Gen<'a> {
                     let Some(val) = staged? else {
                         return Ok(vec![b]);
                     };
+                    if self.names_var(rhs, &v) {
+                        b.keeps.insert(v.clone());
+                    }
+                    let val = self.stored_value(env, rhs, val);
                     b.assigns.insert(v, val);
                     return Ok(vec![b]);
                 }
@@ -896,7 +900,8 @@ impl<'a> Gen<'a> {
                     continue;
                 };
                 b.label.push(format!("{v}'={x}"));
-                b.assigns.insert(v.clone(), V::C(x));
+                let x = self.stored_member(env, rhs, x);
+                b.assigns.insert(v.clone(), x);
                 out.push(b);
             }
             return Ok(out);
@@ -914,6 +919,7 @@ impl<'a> Gen<'a> {
             let old = self.read_old(&mut b, &v)?;
             match b.assigns.get(&v).cloned() {
                 None => {
+                    b.keeps.insert(v.clone());
                     b.assigns.insert(v, old);
                 }
                 Some(new) => guards.push(self.eq(&mut b, &new, &old)?),

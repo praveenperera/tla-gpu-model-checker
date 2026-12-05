@@ -174,6 +174,8 @@ impl Gen<'_> {
     /// Whether type `t` can hold `v`, as a Boolean, raising no check
     pub(super) fn sp_fits(&self, cx: &mut Cx, t: &Ty, v: &V) -> R<V> {
         use V::*;
+        // how TLC holds a stored set leaves its members, which decide the fit, as they are
+        let v = untagged(v);
         Ok(match (t, v) {
             (_, C(c)) => C(CV::Bool(self.encode_const(t, c).is_ok())),
             (Ty::Enum(u), E(w, _)) if u == w => C(CV::Bool(true)),
@@ -1380,6 +1382,7 @@ pub(super) fn surely_clashes(t: &Ty, x: &V) -> bool {
 /// `clashes` when `all` is false, else `surely_clashes`: a value only the run picks clashes
 /// in some or in every value it may hold
 fn clash_in(t: &Ty, x: &V, all: bool) -> bool {
+    let x = untagged(x);
     if let Some((_, views)) = alternatives(x) {
         let mut each = views.iter().map(|(_, v)| clash_in(t, v, all));
         return if all {
@@ -1413,7 +1416,7 @@ fn set_clash(t: &Ty, x: &V) -> bool {
 /// set of type `t` though their classes agree, as {TRUE} with {1} in sets of sets
 fn nested_clash(t: &Ty, x: &V) -> bool {
     let Ty::Set(u) = t else { return false };
-    let xs = match x {
+    let xs = match untagged(x) {
         V::C(c @ CV::Set(_)) => match c.elems() {
             Ok(xs) => xs,
             Err(_) => return false,
@@ -1437,7 +1440,7 @@ const MAX_LITERAL_VALUES: usize = 256;
 /// The constant values `x` may be, when they are few enough to list: a constant, a Boolean,
 /// an enum's values, and set literals of such values
 fn consts_of(x: &V) -> Option<Vec<CV>> {
-    Some(match x {
+    Some(match untagged(x) {
         V::C(c) => vec![c.clone()],
         V::B(_) => vec![CV::Bool(false), CV::Bool(true)],
         V::E(u, _) => u.list.clone(),
@@ -1506,7 +1509,7 @@ fn cv_clash(a: &CV, b: &CV) -> bool {
 
 /// The one class every member of the set `x` may have, if they share one
 fn set_kind(x: &V) -> Option<Top> {
-    match x {
+    match untagged(x) {
         V::C(CV::Set(xs)) => top_of_all(xs.iter()),
         V::Set(u, _) => top_of_all(u.list.iter()),
         V::Elems(xs) => {

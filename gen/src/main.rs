@@ -2660,6 +2660,7 @@ fn new_gen<'a>(
         quiet_sets: Default::default(),
         var_doms: Default::default(),
         var_set_reps: Default::default(),
+        view: false,
         quiet_mem: Default::default(),
         cont: Default::default(),
         cdot,
@@ -2708,6 +2709,7 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
+    g.view = cfg.view.is_some();
     check_constants(&modules, &g.defs, &cfg)?;
     let e = |s: String| eyre!(s);
     // TLC refuses the conflict while it reads the cfg, before it evaluates any ASSUME
@@ -3060,8 +3062,8 @@ fn compile_staged(
                 let mut m: HashMap<String, Vec<CV>> = HashMap::new();
                 for b in &brs {
                     for (n, x) in &b.assigns {
-                        if let V::C(c) = x {
-                            m.entry(n.clone()).or_default().push(c.clone());
+                        if let Some(c) = g.const_cv(x) {
+                            m.entry(n.clone()).or_default().push(c);
                         }
                     }
                 }
@@ -3134,7 +3136,7 @@ fn compile_staged(
             Some((n.as_str(), body, kept))
         }
     };
-    let view = match view_def {
+    let mut view = match view_def {
         None => None,
         Some((n, body, kept)) => {
             let (code, line) =
@@ -3188,6 +3190,8 @@ fn compile_staged(
             },
         )
         .map_err(|m| init_failed("", m))?;
+    // a VIEW staged before Init stored its sets read them as listed
+    let mut reps_moved = g.settle_var_set_reps(g.branch_set_reps(&init_brs));
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
     let mut start: Vec<rt::Start> = Vec::new();
@@ -3450,10 +3454,40 @@ fn compile_staged(
     if let (None, Some(n)) = (&cfg.spec, &cfg.next) {
         cx.act.enter(n);
     }
-    g.actions.borrow_mut().clear();
-    g.dead_actions.borrow_mut().clear();
-    g.note_action(&cx);
-    let brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
+    // how each variable's set is held comes from the values the staged Init and Next store
+    // in it: Next is staged again, from the same runtime state, while a read it staged
+    // assumed another representation than its own writes then gave
+    let rt_mark = g.rt.mark();
+    let mut brs;
+    let mut restaged = 0;
+    loop {
+        g.actions.borrow_mut().clear();
+        g.dead_actions.borrow_mut().clear();
+        g.note_action(&cx);
+        brs = g.enumerate(next_ast, &None, cx.clone()).map_err(e)?;
+        if !g.settle_var_set_reps(g.branch_set_reps(&brs)) {
+            break;
+        }
+        reps_moved = true;
+        restaged += 1;
+        // each restage moves some variable up a lattice of height three
+        if restaged > 3 * g.vars.len() {
+            bail!("the representations of the sets the state variables store did not settle");
+        }
+        g.rt.reset(rt_mark.clone());
+    }
+    // the VIEW is staged again once its reads assume how the variables' sets are held
+    if reps_moved && let Some((n, body, kept)) = view_def {
+        let (code, _) = view_code(
+            &g,
+            n,
+            body,
+            kept,
+            (int_bits, args.seq_words),
+            &mut Vec::new(),
+        )?;
+        view = Some(code);
+    }
     let actions = g.actions.take();
     let dead_actions = g.dead_actions.take();
     let mut slots = Vec::new();

@@ -31,3 +31,6 @@ mod membership;
 
 #[path = "soundness_audit/lazy_apply.rs"]
 mod lazy_apply;
+
+#[path = "soundness_audit/stored_sets.rs"]
+mod stored_sets;
