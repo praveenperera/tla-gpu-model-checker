@@ -452,6 +452,9 @@ pub struct Stopped {
     /// so trace rendering builds its one-state trace directly without re-running the check under
     /// replay registers
     pub init_item: Option<crate::init_order::Item>,
+    /// When an error stopped the run inside Init, what TLC had counted there, which it reports
+    /// as its totals
+    pub cutoff: Option<crate::init_order::Cutoff>,
 }
 
 impl std::fmt::Display for Stopped {
@@ -514,7 +517,7 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
     match Cause::of::<P>(err, inv)? {
         Some(cause) => {
             let beside = if matches!(cause, Cause::Invariant { .. }) { err & ERR_ENCODING } else { 0 };
-            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, init_item: None }))
+            Err(Report::new(Stopped { cause, other: (err & !SPEC_ERRORS) | beside, trace: None, fault: None, summary: None, initial: false, init_item: None, cutoff: None }))
         }
         None => check_err(err),
     }
@@ -525,6 +528,9 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
 pub(crate) fn check_init<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>) -> Result<()> {
     match Cause::of::<P>(stop.fail.err, stop.fail.inv)? {
         Some(cause) => {
+            // TLC reports its totals after an error inside Init, but none after a false
+            // invariant there
+            let cutoff = (!matches!(cause, Cause::Invariant { failure: InvFailure::Violated(_), .. })).then(|| stop.cutoff::<P>());
             let beside = if matches!(cause, Cause::Invariant { .. }) { stop.fail.err & ERR_ENCODING } else { 0 };
             Err(Report::new(Stopped {
                 cause,
@@ -534,6 +540,7 @@ pub(crate) fn check_init<P: Spec>(stop: crate::init_order::Stop<crate::init_orde
                 summary: None,
                 initial: true,
                 init_item: Some(stop.item),
+                cutoff,
             }))
         }
         None => check_err(stop.fail.err),
@@ -1179,6 +1186,8 @@ models! {
     trace_pruned => "../../model/gen/trace_pruned.rs",
     trace_pruned_init => "../../model/gen/trace_pruned_init.rs",
     pruned_seq_prop => "../../model/gen/pruned_seq_prop.rs",
+    init_prop_error => "../../model/gen/init_prop_error.rs",
+    init_prop_error_pruned => "../../model/gen/init_prop_error_pruned.rs",
     seq_cap_enabled => "../../model/gen/seq_cap_enabled.rs",
     pruned_seq_guard_fold => "../../model/gen/pruned_seq_guard_fold.rs",
     pruned_seq_guard_fork => "../../model/gen/pruned_seq_guard_fork.rs",

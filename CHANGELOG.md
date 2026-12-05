@@ -53,7 +53,8 @@
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
 - Initial states are checked in the order Init generates them, kept and pruned alike, so a run stops at TLC's first failure, prints nothing after it, and `--continue` counts and reports Init as TLC `-continue` does. Init's prints interleave with the initial states' invariant prints as in TLC.
-- A pruned initial state whose PROPERTY fails to evaluate is an evaluation error (exit 75), not a property violation.
+- An initial state whose PROPERTY's initial predicate fails to evaluate, kept or pruned, is an evaluation error inside Init (exit 75), not a property violation, on the CPU, Metal and CUDA alike. A stop inside Init on an evaluation error reports TLC's totals (`warpspec tlc`, and `runner.stopped_bfs` in `--json`): the states Init generated up to the failing one, and the distinct ones kept, still on the queue.
+- `--simulate` checks every initial state, each state of a `SYMMETRY` or `VIEW` class included, as TLC's simulator does; the search still checks one per class. Metal prints the initial state that violates a PROPERTY's initial predicate. `warpspec conform` names a false initial-state property before an error in a temporal property's atom, as TLC does, and `--continue` lists an error a later branch of Init raises only when Init reaches that branch.
 - On one worker, explicit `--compact` and `--spill` refuse a model that prints, as the memory budget already did; a pruned successor's failure stops later actions' prints; and a search that spills mid-level prints each state's invariants once.
 
 ## [0.2.1] - 2026-12-03

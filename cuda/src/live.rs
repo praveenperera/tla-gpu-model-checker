@@ -28,7 +28,9 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 use warpspec_lir::gpu::Blocker;
-use warpspec_lir::meta::{Check, Fair, InitItem, InitPropCheck, LiveMeta, PrunedFail};
+use warpspec_lir::meta::{
+    AtomError, AtomPhase, Check, Fair, InitItem, InitPropCheck, LiveMeta, PrunedFail,
+};
 use warpspec_ptx::live::{
     self as abi, ERR_EDGES_FULL, ERR_INIT, ERR_STATES_FULL, F_CYCLIC, HERE, NEED_ACCEPT,
     NEED_ANY_EDGE, NEED_CELL, NEED_DISABLED, NEED_TAKEN, P_ACTIVE, P_AGAIN, P_CHANGED, P_CUR,
@@ -408,8 +410,8 @@ pub enum Verdict {
     Holds,
     /// The search stopped on an invariant, a deadlock or an encoding overflow
     Stopped(Stop),
-    /// Evaluating the liveness atom of this label raised an error
-    AtomError(String),
+    /// Evaluating a liveness atom raised an error
+    AtomError(AtomError),
     /// Evaluating this `[][A]_v` conjunct on a step raised an error
     ActionError(String),
     /// A property conjunct failed outside a liveness check
@@ -990,8 +992,9 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
             }),
         )
     };
-    let atom =
-        |base: u32, code: u64| Verdict::AtomError(live.atom_name(base, code as u32).to_string());
+    let atom = |base: u32, code: u64, phase: AtomPhase| {
+        Verdict::AtomError(live.atom_error(base, code as u32, phase))
+    };
     let reset_mins = |run: &mut Run<D>| {
         let mut pairs = Vec::new();
         for _ in 0..3 {
@@ -1058,8 +1061,9 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                                 property: live.init[k].0.clone(),
                             }));
                         }
+                        // an initial predicate, which TLC evaluates as it computes Init
                         InitPropCheck::Error(e) => {
-                            return Ok(Some(atom(0, u64::from(e))));
+                            return Ok(Some(atom(0, u64::from(e), AtomPhase::Init)));
                         }
                     }
                 }
@@ -1089,7 +1093,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                         {
                             if is_err {
                                 let a = live.init.get(k).map_or(0, |&(_, a)| a + 1);
-                                return Ok(Some(atom(0, u64::from(a))));
+                                return Ok(Some(atom(0, u64::from(a), AtomPhase::Init)));
                             }
                             if let Some((name, _)) = live.init.get(k) {
                                 return Ok(Some(Verdict::PropertyViolated {
@@ -1110,7 +1114,8 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
         .map(|id| init_err[2 * id])
         .find(|&e| e != 0)
     {
-        return Ok(Some(atom(0, u64::from(e))));
+        // an ordinary temporal atom, which TLC evaluates once Init is checked
+        return Ok(Some(atom(0, u64::from(e), AtomPhase::Search)));
     }
 
     let (mut lo, mut hi) = (0u64, c[R_STATES]);
@@ -1164,7 +1169,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
         for (kind, base) in [(1, live.state_atoms), (2, 0)] {
             if let Some((a, b)) = failures(&c, kind) {
                 return Ok(Some(if a == b {
-                    atom(base, a)
+                    atom(base, a, AtomPhase::Search)
                 } else {
                     let err = |x: u64| {
                         format!(

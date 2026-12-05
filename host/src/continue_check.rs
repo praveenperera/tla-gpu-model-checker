@@ -156,6 +156,18 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
     }
 }
 
+/// How the walk over Init's states ends under -continue
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum InitEnd {
+    /// Every state is generated and checked, and the search goes on from the kept ones
+    Done,
+    /// An error evaluating an invariant on the state at this place in Init's order stops
+    /// Init there: no later state or branch of Init is generated
+    Fatal(u32),
+    /// Every state is generated and checked, then a later branch of Init raises this error
+    Raised(&'static str),
+}
+
 /// Where a kind of failure goes in the report, which is also its weight for the exit code:
 /// false invariants in the cfg's order, then errors evaluating one, then overflows while
 /// evaluating one, then successors outside the encoding, then deadlocks
@@ -190,7 +202,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     // TLC checks each initial state as Init generates it, kept or pruned, between Init's
     // prints, and notes each failure, but an error evaluating an invariant stops Init there
     // even under -continue: no later state is generated, checked or printed
-    let mut stopped_at = None;
+    let mut end = InitEnd::Done;
     for (at, item) in crate::init_order::items::<P>() {
         crate::rt::start_through(u64::from(at));
         let stops = match item {
@@ -208,14 +220,22 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
             },
         };
         if stops {
-            stopped_at = Some(at);
+            end = InitEnd::Fatal(at);
             break;
         }
     }
-    match stopped_at {
-        Some(_) if P::meta().runtime.is_some() => crate::rt::halt(),
-        Some(_) => {}
-        None => {
+    // a later branch of Init that raises stops TLC inside Init after the violations before it
+    // are reported, but only when the walk gets past every state before it: a fatal error on
+    // one of those stops Init before that branch is generated
+    if end == InitEnd::Done
+        && let Some(InitStop::Eval(m)) = P::meta().init_error
+    {
+        end = InitEnd::Raised(m);
+    }
+    match end {
+        InitEnd::Fatal(_) if P::meta().runtime.is_some() => crate::rt::halt(),
+        InitEnd::Fatal(_) => {}
+        InitEnd::Done | InitEnd::Raised(_) => {
             crate::rt::start_rest();
             crate::rt::started();
         }
@@ -227,20 +247,14 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
 
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC; an error that
     // stopped Init leaves those after it ungenerated
-    tot.gen_all += match stopped_at {
-        Some(at) => (u64::from(at) + 1).min(P::meta().init_generated),
-        None => P::meta().init_generated,
+    tot.gen_all += match end {
+        InitEnd::Fatal(at) => (u64::from(at) + 1).min(P::meta().init_generated),
+        InitEnd::Done | InitEnd::Raised(_) => P::meta().init_generated,
     };
     tot.gen_in += seed.gen_in;
     tot.distinct += seed.added;
     let mut found = seed.found;
-    // a later branch of Init that raises, or an initial state's invariant evaluation error,
-    // stops TLC inside Init after the violations before it are reported
-    let init_error = match P::meta().init_error {
-        Some(InitStop::Eval(m)) => Some(m),
-        Some(InitStop::View) | None => None,
-    };
-    let init_stopped = init_error.is_some() || stopped_at.is_some();
+    let init_stopped = end != InitEnd::Done;
     if init_stopped && tot.gen_all > 0 {
         tot.depth = 1;
     }
@@ -295,7 +309,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     }
     out["status"] = json!(if kinds.is_empty() { "ok" } else { "violations" });
     out["violations"] = Value::Array(violations);
-    if let Some(m) = init_error {
+    if let InitEnd::Raised(m) = end {
         out["status"] = json!("violations");
         out["init_error"] = json!(m);
     }

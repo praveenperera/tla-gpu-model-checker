@@ -459,7 +459,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
     // an overflow beside the failed invariant is named, as the breadth-first search names one
     // in its level, so `warpspec check` settles it with a wider layout
     let other = if beside { crate::ERR_ENCODING } else { 0 };
-    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), initial, init_item: None };
+    let mut stop = Stopped { cause, other, trace: None, fault, summary: Some(counted), initial, init_item: None, cutoff: None };
     if trace {
         let path = match end {
             End::Kept => trace::path_through::<P>(target, states, None),

@@ -565,7 +565,7 @@ fn search<P: Spec>(
 
     // TLC checks each initial state, kept or pruned, as Init generates it and stops at the
     // first that fails
-    let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked);
+    let init_stop = crate::init_order::first_failure::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct);
     if init_stop.is_some() {
         dump.stopped = true;
     }

@@ -453,16 +453,17 @@ impl<P: Spec> Engine<'_, P> {
                     state_bits.fill(0);
                     at_level(0);
                     let failed = P::live_state(&n.state, true, &mut state_bits);
-                    // conform runs no liveness pass after Init, so an error in a temporal
-                    // property's state atom (evaluated after the initial-state predicates) must
-                    // still stop the run rather than be dropped when initial predicates hold
-                    if failed != 0 && !self.checks.init.iter().any(|(_, a)| *a == failed - 1) {
-                        return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
-                    }
                     // initial-predicate atoms are ordered first in cfg order; check them up to
-                    // the first false result or error so an error in a later initial predicate
-                    // never masks an earlier false initial predicate
+                    // the first false result or error so neither an error in a later initial
+                    // predicate nor one in a temporal property's atom masks an earlier false
+                    // initial predicate
                     match crate::init_order::check_init_props(self.checks.init, &state_bits, failed) {
+                        // conform runs no liveness pass after Init, so an error in a temporal
+                        // property's state atom, evaluated after the initial predicates, still
+                        // stops the run once they all hold
+                        crate::init_order::InitPropCheck::Holds if failed != 0 => {
+                            return Ok(Some(Failed { node: id, kind: "property evaluation error", name: atom_property::<P>(self.checks.init, failed - 1) }));
+                        }
                         crate::init_order::InitPropCheck::Holds => {}
                         crate::init_order::InitPropCheck::Violated(k) => {
                             return Ok(Some(Failed { node: id, kind: "initial-state property", name: self.checks.init[k].0.to_string() }));

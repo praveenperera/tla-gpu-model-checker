@@ -9,6 +9,7 @@
 use std::collections::HashSet;
 
 use color_eyre::eyre::Result;
+use serde_json::{Value, json};
 
 use crate::generated::{PrunedFail, Spec};
 use crate::trace::PrunedChecks;
@@ -48,6 +49,78 @@ pub struct Stop<F> {
     pub item: Item,
     /// How it failed
     pub fail: F,
+}
+
+/// What TLC has counted when it stops inside Init at a failure
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Cutoff {
+    /// Init's states generated up to and including the failing one, pruned ones too
+    pub generated: u64,
+    /// The distinct kept states among them, the failing one too when the search keeps it, all
+    /// still on the queue
+    pub distinct: u64,
+}
+
+impl<F> Stop<F> {
+    /// What TLC has counted when it stops at this failure, as an exhaustive search keeps
+    /// one state of each fingerprint class
+    pub fn cutoff<P: Spec>(&self) -> Cutoff {
+        let init = P::init();
+        let mut seen = HashSet::with_capacity(init.len());
+        for (_, item) in items::<P>() {
+            if let Item::Kept(i) = item {
+                seen.insert(P::fingerprint(&init[i]));
+            }
+            if item == self.item {
+                break;
+            }
+        }
+        Cutoff { generated: (u64::from(self.at) + 1).min(P::meta().init_generated), distinct: seen.len() as u64 }
+    }
+
+    /// The error evaluating the PROPERTY's initial predicate whose atom `live_state` names by
+    /// its 1-based `code` raised on this state, with what TLC had counted when it stopped
+    pub fn property_error<P: Spec>(&self, code: u32) -> PropertyError {
+        let atom = code.checked_sub(1).and_then(|a| P::meta().live.atom_names.get(a as usize)).copied().unwrap_or("?");
+        PropertyError { atom, cutoff: self.cutoff::<P>() }
+    }
+}
+
+impl Cutoff {
+    /// The runner's `stopped_bfs`: TLC's totals after an error inside Init, at depth 1 with
+    /// the distinct states on the queue and no count of initial states, as Init never finished
+    pub fn stopped_bfs(self) -> Value {
+        json!({"depth": 1, "generated": self.generated, "distinct": self.distinct, "queue": self.distinct, "init": null})
+    }
+}
+
+/// An error evaluating a PROPERTY's initial predicate on an initial state, which stops TLC
+/// inside Init, as an error evaluating an invariant there does
+#[derive(Debug)]
+pub struct PropertyError {
+    /// The predicate's atom, as the model labels it
+    pub atom: &'static str,
+    /// What TLC had counted when it stopped
+    pub cutoff: Cutoff,
+}
+
+impl std::fmt::Display for PropertyError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "checker error: error evaluating liveness atom {}{}", self.atom, crate::generated::INIT_SUFFIX)
+    }
+}
+
+impl std::error::Error for PropertyError {}
+
+/// Which of Init's kept states a walk checks
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Candidates {
+    /// The first state of each fingerprint class, as an exhaustive search keeps one state of
+    /// a SYMMETRY or VIEW class and TLC checks only that one
+    Distinct,
+    /// Every kept state Init generates, as the simulator may start a behavior from any of
+    /// them and TLC's simulator checks each
+    Every,
 }
 
 /// How an initial state fails a safety check
@@ -96,7 +169,7 @@ fn kept_safety<P: Spec>(s: &P::St) -> Option<Safety> {
 /// with runtime operators halts, so nothing after it prints or writes a register. Else does
 /// the rest of Init's effects and records the registers the search starts with
 pub fn check<P: Spec>() -> Option<Stop<Safety>> {
-    let stop = walk::<P, _>(PrunedChecks::Checked, kept_safety::<P>, pruned_safety::<P>);
+    let stop = walk::<P, _>(PrunedChecks::Checked, Candidates::Distinct, kept_safety::<P>, pruned_safety::<P>);
     if stop.is_some() {
         if P::meta().runtime.is_some() {
             crate::rt::halt();
@@ -111,9 +184,9 @@ pub fn check<P: Spec>() -> Option<Stop<Safety>> {
 /// [`check`] with no effects, for a search that did Init's effects before it and checks the
 /// initial states again as it seeds its own set: the first failure in Init's order, which it
 /// stops at rather than at the lowest code. Pruned states count only when the search `checks`
-/// them
-pub fn first_failure<P: Spec>(checks: PrunedChecks) -> Option<Stop<Safety>> {
-    muted(|| walk::<P, _>(checks, kept_safety::<P>, pruned_safety::<P>))
+/// them, and kept ones as `candidates` says
+pub fn first_failure<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Safety>> {
+    muted(|| walk::<P, _>(checks, candidates, kept_safety::<P>, pruned_safety::<P>))
 }
 
 /// Outcome of checking a state's initial-state PROPERTY conjuncts in cfg order against the
@@ -147,7 +220,7 @@ pub fn check_init_props<T>(init_props: &[(T, u32)], bits: &[u64], err: u32) -> I
 /// Stops a search that does not check Init's states in TLC's order at the first failure
 /// there ([`first_failure`]), before it seeds its own set
 pub fn stop_first<P: Spec>(checks: PrunedChecks) -> Result<()> {
-    match first_failure::<P>(checks) {
+    match first_failure::<P>(checks, Candidates::Distinct) {
         Some(stop) => crate::generated::check_init::<P>(stop),
         None => Ok(()),
     }
@@ -157,7 +230,7 @@ pub fn stop_first<P: Spec>(checks: PrunedChecks) -> Result<()> {
 /// invariants and then the PROPERTIES' state-predicate conjuncts, in Init's order, as TLC
 /// does, and stops at the first that is false or fails to evaluate. An error in another
 /// atom is not one: TLC evaluates those once Init is checked
-pub fn first_live_failure<P: Spec>(checks: PrunedChecks) -> Option<Stop<Live>> {
+pub fn first_live_failure<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Live>> {
     let live = &P::meta().live;
     let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
     let kept = |s: &P::St| {
@@ -181,7 +254,7 @@ pub fn first_live_failure<P: Spec>(checks: PrunedChecks) -> Option<Stop<Live>> {
         PrunedFail::Property { k, error: Some(_) } => Some(Live::Error(live.init[k].1 + 1)),
         PrunedFail::Invariant(_) | PrunedFail::Truncated => pruned_safety::<P>(code).map(Live::Safety),
     };
-    muted(|| walk::<P, _>(checks, kept, pruned))
+    muted(|| walk::<P, _>(checks, candidates, kept, pruned))
 }
 
 /// `f` with every effect muted, as a search that did Init's effects already checks again
@@ -193,8 +266,9 @@ fn muted<T>(f: impl FnOnce() -> T) -> T {
 }
 
 /// The first of Init's states, in Init's order, that `kept` or `pruned` says fails, doing
-/// each of Init's effects once the states before it are checked
-fn walk<P: Spec, F>(checks: PrunedChecks, mut kept: impl FnMut(&P::St) -> Option<F>, mut pruned: impl FnMut(u32) -> Option<F>) -> Option<Stop<F>> {
+/// each of Init's effects once the states before it are checked. Checks the kept states
+/// `candidates` names
+fn walk<P: Spec, F>(checks: PrunedChecks, candidates: Candidates, mut kept: impl FnMut(&P::St) -> Option<F>, mut pruned: impl FnMut(u32) -> Option<F>) -> Option<Stop<F>> {
     let init = P::init();
     let mut seen = HashSet::with_capacity(init.len());
     for (at, item) in items::<P>() {
@@ -202,8 +276,8 @@ fn walk<P: Spec, F>(checks: PrunedChecks, mut kept: impl FnMut(&P::St) -> Option
         let fail = match item {
             Item::Kept(i) => {
                 let s = &init[i];
-                // under a SYMMETRY or a VIEW TLC checks only the first state of its class
-                if !seen.insert(P::fingerprint(s)) {
+                // under a SYMMETRY or a VIEW TLC's search checks only the first state of its class
+                if candidates == Candidates::Distinct && !seen.insert(P::fingerprint(s)) {
                     continue;
                 }
                 kept(s)

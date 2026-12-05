@@ -295,6 +295,15 @@ impl LiveMeta {
             .map_or("?", String::as_str)
     }
 
+    /// The error evaluating state atom `code - 1` (`base` 0) or step atom `code - 1` (`base`
+    /// `state_atoms`) raised, in `phase`
+    pub fn atom_error(&self, base: u32, code: u32, phase: AtomPhase) -> AtomError {
+        AtomError {
+            atom: self.atom_name(base, code).to_string(),
+            phase,
+        }
+    }
+
     /// Checks [`LiveMeta::init`] in cfg order against `bits` and `live_state`'s 1-based error
     /// `err` (0 when every atom evaluated). Relies on the generator placing initial-state
     /// property atoms first in cfg order so an error stops before later atoms, while an error
@@ -313,6 +322,23 @@ impl LiveMeta {
         }
         InitPropCheck::Holds
     }
+}
+
+/// When evaluating a liveness atom raised an error, which decides how TLC reports it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomPhase {
+    /// A PROPERTY's initial predicate on an initial state, which TLC evaluates as it computes
+    /// Init, so the error stops it there (exit 75)
+    Init,
+    /// Any other atom, which TLC evaluates once Init is checked (exit 76)
+    Search,
+}
+
+/// An error evaluating a liveness atom, with the label of the atom and when it was evaluated
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AtomError {
+    pub atom: String,
+    pub phase: AtomPhase,
 }
 
 /// The result of checking a model's initial-state PROPERTY predicates on one state

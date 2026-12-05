@@ -357,3 +357,124 @@ Last == x # 1
         }
     }
 }
+
+/// A failure `--continue` lists: its kind, its invariant, how many states failed it, the
+/// least depth of one and the `x`s of its trace
+type Listed = (String, Option<String>, u64, u64, Vec<i64>);
+
+/// Init generates x = 0 and x = 1, then a branch that raises. TLC 2026.12.01 (`-continue
+/// -workers 1`) on `UnreachedInit` stops on the division by zero in Inv at x = 1 and never
+/// generates the raising branch; on `ReachedInit` Inv is false at x = 1, which -continue goes
+/// past, so Init's walk reaches the branch and its Assert stops TLC after it reports the
+/// violation. Both exit 75 with 2 generated, 2 distinct, 2 left on the queue and depth 1. The
+/// native `--continue` lists exactly the failures reached, and ranks a false invariant first
+/// for its exit code
+#[test]
+fn an_initial_invariant_error_stops_init_before_a_later_raising_branch() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |name: &str, inv: &str| {
+        format!(
+            "---- MODULE {name} ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == \\/ x = 0
+        \\/ x = 1
+        \\/ x = 2 /\\ Assert(FALSE, \"unreached\")
+Next == UNCHANGED x
+Inv == {inv}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let listed = |v: &Value| -> Vec<Listed> {
+        v["violations"]
+            .as_array()
+            .unwrap_or_else(|| panic!("violations: {v}"))
+            .iter()
+            .map(|f| {
+                let n = |k: &str| f[k].as_u64().unwrap_or_else(|| panic!("{k}: {f}"));
+                let trace = if f["trace"].is_null() {
+                    Vec::new()
+                } else {
+                    xs(&f["trace"])
+                };
+                (
+                    f["kind"].as_str().expect("a kind").to_string(),
+                    f["name"].as_str().map(str::to_string),
+                    n("states"),
+                    n("depth"),
+                    trace,
+                )
+            })
+            .collect()
+    };
+    let inv = |kind: &str| (kind.to_string(), Some("Inv".to_string()), 1, 1, vec![1]);
+    let init = ("init_evaluation".to_string(), None, 0, 0, Vec::new());
+    let cases = [
+        (
+            "UnreachedInit",
+            "IF x = 1 THEN 1 \\div (x - 1) = 0 ELSE TRUE",
+            75,
+            vec![inv("evaluation")],
+        ),
+        ("ReachedInit", "x # 1", 12, vec![inv("invariant"), init]),
+    ];
+    for (name, body, exit, want) in cases {
+        let (spec, conf) = write_spec(dir.path(), name, &spec(name, body), cfg);
+        let reached = want.len() == 2;
+        for b in BACKENDS {
+            let out = run(&[
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--threads",
+                "1",
+                "--continue",
+                "--json",
+            ]);
+            let v = json(&out);
+            assert_eq!(out.status.code(), Some(exit), "{name} {b}: {v}");
+            assert_eq!(counts(&v), (2, 2, 1), "{name} {b}: {v}");
+            assert_eq!(listed(&v), want, "{name} {b}: {v}");
+
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args([
+                    "tlc",
+                    "-workers",
+                    "1",
+                    "-continue",
+                    "-config",
+                    arg(&conf),
+                    arg(&spec),
+                ])
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(
+                out.status.code(),
+                Some(75),
+                "{name} {b} tlc -continue:\n{text}"
+            );
+            assert_eq!(
+                text.contains("Evaluating Init failed"),
+                reached,
+                "{name} {b} tlc -continue:\n{text}"
+            );
+            assert!(
+                text.contains(
+                    "2 states generated, 2 distinct states found, 2 states left on queue."
+                ),
+                "{name} {b} tlc -continue:\n{text}"
+            );
+        }
+    }
+}

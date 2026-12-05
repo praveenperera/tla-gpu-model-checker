@@ -546,13 +546,16 @@ pub fn run<P: Spec, D: Dev>(
     // TLC checks each initial state as Init generates it, kept or pruned, its invariants and
     // then each PROPERTY's state-predicate conjuncts, and stops at the first that fails or
     // fails to evaluate; the host has them, so it checks them here
-    if let Some(stop) = crate::init_order::first_live_failure::<P>(checks) {
+    if let Some(stop) = crate::init_order::first_live_failure::<P>(checks, crate::init_order::Candidates::Distinct) {
         match stop.fail {
             Live::Safety(f) => check_init::<P>(Stop { at: stop.at, item: stop.item, fail: f })?,
-            Live::Error(code) => atom_error::<P>(0, u64::from(code), true)?,
+            Live::Error(code) => return Err(stop.property_error::<P>(code).into()),
             Live::Property(k) => {
                 let name = P::meta().live.init[k].0;
-                let mut out = report(&tot, violation("initial", name), 0, None);
+                // the counts TLC has when it stops inside Init, not all of Init's
+                let cut = stop.cutoff::<P>();
+                let at_stop = Totals { gen_all: cut.generated, distinct: cut.distinct, depth: 1, ..Totals::default() };
+                let mut out = report(&at_stop, violation("initial", name), 0, None);
                 if decode {
                     match crate::trace::render_initial_property::<P>(name, stop.item) {
                         Ok(r) => {
@@ -1772,13 +1775,29 @@ mod tests {
         live_action_order, live_counter, live_counter_action, live_counter_init,
         live_unfair, live_ewd998_atd, live_review_enabled, live_review_mixed, live_strong,
         live_strong_only, live_term, live_eachdone, live_weak, pruned_seq_guard_elem,
-        pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop,
+        pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop, init_prop_error,
+        init_prop_error_pruned,
     };
+    use crate::init_order::{Cutoff, PropertyError};
 
     const CAPS: LiveCaps = LiveCaps {
         live_states: 1 << 16,
         live_edges: 1 << 20,
     };
+
+    /// The coloring pass stops inside Init on P's division by zero at x = 1 with what TLC
+    /// (2026.12.01, -workers 1) counted there: 2 generated and 2 distinct when x = 1 is kept,
+    /// 2 generated and 1 distinct when the CONSTRAINT prunes it
+    #[test]
+    fn an_initial_predicate_error_keeps_init_cutoff() {
+        fn stop<P: Spec>() -> (&'static str, Cutoff) {
+            let e = cpu::<P>(false, 1, 1 << 16, &CAPS, false, P::meta().check_deadlock).unwrap_err();
+            let p = e.downcast_ref::<PropertyError>().unwrap_or_else(|| panic!("an initial predicate's error: {e}"));
+            (p.atom, p.cutoff)
+        }
+        assert_eq!(stop::<init_prop_error::Params>(), ("P: initial predicate", Cutoff { generated: 2, distinct: 2 }));
+        assert_eq!(stop::<init_prop_error_pruned::Params>(), ("P: initial predicate", Cutoff { generated: 2, distinct: 1 }));
+    }
 
     /// Runs both passes through `cross` and returns the agreed status, property and counts
     fn agree<P: Spec>(threads: usize) -> (String, Option<String>, u64, u64) {

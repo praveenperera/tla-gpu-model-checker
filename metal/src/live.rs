@@ -20,7 +20,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 use eyre::{Result, bail, eyre};
-use warpspec_lir::meta::{InitItem, InitPropCheck, PrunedFail};
+use warpspec_lir::meta::{AtomError, AtomPhase, InitItem, InitPropCheck, PrunedFail};
 use warpspec_trace::Lasso;
 
 use crate::bfs::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, ERR_TABLE_FULL, Totals};
@@ -114,21 +114,22 @@ impl std::fmt::Display for TableFull {
 
 impl std::error::Error for TableFull {}
 
-/// Which kind of property conjunct failed outside a liveness check
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum PropertyKind {
-    /// A state predicate, on an initial state
-    Initial,
-    /// A `[][A]_v` conjunct, on a step Next generated
-    Action,
+/// Where a property conjunct failed outside a liveness check
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Violated {
+    /// A state predicate, on this initial state in Init's order
+    Initial(InitItem),
+    /// A `[][A]_v` conjunct, on a step Next generated: a shortest behavior's states, each
+    /// `words` words, from an initial state through the step that violates it
+    Action(Vec<Vec<u64>>),
 }
 
-impl PropertyKind {
+impl Violated {
     /// The runner's `kind`
-    pub fn as_str(self) -> &'static str {
+    pub fn kind(&self) -> &'static str {
         match self {
-            Self::Initial => "initial",
-            Self::Action => "action",
+            Self::Initial(_) => "initial",
+            Self::Action(_) => "action",
         }
     }
 }
@@ -140,19 +141,13 @@ pub enum Verdict {
     Holds,
     /// The search stopped on an invariant, a deadlock or an encoding overflow
     Stopped(Stop),
-    /// Evaluating the liveness atom of this label raised an error
-    AtomError(String),
+    /// Evaluating a liveness atom raised an error
+    AtomError(AtomError),
     /// Evaluating the named property's `[][A]_v` conjunct on a step raised an error, which
     /// TLC stops on as an error of the action property
     ActionError(String),
-    /// A property conjunct failed outside a liveness check. For a `[][A]_v` conjunct,
-    /// `behavior` holds a shortest behavior's states, each `words` words, from an initial
-    /// state through the step that violates it; it is empty for an initial-state conjunct
-    PropertyViolated {
-        kind: PropertyKind,
-        property: String,
-        behavior: Vec<Vec<u64>>,
-    },
+    /// A conjunct of `property` failed outside a liveness check, where `at` says
+    PropertyViolated { property: String, at: Violated },
     /// Check `check` of `property` failed, with a lasso the host checked against the graph
     Temporal {
         property: String,
@@ -928,7 +923,9 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
             )),
         )
     };
-    let atom = |base: u32, code: u32| Verdict::AtomError(live.atom_name(base, code).to_string());
+    let atom = |base: u32, code: u32, phase: AtomPhase| {
+        Verdict::AtomError(live.atom_error(base, code, phase))
+    };
     let reset_mins = |run: &Run| {
         // SAFETY: nothing is queued
         let c = unsafe { run.ctl.slice_mut::<u32>(R_WORDS) };
@@ -998,13 +995,13 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                         InitPropCheck::Holds => {}
                         InitPropCheck::Violated(idx) => {
                             return Ok(Some(Verdict::PropertyViolated {
-                                kind: PropertyKind::Initial,
                                 property: live.init[idx].0.clone(),
-                                behavior: Vec::new(),
+                                at: Violated::Initial(item),
                             }));
                         }
+                        // an initial predicate, which TLC evaluates as it computes Init
                         InitPropCheck::Error(e) => {
-                            return Ok(Some(atom(0, e)));
+                            return Ok(Some(atom(0, e, AtomPhase::Init)));
                         }
                     }
                 }
@@ -1034,13 +1031,12 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                         {
                             if is_err {
                                 let a = live.init.get(idx).map_or(0, |&(_, a)| a + 1);
-                                return Ok(Some(atom(0, a)));
+                                return Ok(Some(atom(0, a, AtomPhase::Init)));
                             }
                             if let Some((name, _)) = live.init.get(idx) {
                                 return Ok(Some(Verdict::PropertyViolated {
-                                    kind: PropertyKind::Initial,
                                     property: name.clone(),
-                                    behavior: Vec::new(),
+                                    at: Violated::Initial(item),
                                 }));
                             }
                         }
@@ -1052,8 +1048,9 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     if let Some(v) = stop(&c)? {
         return Ok(Some(v));
     }
+    // an ordinary temporal atom, which TLC evaluates once Init is checked
     if let Some(e) = (0..n_init).map(|id| init_err[2 * id]).find(|&e| e != 0) {
-        return Ok(Some(atom(0, e)));
+        return Ok(Some(atom(0, e, AtomPhase::Search)));
     }
 
     let (mut lo, mut hi) = (0u32, c[R_STATES]);
@@ -1107,9 +1104,12 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
             let (name, _) = &live.action[(key / 2) as usize];
             return Ok(Some(if key % 2 == 0 {
                 Verdict::PropertyViolated {
-                    kind: PropertyKind::Action,
                     property: name.clone(),
-                    behavior: run.action_behavior((key / 2) as usize, edges, c[R_EDGES]),
+                    at: Violated::Action(run.action_behavior(
+                        (key / 2) as usize,
+                        edges,
+                        c[R_EDGES],
+                    )),
                 }
             } else {
                 Verdict::ActionError(name.clone())
@@ -1118,7 +1118,7 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
         for (kind, base) in [(1, live.state_atoms), (2, 0)] {
             if let Some((a, b)) = failures(&c, kind) {
                 return Ok(Some(if a == b {
-                    atom(base, a)
+                    atom(base, a, AtomPhase::Search)
                 } else {
                     let err =
                         |x| format!("fails evaluating liveness atom {}", live.atom_name(base, x));

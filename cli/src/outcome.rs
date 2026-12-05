@@ -1395,6 +1395,20 @@ enum CheckerError {
     Other(String),
 }
 
+/// The checker error a GPU liveness pass reports for `e`, in the CPU runner's words, which
+/// [`parse_errors`] reads back: an initial predicate's error carries Init's phase, as TLC
+/// stops inside Init on it (exit 75), and any other atom's is an error of the search (exit 76)
+pub fn liveness_atom_error(e: &warpspec_lir::meta::AtomError) -> String {
+    let on = match e.phase {
+        warpspec_lir::meta::AtomPhase::Init => tla_gpu_host::generated::INIT_SUFFIX,
+        warpspec_lir::meta::AtomPhase::Search => "",
+    };
+    format!(
+        "checker error: error evaluating liveness atom {}{on}",
+        e.atom
+    )
+}
+
 /// The errors of a `checker error:` list, in order
 fn parse_errors(errs: &str) -> Vec<CheckerError> {
     let mut parsed: Vec<CheckerError> = Vec::new();
@@ -1568,6 +1582,32 @@ mod tests {
         assert!(
             matches!(parse_generator_failure(stderr_gen, Some(1)), Verdict::Error(EvalError::Assumption(ref m)) if m == "Assumption line 3, col 8 to line 3, col 12 of module M is false")
         );
+    }
+
+    #[test]
+    fn gpu_liveness_atom_errors_keep_their_phase() {
+        use warpspec_lir::meta::{AtomError, AtomPhase};
+        let parsed = |phase| {
+            let e = AtomError {
+                atom: "P: initial predicate".to_string(),
+                phase,
+            };
+            parse_runner(false, "", &format!("Error: {}", liveness_atom_error(&e))).verdict
+        };
+        // an initial predicate's error stops TLC inside Init, exit 75
+        let init = parsed(AtomPhase::Init);
+        assert!(
+            matches!(&init, Verdict::Error(EvalError::InitInvariant(n)) if n == "P: initial predicate"),
+            "{init:?}"
+        );
+        assert_eq!(init.exit_code(), 75);
+        // any other atom's is an error of the search, exit 76
+        let search = parsed(AtomPhase::Search);
+        assert!(
+            matches!(&search, Verdict::Error(EvalError::Invariant(n)) if n == "P: initial predicate"),
+            "{search:?}"
+        );
+        assert_eq!(search.exit_code(), 76);
     }
 
     #[test]

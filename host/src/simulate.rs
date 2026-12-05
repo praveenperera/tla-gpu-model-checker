@@ -562,14 +562,15 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
     };
 
     // TLC checks every initial state in Init's order before it walks from any, so a failing
-    // one stops the run whatever the seed, the CONSTRAINT's pruned ones included
+    // one stops the run whatever the seed, the CONSTRAINT's pruned ones and each state of a
+    // SYMMETRY or VIEW class included
     crate::rt::set_thread_level(Some(0));
     let item_end = |item: crate::init_order::Item| match item {
         crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
     };
     if props && !live.init.is_empty() {
-        if let Some(stop) = crate::init_order::first_live_failure::<P>(trace::PrunedChecks::Checked) {
+        if let Some(stop) = crate::init_order::first_live_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
             let (states, end) = item_end(stop.item);
             let fault = match stop.fail {
                 crate::init_order::Live::Safety(f) => Fault::Safety { err: f.err, code: f.inv },
@@ -582,7 +583,7 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
             let f = Failure { trace_id: 0, fault, states, end, regs: Vec::new() };
             return finish::<P>(f, traced, summary(&Tally::default(), None));
         }
-    } else if let Some(stop) = crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked) {
+    } else if let Some(stop) = crate::init_order::first_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
         let (states, end) = item_end(stop.item);
         let f = Failure {
             trace_id: 0,
@@ -737,7 +738,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
     };
 
     // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, init_item: None })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, init_item: None, cutoff: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

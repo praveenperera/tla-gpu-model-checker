@@ -238,8 +238,8 @@ pub fn run(
             // the same failure the safety search's kernels stop on, so the GPU can trace it
             ran.stop = Some(stop);
         }
-        Verdict::AtomError(name) => {
-            ran.stderr = format!("Error: checker error: error evaluating liveness atom {name}");
+        Verdict::AtomError(e) => {
+            ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
         }
         Verdict::PropertyViolated { kind, property } => {
             summary["status"] = json!("property_violated");

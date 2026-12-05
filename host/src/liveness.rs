@@ -711,10 +711,10 @@ fn explore<P: Spec>(
     // TLC checks each initial state as Init generates it, kept or pruned, its invariants and
     // then each PROPERTY's state-predicate conjuncts, and stops at the first that fails or
     // fails to evaluate
-    if safety && let Some(stop) = crate::init_order::first_live_failure::<P>(PrunedChecks::Checked) {
+    if safety && let Some(stop) = crate::init_order::first_live_failure::<P>(PrunedChecks::Checked, crate::init_order::Candidates::Distinct) {
         match stop.fail {
             Live::Safety(f) => check_init::<P>(Stop { at: stop.at, item: stop.item, fail: f })?,
-            Live::Error(code) => atom_error::<P>(0, code, true)?,
+            Live::Error(code) => return Err(stop.property_error::<P>(code).into()),
             Live::Property(k) => {
                 let name = P::meta().live.init[k].0;
                 let v = Violation {
@@ -723,7 +723,10 @@ fn explore<P: Spec>(
                     property: name,
                     lasso: None,
                 };
-                let mut out = report::<P>(tot, (g.states(), g.edges()), start, v.json(), None, mem);
+                // the counts TLC has when it stops inside Init, not all of Init's
+                let cut = stop.cutoff::<P>();
+                let at_stop = Totals { gen_all: cut.generated, distinct: cut.distinct, depth: 1, ..Totals::default() };
+                let mut out = report::<P>(&at_stop, (g.states(), g.edges()), start, v.json(), None, mem);
                 // render both kept and pruned initial states, as TLC prints the failing state
                 if let Some(text) = text {
                     match render_initial_property::<P>(name, stop.item) {
@@ -1146,8 +1149,9 @@ mod tests {
     use super::*;
     use crate::generated::{
         live_action_order, live_anglestutter, live_counter, live_counter_action, live_counter_init, live_eachdone, live_ewd998_atd, live_idle, live_loop, live_review_enabled, live_review_mixed, live_stayslow, live_strong, live_strong_only, live_term, live_unfair, live_weak,
-        pruned_seq_guard_elem, pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop,
+        pruned_seq_guard_elem, pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop, init_prop_error, init_prop_error_pruned,
     };
+    use crate::init_order::{Cutoff, PropertyError};
     use crate::trace::tests::{TlcLoop, canon, tlc_lasso};
 
     /// The pass in memory, with no budget to pass
@@ -1406,6 +1410,24 @@ mod tests {
         assert_eq!((l.stem, l.cycle), (vec![s(0)], vec![s(1), s(2)]));
         let stutter = Lasso::new(vec![s(0)], vec![s(0), s(0)]).unwrap();
         assert_eq!((stutter.stem_steps(), stutter.cycle_steps()), (0, 1));
+    }
+
+    #[test]
+    fn an_initial_predicate_error_keeps_init_cutoff() {
+        // TLC (2026.12.01, -workers 1) stops inside Init on P's division by zero at x = 1 with
+        // exit 75: 2 generated, 2 distinct and 2 left on the queue when x = 1 is kept, 2
+        // generated, 1 distinct and 1 left when the CONSTRAINT prunes it
+        fn stop<P: Spec>(spill: &LiveSpill) -> (String, &'static str, Cutoff) {
+            let e = quiet::<P>(spill).unwrap_err();
+            let p = e.downcast_ref::<PropertyError>().unwrap_or_else(|| panic!("an initial predicate's error: {e}"));
+            (e.to_string(), p.atom, p.cutoff)
+        }
+        let msg = "checker error: error evaluating liveness atom P: initial predicate on an initial state";
+        for spill in [in_memory(), forced()] {
+            assert_eq!(stop::<init_prop_error::Params>(&spill), (msg.to_string(), "P: initial predicate", Cutoff { generated: 2, distinct: 2 }));
+            assert_eq!(stop::<init_prop_error_pruned::Params>(&spill), (msg.to_string(), "P: initial predicate", Cutoff { generated: 2, distinct: 1 }));
+        }
+        assert_eq!(Cutoff { generated: 2, distinct: 1 }.stopped_bfs(), json!({"depth": 1, "generated": 2, "distinct": 1, "queue": 1, "init": null}));
     }
 
     #[test]

@@ -244,15 +244,19 @@ Late == x # 2
     }
 }
 
-/// x = 1, which the CONSTRAINT prunes, divides by zero in Prop's initial predicate. TLC
-/// (2026.11.28, `-workers 1`) stops in Init on the error with exit 75, not on a false property,
-/// whether the liveness pass keeps its graph in memory or spills it
+/// x = 1 divides by zero in Prop's initial predicate. TLC (2026.12.01, `-workers 1`) stops in
+/// Init on the error with exit 75, not on a false property, and reports its totals there,
+/// whether the liveness pass keeps its graph in memory or spills it: 2 generated, 2 distinct
+/// and 2 left on the queue when x = 1 is kept (`KeptPropError`), and 2 generated, 1 distinct
+/// and 1 left when the CONSTRAINT prunes it (`PrunedPropError`), at depth 1
 #[test]
 fn a_pruned_initial_property_error_is_an_evaluation_error() {
     let dir = tempfile::tempdir().expect("temp dir");
     let spill = dir.path().join("spill");
     std::fs::create_dir_all(&spill).expect("spill dir");
-    let tla = "---- MODULE PrunedPropError ----
+    let tla = |name: &str| {
+        format!(
+            "---- MODULE {name} ----
 EXTENDS Integers
 VARIABLE x
 Init == x \\in 0..2
@@ -261,18 +265,73 @@ Small == x # 1
 Bad == IF x = 1 THEN 1 \\div (x - 1) = 1 ELSE TRUE
 Prop == Bad /\\ []<>(x # 1)
 ====
-";
-    let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Small\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n";
-    for b in BACKENDS {
-        for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
-            let (code, v) = check(dir.path(), "PrunedPropError", tla, cfg, b, extra);
-            assert_eq!(code, Some(75), "{b} {extra:?}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{b} {extra:?}: {v}");
-            assert_eq!(
-                v["error"]["invariant"], "Prop: initial predicate",
-                "{b} {extra:?}: {v}"
+"
+        )
+    };
+    let cases = [
+        (
+            "PrunedPropError",
+            "INIT Init\nNEXT Next\nCONSTRAINT Small\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            (2, 1),
+        ),
+        (
+            "KeptPropError",
+            "INIT Init\nNEXT Next\nPROPERTY Prop\nCHECK_DEADLOCK FALSE\n",
+            (2, 2),
+        ),
+    ];
+    for (name, cfg, (generated, distinct)) in cases {
+        let tla = tla(name);
+        let (spec, conf) = write_spec(dir.path(), name, &tla, cfg);
+        for b in BACKENDS {
+            for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+                let (code, v) = check(dir.path(), name, &tla, cfg, b, extra);
+                assert_eq!(code, Some(75), "{name} {b} {extra:?}: {v}");
+                assert_eq!(
+                    v["error"]["kind"], "evaluation",
+                    "{name} {b} {extra:?}: {v}"
+                );
+                assert_eq!(
+                    v["error"]["invariant"], "Prop: initial predicate",
+                    "{name} {b} {extra:?}: {v}"
+                );
+                assert!(v["violation"].is_null(), "{name} {b} {extra:?}: {v}");
+                assert_eq!(
+                    v["runner"]["stopped_bfs"],
+                    serde_json::json!({
+                        "depth": 1, "generated": generated, "distinct": distinct,
+                        "queue": distinct, "init": null,
+                    }),
+                    "{name} {b} {extra:?}: {v}"
+                );
+            }
+            let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+                .args(["tlc", "-workers", "1", "-config", arg(&conf), arg(&spec)])
+                .env("WARPSPEC_CACHE_DIR", cache_dir())
+                .env("WARPSPEC_GEN", generator())
+                .env("WARPSPEC_NO_GPU", "1")
+                .env("WARPSPEC_CPU_BACKEND", b)
+                .current_dir(repo())
+                .output()
+                .expect("run warpspec tlc");
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(75), "{name} {b} tlc:\n{text}");
+            assert!(
+                text.contains(
+                    "Evaluating invariant Prop: initial predicate failed on an initial state"
+                ),
+                "{name} {b} tlc:\n{text}"
             );
-            assert!(v["violation"].is_null(), "{b} {extra:?}: {v}");
+            assert!(
+                text.contains(&format!(
+                    "{generated} states generated, {distinct} distinct states found, {distinct} states left on queue.\nThe depth of the complete state graph search is 1."
+                )),
+                "{name} {b} tlc:\n{text}"
+            );
+            assert!(
+                !text.contains("Finished computing initial states"),
+                "{name} {b} tlc:\n{text}"
+            );
         }
     }
 }
@@ -573,5 +632,52 @@ Inv == x # 0
             text.contains("4 states generated, 1 distinct states found, 0 states left on queue."),
             "{b} tlc:\n{text}"
         );
+    }
+}
+
+/// `p = b` is the second state of the one SYMMETRY class Init generates and violates Inv.
+/// TLC's simulator (2026.12.01, `-workers 1 -simulate num=1 -depth 2 -seed 1`) checks each
+/// initial state, not one per class, and exits 12 on `p = b`, with or without a PROPERTY
+/// whose initial predicate holds, while its exhaustive search checks only `p = a` and passes
+#[test]
+fn simulation_checks_every_initial_state_of_a_symmetry_class() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE SimOrbit ----
+EXTENDS TLC
+CONSTANTS a, b
+VARIABLE p
+Init == p = a \\/ p = b
+Next == UNCHANGED p
+Inv == p = a
+Perms == Permutations({a, b})
+Prop == (p \\in {a, b}) /\\ []<>(p \\in {a, b})
+====
+";
+    let safety = "CONSTANTS a = a\n          b = b\nINIT Init\nNEXT Next\nSYMMETRY Perms\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n";
+    let live = format!("{safety}PROPERTY Prop\n");
+    let sim = [
+        "--simulate",
+        "--num-traces",
+        "1",
+        "--depth",
+        "2",
+        "--seed",
+        "1",
+    ];
+    for b in BACKENDS {
+        for cfg in [safety, live.as_str()] {
+            let (code, v) = check(dir.path(), "SimOrbit", tla, cfg, b, &sim);
+            assert_eq!(code, Some(12), "{b} {cfg}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{b} {cfg}: {v}");
+            let trace = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a trace: {v}"));
+            assert_eq!(trace.len(), 1, "{b} {cfg}: {v}");
+            assert_eq!(trace[0]["vars"]["p"], "b", "{b} {cfg}: {v}");
+        }
+        // the search keeps one state of the class, `p = a`, and passes as TLC's does
+        let (code, v) = check(dir.path(), "SimOrbit", tla, safety, b, &[]);
+        assert_eq!(code, Some(0), "{b} search: {v}");
+        assert_eq!(counts(&v), (1, 3, 1), "{b} search: {v}");
     }
 }

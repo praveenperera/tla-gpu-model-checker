@@ -14,7 +14,7 @@ use warpspec_cuda::{Model, ModelMeta};
 use warpspec_lir::Dialect;
 use warpspec_lir::interp::{self, Interp, Value};
 use warpspec_lir::ir::Int;
-use warpspec_lir::meta::Liveness;
+use warpspec_lir::meta::{AtomError, AtomPhase, Liveness};
 use warpspec_ptx::Target;
 use warpspec_ptx::host::{Machine, Program};
 
@@ -451,8 +451,8 @@ fn launch_parameter_counts_are_the_kernels() {
 }
 
 /// The CUDA liveness pass checks initial invariants and initial-state PROPERTY predicates in
-/// Init's generation order (`init_at`), matching TLC on PropOrder, UnseenAtomError, PropPruned,
-/// and InitOrderLive (on warpspec-ptx's host simulator)
+/// Init's generation order (`init_at`), matching TLC on PropOrder, UnseenAtomError,
+/// KeptPropError, PropCounts, PropPruned, and InitOrderLive (on warpspec-ptx's host simulator)
 #[test]
 fn init_order_and_initial_properties_match_tlc() {
     let run_fixture = |name: &str| {
@@ -482,10 +482,33 @@ fn init_order_and_initial_properties_match_tlc() {
         }
     );
 
-    // UnseenAtomError: P's erroring temporal atom does not falsely trip Q's true init predicate
+    // UnseenAtomError: P's erroring temporal atom does not falsely trip Q's true init predicate,
+    // and TLC evaluates it once Init is checked (exit 76)
     assert_eq!(
         run_fixture("unseen_atom_error").verdict,
-        Verdict::AtomError("P: state predicate 0".into())
+        Verdict::AtomError(AtomError {
+            atom: "P: state predicate 0".into(),
+            phase: AtomPhase::Search,
+        })
+    );
+
+    // KeptPropError: P's initial predicate divides by zero on the kept x = 1, which stops TLC
+    // inside Init (exit 75), so the error carries Init's phase
+    assert_eq!(
+        run_fixture("kept_prop_error").verdict,
+        Verdict::AtomError(AtomError {
+            atom: "P: initial predicate".into(),
+            phase: AtomPhase::Init,
+        })
+    );
+
+    // PropCounts: x = 1, Init's second state, is the first P's initial predicate is false on
+    assert_eq!(
+        run_fixture("prop_counts").verdict,
+        Verdict::PropertyViolated {
+            kind: live::PropertyKind::Initial,
+            property: "P".into(),
+        }
     );
 
     // PropPruned: CUDA liveness refuses models whose CONSTRAINT prunes states checked against

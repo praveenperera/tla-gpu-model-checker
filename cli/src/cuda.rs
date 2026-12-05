@@ -1049,6 +1049,35 @@ mod tests {
         assert_eq!(summary["extra"]["table_grows"], grows);
     }
 
+    /// An error in an initial predicate the CUDA liveness pass reports keeps Init's phase, so
+    /// the CPU runner, rerun for its trace, finds the same failure (exit 75) rather than the
+    /// check stopping on a disagreement between the two
+    #[test]
+    fn an_initial_predicate_error_agrees_with_the_cpu_rerun() {
+        use warpspec_lir::meta::{AtomError, AtomPhase};
+        let cpu = parse_runner(
+            false,
+            "",
+            "Error: checker error: error evaluating liveness atom P: initial predicate on an initial state\n",
+        )
+        .verdict;
+        let gpu = |phase| {
+            let e = AtomError {
+                atom: "P: initial predicate".into(),
+                phase,
+            };
+            parse_runner(
+                false,
+                "",
+                &format!("Error: {}", crate::outcome::liveness_atom_error(&e)),
+            )
+            .verdict
+        };
+        assert_eq!(cpu.exit_code(), 75);
+        assert!(same_failure(&gpu(AtomPhase::Init), &cpu));
+        assert!(!same_failure(&gpu(AtomPhase::Search), &cpu));
+    }
+
     /// `--no-deadlock` reaches the GPU kernels as their runtime flag, the cfg's
     /// CHECK_DEADLOCK otherwise, and `--gpu-device` picks the device
     #[test]
