@@ -2116,10 +2116,8 @@ impl<'a> Gen<'a> {
             }
             Sym::Any => V::C(CV::Bool(true)),
             // TLC stops on a function tested against a set of numbers, strings or sets
-            Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) => {
-                self.check(cx, "false".into(), Kind::Error);
-                V::C(CV::Bool(false))
-            }
+            Sym::Nat | Sym::Int | Sym::Str => self.shapeless(cx, x),
+            Sym::Subset(_) => self.non_set(cx),
         })
     }
 
@@ -2133,10 +2131,7 @@ impl<'a> Gen<'a> {
             SetX::FuncSet(d, c) => self.map_in_fns(cx, keys, dom, vals, d, |_| Some(c.clone()))?,
             SetX::Product(ss) => self.map_in_product(cx, keys, dom, vals, ss)?,
             SetX::RecSet(fs) => self.map_in_rec(cx, keys, dom, vals, fs)?,
-            SetX::Subset(_) => {
-                self.check(cx, "false".into(), Kind::Error);
-                V::C(CV::Bool(false))
-            }
+            SetX::Subset(_) => self.non_set(cx),
             SetX::Guarded(_) => return self.mem_guarded(cx, x, sx),
         })
     }

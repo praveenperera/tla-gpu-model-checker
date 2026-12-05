@@ -5609,6 +5609,11 @@ impl<'a> Gen<'a> {
                 {
                     return self.mem_sym(cx, x, &Sym::Subset(CV::Set(b)));
                 }
+                if let E(u, _) = x
+                    && sc.powerset_base().is_some()
+                {
+                    return self.enum_mem(cx, x, &u.list, sc);
+                }
                 let xs = sc.elems()?;
                 if let Map { keys, dom, vals } = x {
                     return self.map_in_listed(cx, keys, dom, vals, xs);
@@ -5868,26 +5873,16 @@ impl<'a> Gen<'a> {
             return self.map_in_x(cx, x, sx);
         }
         // an enum (say of records with different fields) is in the set when it is one of its
-        // members that is
+        // members that is, each tested only where x holds it so its checks and errors stay
+        // guarded by that tag
         if let E(u, _) = x {
             let mut acc = C(CV::Bool(false));
             for m in u.list.clone() {
-                let inside = match self.mem_x(cx, &C(m.clone()), sx) {
-                    Ok(v) => v,
-                    // a member TLC cannot test, such as a non-function against a function
-                    // set, is its error where x holds it
-                    Err(e) if e.starts_with(crate::cv::EVAL_ERROR) => {
-                        let hit = self.eq(cx, x, &C(m))?;
-                        let ok = self.not(cx, hit)?;
-                        self.check(cx, bv(&ok)?, Kind::Error);
-                        continue;
-                    }
-                    Err(e) => return Err(e),
-                };
+                let hit = self.eq(cx, x, &C(m.clone()))?;
+                let inside = self.test_reached(cx, &hit, |cx| self.mem_x(cx, &C(m), sx))?;
                 if matches!(inside, C(CV::Bool(false))) {
                     continue;
                 }
-                let hit = self.eq(cx, x, &C(m))?;
                 let both = self.and(cx, hit, inside)?;
                 acc = self.or(cx, acc, both)?;
             }
@@ -5928,10 +5923,10 @@ impl<'a> Gen<'a> {
                     return match x {
                         Seq(..) => Err("membership of a packed sequence in a function set".into()),
                         // TLC's error whatever the domain, as for a constant domain
-                        C(c) => c.outside_fn_set().map(|b| C(CV::Bool(b))),
+                        C(c) if self.raising() => c.outside_fn_set().map(|b| C(CV::Bool(b))),
+                        C(_) => Ok(C(CV::Bool(false))),
                         I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_) => {
-                            self.check(cx, "false".into(), Kind::Error);
-                            Ok(C(CV::Bool(false)))
+                            Ok(self.shapeless(cx, x))
                         }
                         _ => Ok(C(CV::Bool(false))),
                     };
@@ -5952,14 +5947,17 @@ impl<'a> Gen<'a> {
                 all(self, cx, same, g.into_iter().map(|(_, v)| (v, c)).collect())
             }
             SetX::Guarded(_) => unreachable!(),
-            SetX::Subset(_) if !surely_set(x) => Ok(self.shapeless(cx, x)),
+            SetX::Subset(_) if !surely_set(x) => Ok(self.non_set(cx)),
             SetX::Subset(s) => self.subseteq(cx, x, s),
             SetX::RecSet(fs) => {
                 let Some(rf) = rec_fields(x) else {
-                    // the empty function is the empty record, which no record set holds, and
-                    // TLC stops on anything else it cannot take as a record
+                    if let Seq(t, c) = x {
+                        return self.seq_in_rec_set(cx, t, c, fs.is_empty());
+                    }
+                    // the empty function is the empty record, which no nonempty record set holds,
+                    // and TLC stops on anything else it cannot take as a record
                     if graph(x).is_some_and(|g| g.is_empty()) {
-                        return Ok(C(CV::Bool(false)));
+                        return Ok(C(CV::Bool(fs.is_empty())));
                     }
                     return Ok(self.shapeless(cx, x));
                 };
@@ -6405,11 +6403,13 @@ impl<'a> Gen<'a> {
                 }
                 let g = match (graph(x), x) {
                     (Some(g), _) => g,
-                    (None, C(c)) => return c.outside_fn_set().map(|b| C(CV::Bool(b))),
+                    (None, C(c)) if self.raising() => {
+                        return c.outside_fn_set().map(|b| C(CV::Bool(b)));
+                    }
+                    (None, C(_)) => return Ok(C(CV::Bool(false))),
                     // an integer, Boolean or set is no function, TLC's error where it is reached
                     (None, I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_)) => {
-                        self.check(cx, "false".into(), Kind::Error);
-                        return Ok(C(CV::Bool(false)));
+                        return Ok(self.shapeless(cx, x));
                     }
                     (None, _) => return Ok(C(CV::Bool(false))),
                 };
@@ -6485,8 +6485,8 @@ impl<'a> Gen<'a> {
                     xs.iter().map(|y| (y.clone(), b.clone())).collect(),
                 )?,
                 X(_) => self.subseteq(cx, x, &C(b.clone()))?,
-                // TLC stops on anything but a set
-                _ => self.shapeless(cx, x),
+                // TLC stops on anything but a set, an untyped model value included
+                _ => self.non_set(cx),
             },
             Sym::RecSet(fs) => match x {
                 Var(..) => {
@@ -6509,17 +6509,9 @@ impl<'a> Gen<'a> {
                         .zip(sorted.into_iter().map(|(_, s)| s));
                     all(self, cx, pairs.collect())?
                 }
-                // the empty function is the empty record, which no record set holds
-                _ if graph(x).is_some_and(|g| g.is_empty()) => C(CV::Bool(false)),
-                Seq(t, c) => {
-                    // only the empty sequence is a record, TLC's error for any other
-                    let len = self.seq_len(cx, t, c);
-                    let empty = self.eq(cx, &len, &C(CV::Int(0)))?;
-                    if self.raising() {
-                        self.check(cx, bv(&empty)?, Kind::Error);
-                    }
-                    C(CV::Bool(false))
-                }
+                // the empty function is the empty record, which no nonempty record set holds
+                _ if graph(x).is_some_and(|g| g.is_empty()) => C(CV::Bool(fs.is_empty())),
+                Seq(t, c) => self.seq_in_rec_set(cx, t, c, fs.is_empty())?,
                 // TLC stops on anything it cannot take as a record
                 _ => self.shapeless(cx, x),
             },
@@ -6650,6 +6642,21 @@ impl<'a> Gen<'a> {
             ok => self.check(cx, bv(&ok)?, Kind::Error),
         }
         self.seq_at(cx, t, c, i)
+    }
+
+    /// Whether packed sequence `c` lies in a record set: only the empty sequence is a record
+    /// (the empty record), and TLC stops on any nonempty sequence as a non-record
+    fn seq_in_rec_set(&self, cx: &mut Cx, t: &Ty, c: &str, empty_fields: bool) -> R<V> {
+        let len = self.seq_len(cx, t, c);
+        let empty = self.eq(cx, &len, &V::C(CV::Int(0)))?;
+        if self.raising() {
+            self.check(cx, bv(&empty)?, Kind::Error);
+        }
+        Ok(if empty_fields {
+            empty
+        } else {
+            V::C(CV::Bool(false))
+        })
     }
 
     /// Whether packed sequence `c` has one element per set in `sets`, each in its set: its

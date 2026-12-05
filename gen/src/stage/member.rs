@@ -750,6 +750,16 @@ impl<'a> Gen<'a> {
         V::C(CV::Bool(false))
     }
 
+    /// Runtime `x`, which holds no set, against `SUBSET`: outside it, and TLC's error where
+    /// it is reached, unless membership is quiet; unlike other described sets, TLC stops on
+    /// an untyped model value here too
+    pub(crate) fn non_set(&self, cx: &mut Cx) -> V {
+        if self.raising() {
+            self.check(cx, "false".into(), Kind::Error);
+        }
+        V::C(CV::Bool(false))
+    }
+
     /// Runtime `x`, an index into the members of universe `u`, against described set `s`:
     /// in it where the member it holds is, with TLC's error where testing that member
     /// stops TLC and a stop where whether it does depends on TLC's order

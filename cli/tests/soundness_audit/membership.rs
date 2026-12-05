@@ -274,3 +274,157 @@ fn membership_tlc_decides_by_its_order_stops_the_run() {
         }
     }
 }
+
+/// Checks a full spec across both CPU backends and exact, compact, and spilled storage modes
+fn check_all_modes(
+    dir: &Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    mut assert_case: impl FnMut(&str, Option<i32>, &Value),
+) {
+    let (spec, conf) = write_spec(dir, name, tla, cfg);
+    let spill = dir.join(format!("spill-{name}"));
+    let spill_s = arg(&spill).to_string();
+    let modes: [(&str, &[&str]); 3] = [
+        ("exact", &[]),
+        ("compact", &["--compact", "16"]),
+        (
+            "spill",
+            &["--compact", "16", "--spill", &spill_s, "--spill-ram", "0"],
+        ),
+    ];
+    for backend in BACKENDS {
+        for (label, extra) in modes {
+            if label == "spill" {
+                // each spilling run starts from an empty directory
+                let _ = std::fs::remove_dir_all(&spill);
+            }
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ];
+            args.extend_from_slice(extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("{name} {backend} {label}");
+            assert_case(&at, out.status.code(), &v);
+        }
+    }
+}
+
+/// TLC has no untyped-model-value exemption for `SUBSET`: testing `M` against a runtime
+/// powerset stops with exit 75, whether the base is a literal `{v}` or a variable `v`
+#[test]
+fn runtime_powerset_rejects_untyped_model_value() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        (
+            "ModelRuntimeSubset",
+            r"v \in 0..1",
+            r"M \notin SUBSET {v}",
+            "0",
+        ),
+        (
+            "ModelRuntimeBase",
+            r"v \in {{0}, {1}}",
+            r"M \notin SUBSET v",
+            "{0}",
+        ),
+    ];
+    for (name, init, inv, state) in cases {
+        let tla = format!(
+            "---- MODULE {name} ----\nEXTENDS Naturals, Sequences\nCONSTANT M\nVARIABLE v\nInit == {init}\nNext == UNCHANGED v\nInv == {inv}\n====\n"
+        );
+        let cfg = "CONSTANT M = M\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+        check_all_modes(dir.path(), name, &tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(first(v), json!(state), "{at}: {v}");
+        });
+    }
+    // enum holding M and {0}: guarded away from M passes, reaching M stops with exit 75
+    let guarded_tla = "---- MODULE EnumRuntimeSubsetGuarded ----\nEXTENDS Naturals, Sequences\nCONSTANT M\nVARIABLE v, w\nInit == v \\in {M, {0}} /\\ w \\in 0..1\nNext == UNCHANGED <<v, w>>\nTypeOK == v \\in {M, {0}} /\\ w \\in 0..1\nInv == (v = {0}) => v \\in SUBSET {0, w}\n====\n";
+    let cfg = "CONSTANT M = M\nINIT Init\nNEXT Next\nINVARIANT TypeOK\nINVARIANT Inv\n";
+    check_all_modes(
+        dir.path(),
+        "EnumRuntimeSubsetGuarded",
+        guarded_tla,
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), (4, 8, 1), "{at}: {v}");
+        },
+    );
+    let reached_tla = "---- MODULE EnumRuntimeSubsetReached ----\nEXTENDS Naturals, Sequences\nCONSTANT M\nVARIABLE v, w\nInit == v \\in {M, {0}} /\\ w \\in 0..1\nNext == UNCHANGED <<v, w>>\nTypeOK == v \\in {M, {0}} /\\ w \\in 0..1\nInv == (v = M) => v \\notin SUBSET {0, w}\n====\n";
+    check_all_modes(
+        dir.path(),
+        "EnumRuntimeSubsetReached",
+        reached_tla,
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(first(v), json!("M"), "{at}: {v}");
+        },
+    );
+}
+
+/// Checks raised by an unreached member of an enum variable must stay guarded by that enum's
+/// tag so valid states do not stop on a member the state does not hold
+#[test]
+fn runtime_membership_guards_unreached_enum_members() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "CONSTANT M = M\nINIT Init\nNEXT Next\nINVARIANT Inv\nINVARIANT TypeOK\n";
+    let cases = [
+        (
+            "EnumGuard",
+            "---- MODULE EnumGuard ----\nEXTENDS Naturals, Sequences\nCONSTANT M\nVARIABLE v\nInit == v \\in {M, 1}\nNext == UNCHANGED v\nTypeOK == v \\in {M, 1}\nInv == (v = M) => v \\notin ({v} \\X Nat)\n====\n",
+            (2, 4, 1),
+        ),
+        (
+            "ActionEnumGuard",
+            "---- MODULE ActionEnumGuard ----\nEXTENDS Naturals, Sequences\nCONSTANT M\nVARIABLE v\nInit == v = M\nNext == v' = 1\nTypeOK == v \\in {M, 1}\nInv == (v = M) => v \\notin ({v} \\X Nat)\n====\n",
+            (2, 3, 2),
+        ),
+    ];
+    for (name, tla, want) in cases {
+        check_all_modes(dir.path(), name, tla, cfg, |at, code, v| {
+            assert_eq!(code, Some(0), "{at}: {v}");
+            assert_eq!(v["result"], "ok", "{at}: {v}");
+            assert_eq!(counts(v), want, "{at}: {v}");
+        });
+    }
+}
+
+/// The empty packed sequence is the empty record in TLC, outside a nonempty record set
+/// without error; only a reached nonempty sequence stops with exit 75
+#[test]
+fn runtime_record_set_handles_packed_sequences_by_length() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "CONSTANT M = M\nINIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let guarded = "---- MODULE EnumTupleGuard ----\nEXTENDS Naturals, Sequences\nCONSTANT M\nVARIABLE v\nInit == v \\in {<<>>, <<1>>}\nNext == UNCHANGED v\nInv == Len(v) = 0 => v \\notin [a : {v}]\n====\n";
+    check_all_modes(dir.path(), "EnumTupleGuard", guarded, cfg, |at, code, v| {
+        assert_eq!(code, Some(0), "{at}: {v}");
+        assert_eq!(v["result"], "ok", "{at}: {v}");
+        assert_eq!(counts(v), (2, 4, 1), "{at}: {v}");
+    });
+    let unguarded = "---- MODULE SeqNonemptyRuntimeRecSet ----\nEXTENDS Naturals, Sequences\nCONSTANT M\nVARIABLE v\nInit == v \\in {<<>>, <<1>>}\nNext == UNCHANGED v\nInv == v \\notin [a : {v}]\n====\n";
+    check_all_modes(
+        dir.path(),
+        "SeqNonemptyRuntimeRecSet",
+        unguarded,
+        cfg,
+        |at, code, v| {
+            assert_eq!(code, Some(75), "{at}: {v}");
+            assert_eq!(v["result"], "error", "{at}: {v}");
+            assert_eq!(first(v), json!("<<1>>"), "{at}: {v}");
+        },
+    );
+}
