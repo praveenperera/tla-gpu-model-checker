@@ -136,5 +136,128 @@ fn warpspec_java_reads_the_command_lines_system_properties() {
             "{backend}: {}",
             text(&cdot_off)
         );
+        // absent `-Dtlc2.tool.impl.Tool.cdot` under `warpspec java` also refuses `\cdot`,
+        // matching plain `java -cp tla2tools.jar tlc2.TLC`
+        let cdot_absent = java(dir.path(), backend, &[], "Cdot.tla");
+        assert_eq!(
+            cdot_absent.status.code(),
+            Some(1),
+            "{backend}: {}",
+            text(&cdot_absent)
+        );
+        assert!(
+            text(&cdot_absent).contains("action composition"),
+            "{backend}: {}",
+            text(&cdot_absent)
+        );
+        let cdot_on = java(
+            dir.path(),
+            backend,
+            &["-Dtlc2.tool.impl.Tool.cdot=true"],
+            "Cdot.tla",
+        );
+        assert_eq!(
+            cdot_on.status.code(),
+            Some(0),
+            "{backend}: {}",
+            text(&cdot_on)
+        );
+        assert!(
+            text(&cdot_on).contains("5 states generated, 3 distinct states found"),
+            "{backend}: {}",
+            text(&cdot_on)
+        );
+    }
+}
+
+/// Under `warpspec java` with no `-Dtlc2.tool.impl.Tool.cdot`, TLC's `System.getProperty`
+/// returns the bare key `"-Dtlc2.tool.impl.Tool.cdot"`, so `Inv` fails on the initial state
+/// `x = 0` (exit 12), while `warpspec check` (native profile) and `warpspec java` with
+/// `=true` both pass (exit 0). Sharing one cache directory across all four invocations keeps
+/// their generations isolated
+#[test]
+fn warpspec_java_without_cdot_property_matches_plain_java_and_isolates_cache() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let shared_cache = dir.path().join("cache");
+    std::fs::create_dir_all(&shared_cache).expect("create cache dir");
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "JvmNoCdot",
+        "---- MODULE JvmNoCdot ----\nEXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == TLCGet(\"-Dtlc2.tool.impl.Tool.cdot\") = \"true\"\n====\n",
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    let run_java = |backend: &str, jvm: &[&str]| -> Output {
+        Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("java")
+            .args(jvm)
+            .args([
+                "-cp",
+                "tla2tools.jar",
+                "tlc2.TLC",
+                "-workers",
+                "1",
+                "JvmNoCdot.tla",
+            ])
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", &shared_cache)
+            .env("WARPSPEC_NO_GPU", "1")
+            .env("WARPSPEC_CPU_BACKEND", backend)
+            .current_dir(dir.path())
+            .output()
+            .expect("run warpspec java")
+    };
+    let text = |o: &Output| String::from_utf8_lossy(&o.stdout).into_owned();
+    for backend in BACKENDS {
+        // native `warpspec check` uses the native profile (`cdot=true` -> exit 0)
+        let native = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args([
+                "check",
+                arg(&tla),
+                arg(&cfg),
+                "--cpu",
+                "--cpu-backend",
+                backend,
+                "--json",
+            ])
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_CACHE_DIR", &shared_cache)
+            .env("WARPSPEC_NO_GPU", "1")
+            .output()
+            .expect("run warpspec check");
+        let v = json(&native);
+        assert_eq!(native.status.code(), Some(0), "{backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
+
+        // `warpspec java` with no `-D` must NOT reuse native cache or synthesize `cdot=true`
+        let absent = run_java(backend, &[]);
+        assert_eq!(
+            absent.status.code(),
+            Some(12),
+            "{backend}: {}",
+            text(&absent)
+        );
+        assert!(
+            text(&absent).contains("Invariant Inv is violated by the initial state"),
+            "{backend}: {}",
+            text(&absent)
+        );
+
+        // `warpspec java` with `=true` passes
+        let on = run_java(backend, &["-Dtlc2.tool.impl.Tool.cdot=true"]);
+        assert_eq!(on.status.code(), Some(0), "{backend}: {}", text(&on));
+        assert!(
+            text(&on).contains("2 states generated, 1 distinct states found"),
+            "{backend}: {}",
+            text(&on)
+        );
+
+        // `warpspec java` with `=false` fails again
+        let off = run_java(backend, &["-Dtlc2.tool.impl.Tool.cdot=false"]);
+        assert_eq!(off.status.code(), Some(12), "{backend}: {}", text(&off));
+        assert!(
+            text(&off).contains("Invariant Inv is violated by the initial state"),
+            "{backend}: {}",
+            text(&off)
+        );
     }
 }

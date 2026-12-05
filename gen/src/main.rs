@@ -153,12 +153,15 @@ struct Args {
     #[arg(long = "ioenv", value_name = "KEY[=VALUE]")]
     ioenv: Vec<String>,
     /// `NAME=VALUE`: a Java system property the TLC run was given (`java -DNAME=VALUE`), which
-    /// `TLCGet("-DNAME")` reads; a name given twice takes its last value. Without one, TLCGet
-    /// reads the run warpspec matches: `tlc2.tool.impl.Tool.cdot` is `true`, and any other
-    /// name is unset. Setting `tlc2.tool.impl.Tool.cdot` to anything but `true` refuses a spec
-    /// that writes `\cdot`, which TLC then does not evaluate
+    /// `TLCGet("-DNAME")` reads; a name given twice takes its last value. Under `--jvm-profile
+    /// native` (the default), `tlc2.tool.impl.Tool.cdot` defaults to `true`; under `--jvm-profile
+    /// java` (`warpspec java`), only properties explicitly passed are set, matching plain Java
     #[arg(long = "jvm-property", value_name = "NAME=VALUE")]
     jvm_property: Vec<String>,
+    /// Which Java system-property defaults apply: `native` (`tlc2.tool.impl.Tool.cdot=true`
+    /// unless overridden) or `java` (only explicit `--jvm-property` values are set)
+    #[arg(long = "jvm-profile", value_enum, default_value_t = JvmProfileArg::Native)]
+    jvm_profile: JvmProfileArg,
     /// Leaves Init gives integers, by path, that stay integers when Next also stores a value
     /// of another kind there, so storing it stops the run as an overflow, rather than being
     /// typed as an enum of every value; set for leaves whose enum fails (see `generate`)
@@ -2377,9 +2380,9 @@ fn front(args: &Args) -> Result<Front> {
         .iter()
         .flat_map(|m| &m.defs)
         .any(|d| writes_cdot(&d.body));
-    if cdot && let Some(v) = jvm_properties(args)?.cdot_disabled() {
+    if cdot && let Some(reason) = jvm_properties(args)?.cdot_disabled() {
         bail!(
-            "the spec writes action composition (\\cdot), which TLC evaluates only with -D{}=true, and the command line sets it to {v:?}",
+            "the spec writes action composition (\\cdot), which TLC evaluates only with -D{}=true, and {reason}",
             const_eval::CDOT_PROPERTY
         );
     }
@@ -2543,10 +2546,30 @@ fn builtins_config(
     })
 }
 
-/// The Java system properties `args` gives (`--jvm-property`)
+/// CLI selector for [`const_eval::JvmProfile`]
+#[derive(Clone, Copy, Debug, Default, clap::ValueEnum)]
+enum JvmProfileArg {
+    #[default]
+    Native,
+    Java,
+}
+
+impl From<JvmProfileArg> for const_eval::JvmProfile {
+    fn from(arg: JvmProfileArg) -> Self {
+        match arg {
+            JvmProfileArg::Native => Self::Native,
+            JvmProfileArg::Java => Self::Java,
+        }
+    }
+}
+
+/// The Java system properties `args` gives (`--jvm-profile` and `--jvm-property`)
 fn jvm_properties(args: &Args) -> Result<const_eval::JvmProperties> {
-    const_eval::JvmProperties::parse(args.jvm_property.iter().map(String::as_str))
-        .map_err(|m| eyre!(m))
+    const_eval::JvmProperties::parse(
+        args.jvm_profile.into(),
+        args.jvm_property.iter().map(String::as_str),
+    )
+    .map_err(|m| eyre!(m))
 }
 
 /// The model values a cfg's constants, scoped values (`X = [M]v`) and operator tables name
@@ -2953,7 +2976,15 @@ fn compile_staged(
             None => {
                 if init_vals.is_none() {
                     g.rt.restart();
-                    let brs = g.enumerate(init_ast, &None, Cx { init: true, when: rt::When::Init, ..Default::default() }).map_err(|m| init_failed(&format!("{v}: no TypeOK type, and Init does not enumerate before a layout: "), m))?;
+                    let mut brs = g.enumerate(init_ast, &None, Cx { init: true, when: rt::When::Init, ..Default::default() }).map_err(|m| init_failed(&format!("{v}: no TypeOK type, and Init does not enumerate before a layout: "), m))?;
+                    g.finalize_lazy_sets(&mut brs).map_err(|m| {
+                        init_failed(
+                            &format!(
+                                "{v}: no TypeOK type, and Init does not enumerate before a layout: "
+                            ),
+                            m,
+                        )
+                    })?;
                     // with no state to take a type from, TLC stops on Init's first error
                     if let Some(why) = brs
                         .iter()
@@ -3065,6 +3096,10 @@ fn compile_staged(
                     ..Default::default()
                 },
             )
+            .and_then(|mut brs| {
+                g.finalize_lazy_sets(&mut brs)?;
+                Ok(brs)
+            })
             .map(|brs| {
                 let mut m: HashMap<String, Vec<CV>> = HashMap::new();
                 for b in &brs {
@@ -3186,7 +3221,7 @@ fn compile_staged(
     // Init: constant, enumerated now
     g.rt.restart();
     let reads_before_init = g.rt.reads();
-    let init_brs = g
+    let mut init_brs = g
         .enumerate(
             init_ast,
             &None,
@@ -3196,6 +3231,8 @@ fn compile_staged(
                 ..Default::default()
             },
         )
+        .map_err(|m| init_failed("", m))?;
+    g.finalize_lazy_sets(&mut init_brs)
         .map_err(|m| init_failed("", m))?;
     // what Init printed and set, each once though branches share it, then what the CONSTRAINT
     // and invariants evaluated on its states did, which the model replays as a run starts
@@ -3460,7 +3497,8 @@ fn compile_staged(
     g.actions.borrow_mut().clear();
     g.dead_actions.borrow_mut().clear();
     g.note_action(&cx);
-    let brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
+    let mut brs = g.enumerate(next_ast, &None, cx).map_err(e)?;
+    g.finalize_lazy_sets(&mut brs).map_err(e)?;
     let actions = g.actions.take();
     let dead_actions = g.dead_actions.take();
     let mut slots = Vec::new();
@@ -3471,15 +3509,15 @@ fn compile_staged(
         // TLC raises an error before evaluating the guards after it, so an error that precedes
         // some of the branch's guards gets a slot of its own under only the guards before it
         let full = (b.pre.len(), b.post.len(), b.family.len());
-        let mut at: BTreeMap<(usize, usize, usize), Vec<(String, stage::Kind)>> = BTreeMap::new();
-        for (ok, np, nq, nf, k) in &b.err_at {
+        let mut at: BTreeMap<_, Vec<(String, stage::Kind)>> = BTreeMap::new();
+        for (ok, np, nq, nf, ne, k) in &b.err_at {
             if b.dead || (*np, *nq, *nf) != full {
-                at.entry((*np, *nq, *nf))
+                at.entry((*np, *nq, *nf, *ne))
                     .or_default()
                     .push((ok.clone(), k.stopping()));
             }
         }
-        for ((np, nq, nf), oks) in at {
+        for ((np, nq, nf, ne), oks) in at {
             let fkey: Vec<(String, String, String)> = b.family[..nf]
                 .iter()
                 .map(|l| (l.cur.clone(), l.has.clone(), l.next.clone()))
@@ -3488,6 +3526,7 @@ fn compile_staged(
                 b.pre[..np].to_vec(),
                 b.post[..nq].to_vec(),
                 fkey,
+                b.effects.run()[..ne].to_vec(),
                 oks.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>(),
             );
             if !probes.insert(key) {
@@ -3500,8 +3539,9 @@ fn compile_staged(
             p.checks = oks;
             p.mult.clear();
             p.probe = true;
-            // the branch's own slot runs its effects, after the guards that come before them
-            p.effects.clear_run();
+            // keep only runtime effects staged before this check (e.g. a TLCSet before a
+            // TLCGet that checks `reg_has`), dropping later effects for the branch's own slot
+            p.effects.truncate_run(ne);
             // a family slot's guards over a loop level hold for some iterations only, so
             // they leave the enabled mask for the builder
             if !p.family.is_empty() {
@@ -3549,30 +3589,32 @@ fn compile_staged(
         let mut constraint = None;
         let mut ac_from = None;
         let mut missing = Vec::new();
-        for (n, l) in &lay.vars {
-            // a packed variable given a value read from the arena takes values its inferred
-            // type never saw, so it is held in the arena too
-            if let Some(v) = b.assigns.get(n)
-                && !l.holds_dyn()
-                && stage::Gen::holds_h(v)
-            {
-                stage::DYN_WANT.with(|w| {
-                    w.borrow_mut().entry(n.clone()).or_insert_with(|| {
-                        "Next stores values read from the interned arena into it".into()
+        if !b.ghost && b.failed.is_none() {
+            for (n, l) in &lay.vars {
+                // a packed variable given a value read from the arena takes values its inferred
+                // type never saw, so it is held in the arena too
+                if let Some(v) = b.assigns.get(n)
+                    && !l.holds_dyn()
+                    && stage::Gen::holds_h(v)
+                {
+                    stage::DYN_WANT.with(|w| {
+                        w.borrow_mut().entry(n.clone()).or_insert_with(|| {
+                            "Next stores values read from the interned arena into it".into()
+                        });
                     });
-                });
-            }
-            match b.assigns.get(n).cloned() {
-                Some(v) => {
-                    if let Some(t) = inferred.get(n) {
-                        g.want_shape(n, t, &v);
-                    }
-                    stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
-                    let wrote = g.write_lay(&mut b, l, &v, &mut writes);
-                    stage::STORE.with(|s| *s.borrow_mut() = None);
-                    wrote.map_err(e)?
                 }
-                None => missing.push(n.clone()),
+                match b.assigns.get(n).cloned() {
+                    Some(v) => {
+                        if let Some(t) = inferred.get(n) {
+                            g.want_shape(n, t, &v);
+                        }
+                        stage::STORE.with(|s| *s.borrow_mut() = Some(n.as_str().into()));
+                        let wrote = g.write_lay(&mut b, l, &v, &mut writes);
+                        stage::STORE.with(|s| *s.borrow_mut() = None);
+                        wrote.map_err(e)?
+                    }
+                    None => missing.push(n.clone()),
+                }
             }
         }
         if b.ghost {

@@ -1008,3 +1008,210 @@ fn a_set_shared_by_an_alias_or_a_fork_is_walked_once() {
         }
     }
 }
+
+/// TLC's `SetEnumValue.cap` and `SetEnumValue.diff` iterate `this.elems` in stored `ValueVec`
+/// order (including duplicates) without normalizing first, whereas `OPCODE_sso` (`{t \in S : P}`)
+/// calls `S.elements()` which normalizes `S` before filtering. When the stored order or
+/// multiplicity is unknown and the other operand is an effectful lazy filter, warpspec refuses
+/// rather than guessing sorted order. Confirmed against TLC 2026.11.28
+#[test]
+fn built_set_cap_and_diff_preserve_tlc_order_and_multiplicity() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let violations = [
+        (
+            "CapOrder",
+            "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<2,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "DiffOrder",
+            "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<2,0>>, <<1,0>>} \\ {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN ~TLCSet(0, 1) ELSE TLCGet(0) = 0})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "CapRightBuilt",
+            "ASSUME TLCSet(0, 0)\nInit == x \\in ({t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1} \\cap {<<2,0>>, <<1,0>>})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "CapDupOrder",
+            "ASSUME TLCSet(0, 0)\nInit == x \\in ({<<1,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : TLCSet(0, TLCGet(0) + 1) /\\ TLCGet(0) = 2})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "CapCupOrder",
+            "ASSUME TLCSet(0, 0)\nInit == x \\in (({<<2,0>>, <<1,0>>} \\cup {<<3,0>>}) \\cap {t \\in ((1..3) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            0,
+        ),
+        (
+            "CapOrderNext",
+            "ASSUME TLCSet(0, 0)\nInit == x = <<0,0>>\nNext == x = <<0,0>> /\\ x' \\in ({<<2,0>>, <<1,0>>} \\cap {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nInv == x # <<1,0>>",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            1,
+        ),
+    ];
+    for (name, defs, cfg_src, trace_idx) in violations {
+        let (tla, cfg) = write_spec(dir.path(), name, &spec_tlc(name, "x", defs), cfg_src);
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(12), "{name} {backend}: {v}");
+            assert_eq!(v["result"], "violation", "{name} {backend}: {v}");
+            assert_eq!(
+                v["trace"][trace_idx]["tla"]["x"], "<<1, 0>>",
+                "{name} {backend}: {v}"
+            );
+        }
+    }
+
+    // `{t \in {<<2,0>>, <<1,0>>} : ...}` normalizes the built set first in TLC (`OPCODE_sso`),
+    // so `<<1,0>>` is tested first and fails `TLCGet(0) = 1`, leaving only `x = <<2,0>>` (exit 0)
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "FilterBuiltOrder",
+        &spec_tlc(
+            "FilterBuiltOrder",
+            "x",
+            "ASSUME TLCSet(0, 0)\nInit == x \\in {t \\in {<<2,0>>, <<1,0>>} : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1}\nNext == UNCHANGED x\nInv == x = <<2,0>>",
+        ),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(0), "FilterBuiltOrder {backend}: {v}");
+        assert_eq!(counts(&v), (1, 2, 1), "FilterBuiltOrder {backend}: {v}");
+    }
+
+    // unknown built-set order (`SetMap` or named def) with an effectful lazy filter must refuse
+    // instead of guessing sorted order
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "CapUnknownOrder",
+        &spec_tlc(
+            "CapUnknownOrder",
+            "x",
+            "ASSUME TLCSet(0, 0)\nInit == x \\in ({p : p \\in {<<2,0>>, <<1,0>>}} \\cap {t \\in ((1..2) \\X {0}) : IF t = <<2,0>> THEN TLCSet(0, 1) ELSE TLCGet(0) = 1})\nNext == UNCHANGED x\nInv == x = <<2,0>>",
+        ),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(1), "CapUnknownOrder {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "generation",
+            "CapUnknownOrder {backend}: {v}"
+        );
+    }
+}
+
+/// TLC constructs `SetCapValue` (when neither operand is `Reducible`) and `SetDiffValue` (when
+/// the left operand is not `Reducible`) lazily without running membership tests until the set is
+/// enumerated, compared, or fingerprinted in a surviving state. Dead branches, runtime-guarded
+/// dead branches, and dead `ENABLED` actions must therefore pass (exit 0), while surviving states
+/// and eager built-operand `\cap`/`\` raise TLC's evaluation error (exit 75). Confirmed against
+/// TLC 2026.11.28
+#[test]
+fn unused_lazy_cap_and_diff_do_not_evaluate_membership_eagerly() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let passing = [
+        (
+            "UnusedLazyCap",
+            "x",
+            "Init == x = {}\nNext == (x' = ((SUBSET {0}) \\cap ({0} \\X {0})) /\\ FALSE) \\/ UNCHANGED x",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (1, 2, 1),
+        ),
+        (
+            "UnusedLazyDiff",
+            "x",
+            "Init == x = {}\nNext == (x' = ((SUBSET {0}) \\ ({0} \\X {0})) /\\ FALSE) \\/ UNCHANGED x",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (1, 2, 1),
+        ),
+        (
+            "InitDeadCap",
+            "x",
+            "Init == (x = ((SUBSET {0}) \\cap ({0} \\X {0})) /\\ FALSE) \\/ x = {}\nNext == UNCHANGED x",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (1, 2, 1),
+        ),
+        (
+            "GuardedDeadCap",
+            "x, y",
+            "Init == x = 0 /\\ y = {}\nNext == (y' = ((SUBSET {0}) \\cap ({0} \\X {0})) /\\ x = 1 /\\ x' = 1) \\/ (x' = x /\\ y' = y)",
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+            (1, 2, 1),
+        ),
+        (
+            "EnabledLazyCap",
+            "x",
+            "Init == x = {}\nNext == UNCHANGED x\nInv == ~ENABLED (x' = ((SUBSET {0}) \\cap ({0} \\X {0})) /\\ FALSE)",
+            "INIT Init\nNEXT Next\nINVARIANT Inv\nCHECK_DEADLOCK FALSE\n",
+            (1, 2, 1),
+        ),
+    ];
+    for (name, vars, defs, cfg_src, want) in passing {
+        let (tla, cfg) = write_spec(dir.path(), name, &spec(name, vars, defs), cfg_src);
+        for backend in BACKENDS {
+            for (i, mode) in modes(dir.path(), name).iter().enumerate() {
+                let (code, v) = check(&tla, &cfg, backend, mode);
+                assert_eq!(code, Some(0), "{name} mode {i} {backend}: {v}");
+                assert_eq!(counts(&v), want, "{name} mode {i} {backend}: {v}");
+            }
+        }
+    }
+
+    let failing_75 = [
+        (
+            "KeptLazyCapGuarded",
+            "x, y",
+            "Init == x = {} /\\ y = 0\nNext == y = 0 /\\ x' = ((SUBSET {0}) \\cap ({0} \\X {0})) /\\ y' = 0",
+        ),
+        (
+            "InitLazyCap",
+            "x",
+            "Init == x = ((SUBSET {0}) \\cap ({0} \\X {0}))\nNext == UNCHANGED x",
+        ),
+        (
+            "BuiltCapDeadGuarded",
+            "x, y",
+            "Init == x = {} /\\ y = 0\nNext == (y = 0 /\\ x' = ({{}, {0}} \\cap ({0} \\X {0})) /\\ FALSE /\\ y' = 0) \\/ UNCHANGED <<x, y>>",
+        ),
+    ];
+    for (name, vars, defs) in failing_75 {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &spec(name, vars, defs),
+            "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+        );
+        for backend in BACKENDS {
+            let (code, v) = check(&tla, &cfg, backend, &[]);
+            assert_eq!(code, Some(75), "{name} {backend}: {v}");
+        }
+    }
+
+    // unguarded Next evaluation errors stop generation with exit 1 rather than passing
+    let (tla, cfg) = write_spec(
+        dir.path(),
+        "KeptLazyCapUnguarded",
+        &spec(
+            "KeptLazyCapUnguarded",
+            "x",
+            "Init == x = {}\nNext == x' = ((SUBSET {0}) \\cap ({0} \\X {0}))",
+        ),
+        "INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\n",
+    );
+    for backend in BACKENDS {
+        let (code, v) = check(&tla, &cfg, backend, &[]);
+        assert_eq!(code, Some(1), "KeptLazyCapUnguarded {backend}: {v}");
+        assert_eq!(
+            v["error"]["kind"], "generation",
+            "KeptLazyCapUnguarded {backend}: {v}"
+        );
+    }
+}

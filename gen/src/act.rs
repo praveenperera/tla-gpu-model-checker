@@ -17,7 +17,7 @@ use std::collections::BTreeSet;
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 
-mod listing;
+pub(crate) mod listing;
 
 /// Continuation of an action walk (matching TLC's `ActionItemList`), so a lazy filter
 /// enumerates one member, runs the remaining conjuncts (and their register effects), and
@@ -99,7 +99,9 @@ impl<'a> Gen<'a> {
             }
             V::B(c) => {
                 self.raise_cuts_read_by(&mut br, &c);
-                if br.used_prime {
+                // a guard after a runtime effect (e.g. TLCSet) must run in `build` after the
+                // effect, not in `enabled`, which skips `effects.run()`
+                if br.used_prime || !br.effects.run().is_empty() {
                     br.post.push(c);
                 } else {
                     br.pre.push(c);
@@ -202,7 +204,7 @@ impl<'a> Gen<'a> {
 
     /// Ends branch `br` at error `m`, raised by staging that began when the branch had the
     /// checks and errors `mark` counts, as `ev_branch` does; any other error stays fatal
-    fn fail_branch(&self, br: &mut Cx, mark: (usize, usize), m: String) -> R<()> {
+    pub(crate) fn fail_branch(&self, br: &mut Cx, mark: (usize, usize), m: String) -> R<()> {
         // under --tlc-ints an error of TLC's integer arithmetic in an action (an overflow,
         // 0^0, a negative exponent) is TLC's error, never a gap in the staging
         let overflow = self.tlc_ints

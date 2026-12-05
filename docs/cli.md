@@ -119,7 +119,7 @@ warpspec java -cp tla2tools.jar pcal.trans -wf MySpec.tla
 
 It skips JVM options such as `-XX:+UseParallelGC`, and looks up specs and modules as the Java tools do: in the working directory, then (TLC only) the spec's directory, then the last `-DTLA-Library=DIRS`, then `tla2sany/StandardModules` under each `-cp` directory. It runs `tlc2.TLC` as `warpspec tlc`, `tla2sany.SANY` as `warpspec sany` (which also prints SANY's banner and progress lines there), and `pcal.trans` as `warpspec pcal`. An unknown JVM option, or any other main class, exits 1 with an error.
 
-System properties (`-Dname=value`, the last value of a name winning) reach `TLCGet("-Dname")` as they reach TLC. Without `-Dtlc2.tool.impl.Tool.cdot`, that property reads `"true"`, as for `warpspec check`. Setting it to anything else makes it read that value, and a spec that writes `\cdot` then exits 1 with an error, since TLC does not evaluate action composition without it.
+System properties (`-Dname=value`, the last value of a name winning) reach `TLCGet("-Dname")` as they reach TLC. Under `warpspec java`, only the `-D` properties passed on the command line are set, matching plain `java`: without `-Dtlc2.tool.impl.Tool.cdot=true`, `TLCGet("-Dtlc2.tool.impl.Tool.cdot")` reads `"-Dtlc2.tool.impl.Tool.cdot"` and a spec that writes `\cdot` exits 1 with an error, since TLC does not evaluate action composition without it. Under `warpspec check`, `warpspec tlc`, `warpspec gen` and `warpspec conform`, `tlc2.tool.impl.Tool.cdot` defaults to `"true"`.
 
 ## `warpspec pcal` and `warpspec conform`
 

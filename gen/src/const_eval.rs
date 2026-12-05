@@ -3427,22 +3427,36 @@ fn bytes_tuple(bytes: Vec<u8>) -> CV {
 /// The Java property that makes TLC evaluate action composition (`Tool.CDOT_KEY`)
 pub const CDOT_PROPERTY: &str = "tlc2.tool.impl.Tool.cdot";
 
-/// The Java system properties of the TLC run whose semantics warpspec implements, which
-/// `TLCGet("-D<name>")` reads: warpspec evaluates `\cdot` as TLC does only with
-/// `-Dtlc2.tool.impl.Tool.cdot=true` (without it TLC refuses the operator)
-const PROFILE: &[(&str, &str)] = &[(CDOT_PROPERTY, "true")];
+/// The Java system properties of warpspec's native profile (`warpspec check` / `tlc` / `gen`),
+/// where `\cdot` is enabled as if TLC were started with `-Dtlc2.tool.impl.Tool.cdot=true`
+const NATIVE_PROFILE: &[(&str, &str)] = &[(CDOT_PROPERTY, "true")];
+
+/// Which Java system-property defaults apply when `TLCGet("-D<name>")` or `\cdot` runs
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JvmProfile {
+    /// Native warpspec invocation (`check`, `tlc`, `gen`): applies `NATIVE_PROFILE` (`cdot=true`)
+    #[default]
+    Native,
+    /// Explicit `warpspec java` invocation: only properties passed on the `java` command line
+    /// are set, matching `java -cp tla2tools.jar tlc2.TLC` (where `cdot` is unset by default)
+    Java,
+}
 
 /// The Java system properties of the TLC run, as `TLCGet("-D<name>")` reads them: those a
-/// `java` command line set (`warpspec java -Dname=value`), else the profile warpspec matches
-/// (`PROFILE`), else none, for which TLC answers the key itself
+/// `java` command line set (`warpspec java -Dname=value`), else `NATIVE_PROFILE` under
+/// [`JvmProfile::Native`], else none, for which TLC answers the key itself
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct JvmProperties {
+    profile: JvmProfile,
     given: BTreeMap<String, String>,
 }
 
 impl JvmProperties {
-    /// The properties of `NAME=VALUE` pairs, the last value of a name winning
-    pub fn parse<'s>(pairs: impl IntoIterator<Item = &'s str>) -> Result<Self, String> {
+    /// The properties of `NAME=VALUE` pairs under `profile`, the last value of a name winning
+    pub fn parse<'s>(
+        profile: JvmProfile,
+        pairs: impl IntoIterator<Item = &'s str>,
+    ) -> Result<Self, String> {
         let mut given = BTreeMap::new();
         for pair in pairs {
             let (name, value) = pair
@@ -3450,7 +3464,7 @@ impl JvmProperties {
                 .ok_or_else(|| format!("--jvm-property {pair}: expected NAME=VALUE"))?;
             given.insert(name.to_string(), value.to_string());
         }
-        Ok(Self { given })
+        Ok(Self { profile, given })
     }
 
     /// `TLCGet(key)` of a `-D` key: `System.getProperty(name, key)`
@@ -3460,17 +3474,25 @@ impl JvmProperties {
             .given
             .get(name)
             .map(String::as_str)
-            .or_else(|| PROFILE.iter().find(|(n, _)| *n == name).map(|(_, v)| *v));
+            .or_else(|| match self.profile {
+                JvmProfile::Native => NATIVE_PROFILE
+                    .iter()
+                    .find(|(n, _)| *n == name)
+                    .map(|(_, v)| *v),
+                JvmProfile::Java => None,
+            });
         CV::Str(value.unwrap_or(key).to_string())
     }
 
-    /// The value the command line set `CDOT_PROPERTY` to when TLC would then refuse `\cdot`
-    /// (`Boolean.getBoolean`, which takes only `true` in any case)
-    pub fn cdot_disabled(&self) -> Option<&str> {
-        self.given
-            .get(CDOT_PROPERTY)
-            .map(String::as_str)
-            .filter(|v| !v.eq_ignore_ascii_case("true"))
+    /// Why TLC would refuse `\cdot` under these properties (`Boolean.getBoolean`, which takes
+    /// only `true` in any case), or `None` when `\cdot` is enabled
+    pub fn cdot_disabled(&self) -> Option<String> {
+        match (self.profile, self.given.get(CDOT_PROPERTY)) {
+            (_, Some(v)) if v.eq_ignore_ascii_case("true") => None,
+            (_, Some(v)) => Some(format!("the command line sets it to {v:?}")),
+            (JvmProfile::Native, None) => None,
+            (JvmProfile::Java, None) => Some("the Java command line did not set it".into()),
+        }
     }
 }
 

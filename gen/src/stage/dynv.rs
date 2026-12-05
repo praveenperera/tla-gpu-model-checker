@@ -657,6 +657,7 @@ impl Gen<'_> {
             V::Tup(xs) | V::Elems(xs) => xs.iter().any(Self::holds_h),
             V::X(sx) => match &**sx {
                 SetX::Guarded(xs) => xs.iter().any(|(x, _)| Self::holds_h(x)),
+                SetX::Cap(a, b) | SetX::Diff(a, b) => Self::holds_h(a) || Self::holds_h(b),
                 _ => false,
             },
             _ => false,

@@ -179,7 +179,7 @@ fn next_error<'a>(
         Err(m) => return from_err(m),
     };
     let mut successors = Vec::new();
-    for b in brs {
+    for mut b in brs {
         // the guards the branch evaluated before it ended, all constants over a known state
         let mut held = true;
         for c in b.pre.iter().chain(&b.post) {
@@ -194,6 +194,9 @@ fn next_error<'a>(
         }
         if !held {
             continue;
+        }
+        if let Err(m) = g.finalize_lazy_set_branch(&mut b) {
+            return from_err(m);
         }
         if let Some(m) = b.failed {
             return Found::Error(m);

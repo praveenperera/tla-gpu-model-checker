@@ -92,6 +92,12 @@ pub enum SetX {
     /// domain varies: each image with the condition that it is a member. It supports
     /// membership and `\A`/`\E` over its members, which bind the runtime values
     Guarded(Vec<(V, V)>),
+    /// `A \cap B` kept lazy as TLC's `SetCapValue(A, B)` until membership, finiteness,
+    /// enumeration, or state fingerprinting forces it
+    Cap(Box<V>, Box<V>),
+    /// `A \ B` kept lazy as TLC's `SetDiffValue(A, B)` until membership, finiteness,
+    /// enumeration, or state fingerprinting forces it
+    Diff(Box<V>, Box<V>),
 }
 
 /// The most elements ranging over a described runtime set may enumerate
@@ -203,11 +209,54 @@ impl Kind {
     }
 }
 
+/// What is known about a `Reducible` (`SetEnumValue` or `IntervalValue`) set's stored
+/// `ValueVec` element order and duplicate multiplicity before TLC normalizes it
+#[derive(Clone, Debug)]
+pub enum BuiltOrder {
+    /// Exact TLC `ValueVec` element order and multiplicity, each paired with its guard
+    Exact(Vec<(CV, V)>),
+    /// Proven normalized with no duplicates (e.g. `IntervalValue`, `SetFilter` over a built set)
+    Normalized,
+    /// Stored element order or duplicate multiplicity is unknown
+    Unknown,
+}
+
+/// Stored order of a `Reducible` set assigned to a variable, sharing a `touched` flag across
+/// aliases (`a' = s'`) and forks so a use that may normalize the `SetEnumValue` in place
+/// invalidates the exact `ValueVec` order for every alias
+#[derive(Debug)]
+pub struct SharedBuilt {
+    order: BuiltOrder,
+    touched: Cell<bool>,
+}
+
+impl SharedBuilt {
+    pub fn new(order: BuiltOrder) -> Rc<Self> {
+        Rc::new(Self {
+            order,
+            touched: Cell::new(false),
+        })
+    }
+
+    /// Records a use that may have normalized the `SetEnumValue` in place
+    pub fn touch(&self) {
+        self.touched.set(true);
+    }
+
+    /// The order still provable for this set (`Exact` downgrades to `Unknown` once touched)
+    pub fn order(&self) -> BuiltOrder {
+        match &self.order {
+            BuiltOrder::Exact(_) if self.touched.get() => BuiltOrder::Unknown,
+            other => other.clone(),
+        }
+    }
+}
+
 /// A filter-free TLC lazy set tree carried on `Cx` for a variable assigned before
 /// fingerprinting (`Init`, `Next`, `ENABLED`)
 #[derive(Clone, Debug)]
 pub enum AssignedHeld {
-    Built(V),
+    Built(V, BuiltOrder),
     Lazy(V),
     Normalized(V),
     Cup(Box<AssignedHeld>, Box<AssignedHeld>),
@@ -250,8 +299,8 @@ impl SharedSet {
 /// How TLC holds a variable's set while the state is still being built (before fingerprinting)
 #[derive(Clone, Debug)]
 pub enum AssignedSet {
-    /// Assigned a `Reducible` set (`SetEnumValue` or `IntervalValue`)
-    Built,
+    /// Assigned a `Reducible` set (`SetEnumValue` or `IntervalValue`) with its tracked order
+    Built(Rc<SharedBuilt>),
     /// Assigned a non-`Reducible` flat set (no repeats, no lazy filters)
     LazyFlat,
     /// Assigned an already-fingerprinted set (sorted, no repeats, unknown `Reducible` class)
@@ -346,7 +395,10 @@ pub struct Cx {
     /// the guards and domains after it. Where no successor is built (`builds_nothing`) a
     /// Truncated check is kept here too, with its kind, since the guards after it may read
     /// the value it cut short
-    pub err_at: Vec<(String, usize, usize, usize, Kind)>,
+    /// Error checks with `(pre.len(), post.len(), family.len(), effects.run().len())` at the
+    /// point each was raised, so a probe slot checks it under only the guards and runtime
+    /// effects that preceded it
+    pub err_at: Vec<(String, usize, usize, usize, usize, Kind)>,
     /// the branch ends at a guard that is false wherever it is evaluated, after raising errors
     /// that hold under the guards before them, so it yields only those errors
     pub dead: bool,
@@ -393,10 +445,16 @@ impl Cx {
     /// convert and cache it (`SetCupValue.convertAndCache`), for every alias and fork that
     /// shares the object too
     pub(crate) fn invalidate_held(&mut self, v: &str) {
-        if let Some(AssignedSet::Held(s)) = self.assigned_sets.get(v) {
-            s.touch();
-            self.assigned_sets
-                .insert(v.to_string(), AssignedSet::Opaque);
+        match self.assigned_sets.get(v) {
+            Some(AssignedSet::Held(s)) => {
+                s.touch();
+                self.assigned_sets
+                    .insert(v.to_string(), AssignedSet::Opaque);
+            }
+            Some(AssignedSet::Built(b)) => {
+                b.touch();
+            }
+            _ => {}
         }
     }
 }
@@ -970,7 +1028,7 @@ pub fn is_const(v: &V) -> bool {
 }
 
 /// Folds an aggregate whose parts are all constant into a constant
-fn norm(v: V) -> V {
+pub(crate) fn norm(v: V) -> V {
     match v {
         V::Rec(fs) if fs.iter().all(|(_, v)| is_const(v)) => V::C(CV::rec(
             fs.into_iter()
@@ -2778,13 +2836,22 @@ impl<'a> Gen<'a> {
             None => ok.clone(),
             Some(g) => format!("!{g} || ({ok})"),
         };
-        let pos = (cx.pre.len(), cx.post.len(), cx.family.len());
+        let pos = (
+            cx.pre.len(),
+            cx.post.len(),
+            cx.family.len(),
+            cx.effects.run().len(),
+        );
         let key = (ok.clone(), kind.class());
         if !cx.no_merge
             && let Some((i, old, err_ix)) = cx.check_ix.get(&key).cloned()
             && i >= cx.check_floor
             && i < cx.checks.len()
-            && err_ix.is_none_or(|ei| cx.err_at.get(ei).is_some_and(|e| (e.1, e.2, e.3) == pos))
+            && err_ix.is_none_or(|ei| {
+                cx.err_at
+                    .get(ei)
+                    .is_some_and(|e| (e.1, e.2, e.3, e.4) == pos)
+            })
         {
             let g = match (old, guard) {
                 (None, _) | (_, None) => None,
@@ -2805,7 +2872,8 @@ impl<'a> Gen<'a> {
         // guards before it hold, as an error does
         let err_ix = if kind.raises() || (kind == Kind::Truncated && cx.builds_nothing()) {
             let ei = cx.err_at.len();
-            cx.err_at.push((code.clone(), pos.0, pos.1, pos.2, kind));
+            cx.err_at
+                .push((code.clone(), pos.0, pos.1, pos.2, pos.3, kind));
             Some(ei)
         } else {
             None
@@ -5155,6 +5223,30 @@ impl<'a> Gen<'a> {
                         Ok(false)
                     }
                 }
+                // TLC's SetCapValue.isFinite: true if either operand is finite, else error
+                SetX::Cap(a, b) => {
+                    if self.is_finite_v(a)? || self.is_finite_v(b)? {
+                        Ok(true)
+                    } else {
+                        Err(crate::cv::eval_error(
+                            "Attempted to check if an intersection of infinite sets is finite"
+                                .into(),
+                        ))
+                    }
+                }
+                // TLC's SetDiffValue.isFinite: true if left is finite, false if right is finite
+                SetX::Diff(a, b) => {
+                    if self.is_finite_v(a)? {
+                        Ok(true)
+                    } else if self.is_finite_v(b)? {
+                        Ok(false)
+                    } else {
+                        Err(crate::cv::eval_error(
+                            "Attempted to check if a set difference of infinite sets is finite"
+                                .into(),
+                        ))
+                    }
+                }
             },
             _ => Err(format!("IsFiniteSet of non-set {v:?}")),
         }
@@ -5302,10 +5394,43 @@ impl<'a> Gen<'a> {
                 let ws = self.to_mask(cx, v, &u)?;
                 Ok(V::Set(u, ws))
             }
-            V::X(sx) => {
-                let dom = self.domain_x(cx, sx)?;
-                self.dom_to_set(cx, dom)
-            }
+            V::X(sx) => match &**sx {
+                SetX::Cap(a, b) | SetX::Diff(a, b) => {
+                    let is_cap = matches!(&**sx, SetX::Cap(..));
+                    if Self::any_h(a, b)
+                        || matches!(a.as_ref(), V::Sparse(..))
+                        || matches!(b.as_ref(), V::Sparse(..))
+                    {
+                        return self.set_op(
+                            cx,
+                            if is_cap { "\\cap" } else { "\\" },
+                            (**a).clone(),
+                            (**b).clone(),
+                        );
+                    }
+                    if !is_cap
+                        && let (V::C(x), V::C(y)) = (a.as_ref(), b.as_ref())
+                        && !x.finite()?
+                        && y.elems().is_ok()
+                    {
+                        return Ok(V::C(CV::Sym(Box::new(Sym::Diff(x.clone(), y.clone())))));
+                    }
+                    let dom = self.domain_x(cx, sx)?;
+                    if dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(_)))) {
+                        return Ok(V::C(CV::set(
+                            dom.into_iter()
+                                .filter(|(_, g)| matches!(g, V::C(CV::Bool(true))))
+                                .map(|(x, _)| x)
+                                .collect(),
+                        )));
+                    }
+                    self.dom_to_set(cx, dom)
+                }
+                _ => {
+                    let dom = self.domain_x(cx, sx)?;
+                    self.dom_to_set(cx, dom)
+                }
+            },
             _ => Ok(v.clone()),
         }
     }
@@ -5822,6 +5947,23 @@ impl<'a> Gen<'a> {
             }
             Ok(acc)
         };
+        if let SetX::Cap(a, b) = sx {
+            let in_a = self.mem(cx, x, a)?;
+            if matches!(in_a, C(CV::Bool(false))) {
+                return Ok(C(CV::Bool(false)));
+            }
+            let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+            return self.and(cx, in_a, in_b);
+        }
+        if let SetX::Diff(a, b) = sx {
+            let in_a = self.mem(cx, x, a)?;
+            if matches!(in_a, C(CV::Bool(false))) {
+                return Ok(C(CV::Bool(false)));
+            }
+            let in_b = self.test_reached(cx, &in_a, |cx| self.mem(cx, x, b))?;
+            let not_b = self.not(cx, in_b)?;
+            return self.and(cx, in_a, not_b);
+        }
         if let SetX::Guarded(_) = sx {
             return self.mem_guarded(cx, x, sx);
         }
@@ -5906,7 +6048,7 @@ impl<'a> Gen<'a> {
                 let vals = all(self, cx, g.into_iter().map(|(_, v)| (v, c)).collect())?;
                 self.and(cx, same, vals)
             }
-            SetX::Guarded(_) => unreachable!(),
+            SetX::Guarded(_) | SetX::Cap(..) | SetX::Diff(..) => unreachable!(),
             SetX::Subset(s) => self.subseteq(cx, x, s),
             SetX::RecSet(fs) => {
                 let Some(rf) = rec_fields(x) else {
@@ -6727,7 +6869,12 @@ impl<'a> Gen<'a> {
     /// Moves the check of each value cut short that `reads` says the next guard reads to
     /// `err_at`, at that guard's position, as `raise_cuts_read_by` does
     pub fn raise_cuts(&self, cx: &mut Cx, reads: impl Fn(&[String], &str) -> bool) {
-        let pos = (cx.pre.len(), cx.post.len(), cx.family.len());
+        let pos = (
+            cx.pre.len(),
+            cx.post.len(),
+            cx.family.len(),
+            cx.effects.run().len(),
+        );
         for c in &cx.cut {
             let Some((code, kind)) = cx.checks.get(c.ix).cloned() else {
                 continue;
@@ -6741,7 +6888,7 @@ impl<'a> Gen<'a> {
                 None => cx
                     .err_at
                     .iter()
-                    .any(|e| e.0 == code && e.4.class() == kind.class()),
+                    .any(|e| e.0 == code && e.5.class() == kind.class()),
             };
             // a merged check keeps the first site of its class, so the classes are compared
             if kind.class() != c.kind.class() || raised || !reads(&cx.stmts, &c.value) {
@@ -6750,7 +6897,7 @@ impl<'a> Gen<'a> {
             if let Some((i, g, None)) = entry {
                 cx.check_ix.insert(key, (i, g, Some(cx.err_at.len())));
             }
-            cx.err_at.push((code, pos.0, pos.1, pos.2, kind));
+            cx.err_at.push((code, pos.0, pos.1, pos.2, pos.3, kind));
         }
     }
 
@@ -10399,7 +10546,176 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
+            // TLC's SetCapValue$Enumerator / SetDiffValue$Enumerator always lists `a` and tests
+            // each element with `b.member(elem)` without swapping operands
+            SetX::Cap(a, b) => {
+                let dom = self.domain_of(cx, a)?;
+                let mut out = Vec::new();
+                for (m, g) in dom {
+                    let hit = self.test_reached(cx, &g, |cx| self.mem(cx, &V::C(m.clone()), b))?;
+                    let ok = self.and(cx, g, hit)?;
+                    if !matches!(ok, V::C(CV::Bool(false))) {
+                        out.push((m, ok));
+                    }
+                }
+                Ok(out)
+            }
+            SetX::Diff(a, b) => {
+                let dom = self.domain_of(cx, a)?;
+                let mut out = Vec::new();
+                for (m, g) in dom {
+                    let hit = self.test_reached(cx, &g, |cx| self.mem(cx, &V::C(m.clone()), b))?;
+                    let miss = self.not(cx, hit)?;
+                    let ok = self.and(cx, g, miss)?;
+                    if !matches!(ok, V::C(CV::Bool(false))) {
+                        out.push((m, ok));
+                    }
+                }
+                Ok(out)
+            }
         }
+    }
+
+    /// Whether `v` contains a deferred lazy `SetX::Cap` or `SetX::Diff` anywhere inside
+    fn has_lazy_cap_diff(v: &V) -> bool {
+        match v {
+            V::X(sx) => match &**sx {
+                SetX::Cap(..) | SetX::Diff(..) => true,
+                SetX::Product(xs) => xs.iter().any(Self::has_lazy_cap_diff),
+                SetX::FuncSet(d, c) => Self::has_lazy_cap_diff(d) || Self::has_lazy_cap_diff(c),
+                SetX::Subset(s) => Self::has_lazy_cap_diff(s),
+                SetX::RecSet(fs) => fs.iter().any(|(_, x)| Self::has_lazy_cap_diff(x)),
+                SetX::Guarded(ms) => ms
+                    .iter()
+                    .any(|(m, g)| Self::has_lazy_cap_diff(m) || Self::has_lazy_cap_diff(g)),
+            },
+            V::Rec(fs) => fs.iter().any(|(_, x)| Self::has_lazy_cap_diff(x)),
+            V::Fun(kv) => kv.iter().any(|(_, x)| Self::has_lazy_cap_diff(x)),
+            V::Tup(xs) | V::Elems(xs) => xs.iter().any(Self::has_lazy_cap_diff),
+            _ => false,
+        }
+    }
+
+    /// Materializes every deferred `SetX::Cap` and `SetX::Diff` inside `v`, raising TLC's
+    /// evaluation errors when a surviving state actually stores the set
+    fn materialize_lazy_cap_diff(&self, cx: &mut Cx, v: V) -> R<V> {
+        if !Self::has_lazy_cap_diff(&v) {
+            return Ok(v);
+        }
+        match v {
+            V::X(sx) => match *sx {
+                SetX::Cap(a, b) => {
+                    let a = self.materialize_lazy_cap_diff(cx, *a)?;
+                    let b = self.materialize_lazy_cap_diff(cx, *b)?;
+                    self.materialize(cx, &V::X(Box::new(SetX::Cap(Box::new(a), Box::new(b)))))
+                }
+                SetX::Diff(a, b) => {
+                    let a = self.materialize_lazy_cap_diff(cx, *a)?;
+                    let b = self.materialize_lazy_cap_diff(cx, *b)?;
+                    self.materialize(cx, &V::X(Box::new(SetX::Diff(Box::new(a), Box::new(b)))))
+                }
+                SetX::Product(xs) => {
+                    let mut out = Vec::with_capacity(xs.len());
+                    for x in xs {
+                        out.push(self.materialize_lazy_cap_diff(cx, x)?);
+                    }
+                    Ok(V::X(Box::new(SetX::Product(out))))
+                }
+                SetX::FuncSet(d, c) => Ok(V::X(Box::new(SetX::FuncSet(
+                    self.materialize_lazy_cap_diff(cx, d)?,
+                    self.materialize_lazy_cap_diff(cx, c)?,
+                )))),
+                SetX::Subset(s) => Ok(V::X(Box::new(SetX::Subset(
+                    self.materialize_lazy_cap_diff(cx, s)?,
+                )))),
+                SetX::RecSet(fs) => {
+                    let mut out = Vec::with_capacity(fs.len());
+                    for (k, x) in fs {
+                        out.push((k, self.materialize_lazy_cap_diff(cx, x)?));
+                    }
+                    Ok(V::X(Box::new(SetX::RecSet(out))))
+                }
+                SetX::Guarded(ms) => {
+                    let mut out = Vec::with_capacity(ms.len());
+                    for (m, g) in ms {
+                        out.push((
+                            self.materialize_lazy_cap_diff(cx, m)?,
+                            self.materialize_lazy_cap_diff(cx, g)?,
+                        ));
+                    }
+                    Ok(V::X(Box::new(SetX::Guarded(out))))
+                }
+            },
+            V::Rec(fs) => {
+                let mut out = Vec::with_capacity(fs.len());
+                for (k, x) in fs {
+                    out.push((k, self.materialize_lazy_cap_diff(cx, x)?));
+                }
+                Ok(norm(V::Rec(out)))
+            }
+            V::Fun(kv) => {
+                let mut out = Vec::with_capacity(kv.len());
+                for (k, x) in kv {
+                    out.push((k, self.materialize_lazy_cap_diff(cx, x)?));
+                }
+                Ok(norm(V::Fun(out)))
+            }
+            V::Tup(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.materialize_lazy_cap_diff(cx, x)?);
+                }
+                Ok(norm(V::Tup(out)))
+            }
+            V::Elems(xs) => {
+                let mut out = Vec::with_capacity(xs.len());
+                for x in xs {
+                    out.push(self.materialize_lazy_cap_diff(cx, x)?);
+                }
+                Ok(norm(V::Elems(out)))
+            }
+            other => Ok(other),
+        }
+    }
+
+    /// Materializes deferred lazy `SetX::Cap`/`SetX::Diff` values on every surviving branch
+    /// after `Init` or `Next` enumeration, turning TLC evaluation errors into branch failures
+    /// while leaving dead, ghost, and already-failed branches untouched
+    pub fn finalize_lazy_sets(&self, brs: &mut [Cx]) -> R<()> {
+        for b in brs {
+            self.finalize_lazy_set_branch(b)?;
+        }
+        Ok(())
+    }
+
+    /// Materializes deferred lazy `SetX::Cap`/`SetX::Diff` values on one surviving branch
+    pub fn finalize_lazy_set_branch(&self, b: &mut Cx) -> R<()> {
+        if b.dead || b.ghost || b.failed.is_some() {
+            return Ok(());
+        }
+        let keys: Vec<String> = b
+            .assigns
+            .iter()
+            .filter(|(_, v)| Self::has_lazy_cap_diff(v))
+            .map(|(k, _)| k.clone())
+            .collect();
+        if keys.is_empty() {
+            return Ok(());
+        }
+        for k in keys {
+            let v = b.assigns.get(&k).cloned().unwrap();
+            let mark = (b.checks.len(), b.err_at.len());
+            match self.materialize_lazy_cap_diff(b, v) {
+                Ok(mat) => {
+                    b.assigns.insert(k, mat);
+                }
+                Err(m) => {
+                    self.fail_branch(b, mark, m)?;
+                    break;
+                }
+            }
+        }
+        Ok(())
     }
 
     /// Every combination of the bounds' values, with its scope and membership condition
@@ -12970,7 +13286,7 @@ impl<'a> Gen<'a> {
     /// short at a CONSTRAINT cap stops the run as an overflow where the guards before it hold
     pub fn witness_checks(&self, out: &mut Cx, b: &Cx, gd: &V, open: &V) -> R<Vec<(String, Kind)>> {
         let mut oks = Vec::new();
-        for (ok, np, nq, _, k) in &b.err_at {
+        for (ok, np, nq, _, _, k) in &b.err_at {
             if ok == "true" {
                 continue;
             }
@@ -13486,7 +13802,42 @@ impl<'a> Gen<'a> {
             "+" | "-" | "*" | "\\div" | "%" | "^" | "<" | "<=" | "=<" | ">" | ">=" | "\\leq"
             | "\\geq" => self.arith(cx, op, x, y),
             ".." => self.range(cx, &x, &y),
-            "\\cup" | "\\cap" | "\\" => self.set_op(cx, op, x, y),
+            "\\cup" => self.set_op(cx, op, x, y),
+            "\\cap" | "\\" => {
+                // TLC leaves `A \cap B` lazy (`SetCapValue`) when neither operand is `Reducible`,
+                // and `A \ B` lazy (`SetDiffValue`) when `A` is not `Reducible`. Keep constant
+                // folding when `set_op` succeeds cleanly without errors, and defer as `SetX`
+                // otherwise so unused lazy intersections/differences do not fail eagerly
+                let sa = self.set_shape(cx, env, a);
+                let lazy = if op == "\\cap" {
+                    let sb = self.set_shape(cx, env, b);
+                    sa.is_lazy() && (sb.is_lazy() || sb == crate::act::listing::SetShape::NotSet)
+                } else {
+                    sa.is_lazy()
+                };
+                if lazy {
+                    let mut probe = cx.clone();
+                    let before = (probe.checks.len(), probe.err_at.len());
+                    let (res, used_rt) = self
+                        .rt
+                        .probe(|| self.set_op(&mut probe, op, x.clone(), y.clone()));
+                    if !used_rt
+                        && let Ok(v) = res
+                        && probe.checks.len() == before.0
+                        && probe.err_at.len() == before.1
+                    {
+                        *cx = probe;
+                        return Ok(v);
+                    }
+                    let sx = if op == "\\cap" {
+                        SetX::Cap(Box::new(x), Box::new(y))
+                    } else {
+                        SetX::Diff(Box::new(x), Box::new(y))
+                    };
+                    return Ok(V::X(Box::new(sx)));
+                }
+                self.set_op(cx, op, x, y)
+            }
             "\\subseteq" => self.subseteq(cx, &x, &y),
             "\\supseteq" => self.subseteq(cx, &y, &x),
             "\\subset" => {

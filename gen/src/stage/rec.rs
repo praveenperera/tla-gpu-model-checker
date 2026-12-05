@@ -258,7 +258,7 @@ struct Outer {
     stmts: Vec<String>,
     checks: Vec<(String, Kind)>,
     check_ix: HashMap<(String, CheckClass), CheckIx>,
-    err_at: Vec<(String, usize, usize, usize, Kind)>,
+    err_at: Vec<(String, usize, usize, usize, usize, Kind)>,
     cut: Vec<Cut>,
     truncs: usize,
     effects: crate::rt::Effects,

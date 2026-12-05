@@ -207,7 +207,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
     // like any system property, and like the classpath, the last one given wins
     let mut library: Option<String> = None;
     let mut classpath: Option<String> = None;
-    let mut properties = JvmProperties::default();
+    let mut properties = JvmProperties::java();
     let mut args = args.iter();
     while let Some(arg) = args.next() {
         let text = arg.to_string_lossy();
@@ -410,7 +410,7 @@ mod tests {
                     classpath: Vec::new(),
                 },
                 properties: {
-                    let mut p = JvmProperties::default();
+                    let mut p = JvmProperties::java();
                     p.set("tlc2.TLC.stopAfter", "10");
                     p.set(
                         "TLA-Library",

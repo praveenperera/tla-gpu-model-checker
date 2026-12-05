@@ -27,25 +27,50 @@ pub enum Ints {
     Tlc,
 }
 
+/// Which Java system-property defaults apply when `TLCGet("-Dname")` or `\cdot` runs
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum JvmProfile {
+    /// Native warpspec commands (`check`, `tlc`, `gen`, `conform`): `\cdot` enabled by default
+    #[default]
+    Native,
+    /// `warpspec java`: only `-D` properties passed on the `java` command line are set,
+    /// matching plain `java -cp tla2tools.jar tlc2.TLC`
+    Java,
+}
+
 /// The Java system properties a `java` command line sets (`-Dname=value`), which
-/// `TLCGet("-Dname")` reads in TLC: by name, the last one given winning, as in Java. Empty for
-/// any command but `warpspec java`, where the generator answers TLC's defaults
+/// `TLCGet("-Dname")` reads in TLC: by name, the last one given winning, as in Java, paired
+/// with the [`JvmProfile`] selecting whether warpspec's native defaults apply
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub struct JvmProperties(BTreeMap<String, String>);
+pub struct JvmProperties {
+    profile: JvmProfile,
+    given: BTreeMap<String, String>,
+}
 
 impl JvmProperties {
+    /// Properties for a `warpspec java` invocation (no implicit `cdot=true`)
+    pub fn java() -> Self {
+        Self {
+            profile: JvmProfile::Java,
+            given: BTreeMap::new(),
+        }
+    }
+
     /// Sets `name` to `value`, replacing any value given before
     pub fn set(&mut self, name: &str, value: &str) {
-        self.0.insert(name.to_string(), value.to_string());
+        self.given.insert(name.to_string(), value.to_string());
     }
 
     /// The properties in name order
     pub fn iter(&self) -> impl Iterator<Item = (&str, &str)> {
-        self.0.iter().map(|(n, v)| (n.as_str(), v.as_str()))
+        self.given.iter().map(|(n, v)| (n.as_str(), v.as_str()))
     }
 
-    /// Passes each property to the generator as `--jvm-property NAME=VALUE`
+    /// Passes the profile and each property to the generator
     fn pass(&self, cmd: &mut Command) {
+        if self.profile == JvmProfile::Java {
+            cmd.arg("--jvm-profile").arg("java");
+        }
         for (name, value) in self.iter() {
             cmd.arg("--jvm-property").arg(format!("{name}={value}"));
         }

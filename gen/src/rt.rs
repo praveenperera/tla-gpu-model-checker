@@ -101,11 +101,16 @@ impl Effects {
         self.get().start.push(x);
     }
 
+    /// Keeps only the first `len` runtime effects (those staged before an earlier check)
+    pub fn truncate_run(&mut self, len: usize) {
+        if let Some(e) = &mut self.0 {
+            e.run.truncate(len);
+        }
+    }
+
     /// Drops the effects the model runs, keeping those evaluated while generating
     pub fn clear_run(&mut self) {
-        if let Some(e) = &mut self.0 {
-            e.run.clear();
-        }
+        self.truncate_run(0);
     }
 
     /// Takes the effects the model runs
@@ -238,6 +243,11 @@ impl Runtime {
     /// How many register writes have been staged so far
     pub fn sets(&self) -> u64 {
         self.sets.get()
+    }
+
+    /// How many runtime operator uses (reads, writes, prints) have been staged so far
+    pub fn uses(&self) -> u64 {
+        self.uses.get()
     }
 
     /// Whether `f` stages a use of an operator where it runs, with what it staged forgotten,
