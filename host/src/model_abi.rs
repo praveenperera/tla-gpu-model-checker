@@ -32,8 +32,11 @@
 //! names what an overflowing action's failed check was; an older table loads with no site
 //! named. Version 11 lets `overflow_fault` flag `FAULT_PRUNING` (4), a failed check of the
 //! CONSTRAINT or ACTION_CONSTRAINT on the successor Next built, and appends
-//! `decode_overflow_var`, which decodes that successor, so its trace ends at it as TLC's does;
-//! an older table names every failure as Next's
+//! `decode_overflow_var`, which decodes that successor, so its trace ends at it as TLC's does
+//! (an older table names every failure as Next's), and `overflow_next`, and lets
+//! `successors_batch` report a successor the CONSTRAINT pruned after kept ones Next generated
+//! after it, so the runner calls `successors` for a search that places them among the kept
+//! ones
 //!
 //! A state is `words` 64-bit words. The drivers keep states in fixed-size arrays, so a model of
 //! `words` words runs as `DynamicSpec<W>` for the smallest width in `WIDTHS` that holds it, with
@@ -321,8 +324,12 @@ pub struct ModelVTable {
     /// once in `out`, so the runner takes a state's successors in one copy rather than a call
     /// per event. `out` points into buffers of the model's own, which must stay as they are
     /// until the model is next called on this thread. With it set, the runner calls it in
-    /// place of `successors`. A model with a `runtime` table leaves it null, as the runner
-    /// acts on each of its successors as Next generates it
+    /// place of `successors` for a search that only counts the successors the CONSTRAINT
+    /// pruned, which from version 11 it may report after kept ones Next generated after them
+    /// ([`SuccessorBatch`]); a
+    /// search that places them among the kept ones (`GenSink::PLACED`) calls `successors`. A
+    /// model with a `runtime` table leaves it null, as the runner acts on each of its
+    /// successors as Next generates it
     pub successors_batch: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64, out: *mut SuccessorBatch) -> u32>,
     /// Version 10, optional: 1 + the overflow site the failed check of `overflow_slot`'s slot
     /// left, which is 0 for an error TLC raises too, `generated::TRUNCATED_SITE` for a sequence
@@ -367,7 +374,9 @@ pub struct SuccessorBatch {
     pub n_kept: usize,
     /// Every event in Next's order, its `SUCC_*` kind in the low 32 bits and a `SUCC_PRUNED`
     /// event's code in the high 32; null, with `n_events` 0, when the events are the `n_kept`
-    /// kept successors alone, the usual case
+    /// kept successors alone, the usual case. From version 11 a `SUCC_CONSTRAINED` event may
+    /// come after `SUCC_KEPT` events Next generated after it, though still in its place among
+    /// the other kinds
     pub events: *const u64,
     pub n_events: usize,
 }
@@ -1320,7 +1329,9 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         }
         let mut e = Events::take(l.words);
         e.pruned = l.pruned.is_some();
-        let status = match l.successors_batch {
+        // a batch may report the successors the CONSTRAINT pruned after the rest, so a sink
+        // that reads where each one falls takes them an event at a time
+        let status = match l.successors_batch.filter(|_| !K::PLACED) {
             Some(batch) => {
                 let mut out = SuccessorBatch::EMPTY;
                 // SAFETY: the ABI's successors_batch contract; `out` outlives the call
@@ -1583,6 +1594,7 @@ impl<const W: usize> Spec for DynamicSpec<W> {
         /// the encoding too
         struct Seen(bool, crate::trace::PrunedChecks);
         impl<St> GenSink<St> for Seen {
+            const PLACED: bool = false;
             fn generated(&mut self) {}
             fn emit(&mut self, _: &St) {}
             fn overflow(&mut self) {
@@ -1750,6 +1762,9 @@ mod tests {
     }
 
     impl<St: AsRef<[u64]>> GenSink<St> for Fwd {
+        // it hands each event on in Next's order, as `successors` promises
+        const PLACED: bool = true;
+
         fn generated(&mut self) {
             self.flush();
             self.pending = true;
@@ -2446,6 +2461,7 @@ mod tests {
     struct Ignore;
 
     impl<St> GenSink<St> for Ignore {
+        const PLACED: bool = false;
         fn generated(&mut self) {}
         fn emit(&mut self, _: &St) {}
         fn overflow(&mut self) {}

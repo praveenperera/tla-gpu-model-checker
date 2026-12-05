@@ -138,6 +138,9 @@ impl<St: Copy> Expansion<St> {
 }
 
 impl<St: Copy> GenSink<St> for Expansion<St> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.generated += 1;
     }

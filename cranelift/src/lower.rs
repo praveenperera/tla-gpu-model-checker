@@ -284,6 +284,9 @@ struct Tr<'a, 'b> {
     /// Blocks some branch targets
     reached: HashSet<ir::Block>,
     sink: Option<Value>,
+    /// Whether an emit records its state's place among the successors Next generated, which
+    /// only the code a search that places them calls pays for
+    places: bool,
     gvs: HashMap<String, ir::GlobalValue>,
     grow_sig: Option<ir::SigRef>,
     i128_sig: Option<ir::SigRef>,
@@ -297,6 +300,7 @@ pub(crate) fn translate<'a>(
     b: FunctionBuilder<'_>,
     f: &'a Func,
     ctx: bool,
+    places: bool,
 ) -> R<()> {
     let config = syms.isa().frontend_config();
     let mut t = Tr {
@@ -308,6 +312,7 @@ pub(crate) fn translate<'a>(
         dead_mark: 0,
         reached: HashSet::new(),
         sink: None,
+        places,
         gvs: HashMap::new(),
         grow_sig: None,
         i128_sig: None,
@@ -1978,15 +1983,18 @@ impl<'a> Tr<'a, '_> {
                     self.b.ins().store(fl, *w, at, 8 * k as i32);
                 }
                 // the state's place among the successors, so the host can place the pruned
-                // ones between the kept ones
-                let g = self
-                    .b
-                    .ins()
-                    .load(types::I64, fl, sink, sink_layout::GENERATED);
-                let gens = self.b.ins().load(types::I64, fl, sink, sink_layout::GEN_AT);
-                let off = self.b.ins().imul_imm_u(len, 8);
-                let at = self.b.ins().iadd(gens, off);
-                self.b.ins().store(fl, g, at, 0);
+                // ones between the kept ones; the plain search's code leaves it out, as the
+                // store costs it more than its own instructions
+                if self.places {
+                    let g = self
+                        .b
+                        .ins()
+                        .load(types::I64, fl, sink, sink_layout::GENERATED);
+                    let gens = self.b.ins().load(types::I64, fl, sink, sink_layout::GEN_AT);
+                    let off = self.b.ins().imul_imm_u(len, 8);
+                    let at = self.b.ins().iadd(gens, off);
+                    self.b.ins().store(fl, g, at, 0);
+                }
                 let len1 = self.b.ins().iadd_imm_s(len, 1);
                 self.b.ins().store(fl, len1, sink, sink_layout::LEN);
                 // TLC checks each successor as Next generates it, before the next one prints

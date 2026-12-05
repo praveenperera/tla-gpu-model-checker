@@ -22,8 +22,8 @@
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
  * check was. Version 11 lets overflow_fault flag WS_FAULT_CONSTRAINT or
  * WS_FAULT_ACTION_CONSTRAINT, a failed check of the CONSTRAINT or ACTION_CONSTRAINT on the
- * successor Next built, and appends decode_overflow_var and overflow_next; a runner reads all
- * eleven
+ * successor Next built, lets successors_batch report a WS_SUCC_CONSTRAINED event after kept
+ * successors generated after it, and appends decode_overflow_var and overflow_next; a runner reads all eleven
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -203,7 +203,9 @@ typedef struct {
     const uint64_t *kept; /* the kept successors, n_kept states of words words back to back */
     size_t n_kept;
     /* every event in Next's order, its WS_SUCC_* kind in the low 32 bits and a WS_SUCC_PRUNED
-       event's code in the high 32; NULL with n_events 0 when every event keeps a successor */
+       event's code in the high 32; NULL with n_events 0 when every event keeps a successor.
+       From version 11 a WS_SUCC_CONSTRAINED event may come after WS_SUCC_KEPT events Next
+       generated after it, though still in its place among the other kinds */
     const uint64_t *events;
     size_t n_events;
 } ws_successor_batch;
@@ -248,7 +250,9 @@ typedef struct {
     ws_str init_error;
     /* version 9, optional: what successors would emit, in one call; out points into buffers of
        the model's own, unchanged until it is next called on this thread. NULL with a runtime
-       table */
+       table. From version 11 it may report a successor the CONSTRAINT pruned after kept ones
+       Next generated after it (ws_successor_batch), so a runner that places them among the
+       kept ones calls successors */
     uint32_t (*successors_batch)(void *ctx, const uint64_t *state, ws_successor_batch *out);
     /* version 10, optional: 1 + the overflow site overflow_slot's failed check left (0 for an
        error TLC raises too, UINT64_MAX - 1 for a sequence a pruned successor's capacity cut

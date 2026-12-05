@@ -531,7 +531,8 @@ pub struct Simulate {
 
 impl Simulate {
     /// TLC's `-simulate num=N` (`num`, None when not given) on `workers` workers, each of
-    /// which walks N behaviors; an error when warpspec cannot count them all
+    /// which walks N behaviors, or one when N is 0 or less, as a TLC worker checks its count
+    /// only after each behavior; an error when warpspec cannot count them all
     pub fn tlc(
         num: Option<i64>,
         workers: crate::generator::TlcWorkers,
@@ -542,6 +543,7 @@ impl Simulate {
             // without num TLC walks until it is stopped, and warpspec walks its default
             None => Self::DEFAULT_TRACES,
             Some(n) => n
+                .max(1)
                 .unsigned_abs()
                 .checked_mul(u64::from(workers.get()))
                 .ok_or_else(|| {

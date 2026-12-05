@@ -393,6 +393,12 @@ pub type LiveCheck = (&'static str, &'static [(bool, &'static [u32], &'static [u
 
 /// The driver side of a generated module's `Sink`
 pub trait GenSink<St> {
+    /// Whether the sink reads where each successor falls among those Next generated, as a
+    /// search that places TLC's stop among them does: `generated` then comes just before the
+    /// `emit`, `overflow` or `pruned` of its own successor. A sink that only counts them may
+    /// have a model library report the successors the CONSTRAINT pruned after the rest
+    /// (`successors_batch`), which keeps the model's hot path free of that bookkeeping
+    const PLACED: bool;
     fn generated(&mut self);
     fn emit(&mut self, s: &St);
     fn overflow(&mut self);
@@ -1578,6 +1584,9 @@ impl<'a, P: Spec> LevelSink<'a, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.gen_all += 1;
     }
@@ -2009,6 +2018,9 @@ impl<'a, P: Spec> CpuSink<'a, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.gen_all += 1;
     }
@@ -2223,7 +2235,7 @@ impl WithModel for CpuBfs<'_> {
             }
 
             if let Some(run) = cpu_live::<P>(args, threads, slots.unwrap_or(LEVEL_SLOTS), &live) {
-                return traced::<P>(run, t, trace::PrunedChecks::Checked, threads);
+                return traced::<P>(place_stop::<P>(run, args, threads, &live), t, trace::PrunedChecks::Checked, threads);
             }
         }
 
@@ -2234,8 +2246,8 @@ impl WithModel for CpuBfs<'_> {
             bail!("{WRITES_REGISTERS}, which --compact and --spill check out of TLC's order; run without them");
         }
         match (compact, spill.config()?) {
-            (Some(nb), Some(cfg)) => traced::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
-            (Some(nb), None) => traced::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads),
+            (Some(nb), Some(cfg)) => traced::<P>(place_stop::<P>(crate::spill::cpu::run::<P>(args.inline, threads, level, nb, &cfg, ck, args.deadlock::<P>()), args, threads, &live), t, trace::PrunedChecks::Checked, threads),
+            (Some(nb), None) => traced::<P>(place_stop::<P>(cpu_compact_of::<P>(args.inline, threads, level, nb, ck, args.deadlock::<P>()), args, threads, &live), t, trace::PrunedChecks::Checked, threads),
             (None, Some(_)) => bail!("--spill without --compact spills the liveness pass's state graph, and this run has no liveness pass; --spill keeps the hot tier of the safety search's visited set in the compact set, so it needs --compact"),
             (None, None) => {
                 // a checkpoint restores its visited set into a table of the size the run starts
@@ -2246,10 +2258,51 @@ impl WithModel for CpuBfs<'_> {
                     None if ck.active() => Sizing::Fixed(LEVEL_SLOTS),
                     None => Sizing::Auto(auto.config()?),
                 };
-                traced::<P>(cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>()), t, trace::PrunedChecks::Checked, threads)
+                traced::<P>(place_stop::<P>(cpu_bfs_of::<P>(args.inline, threads, &sizing, ck, args.deadlock::<P>()), args, threads, &live), t, trace::PrunedChecks::Checked, threads)
             }
         }
     }
+}
+
+/// A breadth-first stop's summary when warpspec cannot give TLC's totals at it, with why
+pub fn unknown_totals(why: &str) -> Value {
+    serde_json::json!({ "stopped_bfs_unknown": why })
+}
+
+/// `res`, with TLC's totals at a stop the plain search reported, which the labeled search
+/// places again. The plain search ranks a level's failures and counts only whole levels, while
+/// the labeled search checks each successor as Next generates it and stops where one-worker
+/// TLC does. The plain search's verdict stays, as every backend's ranks a level's failures
+/// alike; when the labeled search stops on the same cause, its totals there, and any error TLC
+/// raises rebuilding the trace's last step, are TLC's for that verdict. Otherwise the totals
+/// are unknown, never the counts the failing level started from
+fn place_stop<P: Spec>(res: Result<Value>, args: &GenArgs, threads: usize, live: &dyn Fn() -> Result<crate::liveness::LiveSpill>) -> Result<Value> {
+    let mut stop = match res {
+        Err(e) if e.downcast_ref::<Stopped>().is_some_and(|s| s.summary.is_none()) && crate::progress::last_level().is_some() => e.downcast::<Stopped>()?,
+        // a stop before the search counted any level, on an initial state, gives no totals
+        other => return other,
+    };
+    let why = if P::meta().labels_each_copy {
+        // the search runs again with its prints and writes muted, and a model that writes
+        // TLC's registers replays them from the search's start, as a trace's search does
+        let again = crate::progress::quiet(|| exploring_again::<P, _>(threads, |threads| crate::explore::run::<P>(args, threads, &crate::explore::DiagArgs::default(), live)));
+        match again.map_err(|e| e.downcast::<Stopped>()) {
+            Err(Ok(placed)) if placed.cause != stop.cause => "TLC meets another failure first, which warpspec ranks below this one".to_string(),
+            Err(Ok(placed)) if placed.summary.as_ref().is_some_and(|v| v.get("stopped_bfs").is_some()) => {
+                stop.summary = placed.summary;
+                stop.rebuild = placed.rebuild;
+                return Err(Report::new(stop));
+            }
+            Err(Ok(_)) => "the search placing TLC's stop gave no totals at it".to_string(),
+            Err(Err(other)) => format!("the search placing TLC's stop failed: {other:#}"),
+            Ok(_) => "the search placing TLC's stop ran to its end".to_string(),
+        }
+    } else {
+        // a model library before ABI version 3 does not report each copy in Next's order
+        "the model library reports no successor's place in Next's order".to_string()
+    };
+    stop.summary = Some(unknown_totals(&why));
+    Err(Report::new(stop))
 }
 
 /// A liveness model's run with the chosen pass (`--liveness-engine`), or None for a model

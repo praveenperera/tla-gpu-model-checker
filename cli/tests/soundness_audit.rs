@@ -35,5 +35,11 @@ mod first_stop;
 #[path = "soundness_audit/sim_stats.rs"]
 mod sim_stats;
 
+#[path = "soundness_audit/stop_totals.rs"]
+mod stop_totals;
+
+#[path = "soundness_audit/sim_order.rs"]
+mod sim_order;
+
 #[path = "soundness_audit/view.rs"]
 mod view;

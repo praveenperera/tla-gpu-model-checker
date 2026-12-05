@@ -911,8 +911,8 @@ pub struct RunnerOutcome {
     /// What a depth-first search counted before a failure stopped it; no other search
     /// reports its counts with a failure
     pub stopped_dfid: Option<Stats>,
-    /// Where a breadth-first search was when a failure stopped it
-    pub stopped_bfs: Option<StoppedBfs>,
+    /// TLC's totals where a failure stopped a breadth-first search
+    pub stopped_bfs: Option<StopTotals>,
     /// What Print and PrintT printed as the search ran, one line each
     pub prints: Vec<String>,
     /// The error TLC raises rebuilding the trace's last step, after the states before it,
@@ -920,8 +920,39 @@ pub struct RunnerOutcome {
     pub trace_rebuild: Option<Raised>,
 }
 
-/// A breadth-first search's counts as the level a failure stopped it in started, which TLC
-/// reports as its totals after the failure
+/// TLC's totals where a failure stopped a breadth-first search, as the runner gives them
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StopTotals {
+    /// One-worker TLC's, counted where it stops
+    Exact(StoppedBfs),
+    /// warpspec cannot give them, for this reason; never the counts the failing level started
+    /// from, which are not TLC's
+    Unknown(String),
+}
+
+impl StopTotals {
+    /// The runner's `stopped_bfs` object, or its `stopped_bfs_unknown` reason
+    fn of(v: &Value) -> Option<Self> {
+        match v.get("stopped_bfs_unknown").and_then(Value::as_str) {
+            Some(why) => Some(Self::Unknown(why.to_string())),
+            None => v
+                .get("stopped_bfs")
+                .and_then(StoppedBfs::of)
+                .map(Self::Exact),
+        }
+    }
+
+    /// The totals, when warpspec knows them
+    pub fn exact(&self) -> Option<StoppedBfs> {
+        match self {
+            Self::Exact(at) => Some(*at),
+            Self::Unknown(_) => None,
+        }
+    }
+}
+
+/// A breadth-first search's counts where a failure stopped it, as one-worker TLC reports
+/// them after the failure
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct StoppedBfs {
     /// The level being expanded
@@ -1075,14 +1106,16 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         // the search's, its depth the level of the step that failed, where the behavior ends
         let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
         let stopped_bfs = match (&verdict, stats_of(v)) {
-            _ if v.get("stopped_bfs").is_some() => v.get("stopped_bfs").and_then(StoppedBfs::of),
-            (Verdict::Error(_), Some(s)) => Some(StoppedBfs {
+            _ if v.get("stopped_bfs").is_some() || v.get("stopped_bfs_unknown").is_some() => {
+                StopTotals::of(v)
+            }
+            (Verdict::Error(_), Some(s)) => Some(StopTotals::Exact(StoppedBfs {
                 depth: s.depth.max(steps),
                 generated: s.generated,
                 distinct: s.distinct,
                 queue: 0,
                 init: Some(s.search.init),
-            }),
+            })),
             _ => None,
         };
         return RunnerOutcome {
@@ -1146,10 +1179,7 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         ),
     };
     let stopped_dfid = raw.as_ref().and_then(stats_of).filter(|s| s.dfid.is_some());
-    let stopped_bfs = raw
-        .as_ref()
-        .and_then(|v| v.get("stopped_bfs"))
-        .and_then(StoppedBfs::of);
+    let stopped_bfs = raw.as_ref().and_then(StopTotals::of);
     let trace_rebuild = raw
         .as_ref()
         .and_then(|v| v["trace_rebuild"].as_str())

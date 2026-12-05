@@ -8,7 +8,7 @@ use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
     Diagnostics, EvalError, Failure, Found, IntError, OverflowAt, OverflowSite, Raised, SimRun,
-    Stats, StoppedBfs, Verdict,
+    Stats, Verdict,
 };
 use crate::postcondition::PostconditionReport;
 use crate::runner::Simulate;
@@ -189,7 +189,7 @@ pub struct Draft {
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it, which TLC reports
-    pub stopped_bfs: Option<StoppedBfs>,
+    pub stopped_bfs: Option<crate::outcome::StopTotals>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through

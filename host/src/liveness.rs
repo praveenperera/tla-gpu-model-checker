@@ -304,6 +304,9 @@ impl<P: Spec> EdgeSink<'_, P> {
 }
 
 impl<P: Spec> GenSink<P::St> for EdgeSink<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.out.gen_all += 1;
     }

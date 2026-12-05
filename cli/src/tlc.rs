@@ -23,8 +23,8 @@ use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{FpIndex, GenFlags, Ints, TlcWorkers};
 use crate::java::ModulePath;
 use crate::outcome::{
-    self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
-    Verdict,
+    self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StopTotals,
+    StoppedBfs, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report, ViewError};
@@ -688,24 +688,16 @@ fn workers(v: &str) -> Result<Threads, ArgError> {
         .ok_or_else(|| ArgError::Tlc("Error: at least one worker required.".into()))
 }
 
-/// `-simulate num=N` as TLC parses it, a Java long, of which warpspec walks only a positive
-/// number of behaviors
+/// `-simulate num=N` as TLC parses it, any Java long: a worker checks its count only after
+/// each behavior, so with N of 0 or less each walks one ([`runner::Simulate::tlc`])
 fn sim_num(v: &str) -> Result<i64, ArgError> {
-    let n: i64 = v.parse().map_err(|_| {
+    v.parse().map_err(|_| {
         bad(
             "-simulate num",
             v,
             "TLC reads it as a Java long, and stops on any other value".into(),
         )
-    })?;
-    match n > 0 {
-        true => Ok(n),
-        false => Err(bad(
-            "-simulate num",
-            v,
-            "warpspec walks a positive number of behaviors".into(),
-        )),
-    }
+    })
 }
 
 /// `-depth N` as TLC parses it, a Java int, of which warpspec walks only a positive number of
@@ -934,10 +926,16 @@ pub fn main(args: &[OsString], path: &ModulePath) -> ExitCode {
                 }),
             );
             let mut report = check::run(inv.check_options(choice, started));
-            // an in-process GPU search counts its levels only through the progress hook
-            if report.draft.stopped_bfs.is_none() && report.verdict.stats().is_none() {
-                report.draft.stopped_bfs = progress::last_level();
+            // an in-process GPU search that traced its own stop counts its levels only through
+            // the progress hook, as the failing level started; a CPU search always says what
+            // its totals are
+            if report.draft.stopped_bfs.is_none()
+                && report.verdict.stats().is_none()
+                && report.draft.backend.is_some_and(|b| b != "cpu")
+            {
+                report.draft.stopped_bfs = progress::last_level().map(StopTotals::Exact);
             }
+            unknown_totals(&mut report);
             report
         }
         Err(e) => Report {
@@ -1783,8 +1781,35 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
     out.push(Msg::new(2202, Class::Info, "End of statistics."));
 }
 
+/// Stops a check whose search stopped on a failure where warpspec cannot give TLC's totals,
+/// which TLC prints after the failure, rather than print other counts as TLC's
+fn unknown_totals(report: &mut Report) {
+    let Some(StopTotals::Unknown(why)) = &report.draft.stopped_bfs else {
+        return;
+    };
+    if report.verdict.stats().is_some()
+        || report.draft.mode != Mode::Exhaustive
+        || matches!(report.verdict, Verdict::Stopped(_))
+    {
+        return;
+    }
+    let found = crate::report::describe(&report.verdict);
+    let found = found.strip_prefix("Error: ").unwrap_or(&found);
+    let message = format!(
+        "{}, but warpspec cannot give TLC's totals where its search stopped: {why}",
+        found.trim_end_matches('.')
+    );
+    let d = &mut report.draft;
+    d.trace = None;
+    d.lasso_trace = None;
+    d.trace_text = None;
+    d.postcondition = None;
+    d.stopped_bfs = None;
+    report.verdict = Stop::new(StopKind::Runner, message).into();
+}
+
 /// The breadth-first totals TLC closes with: the search's, or, when a failure stopped it,
-/// its counts as the failing level started
+/// TLC's totals at the stop
 fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBfs> {
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
     // so it prints neither Init's total nor the search's; on a _POSSIBLE predicate that fails
@@ -1797,7 +1822,7 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
     // the labeled search gives TLC's totals at a [][A]_v step it placed
     if let Verdict::PropertyViolated { kind, .. } = verdict
         && kind == "action"
-        && let Some(at) = draft.stopped_bfs
+        && let Some(at) = draft.stopped_bfs.as_ref().and_then(StopTotals::exact)
     {
         return Some(at);
     }
@@ -1809,7 +1834,9 @@ fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBf
             queue: 0,
             init: Some(s.search.init),
         }),
-        None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
+        None if searched && draft.mode == Mode::Exhaustive => {
+            draft.stopped_bfs.as_ref().and_then(StopTotals::exact)
+        }
         None => None,
     }
 }
@@ -2474,6 +2501,15 @@ mod tests {
         // each of TLC's workers walks num behaviors
         let sim = parsed(&["-workers", "3", "-simulate", "num=2", "S"]).expect("parses");
         assert_eq!(sim.simulate.map(|s| (s.traces, s.num)), Some((6, Some(2))));
+        // and at least one, as a worker checks its count after each, while
+        // TLCGet("config").traces still reports num times the workers
+        let zero = parsed(&["-workers", "2", "-simulate", "num=0", "S"]).expect("parses");
+        assert_eq!(zero.simulate.map(|s| (s.traces, s.num)), Some((2, Some(0))));
+        let negative = parsed(&["-workers", "2", "-simulate", "num=-3", "S"]).expect("parses");
+        assert_eq!(
+            negative.simulate.map(|s| (s.traces, s.num)),
+            Some((2, Some(-3)))
+        );
         let bad = parsed(&["-workers", "4", "-simulate", "num=9223372036854775807", "S"])
             .expect_err("more behaviors than warpspec counts");
         assert!(

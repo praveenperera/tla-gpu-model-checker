@@ -16,7 +16,7 @@ use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
     CheckStage, EvalError, IntError, OverflowAt, OverflowSite, Raised, Stop, Verdict,
 };
-use crate::report::{Draft, describe};
+use crate::report::{Draft, Mode, describe};
 
 /// Where the check failed, for the generator's request
 enum Site {
@@ -41,6 +41,11 @@ pub fn apply(run: &AfterCheck, draft: &mut Draft, verdict: &mut Verdict) -> Resu
             raised: Raised::Error,
             stage,
         }) => match stage {
+            // a simulation's trace ends at the source state, as TLC's simulator's does, so the
+            // replay runs from it through Next and the constraints
+            _ if draft.mode == Mode::Simulate => Site::Next {
+                action: action.clone(),
+            },
             CheckStage::Next => Site::Next {
                 action: action.clone(),
             },

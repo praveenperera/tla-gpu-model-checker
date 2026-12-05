@@ -17,7 +17,8 @@ use crate::generator::{
 };
 use crate::nvrtc_install;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
+    CheckStage, Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict,
+    parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -497,6 +498,36 @@ pub fn run(mut opts: CheckOptions) -> Report {
     }
 }
 
+/// The stop for a simulation whose behavior failed on an error its CONSTRAINT or
+/// ACTION_CONSTRAINT raised on a successor (`raised`, from the verdict before `--tlc-ints`
+/// explained it). TLC's simulator checks that successor's invariants and `[][A]_v` conjuncts
+/// before the constraints, which warpspec's build checks only after them, so with any to
+/// check (`successor_checks`) its answer is not surely TLC's. The CPU runners, Metal's trace
+/// and CUDA's replay all name the stage, so this one check covers every simulator
+fn simulated_constraint_error(
+    raised: Option<(CheckStage, Option<String>)>,
+    successor_checks: bool,
+) -> Result<(), Stop> {
+    let Some((stage, action)) = raised else {
+        return Ok(());
+    };
+    let constraint = match stage {
+        CheckStage::Next => return Ok(()),
+        // with nothing TLC checks on the successor first, its error is the first TLC meets too
+        _ if !successor_checks => return Ok(()),
+        CheckStage::Constraint => "CONSTRAINT",
+        CheckStage::ActionConstraint => "ACTION_CONSTRAINT",
+    };
+    let action = action.as_deref().unwrap_or("Next");
+    Err(Stop::new(
+        StopKind::Runner,
+        format!(
+            "the simulation stopped on an error the {constraint} raised on a successor of action {action}: TLC's simulator checks that successor's invariants and action properties before its {constraint}, and warpspec checks them after it, so warpspec cannot answer as TLC does"
+        ),
+    )
+    .with_hint("check the spec without -simulate, whose search checks the constraints before the invariants as TLC's does"))
+}
+
 /// Turns an invariant verdict whose level also overflowed computing a successor into that
 /// overflow, dropping the invariant's trace, which a wider layout's search might not take
 fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict) {
@@ -544,8 +575,25 @@ fn after_search(
     let log = opts.diagnostics.possible_log.as_deref();
     // every backend's trace is in the draft by now, so one pass explains them all, over the
     // states' own variables, before witness replay or the ALIAS reads them
+    // a simulation's error raised in CONSTRAINT or ACTION_CONSTRAINT, before `--tlc-ints`
+    // rewrites it
+    let raised = match &*verdict {
+        Verdict::Error(EvalError::Next { action, stage, .. }) if draft.mode == Mode::Simulate => {
+            Some((*stage, action.clone()))
+        }
+        _ => None,
+    };
     if !ctx.unsettled && opts.generator.ints == Ints::Tlc {
         crate::explain::apply(check, draft, verdict)?;
+    }
+    if raised.is_some() {
+        // TLC's simulator checks each successor's INVARIANTs, and the `[][A]_v` conjuncts of
+        // its PROPERTIES unless --skip-liveness, before the constraints
+        let cfg = warpspec_syntax::cfg::parse_file(&check.cfg)
+            .map_err(|e| Stop::new(StopKind::Config, format!("{}: {e}", check.cfg.display())))?;
+        let successor_checks = !cfg.invariants.is_empty()
+            || (!opts.generator.skip_liveness && !cfg.properties.is_empty());
+        simulated_constraint_error(raised, successor_checks)?;
     }
     let plan = crate::postcondition::Plan::for_run(
         draft.mode,

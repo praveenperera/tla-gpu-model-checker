@@ -7140,7 +7140,9 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     let text = stdout(&error(false));
     assert!(!text.contains("Deadlock"), "{text}");
     assert!(
-        text.contains("Error: Evaluating action Next failed computing a successor of state 1."),
+        text.contains(
+            "Error: Evaluating the CONSTRAINT failed on the successor of state 1 that action Next built."
+        ),
         "{text}"
     );
 

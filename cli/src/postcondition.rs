@@ -667,20 +667,30 @@ const SIMULATION_UNKNOWN: [(&str, &str); 5] = [
 /// ([`SIMULATION_UNKNOWN`])
 fn simulation_stats(r: &crate::outcome::SimRun) -> (Value, Value) {
     let duration = r.seconds as i64;
-    // TLC counts the failing behavior it started too
-    let traces = r.traces_completed + u64::from(r.failing_trace.is_some());
-    let stats = json!({
-        "traces": traces,
+    let mut stats = json!({
         "duration": duration,
         "worker": 0,
         "distinct": -1,
         "distinctvalues": -1,
         "retries": -1,
     });
-    let unknown = SIMULATION_UNKNOWN
+    let mut unknown: serde_json::Map<String, Value> = SIMULATION_UNKNOWN
         .iter()
         .map(|&(field, why)| (field.to_string(), Value::from(why)))
         .collect();
+    match r.failing_trace {
+        // a failure stops TLC after however many behaviors its walks reached, which differ
+        // from warpspec's, so only a simulation that walked them all knows the count
+        Some(_) => {
+            unknown.insert(
+                "traces".into(),
+                Value::from(
+                    "TLC's simulator counts the behaviors it walked before one failed, which warpspec's walks do not reproduce",
+                ),
+            );
+        }
+        None => stats["traces"] = Value::from(r.traces_completed),
+    }
     (stats, Value::Object(unknown))
 }
 

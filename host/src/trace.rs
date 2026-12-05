@@ -327,6 +327,9 @@ impl<St> Collect<St> {
 }
 
 impl<St: Copy> GenSink<St> for Collect<St> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {}
 
     fn emit(&mut self, s: &St) {
@@ -481,6 +484,9 @@ struct InOrder<'a, P: Spec> {
 }
 
 impl<P: Spec> GenSink<P::St> for InOrder<'_, P> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {}
 
     fn emit(&mut self, t: &P::St) {
@@ -678,13 +684,42 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
                 }
             }
 
-            // a kept successor that fails ends a path as short as a pruned one does
-            for (t, end) in targets.iter().zip(ends.iter_mut()) {
-                if let (None, Target::Invariant(want)) = (*end, t)
-                    && !failing.iter().any(|(c, _)| c == want)
-                    && let Some(&(_, i)) = pruned_at.iter().find(|(c, _)| c == want)
-                {
-                    *end = Some(End::PrunedOf(d, i, *want));
+            // TLC checks each successor as Next generates it, a pruned one too, so a target
+            // ends at whichever failing successor it meets first: the one of the earlier parent,
+            // or of one parent the one Next generated first
+            let mut kept_ends = Vec::new();
+            for (n, (t, end)) in targets.iter().zip(ends.iter_mut()).enumerate() {
+                let (None, Target::Invariant(want)) = (*end, t) else {
+                    continue;
+                };
+                let kept = failing.iter().find(|(c, _)| c == want).map(|&(_, k)| k);
+                let pruned = pruned_at.iter().find(|(c, _)| c == want).map(|&(_, i)| i);
+                match (kept, pruned) {
+                    (Some(k), Some(i)) => {
+                        let (kid, parent) = next[k];
+                        let pruned_first = i < parent
+                            || (i == parent && {
+                                // under the registers the level's expansion read at that parent,
+                                // leaving those the next level's expansion starts from
+                                let at = regs.get(d).and_then(|l| l.get(i));
+                                let now = at.map(|r| (crate::rt::snapshot(), r));
+                                if let Some((_, r)) = &now {
+                                    crate::rt::restore(r);
+                                }
+                                let first = pruned_before::<P>(&levels[d][i].0, P::fingerprint(&kid), *want);
+                                if let Some((now, _)) = &now {
+                                    crate::rt::restore(now);
+                                }
+                                first
+                            });
+                        match pruned_first {
+                            true => *end = Some(End::PrunedOf(d, i, *want)),
+                            false => kept_ends.push((n, k)),
+                        }
+                    }
+                    (Some(k), None) => kept_ends.push((n, k)),
+                    (None, Some(i)) => *end = Some(End::PrunedOf(d, i, *want)),
+                    (None, None) => {}
                 }
             }
 
@@ -694,7 +729,9 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
                 break 'search Some(over());
             }
 
-            hit(&mut ends, d + 1, &failing);
+            for (n, k) in kept_ends {
+                ends[n] = Some(End::Kept(d + 1, k));
+            }
         }
     };
 
@@ -710,6 +747,40 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
             (None, None) => unreachable!("the search ends early only once every target has an end"),
         })
         .collect()
+}
+
+/// Whether Next, from `s`, generates a pruned successor that fails invariant code `want`
+/// before the kept successor whose fingerprint is `kept`, as TLC checks each as Next generates
+/// it; a sink that reads each successor's place gets them in that order
+fn pruned_before<P: Spec>(s: &P::St, kept: u64, want: u32) -> bool {
+    struct First<P: Spec> {
+        kept: u64,
+        want: u32,
+        pruned_first: Option<bool>,
+        _model: std::marker::PhantomData<P>,
+    }
+    impl<P: Spec> GenSink<P::St> for First<P> {
+        const PLACED: bool = true;
+
+        fn generated(&mut self) {}
+
+        fn emit(&mut self, t: &P::St) {
+            if self.pruned_first.is_none() && P::fingerprint(t) == self.kept {
+                self.pruned_first = Some(false);
+            }
+        }
+
+        fn overflow(&mut self) {}
+
+        fn pruned(&mut self, code: u32) {
+            if self.pruned_first.is_none() && code == self.want {
+                self.pruned_first = Some(true);
+            }
+        }
+    }
+    let mut first = First::<P> { kept, want, pruned_first: None, _model: std::marker::PhantomData };
+    P::successors(s, false, &mut first);
+    first.pruned_first.unwrap_or(false)
 }
 
 /// How the first state the search reaches with a successor that overflows or fails to
@@ -1099,13 +1170,10 @@ fn render_with<P: Spec>(path: &Path<P::St>, inv: Option<InvFailure>, checks: Pru
                     if let Some(vals) = vals {
                         raised = Some((vals?, slot));
                     }
-                    // when the trace ends at the source state (simulate), report Next stage so
-                    // --tlc-ints replays from the source state through Next -> CONSTRAINT -> ACTION_CONSTRAINT
-                    let effective_stage = if include_pruning_successor { st } else { Stage::Next };
-                    if effective_stage.is_pruning() {
-                        stage = Some(effective_stage);
+                    if st.is_pruning() {
+                        stage = Some(st);
                     }
-                    let head = match (fault, effective_stage) {
+                    let head = match (fault, st) {
                         (Fault::Overflow, _) => format!("Error: Encoding overflow computing a successor of state {n} with action {a}"),
                         // TLC's words, without the message, which the model does not keep
                         (Fault::Assert, Stage::Next) => format!("Error: The first argument of Assert evaluated to FALSE computing a successor of state {n} with action {a}"),

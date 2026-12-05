@@ -119,3 +119,95 @@ fn a_simulation_s_whole_stats_record_is_refused() {
         }
     }
 }
+
+/// TLC (2026.12.05) under `-simulate num=5 -depth 3`: the first behavior breaks Inv, exit 12,
+/// and the postcondition prints `<<"POST-TRACES", 5>>`, a count of the behaviors TLC's workers
+/// walked before one failed, which warpspec's walks do not reproduce. The verdict and trace
+/// stay and `traces` is refused rather than answered from warpspec's own walks
+#[test]
+fn a_failed_simulation_s_traces_are_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    write_module(
+        d,
+        "SimFailTraces",
+        "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == x' = 1\nInv == x = 0\n\
+         Post == PrintT(<<\"POST-TRACES\", TLCGet(\"stats\").traces>>)",
+    );
+    std::fs::write(
+        d.join("SimFailTraces.cfg"),
+        "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    for b in BACKENDS {
+        for workers in ["1", "4"] {
+            let (code, text) = tlc(
+                d,
+                b,
+                &[
+                    "-workers",
+                    workers,
+                    "-simulate",
+                    "num=5",
+                    "-depth",
+                    "3",
+                    "-seed",
+                    "1",
+                    "SimFailTraces",
+                ],
+            );
+            assert_eq!(code, Some(12), "{b} {workers}: {text}");
+            assert!(
+                text.contains("Error: Invariant Inv is violated.")
+                    && text.contains("TLCGet(\"stats\").traces in a POSTCONDITION: ")
+                    && text.contains("counts the behaviors it walked before one failed")
+                    && !text.contains("POST-TRACES"),
+                "{b} {workers}: {text}"
+            );
+        }
+    }
+}
+
+/// TLC (2026.12.05): `-simulate num=0` and `num=-3` walk one behavior per worker, as a worker
+/// checks its count only after each, so `traces` is 1 with one worker; `config.traces` is
+/// still num times the workers, -6 with two
+#[test]
+fn a_simulation_count_of_zero_or_less_walks_one_behavior_a_worker() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let d = dir.path();
+    write_module(
+        d,
+        "SimZero",
+        "EXTENDS TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\n\
+         Post == PrintT(<<\"POST\", TLCGet(\"stats\").traces, TLCGet(\"config\").traces>>)",
+    );
+    std::fs::write(
+        d.join("SimZero.cfg"),
+        "INIT Init\nNEXT Next\nPOSTCONDITION Post\n",
+    )
+    .unwrap();
+    for b in BACKENDS {
+        for (workers, num, want) in [
+            ("1", "num=0", "<<\"POST\", 1, 0>>"),
+            ("2", "num=-3", "<<\"POST\", 2, -6>>"),
+        ] {
+            let (code, text) = tlc(
+                d,
+                b,
+                &[
+                    "-workers",
+                    workers,
+                    "-simulate",
+                    num,
+                    "-depth",
+                    "3",
+                    "-seed",
+                    "1",
+                    "SimZero",
+                ],
+            );
+            assert_eq!(code, Some(0), "{b} {num}: {text}");
+            assert!(text.contains(want), "{b} {num}: {text}");
+        }
+    }
+}

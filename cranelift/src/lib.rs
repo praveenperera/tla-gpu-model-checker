@@ -160,10 +160,12 @@ impl std::error::Error for Error {}
 /// `overflow_gen` to `generated` at the first of those, so a host can place it among the states
 /// and among the successors the CONSTRAINT pruned before it. It calls `pruned` with the code of each
 /// failed check on a successor the CONSTRAINT or ACTION_CONSTRAINT pruned, which only code
-/// lowered with its pruned checks reports. With each state it appends it writes `generated`,
-/// which counts that state, at `gen_at + len`, so a host can place the successors the
-/// CONSTRAINT pruned among the kept ones; `gen_at` has room for `cap` counts. [`StateBuf`] is
-/// a safe owner of one
+/// lowered with its pruned checks reports. Code compiled to place its successors
+/// ([`PlacedSuccessors`], and any model with a [`Runtime`]) writes, with each state it appends,
+/// `generated`, which counts that state, at `gen_at + len`, so a host can place the successors
+/// the CONSTRAINT pruned among the kept ones; `gen_at` has room for `cap` counts. The plain
+/// `successors` entry of a model without a runtime leaves it alone, so a search that only
+/// counts the pruned successors makes no such store. [`StateBuf`] is a safe owner of one
 #[repr(C)]
 #[derive(Debug)]
 pub struct Sink {
@@ -218,8 +220,11 @@ pub struct StateBuf {
     sink: Sink,
     words: usize,
     store: Vec<u64>,
-    /// Each state's place among the successors Next generated, counted from 1
+    /// Each state's place among the successors Next generated, counted from 1, when the code
+    /// that ran records them ([`StateBuf::set_placing`]); empty otherwise
     gens: Vec<u64>,
+    /// Whether the code the owner runs on the sink records each state's place
+    placing: bool,
     /// Where `grow` hands what it takes out, during [`StateBuf::forward`]
     forward: Option<Forward>,
     /// The overflows `forward` has handed on
@@ -287,6 +292,7 @@ impl StateBuf {
             words,
             store,
             gens,
+            placing: true,
             forward: None,
             forwarded_overflows: 0,
             forwarded_generated: 0,
@@ -306,12 +312,32 @@ impl StateBuf {
         self.pruned.clear();
     }
 
+    /// Says whether the code the owner runs on the sink next records each kept state's place
+    /// among the successors Next generated ([`StateBuf::generated_at`]): a [`PlacedSuccessors`]
+    /// entry, or any entry of a model with a [`Runtime`], does; a plain `successors` entry
+    /// does not. A buffer assumes it does until told otherwise, and [`StateBuf::push`], the
+    /// Rust sink's append, records the place itself
+    pub fn set_placing(&mut self, on: bool) {
+        self.placing = on;
+    }
+
+    /// Whether the buffer holds each kept state's place
+    pub fn placing(&self) -> bool {
+        self.placing
+    }
+
     /// Points the sink at the store as it is now
     fn sync(&mut self) {
         self.sink.states = self.store.as_mut_ptr();
         self.sink.gen_at = self.gens.as_mut_ptr();
         self.sink.len = (self.store.len() / self.words) as u64;
-        self.sink.cap = (self.store.capacity() / self.words).min(self.gens.capacity()) as u64;
+        let room = self.store.capacity() / self.words;
+        // the places bound the room only for code that records them
+        self.sink.cap = if self.placing {
+            room.min(self.gens.capacity())
+        } else {
+            room
+        } as u64;
     }
 
     /// The sink for compiled code; [`StateBuf::finish`] must follow the call before the buffer
@@ -330,10 +356,14 @@ impl StateBuf {
     /// [`StateBuf::sink`]
     pub unsafe fn finish(&mut self) {
         debug_assert!(self.sink.len <= self.sink.cap);
-        // the compiled code wrote `len` whole states below `cap`, and their counts
+        // the compiled code wrote `len` whole states below `cap`, and their counts when placing
         unsafe {
             self.store.set_len(self.sink.len as usize * self.words);
-            self.gens.set_len(self.sink.len as usize);
+            self.gens.set_len(if self.placing() {
+                self.sink.len as usize
+            } else {
+                0
+            });
         }
     }
 
@@ -356,6 +386,12 @@ impl StateBuf {
             // SAFETY: the caller's contract
             unsafe { (*ctx.cast::<F>())(x) }
         }
+        // the states are handed on among the pruned successors by their places, which code
+        // compiled with a runtime records
+        debug_assert!(
+            self.placing,
+            "forward runs code that records each state's place"
+        );
         self.clear();
         self.forwarded_overflows = 0;
         self.forwarded_generated = 0;
@@ -414,7 +450,9 @@ impl StateBuf {
     pub fn push(&mut self, s: &[u64]) {
         debug_assert_eq!(s.len(), self.words);
         self.store.extend_from_slice(s);
-        self.gens.push(self.sink.generated);
+        if self.placing() {
+            self.gens.push(self.sink.generated);
+        }
     }
 
     pub fn generated(&mut self) {
@@ -478,9 +516,10 @@ impl StateBuf {
         &self.store
     }
 
-    /// Each emitted state's place among the successors Next generated, counted from 1
-    pub fn generated_at(&self) -> &[u64] {
-        &self.gens
+    /// Each emitted state's place among the successors Next generated, counted from 1, or None
+    /// when the buffer does not record them ([`StateBuf::set_placing`])
+    pub fn generated_at(&self) -> Option<&[u64]> {
+        self.placing().then_some(&self.gens[..])
     }
 }
 
@@ -572,11 +611,17 @@ unsafe extern "C" fn grow_state_buf(sink: *mut Sink) {
     }
     unsafe {
         buf.store.set_len(buf.sink.len as usize * words);
-        buf.gens.set_len(buf.sink.len as usize);
+        buf.gens.set_len(if buf.placing() {
+            buf.sink.len as usize
+        } else {
+            0
+        });
     }
     let want = buf.store.len().max(words * 64);
     buf.store.reserve(want);
-    buf.gens.reserve(want / words);
+    if buf.placing() {
+        buf.gens.reserve(want / words);
+    }
     buf.sync();
 }
 
@@ -709,6 +754,8 @@ impl CompiledModel {
     pub fn successors(&self, s: &[u64], out: &mut StateBuf) -> u32 {
         assert_eq!(s.len(), self.words(), "a state of the model's width");
         assert_eq!(out.words, self.words(), "a buffer of the model's width");
+        // only code compiled with a runtime records each state's place
+        out.set_placing(self.entry.rt_start.is_some());
         let sink = out.sink();
         // SAFETY: `s` holds one state and is not `out`'s buffer, and the code keeps the Sink
         // contract
@@ -739,6 +786,56 @@ impl CompiledModel {
         let f = self.entry.invariant_failed?;
         // SAFETY: `s` holds one state
         Some(unsafe { f(std::ptr::null_mut(), s.as_ptr(), k) })
+    }
+}
+
+/// A model's `successors` compiled to record each emitted state's place among the successors
+/// Next generated ([`Sink`]'s `gen_at`), for a search that places the pruned ones among the
+/// kept ones, such as one that stops where TLC does. [`CompiledModel`]'s own `successors`
+/// leaves that store out for a model without a [`Runtime`], so the plain search does not pay
+/// for it; a model with one records the places there already
+pub struct PlacedSuccessors {
+    _code: Code,
+    successors: SuccessorsFn,
+}
+
+// SAFETY: as CompiledModel's: the code is immutable once finalized
+unsafe impl Send for PlacedSuccessors {}
+unsafe impl Sync for PlacedSuccessors {}
+
+impl PlacedSuccessors {
+    /// Compiles `m`'s `successors` against `hosts`, the runtime and arena the model's
+    /// [`CompiledModel`] was loaded with; `m` is the module that model was compiled from, so
+    /// both emit the same successors
+    pub fn compile_with(m: &Module, hosts: &Hosts) -> Result<Self, Error> {
+        if m.meta.pruned_checks && !m.meta.pruned_lowered {
+            return Err(Error::new(
+                "module",
+                "the module was lowered without the checks TLC makes on the states CONSTRAINT or \
+                 ACTION_CONSTRAINT prunes; lower it with warpspec_lir::rust::lower_checking_pruned",
+            ));
+        }
+        check_entry_points(m)?;
+        let optimized = warpspec_lir::opt::optimize(m);
+        let jit = Image::compile(
+            &optimized,
+            &[Export::placed("successors")],
+            hosts.runtime.is_some(),
+        )?
+        .load(hosts)?;
+        // SAFETY: check_entry_points fixed the signature the image compiled it with
+        let successors =
+            unsafe { std::mem::transmute::<*const u8, SuccessorsFn>(jit.ptr("successors")?) };
+        Ok(PlacedSuccessors {
+            _code: jit.code,
+            successors,
+        })
+    }
+
+    /// The entry point, valid while `self` lives: [`EntryPoints::successors`]'s, recording the
+    /// places; run it on a [`StateBuf`] told so ([`StateBuf::set_placing`])
+    pub fn entry(&self) -> SuccessorsFn {
+        self.successors
     }
 }
 

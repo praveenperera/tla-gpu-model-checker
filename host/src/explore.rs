@@ -144,6 +144,9 @@ impl<St> Record<St> {
 }
 
 impl<St: Copy> GenSink<St> for Record<St> {
+    // `kept_at` and the pruned successors' counts place each event
+    const PLACED: bool = true;
+
     fn generated(&mut self) {
         self.gen_all += 1;
     }
@@ -663,9 +666,12 @@ fn with_diag(e: Report, diag: Value, at_stop: Option<AtStop>) -> Report {
             // a breadth-first stop has no summary, so the runner gives TLC's totals at the stop
             // from the failing level's counts only when it has none; the diagnostics fill it,
             // so those counts go in here, TLC's own where the search placed the stop
-            let base = s.summary.take().unwrap_or_else(|| match at_stop.map(AtStop::json).or_else(crate::progress::last_level) {
-                Some(at) => json!({ "stopped_bfs": at }),
-                None => json!({}),
+            // the counts the failing level started from are not TLC's at its stop, so a stop
+            // the search did not place has no totals
+            let base = s.summary.take().unwrap_or_else(|| match (at_stop, crate::progress::last_level()) {
+                (Some(at), _) => json!({ "stopped_bfs": at.json() }),
+                (None, Some(_)) => crate::generated::unknown_totals("the search did not place TLC's stop among the level's successors"),
+                (None, None) => json!({}),
             });
             s.summary = Some(merged(base, &diag));
             Report::new(s)
@@ -1020,6 +1026,8 @@ fn search<P: Spec>(
     let mut bits = Vec::new();
     while !level.is_empty() && bound.levels.is_none_or(|b| tot.depth < b) {
         tot.depth += 1;
+        // TLCGet("level") reads it, as in the plain search
+        crate::rt::set_level(tot.depth);
         tot.widest = tot.widest.max(level.len() as u64);
         crate::progress::level(tot.depth, tot.gen_all, tot.distinct, level.len() as u64);
         let mut next = Vec::new();
