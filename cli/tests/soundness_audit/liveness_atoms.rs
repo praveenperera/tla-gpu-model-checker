@@ -194,3 +194,97 @@ fn a_fairness_witness_over_an_interned_set_compares_the_subscript() {
         }
     }
 }
+
+/// `[A]_y` with A failing to evaluate on the step x = 0 -> 1, which leaves y unchanged: as a
+/// composition's second action, and alone, where A's IF reads the stutter step
+const SQUARE_COMPOSED: &str = r"---- MODULE CdotMaskedError ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == x' = 1 /\ UNCHANGED y
+B == x' = 1 /\ 1 \div (y' - y) = 1
+Goal == <>[][A \cdot B]_y
+====
+";
+
+const SQUARE_STUTTER: &str = r"---- MODULE EarlierStutterStepAtom ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == IF x' = x THEN 1 \div (x' - x) = 1 ELSE x' = 2
+Goal == <>[][A]_y
+====
+";
+
+/// `<<A>>_y` compares y first, so the step that leaves y unchanged never evaluates A
+const ANGLE_STUTTER: &str = r"---- MODULE AngleAtomOrder ----
+EXTENDS Integers
+VARIABLES x, y
+Init == x = 0 /\ y = 0
+Next == x' = 1 /\ y' = 0
+A == IF x' = x THEN 1 \div (x' - x) = 1 ELSE x' = 2
+Goal == []<><<A>>_y
+====
+";
+
+/// TLC evaluates `[A]_v`'s A before it compares v, so A's division by zero stops both runs
+/// (exit 255, 2 generated, 2 distinct, 1 on queue), where comparing y first once let the
+/// unchanged y hide it and report the property satisfied; `<<A>>_v` compares v first, so
+/// TLC never evaluates A there and reports Goal violated (exit 13)
+#[test]
+fn a_square_action_evaluates_its_action_before_its_subscript() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Goal\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            for (name, tla) in [
+                ("CdotMaskedError", SQUARE_COMPOSED),
+                ("EarlierStutterStepAtom", SQUARE_STUTTER),
+            ] {
+                let (spec, conf) = write_spec(dir.path(), name, tla, cfg);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&conf),
+                    "--cpu",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(76), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                let stopped = &v["runner"]["stopped_bfs"];
+                assert_eq!(stopped["generated"], 2, "{at}");
+                assert_eq!(stopped["distinct"], 2, "{at}");
+                assert_eq!(stopped["queue"], 1, "{at}");
+            }
+            let (spec, conf) = write_spec(dir.path(), "AngleAtomOrder", ANGLE_STUTTER, cfg);
+            let mut args = vec![
+                "check",
+                arg(&spec),
+                arg(&conf),
+                "--cpu",
+                "--cpu-backend",
+                b,
+                "--json",
+            ];
+            args.extend(extra);
+            let out = run(&args);
+            let v = json(&out);
+            let at = format!("AngleAtomOrder {b} {extra:?}: {v}");
+            assert_eq!(out.status.code(), Some(13), "{at}");
+            assert_eq!(v["violation"]["property"], "Goal", "{at}");
+            assert_eq!((counts(&v).0, counts(&v).1), (2, 3), "{at}");
+        }
+    }
+}

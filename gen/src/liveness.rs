@@ -152,6 +152,21 @@ impl Tf {
         }
     }
 
+    /// The state atoms a tableau of TLC's for this check reads: all but those of each conjunct
+    /// `[]<>A` or `<>[]A` with A non-temporal, which TLC checks on each state as it expands
+    /// it rather than in a tableau (Liveness.classifyExpr, LiveCheck.addNextState). TLC splits
+    /// a check into its disjunctive normal form first, which leaves each of those conjuncts as
+    /// it is, so the connectives above them are walked through
+    fn tableau_atoms(&self, out: &mut BTreeSet<usize>) {
+        let flat = |x: &Tf| !matches!(x, Tf::Always(_) | Tf::Eventually(_)) && x.non_temporal();
+        match self {
+            Tf::And(xs) | Tf::Or(xs) => xs.iter().for_each(|x| x.tableau_atoms(out)),
+            Tf::Always(x) if matches!(&**x, Tf::Eventually(y) if flat(y)) => {}
+            Tf::Eventually(x) if matches!(&**x, Tf::Always(y) if flat(y)) => {}
+            x => x.atoms(out, &mut BTreeSet::new()),
+        }
+    }
+
     fn non_temporal(&self) -> bool {
         match self {
             Tf::Bool(_) | Tf::State(..) | Tf::Step(..) => true,
@@ -436,9 +451,19 @@ pub struct LiveCode {
     /// for each state atom, whether only initial-state conjuncts read it, so it is evaluated
     /// on the initial states alone, as TLC evaluates them
     pub init_only: Vec<bool>,
+    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on each
+    /// state as it finds it: on an initial state before its invariants, and on a successor
+    /// once its source state's successors are checked. TLC evaluates any other atom on a state
+    /// only as it expands the state, after its successors, or as a PROPERTY's initial
+    /// predicate on an initial state, after its invariants
+    pub tableau: Vec<bool>,
     /// for each step atom, whether it is a PROPERTY's `[][A]_v` conjunct, which TLC evaluates
     /// on generated transitions only, never on the stuttering steps behaviors add
     pub real_only: Vec<bool>,
+    /// The first atom whose formula runs TLC's `Print`, `PrintT` or `TLCSet`: TLC runs them
+    /// each time its liveness checker evaluates the atom, in an order the pass does not keep,
+    /// so the model is refused rather than run without them
+    pub effectful: Option<String>,
     /// The temporal checks of a cfg with a SYMMETRY, which the host checks over every state or,
     /// asked to, over the orbits as TLC does; None without a SYMMETRY or a temporal check
     pub under_symmetry: Option<UnderSymmetry>,
@@ -486,13 +511,12 @@ fn leak(a: Ast) -> &'static Ast {
 enum Form {
     /// `ENABLED <<A>>_v` over a state: A searched from it, v compared last
     Enabled,
-    /// `<<A>>_v` on a step
+    /// `<<A>>_v` on a step: v compared first, and A evaluated only where v changes
+    /// (LNAction.eval with its subscript)
     Angle,
-    /// `[A]_v` on a step, inside a temporal formula: v compared first
-    Box,
-    /// `[A]_v` as a PROPERTY conjunct TLC checks on each transition: `A \/ UNCHANGED v`,
-    /// A evaluated first
-    Implied,
+    /// `[A]_v` on a step, inside a temporal formula or as a PROPERTY's `[][A]_v` conjunct: A
+    /// evaluated first, and v compared only where A is false (Tool.eval, OPCODE_sa)
+    Square,
 }
 
 /// Stages the PROPERTY's `[][A]_v` conjunct `at` on the step to the successor whose values
@@ -507,7 +531,7 @@ pub fn implied_step<'a>(
     seen: &mut std::collections::HashSet<String>,
 ) -> R<(String, Vec<(String, Kind)>)> {
     match at.kind {
-        AtomKind::Implied(v) => action(g, at, v, base, Form::Implied, out, seen),
+        AtomKind::Implied(v) => action(g, at, v, base, Form::Square, out, seen),
         _ => Err(format!("{}: not a [][A]_v conjunct", at.label)),
     }
 }
@@ -536,11 +560,11 @@ fn action<'a>(
     };
     let mut acc = V::C(CV::Bool(false));
     let mut oks = Vec::new();
-    // on a step TLC compares v first: a step leaving v unchanged makes [A]_v true and
-    // <<A>>_v false without evaluating A
     let step = form != Form::Enabled;
+    // TLC compares an angle action's v first, so a step leaving v unchanged makes <<A>>_v
+    // false without evaluating A; a square action evaluates A first, below
     let mut moved = V::C(CV::Bool(true));
-    if matches!(form, Form::Angle | Form::Box) {
+    if form == Form::Angle {
         let mut b = base.clone();
         let same = g.ev(&mut b, &at.env, unch)?;
         merge(out, &b.stmts);
@@ -550,10 +574,7 @@ fn action<'a>(
                 .filter(|(ok, k)| *k != Kind::Constrained && ok != "true")
                 .map(|(ok, k)| (format!("({ok})"), *k)),
         );
-        moved = g.not(out, same.clone())?;
-        if form == Form::Box {
-            acc = same;
-        }
+        moved = g.not(out, same)?;
     }
     let base_after = base.clone();
     let mut base = base;
@@ -607,7 +628,7 @@ fn action<'a>(
         }
         acc = g.or(out, acc, gd)?;
     }
-    if form == Form::Implied {
+    if form == Form::Square {
         // UNCHANGED v, evaluated only where A is false
         let mut b = base_after;
         let same = g.ev(&mut b, &at.env, unch)?;
@@ -1098,6 +1119,19 @@ impl<'a> Live<'a> {
             }
         }
 
+        let effectful = self.state.iter().chain(&self.step).find_map(|at| {
+            let v = match at.kind {
+                AtomKind::Pred => None,
+                AtomKind::Enabled(v)
+                | AtomKind::Angle(v)
+                | AtomKind::Box(v)
+                | AtomKind::Implied(v) => Some(v),
+            };
+            let runs =
+                g.runs_effects(at.ast, &at.env) || v.is_some_and(|v| g.runs_effects(v, &at.env));
+            runs.then(|| at.label.clone())
+        });
+
         // state predicates share one staging, as the invariants do
         let mut cx = Cx::on("s");
         let mut seen: std::collections::HashSet<String> = Default::default();
@@ -1161,8 +1195,7 @@ impl<'a> Live<'a> {
             }
             let (v, form) = match at.kind {
                 AtomKind::Angle(v) => (v, Form::Angle),
-                AtomKind::Box(v) => (v, Form::Box),
-                AtomKind::Implied(v) => (v, Form::Implied),
+                AtomKind::Box(v) | AtomKind::Implied(v) => (v, Form::Square),
                 _ => unreachable!("a state atom among the step atoms"),
             };
             let mut acc_cx = Cx::on("s");
@@ -1218,6 +1251,10 @@ impl<'a> Live<'a> {
             }
         }
         let graph_st = used_st.clone();
+        let mut tableau_st = BTreeSet::new();
+        for (_, f) in &checks_tf {
+            f.tableau_atoms(&mut tableau_st);
+        }
         for (_, k) in &self.inits {
             used_st.insert(*k);
         }
@@ -1320,11 +1357,13 @@ impl<'a> Live<'a> {
                 .collect(),
             checks,
             init_only: used_st.iter().map(|k| !graph_st.contains(k)).collect(),
+            tableau: used_st.iter().map(|k| tableau_st.contains(k)).collect(),
             real_only: used_sp
                 .iter()
                 .map(|&k| matches!(self.step[k].kind, AtomKind::Implied(_)))
                 .collect(),
             under_symmetry,
+            effectful,
         };
         Ok((lc, notes))
     }

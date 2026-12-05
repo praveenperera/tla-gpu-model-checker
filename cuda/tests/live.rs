@@ -486,3 +486,57 @@ fn launch_parameter_counts_are_the_kernels() {
         }
     }
 }
+
+/// `live_step` of `name` through the LIR interpreter, on the step `s -> t` Next generated:
+/// its code and its atom bits
+fn interp_step(name: &str, s: u64, t: u64) -> (Value, Vec<Value>) {
+    let m = warpspec_lir::lower(&source(name)).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let warpspec_lir::ir::Liveness::Lowered(l) = &m.live else {
+        panic!("{name}: no lowered liveness pass");
+    };
+    let ew = l.meta().expect("the tables").step_words();
+    let mut whole = m.clone();
+    whole.funcs.extend(l.funcs.iter().cloned());
+    let it = Interp::new(&whole).unwrap_or_else(|e| panic!("{name}: {e}"));
+    let mut args = [
+        state(&[s]),
+        state(&[t]),
+        Value::Bool(true),
+        state(&vec![0; ew]),
+    ];
+    let code = it
+        .call("live_step", &mut args, None)
+        .unwrap_or_else(|e| panic!("{name}: {e}"));
+    let Value::Array(bits) = args[3].clone() else {
+        panic!("{name}: atom bits that are not an array");
+    };
+    (code, bits)
+}
+
+/// LiveSquareOrder's `[A]_y` evaluates A before it compares y, as TLC does, so x = 1's
+/// stutter, which leaves y unchanged, divides by zero in A (TLC exits 255): the LIR atoms
+/// give the error code on that step and set the atom's bit on x = 0 -> 1, where A is false
+/// and y is unchanged, and the PTX recording stops on the atom
+#[test]
+fn a_square_atom_evaluates_its_action_before_its_subscript() {
+    let name = "live_square_order";
+    // x in the low five bits, y in the next five
+    assert_eq!(interp_step(name, 1, 1).0, Value::Int(Int::U32, 1));
+    let (code, bits) = interp_step(name, 0, 1);
+    assert_eq!(code, Value::Int(Int::U32, 0));
+    assert_eq!(bits, [Value::Int(Int::U64, 1)]);
+    let out = check(name);
+    assert_eq!(out.verdict, Verdict::AtomError("Square: [A]_v".into()));
+}
+
+/// LiveSourceAtom's `[]<>P` atom divides by zero on x = 2, which TLC evaluates only as it
+/// expands x = 2 at depth 1, after it has found x = 3: the recording, which evaluates the
+/// atom on x = 2 as it finds it, hands the model to the CPU
+#[test]
+fn an_atom_tlc_evaluates_on_expansion_is_the_cpus_to_order() {
+    let out = check("live_source_atom");
+    match &out.verdict {
+        Verdict::Unordered(why) => assert!(why.contains("only as it expands"), "{why}"),
+        v => panic!("not handed to the CPU: {v:?}"),
+    }
+}

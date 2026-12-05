@@ -377,6 +377,20 @@ pub const GEN_MODELS: &[GenModel] = &[
         "LiveReviewAngleStutter.cfg",
         &[],
     ),
+    m(
+        "live_square_order",
+        "regress",
+        "LiveSquareOrder.tla",
+        "LiveSquareOrder.cfg",
+        &[],
+    ),
+    m(
+        "live_source_atom",
+        "regress",
+        "LiveSourceAtom.tla",
+        "LiveSourceAtom.cfg",
+        &[],
+    ),
     // the coloring pass's fixtures (host/src/fair.rs) besides the ones above, all with GPU
     // kernels in kernels/src/lib.rs; the corpus ones need corpus/examples
     m(

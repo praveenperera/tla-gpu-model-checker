@@ -541,6 +541,12 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
+        live_tableau: match &meta.liveness {
+            Some(Liveness::Lowered(tables)) => {
+                Vec::leak(tables.tableau.iter().map(|&b| u8::from(b)).collect()).as_ptr()
+            }
+            _ => std::ptr::null(),
+        },
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());

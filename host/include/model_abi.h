@@ -1,4 +1,4 @@
-/* The warpspec model ABI, version 10, for C99 (host/src/model_abi.rs is the reference)
+/* The warpspec model ABI, version 11, for C99 (host/src/model_abi.rs is the reference)
  *
  * A model library exports `warpspec_model_vtable`, returning a table that stays valid while
  * the library is loaded. A state is `words` 64-bit words. Every callback may run on many
@@ -20,7 +20,8 @@
  * which tell a false Assert and an evaluation error from an encoding overflow, and
  * init_error. Version 9 appends successors_batch, which hands over a state's successors in one
  * call. Version 10 appends overflow_site, which names what an overflowing action's failed
- * check was; a runner reads all ten
+ * check was. Version 11 appends live_tableau, which says which state atoms TLC evaluates as it
+ * finds a state; a runner reads all eleven
  */
 #ifndef WARPSPEC_MODEL_ABI_H
 #define WARPSPEC_MODEL_ABI_H
@@ -29,7 +30,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 10u
+#define WS_ABI_VERSION 11u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -244,6 +245,12 @@ typedef struct {
        short, UINT64_MAX - 2 for a branch count past MULT_MAX, else an entry of the
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
+    /* version 11, with liveness: n_state_atoms flags, nonzero where a tableau of TLC's reads the
+       state atom, so TLC evaluates it on a state as it finds it (an initial state before its
+       invariants) and live_state evaluates it before every other atom; TLC evaluates any
+       other only as it expands a state, or as a PROPERTY's initial predicate. NULL reads as
+       every atom found but the initial predicates */
+    const uint8_t *live_tableau;
 } ws_model_vtable;
 
 #endif

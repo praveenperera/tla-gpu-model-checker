@@ -405,8 +405,11 @@ impl StateBuf {
         });
         run(self.sink());
         self.forward = None;
-        // SAFETY: the caller's contract
-        unsafe { self.finish() };
+        debug_assert!(self.sink.len <= self.sink.cap);
+        // not `finish`, which would record the trailing constrained states as events this
+        // call never reads and count them as handed on
+        // SAFETY: the caller's contract; the compiled code wrote `len` whole states below `cap`
+        unsafe { self.store.set_len(self.sink.len as usize * self.words) };
         for s in self.store.chunks_exact(self.words) {
             each(Forwarded::State(s));
         }
@@ -1140,3 +1143,76 @@ const _: () = {
     const fn is<T: Send + Sync>() {}
     is::<CompiledModel>();
 };
+
+#[cfg(test)]
+mod tests {
+    use super::{Forwarded, Sink, StateBuf};
+
+    /// One successor Next generates, as code compiled with a runtime counts it
+    ///
+    /// # Safety
+    /// `sink` is the one [`StateBuf::forward`] handed `run`
+    unsafe fn generated(sink: *mut Sink) {
+        unsafe { (*sink).generated += 1 };
+    }
+
+    /// One kept successor, as code compiled with a runtime emits it: the ordered check, the
+    /// write, then `grow` to hand it on
+    ///
+    /// # Safety
+    /// As for [`generated`]
+    unsafe fn emit(sink: *mut Sink, word: u64) {
+        unsafe {
+            let s = &mut *sink;
+            if s.generated != s.fast_gen.wrapping_add(1) {
+                (s.sync_emit)(sink);
+            } else {
+                s.fast_gen = s.generated;
+            }
+            if s.len == s.cap {
+                (s.grow)(sink);
+            }
+            let s = &mut *sink;
+            *s.states.add(s.len as usize) = word;
+            s.len += 1;
+            (s.grow)(sink);
+        }
+    }
+
+    /// Forwards what `run` does to a one-word buffer, as kept words and `None` for each
+    /// constrained successor
+    fn forwarded(run: impl FnOnce(*mut Sink)) -> Vec<Option<u64>> {
+        let mut buf = StateBuf::new(1);
+        let mut got = Vec::new();
+        let mut each = |x: Forwarded<'_>| match x {
+            Forwarded::State(s) => got.push(Some(s[0])),
+            Forwarded::Constrained => got.push(None),
+            Forwarded::Overflow | Forwarded::Pruned(_) => panic!("no overflow or failed check"),
+        };
+        // SAFETY: `run` keeps the sink contract
+        unsafe { buf.forward(&mut each, run) };
+        got
+    }
+
+    #[test]
+    fn a_trailing_constrained_successor_is_handed_on() {
+        // SAFETY: each closure only drives the sink `forward` hands it
+        let only = forwarded(|s| unsafe { generated(s) });
+        assert_eq!(only, [None]);
+        let after = forwarded(|s| unsafe {
+            generated(s);
+            emit(s, 7);
+            generated(s);
+        });
+        assert_eq!(after, [Some(7), None]);
+        let between = forwarded(|s| unsafe {
+            generated(s);
+            emit(s, 1);
+            generated(s);
+            generated(s);
+            emit(s, 3);
+            generated(s);
+        });
+        assert_eq!(between, [Some(1), None, Some(3), None]);
+    }
+}

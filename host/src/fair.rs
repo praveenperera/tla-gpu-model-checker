@@ -21,7 +21,7 @@ use serde_json::{Value, json};
 use crate::liveness::InitFailure;
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, SPEC_ERRORS, SafetyStop, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
+    AtomAt, Fault, GenSink, LiveCheck, PrunedFail, SPEC_ERRORS, SafetyStop, Spec, check, first_failure, init_pruned_inv, mask_deadlock, summary,
 };
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
@@ -474,19 +474,15 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
         .copied()
         .collect();
     let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
-    let first_state = |states: &[P::St], init: bool, bits: &mut Vec<u64>| {
+    // the first error among `states`' atoms TLC evaluates `at` the time it reaches them, an
+    // initial state's where `init` is set
+    let first_state = |states: &[P::St], init: bool, at: AtomAt, bits: &mut Vec<u64>| {
         states.iter().find_map(|s| {
             bits.fill(0);
             let e = P::live_state(s, init, bits);
-            (e != 0).then_some(u64::from(e))
+            (P::meta().live.atom_at(e, init) == Some(at)).then_some(u64::from(e))
         })
     };
-    if depth == 0 {
-        return Firsts {
-            state: first_state(&level, true, &mut bits).unwrap_or(0),
-            ..Firsts::default()
-        };
-    }
 
     let mut f = Firsts::default();
     for d in 0..depth {
@@ -508,7 +504,8 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             if P::successors(s, false, &mut sink) == 0 && deadlock {
                 sink.stop(SafetyStop::Deadlock);
             }
-            // finish this source state's temporal graph checks before expanding the next
+            // finish this source state's temporal graph checks before expanding the next: its
+            // steps' atoms, its own other atoms, then its new successors' tableau atoms
             if !sink.failed() {
                 sink.bits.fill(0);
                 let e = P::live_step(s, s, false, &mut sink.bits);
@@ -516,7 +513,9 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
                     sink.f.step = u64::from(e);
                 } else if sink.step_atom_err != 0 {
                     sink.f.step = sink.step_atom_err;
-                } else if let Some(e) = first_state(&sink.next[start..], false, &mut bits) {
+                } else if let Some(e) = first_state(std::slice::from_ref(s), d == 0, AtomAt::Expanded, &mut bits) {
+                    sink.f.state = e;
+                } else if let Some(e) = first_state(&sink.next[start..], false, AtomAt::Found, &mut bits) {
                     sink.f.state = e;
                 }
             }
@@ -599,8 +598,12 @@ pub fn run<P: Spec, D: Dev>(
     // in turn, and stops at the first that fails before it checks the next state; the host
     // has the initial states, so it finds that one here, in their order
     let mut first = None;
+    let mut found_at = None;
     let mut seen = HashSet::new();
     let mut bits = vec![0u64; words(P::meta().live.state_atoms)];
+    // and a state with an atom TLC evaluates only as it expands the state that raised an
+    // error, which the first level's replay meets
+    let mut pending = false;
     for s in init {
         if !seen.insert(P::fingerprint(s)) {
             continue;
@@ -608,10 +611,12 @@ pub fn run<P: Spec, D: Dev>(
         bits.fill(0);
         let e = P::live_state(s, true, &mut bits);
         let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
-        if let Some(f) = InitFailure::of::<P>(P::invariants_hold(s), e, bit) {
+        if let Some(f) = InitFailure::of::<P>(e, || P::invariants_hold(s), bit) {
             first = Some(f);
+            found_at = Some(*s);
             break;
         }
+        pending |= P::meta().live.atom_at(e, true) == Some(AtomAt::Expanded);
     }
     let err = mask_deadlock(c[ctl::ERR], deadlock);
     let report = |tot: &Totals, status: Value, edges: u64, live: Option<(f64, f64, u64, Value)>| {
@@ -645,6 +650,11 @@ pub fn run<P: Spec, D: Dev>(
     }
     match first {
         None => check::<P>(err, inv_code(c[ctl::INV]))?,
+        Some(InitFailure::Found(a)) => {
+            check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
+            let at = found_at.expect("the state whose atom raised");
+            crate::liveness::init_atom_error::<P>(init, &at, a)?;
+        }
         Some(InitFailure::Invariant(code)) => check::<P>(err | crate::fairstep::ERR_INVARIANT, code)?,
         Some(InitFailure::PropertyError(a)) => {
             check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
@@ -656,15 +666,10 @@ pub fn run<P: Spec, D: Dev>(
             return Ok(report(&tot, violation("initial", P::meta().live.init[k].0), 0, None));
         }
     }
-    let atom_err = match c[ctl::STATE_ERR] {
-        ctl::NONE => 0,
-        _ => firsts::<P>(0, checks, deadlock).state,
-    };
     tot.distinct = c[ctl::STATES];
     // where TLC stops computing the initial states, once their invariants and properties are
-    // checked, before it evaluates any other atom on them
+    // checked; an error in another atom of theirs comes as TLC expands them
     crate::generated::init_error::<P>()?;
-    atom_error::<P>(0, atom_err, true)?;
 
     let mut lo = 0;
     let mut c = c;
@@ -686,8 +691,10 @@ pub fn run<P: Spec, D: Dev>(
         // TLC stops at the first failure it meets, in the order one worker generates the
         // level, finishing each source state's temporal graph checks before expanding the
         // next source state, and counts the states up to it; the sweeps record in no fixed
-        // order, so any failing level is replayed in order, as the Tarjan pass replays it
-        if err != 0 || any_live {
+        // order, so any failing level is replayed in order, as the Tarjan pass replays it, and
+        // so is the level after one whose new state raised an error TLC meets only as it
+        // expands that state
+        if err != 0 || any_live || pending {
             let f = firsts::<P>(tot.depth, checks, deadlock);
             tot.gen_all = gen_all0 + f.gen_all;
             tot.gen_in = gen_in0 + f.gen_in;
@@ -724,12 +731,16 @@ pub fn run<P: Spec, D: Dev>(
             }
             atom_error::<P>(P::meta().live.state_atoms, f.step, false)?;
             atom_error::<P>(0, f.state, false)?;
-            if err & SPEC_ERRORS != 0 || any_live {
+            // a new state's atom error alone is one TLC meets as it expands the state, in the
+            // next level, where the error already pending must have stopped the replay
+            let state_err_only = c[ctl::ACTION] == ctl::NONE && c[ctl::STEP_ERR] == ctl::NONE;
+            if err & SPEC_ERRORS != 0 || pending || (any_live && !state_err_only) {
                 bail!(
                     "checker error: the liveness sweeps found a failure at depth {} that the ordered search did not",
                     tot.depth
                 );
             }
+            pending = any_live;
             // a capacity error alone
             check::<P>(err, 0)?;
         }
@@ -1868,7 +1879,7 @@ mod tests {
     use crate::generated::{
         live_action_order, live_counter, live_counter_action, live_counter_init,
         live_pure_order, live_unfair, live_ewd998_atd, live_review_enabled, live_review_mixed, live_strong,
-        live_fair_walk, live_safety_order, live_safety_order_dead,
+        live_fair_walk, live_safety_order, live_safety_order_dead, live_source_atom, live_square_order,
         live_strong_only, live_term, live_eachdone, live_weak, pruned_seq_guard_elem,
         pruned_seq_guard_fold, pruned_seq_guard_fork, pruned_seq_prop,
     };
@@ -2005,6 +2016,16 @@ mod tests {
         assert_eq!(
             stop(cross::<live_fair_walk::Params>(false, 1, 1 << 16, &CAPS, false, false, &live())),
             "checker error: error evaluating liveness atom fairness 0 (WF): ENABLED <<A>>_v"
+        );
+        // [A]_y evaluates A before it compares y, so x = 1's stutter divides by zero in A
+        assert_eq!(
+            stop(cross::<live_square_order::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
+            "checker error: error evaluating liveness atom Square: [A]_v"
+        );
+        // []<>P's atom divides by zero on x = 2 as it is expanded, a level after it is found
+        assert_eq!(
+            stop(cross::<live_source_atom::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
+            "checker error: error evaluating liveness atom Goal: state predicate 0"
         );
     }
 

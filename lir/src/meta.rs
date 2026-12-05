@@ -174,6 +174,10 @@ pub struct LiveMeta {
     pub action: Vec<(String, u32)>,
     /// One tableau per liveness check
     pub checks: Vec<Check>,
+    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on a
+    /// state as it finds it; TLC evaluates any other on a state as it expands it, or as a
+    /// PROPERTY's initial predicate
+    pub tableau: Vec<bool>,
 }
 
 /// `WF_v(A)` or `SF_v(A)`: the state atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
@@ -225,6 +229,12 @@ impl LiveMeta {
                 "{names} atom names for {sa} state and {ea} step atoms"
             ));
         }
+        if self.tableau.len() != sa as usize {
+            return Err(format!(
+                "{} tableau flags for {sa} state atoms",
+                self.tableau.len()
+            ));
+        }
         let atom = |a: u32, step: bool, what: &str| {
             let n = if step { ea } else { sa };
             if a < n {
@@ -262,6 +272,16 @@ impl LiveMeta {
             c.accept.iter().flatten().try_for_each(node)?;
         }
         Ok(())
+    }
+
+    /// Whether TLC evaluates state atom `code - 1`, from a live function's 1-based error
+    /// code, on a state as it finds it, as a tableau's; an error in any other comes only as
+    /// TLC expands the state or checks an initial predicate, an order the GPU keeps no record of
+    pub fn found_on_admission(&self, code: u32) -> bool {
+        code.checked_sub(1)
+            .and_then(|i| self.tableau.get(i as usize))
+            .copied()
+            .unwrap_or(false)
     }
 
     /// The label of state atom `code - 1` (`base` 0) or step atom `code - 1` (`base`
@@ -481,6 +501,7 @@ mod tests {
                 }],
                 accept: vec![vec![0]],
             }],
+            tableau: vec![true, false],
         };
         assert_eq!(good.check(), Ok(()));
         let bad = |edit: fn(&mut LiveMeta)| {
@@ -499,6 +520,12 @@ mod tests {
         assert!(bad(|l| l.checks[0].nodes[0].lits[0] = 1 << 2 | 2).contains("step atom 1"));
         assert!(bad(|l| l.checks[0].nodes[0].succ[0] = 1).contains("node 1 of 1"));
         assert!(bad(|l| l.checks[0].accept[0][0] = 3).contains("node 3 of 1"));
+        assert_eq!(
+            bad(|l| {
+                l.tableau.pop();
+            }),
+            "1 tableau flags for 2 state atoms"
+        );
     }
 
     #[test]

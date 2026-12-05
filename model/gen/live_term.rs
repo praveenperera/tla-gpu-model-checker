@@ -742,9 +742,10 @@ pub mod live {
     pub const ATOM_NAMES: &[&str] = &["Settles: state predicate 0", "Progress: state predicate 1", "Progress: state predicate 2", "Progress: state predicate 3", "Progress: state predicate 4", "Progress: state predicate 5", "Progress: state predicate 6", "fairness 0 (WF): ENABLED <<A>>_v", "fairness 1 (WF): ENABLED <<A>>_v", "fairness 2 (WF): ENABLED <<A>>_v", "fairness 0 (WF): <<A>>_v", "fairness 1 (WF): <<A>>_v", "fairness 2 (WF): <<A>>_v"];
 
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set, and there the PROPERTIES' initial predicates
-    /// come first, in their order
+    /// the first atom whose evaluation raised an error. The atoms in `TABLEAU` come first, as
+    /// TLC evaluates them as it finds a state; then, where `init` is set, the PROPERTIES'
+    /// initial predicates, in their order; then the atoms TLC evaluates as it expands a state.
+    /// Atoms only initial-state conjuncts read are evaluated where `init` is set
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         let v33: u64 = (s[0] >> 0) & 0x1f;
@@ -823,9 +824,6 @@ pub mod live {
         let v106: bool = !v105;
         let v107: bool = v90 & v97;
         let v108: bool = v107 & v106;
-        if v35 {
-            out[0] |= 1 << 0;
-        }
         if v36 {
             out[0] |= 1 << 1;
         }
@@ -843,6 +841,9 @@ pub mod live {
         }
         if v45 {
             out[0] |= 1 << 6;
+        }
+        if v35 {
+            out[0] |= 1 << 0;
         }
         if v66 {
             out[0] |= 1 << 7;
@@ -1027,6 +1028,10 @@ pub mod live {
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[];
+    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on a
+    /// state as it finds it, an initial state before its invariants; TLC evaluates any other
+    /// on a state as it expands it, or as a PROPERTY's initial predicate
+    pub const TABLEAU: &[bool] = &[false, true, true, true, true, true, true, false, false, false];
     /// The step atoms of `ACTION`, in order
     pub const ACTION_ATOMS: [u32; 0] = [];
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with

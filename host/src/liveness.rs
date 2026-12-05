@@ -33,7 +33,7 @@ use color_eyre::eyre::{Result, bail, eyre};
 use serde_json::{Value, json};
 
 use crate::generated::{
-    Fault, GenSink, PrunedFail, SafetyStop, Spec, check, first_failure, init_error,
+    AtomAt, Fault, GenSink, PrunedFail, SafetyStop, Spec, check, first_failure, init_error, init_eval_error,
     init_pruned_inv, summary,
 };
 use crate::trace::{self, Lasso, PropertyKind, render_action, render_initial_property, render_lasso, render_step_failure};
@@ -481,9 +481,10 @@ impl<P: Spec> GenSink<P::St> for ReplaySink<'_, P> {
 }
 
 /// Replays the expansions of states `lo..hi`, the level the graph's states from `hi` on were
-/// found from, in id order on one thread, up to the first failure TLC meets. The model has no
-/// TLC runtime operator, so the replay has no effect
-fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: bool) -> Result<Replayed<P::St>> {
+/// found from, in id order on one thread, up to the first failure TLC meets; `src` is the
+/// state of the level whose own atoms raise an error as it is expanded, and that error's code.
+/// The model has no TLC runtime operator, so the replay has no effect
+fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: bool, src: Option<(u32, u32)>) -> Result<Replayed<P::St>> {
     const CHUNK: usize = 1 << 16;
     let mut new = FpSet::default();
     let mut a = hi;
@@ -521,7 +522,8 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
             }
             // TLC calls LiveCheck.addNextState for this source state before expanding the next
             // state in the level, so a step or state atom error here stops the search before
-            // any later source state's invariant or action failure
+            // any later source state's invariant or action failure: the steps' atoms first,
+            // then the state's own other atoms, then its new successors' tableau atoms
             if sink.out.stop.is_none() {
                 sink.bits.fill(0);
                 let e = P::live_step(&s, &s, false, &mut sink.bits);
@@ -529,11 +531,14 @@ fn replay_level<P: Spec>(g: &Rec, nodes: Nodes, lo: usize, hi: usize, deadlock: 
                     sink.stop(Stop::Atom { base: P::meta().live.state_atoms, code: e });
                 } else if sink.step_atom_err != 0 {
                     sink.stop(Stop::Atom { base: P::meta().live.state_atoms, code: sink.step_atom_err });
+                } else if let Some((_, e)) = src.filter(|&(id, _)| id as usize == a + i) {
+                    sink.stop(Stop::Atom { base: 0, code: e });
                 } else {
                     for t in &sink.fresh {
                         sink.sbits.fill(0);
                         let e = P::live_state(t, false, &mut sink.sbits);
-                        if e != 0 {
+                        // an atom TLC evaluates only as it expands the state waits
+                        if P::meta().live.atom_at(e, false) == Some(AtomAt::Found) {
                             sink.stop(Stop::Atom { base: 0, code: e });
                             break;
                         }
@@ -759,10 +764,13 @@ fn step_path<P: Spec>(g: &Graph, property: &'static str, from: u32, to: StepTo<P
 }
 
 /// The first check an initial state fails, as TLC's `DoInitFunctor` (ModelChecker.java) makes
-/// them: its invariants, then each PROPERTY's initial predicate in turn, stopping at the first
-/// that is false or raises
+/// them: its tableaux' atoms as it adds the state to the liveness graph, its invariants, then
+/// each PROPERTY's initial predicate in turn, stopping at the first that is false or raises
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InitFailure {
+    /// The tableau atom whose state atom has this 1-based code raised an error, before the
+    /// invariants are checked; [`init_atom_error`] gives what TLC reports then
+    Found(u32),
     /// The invariants fail, with this `invariants_hold` code
     Invariant(u32),
     /// The initial predicate whose state atom has this 1-based code raised an error
@@ -772,16 +780,22 @@ pub(crate) enum InitFailure {
 }
 
 impl InitFailure {
-    /// The first failure of an initial state whose invariants gave `inv` (0 where they hold or
-    /// were not checked) and whose `live_state(_, true, _)` gave `atom`, with `bit` reading the
-    /// atoms it set. The model evaluates the initial predicates first, in order, so each one
-    /// before a predicate that raised has its bit
-    pub(crate) fn of<P: Spec>(inv: u32, atom: u32, bit: impl Fn(u32) -> bool) -> Option<Self> {
+    /// The first failure of an initial state whose `live_state(_, true, _)` gave `atom`, with
+    /// `bit` reading the atoms it set, and whose invariants `inv` checks, giving their
+    /// `invariants_hold` code; `inv` runs only where no tableau atom raised, as TLC checks the
+    /// invariants only then. The model evaluates the tableau atoms, then the initial
+    /// predicates in order, so each one before a predicate that raised has its bit
+    pub(crate) fn of<P: Spec>(atom: u32, inv: impl FnOnce() -> u32, bit: impl Fn(u32) -> bool) -> Option<Self> {
+        let at = P::meta().live.atom_at(atom, true);
+        if at == Some(AtomAt::Found) {
+            return Some(Self::Found(atom));
+        }
+        let inv = inv();
         if inv != 0 {
             return Some(Self::Invariant(inv));
         }
         for (k, &(_, a)) in P::meta().live.init.iter().enumerate() {
-            if atom == a + 1 {
+            if at == Some(AtomAt::Initial) && atom == a + 1 {
                 return Some(Self::PropertyError(atom));
             }
             if !bit(a) {
@@ -817,16 +831,60 @@ pub(crate) fn pruned_init_property<P: Spec>(pruned: &[u32]) -> Option<PrunedInit
 /// the initial states (exit 75), and in any other atom with an exception of its own
 pub(crate) fn atom_error<P: Spec>(base: usize, code: u32, initial: bool) -> Result<()> {
     if code != 0 {
-        let name = P::meta().live.atom_names
-            .get(base + code as usize - 1)
-            .copied()
-            .unwrap_or("?");
+        let name = atom_name::<P>(base, code);
         let init_pred = P::meta().live.init.iter().any(|&(_, a)| base == 0 && u64::from(a) + 1 == u64::from(code));
         let on = if initial && init_pred { crate::generated::INIT_SUFFIX } else { "" };
         bail!("checker error: error evaluating liveness atom {name}{on}");
     }
 
     Ok(())
+}
+
+/// The name of the liveness atom `code` (1-based) names, past the first `base` atoms
+fn atom_name<P: Spec>(base: usize, code: u32) -> &'static str {
+    P::meta().live.atom_names.get(base + code as usize - 1).copied().unwrap_or("?")
+}
+
+/// Stops the run as TLC stops once the initial state `at` raised the error of tableau atom
+/// `atom` (1-based) as TLC added it to the liveness graph. TLC prints the error, then computes
+/// Init again to find the expression that raised it (`ModelChecker.modelCheck`), checking the
+/// invariants and initial predicates of each state as it comes and adding the states it had
+/// not yet found to the graph. A failed check there ends the replay, and the run stops on the
+/// atom's error (TLC's exit 255); an error there, as a later state's atom or initial predicate
+/// raises or as Init raises after its last state, is the run's error (TLC's exit 75). The
+/// initial predicates of `at` itself, which the model's `live::state` never reaches past the
+/// failed atom, are taken to hold
+pub(crate) fn init_atom_error<P: Spec>(init: &[P::St], at: &P::St, atom: u32) -> Result<()> {
+    let at_fp = P::fingerprint(at);
+    let mut seen = std::collections::HashSet::new();
+    let mut past = false;
+    let mut bits = vec![0u64; P::meta().live.state_atoms.div_ceil(64).max(1)];
+    let nested = |code: u32| bail!("checker error: {}: error evaluating liveness atom {}", crate::generated::INIT_EVAL_ERROR, atom_name::<P>(0, code));
+    for s in init {
+        let fp = P::fingerprint(s);
+        if !seen.insert(fp) {
+            continue;
+        }
+        if !past {
+            if fp == at_fp {
+                past = true;
+                if P::invariants_hold(s) != 0 {
+                    return atom_error::<P>(0, atom, false);
+                }
+            }
+            continue;
+        }
+        bits.fill(0);
+        let e = P::live_state(s, true, &mut bits);
+        let bit = |a: u32| bits[a as usize / 64] >> (a % 64) & 1 == 1;
+        match InitFailure::of::<P>(e, || P::invariants_hold(s), bit) {
+            None => {}
+            Some(InitFailure::Found(a) | InitFailure::PropertyError(a)) => return nested(a),
+            Some(InitFailure::Invariant(_) | InitFailure::Property(_)) => return atom_error::<P>(0, atom, false),
+        }
+    }
+    init_eval_error::<P>()?;
+    atom_error::<P>(0, atom, false)
 }
 
 /// A temporal check one walked behavior violates: the check's index in the model's liveness
@@ -1058,6 +1116,12 @@ fn explore<P: Spec>(
         }
         match got.first {
             None => {}
+            Some((s, InitFailure::Found(a))) => {
+                // TLC stops with the error as it adds the state, the states before it found
+                tot.distinct = u64::from(s) + 1;
+                let words = g.states.range(s as usize * P::W, (s as usize + 1) * P::W)?;
+                init_atom_error::<P>(P::init(), &P::load(&words), a)?;
+            }
             Some((_, InitFailure::Invariant(c))) => check::<P>(ERR_INVARIANT, c)?,
             Some((_, InitFailure::PropertyError(a))) => atom_error::<P>(0, a, true)?,
             Some((s, InitFailure::Property(k))) => {
@@ -1073,7 +1137,10 @@ fn explore<P: Spec>(
     // checked, before it evaluates any other atom on them
     tot.distinct = distinct;
     init_error::<P>()?;
-    atom_error::<P>(0, got.atom, true)?;
+    atom_error::<P>(0, got.atom, false)?;
+    // the first state with an atom TLC evaluates only as it expands the state that raised an
+    // error, which stops the run at that state's expansion unless a failure comes first
+    let mut src_err = got.src;
 
     // the last chunk's bytes per state, which sizes the next level's and, once spilled, its
     // chunks
@@ -1081,6 +1148,8 @@ fn explore<P: Spec>(
     let mut lo = 0;
     while lo < g.states() {
         let hi = g.states();
+        // the state of this level, if any, whose expansion raises an error in an atom
+        let src_here = src_err.filter(|&(id, _)| (id as usize) < hi);
         tot.depth += 1;
         crate::rt::set_level(tot.depth);
         tot.widest = tot.widest.max((hi - lo) as u64);
@@ -1140,16 +1209,21 @@ fn explore<P: Spec>(
                             sink.fail(ERR_DEADLOCK);
                         }
                         // in an ordered search, finish this source state's atom checks before
-                        // moving on to the next source state in the level
+                        // moving on to the next source state in the level: its steps', its
+                        // own other atoms', then its new successors' tableau atoms
                         if ordered && !crate::rt::halted() {
                             if sink.out.atom_err != 0 {
+                                crate::rt::halt();
+                            } else if let Some((_, e)) = src_here.filter(|&(src, _)| src == id) {
+                                sink.out.state_atom_err = e;
                                 crate::rt::halt();
                             } else if !sink.ordered_fresh.is_empty() {
                                 let mut sbits = vec![0u64; sw];
                                 for t in &sink.ordered_fresh {
                                     sbits.fill(0);
                                     let e = P::live_state(t, false, &mut sbits);
-                                    if e != 0 {
+                                    // an atom TLC evaluates only as it expands the state waits
+                                    if P::meta().live.atom_at(e, false) == Some(AtomAt::Found) {
                                         sink.out.state_atom_err = e;
                                         crate::rt::halt();
                                         break;
@@ -1263,6 +1337,7 @@ fn explore<P: Spec>(
             if iaerr == 0 {
                 iaerr = got.atom;
             }
+            src_err = src_err.or(got.src);
             if mem.spilling() {
                 g.flush_if_full(mem)?;
             }
@@ -1270,11 +1345,11 @@ fn explore<P: Spec>(
         }
 
         tot.distinct = g.states() as u64;
-        if safety && !ordered && (err | ierr != 0 || action.is_some() || atom_err != 0 || iaerr != 0) {
+        if safety && !ordered && (err | ierr != 0 || action.is_some() || atom_err != 0 || iaerr != 0 || src_here.is_some()) {
             // TLC stops at the first failure it meets, in the order one worker generates the
             // level, finishing each source state's temporal graph checks before expanding the
             // next source state, and counts the states up to it
-            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock)?;
+            let r = replay_level::<P>(&g, nodes, lo, hi, deadlock, src_here)?;
             tot.gen_all = gen_all0 + r.gen_all;
             tot.gen_in = gen_in0 + r.gen_in;
             tot.distinct = (hi as u64) + r.distinct;
@@ -1371,6 +1446,11 @@ fn explore<P: Spec>(
             None => {}
         }
         atom_error::<P>(P::meta().live.state_atoms, atom_err, false)?;
+        // a search for the temporal checks alone keeps no order within the level; an ordered
+        // one stopped at the state's expansion already
+        if let Some((_, e)) = src_here.filter(|_| !safety) {
+            atom_error::<P>(0, e, false)?;
+        }
         atom_error::<P>(0, iaerr, false)?;
 
         lo = hi;
@@ -1462,8 +1542,9 @@ fn with_initial_trace<P: Spec>(mut out: Value, name: &str, state: trace::Initial
 
 /// Checks the invariants of the states from `from` on, unless `safety` is unset, and evaluates
 /// their state atoms. Returns the error bits and the lowest failed invariant's code, as the
-/// safety driver's sink would, the first state atom whose evaluation failed (1-based), and,
-/// for the initial states, the first that fails a check and how, in TLC's order. An `ordered`
+/// safety driver's sink would, the first tableau atom whose evaluation failed (1-based), the
+/// first state with an atom TLC evaluates only as it expands the state that failed, and, for
+/// the initial states, the first that fails a check and how, in TLC's order. An `ordered`
 /// search checks them one at a time in id order and halts at the first failure, as TLC stops
 /// at the first initial state that fails, evaluating none after it
 fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordered: bool, sw: usize) -> Result<Admitted> {
@@ -1475,13 +1556,21 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
             0,
             n - from,
             if ordered { 1 } else { threads },
-            || (Vec::<u64>::new(), 0u64, 0u32, 0u32, None),
-            |(bits, err, inv, aerr, first), i| {
+            || (Vec::<u64>::new(), 0u64, 0u32, 0u32, None, None),
+            |(bits, err, inv, aerr, first, src), i| {
                 let s = P::load(&words[i * P::W..(i + 1) * P::W]);
-                // a search for the temporal checks alone evaluates no invariant, and no atom only
-                // an initial-state conjunct reads, which could fail on a state the search by
-                // orbits never kept
-                let c = if safety && !(ordered && crate::rt::halted()) { P::invariants_hold(&s) } else { 0 };
+                let at = bits.len();
+                bits.resize(at + sw, 0);
+                // only the first call admits the initial states; a search for the temporal
+                // checks alone evaluates no atom only an initial-state conjunct reads, which
+                // could fail on a state the search by orbits never kept
+                let e = P::live_state(&s, initial, &mut bits[at..]);
+                let when = P::meta().live.atom_at(e, initial);
+                // TLC adds a new initial state to the liveness graph, evaluating its tableaux'
+                // atoms, before it checks the state's invariants; a search for the temporal
+                // checks alone evaluates no invariant
+                let found = initial && when == Some(AtomAt::Found);
+                let c = if safety && !found && !(ordered && crate::rt::halted()) { P::invariants_hold(&s) } else { 0 };
                 if c != 0 {
                     *err |= ERR_INVARIANT;
                     *inv = first_failure(*inv, c);
@@ -1489,19 +1578,18 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
                         crate::rt::halt();
                     }
                 }
-
-                let at = bits.len();
-                bits.resize(at + sw, 0);
-                // only the first call admits the initial states
-                let e = P::live_state(&s, initial, &mut bits[at..]);
-                if e != 0 && *aerr == 0 {
-                    *aerr = e;
+                match when {
+                    // TLC meets it only as it expands the state, once the states before it
+                    // and the state's own successors are checked
+                    Some(AtomAt::Expanded) if src.is_none() => *src = Some(((from + i) as u32, e)),
+                    Some(AtomAt::Found) if !initial && *aerr == 0 => *aerr = e,
+                    _ => {}
                 }
                 // TLC checks an initial state's properties right after its invariants, and
                 // stops at the first that fails before it checks the next state
                 if initial && first.is_none() {
                     let bit = |a: u32| bits[at + a as usize / 64] >> (a % 64) & 1 == 1;
-                    if let Some(f) = InitFailure::of::<P>(c, e, bit) {
+                    if let Some(f) = InitFailure::of::<P>(e, || c, bit) {
                         *first = Some(((from + i) as u32, f));
                         if ordered {
                             crate::rt::halt();
@@ -1511,8 +1599,8 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
             },
         )
     };
-    let mut out = Admitted { err: 0, inv: 0, atom: 0, first: None };
-    for (_, (bits, e, i, a, f)) in parts {
+    let mut out = Admitted { err: 0, inv: 0, atom: 0, src: None, first: None };
+    for (_, (bits, e, i, a, f, src)) in parts {
         for s in bits.chunks_exact(sw) {
             pack(s, g.sbw, &mut g.sb);
         }
@@ -1524,6 +1612,7 @@ fn admit<P: Spec>(g: &mut Rec, from: usize, threads: usize, safety: bool, ordere
         if out.first.is_none() {
             out.first = f;
         }
+        out.src = out.src.or(src);
     }
 
     Ok(out)
@@ -1535,8 +1624,11 @@ struct Admitted {
     err: u64,
     /// The lowest failed invariant's code, or 0
     inv: u32,
-    /// The first state atom whose evaluation failed (1-based), or 0
+    /// The first tableau atom whose evaluation failed (1-based), or 0
     atom: u32,
+    /// The first state, by id, with an atom TLC evaluates only as it expands the state whose
+    /// evaluation failed, and that atom's 1-based code
+    src: Option<(u32, u32)>,
     /// For the initial states, the first that fails a check, by id, and its first failure
     first: Option<(u32, InitFailure)>,
 }

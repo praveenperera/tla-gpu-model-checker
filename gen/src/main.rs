@@ -4281,6 +4281,13 @@ fn compile_staged(
             rt::names(&ops)
         );
     }
+    // the pass evaluates the atoms without their effects, so a print or register write TLC
+    // makes each time it evaluates one would go missing
+    if let Some(atom) = &live.effectful {
+        bail!(
+            "{atom} calls Print, PrintT or TLCSet, which TLC runs each time its liveness checker evaluates the formula: not supported (--skip-liveness checks safety only)"
+        );
+    }
     if let Some(r) = &rt {
         notes.push(format!(
             "{} run as the CPU explores states, as TLC runs them{}",

@@ -315,8 +315,8 @@ const CASES: &[Case] = &[
     case(&["cli/tests/specs/tlc/SimRegisterPrefix"], 14),
     // an initial state that fails a PROPERTY's initial predicate before Init's error
     case(&["cli/tests/specs/tlc/InitPropertyFault"], 13),
-    // a temporal atom that fails on an initial state is evaluated only after Init, whose
-    // error stops TLC first
+    // a temporal atom that fails on an initial state sends TLC through Init again to find
+    // the expression that failed, and Init's own error stops that replay
     case(&["cli/tests/specs/tlc/InitTemporalFault"], 75),
     case(
         &[

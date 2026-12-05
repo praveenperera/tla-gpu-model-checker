@@ -198,3 +198,32 @@ fn a_printing_action_under_enabled_is_refused() {
         }
     }
 }
+
+/// P prints each time TLC's liveness checker evaluates it, on each state it expands
+const PRINT_ATOM: &str = r#"---- MODULE SourceAtomOrder ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in {0, 1}
+Next == PrintT(<<"next", x>>) /\ IF x < 2 THEN x' = x + 2 ELSE UNCHANGED x
+P == PrintT(<<"atom", x>>) /\ x = 3
+Goal == []<>P
+====
+"#;
+
+/// TLC prints P's `<<"atom", x>>` as its liveness checker evaluates P, interleaved with
+/// Next's prints; warpspec once ran P's atom without its print and lost every one. A
+/// temporal formula that prints is refused before the search runs, so nothing is printed
+#[test]
+fn a_printing_state_predicate_in_a_property_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cfg = "INIT Init\nNEXT Next\nPROPERTY Goal\n";
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "SourceAtomOrder", PRINT_ATOM, cfg, b, &[]);
+        let at = format!("{b}: {v}");
+        assert_eq!(code, Some(1), "{at}");
+        assert_eq!(v["result"], "stopped", "{at}");
+        assert!(prints(&v).is_empty(), "{at}");
+        let m = v["error"]["message"].as_str().unwrap_or_default();
+        assert!(m.contains("calls Print, PrintT or TLCSet"), "{at}");
+    }
+}

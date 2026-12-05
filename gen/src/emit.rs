@@ -1403,9 +1403,10 @@ pub mod live {{
     writeln!(
         o,
         "    /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set, and there the PROPERTIES' initial predicates
-    /// come first, in their order
+    /// the first atom whose evaluation raised an error. The atoms in `TABLEAU` come first, as
+    /// TLC evaluates them as it finds a state; then, where `init` is set, the PROPERTIES'
+    /// initial predicates, in their order; then the atoms TLC evaluates as it expands a state.
+    /// Atoms only initial-state conjuncts read are evaluated where `init` is set
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {{"
     )
@@ -1437,12 +1438,18 @@ pub mod live {{
         )
         .unwrap();
     };
-    // TLC checks each PROPERTY's initial predicate on an initial state in turn and stops at
-    // the first that raises, so on an initial state those atoms come first, in that order,
-    // and every predicate before one that raised has its bit
+    let tableau = |k: usize| l.tableau[k];
+    // TLC evaluates a tableau's atoms on a state as it finds it, an initial state before its
+    // invariants, so their errors come before any other atom's
+    for k in (0..l.state.len()).filter(|&k| tableau(k)) {
+        atom(o, k, "", "        ");
+    }
+    // TLC checks each PROPERTY's initial predicate on an initial state in turn, after its
+    // invariants, and stops at the first that raises, so on an initial state those atoms
+    // come next, in that order, and every predicate before one that raised has its bit
     let mut first: Vec<usize> = Vec::new();
     for &(_, k) in &l.inits {
-        if !first.contains(&k) {
+        if !first.contains(&k) && !tableau(k) {
             first.push(k);
         }
     }
@@ -1453,7 +1460,8 @@ pub mod live {{
         }
         writeln!(o, "        }}").unwrap();
     }
-    for k in 0..l.state.len() {
+    // the rest TLC evaluates on a state only as it expands it, after its successors
+    for k in (0..l.state.len()).filter(|&k| !tableau(k)) {
         // TLC evaluates an initial-state conjunct on the initial states alone
         let only = match (
             first.contains(&k),
@@ -1570,6 +1578,19 @@ pub mod live {{
         "    /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[{}];",
         pairs(&l.actions)
+    )
+    .unwrap();
+    writeln!(
+        o,
+        "    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on a
+    /// state as it finds it, an initial state before its invariants; TLC evaluates any other
+    /// on a state as it expands it, or as a PROPERTY's initial predicate
+    pub const TABLEAU: &[bool] = &[{}];",
+        l.tableau
+            .iter()
+            .map(|b| b.to_string())
+            .collect::<Vec<_>>()
+            .join(", ")
     )
     .unwrap();
     // the kernels take no constant holding a string, so they read the atoms from here

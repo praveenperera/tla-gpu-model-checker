@@ -927,6 +927,15 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     // TLC checks each initial state's invariants and then its properties' initial predicates
     // before the next state, and stops at the first failure; the seed keeps no order among
     // its states' failures, so two kinds of them are the CPU's to order
+    // an error in an atom TLC evaluates only as it expands a state, not as it finds it nor as
+    // a PROPERTY's initial predicate, comes in an order the seed keeps no record of
+    let expanded =
+        |e: u32| !live.found_on_admission(e) && !live.init.iter().any(|(_, a)| a + 1 == e);
+    if init_err.iter().any(|&e| e != 0 && expanded(e)) {
+        return Ok(Some(Verdict::Unordered(
+            "an initial state raises an error in an atom TLC evaluates only as it expands the state".into(),
+        )));
+    }
     let kinds = [stopped.is_some(), atom_err.is_some(), property.is_some()];
     if kinds.iter().filter(|&&k| k).count() > 1 {
         return Ok(Some(Verdict::Unordered(
@@ -987,6 +996,17 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
         };
         let step_err = failures(&c, 1);
         let state_err = failures(&c, 2);
+        // TLC evaluates an atom no tableau reads on a state only as it expands the state, an
+        // order the recording keeps no record of
+        if let Some((a, b)) = state_err
+            && !(live.found_on_admission(a) && live.found_on_admission(b))
+        {
+            return Ok(Some(Verdict::Unordered(format!(
+                "at depth {} a new state {}, which TLC evaluates only as it expands the state",
+                tot.depth,
+                atom_err_msg(0, a)
+            ))));
+        }
         if let Some(v) = stopped {
             // TLC stops at the first failure it meets in source-state order: a step's failed
             // `[][A]_v` conjunct or an earlier source state's step/state atom error can come

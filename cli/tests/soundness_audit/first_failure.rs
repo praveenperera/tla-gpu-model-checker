@@ -451,3 +451,127 @@ fn an_earlier_source_states_atom_error_stops_before_a_later_invariant_in_the_sam
         }
     }
 }
+
+/// x = 0 and x = 1 expand to x = 2 and x = 3. TLC evaluates `[]<>P`'s state predicate on a
+/// state when it expands it, not when it finds it, so x = 1's successor x = 3 fails Inv
+/// before x = 2, where P divides by zero, is expanded (exit 12, trace 1 -> 3)
+const EARLIER_ATOM_LATER_INV: &str = r"---- MODULE EarlierAtomLaterInv ----
+EXTENDS Integers
+VARIABLE x
+Init == x \in {0, 1}
+Next == IF x < 2 THEN x' = x + 2 ELSE UNCHANGED x
+Inv == x # 3
+P == x # 2 \/ 1 \div (x - 2) = 1
+Goal == []<>P
+====
+";
+
+#[test]
+fn a_source_state_atom_is_evaluated_when_the_state_is_expanded() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY Goal\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            let name = "EarlierAtomLaterInv";
+            let (code, v) = check(dir.path(), name, EARLIER_ATOM_LATER_INV, cfg, b, extra);
+            let at = format!("{b} {extra:?}: {v}");
+            assert_eq!(code, Some(12), "{at}");
+            assert_eq!(v["violation"]["property"], "Inv", "{at}");
+            assert_eq!(trace(&v), [json!({"x": 1}), json!({"x": 3})], "{at}");
+            assert!(v["error"].is_null(), "{at}");
+        }
+    }
+}
+
+/// TLC adds an initial state to the liveness graph, evaluating the tableau's state
+/// predicates, before it checks the invariants, so x = 0's division by zero in P stops the
+/// run (TLC exits 255) before Inv's violation is reported
+const INIT_GRAPH_BEFORE_INV: &str = r"---- MODULE InitGraphBeforeInv ----
+EXTENDS Integers
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Inv == x # 0
+P == <>(IF x = 0 THEN 1 \div (x - x) = 0 ELSE TRUE)
+====
+";
+
+#[test]
+fn an_initial_tableau_atom_error_comes_before_the_initial_invariant() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPROPERTY P\n";
+    for b in BACKENDS {
+        for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+            let name = "InitGraphBeforeInv";
+            let (code, v) = check(dir.path(), name, INIT_GRAPH_BEFORE_INV, cfg, b, extra);
+            let at = format!("{b} {extra:?}: {v}");
+            assert_eq!(code, Some(76), "{at}");
+            assert_eq!(v["result"], "error", "{at}");
+            assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+            assert!(v["violation"].is_null(), "{at}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains("P: ") && !m.contains("Inv")),
+                "{at}"
+            );
+        }
+    }
+}
+
+/// x = 0 divides by zero in P's tableau atom, then Init's second branch divides by zero
+const INIT_AFTER_ATOM: &str = r"---- MODULE InitAfterAtom ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0 \/ x = (2 \div 0)
+Next == UNCHANGED x
+Inv == x # 0
+P == <>((1 \div x) = 0)
+====
+";
+
+/// P's tableau atom divides by zero on both initial states, x = 1 failing Inv
+const TWO_ATOMS: &str = r"---- MODULE TwoAtoms ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \in {0, 1}
+Next == UNCHANGED x
+Inv == x # 1
+P == <>((1 \div (x - x)) = 0)
+====
+";
+
+/// Once an initial state's tableau atom raises, TLC prints the error and computes Init again
+/// to find the expression that raised it, checking each state it already found and adding
+/// the rest to the liveness graph: a failed invariant there ends the replay and the run stops
+/// on the atom's error (TLC's exit 255, warpspec's 76), and an error there, Init's own or
+/// another state's atom's, is the run's error (TLC's exit 75)
+#[test]
+fn an_initial_tableau_atom_error_stops_where_tlcs_replay_of_init_does() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let cases = [
+        ("InitAfterAtom", INIT_AFTER_ATOM, "", 75),
+        ("InitAfterAtom", INIT_AFTER_ATOM, "INVARIANT Inv\n", 76),
+        ("TwoAtoms", TWO_ATOMS, "", 75),
+        ("TwoAtoms", TWO_ATOMS, "INVARIANT Inv\n", 75),
+    ];
+    for b in BACKENDS {
+        for (name, tla, inv, want) in cases {
+            let cfg = format!("INIT Init\nNEXT Next\n{inv}PROPERTY P\n");
+            let (code, v) = check(dir.path(), name, tla, &cfg, b, &[]);
+            let at = format!("{name} {b} {inv:?}: {v}");
+            assert_eq!(code, Some(want), "{at}");
+            let kind = if want == 75 {
+                "init_evaluation"
+            } else {
+                "evaluation"
+            };
+            assert_eq!(v["error"]["kind"], kind, "{at}");
+            assert!(v["violation"].is_null(), "{at}");
+        }
+    }
+}

@@ -272,6 +272,38 @@ pub struct LiveMeta {
     pub action: &'static [(&'static str, u32)],
     /// One tableau per liveness check
     pub checks: &'static [LiveCheck],
+    /// For each state atom, whether a tableau of TLC's reads it ([`AtomAt::Found`])
+    pub tableau: &'static [bool],
+}
+
+/// When TLC first evaluates a state atom on a state, which places an error evaluating it among
+/// the search's other failures
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AtomAt {
+    /// As TLC finds the state, the atom a tableau's (LiveCheck.addInitState and the tableau
+    /// nodes' consistency in addNextState): on an initial state before its invariants, and on
+    /// a successor once its source state's successors and their checks are done
+    Found,
+    /// On an initial state, as a PROPERTY's initial predicate, after its invariants
+    Initial,
+    /// As TLC expands the state, once its successors and their checks are done
+    /// (OrderOfSolution.checkState and checkAction in LiveCheck.addNextState)
+    Expanded,
+}
+
+impl LiveMeta {
+    /// When TLC first evaluates the state atom of `code`, a live function's 1-based error
+    /// code, on an initial state (`initial`) or another; `None` for no error
+    pub fn atom_at(&self, code: u32, initial: bool) -> Option<AtomAt> {
+        let a = code.checked_sub(1)?;
+        Some(if self.tableau.get(a as usize).copied().unwrap_or(false) {
+            AtomAt::Found
+        } else if initial && self.init.iter().any(|&(_, k)| k == a) {
+            AtomAt::Initial
+        } else {
+            AtomAt::Expanded
+        })
+    }
 }
 
 /// A liveness check as a generated model lists it: the property, the tableau's nodes as
@@ -888,6 +920,7 @@ macro_rules! models {
                             init: $name::live::INIT,
                             action: $name::live::ACTION,
                             checks: $name::live::CHECKS,
+                            tableau: $name::live::TABLEAU,
                         },
                         intern: $crate::intern_of!($name),
                         runtime: $crate::__runtime_meta!($name $($rt)?),
@@ -1105,6 +1138,8 @@ models! {
     live_eachdone => "../../model/gen/live_eachdone.rs",
     live_loop => "../../model/gen/live_loop.rs",
     live_anglestutter => "../../model/gen/live_anglestutter.rs",
+    live_square_order => "../../model/gen/live_square_order.rs",
+    live_source_atom => "../../model/gen/live_source_atom.rs",
     live_counter => "../../model/gen/live_counter.rs",
     live_counter_action => "../../model/gen/live_counter_action.rs",
     live_counter_init => "../../model/gen/live_counter_init.rs",

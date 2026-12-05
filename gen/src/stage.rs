@@ -8781,6 +8781,14 @@ impl<'a> Gen<'a> {
         })
     }
 
+    /// Whether `e`, or a definition it names, calls TLC's `Print`, `PrintT` or `TLCSet`,
+    /// whose effects TLC runs each time it evaluates `e`
+    pub fn runs_effects(&self, e: &'a Ast, env: &Env<'a>) -> bool {
+        self.reaches(e, env, &|a| {
+            matches!(a, Ast::Apply(n, _) if matches!(n.as_str(), "Print" | "PrintT" | "TLCSet"))
+        })
+    }
+
     /// Whether `e`, or a definition it names, has a subterm that `bad` holds of
     fn reaches(&self, e: &'a Ast, env: &Env<'a>, bad: &dyn Fn(&Ast) -> bool) -> bool {
         fn walk<'a>(

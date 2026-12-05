@@ -651,9 +651,10 @@ pub mod live {
     pub const ATOM_NAMES: &[&str] = &["ReachesN: state predicate 0", "InfOftenZero: state predicate 1", "ZeroLeadsToN: state predicate 2", "ZeroLeadsToN: state predicate 3", "fairness 0 (WF): ENABLED <<A>>_v", "Steps: [A]_v", "fairness 0 (WF): <<A>>_v"];
 
     /// Sets bit k of `out` when state atom k holds in `s`; returns 0, or 1 + the index of
-    /// the first atom whose evaluation raised an error. Atoms only initial-state conjuncts
-    /// read are evaluated where `init` is set, and there the PROPERTIES' initial predicates
-    /// come first, in their order
+    /// the first atom whose evaluation raised an error. The atoms in `TABLEAU` come first, as
+    /// TLC evaluates them as it finds a state; then, where `init` is set, the PROPERTIES'
+    /// initial predicates, in their order; then the atoms TLC evaluates as it expands a state.
+    /// Atoms only initial-state conjuncts read are evaluated where `init` is set
     #[inline(always)]
     pub fn state(s: &State, init: bool, out: &mut [u64]) -> u32 {
         let v7: u64 = (s[0] >> 0) & 0x1f;
@@ -678,13 +679,13 @@ pub mod live {
             out[0] |= 1 << 0;
         }
         if v10 {
-            out[0] |= 1 << 1;
-        }
-        if v10 {
             out[0] |= 1 << 2;
         }
         if v9 {
             out[0] |= 1 << 3;
+        }
+        if v10 {
+            out[0] |= 1 << 1;
         }
         if v26 {
             out[0] |= 1 << 4;
@@ -757,6 +758,10 @@ pub mod live {
     pub const INIT: &[(&str, u32)] = &[];
     /// `[][A]_v` property conjuncts checked on every step: (property, step atom)
     pub const ACTION: &[(&str, u32)] = &[("Steps", 0)];
+    /// For each state atom, whether a tableau of TLC's reads it, so TLC evaluates it on a
+    /// state as it finds it, an initial state before its invariants; TLC evaluates any other
+    /// on a state as it expands it, or as a PROPERTY's initial predicate
+    pub const TABLEAU: &[bool] = &[true, false, true, true, false];
     /// The step atoms of `ACTION`, in order
     pub const ACTION_ATOMS: [u32; 1] = [0];
     /// One tableau per check: the property, its nodes as (initial, literals, successors) with

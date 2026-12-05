@@ -344,6 +344,7 @@ impl LiveCode {
             ("init", "INIT"),
             ("action", "ACTION"),
             ("checks", "CHECKS"),
+            ("tableau", "TABLEAU"),
         ] {
             tables.insert(
                 key.to_string(),
