@@ -2142,7 +2142,7 @@ fn v_calls(v: &V, l: usize, us: &mut Univs, o: &mut String) -> usize {
             write!(o, "u{}({code}, v); ", us.ix(u)).unwrap();
             u.list.iter().map(cv_depth).max().unwrap_or(0)
         }
-        V::Seq(t, c) => ty_calls(t, c, l, us, o),
+        V::Seq(t, c, _) => ty_calls(t, c, l, us, o),
         V::Set(u, ws) => {
             let k = us.ix(u);
             o.push_str("v.open(Kind::Set); ");

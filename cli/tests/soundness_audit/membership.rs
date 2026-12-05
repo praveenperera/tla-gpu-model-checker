@@ -202,3 +202,104 @@ fn function_set_membership_converts_values_as_tlc_does() {
         Verdict::Error(75),
     );
 }
+
+/// TLC's `FcnRcdValue` built over an `IntervalValue` (`intv != null`, `domain == null`) returns
+/// `null` from `toRcd()` even when the interval is empty (`2..1`, `1..0`, `1..x` at `x = 0`),
+/// while `<<>>` (`TupleValue`) and `[i \in {} |-> x]` (`FcnRcdValue` with `domain != null`)
+/// convert to `EmptyRcd` and return `FALSE` from `[a : S]` membership. `RecordValue.equals`
+/// calls `rhs.toRcd()` before comparing lengths, so `[a |-> 0] # non_rcd` stops while the
+/// reversed order returns `TRUE`. Checked against TLC 2.19
+#[test]
+fn empty_interval_function_to_rcd_and_to_tuple_match_tlc() {
+    let two = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLE x\nInit == x = 0\nNext == x' = IF x = 0 THEN 1 ELSE x\nInv == x \\in 0..1 /\\ ({inv})\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+
+    for inv in [
+        "[i \\in 2..1 |-> x] \\notin [a: {0}]",
+        "[i \\in 1..0 |-> x] \\notin [a: {0}]",
+        "[i \\in 2..1 |-> 0] \\notin [a: {0}]",
+        "[i \\in 1..x |-> 0] \\notin [a: {0}]",
+        "[i \\in IF x = 0 THEN 2..1 ELSE {\"a\"} |-> x] \\in [a: {0, 1}]",
+        "[i \\in CASE x = 0 -> 2..1 [] OTHER -> {} |-> x] \\notin [a: {0}]",
+        "LET D == 2..1 IN [i \\in D |-> x] \\notin [a: {0}]",
+        "[i \\in {} \\cup (2..1) |-> x] \\notin [a: {0}]",
+        "[i \\in DOMAIN <<>> |-> x] \\notin [a: {0}]",
+        "[i \\in DOMAIN [j \\in 2..1 |-> 0] |-> x] \\notin [a: {0}]",
+        "[[i \\in 2..1 |-> x] EXCEPT ![1] = 0] \\notin [a: {0}]",
+        "(CHOOSE f \\in [2..1 -> {0}] : TRUE) \\notin [a: {0}]",
+        "[a |-> 0] # [i \\in 2..1 |-> x]",
+        "[a |-> 0] # <<0, 1>>",
+        "[i \\in 2..1 |-> x] \\notin {[a |-> 0]}",
+        "{[i \\in 2..1 |-> 0]} \\notin SUBSET [a: {0}]",
+        "[r |-> [i \\in 2..1 |-> 0]] \\notin [r: [a: {0}]]",
+        "{[a |-> 0]} # {[i \\in 2..1 |-> 0]}",
+        "[i \\in 2..3 |-> x] \\notin Seq({0})",
+    ] {
+        assert_verdict(inv, &two(inv), cfg, &[], Verdict::Error(75));
+    }
+
+    for inv in [
+        "<<>> \\notin [a: {0}]",
+        "[i \\in {} |-> x] \\notin [a: {0}]",
+        "[i \\in 2..1 |-> x] \\notin ({0} \\X {0})",
+        "[i \\in 2..1 |-> x] \\in Seq({0})",
+        "[i \\in (2..1) \\cup {} |-> x] \\notin [a: {0}]",
+        "[i \\in DOMAIN [j \\in {} |-> 0] |-> x] \\notin [a: {0}]",
+        "[i \\in 2..1, j \\in {1} |-> x] \\notin [a: {0}]",
+        "([i \\in 2..1 |-> x] @@ <<>>) \\notin [a: {0}]",
+        "(CHOOSE f \\in [{} -> {0}] : TRUE) \\notin [a: {0}]",
+        "[i \\in 2..1 |-> x] # [a |-> 0]",
+        "[a |-> 0] # <<>>",
+        "<<0, 1>> # [a |-> 0]",
+        "[i \\in 2..1 |-> x] = <<>>",
+        "[i \\in 2..3 |-> x] \\notin ({0} \\X {0})",
+    ] {
+        assert_verdict(inv, &two(inv), cfg, &[], Verdict::Ok(2, 3));
+    }
+
+    // Holds on x = 0 (`{}` has `domain != null`), stops on successor x = 1 (`2..1` has `intv != null`)
+    assert_verdict(
+        "if domain switches to empty interval on successor",
+        &two("[i \\in IF x = 0 THEN {} ELSE 2..1 |-> x] \\notin [a: {0}]"),
+        cfg,
+        &[],
+        Verdict::ErrorTrace(76, "x", &["0", "1"]),
+    );
+
+    // Empty interval-domain function stored in a state variable or record field
+    for (name, tla) in [
+        (
+            "var init empty interval",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE f\nInit == f = [i \\in 2..1 |-> 0]\nNext == f' = f\nInv == f \\notin [a: {0}]\n====\n",
+        ),
+        (
+            "var init record field empty interval",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE r\nInit == r = [f |-> [i \\in 2..1 |-> 0]]\nNext == r' = r\nInv == r \\notin [f: [a: {0}]]\n====\n",
+        ),
+        (
+            "var init funcset empty interval",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE f\nInit == f \\in [2..1 -> {0}]\nNext == f' = f\nInv == f \\notin [a: {0}]\n====\n",
+        ),
+        (
+            "var init empty interval then record",
+            "---- MODULE M ----\nEXTENDS Integers\nVARIABLE f\nInit == f = [i \\in 2..1 |-> 0]\nNext == f' = [a |-> 0]\nInv == f \\notin [a: {0}]\n====\n",
+        ),
+    ] {
+        assert_verdict(name, tla, cfg, &[], Verdict::Error(75));
+    }
+
+    // Ambiguous state variable holding both `<<>>` and `[i \in 2..1 |-> 0]` is refused rather
+    // than answering differently from TLC on `toRcd()`
+    let mixed = "---- MODULE M ----\nEXTENDS Integers\nVARIABLES f, s\nInit == f = <<>> /\\ s = 0\nNext == f' = [i \\in 2..1 |-> 0] /\\ s' = 1\nInv == f \\notin [a: {0}]\n====\n";
+    assert_verdict(
+        "mixed empty tuple and empty interval var",
+        mixed,
+        cfg,
+        &[],
+        Verdict::Refused,
+    );
+}

@@ -731,7 +731,7 @@ impl<'a> Gen<'a> {
                 self.print_fun(cx, o, on, &kv)?;
             }
             V::Fun(kv) => self.print_fun(cx, o, on, kv)?,
-            V::Seq(t, c) => {
+            V::Seq(t, c, _) => {
                 let Ty::Seq { cap: Some(cap), .. } = &**t else {
                     return Err(format!("printing a sequence of type {t:?}"));
                 };

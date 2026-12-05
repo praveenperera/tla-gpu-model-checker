@@ -364,7 +364,7 @@ impl Gen<'_> {
                 }
                 self.h_call(cx, "u32", "fun_of", &format!("&[{}]", parts.join(", ")))
             }
-            V::Seq(t, code) => {
+            V::Seq(t, code, _) => {
                 let Ty::Seq { cap, .. } = &**t else {
                     unreachable!()
                 };
@@ -456,7 +456,9 @@ impl Gen<'_> {
                 }
                 self.lift(cx, &m)?
             }
-            V::Map { keys, dom, vals } => {
+            V::Map {
+                keys, dom, vals, ..
+            } => {
                 let mut pushes = String::new();
                 for (i, (k, x)) in keys.list.iter().zip(vals).enumerate() {
                     let (code, may) = &dom[i / 64];
@@ -631,6 +633,7 @@ impl Gen<'_> {
         Ok(V::Seq(
             Rc::new(t.clone()),
             self.t(cx, &w.ty(), parts.join(" | ")),
+            Intv::No,
         ))
     }
 
@@ -694,6 +697,38 @@ impl Gen<'_> {
 
     /// `x \in s` where either is a handle, or `s` is a constant with no listing
     pub fn h_mem(&self, cx: &mut Cx, x: &V, s: &V) -> R<V> {
+        let is_rec_set = matches!(s, V::C(CV::Sym(sym)) if matches!(&**sym, Sym::RecSet(_)))
+            || matches!(s, V::X(sx) if matches!(&**sx, SetX::RecSet(_)));
+        if is_rec_set {
+            match x {
+                V::Map {
+                    keys, dom, intv, ..
+                } if *intv != Intv::No => {
+                    self.record_check(cx, keys, dom, intv)?;
+                }
+                V::Seq(_, _, intv) if *intv != Intv::No => {
+                    self.raise_intv_to_rcd(cx, intv, "a record set")?;
+                }
+                V::H(h) => {
+                    if let Some(intv) = self.enum_intv.borrow().get(h).cloned() {
+                        match intv {
+                            Intv::Yes => {
+                                let empty_h = self.lift(cx, &V::C(CV::Tup(vec![])))?;
+                                self.check(cx, format!("{h} != {empty_h}"), Kind::Error);
+                            }
+                            Intv::Unknown => {
+                                return Err(
+                                    "cannot distinguish <<>> from an empty interval-domain function stored in a state variable when testing membership in a record set"
+                                        .into(),
+                                );
+                            }
+                            Intv::No | Intv::Cond(_) => {}
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
         let xh = self.lift(cx, x)?;
         if let V::C(c) = s
             && self.tests_lazily(c)?

@@ -2812,30 +2812,37 @@ fn compile(
     reach: &BTreeMap<Rc<str>, Reach>,
     promoted: &mut BTreeSet<String>,
 ) -> Result<(Model, Report)> {
-    cv::UNDECIDED_ORDER.with(|u| u.take());
-    stage::SITES.with(|t| *t.borrow_mut() = Default::default());
-    stage::reset_word_helpers();
-    promoted.clear();
-    let res = compile_staged(args, extra, reach, promoted).map_err(|e| {
-        if promoted.is_empty() {
-            e
-        } else {
-            Promoted {
-                leaves: promoted.clone(),
-                cause: e,
+    let mut seed_intv: HashMap<String, stage::VarIntv> = HashMap::new();
+    for pass in 0..3 {
+        cv::UNDECIDED_ORDER.with(|u| u.take());
+        stage::SITES.with(|t| *t.borrow_mut() = Default::default());
+        stage::reset_word_helpers();
+        promoted.clear();
+        let res = compile_staged(args, extra, reach, promoted, &mut seed_intv).map_err(|e| {
+            if promoted.is_empty() {
+                e
+            } else {
+                Promoted {
+                    leaves: promoted.clone(),
+                    cause: e,
+                }
+                .into()
             }
-            .into()
+        });
+        // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
+        // whether two forms of one set are equal, so neither the model nor an error such as a
+        // false ASSUME would be TLC's
+        if let Some(pair) = cv::UNDECIDED_ORDER.with(|u| u.take()) {
+            bail!(
+                "TLC orders the sets {pair} by their members, which are too many to list or held in two forms"
+            );
         }
-    });
-    // a set ordered apart from TLC may decide a CHOOSE, the order a set is ranged over, or
-    // whether two forms of one set are equal, so neither the model nor an error such as a
-    // false ASSUME would be TLC's
-    if let Some(pair) = cv::UNDECIDED_ORDER.with(|u| u.take()) {
-        bail!(
-            "TLC orders the sets {pair} by their members, which are too many to list or held in two forms"
-        );
+        let (model, report, restage) = res?;
+        if !restage || pass == 2 {
+            return Ok((model, report));
+        }
     }
-    res
+    unreachable!()
 }
 
 /// The spec loaded and checked, and the cfg read, before anything is staged
@@ -3310,6 +3317,8 @@ fn new_gen<'a>(
         ibounds: Default::default(),
         card_bounds: Default::default(),
         intervals: Default::default(),
+        var_intv: Default::default(),
+        enum_intv: Default::default(),
         state_reads: Default::default(),
         guarded_code: Default::default(),
         resolving: Default::default(),
@@ -3336,7 +3345,8 @@ fn compile_staged(
     extra: &BTreeMap<String, BTreeSet<CV>>,
     reach: &BTreeMap<Rc<str>, Reach>,
     promoted: &mut BTreeSet<String>,
-) -> Result<(Model, Report)> {
+    seed_intv: &mut HashMap<String, stage::VarIntv>,
+) -> Result<(Model, Report, bool)> {
     let int_bits = args.int_bits.unwrap_or(DEFAULT_INT_BITS);
     let Front {
         modules,
@@ -3370,6 +3380,7 @@ fn compile_staged(
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
     g.tlc_ints = args.tlc_ints;
+    *g.var_intv.borrow_mut() = seed_intv.clone();
     check_constants(&modules, &cfg)?;
     let e = |s: String| eyre!(s);
     // the cfg names the root module's scope: its constants and those of the modules it
@@ -3631,8 +3642,8 @@ fn compile_staged(
                     let mut m: HashMap<String, Vec<CV>> = HashMap::new();
                     for b in &brs {
                         for (n, x) in &b.assigns {
-                            if let V::C(c) = x {
-                                m.entry(n.clone()).or_default().push(c.clone());
+                            if let Some(c) = g.fold_const_cv(x) {
+                                m.entry(n.clone()).or_default().push(c);
                             }
                         }
                     }
@@ -3734,8 +3745,8 @@ fn compile_staged(
                 let mut m: HashMap<String, Vec<CV>> = HashMap::new();
                 for b in &brs {
                     for (n, x) in &b.assigns {
-                        if let V::C(c) = x {
-                            m.entry(n.clone()).or_default().push(c.clone());
+                        if let Some(c) = g.fold_const_cv(x) {
+                            m.entry(n.clone()).or_default().push(c);
                         }
                     }
                 }
@@ -3963,7 +3974,11 @@ fn compile_staged(
         }
         start.append(&mut cx.effects.take_start());
         for (n, _) in &lay.vars {
-            if !matches!(b.assigns.get(n), Some(V::C(_))) {
+            if !b
+                .assigns
+                .get(n)
+                .is_some_and(|x| g.fold_const_cv(x).is_some())
+            {
                 bail!("Init leaves {n} unassigned or not constant")
             }
         }
@@ -4018,10 +4033,12 @@ fn compile_staged(
                 let vals = lay
                     .vars
                     .iter()
-                    .map(|(n, _)| match b.assigns.get(n) {
-                        Some(V::C(c)) => c.clone(),
-                        _ => unreachable!("checked constant above"),
-                    })
+                    .map(
+                        |(n, _)| match b.assigns.get(n).and_then(|x| g.fold_const_cv(x)) {
+                            Some(c) => c,
+                            None => unreachable!("checked constant above"),
+                        },
+                    )
                     .collect();
                 init_pruned.push((f, vals));
             }
@@ -4032,8 +4049,8 @@ fn compile_staged(
         // depends on where its sort fails, which the generator does not reproduce
         if view_def.is_none() {
             for (n, _) in &lay.vars {
-                if let Some(V::C(v)) = b.assigns.get(n)
-                    && g.unfingerprintable_cv(v)
+                if let Some(v) = b.assigns.get(n).and_then(|x| g.fold_const_cv(x))
+                    && g.unfingerprintable_cv(&v)
                 {
                     bail!(
                         "an initial state gives {n} the value {v}, which TLC cannot fingerprint (a set it cannot enumerate, or whose members it cannot compare), so TLC stops computing the initial states with an error the generator does not reproduce"
@@ -4054,13 +4071,13 @@ fn compile_staged(
             // such as a false Assert
             let ev = match g.ev(&mut cx, &None, body) {
                 _ if vc.ok == "false" => Err(cv::eval_error("it fails on every state".into())),
-                Ok(V::C(_)) if !cx.checks.is_empty() => {
+                Ok(ref v) if g.fold_const_cv(v).is_some() && !cx.checks.is_empty() => {
                     Err(cv::eval_error(format!("a check fails: {}", cx.checks[0].0)))
                 }
                 r => r,
             };
             match ev {
-                Ok(V::C(v)) => {
+                Ok(v) if let Some(v) = g.fold_const_cv(&v) => {
                     let mut vw = vec![0u64; vc.words];
                     g.pack_const(&vc.lay, &v, &mut vw)
                         .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
@@ -4081,10 +4098,14 @@ fn compile_staged(
             }
         }
         for (n, l) in &lay.vars {
-            let Some(V::C(v)) = b.assigns.get(n) else {
+            let Some(raw) = b.assigns.get(n) else {
                 unreachable!()
             };
-            g.pack_const(l, v, &mut words).map_err(e)?;
+            g.record_var_intv_val(n, raw);
+            let Some(v) = g.fold_const_cv(raw) else {
+                unreachable!()
+            };
+            g.pack_const(l, &v, &mut words).map_err(e)?;
         }
         if seen.insert(words.clone()) {
             init.push(words);
@@ -4250,6 +4271,7 @@ fn compile_staged(
             }
             match b.assigns.get(n).cloned() {
                 Some(v) => {
+                    g.record_var_intv_val(n, &v);
                     if let Some(t) = inferred.get(n) {
                         g.want_shape(n, t, &v);
                     }
@@ -4655,10 +4677,7 @@ fn compile_staged(
         let consts = |b: &Cx| -> Option<BTreeMap<String, CV>> {
             g.vars
                 .iter()
-                .map(|v| match b.assigns.get(v)? {
-                    V::C(c) => Some((v.clone(), c.clone())),
-                    _ => None,
-                })
+                .map(|v| Some((v.clone(), g.fold_const_cv(b.assigns.get(v)?)?)))
                 .collect()
         };
         if let Some(s) = init_brs.iter().find_map(consts) {
@@ -4735,7 +4754,19 @@ fn compile_staged(
             })
             .collect(),
     };
-    Ok((model, report))
+    let mut restage = false;
+    for (k, vi) in g.var_intv.borrow().iter() {
+        let prev = seed_intv.get(k).copied().unwrap_or_default();
+        let merged = stage::VarIntv {
+            saw_intv: prev.saw_intv || vi.saw_intv,
+            saw_non_intv: prev.saw_non_intv || vi.saw_non_intv,
+        };
+        if merged.saw_intv && merged != prev {
+            restage = true;
+        }
+        seed_intv.insert(k.clone(), merged);
+    }
+    Ok((model, report, restage))
 }
 
 /// The residual CONSTRAINT conjuncts on the successor branch `b` builds, staged over the values
@@ -7293,18 +7324,19 @@ fn type_set<'a>(g: &Gen<'a>, env: &Env<'a>, v: &str, a: &'a Ast) -> Option<CV> {
     let is_v = |l: &Ast| matches!(l, Ast::Ident(x) if x == v);
     let mut cx = Cx::default();
     match a {
-        Ast::Bin("\\in", l, r) if is_v(l) => match g.ev(&mut cx, env, r) {
-            Ok(V::C(s)) => Some(s),
-            _ => None,
-        },
-        Ast::Bin("\\subseteq", l, r) if is_v(l) => match g.ev(&mut cx, env, r) {
-            Ok(V::C(s)) => Some(CV::Sym(Box::new(cv::Sym::Subset(s)))),
-            _ => None,
-        },
-        Ast::Bin("=", l, r) if is_v(l) => match g.ev(&mut cx, env, r) {
-            Ok(V::C(x)) => Some(CV::set(vec![x])),
-            _ => None,
-        },
+        Ast::Bin("\\in", l, r) if is_v(l) => {
+            g.ev(&mut cx, env, r).ok().and_then(|x| g.fold_const_cv(&x))
+        }
+        Ast::Bin("\\subseteq", l, r) if is_v(l) => g
+            .ev(&mut cx, env, r)
+            .ok()
+            .and_then(|x| g.fold_const_cv(&x))
+            .map(|s| CV::Sym(Box::new(cv::Sym::Subset(s)))),
+        Ast::Bin("=", l, r) if is_v(l) => g
+            .ev(&mut cx, env, r)
+            .ok()
+            .and_then(|x| g.fold_const_cv(&x))
+            .map(|x| CV::set(vec![x])),
         Ast::Or(xs) => {
             let mut out = Vec::new();
             for x in xs {

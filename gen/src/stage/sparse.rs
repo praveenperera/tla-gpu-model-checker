@@ -610,7 +610,7 @@ impl Gen<'_> {
                     Some(Ty::elem_of(&xs)?)
                 }
             }
-            V::Set(u, _) if u.len() > 0 => Some(Ty::elem_of(&u.list)?),
+            V::Set(u, _) if !u.is_empty() => Some(Ty::elem_of(&u.list)?),
             V::Set(..) => None,
             V::Elems(xs) => {
                 let mut acc: Option<Ty> = None;

@@ -290,44 +290,124 @@ impl CV {
     /// is exactly 1..n
     pub(crate) fn tuple_graph(&self) -> Option<Vec<CV>> {
         let g = self.graph()?;
-        FcnDomain::of(g.iter().map(|(k, _)| k))
+        let repr = FcnRepr::of_cv(self)?;
+        FcnDomain::of_repr(g.iter().map(|(k, _)| k), repr)
             .tuple
             .then(|| tuple_order(g.iter().map(|(k, _)| k)).map(|i| g[i].1.clone()))
             .map(Iterator::collect)
     }
 }
 
-/// What TLC's sets of tuples, sequences and records make of a function by its domain alone
+/// How TLC represents a function value, which determines `toRcd()`, `toTuple()`, and
+/// directional equality (`RecordValue.equals` / `FcnRcdValue.equals`):
+/// - `Tuple`: `TupleValue` (`<<...>>`, `Tail`, `SubSeq`, etc.) — `toTuple()` always succeeds;
+///   `toRcd()` succeeds iff empty (`<<>>`)
+/// - `Record`: `RecordValue` (`[a |-> ...]`) — `toRcd()` always succeeds; `toTuple()` succeeds
+///   iff empty; `RecordValue.equals(other)` calls `other.toRcd()` before comparing lengths
+/// - `IntervalFcn`: `FcnRcdValue(intv != null, domain == null)` (`[i \in a..b |-> e]` and
+///   elements of `[a..b -> R]`) — `toRcd()` always returns null, even when the interval is
+///   empty (`2..1`, `1..0`); `toTuple()` succeeds iff empty or `1..n`
+/// - `DomainFcn`: `FcnRcdValue(intv == null, domain != null)` (`[x \in S |-> e]` for
+///   non-interval `S`, multi-arg functions, `:>`, `@@`, `Permutations`, elements of `[S -> R]`)
+///   — `toRcd()` succeeds iff every key is a string (including empty); `toTuple()` succeeds iff
+///   keys are `1..n` (including empty)
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum FcnRepr {
+    Tuple,
+    Record,
+    IntervalFcn,
+    DomainFcn,
+}
+
+impl FcnRepr {
+    /// TLC's representation of a canonical constant function; `None` for non-functions
+    pub(crate) fn of_cv(c: &CV) -> Option<Self> {
+        match c {
+            CV::Rec(fs) if !fs.is_empty() => Some(Self::Record),
+            CV::Tup(_) => Some(Self::Tuple),
+            CV::Rec(_) | CV::Fun(_) => Some(Self::DomainFcn),
+            _ => None,
+        }
+    }
+
+    /// The form of a canonical constant with keys `ks`, which `CV::fun` gives it
+    pub(crate) fn of_keys(ks: &[&CV]) -> Self {
+        if !ks.is_empty() && ks.iter().all(|k| matches!(k, CV::Str(_))) {
+            Self::Record
+        } else if ks
+            .iter()
+            .enumerate()
+            .all(|(i, k)| **k == CV::Int(i as i64 + 1))
+        {
+            Self::Tuple
+        } else {
+            Self::DomainFcn
+        }
+    }
+
+    /// Whether `toFcnRcd()` carries an `IntervalValue` domain (`intv != null`)
+    pub(crate) fn has_intv(self) -> bool {
+        matches!(self, Self::Tuple | Self::IntervalFcn)
+    }
+}
+
+/// What TLC's sets of tuples, sequences and records make of a function from its domain and
+/// representation (`toTuple`, `toRcd`, and `SetOfTuplesValue`'s integer-domain check)
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct FcnDomain {
-    /// `toTuple` takes it: its domain is exactly 1..n, which the empty function's is
+    /// `toTuple` takes it: its domain is 1..n (including empty)
     pub tuple: bool,
-    /// `toRcd` takes it: every key is a string, which holds for the empty function
+    /// `toRcd` takes it: not an interval-domain `FcnRcdValue`, and every key is a string
+    /// (which holds for `<<>>` and `[x \in {} |-> ...]` but not `[x \in 2..1 |-> ...]`)
     pub record: bool,
     /// every key is an integer, so a set of tuples finds it outside rather than stopping
     pub ints: bool,
 }
 
 impl FcnDomain {
-    pub(crate) fn of<'c>(keys: impl IntoIterator<Item = &'c CV>) -> FcnDomain {
-        let (mut ints, mut record, mut all_ints) = (Vec::new(), true, true);
+    pub(crate) fn of_repr<'c>(keys: impl IntoIterator<Item = &'c CV>, repr: FcnRepr) -> FcnDomain {
+        let (mut ints, mut all_strs, mut all_ints) = (Vec::new(), true, true);
         for k in keys {
             match k {
                 CV::Int(i) => {
                     ints.push(*i);
-                    record = false;
+                    all_strs = false;
                 }
                 CV::Str(_) => all_ints = false,
-                _ => (all_ints, record) = (false, false),
+                _ => (all_ints, all_strs) = (false, false),
             }
         }
         ints.sort_unstable();
         FcnDomain {
             tuple: all_ints && ints.iter().zip(1..).all(|(&k, i)| k == i),
-            record,
+            record: repr != FcnRepr::IntervalFcn && all_strs,
             ints: all_ints,
         }
     }
+
+    pub(crate) fn of_cv(c: &CV) -> Option<FcnDomain> {
+        let repr = FcnRepr::of_cv(c)?;
+        let g = c.graph()?;
+        Some(Self::of_repr(g.iter().map(|(k, _)| k), repr))
+    }
+}
+
+/// Whether TLC stops on `x = y` for functions, tuples or records of representations `x` and
+/// `y` whose domains `xs` and `ys` differ, before it compares any value. A non-empty record `x`
+/// calls `y.toRcd()` first (stopping whenever `y` is an interval-domain function — even empty —
+/// or has any non-string key). Of two domains of equal size, a tuple or interval-domain
+/// function stops on keys that are not integers, untyped model values included, and otherwise
+/// TLC compares the keys themselves, stopping on two it cannot compare
+pub(crate) fn domains_stop(xs: &[&CV], x: FcnRepr, ys: &[&CV], y: FcnRepr) -> bool {
+    let ints = |ks: &[&CV]| ks.iter().all(|k| matches!(k, CV::Int(_)));
+    (x == FcnRepr::Record && !xs.is_empty() && !FcnDomain::of_repr(ys.iter().copied(), y).record)
+        || (xs.len() == ys.len()
+            && ((x.has_intv() && !ints(ys))
+                || (y.has_intv() && !ints(xs))
+                || xs.iter().any(|k| {
+                    ys.iter()
+                        .any(|l| clash(top_cv(k), top_cv(l)) == Some(Clash::Error))
+                })))
 }
 
 /// The positions of a tuple's keys 1..n in index order
@@ -888,9 +968,9 @@ impl CV {
                         (None, missing) => Ok(!missing),
                     }
                 }
-                // TLC takes only a function whose keys are all strings, stopping on any other
-                Sym::RecSet(fs) => match self.graph() {
-                    Some(g) if FcnDomain::of(g.iter().map(|(k, _)| k)).record => {
+                // TLC takes only a function whose `toRcd()` succeeds, stopping on any other
+                Sym::RecSet(fs) => match (self.graph(), FcnDomain::of_cv(self)) {
+                    (Some(g), Some(dom)) if dom.record => {
                         let rf: Vec<(String, CV)> = g
                             .into_iter()
                             .filter_map(|(k, v)| match k {
@@ -971,7 +1051,7 @@ impl CV {
                         Ok(true)
                     }
                     (Some(_), _) => Ok(false),
-                    (None, Some(g)) if FcnDomain::of(g.iter().map(|(k, _)| k)).ints => Ok(false),
+                    (None, Some(_)) if FcnDomain::of_cv(self).is_some_and(|d| d.ints) => Ok(false),
                     (None, Some(_)) => Err(eval_error(format!(
                         "Attempted to check if non-tuple {self} is in the set of tuples {s}"
                     ))),
@@ -1020,14 +1100,19 @@ pub fn eq_stops(a: &CV, b: &CV, ord: &TlcOrder) -> bool {
                     )
         }
         _ => match (a.graph(), b.graph()) {
-            (Some(g), Some(h)) if g.len() == h.len() => {
+            (Some(g), Some(h)) => {
                 let ks: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
                 let ls: Vec<&CV> = h.iter().map(|(l, _)| l).collect();
-                if ordered_stop(&ks, &ls, ord) {
-                    return true;
-                }
                 if ks != ls {
-                    return false;
+                    let ra = FcnRepr::of_cv(a).unwrap_or(FcnRepr::DomainFcn);
+                    let rb = FcnRepr::of_cv(b).unwrap_or(FcnRepr::DomainFcn);
+                    if domains_stop(&ks, ra, &ls, rb) {
+                        return true;
+                    }
+                    if ks.len() != ls.len() {
+                        return false;
+                    }
+                    return ordered_stop(&ks, &ls, ord);
                 }
                 match ord.members(&ks) {
                     Some(order) => pairs_stop(order.iter().map(|&i| (&g[i].1, &h[i].1)), ord),
@@ -1438,6 +1523,10 @@ impl Univ {
         self.list.len()
     }
 
+    pub fn is_empty(&self) -> bool {
+        self.list.is_empty()
+    }
+
     pub fn words(&self) -> usize {
         self.list.len().div_ceil(64)
     }
@@ -1446,5 +1535,64 @@ impl Univ {
 impl PartialEq for Univ {
     fn eq(&self, o: &Self) -> bool {
         self.list == o.list
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{CV, FcnDomain, FcnRepr, Sym, TlcOrder, domains_stop, eq_stops};
+
+    #[test]
+    fn empty_interval_function_fails_to_rcd_but_accepts_to_tuple() {
+        let intv_empty = FcnDomain::of_repr(&[], FcnRepr::IntervalFcn);
+        assert!(!intv_empty.record);
+        assert!(intv_empty.tuple);
+        assert!(intv_empty.ints);
+
+        let tup_empty = FcnDomain::of_repr(&[], FcnRepr::Tuple);
+        assert!(tup_empty.record);
+        assert!(tup_empty.tuple);
+
+        let set_empty = FcnDomain::of_repr(&[], FcnRepr::DomainFcn);
+        assert!(set_empty.record);
+        assert!(set_empty.tuple);
+
+        let nonseq_intv = FcnDomain::of_repr(&[CV::Int(2), CV::Int(3)], FcnRepr::IntervalFcn);
+        assert!(!nonseq_intv.record);
+        assert!(!nonseq_intv.tuple);
+        assert!(nonseq_intv.ints);
+    }
+
+    #[test]
+    fn record_equals_checks_to_rcd_directionally() {
+        let ord = TlcOrder::default();
+        let rec = CV::rec(vec![("a".into(), CV::Int(0))]);
+        let tup2 = CV::Tup(vec![CV::Int(0), CV::Int(1)]);
+        let empty = CV::Tup(vec![]);
+        let a = CV::Str("a".into());
+
+        // RecordValue.equals calls rhs.toRcd() before checking lengths
+        assert!(eq_stops(&rec, &tup2, &ord));
+        assert!(!eq_stops(&tup2, &rec, &ord));
+        assert!(!eq_stops(&rec, &empty, &ord));
+        assert!(domains_stop(
+            &[&a],
+            FcnRepr::Record,
+            &[],
+            FcnRepr::IntervalFcn
+        ));
+        assert!(!domains_stop(
+            &[],
+            FcnRepr::IntervalFcn,
+            &[&a],
+            FcnRepr::Record
+        ));
+
+        let rec_set = CV::Sym(Box::new(Sym::RecSet(vec![(
+            "a".into(),
+            CV::set(vec![CV::Int(0)]),
+        )])));
+        assert!(!empty.member(&rec_set, &ord).unwrap());
+        assert!(tup2.member(&rec_set, &ord).is_err());
     }
 }

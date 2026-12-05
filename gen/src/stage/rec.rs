@@ -1092,10 +1092,10 @@ impl<'a> Gen<'a> {
                     cap: Some(d),
                     ..
                 },
-            ) if matches!(&**x, Ty::Enum(u) if u.len() == 0)
-                || matches!(&**y, Ty::Enum(u) if u.len() == 0) =>
+            ) if matches!(&**x, Ty::Enum(u) if u.is_empty())
+                || matches!(&**y, Ty::Enum(u) if u.is_empty()) =>
             {
-                let elem = if matches!(&**x, Ty::Enum(u) if u.len() == 0) {
+                let elem = if matches!(&**x, Ty::Enum(u) if u.is_empty()) {
                     y
                 } else {
                     x
