@@ -15,7 +15,7 @@ use std::path::Path;
 
 use serde_json::{Value, json};
 
-use crate::generator::{After, AfterCheck};
+use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{Stop, StopKind, Verdict};
 use crate::report::{Draft, ViewError};
 
@@ -190,8 +190,9 @@ fn request(draft: &Draft, verdict: &Verdict) -> Request {
     req
 }
 
-/// Rewrites every trace in `draft` and `verdict` through the ALIAS
-pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
+/// Rewrites every trace in `draft` and `verdict` through the ALIAS; stops when the check's
+/// generator can no longer evaluate it
+pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) -> Result<(), Stop> {
     let mut report = AliasReport {
         name: run.name.clone(),
         ..AliasReport::default()
@@ -200,9 +201,13 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
     if !req.steps.is_empty() {
         let what = format!("ALIAS {}", run.name);
         let results = evaluate(&run.check, &what, &req, false)
-            .map_err(Fallback::Unprinted)
+            .map_err(|e| match e {
+                EvalFailure::Generator(stop) => Fallback::Generator(stop),
+                EvalFailure::Failed(m) => Fallback::Unprinted(m),
+            })
             .and_then(|r| view_unaliased(run, &req, r));
         match results {
+            Err(Fallback::Generator(stop)) => return Err(stop),
             Err(Fallback::Stop(why)) => {
                 *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why));
             }
@@ -244,10 +249,13 @@ pub fn apply(run: &AliasRun, draft: &mut Draft, verdict: &mut Verdict) {
         }
     }
     draft.alias = Some(report);
+    Ok(())
 }
 
 /// Why the states the ALIAS gives no record for could not print as TLC prints them
 enum Fallback {
+    /// The check's pinned generator can no longer answer for this check
+    Generator(Stop),
     /// Evaluating the ALIAS failed, which leaves every state printing its variables
     Unprinted(String),
     /// TLC prints them through the VIEW, which warpspec cannot reproduce here
@@ -279,7 +287,10 @@ fn view_unaliased(
             "and -difftrace's diff over aliased and viewed states is not reproduced".into(),
         ));
     }
-    let viewed = evaluate(&run.check, "-view", req, true).map_err(stop)?;
+    let viewed = evaluate(&run.check, "-view", req, true).map_err(|e| match e {
+        EvalFailure::Generator(s) => Fallback::Generator(s),
+        EvalFailure::Failed(m) => stop(m),
+    })?;
     for &i in &unaliased {
         let v = &viewed[i];
         if v["kind"] == "eval_error" || v["kind"] == "refused" {
@@ -303,10 +314,10 @@ pub fn apply_view(
     diff: Option<bool>,
     draft: &mut Draft,
     verdict: &mut Verdict,
-) -> bool {
+) -> Result<bool, Stop> {
     let req = request(draft, verdict);
     if req.steps.is_empty() {
-        return false;
+        return Ok(false);
     }
     // the counterexample TLC prints is not known, so the check stops without one
     let unprinted = |why: String, draft: &mut Draft, verdict: &mut Verdict| {
@@ -324,11 +335,12 @@ pub fn apply_view(
         draft.trace = None;
         draft.lasso_trace = None;
         draft.trace_text = None;
-        false
+        Ok(false)
     };
     let results = match evaluate(check, "-view", &req, true) {
         Ok(r) => r,
-        Err(e) => return unprinted(e, draft, verdict),
+        Err(EvalFailure::Generator(stop)) => return Err(stop),
+        Err(EvalFailure::Failed(e)) => return unprinted(e, draft, verdict),
     };
     // TLC stops printing a trace at the first state it prints through the VIEW that fails to
     // evaluate, with that error, which a safety counterexample prints after the states
@@ -369,7 +381,7 @@ pub fn apply_view(
                         "-view: the VIEW fails to evaluate on a state of the counterexample ({message}), where TLC stops printing it, which warpspec reproduces only after a safety counterexample's first state"
                     ),
                 ));
-                return false;
+                return Ok(false);
             }
         }
     }
@@ -432,7 +444,7 @@ pub fn apply_view(
         return unprinted(e, draft, verdict);
     }
     draft.trace_bare_end = bare_end;
-    true
+    Ok(true)
 }
 
 /// The generator's steps through `what`, the ALIAS or with `view` the VIEW, one per step of
@@ -442,7 +454,7 @@ fn evaluate(
     what: &str,
     req: &Request,
     view: bool,
-) -> Result<Vec<Value>, String> {
+) -> Result<Vec<Value>, EvalFailure> {
     let scratch = check
         .cache
         .scratch("alias")
@@ -467,7 +479,8 @@ fn evaluate(
             "{what}: the generator printed {} states of {}",
             steps.len(),
             req.steps.len()
-        ));
+        )
+        .into());
     }
     Ok(steps)
 }

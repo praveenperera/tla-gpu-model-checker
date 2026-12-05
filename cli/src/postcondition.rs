@@ -23,7 +23,7 @@
 
 use serde_json::{Value, json};
 
-use crate::generator::{After, AfterCheck};
+use crate::generator::{After, AfterCheck, EvalFailure};
 use crate::outcome::{
     AfterContinue, AfterKind, EvalError, PossibleBefore, Stats, Stop, StopKind, Verdict,
 };
@@ -389,7 +389,7 @@ pub fn replay_witnesses(
     possible_log: Option<&std::path::Path>,
     draft: &mut Draft,
     verdict: &mut Verdict,
-) -> bool {
+) -> Result<bool, Stop> {
     let mut req = request(possible_log, check.flags.workers.get(), draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
@@ -405,16 +405,17 @@ pub fn replay_witnesses(
             if let Some(e) = report.init_failure() {
                 fail_at_init(e, &mut no_dumps, draft, verdict);
                 draft.postcondition = Some(report);
-                true
+                Ok(true)
             } else if let Some(why) = report.stopped_search().or_else(|| report.unknown()) {
                 stop_before(why, &mut no_dumps, draft, verdict);
                 draft.postcondition = Some(report);
-                true
+                Ok(true)
             } else {
-                false
+                Ok(false)
             }
         }
-        Err(e) => {
+        Err(EvalFailure::Generator(stop)) => Err(stop),
+        Err(EvalFailure::Failed(e)) => {
             stop_before(
                 format!(
                     "the _POSSIBLE predicates could not be replayed ({e}), so whether TLC stopped evaluating them before what the check found is not known"
@@ -427,7 +428,7 @@ pub fn replay_witnesses(
                 error: Some(e),
                 ..PostconditionReport::default()
             });
-            true
+            Ok(true)
         }
     }
 }
@@ -446,7 +447,7 @@ pub fn apply_finalizers(
     dumps: &mut Vec<Rendered>,
     draft: &mut Draft,
     verdict: &mut Verdict,
-) {
+) -> Result<(), Stop> {
     let mut req = request(possible_log, check.flags.workers.get(), draft, verdict);
     if let Some(r) = &check.assumed_io {
         req["assumed_io"] = serde_json::from_str(r).unwrap_or(Value::Null);
@@ -484,7 +485,8 @@ pub fn apply_finalizers(
             dumps.clear();
             r
         }
-        Err(e) => {
+        Err(EvalFailure::Generator(stop)) => return Err(stop),
+        Err(EvalFailure::Failed(e)) => {
             // the evaluation writes them among the POSTCONDITIONs, and checks each can be
             // written as TLC's would, so none is written when it could not run
             draft.trace_dumps = (dumps.drain(..))
@@ -548,6 +550,7 @@ pub fn apply_finalizers(
         };
     }
     draft.postcondition = Some(report);
+    Ok(())
 }
 
 /// Drops counterexample, trace-formatting, rebuild, dump, and stop-total artifacts from a
@@ -752,7 +755,7 @@ fn counter_example(draft: &Draft, verdict: &Verdict) -> Value {
 
 /// The generator's verdict on each POSTCONDITION, and what became of each dump it reached,
 /// by its place in the request
-fn evaluate(check: &AfterCheck, req: &Value) -> Result<(PostconditionReport, Dumped), String> {
+fn evaluate(check: &AfterCheck, req: &Value) -> Result<(PostconditionReport, Dumped), EvalFailure> {
     let scratch = check
         .cache
         .scratch("postcondition")

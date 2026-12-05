@@ -354,11 +354,14 @@ pub fn run(mut opts: CheckOptions) -> Report {
     }
     let mut log = widen::Log::default();
     let mut narrow: Option<Narrow> = None;
+    // every layout the check tries runs the generator its first run pinned
+    let mut generator = generator::CheckGenerator::default();
     loop {
         let mut draft = Draft::new(Some(&opts.spec));
         draft.mode = mode;
         let mut after = None;
-        let mut verdict = run_into(&opts, &mut draft, &mut after).unwrap_or_else(Verdict::Stopped);
+        let mut verdict = run_into(&opts, &mut generator, &mut draft, &mut after)
+            .unwrap_or_else(Verdict::Stopped);
         let unbuilt = match &verdict {
             Verdict::Stopped(s) if s.kind == StopKind::Generation => Some(s.message.clone()),
             _ => None,
@@ -429,93 +432,36 @@ pub fn run(mut opts: CheckOptions) -> Report {
         // the counterexample files not yet written, which TLC writes among the command
         // line's POSTCONDITIONs
         let mut pending = None;
-        if let Some(check) = after {
-            let log = opts.diagnostics.possible_log.as_deref();
-            // every backend's trace is in the draft by now, so one pass explains them all,
-            // over the states' own variables, before witness replay or the ALIAS reads them
-            if !unsettled && opts.generator.ints == Ints::Tlc {
-                crate::explain::apply(&check, &mut draft, &mut verdict);
-            }
-            let plan = crate::postcondition::Plan::for_run(
-                draft.mode,
-                &verdict,
-                log.is_some(),
-                postconditions,
-                draft.rebuild.is_some(),
-            );
-            // search-time `_POSSIBLE` witness replay runs before trace formatting and
-            // post-search finalizers whenever post-search finalizers are skipped (e.g. a
-            // trace rebuild error or search error), so a rebuild error never hides an earlier
-            // `_POSSIBLE` stop
-            let preempted = match plan {
-                crate::postcondition::Plan::WitnessOnly(scope) => {
-                    crate::postcondition::replay_witnesses(
-                        &check,
-                        scope,
-                        log,
-                        &mut draft,
-                        &mut verdict,
-                    )
-                }
-                crate::postcondition::Plan::None
-                | crate::postcondition::Plan::WitnessAndFinalizers => false,
-            };
-            if !unsettled && !preempted {
-                let alias = crate::alias::configured(&check.cfg);
-                let view =
-                    warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
-                let scope_before_format =
-                    crate::postcondition::witness_scope(draft.mode, &verdict, log.is_some());
-                if let Some(name) = alias {
-                    let run = AliasRun {
-                        name,
-                        check: check.clone(),
-                        unaliased: match (trace_output.view && view, trace_output.diff) {
-                            (false, _) => Unaliased::Variables,
-                            (true, false) => Unaliased::View,
-                            (true, true) => Unaliased::ViewDiffed,
-                        },
-                    };
-                    crate::alias::apply(&run, &mut draft, &mut verdict);
-                } else if trace_output.view && view {
-                    // TLC's -view prints the states as the cfg's VIEW of them, unless an ALIAS
-                    // prints them, and diffs them over their variables, so the view diffs them here
-                    let diff = trace_output.diff.then_some(opts.simulate.is_none());
-                    let diffed = crate::alias::apply_view(&check, diff, &mut draft, &mut verdict);
-                    trace_output.diff &= !diffed;
-                }
-                // the dumps hold the states as they print, through the ALIAS; a trace the check
-                // hides is dumped nowhere, the POSTCONDITIONs' place for the dumps included
-                let dumps = pending.insert(match hide_trace {
-                    true => Vec::new(),
-                    false => trace_output.render(&opts.generator.libs, &draft, &verdict),
-                });
-                // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it,
-                // aliased, unless it failed printing it; if ALIAS or -view stopped formatting
-                // the trace, still replay the search-time `_POSSIBLE` prefix so an earlier
-                // Init failure is not hidden
-                if plan == crate::postcondition::Plan::WitnessAndFinalizers {
-                    if matches!(verdict, Verdict::Stopped(_)) {
-                        if let Some(scope) = scope_before_format {
-                            crate::postcondition::replay_witnesses(
-                                &check,
-                                scope,
-                                log,
-                                &mut draft,
-                                &mut verdict,
-                            );
-                        }
-                    } else {
-                        crate::postcondition::apply_finalizers(
-                            &check,
-                            log,
-                            dumps,
-                            &mut draft,
-                            &mut verdict,
-                        );
-                    }
-                }
-            }
+        let ctx = AfterContext {
+            opts: &opts,
+            postconditions,
+            unsettled,
+            hide_trace,
+        };
+        if let Some(check) = after
+            && let Err(stop) = after_search(
+                &ctx,
+                &check,
+                &mut trace_output,
+                &mut pending,
+                &mut draft,
+                &mut verdict,
+            )
+        {
+            // what the passes before the stop rewrote is no longer TLC's answer, so the check
+            // reports no trace, rebuild error, totals, or dumps beside the stop
+            draft.trace = None;
+            draft.lasso_trace = None;
+            draft.trace_text = None;
+            draft.trace_bare_end = false;
+            draft.rebuild = None;
+            draft.view_error = None;
+            draft.alias = None;
+            draft.postcondition = None;
+            draft.stopped_bfs = None;
+            draft.trace_dumps.clear();
+            pending = Some(Vec::new());
+            verdict = Verdict::Stopped(stop);
         }
         if let Some(r) = &draft.rebuild {
             let n = format!(
@@ -573,6 +519,96 @@ fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict
             "{failed} failed in a level where a successor left the encoding, which may fail an invariant TLC checks first, so the check stops on the overflow"
         ),
     );
+}
+
+/// Settings the post-search generator passes read from `run`
+struct AfterContext<'a> {
+    opts: &'a CheckOptions,
+    postconditions: bool,
+    unsettled: bool,
+    hide_trace: bool,
+}
+
+/// The generator's passes over a finished check: TLC's integer errors, search-time `_POSSIBLE`
+/// witness replay, the ALIAS or `-view`, and the post-search finalizers, which stop the check
+/// when its generator can no longer evaluate them
+fn after_search(
+    ctx: &AfterContext<'_>,
+    check: &AfterCheck,
+    trace_output: &mut crate::trace_dump::TraceOutput,
+    pending: &mut Option<Vec<crate::trace_dump::Rendered>>,
+    draft: &mut Draft,
+    verdict: &mut Verdict,
+) -> Result<(), Stop> {
+    let opts = ctx.opts;
+    let log = opts.diagnostics.possible_log.as_deref();
+    // every backend's trace is in the draft by now, so one pass explains them all, over the
+    // states' own variables, before witness replay or the ALIAS reads them
+    if !ctx.unsettled && opts.generator.ints == Ints::Tlc {
+        crate::explain::apply(check, draft, verdict)?;
+    }
+    let plan = crate::postcondition::Plan::for_run(
+        draft.mode,
+        verdict,
+        log.is_some(),
+        ctx.postconditions,
+        draft.rebuild.is_some(),
+    );
+    // search-time `_POSSIBLE` witness replay runs before trace formatting and post-search
+    // finalizers whenever post-search finalizers are skipped (e.g. a trace rebuild error or
+    // search error), so a rebuild error never hides an earlier `_POSSIBLE` stop
+    let preempted = match plan {
+        crate::postcondition::Plan::WitnessOnly(scope) => {
+            crate::postcondition::replay_witnesses(check, scope, log, draft, verdict)?
+        }
+        crate::postcondition::Plan::None | crate::postcondition::Plan::WitnessAndFinalizers => {
+            false
+        }
+    };
+    if ctx.unsettled || preempted {
+        return Ok(());
+    }
+    let alias = crate::alias::configured(&check.cfg);
+    let view = warpspec_syntax::cfg::parse_file(&check.cfg).is_ok_and(|c| c.view.is_some());
+    let scope_before_format =
+        crate::postcondition::witness_scope(draft.mode, verdict, log.is_some());
+    if let Some(name) = alias {
+        let run = AliasRun {
+            name,
+            check: check.clone(),
+            unaliased: match (trace_output.view && view, trace_output.diff) {
+                (false, _) => Unaliased::Variables,
+                (true, false) => Unaliased::View,
+                (true, true) => Unaliased::ViewDiffed,
+            },
+        };
+        crate::alias::apply(&run, draft, verdict)?;
+    } else if trace_output.view && view {
+        // TLC's -view prints the states as the cfg's VIEW of them, unless an ALIAS prints
+        // them, and diffs them over their variables, so the view diffs them here
+        let diff = trace_output.diff.then_some(opts.simulate.is_none());
+        let diffed = crate::alias::apply_view(check, diff, draft, verdict)?;
+        trace_output.diff &= !diffed;
+    }
+    // the dumps hold the states as they print, through the ALIAS; a trace the check hides is
+    // dumped nowhere, the POSTCONDITIONs' place for the dumps included
+    let dumps = pending.insert(match ctx.hide_trace {
+        true => Vec::new(),
+        false => trace_output.render(&opts.generator.libs, draft, verdict),
+    });
+    // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased,
+    // unless it failed printing it; if ALIAS or -view stopped formatting the trace, still
+    // replay the search-time `_POSSIBLE` prefix so an earlier Init failure is not hidden
+    if plan == crate::postcondition::Plan::WitnessAndFinalizers {
+        if matches!(verdict, Verdict::Stopped(_)) {
+            if let Some(scope) = scope_before_format {
+                crate::postcondition::replay_witnesses(check, scope, log, draft, verdict)?;
+            }
+        } else {
+            crate::postcondition::apply_finalizers(check, log, dumps, draft, verdict)?;
+        }
+    }
+    Ok(())
 }
 
 /// The last run that stopped on an overflow, kept while the wider layouts tried after it
@@ -658,15 +694,17 @@ fn next_room(
         .map_err(Some)
 }
 
-/// Runs the check into `report`, setting `after` once the generator and the inputs that
-/// evaluate the finished check's traces and POSTCONDITIONs are known
+/// Runs the check into `report` with the check's `generator`, setting `after` once the
+/// generator and the inputs that evaluate the finished check's traces and POSTCONDITIONs are
+/// known
 fn run_into(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Verdict, Stop> {
     // `ready` keeps the scratch space the runner reads until this function returns
-    let mut ready = match prepare(opts, report, after)? {
+    let mut ready = match prepare(opts, generator, report, after)? {
         Prep::Ready(r) => r,
         Prep::Done(v) => return Ok(v),
     };
@@ -814,10 +852,11 @@ pub(crate) enum Prep {
     Done(Verdict),
 }
 
-/// Resolves the inputs, generates the model and builds (or finds) what runs it, recording
-/// what it learns in `report`; `after` as for `run_into`
+/// Resolves the inputs, generates the model with the check's `generator` and builds (or
+/// finds) what runs it, recording what it learns in `report`; `after` as for `run_into`
 pub(crate) fn prepare(
     opts: &CheckOptions,
+    generator: &mut generator::CheckGenerator,
     report: &mut Draft,
     after: &mut Option<AfterCheck>,
 ) -> Result<Prep, Stop> {
@@ -829,7 +868,8 @@ pub(crate) fn prepare(
     if let Some(dir) = opts.generator.libs.iter().find(|d| !d.is_dir()) {
         return Err(usage(format!("--lib {} is not a directory", dir.display())));
     }
-    let gen_bin = generator::locate()?;
+    // one generator for the whole check: its generation and every evaluation after the search
+    let generator = generator.get()?;
     let cache = Cache::locate(opts.cache_dir.as_deref()).map_err(|e| usage(format!("{e:#}")))?;
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
@@ -848,7 +888,7 @@ pub(crate) fn prepare(
         ..opts.generator.clone()
     };
     *after = Some(AfterCheck {
-        gen_bin: gen_bin.clone(),
+        generator: generator.clone(),
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: flags.clone(),
@@ -864,7 +904,7 @@ pub(crate) fn prepare(
         return Err(Stop::new(StopKind::Usage, why).with_hint("give each dump a file of its own"));
     }
     let plan = GenPlan {
-        gen_bin,
+        generator,
         inputs: inputs.clone(),
         flags,
         modules: bundled.modules_dir(),
@@ -1179,7 +1219,7 @@ pub(crate) fn prepare(
 /// beside the GPU probe
 #[derive(Clone)]
 struct GenPlan {
-    gen_bin: PathBuf,
+    generator: generator::Generator,
     inputs: Inputs,
     flags: GenFlags,
     /// The bundled modules, the generator's last `--lib`
@@ -1280,7 +1320,7 @@ fn generate_for(
     };
     let input_key = || {
         generator::input_key(
-            &plan.gen_bin,
+            plan.generator.path(),
             &plan.inputs.spec,
             &plan.inputs.cfg,
             &plan.flags,
@@ -1297,9 +1337,9 @@ fn generate_for(
     // while the generator runs, since nothing can be recorded under a digest not yet known
     let known_digest = before
         .as_ref()
-        .and_then(|_| cache.known_exe_digest(&plan.gen_bin));
+        .and_then(|_| cache.known_exe_digest(plan.generator.path()));
     let digest_task = (before.is_some() && known_digest.is_none()).then(|| {
-        let (cache, bin) = (cache.clone(), plan.gen_bin.clone());
+        let (cache, bin) = (cache.clone(), plan.generator.path().to_path_buf());
         std::thread::spawn(move || cache.exe_digest(&bin))
     });
     let recorded = before
@@ -1340,7 +1380,7 @@ fn generate_for(
         ),
     };
     let generated = generator::generate(
-        &plan.gen_bin,
+        &plan.generator,
         &plan.inputs.spec,
         &plan.inputs.cfg,
         &files.out,
@@ -1416,7 +1456,7 @@ fn lower_for_cpu(
         replay: first.io_record.clone(),
     };
     let g = generator::generate(
-        &plan.gen_bin,
+        &plan.generator,
         &plan.inputs.spec,
         &plan.inputs.cfg,
         &files.rust,
@@ -1865,7 +1905,7 @@ pub fn gen_only(
     cache_dir: Option<&Path>,
 ) -> Result<(), Verdict> {
     let inputs = Inputs::resolve(spec, Some(cfg))?;
-    let gen_bin = generator::locate()?;
+    let generator = generator::Generator::pin()?;
     let cache =
         Cache::locate(cache_dir).map_err(|e| Stop::new(StopKind::Usage, format!("{e:#}")))?;
     let bundled =
@@ -1873,7 +1913,7 @@ pub fn gen_only(
     let out = std::path::absolute(out)
         .map_err(|e| Stop::new(StopKind::Usage, format!("{}: {e}", out.display())))?;
     let g = generator::generate(
-        &gen_bin,
+        &generator,
         &inputs.spec,
         &inputs.cfg,
         &out,
