@@ -30,24 +30,24 @@
 //! - word 0 bit 22: exGntd: 1 bits
 //!
 //! Slots:
-//! - 0: Next i=n1 SendReq(n1) c="ReqE"
-//! - 1: Next i=n1 SendReq(n1) c="ReqS"
+//! - 0: Next i=n1 SendReq(n1) c="ReqS"
+//! - 1: Next i=n1 SendReq(n1) c="ReqE"
 //! - 2: Next i=n1 RecvReq(n1)
 //! - 3: Next i=n1 SendInv(n1)
 //! - 4: Next i=n1 SendInvAck(n1)
 //! - 5: Next i=n1 RecvInvAck(n1)
 //! - 6: Next i=n1 SendGnt(n1)
 //! - 7: Next i=n1 RecvGnt(n1)
-//! - 8: Next i=n2 SendReq(n2) c="ReqE"
-//! - 9: Next i=n2 SendReq(n2) c="ReqS"
+//! - 8: Next i=n2 SendReq(n2) c="ReqS"
+//! - 9: Next i=n2 SendReq(n2) c="ReqE"
 //! - 10: Next i=n2 RecvReq(n2)
 //! - 11: Next i=n2 SendInv(n2)
 //! - 12: Next i=n2 SendInvAck(n2)
 //! - 13: Next i=n2 RecvInvAck(n2)
 //! - 14: Next i=n2 SendGnt(n2)
 //! - 15: Next i=n2 RecvGnt(n2)
-//! - 16: Next ABS_RecvReq c="ReqE"
-//! - 17: Next ABS_RecvReq c="ReqS"
+//! - 16: Next ABS_RecvReq c="ReqS"
+//! - 17: Next ABS_RecvReq c="ReqE"
 //! - 18: Next ABS_SendGnt
 //! - 19: Next ABS_RecvInvAck
 #![allow(dead_code, unused_parens, unused_variables, unused_labels, unused_mut, clippy::all)]
@@ -159,14 +159,14 @@ pub const HAS_PRUNED_CHECKS: bool = false;
 pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let mut m = [0u64; MASK_WORDS];
     {
-    // Next i=n1 SendReq(n1) c="ReqE"
+    // Next i=n1 SendReq(n1) c="ReqS"
     let v0: u64 = (s[0] >> 4) & 0x3;
     let v2: bool = v0 == 0;
     let v3: u64 = (s[0] >> 0) & 0x3;
-    let v5: bool = (0x6u64 >> v3) & 1 != 0;
+    let v5: bool = (0x2u64 >> v3) & 1 != 0;
     m[0] |= (((v2) && (v5)) as u64) << 0;
-    // Next i=n1 SendReq(n1) c="ReqS"
-    let v8: bool = (0x2u64 >> v3) & 1 != 0;
+    // Next i=n1 SendReq(n1) c="ReqE"
+    let v8: bool = (0x6u64 >> v3) & 1 != 0;
     m[0] |= (((v2) && (v8)) as u64) << 1;
     // Next i=n1 RecvReq(n1)
     let v29: u64 = (s[0] >> 16) & 0x3;
@@ -213,14 +213,14 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     // Next i=n1 RecvGnt(n1)
     let v130: bool = (0x6u64 >> v43) & 1 != 0;
     m[0] |= (((v130)) as u64) << 7;
-    // Next i=n2 SendReq(n2) c="ReqE"
+    // Next i=n2 SendReq(n2) c="ReqS"
     let v146: u64 = (s[0] >> 6) & 0x3;
     let v147: bool = v146 == 0;
     let v149: u64 = (s[0] >> 2) & 0x3;
-    let v150: bool = (0x6u64 >> v149) & 1 != 0;
+    let v150: bool = (0x2u64 >> v149) & 1 != 0;
     m[0] |= (((v147) && (v150)) as u64) << 8;
-    // Next i=n2 SendReq(n2) c="ReqS"
-    let v153: bool = (0x2u64 >> v149) & 1 != 0;
+    // Next i=n2 SendReq(n2) c="ReqE"
+    let v153: bool = (0x6u64 >> v149) & 1 != 0;
     m[0] |= (((v147) && (v153)) as u64) << 9;
     // Next i=n2 RecvReq(n2)
     let v178: bool = (0x6u64 >> v146) & 1 != 0;
@@ -244,9 +244,9 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     // Next i=n2 RecvGnt(n2)
     let v275: bool = (0x6u64 >> v189) & 1 != 0;
     m[0] |= (((v275)) as u64) << 15;
-    // Next ABS_RecvReq c="ReqE"
-    m[0] |= (((v30)) as u64) << 16;
     // Next ABS_RecvReq c="ReqS"
+    m[0] |= (((v30)) as u64) << 16;
+    // Next ABS_RecvReq c="ReqE"
     m[0] |= (((v30)) as u64) << 17;
     // Next ABS_SendGnt
     let v317: bool = v104 == 3;
@@ -284,11 +284,11 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
 fn build(s: &State, t: &mut State, k: u32) -> u32 {
     match k {
         0 => 'b: {
-            t[0] = (t[0] & !0x30) | (1u64 << 4);
+            t[0] = (t[0] & !0x30) | (2u64 << 4);
             (1 << 2) | BUILT
         },
         1 => 'b: {
-            t[0] = (t[0] & !0x30) | (2u64 << 4);
+            t[0] = (t[0] & !0x30) | (1u64 << 4);
             (1 << 2) | BUILT
         },
         2 => 'b: {
@@ -368,11 +368,11 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             (1 << 2) | BUILT
         },
         8 => 'b: {
-            t[0] = (t[0] & !0xc0) | (1u64 << 6);
+            t[0] = (t[0] & !0xc0) | (2u64 << 6);
             (1 << 2) | BUILT
         },
         9 => 'b: {
-            t[0] = (t[0] & !0xc0) | (2u64 << 6);
+            t[0] = (t[0] & !0xc0) | (1u64 << 6);
             (1 << 2) | BUILT
         },
         10 => 'b: {
@@ -454,14 +454,14 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
         16 => 'b: {
             let v292: u64 = (s[0] >> 14) & 0x3;
             t[0] = (t[0] & !0x3000) | (v292 << 12);
-            t[0] = (t[0] & !0x30000) | (1u64 << 16);
+            t[0] = (t[0] & !0x30000) | (2u64 << 16);
             t[0] = (t[0] & !0xc0000) | (3u64 << 18);
             (1 << 2) | BUILT
         },
         17 => 'b: {
             let v293: u64 = (s[0] >> 14) & 0x3;
             t[0] = (t[0] & !0x3000) | (v293 << 12);
-            t[0] = (t[0] & !0x30000) | (2u64 << 16);
+            t[0] = (t[0] & !0x30000) | (1u64 << 16);
             t[0] = (t[0] & !0xc0000) | (3u64 << 18);
             (1 << 2) | BUILT
         },
@@ -758,7 +758,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x30) | (1u64 << 4);
+            t[0] = (t[0] & !0x30) | (2u64 << 4);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -785,7 +785,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x30) | (2u64 << 4);
+            t[0] = (t[0] & !0x30) | (1u64 << 4);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -1026,7 +1026,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0xc0) | (1u64 << 6);
+            t[0] = (t[0] & !0xc0) | (2u64 << 6);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -1053,7 +1053,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0xc0) | (2u64 << 6);
+            t[0] = (t[0] & !0xc0) | (1u64 << 6);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -1296,7 +1296,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let r: u32 = 'b: {
             let v292: u64 = (s[0] >> 14) & 0x3;
             t[0] = (t[0] & !0x3000) | (v292 << 12);
-            t[0] = (t[0] & !0x30000) | (1u64 << 16);
+            t[0] = (t[0] & !0x30000) | (2u64 << 16);
             t[0] = (t[0] & !0xc0000) | (3u64 << 18);
             (1 << 2) | BUILT
         };
@@ -1326,7 +1326,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let r: u32 = 'b: {
             let v293: u64 = (s[0] >> 14) & 0x3;
             t[0] = (t[0] & !0x3000) | (v293 << 12);
-            t[0] = (t[0] & !0x30000) | (2u64 << 16);
+            t[0] = (t[0] & !0x30000) | (1u64 << 16);
             t[0] = (t[0] & !0xc0000) | (3u64 << 18);
             (1 << 2) | BUILT
         };

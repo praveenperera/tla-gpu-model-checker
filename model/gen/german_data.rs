@@ -44,11 +44,11 @@
 //!
 //! Slots:
 //! - 0: Next i=n1 d=d1 Store(n1, d1)
-//! - 1: Next i=n1 d=d2 Store(n1, d2)
-//! - 2: Next i=n2 d=d1 Store(n2, d1)
+//! - 1: Next i=n2 d=d1 Store(n2, d1)
+//! - 2: Next i=n1 d=d2 Store(n1, d2)
 //! - 3: Next i=n2 d=d2 Store(n2, d2)
-//! - 4: Next i=n1 SendReq(n1) c="ReqE"
-//! - 5: Next i=n1 SendReq(n1) c="ReqS"
+//! - 4: Next i=n1 SendReq(n1) c="ReqS"
+//! - 5: Next i=n1 SendReq(n1) c="ReqE"
 //! - 6: Next i=n1 RecvReq(n1)
 //! - 7: Next i=n1 SendInv(n1)
 //! - 8: Next i=n1 SendInvAck(n1)
@@ -56,8 +56,8 @@
 //! - 10: Next i=n1 RecvInvAck(n1)
 //! - 11: Next i=n1 SendGnt(n1)
 //! - 12: Next i=n1 RecvGnt(n1)
-//! - 13: Next i=n2 SendReq(n2) c="ReqE"
-//! - 14: Next i=n2 SendReq(n2) c="ReqS"
+//! - 13: Next i=n2 SendReq(n2) c="ReqS"
+//! - 14: Next i=n2 SendReq(n2) c="ReqE"
 //! - 15: Next i=n2 RecvReq(n2)
 //! - 16: Next i=n2 SendInv(n2)
 //! - 17: Next i=n2 SendInvAck(n2)
@@ -80,7 +80,7 @@ pub const SYMMETRY: bool = true;
 pub const VAR_NAMES: &[&str] = &["cache", "chan1", "chan2", "chan3", "invSet", "shrSet", "exGntd", "curCmd", "curPtr", "memData", "auxData"];
 /// The TLC action each slot belongs to: the call with its constant arguments where TLC
 /// splits Next into one (`Send(p1,0)`), which a counterexample prints as its operator
-pub const SLOT_NAMES: &[&str] = &["Store(n1,d1)", "Store(n1,d2)", "Store(n2,d1)", "Store(n2,d2)", "SendReq(n1)", "SendReq(n1)", "RecvReq(n1)", "SendInv(n1)", "SendInvAck(n1)", "RecvInvAck(n1)", "RecvInvAck(n1)", "SendGnt(n1)", "RecvGnt(n1)", "SendReq(n2)", "SendReq(n2)", "RecvReq(n2)", "SendInv(n2)", "SendInvAck(n2)", "RecvInvAck(n2)", "RecvInvAck(n2)", "SendGnt(n2)", "RecvGnt(n2)"];
+pub const SLOT_NAMES: &[&str] = &["Store(n1,d1)", "Store(n2,d1)", "Store(n1,d2)", "Store(n2,d2)", "SendReq(n1)", "SendReq(n1)", "RecvReq(n1)", "SendInv(n1)", "SendInvAck(n1)", "RecvInvAck(n1)", "RecvInvAck(n1)", "SendGnt(n1)", "RecvGnt(n1)", "SendReq(n2)", "SendReq(n2)", "RecvReq(n2)", "SendInv(n2)", "SendInvAck(n2)", "RecvInvAck(n2)", "RecvInvAck(n2)", "SendGnt(n2)", "RecvGnt(n2)"];
 
 pub type State = [u64; W];
 
@@ -179,21 +179,21 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     let v1: u64 = (s[0] >> 2) & 0x3;
     let v4: bool = v1 == 0;
     m[0] |= (((v4)) as u64) << 0;
-    // Next i=n1 d=d2 Store(n1, d2)
-    m[0] |= (((v4)) as u64) << 1;
     // Next i=n2 d=d1 Store(n2, d1)
-    let v51: u64 = (s[0] >> 6) & 0x3;
-    let v52: bool = v51 == 0;
-    m[0] |= (((v52)) as u64) << 2;
+    let v27: u64 = (s[0] >> 6) & 0x3;
+    let v28: bool = v27 == 0;
+    m[0] |= (((v28)) as u64) << 1;
+    // Next i=n1 d=d2 Store(n1, d2)
+    m[0] |= (((v4)) as u64) << 2;
     // Next i=n2 d=d2 Store(n2, d2)
-    m[0] |= (((v52)) as u64) << 3;
-    // Next i=n1 SendReq(n1) c="ReqE"
+    m[0] |= (((v28)) as u64) << 3;
+    // Next i=n1 SendReq(n1) c="ReqS"
     let v96: u64 = (s[0] >> 8) & 0x3;
     let v100: bool = v96 == 0;
-    let v105: bool = (0x6u64 >> v1) & 1 != 0;
+    let v105: bool = (0x2u64 >> v1) & 1 != 0;
     m[0] |= (((v100) && (v105)) as u64) << 4;
-    // Next i=n1 SendReq(n1) c="ReqS"
-    let v110: bool = (0x2u64 >> v1) & 1 != 0;
+    // Next i=n1 SendReq(n1) c="ReqE"
+    let v110: bool = (0x6u64 >> v1) & 1 != 0;
     m[0] |= (((v100) && (v110)) as u64) << 5;
     // Next i=n1 RecvReq(n1)
     let v143: u64 = (s[0] >> 32) & 0x3;
@@ -243,13 +243,13 @@ pub fn enabled(s: &State) -> [u64; MASK_WORDS] {
     // Next i=n1 RecvGnt(n1)
     let v317: bool = (0x6u64 >> v167) & 1 != 0;
     m[0] |= (((v317)) as u64) << 12;
-    // Next i=n2 SendReq(n2) c="ReqE"
+    // Next i=n2 SendReq(n2) c="ReqS"
     let v342: u64 = (s[0] >> 12) & 0x3;
     let v344: bool = v342 == 0;
-    let v349: bool = (0x6u64 >> v51) & 1 != 0;
+    let v349: bool = (0x2u64 >> v27) & 1 != 0;
     m[0] |= (((v344) && (v349)) as u64) << 13;
-    // Next i=n2 SendReq(n2) c="ReqS"
-    let v354: bool = (0x2u64 >> v51) & 1 != 0;
+    // Next i=n2 SendReq(n2) c="ReqE"
+    let v354: bool = (0x6u64 >> v27) & 1 != 0;
     m[0] |= (((v344) && (v354)) as u64) << 14;
     // Next i=n2 RecvReq(n2)
     let v393: bool = (0x6u64 >> v342) & 1 != 0;
@@ -289,13 +289,13 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             (1 << 2) | BUILT
         },
         1 => 'b: {
-            t[0] = (t[0] & !0x3) | (1u64 << 0);
-            t[0] = (t[0] & !0x10000000000) | (1u64 << 40);
+            t[0] = (t[0] & !0x30) | (0u64 << 4);
+            t[0] = (t[0] & !0x10000000000) | (0u64 << 40);
             (1 << 2) | BUILT
         },
         2 => 'b: {
-            t[0] = (t[0] & !0x30) | (0u64 << 4);
-            t[0] = (t[0] & !0x10000000000) | (0u64 << 40);
+            t[0] = (t[0] & !0x3) | (1u64 << 0);
+            t[0] = (t[0] & !0x10000000000) | (1u64 << 40);
             (1 << 2) | BUILT
         },
         3 => 'b: {
@@ -304,11 +304,11 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             (1 << 2) | BUILT
         },
         4 => 'b: {
-            t[0] = (t[0] & !0x300) | (1u64 << 8);
+            t[0] = (t[0] & !0x300) | (2u64 << 8);
             (1 << 2) | BUILT
         },
         5 => 'b: {
-            t[0] = (t[0] & !0x300) | (2u64 << 8);
+            t[0] = (t[0] & !0x300) | (1u64 << 8);
             (1 << 2) | BUILT
         },
         6 => 'b: {
@@ -414,11 +414,11 @@ fn build(s: &State, t: &mut State, k: u32) -> u32 {
             (1 << 2) | BUILT
         },
         13 => 'b: {
-            t[0] = (t[0] & !0x3000) | (1u64 << 12);
+            t[0] = (t[0] & !0x3000) | (2u64 << 12);
             (1 << 2) | BUILT
         },
         14 => 'b: {
-            t[0] = (t[0] & !0x3000) | (2u64 << 12);
+            t[0] = (t[0] & !0x3000) | (1u64 << 12);
             (1 << 2) | BUILT
         },
         15 => 'b: {
@@ -788,8 +788,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x3) | (1u64 << 0);
-            t[0] = (t[0] & !0x10000000000) | (1u64 << 40);
+            t[0] = (t[0] & !0x30) | (0u64 << 4);
+            t[0] = (t[0] & !0x10000000000) | (0u64 << 40);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -816,8 +816,8 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x30) | (0u64 << 4);
-            t[0] = (t[0] & !0x10000000000) | (0u64 << 40);
+            t[0] = (t[0] & !0x3) | (1u64 << 0);
+            t[0] = (t[0] & !0x10000000000) | (1u64 << 40);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -872,7 +872,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x300) | (1u64 << 8);
+            t[0] = (t[0] & !0x300) | (2u64 << 8);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -899,7 +899,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x300) | (2u64 << 8);
+            t[0] = (t[0] & !0x300) | (1u64 << 8);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -1189,7 +1189,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x3000) | (1u64 << 12);
+            t[0] = (t[0] & !0x3000) | (2u64 << 12);
             (1 << 2) | BUILT
         };
         let c = r & 3;
@@ -1216,7 +1216,7 @@ pub fn successors_inline<S: Sink>(s: &State, p: &Params, sink: &mut S) -> u32 {
         let mut t = *s;
         let t = &mut t;
         let r: u32 = 'b: {
-            t[0] = (t[0] & !0x3000) | (2u64 << 12);
+            t[0] = (t[0] & !0x3000) | (1u64 << 12);
             (1 << 2) | BUILT
         };
         let c = r & 3;

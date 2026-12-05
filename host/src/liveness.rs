@@ -1119,6 +1119,12 @@ fn explore<P: Spec>(
                 for comp in &r.accepting {
                     check_view_component_replay::<P>(&g, &view, comp, c.0)?;
                 }
+                if r.ambiguous_component {
+                    bail!(
+                        "liveness under the cfg's VIEW: {} is violated in multiple fair accepting components, where TLC's counterexample depends on its fingerprint order (--skip-liveness checks safety only)",
+                        c.0
+                    );
+                }
             }
             // the counterexample as TLC prints it, rendered before the report counts its steps.
             // Under VIEW, always validate TLC's concrete first-of-view replay (even without

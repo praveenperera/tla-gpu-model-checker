@@ -5,10 +5,11 @@
 //! never raises, and expanded such a node from the view's state, reporting a violation TLC
 //! does not; it now evaluates the tableau's atoms alone there and refuses the late node. Under
 //! a VIEW it selects the first fair accepting component Tarjan's search completes, matching
-//! TLC's component order, and stops with an error whenever concrete first-of-view replay fails
-//! or any fair accepting component, selected or not, has a view-colliding step whose concrete
-//! target cannot continue replay, as TLC's fingerprint order may select any of them; it never
-//! substitutes an alternate stem. Only the rustc runner checks a VIEW; the JIT refuses it
+//! TLC's component order when one minimal component dominates the rest, and stops with an error
+//! whenever concrete first-of-view replay fails, any fair accepting component has a
+//! view-colliding step whose concrete target cannot continue replay, or multiple incomparable
+//! fair accepting components make TLC's counterexample depend on its fingerprint order; it
+//! never substitutes an alternate stem. Only the rustc runner checks a VIEW; the JIT refuses it
 
 use serde_json::Value;
 
@@ -219,10 +220,12 @@ fn view_liveness_selects_tlcs_sink_component() {
 /// the second and stops with "Failed to recover the next state from its fingerprint" under
 /// `-fp 0` and `-fp 34` (results/tlc/regress/view_sibling_replay8-w1.log,
 /// view_sibling_replay8_fp34-w1.log), where the check selected the sink and reported P
-/// violated; every fair accepting component is now checked for such a trap. The identity-VIEW
-/// control ViewSiblingsReverse has two sibling sinks and no trap: TLC prints `0 -> 2` under
-/// `-fp 0` (results/tlc/regress/view_siblings_reverse-w1.log), 5 states generated, 3 distinct,
-/// depth 2
+/// violated; every fair accepting component is now checked for such a trap. ViewBranch and
+/// ViewSiblingsReverse each have two incomparable sibling sinks (`x = 1` and `x = 2`) with no
+/// replay trap, where TLC flips its counterexample between `0 -> 2` and `0 -> 1` across `-fp`
+/// seeds (results/tlc/regress/view_branch-w1.log, view_branch_fp3-w1.log,
+/// view_siblings_reverse-w1.log, view_siblings_reverse_fp34-w1.log); both are refused under
+/// VIEW rather than reporting a trace that disagrees with TLC
 #[test]
 fn a_sibling_component_with_a_replay_trap_is_refused() {
     let dir = tempfile::tempdir().expect("a temp dir");
@@ -241,19 +244,26 @@ fn a_sibling_component_with_a_replay_trap_is_refused() {
             "{at}: {v}"
         );
 
-        let at = format!("ViewSiblingsReverse {mode:?}");
-        let (code, v) = check("ViewSiblingsReverse", "ViewSiblingsReverse", "rustc", &mode);
-        assert_eq!(code, Some(13), "{at}: {v}");
-        assert_eq!(counts(&v), (3, 5, 2), "{at}: {v}");
-        if !mode.contains(&"--no-trace") {
-            let lasso = &v["lasso_trace"];
-            let xs: Vec<Value> = ["stem", "cycle"]
-                .iter()
-                .flat_map(|k| lasso[k].as_array().cloned().unwrap_or_default())
-                .map(|s| s["vars"]["x"].clone())
-                .collect();
-            assert_eq!(xs, [Value::from(0), Value::from(2)], "{at}: {v}");
-            assert_eq!(lasso["back_to"]["action"], "Stuttering", "{at}: {v}");
+        for spec in ["ViewBranch", "ViewSiblingsReverse"] {
+            let at = format!("{spec} {mode:?}");
+            let (code, v) = check(spec, spec, "rustc", &mode);
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_ne!(v["result"], "violation", "{at}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(
+                message.contains("VIEW") && message.contains("multiple fair accepting components"),
+                "{at}: {v}"
+            );
         }
+    }
+    for spec in ["ViewBranch", "ViewSiblingsReverse"] {
+        let (code, v) = check(spec, spec, "jit", &[]);
+        assert_eq!(code, Some(1), "{spec} jit: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("VIEW")),
+            "{spec} jit: {v}"
+        );
     }
 }

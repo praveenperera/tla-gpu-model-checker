@@ -128,6 +128,8 @@ struct Product<'a> {
     state_lits: Vec<Lits>,
     reached_lits: Vec<Lits>,
     step_lits: Vec<Lits>,
+    /// Whether the graph is a VIEW graph (cached from `g.view` for the hot edge loop)
+    view: bool,
     /// Whether the check reads a `tableau` atom: TLC checks one that reads none without a
     /// tableau, and keeps its edges as `first_edge` says
     tableau: bool,
@@ -198,6 +200,14 @@ impl Product<'_> {
         }
     }
 
+    /// Under a VIEW, whether edge `e` from `s` to `t` reaches `(t, q2)` and is the edge the
+    /// product keeps to it. Out of line so non-VIEW traversal keeps a tight loop
+    #[cold]
+    #[inline(never)]
+    fn view_edge_ok(&self, s: u32, e: usize, t: u32, q2: usize) -> bool {
+        self.arrives(q2, e, t) && self.first_edge(s, e, t, q2)
+    }
+
     #[inline]
     fn step_ok(&self, q: usize, e: usize) -> bool {
         let g = self.g;
@@ -238,7 +248,7 @@ impl Product<'_> {
     /// hold reaches each (t, q2) whose state literals hold where it arrives, if it is the edge
     /// the product keeps to that pair, and the product holds every pair so reached
     #[inline]
-    fn next(&self, s: u32, q: usize, c: &mut Cur) -> Option<(u32, usize, u32)> {
+    fn next_mode<const VIEW: bool>(&self, s: u32, q: usize, c: &mut Cur) -> Option<(u32, usize, u32)> {
         let end = self.g.off[s as usize + 1];
         let succ = self.nodes[q].2;
         while c.e < end {
@@ -248,9 +258,9 @@ impl Product<'_> {
                 let q2 = succ[c.j as usize];
                 c.j += 1;
                 if let Some(w) = self.held(t, q2)
-                    && self.arrives(q2 as usize, e, t)
-                    && self.first_edge(s, e, t, q2 as usize)
+                    && (!VIEW || self.view_edge_ok(s, e, t, q2 as usize))
                 {
+                    debug_assert!(VIEW || self.state_ok(q2 as usize, t));
                     return Some((w, e, t));
                 }
             }
@@ -262,6 +272,11 @@ impl Product<'_> {
         }
 
         None
+    }
+
+    #[inline]
+    fn next(&self, s: u32, q: usize, c: &mut Cur) -> Option<(u32, usize, u32)> {
+        if self.view { self.next_mode::<true>(s, q, c) } else { self.next_mode::<false>(s, q, c) }
     }
 
     /// Calls `f` with each product edge out of `v`: (target, graph edge, target state)
@@ -308,7 +323,7 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
     let state_lits = split(&|l| l & 2 == 0 && !reached(l), g.sbw);
     let reached_lits = split(&reached, g.sbw);
     let tableau = nodes.iter().any(|node| node.1.iter().any(|&l| l & 2 == 0 && g.tableau.contains(&(l >> 2))));
-    let mut p = Product { g, nodes, state_lits, reached_lits, step_lits: split(&|l| l & 2 != 0, g.ebw), tableau, kw, mask: mem.zeroed(n * kw)?, base: Arr::Ram(Vec::new()), st: Arr::Ram(Vec::new()), q: Arr::Ram(Vec::new()), held: 0 };
+    let mut p = Product { g, nodes, state_lits, reached_lits, step_lits: split(&|l| l & 2 != 0, g.ebw), view: g.view, tableau, kw, mask: mem.zeroed(n * kw)?, base: Arr::Ram(Vec::new()), st: Arr::Ram(Vec::new()), q: Arr::Ram(Vec::new()), held: 0 };
 
     // a breadth-first search over the pairs, each marked in its state's mask as reached
     let mut queue = SpillQueue::<u64>::new(mem);
@@ -332,7 +347,7 @@ fn build<'a>(g: &'a Graph<'a>, nodes: &'static [TNode], graph_ram: u64, mem: &Me
             let t = g.dst[e];
             for &q2 in nodes[q].2 {
                 let at = t as usize * kw * 64 + q2 as usize;
-                if p.arrives(q2 as usize, e, t) && p.first_edge(s, e, t, q2 as usize) && !bit(&p.mask, at) {
+                if !bit(&p.mask, at) && p.arrives(q2 as usize, e, t) && p.first_edge(s, e, t, q2 as usize) {
                     set_bit(&mut p.mask, at);
                     queue.push(pair(t, q2 as usize), mem)?;
                 }
@@ -497,6 +512,10 @@ pub(super) struct Outcome {
     /// component, the selected one included: which one TLC selects depends on its
     /// fingerprint order, so each must replay as TLC replays it
     pub accepting: Vec<Vec<u32>>,
+    /// Under a VIEW with a violation, whether another fair accepting component can complete
+    /// before the selected one under some Tarjan traversal order (so TLC's counterexample
+    /// depends on its fingerprint order)
+    pub ambiguous_component: bool,
 }
 
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
@@ -514,6 +533,8 @@ struct Scc {
     first_only: bool,
     /// When collecting, the distinct graph states of each fair accepting component found
     comps: Option<Vec<Vec<u32>>>,
+    /// When `target` is given on the outer pass, the product nodes that can reach `target`
+    reaches_target: Option<Arr<u64>>,
 }
 
 /// What a component must meet: the tableau's acceptance sets, by tableau node, and the
@@ -534,7 +555,11 @@ impl Scc {
     }
 
     /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached
-    fn pass(&mut self, p: &Product, roots: &mut Roots<'_>, lbl: u32, rules: &Rules, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
+    fn pass(&mut self, p: &Product, roots: &mut Roots<'_>, lbl: u32, rules: &Rules, target: Option<&[u64]>, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
+        if p.view { self.pass_mode::<true>(p, roots, lbl, rules, target, work, mem) } else { self.pass_mode::<false>(p, roots, lbl, rules, target, work, mem) }
+    }
+
+    fn pass_mode<const VIEW: bool>(&mut self, p: &Product, roots: &mut Roots<'_>, lbl: u32, rules: &Rules, target: Option<&[u64]>, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
         // a frame is [node | next tableau successor << 32 | a step to itself seen << 63,
         // graph edge]
         let mut frames = SpillStack::<[u64; 2]>::new(mem);
@@ -556,7 +581,7 @@ impl Scc {
                 let mut cur = Cur { e: top[1], j: (top[0] >> 32) as u32 & 0x7fff_ffff };
                 let (s, q) = (p.st[v as usize], p.q[v as usize] as usize);
                 let mut next = None;
-                while let Some((w, _, _)) = p.next(s, q, &mut cur) {
+                while let Some((w, _, _)) = p.next_mode::<VIEW>(s, q, &mut cur) {
                     if self.label[w as usize] == lbl {
                         looped |= w == v;
                         next = Some(w);
@@ -587,6 +612,26 @@ impl Scc {
                             }
                             self.rindex[v as usize] = comp;
                             comp -= 1;
+                            if lbl == 0
+                                && let (Some(target), Some(reaches)) = (target, self.reaches_target.as_mut())
+                            {
+                                let mut hits = false;
+                                each_member(&members, &mut |u| {
+                                    if !hits {
+                                        hits = bit(target, u as usize);
+                                        if !hits {
+                                            p.each(u, |w, _, _| hits |= bit(reaches, w as usize));
+                                        }
+                                    }
+                                    Ok(())
+                                })?;
+                                if hits {
+                                    each_member(&members, &mut |u| {
+                                        set_bit(reaches, u as usize);
+                                        Ok(())
+                                    })?;
+                                }
+                            }
                             self.component(p, &members, looped, rules, work, mem)?;
                             if self.first_only && self.found_any {
                                 return Ok(());
@@ -727,7 +772,7 @@ impl Scc {
                 Ok(())
             })?;
             if set.len() > 0 {
-                self.pass(p, &mut |f| each_member(&set, f), lbl, rules, work, mem)?;
+                self.pass(p, &mut |f| each_member(&set, f), lbl, rules, None, work, mem)?;
             }
             return Ok(());
         }
@@ -857,13 +902,15 @@ pub(super) fn check_all(g: &Graph, checks: &[LiveCheck], fair: &[(bool, u32, u32
 pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_ram: u64, mem: &Mem) -> Result<Outcome> {
     let (property, nodes, accept) = *c;
     let p = build(g, nodes, graph_ram, mem)?;
-    if p.tableau {
-        late_pairs_reach_their_views(&p, mem).map_err(|e| eyre!("{e}: TLC expands {property}'s tableau there from that state, which the graph of views does not hold (--skip-liveness checks safety only)"))?;
+    if g.view {
+        if p.tableau {
+            late_pairs_reach_their_views(&p, mem).map_err(|e| eyre!("{e}: TLC expands {property}'s tableau there from that state, which the graph of views does not hold (--skip-liveness checks safety only)"))?;
+        }
+        check_view_edges(&p, fair).map_err(|e| eyre!("{e} while checking {property} (--skip-liveness checks safety only)"))?;
     }
-    check_view_edges(&p, fair).map_err(|e| eyre!("{e} while checking {property} (--skip-liveness checks safety only)"))?;
     let m = p.len();
     if m == 0 {
-        return Ok(Outcome { nodes: 0, lasso: None, comp_states: Vec::new(), accepting: Vec::new() });
+        return Ok(Outcome { nodes: 0, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), ambiguous_component: false });
     }
 
     let rules = Rules {
@@ -880,9 +927,9 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
         fair,
     };
     let inits = p.inits();
-    let scc = search(&p, &rules, &inits, g.view, false, mem)?;
+    let scc = search(&p, &rules, &inits, g.view, false, None, mem)?;
     if !scc.found_any {
-        return Ok(Outcome { nodes: m, lasso: None, comp_states: Vec::new(), accepting: Vec::new() });
+        return Ok(Outcome { nodes: m, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), ambiguous_component: false });
     }
 
     let Scc { label, mut rindex, root, found, .. } = scc;
@@ -900,6 +947,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     let cycle = lasso(&p, &k, &rules, start, mem)?;
     let mut comp_states = Vec::new();
     let mut accepting = Vec::new();
+    let mut ambiguous_component = false;
     if g.view {
         comp_states = comp.iter().map(|&v| p.st[v as usize]).collect();
         comp_states.sort_unstable();
@@ -907,17 +955,63 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
         drop(comp);
         drop(label);
         drop(rindex);
-        // the search stopped at the first component; another search finds them all
-        accepting = search(&p, &rules, &inits, false, true, mem)?.comps.unwrap_or_default();
+        // the search stopped at the first component; another search finds them all and records
+        // which nodes can reach the selected one
+        let all = search(&p, &rules, &inits, false, true, Some(&found[..]), mem)?;
+        accepting = all.comps.unwrap_or_default();
+        if accepting.len() > 1 {
+            let reaches = all.reaches_target.as_deref().expect("target was given");
+            ambiguous_component = !unique_first_component(&p, &found[..], &all.found[..], reaches, mem)?;
+        }
     }
 
-    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), comp_states, accepting })
+    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), comp_states, accepting, ambiguous_component })
+}
+
+/// Under VIEW, whether `first_found` is the unique minimal fair accepting component: every
+/// node of another fair accepting component reaches `first_found` in the product graph, and no
+/// node of `first_found` reaches another fair accepting component. When true, every Tarjan
+/// traversal order (under any TLC `-fp` seed) completes `first_found` first
+fn unique_first_component(p: &Product, first_found: &[u64], all_found: &[u64], reaches_first: &[u64], mem: &Mem) -> Result<bool> {
+    let m = p.len();
+    for v in 0..m {
+        if bit(all_found, v) && !bit(first_found, v) && !bit(reaches_first, v) {
+            return Ok(false);
+        }
+    }
+    let mut seen = mem.zeroed::<u64>(m.div_ceil(64))?;
+    let mut queue = SpillQueue::<u32>::new(mem);
+    for v in 0..m {
+        if bit(first_found, v) {
+            set_bit(&mut seen, v);
+            queue.push(v as u32, mem)?;
+        }
+    }
+    while let Some(v) = queue.pop()? {
+        let mut next = Vec::new();
+        p.each(v, |w, _, _| {
+            if !bit(&seen, w as usize) {
+                next.push(w);
+            }
+        });
+        for w in next {
+            if bit(&seen, w as usize) {
+                continue;
+            }
+            if bit(all_found, w as usize) && !bit(first_found, w as usize) {
+                return Ok(false);
+            }
+            set_bit(&mut seen, w as usize);
+            queue.push(w, mem)?;
+        }
+    }
+    Ok(true)
 }
 
 /// Searches the product's components from its initial pairs `inits`, marking the nodes of
 /// fair accepting ones in `found`: under `first_only` (VIEW) it stops at the first in Tarjan
 /// order, as TLC does, and under `collect` it records every one's graph states in `comps`
-fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: bool, mem: &Mem) -> Result<Scc> {
+fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: bool, target: Option<&[u64]>, mem: &Mem) -> Result<Scc> {
     let m = p.len();
     let words = m.div_ceil(64);
     let mut scc = Scc {
@@ -929,6 +1023,7 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: 
         found_any: false,
         first_only,
         comps: collect.then(Vec::new),
+        reaches_target: target.is_some().then(|| mem.zeroed(words)).transpose()?,
     };
     // the first pass searches every node, all labeled 0, starting from initial pairs so
     // Tarjan completion order matches TLC under VIEW; each later pass searches a component
@@ -947,6 +1042,7 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: 
         },
         0,
         rules,
+        target,
         &mut work,
         mem,
     )?;
@@ -960,7 +1056,7 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: 
             set.push(v);
             set.flush_if_full(mem)?;
         }
-        scc.pass(p, &mut |f| each_member(&set, f), lbl, rules, &mut work, mem)?;
+        scc.pass(p, &mut |f| each_member(&set, f), lbl, rules, None, &mut work, mem)?;
     }
     Ok(scc)
 }
@@ -1290,5 +1386,39 @@ mod tests {
         assert_eq!(workers(&g, &checks, 4 * 20_000, 4), 1);
         assert_eq!(workers(&g, &checks, 2 * worst, 4), 2);
         assert_eq!(workers(&g, &checks, 10 * worst, 4), 4);
+    }
+
+    #[test]
+    fn view_ambiguous_component_detects_incomparable_sinks() {
+        let spill = super::super::LiveSpill { dir: std::env::temp_dir().join("warpspec-prod-unit"), ram: u64::MAX };
+        let mem = Mem::new(&spill);
+        const NODES: &[TNode] = &[(true, &[], &[0])];
+        let c: LiveCheck = ("P", NODES, &[]);
+
+        // 0 -> {1, 2}, 1 -> 1, 2 -> 2: two incomparable sink accepting components
+        let off = [0u64, 2, 3, 4];
+        let dst = [1u32, 2, 1, 2];
+        let eb = [0u8; 4];
+        let sb = [0u8; 3];
+        let g_view = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let out = check(&g_view, &c, &[], 0, &mem).unwrap();
+        assert!(out.lasso.is_some());
+        assert!(out.ambiguous_component);
+
+        // without VIEW, ambiguous_component is never flagged
+        let g_plain = Graph { view: false, ..g_view };
+        let out = check(&g_plain, &c, &[], 0, &mem).unwrap();
+        assert!(out.lasso.is_some());
+        assert!(!out.ambiguous_component);
+
+        // 0 -> {0, 1}, 1 -> 1: upstream component {0} reaches sink {1}, so {1} is uniquely first
+        let off_chain = [0u64, 2, 3];
+        let dst_chain = [0u32, 1, 1];
+        let eb_chain = [0u8; 3];
+        let sb_chain = [0u8; 2];
+        let g_chain = Graph { off: &off_chain, dst: &dst_chain, eb: &eb_chain, ebw: 1, sb: &sb_chain, sbw: 1, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let out = check(&g_chain, &c, &[], 0, &mem).unwrap();
+        assert_eq!(out.lasso, Some((vec![0], vec![1])));
+        assert!(!out.ambiguous_component);
     }
 }
