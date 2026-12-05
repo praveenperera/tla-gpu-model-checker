@@ -830,15 +830,6 @@ fn doctor_reports_a_ready_machine() {
     }
     assert!(v["rust"]["note"].is_string());
     assert!(v["hints"].is_array());
-    // the Metal probe on Apple silicon finds the GPU
-    if cfg!(all(target_os = "macos", target_arch = "aarch64")) {
-        assert_eq!(v["gpu"]["backend"], "metal", "{v}");
-        assert_eq!(v["gpu"]["ok"], true, "{v}");
-        assert!(
-            v["gpu"]["device"].as_str().unwrap().starts_with("Apple"),
-            "{v}"
-        );
-    }
 
     let o = doctor(generator(), false, t.path());
     ok(&o);
@@ -846,6 +837,23 @@ fn doctor_reports_a_ready_machine() {
     assert!(text.contains("tla-gpu-gen"), "{text}");
     assert!(text.contains("Cranelift JIT"), "{text}");
     assert!(text.contains("ready: "), "{text}");
+}
+
+/// The Metal probe on Apple silicon finds the GPU; named for Metal, so CI skips it on a runner
+/// whose virtual GPU the Metal backend does not accept
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+#[test]
+fn doctor_finds_the_metal_gpu_on_apple_silicon() {
+    let t = populated();
+    let o = doctor(generator(), true, t.path());
+    ok(&o);
+    let v = json(&o);
+    assert_eq!(v["gpu"]["backend"], "metal", "{v}");
+    assert_eq!(v["gpu"]["ok"], true, "{v}");
+    assert!(
+        v["gpu"]["device"].as_str().unwrap().starts_with("Apple"),
+        "{v}"
+    );
 }
 
 #[test]
@@ -1144,4 +1152,108 @@ fn clean_without_a_layout_touches_neither_v1_nor_nvrtc_unlocked() {
     assert_eq!(v["removed_count"], 1, "{v}");
     assert!(!install.exists(), "{v}");
     assert!(d.join("v1/cache.lock").is_file(), "{v}");
+}
+
+/// A JIT check of a small counter spec in `dir` on the cache directory `cache`
+fn check_counter(dir: &Path, cache: &Path) -> Output {
+    let tla = dir.join("DoctorTree.tla");
+    std::fs::write(
+        &tla,
+        "---- MODULE DoctorTree ----\nEXTENDS Naturals\nVARIABLE x\nInit == x = 0\nNext == x' = (x + 1) % 3\n====\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("DoctorTree.cfg"), "INIT Init\nNEXT Next\n").unwrap();
+    bare(&[
+        "check",
+        "--cpu",
+        "--cpu-backend",
+        "jit",
+        "--json",
+        "--cache-dir",
+    ])
+    .arg(cache)
+    .arg(&tla)
+    .env("WARPSPEC_GEN", generator())
+    .output()
+    .expect("run warpspec check")
+}
+
+/// Doctor's cache report on `cache`, with its exit status
+fn doctor_cache(cache: &Path) -> (Option<i32>, Value) {
+    let o = doctor(generator(), true, cache);
+    let v = json(&o);
+    (o.status.code(), v)
+}
+
+/// Regression for PR #149 r9 P2 (`doctor-bundled`): every check refuses an active
+/// `bundled/<hash>/` holding a file it did not write or an edited module, and keeps it, so
+/// doctor reports that cache as failed, by the same read-only rule, and changes nothing. A tree
+/// of unmodified modules that is not finished is one the next check installs, which doctor
+/// accepts
+#[test]
+fn doctor_fails_a_cache_whose_bundled_tree_every_check_refuses() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    ok(&check_counter(t.path(), &cache));
+    let (code, v) = doctor_cache(&cache);
+    assert_eq!(
+        (code, &v["cache"]["ok"]),
+        (Some(0), &Value::Bool(true)),
+        "{v}"
+    );
+
+    let bundled: Vec<PathBuf> = std::fs::read_dir(cache.join("v1/bundled"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(bundled.len(), 1, "{bundled:?}");
+    let tree = &bundled[0];
+    let refused = |what: &str, needle: &str| {
+        let (code, v) = doctor_cache(&cache);
+        assert_eq!(code, Some(1), "{what}: {v}");
+        assert_eq!(v["ok"], false, "{what}: {v}");
+        assert_eq!(v["cache"]["ok"], false, "{what}: {v}");
+        let error = v["cache"]["error"].as_str().unwrap_or_default();
+        assert!(error.contains(needle), "{what}: {v}");
+        let o = check_counter(t.path(), &cache);
+        assert_eq!(o.status.code(), Some(1), "{what}: {}", stdout(&o));
+    };
+
+    let notes = tree.join("notes.txt");
+    std::fs::write(&notes, "My own notes\n").unwrap();
+    refused("an extra file", "notes.txt");
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "My own notes\n");
+    std::fs::remove_file(&notes).unwrap();
+
+    let bags = tree.join("gen/modules/Bags.tla");
+    let original = std::fs::read_to_string(&bags).unwrap();
+    let edited = format!("{original}\\* My own appended comment\n");
+    std::fs::write(&bags, &edited).unwrap();
+    refused("an edited module", "Bags.tla");
+    assert_eq!(std::fs::read_to_string(&bags).unwrap(), edited);
+
+    // with nothing of warpspec's left in it, a check refuses it as foreign too
+    std::fs::remove_file(&bags).unwrap();
+    refused("a tree with no module", "missing embedded files");
+
+    // a tree of unmodified modules without its stamp is one the next check finishes, so doctor
+    // accepts it and leaves it as it is
+    std::fs::write(&bags, &original).unwrap();
+    std::fs::remove_file(tree.join(".complete")).unwrap();
+    let (code, v) = doctor_cache(&cache);
+    assert_eq!(
+        (code, &v["cache"]["ok"]),
+        (Some(0), &Value::Bool(true)),
+        "{v}"
+    );
+    assert!(!tree.join(".complete").exists(), "doctor repaired the tree");
+    ok(&check_counter(t.path(), &cache));
+    assert!(tree.join(".complete").is_file());
+    assert_eq!(std::fs::read_to_string(&bags).unwrap(), original);
+    let (code, v) = doctor_cache(&cache);
+    assert_eq!(
+        (code, &v["cache"]["ok"]),
+        (Some(0), &Value::Bool(true)),
+        "{v}"
+    );
 }

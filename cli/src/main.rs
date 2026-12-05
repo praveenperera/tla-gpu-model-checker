@@ -180,7 +180,8 @@ enum CacheCmd {
     Clean(CacheCleanArgs),
     /// Remove managed entries of the cache's layout (models/, code/, inputs/, ptx/, cuda/,
     /// digests/, build directories, and stale runtime/bundled versions under v1/), stale
-    /// versions then least recently used first, until the rest fit --max-age, --max-bytes, or
+    /// versions first, then for a byte limit any entry larger than it by itself, then least
+    /// recently used first, until the rest fit --max-age, --max-bytes, or
     /// the configured cache cap ($WARPSPEC_CACHE_MAX, default 128 MiB). Never touches nvrtc/,
     /// active runtime/bundled trees, tmp/, spill/, locks, foreign files, or what releases before
     /// the layout wrote (`warpspec cache clean --legacy` removes that). Refuses, exiting 1, while

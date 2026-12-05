@@ -401,7 +401,7 @@ fn cached_liveness_kernels_match_the_metadata_tables() {
         (fresh.key.as_str(), fresh.ptx.as_str())
     );
 
-    // a file under the key without its header, such as another writer's, is written again
+    // PTX under the key without its header, such as another writer's, is written again
     let file = dir.path().join(format!("{}.ptx", fresh.key));
     let body = fresh.ptx.split_once('\n').expect("the header line").1;
     std::fs::write(&file, body).expect("overwrite the entry");

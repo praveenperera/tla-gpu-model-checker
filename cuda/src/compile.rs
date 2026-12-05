@@ -13,7 +13,7 @@ use std::time::Instant;
 
 use sha2::{Digest, Sha256};
 
-use warpspec_cachefile::CacheDir;
+use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 use warpspec_ptx::Target;
 
@@ -394,9 +394,52 @@ fn capability(arch: &str) -> Option<u32> {
 
 type Cached = (Option<Vec<u8>>, Option<String>);
 
-/// The cached CUBIN and PTX under `key`, when there is at least one. An empty CUBIN, or PTX
-/// with no `.version` directive, as a full disk or another tool may leave, reads as absent,
-/// so the caller compiles again and renames a whole file over it. Valid hits refresh stale
+/// How many leading bytes of a cached kernel file [`is_kernel_head`] reads
+pub const KERNEL_HEAD: u64 = 8192;
+
+/// Whether `head`, at most the first [`KERNEL_HEAD`] bytes of a cached kernel file, is one
+/// warpspec writes: a CUBIN (`cubin`) starts with an ELF header, and PTX text has its `.version`
+/// directive near the top. A `partial` file a writer may have stopped in the middle of need only
+/// start that way. This is the one rule for the `ptx/` and `cuda/` areas: a lookup reads only
+/// such a file, a write replaces only one, and the cache's maintenance counts and removes only
+/// one, so a file another tool left at a kernel's name is never read or destroyed
+pub fn is_kernel_head(cubin: bool, head: &[u8], partial: bool) -> bool {
+    const ELF: &[u8] = b"\x7fELF";
+    if cubin {
+        let n = if partial {
+            head.len().min(ELF.len())
+        } else {
+            ELF.len()
+        };
+        return head.len() >= n && head[..n] == ELF[..n];
+    }
+    if partial {
+        return head.is_empty() || head.starts_with(b"/") || head.starts_with(b".");
+    }
+    std::str::from_utf8(head)
+        .ok()
+        .or_else(|| {
+            // a head cut inside a multibyte character still reads up to it
+            let valid = std::str::from_utf8(head).err()?.valid_up_to();
+            std::str::from_utf8(&head[..valid]).ok()
+        })
+        .is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with(".version")))
+}
+
+/// The first [`KERNEL_HEAD`] bytes of `bytes`
+fn kernel_head(bytes: &[u8]) -> &[u8] {
+    &bytes[..bytes.len().min(KERNEL_HEAD as usize)]
+}
+
+/// Whether the open kernel `file` holds what [`is_kernel_head`] accepts
+fn owns_kernel(cubin: bool, file: &mut std::fs::File) -> bool {
+    let mut head = Vec::new();
+    file.take(KERNEL_HEAD).read_to_end(&mut head).is_ok() && is_kernel_head(cubin, &head, false)
+}
+
+/// The cached CUBIN and PTX under `key`, when there is at least one. A CUBIN with no ELF header,
+/// or PTX with no `.version` directive near its top, as another tool may leave, reads as absent
+/// ([`is_kernel_head`]), so the caller compiles again and keeps the file. Valid hits refresh stale
 /// modification times at most once per hour so LRU pruning keeps recently used kernels
 pub(crate) fn read_cached(dir: &CacheDir, key: &str) -> Option<Cached> {
     read_cached_with_prefix(dir, key, None)
@@ -409,10 +452,12 @@ pub(crate) fn read_cached_with_prefix(
     key: &str,
     ptx_prefix: Option<&str>,
 ) -> Option<Cached> {
-    let cubin = read_valid_bytes(dir, &format!("{key}.cubin"), |c| !c.is_empty());
+    let cubin = read_valid_bytes(dir, &format!("{key}.cubin"), |c| {
+        is_kernel_head(true, kernel_head(c), false)
+    });
     let ptx = read_valid_string(dir, &format!("{key}.ptx"), |p| {
         ptx_prefix.is_none_or(|prefix| p.starts_with(prefix))
-            && p.lines().any(|l| l.trim_start().starts_with(".version"))
+            && is_kernel_head(false, kernel_head(p.as_bytes()), false)
     });
     (cubin.is_some() || ptx.is_some()).then_some((cubin, ptx))
 }
@@ -452,7 +497,8 @@ fn read_valid_string(
 
 /// Stores what NVRTC made under `key`; each file goes in under a temporary name and is
 /// renamed into place through the root-anchored cache directory, so a concurrent check never
-/// reads half a file and a symlink is never followed or overwritten
+/// reads half a file and a symlink is never followed or overwritten. A file at either name
+/// that [`is_kernel_head`] does not own is foreign and kept, failing the write
 pub(crate) fn write_cached(
     dir: &CacheDir,
     key: &str,
@@ -460,10 +506,12 @@ pub(crate) fn write_cached(
     ptx: Option<&str>,
 ) -> std::io::Result<()> {
     if let Some(c) = cubin {
-        dir.write_atomic(format!("{key}.cubin"), c)?;
+        let owns = |f: &mut std::fs::File| owns_kernel(true, f);
+        dir.write_atomic(format!("{key}.cubin"), c, Replace::Owned(&owns))?;
     }
     if let Some(p) = ptx {
-        dir.write_atomic(format!("{key}.ptx"), p.as_bytes())?;
+        let owns = |f: &mut std::fs::File| owns_kernel(false, f);
+        dir.write_atomic(format!("{key}.ptx"), p.as_bytes(), Replace::Owned(&owns))?;
     }
     Ok(())
 }
@@ -483,6 +531,44 @@ mod tests {
         assert_eq!(capability("sm_100f"), Some(100));
         assert_eq!(capability("gfx90a"), None);
         assert_eq!(capability("sm_"), None);
+    }
+
+    /// A file another tool left at the exact names NVRTC's kernels go to is neither read nor
+    /// replaced, while warpspec's own kernels there are read and replaced
+    #[test]
+    fn a_foreign_file_at_a_kernel_name_is_never_read_or_replaced() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let cache = CacheDir::root(dir.path());
+        let key = "0123456789abcdef0123";
+        let ptx = ".version 8.0\n.target sm_89\n";
+        let cubin = b"\x7fELF\x02\x01";
+        let notes = "My own notes\n";
+        for name in [format!("{key}.cubin"), format!("{key}.ptx")] {
+            std::fs::write(dir.path().join(&name), notes).unwrap();
+        }
+        assert!(read_cached(&cache, key).is_none());
+        let refused = write_cached(&cache, key, Some(cubin), Some(ptx)).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("{key}.cubin"))).unwrap(),
+            notes
+        );
+        std::fs::remove_file(dir.path().join(format!("{key}.cubin"))).unwrap();
+        let refused = write_cached(&cache, key, Some(cubin), Some(ptx)).unwrap_err();
+        assert_eq!(refused.kind(), std::io::ErrorKind::AlreadyExists);
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join(format!("{key}.ptx"))).unwrap(),
+            notes
+        );
+
+        std::fs::remove_file(dir.path().join(format!("{key}.ptx"))).unwrap();
+        write_cached(&cache, key, Some(cubin), Some(ptx)).unwrap();
+        let newer = ".version 8.5\n.target sm_89\n";
+        write_cached(&cache, key, Some(cubin), Some(newer)).unwrap();
+        assert_eq!(
+            read_cached(&cache, key),
+            Some((Some(cubin.to_vec()), Some(newer.to_string())))
+        );
     }
 
     /// VariantMsgs, whose 124-bit state variable the model holds in 128-bit integers
@@ -561,10 +647,11 @@ mod tests {
         );
     }
 
-    /// A cached PTX file that is empty or has no `.version`, as a failed write leaves, is
-    /// written again rather than handed to the driver
+    /// A file at a kernel's PTX name that is empty or has no `.version` is not one warpspec
+    /// writes, whose atomic writes never leave either: it is never handed to the driver, and it
+    /// is kept while the kernels are compiled in memory
     #[test]
-    fn a_broken_ptx_cache_entry_is_written_again() {
+    fn a_ptx_name_holding_no_ptx_is_compiled_around_and_kept() {
         let (model, rs) = wide_model();
         let dir = tempfile::tempdir().expect("a temporary directory");
         let cache = CacheDir::root(dir.path());
@@ -576,13 +663,13 @@ mod tests {
         let again = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
         assert!(again.cached);
         assert!(!again.cache_written());
-        for broken in ["", "// written by warpspec-ptx\n.target sm_89\n"] {
-            std::fs::write(&path, broken).expect("break the entry");
+        for foreign in ["", "// written by warpspec-ptx\n.target sm_89\n"] {
+            std::fs::write(&path, foreign).expect("plant the file");
             let k = compile_direct(&model, rs, "sm_89", Some(&cache)).expect("PTX");
-            assert!(!k.cached, "{broken:?} read as a cache hit");
-            assert!(k.cache_written());
+            assert!(!k.cached, "{foreign:?} read as a cache hit");
+            assert!(!k.cache_written(), "{foreign:?} replaced");
             assert_eq!(k.ptx.as_deref(), Some(whole.as_str()));
-            assert_eq!(std::fs::read_to_string(&path).expect("rewritten"), whole);
+            assert_eq!(std::fs::read_to_string(&path).expect("kept"), foreign);
         }
     }
 

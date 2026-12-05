@@ -25,7 +25,9 @@
 //! `--cache-max`). A session that wrote to them trims them when it ends, only while no other
 //! process holds the layout's `cache.lock` ([`Cache`], [`evict`]). Downloaded `nvrtc/`, lock
 //! files, scratch and spill directories, entries the session used, legacy entries and foreign
-//! files are never evicted
+//! files are never evicted, and a build directory the session compiled in does not count toward
+//! its cap. Every writer replaces only a file in the format warpspec writes there
+//! ([`FileFormat`]), the rule maintenance keeps foreign files by
 
 pub mod evict;
 
@@ -39,7 +41,7 @@ use std::time::{Duration, SystemTime};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use sha2::{Digest, Sha256};
-use warpspec_cachefile::{CacheDir, ExistingLock};
+use warpspec_cachefile::{CacheDir, ExistingLock, Replace};
 
 use crate::generator::Generated;
 use crate::zero_rustc::code_cache::{self, CodeCache, CodeEntry};
@@ -489,12 +491,20 @@ impl Cache {
         ))
     }
 
-    /// Records `generated` as what the generator wrote for the inputs `key`
+    /// Records `generated` as what the generator wrote for the inputs `key`, keeping a foreign
+    /// file at that name ([`FileFormat::Inputs`]) and failing instead
     pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
-        let rel = Path::new(INPUTS).join(format!("{key}.json"));
+        let name = format!("{key}.json");
+        let rel = Path::new(INPUTS).join(&name);
         let path = self.root.join(&rel);
-        warpspec_cachefile::write_atomic_under(&self.root, &rel, &serde_json::to_vec(generated)?)
-            .wrap_err_with(|| format!("write {}", path.display()))?;
+        let owns = FileFormat::Inputs.replace(&name);
+        warpspec_cachefile::write_atomic_under(
+            &self.root,
+            &rel,
+            &serde_json::to_vec(generated)?,
+            Replace::Owned(&owns),
+        )
+        .wrap_err_with(|| format!("write {}", path.display()))?;
         self.protect(&path);
         self.note_write();
         Ok(())
@@ -550,17 +560,19 @@ impl Cache {
     }
 
     /// Writes a previously computed digest memo to `digests/`, returning true when a file was
-    /// written
+    /// written; a foreign file at that name ([`FileFormat::Digest`]) is kept and nothing written
     pub fn publish_exe_digest(&self, computed: &ComputedDigest) -> bool {
         let Some(id) = &computed.memo_id else {
             return false;
         };
         let rel = Path::new(DIGESTS).join(&id[..32]);
         let memo_path = self.root.join(&rel);
+        let owns = FileFormat::Digest.replace(&id[..32]);
         if warpspec_cachefile::write_atomic_under(
             &self.root,
             &rel,
             format!("{id}\n{}", computed.digest).as_bytes(),
+            Replace::Owned(&owns),
         )
         .is_ok()
         {
@@ -623,10 +635,12 @@ impl Cache {
             .wrap_err_with(|| format!("create build directory {}", path.display()))?;
         if created {
             let marker = target_marker_text(kind, key);
+            // this call created the directory, so nothing else can stand at its stamp
             warpspec_cachefile::write_atomic_under(
                 &self.root,
                 &rel.join(TARGET_MARKER),
                 marker.as_bytes(),
+                Replace::Any,
             )
             .wrap_err_with(|| format!("mark build directory {}", path.display()))?;
         } else if !has_target_marker(&path, kind, key) {
@@ -663,10 +677,12 @@ impl Cache {
                 continue;
             }
             let scratch = Scratch(dir);
+            // this call created the directory, so nothing else can stand at its stamp
             warpspec_cachefile::write_atomic_under(
                 &self.root,
                 &rel.join(SCRATCH_MARKER),
                 scratch_marker_text(&name).as_bytes(),
+                Replace::Any,
             )
             .wrap_err_with(|| format!("stamp {}", scratch.path().display()))?;
             return Ok(scratch);
@@ -826,6 +842,10 @@ pub fn target_marker_text(kind: &str, key: &str) -> String {
 /// Ownership stamp warpspec writes inside `v1/models/<key>/` before anything else goes there, so
 /// a directory a user made under `models/`, whatever it holds, is never counted or deleted
 pub const MODEL_MARKER: &str = ".warpspec-model";
+
+/// What a write into a `models/<key>/` directory replaces: any regular file, since the
+/// directory's [`MODEL_MARKER`] proves warpspec owns every file of the names it writes there
+pub const MODEL_FILE: Replace<'static> = Replace::Any;
 
 /// Exact contents of [`MODEL_MARKER`] in `models/<key>/`
 pub fn model_marker_text(key: &str) -> String {
@@ -1113,19 +1133,16 @@ fn child_area_of(
     let stamped = provenance == Provenance::Layout;
     // a file entry of the layout must hold what warpspec writes there; legacy files are known
     // by name alone, as releases before the layout may have written other formats
-    let content = |check: fn(&Path, bool) -> bool| {
-        let (_, partial) = split_partial(name);
-        !stamped || check(path, partial || is_kernel_tmp(name))
-    };
+    let content = |format: FileFormat| !stamped || format.owns_path(name, path);
     let ours = match top {
         MODELS => is_dir && is_model_key(name) && is_model_dir(path, stamped.then_some(name)),
-        INPUTS => is_file && is_inputs_file(name) && content(is_inputs_content),
+        INPUTS => is_file && is_inputs_file(name) && content(FileFormat::Inputs),
         DIGESTS => {
             let (base, _) = split_partial(name);
-            is_file && is_hex(base, 32) && content(is_digest_content)
+            is_file && is_hex(base, 32) && content(FileFormat::Digest)
         }
         CODE if is_file && name == code_cache::LOCK => return Area::Locks,
-        CODE => is_file && code_cache::is_cache_file(name) && content(is_code_content),
+        CODE => is_file && code_cache::is_cache_file(name) && content(FileFormat::Code),
         TARGETS => {
             is_dir && is_hex(name, 16) && is_cargo_host_target(path, stamped.then_some(name))
         }
@@ -1139,7 +1156,7 @@ fn child_area_of(
         // legacy `target/` is classified atomically as one tree by `is_legacy_target`, never
         // child-by-child, so its marker cannot be separated from its build artifacts
         LEGACY_TARGET => false,
-        PTX | CUDA => is_file && is_kernel_file(name) && content(is_kernel_content),
+        PTX | CUDA => is_file && is_kernel_file(name) && content(FileFormat::Kernel),
         NVRTC if is_file && name == NVRTC_INSTALL_LOCK => return Area::Locks,
         NVRTC => is_dir && is_nvrtc_entry(name, path),
         TMP => is_dir && is_scratch_dir(name) && is_scratch_tree(path, stamped.then_some(name)),
@@ -1667,7 +1684,7 @@ fn is_bundled_gen_dir(dir: &Path, require_module: bool, match_embedded: bool) ->
                     && let Some(expected) = crate::runtime::bundled_module_contents(name)
                 {
                     if match_embedded
-                        && !read_small(file_path, expected.len() as u64)
+                        && !read_small_path(file_path, expected.len() as u64)
                             .is_some_and(|b| b == expected.as_bytes())
                     {
                         return false;
@@ -1986,22 +2003,77 @@ fn nvrtc_lib_dir_ok(dir: &Path, x64_parent: bool) -> bool {
     true
 }
 
-/// The first `limit` bytes of the regular file `path`, opened without following a symlink, or
-/// None when it is not one or cannot be read
-fn read_head(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let (Some(dir), Some(name)) = (path.parent(), path.file_name()) else {
-        return None;
-    };
-    let file = warpspec_cachefile::open_regular_under(dir, Path::new(name)).ok()?;
+/// The format of a file entry warpspec writes in a managed area of the layout: the one rule that
+/// proves such a file is its own. Maintenance (`cache status`, `clean`, `prune` and the trim)
+/// counts and removes only a file in it, and a writer replaces only one ([`Self::replace`]),
+/// so a file another tool left at a cache-shaped name is neither destroyed nor deleted
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FileFormat {
+    /// `inputs/<key>.json`: the JSON object [`Cache::record`] writes
+    Inputs,
+    /// `digests/<id[..32]>`: `<id>\n<digest>`, both 64 hex digits, as
+    /// [`Cache::publish_exe_digest`] writes
+    Digest,
+    /// `code/*.wscode`: starts with the `.wscode` magic
+    Code,
+    /// `ptx/<key>.ptx` and `cuda/<key>.{ptx,cubin}`: [`warpspec_cuda::compile::is_kernel_head`]
+    Kernel,
+}
+
+impl FileFormat {
+    /// Whether the regular file `path`, opened without following a symlink, holds this format;
+    /// `name` is its file name, a partial write's suffix included
+    fn owns_path(self, name: &str, path: &Path) -> bool {
+        let (Some(dir), Some(leaf)) = (path.parent(), path.file_name()) else {
+            return false;
+        };
+        warpspec_cachefile::open_regular_under(dir, Path::new(leaf))
+            .is_ok_and(|mut file| self.owns(name, &mut file))
+    }
+
+    /// Whether the open `file` named `name` holds this format. A partial write (`.partial-<pid>`
+    /// or a kernel's `.<pid>.tmp`) need only start as a whole file does
+    pub fn owns(self, name: &str, file: &mut File) -> bool {
+        let (base, partial) = split_partial(name);
+        let partial = partial || is_kernel_tmp(name);
+        match self {
+            Self::Inputs => owns_inputs(file, partial),
+            Self::Digest => owns_digest(base, file, partial),
+            Self::Code => {
+                let magic = warpspec_cranelift::wscode::MAGIC;
+                read_head(file, magic.len() as u64).is_some_and(|b| starts_as(&b, magic, partial))
+            }
+            Self::Kernel => read_head(file, warpspec_cuda::compile::KERNEL_HEAD).is_some_and(|h| {
+                warpspec_cuda::compile::is_kernel_head(base.contains(".cubin"), &h, partial)
+            }),
+        }
+    }
+
+    /// The rule a write to `name` replaces an existing file by: only one this format owns
+    pub fn replace(self, name: &str) -> impl Fn(&mut File) -> bool + '_ {
+        move |file| self.owns(name, file)
+    }
+}
+
+/// The first `limit` bytes of `file`, or None when it cannot be read
+fn read_head(file: &mut File, limit: u64) -> Option<Vec<u8>> {
     let mut out = Vec::new();
     file.take(limit).read_to_end(&mut out).ok()?;
     Some(out)
 }
 
-/// The whole regular file `path` when it is at most `limit` bytes
-fn read_small(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let bytes = read_head(path, limit + 1)?;
+/// The whole of `file` when it is at most `limit` bytes
+fn read_small(file: &mut File, limit: u64) -> Option<Vec<u8>> {
+    let bytes = read_head(file, limit + 1)?;
     (bytes.len() as u64 <= limit).then_some(bytes)
+}
+
+/// The whole regular file `path`, opened without following a symlink, when it is at most
+/// `limit` bytes
+fn read_small_path(path: &Path, limit: u64) -> Option<Vec<u8>> {
+    let (dir, name) = (path.parent()?, path.file_name()?);
+    let mut file = warpspec_cachefile::open_regular_under(dir, Path::new(name)).ok()?;
+    read_small(&mut file, limit)
 }
 
 /// Whether a file a writer may have stopped in the middle of, `partial`, starts as `full` does:
@@ -2015,23 +2087,19 @@ fn starts_as(bytes: &[u8], head: &[u8], partial: bool) -> bool {
     }
 }
 
-/// `inputs/<key>.json`: the JSON object `Cache::record` writes
-fn is_inputs_content(path: &Path, partial: bool) -> bool {
+/// [`FileFormat::Inputs`]
+fn owns_inputs(file: &mut File, partial: bool) -> bool {
     if partial {
-        return read_head(path, 1).is_some_and(|b| starts_as(&b, b"{", true));
+        return read_head(file, 1).is_some_and(|b| starts_as(&b, b"{", true));
     }
-    read_small(path, 64 << 20).is_some_and(|b| {
+    read_small(file, 64 << 20).is_some_and(|b| {
         serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).is_ok()
     })
 }
 
-/// `digests/<id[..32]>`: `<id>\n<digest>`, both 64 hex digits, as `publish_exe_digest` writes
-fn is_digest_content(path: &Path, partial: bool) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let (base, _) = split_partial(name);
-    let Some(bytes) = read_small(path, 129) else {
+/// [`FileFormat::Digest`] of `digests/<base>`
+fn owns_digest(base: &str, file: &mut File, partial: bool) -> bool {
+    let Some(bytes) = read_small(file, 129) else {
         return false;
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
@@ -2046,38 +2114,6 @@ fn is_digest_content(path: &Path, partial: bool) -> bool {
         }
         None => partial && text.len() <= 64 && is_hex(text, text.len()),
     }
-}
-
-/// `code/*.wscode`: starts with the `.wscode` magic
-fn is_code_content(path: &Path, partial: bool) -> bool {
-    let magic = warpspec_cranelift::wscode::MAGIC;
-    read_head(path, magic.len() as u64).is_some_and(|b| starts_as(&b, magic, partial))
-}
-
-/// `ptx/<key>.ptx` and `cuda/<key>.{ptx,cubin}`: PTX text with its `.version` directive near the
-/// top, or a cubin's ELF header
-fn is_kernel_content(path: &Path, partial: bool) -> bool {
-    let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
-        return false;
-    };
-    let (base, _) = split_partial(name);
-    let Some(head) = read_head(path, 8192) else {
-        return false;
-    };
-    if base.contains(".cubin") {
-        return starts_as(&head, b"\x7fELF", partial);
-    }
-    if partial {
-        return head.is_empty() || head.starts_with(b"/") || head.starts_with(b".");
-    }
-    std::str::from_utf8(&head)
-        .ok()
-        .or_else(|| {
-            // a head cut inside a multibyte character still reads up to it
-            let valid = std::str::from_utf8(&head).err()?.valid_up_to();
-            std::str::from_utf8(&head[..valid]).ok()
-        })
-        .is_some_and(|t| t.lines().any(|l| l.trim_start().starts_with(".version")))
 }
 
 /// `warpspec-spill-<pid>-<nanos>`, or `warpspec-spill-<pid>-<nanos>-<seq>` as the liveness tier

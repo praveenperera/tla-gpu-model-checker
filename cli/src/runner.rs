@@ -300,6 +300,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
                 "// written by warpspec check\nmodels! {{\n    {MODEL_NAME} => {model_lit:?}{flag},\n}}\n"
             )
             .as_bytes(),
+            crate::cache::MODEL_FILE,
         )
         .map_err(|e| io("write models.rs", e.into()))?;
 
@@ -348,7 +349,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         )
     })?;
     model_cache
-        .copy_atomic(&built, &bin_name)
+        .copy_atomic(&built, &bin_name, crate::cache::MODEL_FILE)
         .map_err(|e| io("store the runner", e.into()))?;
     plan.cache.protect(plan.model_dir);
     plan.cache.protect(&target);

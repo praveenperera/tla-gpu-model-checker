@@ -18,7 +18,7 @@ use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
 use sha2::{Digest, Sha256};
-use warpspec_cachefile::CacheDir;
+use warpspec_cachefile::{CacheDir, Replace};
 use warpspec_cranelift::wscode::{Artifact, FORMAT};
 
 use crate::cache::{self, Cache, CacheLimit, CachePolicy, FileKind, PARTIAL_AGE};
@@ -220,24 +220,9 @@ impl CodeCache {
             .and_then(|f| f.lock().map(|()| f))
             .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
         // never overwrite a foreign file that already occupies `name` without `.wscode` magic
-        if let Ok(existing) = self.dir.open_regular(&name) {
-            let magic = warpspec_cranelift::wscode::MAGIC;
-            let mut head = Vec::with_capacity(magic.len());
-            let is_wscode = std::io::Read::read_to_end(
-                &mut std::io::Read::take(existing, magic.len() as u64),
-                &mut head,
-            )
-            .is_ok()
-                && head == magic;
-            if !is_wscode {
-                return Err(format!(
-                    "refusing to overwrite foreign file {}",
-                    path.display()
-                ));
-            }
-        }
+        let owns = cache::FileFormat::Code.replace(&name);
         self.dir
-            .write_atomic(&name, &bytes)
+            .write_atomic(&name, &bytes, Replace::Owned(&owns))
             .map_err(|e| format!("write {}: {e}", path.display()))?;
         if let Some(session) = &self.session {
             session.protect(&path);

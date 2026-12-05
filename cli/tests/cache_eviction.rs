@@ -970,7 +970,8 @@ fn symlinked_models_dir_never_deletes_external_lock_files() {
 }
 
 /// Warm direct-PTX cache hits refresh stale (>1h) mtimes so `cache prune` keeps recently used
-/// kernels ahead of older unused kernels
+/// kernels ahead of older unused kernels. On macOS `--gpu` always means Metal
+#[cfg(not(target_os = "macos"))]
 #[test]
 fn ptx_warm_hit_refreshes_stale_mtime_for_lru_pruning() {
     let t = tempfile::tempdir().unwrap();
@@ -1044,15 +1045,16 @@ fn ptx_warm_hit_refreshes_stale_mtime_for_lru_pruning() {
 
 /// A check on the default backend whose GPU probe waits until `go` exists: a mocked
 /// cargo-oxide and a rustc that blocks on `--print sysroot`, so the CPU's speculative generation
-/// runs, and has finished, while the probe is still pending. `marker` appears once it waits
-#[cfg(unix)]
+/// runs, and has finished, while the probe is still pending. `marker` appears once it waits.
+/// On macOS the default backend probes Metal, not cuda-oxide, so nothing waits there
+#[cfg(all(unix, not(target_os = "macos")))]
 struct GatedProbe {
     child: std::process::Child,
     marker: PathBuf,
     go: PathBuf,
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 impl GatedProbe {
     fn spawn(t: &Path, cache: &Path, tla: &Path) -> Self {
         use std::os::unix::fs::PermissionsExt;
@@ -1131,7 +1133,7 @@ impl GatedProbe {
 
 /// Speculative CPU generation running beside a pending GPU probe must not write cache records
 /// or run destructive eviction until the CPU path is actually selected
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn speculative_generation_does_not_evict_while_gpu_probe_is_pending() {
     let t = tempfile::tempdir().unwrap();
@@ -1183,7 +1185,8 @@ fn mtime(path: &Path) -> SystemTime {
 
 /// A warm check on the default backend reuses the generator's remembered digest and input record
 /// through its speculative CPU generation; once the CPU path is selected both are refreshed in
-/// the least recently used order, as a `--cpu` check refreshes them
+/// the least recently used order, as a `--cpu` check refreshes them. Only Unix remembers digests
+#[cfg(unix)]
 #[test]
 fn default_backend_adoption_refreshes_the_digest_memo_and_record() {
     let t = tempfile::tempdir().unwrap();
@@ -1218,7 +1221,7 @@ fn default_backend_adoption_refreshes_the_digest_memo_and_record() {
 
 /// A speculative lookup reads the digest memo and input record without refreshing them; the
 /// refresh comes only once the CPU path is selected, so a discarded speculation leaves no trace
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "macos")))]
 #[test]
 fn a_speculative_lookup_refreshes_nothing_until_it_is_adopted() {
     let t = tempfile::tempdir().unwrap();
@@ -2157,16 +2160,8 @@ fn incomplete_bundled_with_foreign_file_is_refused_and_preserved() {
     );
 }
 
-/// A real `--cpu-backend rustc` build stamps `v1/targets/<hash>/.warpspec-target`, is classified
-/// cleanly as managed `build` (with zero `other` entries), and is removed cleanly by
-/// `cache prune --max-bytes 0`
-#[test]
-fn rustc_build_marks_target_dir_and_is_classified_as_managed_build() {
-    let t = tempfile::tempdir().unwrap();
-    let cache = t.path().join("cache");
-    let v1 = layout(&cache);
-    let tla = spec(t.path(), "RustcTargetMark", 3);
-
+/// A `--cpu-backend rustc` check of `tla` on `cache` under the default cap
+fn rustc_check(tla: &Path, cache: &Path) -> Value {
     let mut cmd = bare(&[
         "check",
         "--cpu",
@@ -2175,10 +2170,38 @@ fn rustc_build_marks_target_dir_and_is_classified_as_managed_build() {
         "--json",
         "--cache-dir",
     ]);
-    cmd.arg(&cache).arg(&tla).env("WARPSPEC_GEN", generator());
-    let out = json(&run_ok(&mut cmd));
-    assert_eq!(counts(&out).0, 3, "{out}");
+    cmd.arg(cache).arg(tla).env("WARPSPEC_GEN", generator());
+    json(&run_ok(&mut cmd))
+}
 
+/// The managed bytes `cache status` counts in its area `name`
+fn area_bytes(status: &Value, name: &str) -> u64 {
+    status["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == name)
+        .map_or(0, |a| a["bytes"].as_u64().unwrap())
+}
+
+/// Regression for PR #149 r9 P1 (`retained-target`): a real cargo build directory is larger than
+/// the default 128 MiB cap by itself, and the trim after the build that used it once removed every
+/// other compiled runner to make room for it. Checking A, B, A, B with the rustc backend under the
+/// default cap now builds A, then B in the same build directory, and reuses both runners after.
+/// The build directory is stamped and classified as managed `build`; a later session that does
+/// not build there removes it first when it alone exceeds the cap, keeping the runners that fit,
+/// and `cache prune --max-bytes 0` removes it
+#[test]
+fn real_rustc_runners_survive_their_build_directory_and_are_reused_in_turn() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let a = spec(t.path(), "RustcA", 3);
+    let b = spec(t.path(), "RustcB", 4);
+
+    let first = rustc_check(&a, &cache);
+    assert_eq!(counts(&first).0, 3, "{first}");
+    assert_eq!(first["cache"]["hit"], false, "{first}");
     let target_dir = only_file(&v1.join("targets"));
     let hash = target_dir
         .file_name()
@@ -2187,6 +2210,27 @@ fn rustc_build_marks_target_dir_and_is_classified_as_managed_build() {
         .into_owned();
     let marker = std::fs::read_to_string(target_dir.join(".warpspec-target")).unwrap();
     assert_eq!(marker, format!("warpspec-host-target\n{hash}\n"));
+    let model = |out: &Value| PathBuf::from(out["cache"]["dir"].as_str().unwrap());
+    let (model_a, stamped) = (model(&first), mtime(&target_dir.join(".warpspec-target")));
+
+    // B compiles in the build directory A left, and A's runner stays
+    let second = rustc_check(&b, &cache);
+    assert_eq!(counts(&second).0, 4, "{second}");
+    assert_eq!(second["cache"]["hit"], false, "{second}");
+    let model_b = model(&second);
+    assert!(model_a.join("runner").is_file() || model_a.join("runner.exe").is_file());
+    assert_eq!(mtime(&target_dir.join(".warpspec-target")), stamped);
+
+    for (tla, n, dir) in [(&a, 3, &model_a), (&b, 4, &model_b), (&a, 3, &model_a)] {
+        let again = rustc_check(tla, &cache);
+        assert_eq!(counts(&again).0, n, "{again}");
+        assert_eq!(
+            again["cache"]["hit"], true,
+            "rebuilt a cached runner: {again}"
+        );
+        assert_eq!(again["cache"]["inputs_hit"], true, "{again}");
+        assert_eq!(&model(&again), dir, "{again}");
+    }
 
     let st = status_json(&cache, None);
     let areas = st["areas"].as_array().unwrap();
@@ -2201,12 +2245,33 @@ fn rustc_build_marks_target_dir_and_is_classified_as_managed_build() {
         "real rustc build produced unexpected other entries: {st}"
     );
 
+    // a JIT check under a cap that holds everything but the build directory removes only it
+    let build_bytes = area_bytes(&st, "build");
+    let rest = st["managed_bytes"].as_u64().unwrap() - build_bytes;
+    let cap = rest + (16 << 20);
+    assert!(
+        cap < build_bytes,
+        "build directory of {build_bytes} bytes fits {cap}: {st}"
+    );
+    let c = spec(t.path(), "JitC", 5);
+    let out = json(&run_ok(
+        check_cmd(&c, &cache).args(["--cache-max", &cap.to_string()]),
+    ));
+    assert_eq!(counts(&out).0, 5, "{out}");
+    assert!(!target_dir.exists(), "kept a build directory over the cap");
+    assert!(
+        model_a.is_dir() && model_b.is_dir(),
+        "removed runners that fit"
+    );
+    for (tla, n) in [(&a, 3), (&b, 4)] {
+        let again = rustc_check(tla, &cache);
+        assert_eq!(counts(&again).0, n, "{again}");
+        assert_eq!(again["cache"]["hit"], true, "{again}");
+    }
+
     let pruned = prune_json(&cache, false);
     assert_eq!(pruned["refused"], Value::Null, "{pruned}");
-    assert!(
-        !target_dir.exists(),
-        "prune --max-bytes 0 kept real rustc target dir"
-    );
+    assert!(!model_a.exists() && !model_b.exists(), "{pruned}");
 }
 
 /// `cache status`, `--json` of `bare` with `args`, on `cache`
@@ -2285,6 +2350,103 @@ fn unstamped_model_dirs_and_foreign_format_files_are_never_counted_or_deleted() 
     intact("cache clean --all");
     let status = cache_json(&cache, &["cache", "status"]);
     assert_eq!(status["managed_bytes"], 0, "{status}");
+}
+
+/// The files directly in the layout's area `top` whose names end with `suffix`
+fn files_in(v1: &Path, top: &str, suffix: &str) -> Vec<PathBuf> {
+    let mut out: Vec<PathBuf> = std::fs::read_dir(v1.join(top))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.to_string_lossy().ends_with(suffix))
+        .collect();
+    out.sort();
+    out
+}
+
+const NOTES: &str = "My own notes\n";
+
+/// Regression for PR #149 r9 P1 (`foreign-write`): a file at the exact name the next check writes
+/// in `inputs/`, `code/` or (on Unix, which remembers digests) `digests/`, but not in the format
+/// warpspec writes there, is a user's. Maintenance already keeps it as foreign; the writers now
+/// hold to the same rule, so the next checks keep it byte for byte, still give the right answer,
+/// and `cache status` still counts it as other
+#[test]
+fn a_foreign_file_at_the_next_write_key_is_never_replaced() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "ForeignKey", 4);
+    let out = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&out).0, 4, "{out}");
+
+    let mut planted = files_in(&v1, "inputs", ".json");
+    planted.extend(files_in(&v1, "code", ".wscode"));
+    #[cfg(unix)]
+    planted.extend(files_in(&v1, "digests", ""));
+    let expected = if cfg!(unix) { 3 } else { 2 };
+    assert_eq!(planted.len(), expected, "{planted:?}");
+    for path in &planted {
+        std::fs::write(path, NOTES).unwrap();
+    }
+
+    for _ in 0..2 {
+        let out = json(&run_ok(&mut check_cmd(&tla, &cache)));
+        assert_eq!(counts(&out).0, 4, "{out}");
+        assert_eq!(
+            out["cache"]["inputs_hit"], false,
+            "read a foreign record: {out}"
+        );
+        for path in &planted {
+            assert_eq!(
+                std::fs::read_to_string(path).unwrap(),
+                NOTES,
+                "replaced {}",
+                path.display()
+            );
+        }
+    }
+    let status = status_json(&cache, None);
+    let other = status["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "other")
+        .unwrap_or_else(|| panic!("{status}"));
+    assert_eq!(other["entries"], planted.len(), "{status}");
+    assert_eq!(other["bytes"], NOTES.len() * planted.len(), "{status}");
+}
+
+/// Like [`a_foreign_file_at_the_next_write_key_is_never_replaced`], for the direct PTX a GPU
+/// build writes to `ptx/<key>.ptx`, which needs no GPU. On macOS `--gpu` always means Metal
+#[cfg(not(target_os = "macos"))]
+#[test]
+fn a_foreign_file_at_the_next_ptx_key_is_never_replaced() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "ForeignPtx", 3);
+    let build = || {
+        let mut cmd = bare(&["check", "--gpu", "--build-only", "--json", "--cache-dir"]);
+        cmd.arg(&cache)
+            .arg(&tla)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_ARCH", "sm_120")
+            .env("WARPSPEC_CUDA_BACKEND", "ptx")
+            .env_remove("WARPSPEC_NO_GPU");
+        json(&run_ok(&mut cmd))
+    };
+    let first = build();
+    assert_eq!(first["result"], "built", "{first}");
+    let key = first["cache"]["key"].as_str().unwrap();
+    let kernel = v1.join("ptx").join(format!("{key}.ptx"));
+    assert!(kernel.is_file(), "{first}");
+    std::fs::write(&kernel, NOTES).unwrap();
+
+    for _ in 0..2 {
+        let again = build();
+        assert_eq!(again["result"], "built", "{again}");
+        assert_eq!(std::fs::read_to_string(&kernel).unwrap(), NOTES);
+    }
 }
 
 /// A model directory warpspec made carries its stamp from the first check, so it is counted and

@@ -25,6 +25,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use serde::Serialize;
 
+use crate::cache::evict::Rank;
 use crate::cache::{
     self, ActiveVersions, Area, CacheLimit, CachePolicy, FileKind, LayoutHold, LayoutMaintenance,
     Maintenance, Retention,
@@ -1013,14 +1014,14 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
             out.remaining_bytes = out.remaining_bytes.saturating_add(e.metrics.bytes);
         }
     }
-    // for byte limits, stale version entries go first, then least recently used;
+    // for byte limits, the order a trim removes entries in ([`cache::evict::Rank`]): other
+    // versions' entries first, then any that alone exceed the limit, then least recently used;
     // for age limits, least recently used first (unreadable times first)
     match limit {
-        Limit::MaxBytes(_) => candidates.sort_by(|(ra, a), (rb, b)| {
-            (*ra != Retention::StaleVersion)
-                .cmp(&(*rb != Retention::StaleVersion))
-                .then_with(|| a.modified.cmp(&b.modified))
-                .then_with(|| a.path.cmp(&b.path))
+        Limit::MaxBytes(max) => cache::evict::sort_for_eviction(&mut candidates, |(r, e)| {
+            // every candidate is prunable, so it has a rank
+            let rank = Rank::of(*r, e.bytes, max).unwrap_or(Rank::Lru);
+            (rank, e.modified, e.path.as_path())
         }),
         Limit::MaxAge(_) => candidates.sort_by(|(_, a), (_, b)| {
             a.modified

@@ -8,7 +8,7 @@ use warpspec_lir::gpu::{Blocker, Kind, SubjectKind};
 
 use crate::alias::AliasRun;
 use crate::backend::{Backend, BackendChoice, GpuSetup, NoGpu};
-use crate::cache::{self, Cache, CacheHit, CacheUse};
+use crate::cache::{self, Cache, CacheHit, CacheUse, MODEL_FILE};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::download;
 use crate::eligibility::{self, Gpu};
@@ -1564,7 +1564,7 @@ fn zero_rustc_stage(
         // the description in place says the lowering is whole
         if lowered.lir.is_file() {
             lowering_cache
-                .copy_atomic(&lowered.lir, "model.lir")
+                .copy_atomic(&lowered.lir, "model.lir", MODEL_FILE)
                 .map_err(|e| build(format!("copy {}: {e}", files.lir.display())))?;
         } else {
             // a lowering without IR leaves none of an earlier one's for the JIT to read
@@ -1576,7 +1576,7 @@ fn zero_rustc_stage(
             }
         }
         lowering_cache
-            .copy_atomic(&lowered.description, "model.json")
+            .copy_atomic(&lowered.description, "model.json", MODEL_FILE)
             .map_err(|e| build(format!("copy {}: {e}", files.description.display())))?;
         cache.note_write();
     }
@@ -1804,12 +1804,14 @@ fn store_model(
     let wrote = match model_dir.open_regular("model.rs") {
         Ok(_) => false,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            model_dir.copy_atomic(model_src, "model.rs").map_err(|e| {
-                build(format!(
-                    "store {}: {e}",
-                    model_dir.path().join("model.rs").display()
-                ))
-            })?;
+            model_dir
+                .copy_atomic(model_src, "model.rs", MODEL_FILE)
+                .map_err(|e| {
+                    build(format!(
+                        "store {}: {e}",
+                        model_dir.path().join("model.rs").display()
+                    ))
+                })?;
             true
         }
         Err(e) => {
@@ -1831,11 +1833,12 @@ fn store_model(
             if matches {
                 warpspec_cachefile::touch_if_stale(&file);
             } else {
-                let _ = model_dir.write_atomic("source.txt", expected_source.as_bytes());
+                let _ =
+                    model_dir.write_atomic("source.txt", expected_source.as_bytes(), MODEL_FILE);
             }
         }
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            let _ = model_dir.write_atomic("source.txt", expected_source.as_bytes());
+            let _ = model_dir.write_atomic("source.txt", expected_source.as_bytes(), MODEL_FILE);
         }
         Err(_) => {}
     }

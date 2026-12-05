@@ -337,6 +337,15 @@ fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<Pa
     };
     errors.extend(config_errors);
     let root = root.ok();
+    if writable && let Some(Root::Dir(dir)) = &root {
+        for e in embedded_tree_errors(&dir.join(crate::cache::LAYOUT_DIR)) {
+            hints.push(format!(
+                "{e}: move what it holds elsewhere and remove the directory, and the next check \
+                 installs it again"
+            ));
+            errors.push(e);
+        }
+    }
     let status = root.as_ref().and_then(|r| crate::cache_cmd::status(r).ok());
     let bytes = status.as_ref().map_or(0, |s| s.total_bytes);
     let legacy_bytes = status.as_ref().map_or(0, |s| s.legacy_bytes);
@@ -431,6 +440,30 @@ fn writable(root: &Root) -> Result<(), String> {
         .map_err(|e| format!("create a file in {}: {e}", probe_dir.display()))?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
+}
+
+/// Why checks refuse this binary's embedded trees in the layout `layout`, read without changing
+/// anything ([`crate::runtime::tree_health`]): every check installs `bundled/<hash>/`, and a
+/// check that compiles a runner with rustc `runtime/<hash>/`. A missing or repairable tree is
+/// no error, since the check installs it
+fn embedded_tree_errors(layout: &Path) -> Vec<String> {
+    use crate::runtime::{TreeHealth, tree_health};
+    let mut errors = Vec::new();
+    if std::fs::symlink_metadata(layout).is_err() {
+        return errors;
+    }
+    for (top, who) in [
+        (crate::cache::BUNDLED, "every check"),
+        (
+            crate::cache::RUNTIME,
+            "a check that compiles a runner with rustc",
+        ),
+    ] {
+        if let TreeHealth::Refused(why) = tree_health(layout, top) {
+            errors.push(format!("{who} stops here: {why}"));
+        }
+    }
+    errors
 }
 
 /// Fails as a check would on the layout `layout`: a check creates its area directories, and

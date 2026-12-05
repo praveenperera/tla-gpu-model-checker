@@ -307,6 +307,9 @@ fn a_zero_budget_turns_the_code_cache_off_and_clean_empties_it() {
     );
 }
 
+/// NTFS allocates a file `set_len` extends rather than leaving it sparse, so this runs where a
+/// terabyte costs no disk
+#[cfg(unix)]
 #[test]
 fn a_file_larger_than_any_the_cache_writes_is_a_miss_and_is_replaced() {
     let t = tempfile::tempdir().unwrap();

@@ -209,7 +209,8 @@ pub fn compile_direct_live(
         cache_written,
         compile_s: start.elapsed().as_secs_f64(),
     };
-    // an entry without the header, such as one a truncated write left, is written again
+    // warpspec's own PTX under the key without the header is written again; a file that is
+    // not PTX at all is kept, and the kernels are compiled in memory
     if let Some(dir) = cache
         && let Some((_, Some(ptx))) = read_cached_with_prefix(dir, &key, Some(&header))
     {
