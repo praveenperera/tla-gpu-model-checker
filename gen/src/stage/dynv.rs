@@ -179,8 +179,19 @@ pub enum Fold {
     Select,
     /// The sum of the body's integers, as an `\E` forks TLC's successor walk once per witness
     Sum,
-    /// The product of the body's integers, as an action-level `\A` forks it
-    Prod,
+    /// The product of the body's integers, as an action-level `\A` forks it, its members
+    /// walked as the `Walk` says
+    Prod(Walk),
+}
+
+/// The order a loop over a handle's members walks them in
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Walk {
+    /// TLC's order of the set's members
+    InOrder,
+    /// The first member, then the rest last first, as TLC walks an action-level `\A`
+    /// before every variable is assigned (`gm::forall_walk`)
+    FirstThenReverse,
 }
 
 impl Gen<'_> {
@@ -911,6 +922,10 @@ impl Gen<'_> {
         } else {
             "members"
         };
+        let walk = match fold {
+            Fold::Prod(Walk::FirstThenReverse) => "gm::forall_walk(ms)",
+            _ => "ms.iter()",
+        };
         let (init, step, out) = match fold {
             Fold::All => (
                 "true",
@@ -953,7 +968,7 @@ impl Gen<'_> {
                 "",
             ),
             // an instance with no branch ends the action, as TLC stops evaluating `\A` there
-            Fold::Prod => (
+            Fold::Prod(_) => (
                 "1i64",
                 format!(
                     "acc = acc.saturating_mul({}); if acc == 0 {{ break; }}",
@@ -964,7 +979,7 @@ impl Gen<'_> {
         };
         let (ty, ret) = match fold {
             Fold::All | Fold::Any => ("bool", "(acc, true)".to_string()),
-            Fold::Sum | Fold::Prod => ("i64", "(acc, true)".to_string()),
+            Fold::Sum | Fold::Prod(_) => ("i64", "(acc, true)".to_string()),
             Fold::Choose => (
                 "u32",
                 // no member satisfies the body: TLC's error
@@ -977,7 +992,7 @@ impl Gen<'_> {
             cx,
             &format!("({ty}, bool, {})", vec!["bool"; oks.len()].join(", ")),
             format!(
-                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in ms.iter().enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, {}) }}",
+                "{{ let (ms, okm) = gm::{src}(arena(), {s}); let mut acc = {init}; {} for ({it}, &{elem}) in {walk}.enumerate() {{ {stmts} {step} }} let (r, okr) = {ret}; (r, okm && okr, {}) }}",
                 flags
                     .iter()
                     .map(|f| format!("let mut {f} = true;"))
@@ -1093,7 +1108,16 @@ impl<'a> Gen<'a> {
         for s in &sets {
             hs.push(self.lift(cx, s)?);
         }
-        let fold = if all { Fold::Prod } else { Fold::Sum };
+        // TLC walks an action-level \A's one bound first-then-reverse before every variable
+        // is assigned, and in order after; several bounds nest loops that walk in order,
+        // which `act::enumerate_folded` does not take for an order that can show
+        let fold = if !all {
+            Fold::Sum
+        } else if hs.len() == 1 && !self.all_assigned(cx) {
+            Fold::Prod(Walk::FirstThenReverse)
+        } else {
+            Fold::Prod(Walk::InOrder)
+        };
         self.h_count(cx, env, &tlc_levels(bounds, hs), fold, body)
             .map(Some)
     }

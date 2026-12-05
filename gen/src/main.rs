@@ -1891,6 +1891,9 @@ pub struct Model {
     /// whether an action unrolled an `\E` over more than `stage::WITNESS_ELEMS` members, which
     /// `Args::member_loops` would walk in a loop instead
     pub unrolled_members: bool,
+    /// Whether some loop level walks a powerset through the `subset_next` helper, which
+    /// the model's file then defines
+    pub subset_walk: bool,
 }
 
 /// The cfg's VIEW staged over `s`: the statements, the checks evaluating it raised (joined, or
@@ -2626,6 +2629,7 @@ fn new_gen<'a>(
         defs,
         action_unroll: stage::FAMILY_ELEMS,
         unrolled_members: std::cell::Cell::new(false),
+        subset_walk: std::cell::Cell::new(false),
         branch_cap: std::cell::Cell::new(usize::MAX),
         over_cap: std::cell::Cell::new(false),
         unroll_sites: Default::default(),
@@ -3164,7 +3168,7 @@ fn compile_staged(
                 view_code(&g, n, body, kept, (int_bits, args.seq_words), &mut notes)?;
             type_lines.push(line);
             notes.push(format!(
-                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which can differ from TLC's even with one worker: TLC orders strings by their first appearance in the spec, and several threads or the GPU fix no order"
+                "VIEW {n}: states are fingerprinted by their view, so the first state found with each view stands for it, as in TLC; where states with one view differ in their successors, invariants or deadlock, which one is kept, and so the counts and verdict, depends on the exploration order, which follows TLC's with one worker on the CPU but not with several threads or on the GPU, which fix no order"
             ));
             Some(code)
         }
@@ -4073,6 +4077,7 @@ fn compile_staged(
         word_helpers: stage::take_word_helpers(),
         wide_forks,
         unrolled_members: g.unrolled_members.get(),
+        subset_walk: g.subset_walk.get(),
     };
     notes.extend(g.builtins.take_notes());
     let report = Report {

@@ -8,7 +8,11 @@
 //! TLC's order. An action-level `\A` over a runtime domain walked its members in value order,
 //! where TLC takes the first, then the rest last first; it now forks on the first member
 //! wherever two members may each fork, an instance can raise an error, or the body stages a
-//! runtime effect or register read
+//! runtime effect or register read. A packed loop over `SUBSET` counted its submasks up, where
+//! TLC walks the smallest subsets first; it now steps in TLC's order (`subset_next`). A set of
+//! strings was taken in text order, where TLC takes them by when it interned each; it is now
+//! taken in TLC's order, and refused where that is not known. An action-level `\A` over a set
+//! of interned values with an effect walks its runtime loop first-then-reverse, as TLC does
 
 use serde_json::{Value, json};
 
@@ -364,5 +368,236 @@ fn a_runtime_forall_with_effects_follows_tlcs_member_order() {
                 );
             }
         }
+    }
+}
+
+/// The modes a safety check runs in on both CPU backends: exact, compact, and compact with
+/// a spilled table, under `dir`
+fn safety_modes(dir: &std::path::Path) -> Vec<Vec<String>> {
+    let spill = dir
+        .join("spill")
+        .to_str()
+        .expect("a UTF-8 path")
+        .to_string();
+    let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    vec![
+        s(&[]),
+        s(&["--compact", "64"]),
+        s(&[
+            "--compact",
+            "16",
+            "--slots",
+            "64",
+            "--spill",
+            &spill,
+            "--spill-ram",
+            "0",
+        ]),
+    ]
+}
+
+/// The modes a VIEW liveness check runs in on the rustc runner: exact, a spilled liveness
+/// graph, the labeled search, `--no-trace` and `--tlc-ints`, under `dir`
+fn view_modes(dir: &std::path::Path) -> Vec<Vec<String>> {
+    let spill = dir
+        .join("spill")
+        .to_str()
+        .expect("a UTF-8 path")
+        .to_string();
+    let dot = dir
+        .join("graph.dot")
+        .to_str()
+        .expect("a UTF-8 path")
+        .to_string();
+    let s = |xs: &[&str]| xs.iter().map(|x| x.to_string()).collect::<Vec<_>>();
+    vec![
+        s(&[]),
+        s(&["--spill", &spill, "--spill-ram", "256"]),
+        s(&["--coverage", "--dump-dot", &dot]),
+        s(&["--no-trace"]),
+        s(&["--tlc-ints"]),
+    ]
+}
+
+/// Each state's `var` along a lasso's stem and cycle, and the action the cycle goes back by
+fn lasso_of(v: &Value, var: &str) -> (Vec<Value>, Value) {
+    let lasso = &v["lasso_trace"];
+    let states = ["stem", "cycle"]
+        .iter()
+        .flat_map(|k| lasso[k].as_array().cloned().unwrap_or_default())
+        .map(|s| s["vars"][var].clone())
+        .collect();
+    (states, lasso["back_to"]["action"].clone())
+}
+
+/// Each state's `var` along the safety trace in `v`
+fn trace_of(v: &Value, var: &str) -> Vec<Value> {
+    v["trace"]
+        .as_array()
+        .unwrap_or_else(|| panic!("a trace: {v}"))
+        .iter()
+        .map(|s| s["vars"][var].clone())
+        .collect()
+}
+
+/// TLC walks `SUBSET s` by size, then member by member (`SubsetValue.elementsNormalized`),
+/// so `{3}` comes before `{1, 2}`; the packed loop once counted submasks up, taking `{1, 2}`
+/// first. Without the VIEW, BothGood first fails on `x = 1` (results/tlc/regress/
+/// view_powerset_trace-w1.log); under VIEW V the two subsets share a view, TLC keeps `x = 1`
+/// and P fails on `x = 0 -> x = 1` then stuttering, with 35 states generated, 3 distinct,
+/// depth 2 (results/tlc/regress/view_powerset_order-w1.log), where the check passed
+#[test]
+fn a_powerset_successor_walk_follows_tlcs_subset_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in BACKENDS {
+        for mode in safety_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("ViewPowersetTrace {backend} {mode:?}");
+            let (code, v) = check_with("ViewPowersetOrder", "ViewPowersetTrace", backend, &mode);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "BothGood", "{at}: {v}");
+            assert_eq!(trace_of(&v, "x"), [json!(0), json!(1)], "{at}: {v}");
+        }
+    }
+    for mode in view_modes(dir.path()) {
+        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+        let at = format!("ViewPowersetOrder rustc {mode:?}");
+        let (code, v) = check_with("ViewPowersetOrder", "ViewPowersetOrder", "rustc", &mode);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+        assert_eq!(counts(&v), (3, 35, 2), "{at}: {v}");
+        if !mode.contains(&"--no-trace") {
+            assert_eq!(
+                lasso_of(&v, "x"),
+                (vec![json!(0), json!(1)], json!("Stuttering")),
+                "{at}: {v}"
+            );
+        }
+    }
+}
+
+/// `SUBSET` of `{1, 3, 4, 6, 7, 8}` in TLC's order: by size, then member by member
+fn tlc_subsets(xs: &[i64]) -> Vec<String> {
+    fn pick(xs: &[i64], k: usize, from: usize, cur: &mut Vec<i64>, out: &mut Vec<String>) {
+        if cur.len() == k {
+            let items: Vec<String> = cur.iter().map(i64::to_string).collect();
+            out.push(format!("{{{}}}", items.join(", ")));
+            return;
+        }
+        for i in from..xs.len() {
+            cur.push(xs[i]);
+            pick(xs, k, i + 1, cur, out);
+            cur.pop();
+        }
+    }
+    let mut out = Vec::new();
+    for k in 0..=xs.len() {
+        pick(xs, k, 0, &mut Vec::new(), &mut out);
+    }
+    out
+}
+
+/// An action's `\E a \in SUBSET s` over a runtime set whose members sit apart in their
+/// universe prints its 64 subsets in TLC's order, smallest first and then member by member
+/// (results/tlc/regress/powerset_walk_order-w1.log), on both backends
+#[test]
+fn a_powerset_loop_over_scattered_members_walks_tlcs_order() {
+    let want = tlc_subsets(&[1, 3, 4, 6, 7, 8]);
+    assert_eq!(want.len(), 64);
+    assert_eq!(want[7], "{1, 3}");
+    for backend in BACKENDS {
+        let (code, v) = check("PowersetWalkOrder", "PowersetWalkOrder", backend);
+        assert_eq!(code, Some(0), "{backend}: {v}");
+        let prints: Vec<&str> = v["prints"]
+            .as_array()
+            .unwrap_or_else(|| panic!("prints: {backend}: {v}"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        assert_eq!(prints, want, "{backend}: {v}");
+    }
+}
+
+/// TLC orders strings by when it interned each (`UniqueString.compareTo`), not by their text:
+/// `"zq"` before `"qz"`. Without the VIEW, Inv first fails on `x = "zq"` (results/tlc/regress/
+/// string_order_trace-w1.log); under VIEW V the two successors share a view, TLC keeps `"zq"`
+/// and P fails, with 4 states generated, 2 distinct, depth 2 (results/tlc/regress/
+/// view_string_order-w1.log), where the check passed on `"qz"`. TLC interns the identifier
+/// `a` of the TLC module it loads with `_TLCTrace` before the spec's strings, so it takes
+/// `"a"` before `"z"` (results/tlc/regress/string_token_order-w1.log)
+#[test]
+fn strings_follow_tlcs_intern_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in BACKENDS {
+        for mode in safety_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("StringOrderTrace {backend} {mode:?}");
+            let (code, v) = check_with("ViewStringOrder", "StringOrderTrace", backend, &mode);
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(trace_of(&v, "x"), [json!("init"), json!("zq")], "{at}: {v}");
+        }
+        let (code, v) = check("StringTokenOrder", "StringTokenOrder", backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(
+            trace_of(&v, "x"),
+            [json!("init"), json!("a")],
+            "{backend}: {v}"
+        );
+        // a loop over a universe that lists strings by their text walks them in TLC's order
+        // (results/tlc/regress/string_loop_trace-w1.log)
+        let (code, v) = check("StringLoopTrace", "StringLoopTrace", backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(
+            trace_of(&v, "x"),
+            [json!("init"), json!("go"), json!("s299")],
+            "{backend}: {v}"
+        );
+        // and so does a loop over the subsets of such a set: TLC's first pair is
+        // {"sf", "se"} (results/tlc/regress/string_pset_trace-w1.log)
+        let (code, v) = check("StringPsetTrace", "StringPsetTrace", backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        let last = trace_of(&v, "x")
+            .pop()
+            .unwrap_or_else(|| panic!("a trace: {v}"));
+        let mut pair: Vec<&str> = last
+            .as_array()
+            .unwrap_or_else(|| panic!("a set: {backend}: {v}"))
+            .iter()
+            .filter_map(Value::as_str)
+            .collect();
+        pair.sort_unstable();
+        assert_eq!(pair, ["se", "sf"], "{backend}: {v}");
+    }
+    for mode in view_modes(dir.path()) {
+        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+        let at = format!("ViewStringOrder rustc {mode:?}");
+        let (code, v) = check_with("ViewStringOrder", "ViewStringOrder", "rustc", &mode);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(counts(&v), (2, 4, 2), "{at}: {v}");
+        if !mode.contains(&"--no-trace") {
+            assert_eq!(
+                lasso_of(&v, "x"),
+                (vec![json!("init"), json!("zq")], json!("Stuttering")),
+                "{at}: {v}"
+            );
+        }
+    }
+}
+
+/// An action-level `\A` over a set of interned values, before every variable is assigned,
+/// walks member 1, then the rest last first (3, 2), so `TLCSet(1, i + 0)` leaves 2 in
+/// register 1 and Inv fails once `x = 1` (results/tlc/regress/intern_forall_walk-w1.log);
+/// generation once refused the effect in the runtime loop
+#[test]
+fn an_interned_forall_with_effects_follows_tlcs_member_order() {
+    for backend in BACKENDS {
+        let (code, v) = check("InternForallWalk", "InternForallWalk", backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{backend}: {v}");
+        assert_eq!(
+            trace_of(&v, "x"),
+            [json!(0), json!(0), json!(0), json!(0), json!(1)],
+            "{backend}: {v}"
+        );
     }
 }

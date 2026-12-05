@@ -1338,6 +1338,9 @@ pub fn slot_of(fp: u64, cap: u64) -> u64 {
     );
     live(&mut o, &m.live);
     o.push_str(&sparse_helpers(&m.sparse));
+    if m.subset_walk {
+        o.push_str(SUBSET_NEXT);
+    }
     // last, as emitting the trace decoders may call helpers too
     let helpers = crate::stage::word_helpers();
     if !helpers.is_empty() {
@@ -1366,6 +1369,44 @@ fn sparse_helpers(h: &SparseHelpers) -> String {
     }
     out
 }
+
+/// The helper a loop level walking `SUBSET S` over a bitset steps its cursor with
+/// (`act::Gen::family`): the subset of `avail` after `sub` in TLC's order
+/// (`SubsetValue.elementsNormalized`), which is by size, then by the lowest member at which
+/// two subsets differ, the one holding it first; 0 after `avail` itself, the last. Its loop
+/// runs over a constant bound, so it inlines into straight-line code on the GPU
+pub const SUBSET_NEXT: &str = r#"
+/// The subset of `avail` after `sub` in TLC's order: by size, then member by member from the
+/// lowest; 0 after `avail` itself
+#[inline(always)]
+fn subset_next(sub: u64, avail: u64) -> u64 {
+    let free = avail & !sub;
+    // the highest member `sub` leaves out: `sub` holds every member above it
+    let h = 63 - (free | 1).leading_zeros();
+    let below = sub & ((1u64 << h) - 1);
+    // with no member of `sub` below `h`, the next subset is the lowest one a member larger;
+    // else the highest member below `h` moves up to the next member of `avail`, and those
+    // above it follow right after
+    let grow = below == 0;
+    let p = if grow { 0 } else { 63 - below.leading_zeros() };
+    let above = !((2u64 << p).wrapping_sub(1));
+    let rest = avail & above;
+    let q = rest & rest.wrapping_neg();
+    let mut out = if grow { 0 } else { (sub & ((1u64 << p) - 1)) | q };
+    let mut from = if grow { avail } else { rest & !q };
+    let t = if grow { sub.count_ones() + 1 } else { (sub & above).count_ones() };
+    let mut i = 0u32;
+    while i < 64 {
+        if i < t {
+            let b = from & from.wrapping_neg();
+            out |= b;
+            from &= !b;
+        }
+        i += 1;
+    }
+    if free == 0 { 0 } else { out }
+}
+"#;
 
 /// The helper sparse sets (`Ty::Sparse`) are built with, for `SP_K` slots and `SP_L`
 /// candidates. Its loops run over constant bounds and index arrays only below them, so it

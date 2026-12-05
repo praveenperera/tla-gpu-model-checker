@@ -493,6 +493,10 @@ pub(super) struct Outcome {
     pub lasso: Option<(Vec<u32>, Vec<u32>)>,
     /// Under a VIEW, the distinct graph states of the selected accepting component
     pub comp_states: Vec<u32>,
+    /// Under a VIEW with a violation, the distinct graph states of every fair accepting
+    /// component, the selected one included: which one TLC selects depends on its
+    /// fingerprint order, so each must replay as TLC replays it
+    pub accepting: Vec<Vec<u32>>,
 }
 
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
@@ -508,6 +512,8 @@ struct Scc {
     next_label: u32,
     found_any: bool,
     first_only: bool,
+    /// When collecting, the distinct graph states of each fair accepting component found
+    comps: Option<Vec<Vec<u32>>>,
 }
 
 /// What a component must meet: the tableau's acceptance sets, by tableau node, and the
@@ -689,10 +695,20 @@ impl Scc {
 
         if prune.is_empty() {
             self.found_any = true;
-            return each_member(members, &mut |u| {
+            let mut states = self.comps.is_some().then(Vec::new);
+            each_member(members, &mut |u| {
                 set_bit(&mut self.found, u as usize);
+                if let Some(st) = states.as_mut() {
+                    st.push(p.st[u as usize]);
+                }
                 Ok(())
-            });
+            })?;
+            if let (Some(comps), Some(mut st)) = (self.comps.as_mut(), states) {
+                st.sort_unstable();
+                st.dedup();
+                comps.push(st);
+            }
+            return Ok(());
         }
 
         // strong fairness holds on a cycle that avoids the states where its action is
@@ -847,7 +863,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     check_view_edges(&p, fair).map_err(|e| eyre!("{e} while checking {property} (--skip-liveness checks safety only)"))?;
     let m = p.len();
     if m == 0 {
-        return Ok(Outcome { nodes: 0, lasso: None, comp_states: Vec::new() });
+        return Ok(Outcome { nodes: 0, lasso: None, comp_states: Vec::new(), accepting: Vec::new() });
     }
 
     let rules = Rules {
@@ -864,51 +880,9 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
         fair,
     };
     let inits = p.inits();
-    let words = m.div_ceil(64);
-    let mut scc = Scc {
-        label: mem.zeroed(m)?,
-        rindex: mem.zeroed(m)?,
-        root: mem.zeroed(words)?,
-        found: mem.zeroed(words)?,
-        next_label: 1,
-        found_any: false,
-        first_only: g.view,
-    };
-    // the first pass searches every node, all labeled 0, starting from initial pairs so
-    // Tarjan completion order matches TLC under VIEW; each later pass searches a component
-    // strong fairness pruned: its nodes, then their count, on `work`
-    let mut work = SpillStack::<u32>::new(mem);
-    scc.pass(
-        &p,
-        &mut |f| {
-            for &v in &inits {
-                f(v)?;
-            }
-            for v in 0..m as u32 {
-                f(v)?;
-            }
-            Ok(())
-        },
-        0,
-        &rules,
-        &mut work,
-        mem,
-    )?;
-    while let Some(len) = work.pop()? {
-        let lbl = scc.fresh_label()?;
-        let mut set = Column::<u32>::new();
-        for _ in 0..len {
-            let v = work.pop()?.expect("a pruned component's nodes are under its count");
-            scc.label[v as usize] = lbl;
-            scc.rindex[v as usize] = 0;
-            set.push(v);
-            set.flush_if_full(mem)?;
-        }
-        scc.pass(&p, &mut |f| each_member(&set, f), lbl, &rules, &mut work, mem)?;
-    }
-    drop(work);
+    let scc = search(&p, &rules, &inits, g.view, false, mem)?;
     if !scc.found_any {
-        return Ok(Outcome { nodes: m, lasso: None, comp_states: Vec::new() });
+        return Ok(Outcome { nodes: m, lasso: None, comp_states: Vec::new(), accepting: Vec::new() });
     }
 
     let Scc { label, mut rindex, root, found, .. } = scc;
@@ -925,14 +899,70 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     let k = Comp { label: &label[..], cl, nodes: &comp[..], local: &rindex[..] };
     let cycle = lasso(&p, &k, &rules, start, mem)?;
     let mut comp_states = Vec::new();
+    let mut accepting = Vec::new();
     if g.view {
         comp_states = comp.iter().map(|&v| p.st[v as usize]).collect();
         comp_states.sort_unstable();
         comp_states.dedup();
+        drop(comp);
+        drop(label);
+        drop(rindex);
+        // the search stopped at the first component; another search finds them all
+        accepting = search(&p, &rules, &inits, false, true, mem)?.comps.unwrap_or_default();
     }
-    drop(comp);
 
-    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), comp_states })
+    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), comp_states, accepting })
+}
+
+/// Searches the product's components from its initial pairs `inits`, marking the nodes of
+/// fair accepting ones in `found`: under `first_only` (VIEW) it stops at the first in Tarjan
+/// order, as TLC does, and under `collect` it records every one's graph states in `comps`
+fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: bool, mem: &Mem) -> Result<Scc> {
+    let m = p.len();
+    let words = m.div_ceil(64);
+    let mut scc = Scc {
+        label: mem.zeroed(m)?,
+        rindex: mem.zeroed(m)?,
+        root: mem.zeroed(words)?,
+        found: mem.zeroed(words)?,
+        next_label: 1,
+        found_any: false,
+        first_only,
+        comps: collect.then(Vec::new),
+    };
+    // the first pass searches every node, all labeled 0, starting from initial pairs so
+    // Tarjan completion order matches TLC under VIEW; each later pass searches a component
+    // strong fairness pruned: its nodes, then their count, on `work`
+    let mut work = SpillStack::<u32>::new(mem);
+    scc.pass(
+        p,
+        &mut |f| {
+            for &v in inits {
+                f(v)?;
+            }
+            for v in 0..m as u32 {
+                f(v)?;
+            }
+            Ok(())
+        },
+        0,
+        rules,
+        &mut work,
+        mem,
+    )?;
+    while let Some(len) = work.pop()? {
+        let lbl = scc.fresh_label()?;
+        let mut set = Column::<u32>::new();
+        for _ in 0..len {
+            let v = work.pop()?.expect("a pruned component's nodes are under its count");
+            scc.label[v as usize] = lbl;
+            scc.rindex[v as usize] = 0;
+            set.push(v);
+            set.flush_if_full(mem)?;
+        }
+        scc.pass(p, &mut |f| each_member(&set, f), lbl, rules, &mut work, mem)?;
+    }
+    Ok(scc)
 }
 
 /// The graph states of the stem to `start`, from the initial pair the search recorded in

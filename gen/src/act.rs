@@ -408,24 +408,73 @@ impl<'a> Gen<'a> {
                 let V::Set(u, ws) = self.materialize(&mut b0, &inner)? else {
                     return Ok(None);
                 };
-                // bit 63 of the cursor marks a walk in progress. The cursor counts submasks
-                // up, where TLC searches a powerset for a witness by size first, so a witness
-                // search unrolls it in TLC's order
+                // bit 63 of the cursor marks a walk in progress. The cursor steps through the
+                // submasks in TLC's order (`subset_next`) of the members' bits permuted into
+                // TLC's order, where the universe lists them otherwise; a witness search, or
+                // one whose order is not known, unrolls the powerset instead
                 if u.len() > 63 || ws.len() != 1 || ws[0].1.count_ones() <= FAMILY_MIN || br.witness
                 {
                     return Ok(None);
                 }
+                let perm = if self.in_tlc_order(&u.list) {
+                    None
+                } else {
+                    match self.order.members(&u.list.iter().collect::<Vec<_>>()) {
+                        Some(p) => Some(p),
+                        None => return Ok(None),
+                    }
+                };
                 let j = b0.family.len();
                 let (code, may) = ws[0].clone();
                 let avail = self.t(&mut b0, "u64", code);
+                // bit `from` of `x` moved to bit `to`, for each pair a member may take
+                let moved = |x: &str, pairs: &mut dyn Iterator<Item = (usize, usize)>| {
+                    let terms: Vec<String> = pairs
+                        .map(|(from, to)| format!("((({x}) >> {from}) & 1) << {to}"))
+                        .collect();
+                    if terms.is_empty() {
+                        "0u64".to_string()
+                    } else {
+                        terms.join(" | ")
+                    }
+                };
+                let held = |i: usize| may >> i & 1 == 1;
+                let walked = match &perm {
+                    None => avail.clone(),
+                    Some(perm) => {
+                        let e = moved(
+                            &avail,
+                            &mut perm
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &i)| held(i))
+                                .map(|(q, &i)| (i, q)),
+                        );
+                        self.t(&mut b0, "u64", e)
+                    }
+                };
                 let sub = self.t(&mut b0, "u64", format!("{it}[{j}] & !(1u64 << 63)"));
-                // the next submask up: carry through the bits outside S
+                self.subset_walk.set(true);
                 let next = format!(
-                    "if {sub} == {avail} {{ 0 }} else {{ (({sub} | !{avail}).wrapping_add(1) & {avail}) | (1u64 << 63) }}"
+                    "if {sub} == {walked} {{ 0 }} else {{ subset_next({sub}, {walked}) | (1u64 << 63) }}"
                 );
+                let value = match &perm {
+                    None => sub.clone(),
+                    Some(perm) => {
+                        let e = moved(
+                            &sub,
+                            &mut perm
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &i)| held(i))
+                                .map(|(q, &i)| (q, i)),
+                        );
+                        self.t(&mut b0, "u64", e)
+                    }
+                };
                 b0.family
-                    .push(self.loop_level(site, sub.clone(), "true".into(), next));
-                V::Set(u, vec![(sub, may)])
+                    .push(self.loop_level(site, sub, "true".into(), next));
+                V::Set(u, vec![(value, may)])
             }
         };
         Ok(Some(self.family_branch(br, b0, env, name, value)))
@@ -482,18 +531,49 @@ impl<'a> Gen<'a> {
             }
             return Ok(None);
         }
-        // TLC enumerates a set in its own value order, which a universe need not list
-        if !u.list.windows(2).all(|w| w[0] < w[1]) {
-            return Ok(None);
-        }
+        // TLC enumerates a set in its own value order, which a universe need not list, as
+        // it lists strings and field names by their text: the level then walks the members'
+        // bits permuted into TLC's order, or unrolls where that order is not known
+        let perm = if self.in_tlc_order(&u.list) {
+            None
+        } else {
+            match self.order.members(&u.list.iter().collect::<Vec<_>>()) {
+                Some(p) => Some(p),
+                None => return Ok(None),
+            }
+        };
         let j = b0.family.len();
-        let words: Vec<(usize, String)> = ws
+        let masked: Vec<(usize, String)> = ws
             .iter()
             .enumerate()
             .filter(|(_, (_, m))| *m != 0)
             .map(|(k, (c, m))| (k, self.t(&mut b0, "u64", format!("({c}) & {m}"))))
             .collect();
-        // the first member at or past word `from`'s bits `mask`, as its index plus one
+        // the words the level walks: the members' bits in universe order, or at TLC position
+        // q the bit of member `perm[q]`
+        let words: Vec<(usize, String)> = match &perm {
+            None => masked,
+            Some(perm) => {
+                let mut out = Vec::new();
+                for (pk, qs) in perm.chunks(64).enumerate() {
+                    let terms: Vec<String> = qs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(b, &i)| {
+                            let (k, bit) = (i / 64, i % 64);
+                            let (_, w) = masked.iter().find(|(mk, _)| *mk == k)?;
+                            (ws[k].1 >> bit & 1 == 1)
+                                .then(|| format!("((({w}) >> {bit}) & 1) << {b}"))
+                        })
+                        .collect();
+                    if !terms.is_empty() {
+                        out.push((pk, self.t(&mut b0, "u64", terms.join(" | "))));
+                    }
+                }
+                out
+            }
+        };
+        // the first member at or past word `from`'s bits `mask`, as its position plus one
         let first = |mask: &dyn Fn(usize) -> String| {
             let mut e = "0".to_string();
             for (k, w) in words.iter().rev() {
@@ -526,9 +606,28 @@ impl<'a> Gen<'a> {
                 "(if ({cur} >> 6) < {k} {{ u64::MAX }} else if ({cur} >> 6) == {k} {{ (u64::MAX << ({cur} & 63)) << 1 }} else {{ 0 }})"
             )
         });
+        // the member at TLC position `cur`, as its index into the universe
+        let member = match &perm {
+            None => cur.clone(),
+            Some(perm) => {
+                fn pick(cur: &str, perm: &[usize], lo: usize) -> String {
+                    if perm.len() == 1 {
+                        return format!("{}u64", perm[0]);
+                    }
+                    let mid = perm.len() / 2;
+                    format!(
+                        "if {cur} < {} {{ {} }} else {{ {} }}",
+                        lo + mid,
+                        pick(cur, &perm[..mid], lo),
+                        pick(cur, &perm[mid..], lo + mid)
+                    )
+                }
+                self.t(&mut b0, "u64", pick(&cur, perm, 0))
+            }
+        };
         b0.family
-            .push(self.loop_level(site, cur.clone(), format!("({has})"), next));
-        Ok(Some((b0, V::E(u.clone(), cur))))
+            .push(self.loop_level(site, cur, format!("({has})"), next));
+        Ok(Some((b0, V::E(u.clone(), member))))
     }
 
     /// `enumerate` for `e`, code a call or an argument enters, with the branch's fresh
@@ -709,6 +808,7 @@ impl<'a> Gen<'a> {
             };
             if (br.witness && fails)
                 || (!self.all_assigned(br)
+                    && !self.folds_forall_walk(br, env, e)
                     && (rt_changed || (fails && matches!(e, Ast::Quant(true, ..)))))
             {
                 self.rt.restore(&rt_snap);
@@ -717,6 +817,17 @@ impl<'a> Gen<'a> {
             return Ok(Some(folded?.into_iter().collect()));
         }
         Ok(None)
+    }
+
+    /// Whether folding `e` walks it as TLC walks an action-level `\A` before every variable is
+    /// assigned, first-then-reverse: an `\A` of one bound over a set of interned values, whose
+    /// runtime loop takes that order (`stage::dynv::Walk`)
+    fn folds_forall_walk(&self, br: &Cx, env: &Env<'a>, e: &'a Ast) -> bool {
+        let Ast::Quant(true, bounds, _) = e else {
+            return false;
+        };
+        matches!(bounds.as_slice(), [b] if b.tuple || b.names.len() == 1)
+            && self.rt.probe(|| self.h_bounds(br, env, bounds)).0 == Ok(true)
     }
 
     /// Each conjunct of `xs` in turn on every branch the ones before it leave
@@ -1290,8 +1401,10 @@ impl<'a> Gen<'a> {
             // take the set in TLC's order: sorted for a set TLC builds as a value, while a
             // lazy union, such as one with a set of tuples, lists its left operand first
             if !b0.init || b0.witness {
-                if self.normalized_set(env, rhs) {
-                    dom = Self::tlc_sorted(dom);
+                // a runtime set's universe lists its members in value order, which need
+                // not be TLC's
+                if self.normalized_set(env, rhs) || matches!(s, V::Set(..)) {
+                    dom = self.tlc_sorted(dom)?;
                 } else if let Some(order) = self.rt.probe(|| self.lazy_order(&b0, env, rhs)).0 {
                     dom.sort_by_key(|(x, _)| {
                         order.iter().position(|y| y == x).unwrap_or(usize::MAX)
@@ -1718,6 +1831,12 @@ impl<'a> Gen<'a> {
         let mut probe = br.clone();
         let v = self.ev(&mut probe, env, s).ok()?;
         let dom = self.domain_of(&mut probe, &v).ok()?;
+        // a set TLC builds as a value, or a runtime set, lists in TLC's value order
+        let dom = if self.normalized_set(env, s) || matches!(v, V::Set(..)) {
+            self.tlc_sorted(dom).ok()?
+        } else {
+            dom
+        };
         Some(dom.into_iter().map(|(x, _)| x).collect())
     }
 

@@ -677,6 +677,9 @@ pub struct Gen<'a> {
     /// Whether an action unrolled an `\E` over more than `WITNESS_ELEMS` members, which
     /// `action_unroll` set to `WITNESS_ELEMS` would walk in a loop instead
     pub unrolled_members: Cell<bool>,
+    /// Whether a loop level walks a powerset through `subset_next`, which the model then
+    /// defines (`emit::SUBSET_NEXT`)
+    pub subset_walk: Cell<bool>,
     /// The most branches a conjunction may fork into while an action is walked, past which
     /// the walk fails and sets `over_cap`; unbounded but for a liveness step's action
     pub branch_cap: Cell<usize>,
@@ -10357,10 +10360,36 @@ impl<'a> Gen<'a> {
 
     // ---- sets as domains --------------------------------------------------------
 
-    /// `dom` in the order TLC enumerates a set it builds as a value, which is value order
-    pub fn tlc_sorted(mut dom: Vec<(CV, V)>) -> Vec<(CV, V)> {
+    /// `dom` in the order TLC enumerates a set it builds as a value, which is its value order
+    /// (`TlcOrder`): strings and model values by when TLC interned each, not by their text.
+    /// Refused where that order reaches a string or model value whose interning is not known
+    pub fn tlc_sorted(&self, mut dom: Vec<(CV, V)>) -> R<Vec<(CV, V)>> {
+        // value order is TLC's for most domains, so only a domain it misorders is re-sorted
         dom.sort_by(|a, b| a.0.cmp(&b.0));
-        dom
+        if self.in_tlc_order(dom.iter().map(|(x, _)| x)) {
+            return Ok(dom);
+        }
+        let keys: Vec<&CV> = dom.iter().map(|(x, _)| x).collect();
+        let order = self.order.members(&keys).ok_or_else(|| {
+            "ranging over a set holding strings or model values in an order that depends on when TLC interned them, which is not known".to_string()
+        })?;
+        let mut slots: Vec<Option<(CV, V)>> = dom.into_iter().map(Some).collect();
+        Ok(order.into_iter().filter_map(|i| slots[i].take()).collect())
+    }
+
+    /// Whether `xs` lists its values in TLC's value order (`TlcOrder`), as a loop over a
+    /// universe's members, or the subsets of a set of them, needs its list to follow TLC
+    pub fn in_tlc_order<'x>(&self, xs: impl IntoIterator<Item = &'x CV>) -> bool {
+        let mut prev: Option<&CV> = None;
+        for x in xs {
+            if let Some(p) = prev
+                && self.order.cmp(p, x) != Some(Ordering::Less)
+            {
+                return false;
+            }
+            prev = Some(x);
+        }
+        true
     }
 
     /// The elements a bound ranges over, each with the condition that it is in the set
@@ -10405,7 +10434,7 @@ impl<'a> Gen<'a> {
         }
         let mut dom = self.domain_of(cx, s)?;
         if search {
-            dom = Self::tlc_sorted(dom);
+            dom = self.tlc_sorted(dom)?;
         }
         Ok(dom.into_iter().map(|(x, g)| (V::C(x), g)).collect())
     }

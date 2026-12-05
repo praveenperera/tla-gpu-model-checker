@@ -1109,11 +1109,16 @@ fn explore<P: Spec>(
                 },
                 Nodes::Orbits | Nodes::Fingerprints | Nodes::States => (lasso, Ok(())),
             };
-            // under VIEW, refuse if the accepting component has a non-own step whose concrete
+            // under VIEW, refuse if an accepting component has a non-own step whose concrete
             // target cannot follow another view step in the component, where TLC's concrete
-            // replay can fail with exit 1 depending on which edge or entry it picks
+            // replay can fail with exit 1 depending on which edge or entry it picks. Which
+            // fair accepting component TLC's search completes first depends on its
+            // fingerprint order, so every one is checked, not only the one selected here
             if P::meta().view {
                 check_view_component_replay::<P>(&g, &view, &r.comp_states, c.0)?;
+                for comp in &r.accepting {
+                    check_view_component_replay::<P>(&g, &view, comp, c.0)?;
+                }
             }
             // the counterexample as TLC prints it, rendered before the report counts its steps.
             // Under VIEW, always validate TLC's concrete first-of-view replay (even without
