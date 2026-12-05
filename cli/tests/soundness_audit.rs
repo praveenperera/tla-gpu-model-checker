@@ -23,8 +23,16 @@ mod speculative;
 #[path = "soundness_audit/maps.rs"]
 mod maps;
 
+#[path = "soundness_audit/jvm_properties.rs"]
+mod jvm_properties;
 #[path = "soundness_audit/same_level.rs"]
 mod same_level;
+
+#[path = "soundness_audit/lazy_union.rs"]
+mod lazy_union;
+
+#[path = "soundness_audit/lazy_fingerprint.rs"]
+mod lazy_fingerprint;
 
 #[path = "soundness_audit/view_liveness.rs"]
 mod view_liveness;
