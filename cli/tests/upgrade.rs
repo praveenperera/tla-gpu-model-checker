@@ -1333,3 +1333,183 @@ fn check_lock(exe: &Path, work: &Path) {
     assert_eq!(report["result"], "ok", "{}", text(&out));
     assert_eq!(report["stats"]["distinct"], 20, "{}", text(&out));
 }
+
+/// A stand-in for the installed tla-gpu-gen that runs the real one, then, the first time only,
+/// waits after it for the test to say go on, so the test can act between a check's generation
+/// and the evaluations after its search
+#[cfg(unix)]
+const PAUSING_GENERATOR: &str = r#"#!/bin/sh
+"$TEST_REAL_GEN" "$@"
+status=$?
+if [ ! -e "$TEST_PAUSE/ready" ]; then
+  touch "$TEST_PAUSE/ready"
+  while [ ! -e "$TEST_PAUSE/resume" ]; do sleep 0.05; done
+fi
+exit "$status"
+"#;
+
+/// `warpspec check` of the ALIAS spec that reads TLCExt's Trace, with the generator at `gen`
+/// (beside `exe`, or through WARPSPEC_GEN when `env_gen`) pausing in `pause` after generating
+#[cfg(unix)]
+fn paused_alias_check(
+    exe: &Path,
+    gen_path: &Path,
+    env_gen: bool,
+    pause: &Path,
+    backend: &str,
+) -> std::process::Child {
+    std::fs::create_dir_all(pause).unwrap();
+    let spec = harness::repo().join("cli/tests/specs/AliasTraceLen.tla");
+    let mut cmd = Command::new(exe);
+    cmd.arg("check")
+        .arg(&spec)
+        .args(["--cpu", "--cpu-backend", backend, "--json", "--cache-dir"])
+        .arg(harness::cache_dir())
+        .env("TEST_REAL_GEN", harness::generator())
+        .env("TEST_PAUSE", pause)
+        .env_remove("WARPSPEC_GEN")
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped());
+    if env_gen {
+        cmd.env("WARPSPEC_GEN", gen_path);
+    }
+    let mut child = cmd.spawn().unwrap();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+    while !pause.join("ready").exists() {
+        assert!(
+            child.try_wait().unwrap().is_none(),
+            "the check ended before its generation"
+        );
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the generator did not pause"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(20));
+    }
+    child
+}
+
+/// The check's ALIAS trace is TLC's, over all three states, with Trace's length and head
+#[cfg(unix)]
+fn assert_tlc_alias_trace(out: &Output) {
+    assert_eq!(out.status.code(), Some(12), "{}", text(out));
+    let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(report["violation"]["property"], "Small", "{}", text(out));
+    assert_eq!(
+        report["alias"]["error"],
+        serde_json::Value::Null,
+        "{}",
+        text(out)
+    );
+    let vars: Vec<_> = report["trace"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["vars"].clone())
+        .collect();
+    assert_eq!(
+        vars,
+        [
+            serde_json::json!({"first": 0, "len": 1, "x": 0}),
+            serde_json::json!({"first": 0, "len": 2, "x": 1}),
+            serde_json::json!({"first": 0, "len": 3, "x": 2}),
+        ],
+        "{}",
+        text(out)
+    );
+}
+
+/// A check keeps the generator it started with until its last evaluation: an upgrade that
+/// starts once the model is generated waits for the check, whose ALIAS trace stays TLC's on
+/// both CPU backends, and then installs the release. A generator replaced where no upgrade
+/// lock covers it stops the check with an error and no trace
+#[cfg(unix)]
+#[test]
+fn upgrade_during_a_check_never_changes_its_trace() {
+    let server = Server::start();
+    let t = tmp();
+    server.release("v99.0.0");
+    publish(&server, t.path(), "v99.0.0", Gen::Shipped);
+    // the runners both backends build, compiled before any check is timed
+    for backend in ["jit", "rustc"] {
+        let warm = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .arg("check")
+            .arg(harness::repo().join("cli/tests/specs/AliasTraceLen.tla"))
+            .args(["--cpu", "--cpu-backend", backend, "--json", "--cache-dir"])
+            .arg(harness::cache_dir())
+            .env("WARPSPEC_GEN", harness::generator())
+            .output()
+            .unwrap();
+        assert_tlc_alias_trace(&warm);
+    }
+
+    for backend in ["jit", "rustc"] {
+        let bin = t.path().join(format!("bin-{backend}"));
+        let exe = install(&bin);
+        let gen_path = bin.join("tla-gpu-gen");
+        write_exe(&gen_path, PAUSING_GENERATOR);
+        let pause = t.path().join(format!("pause-{backend}"));
+        let check = paused_alias_check(&exe, &gen_path, false, &pause, backend);
+
+        let mut upgrade = upgrade_cmd(&server, &exe, t.path(), &["--yes", "--version", "v99.0.0"])
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(10);
+        while !server.requested(".tar.gz") && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        assert!(
+            upgrade.try_wait().unwrap().is_none(),
+            "the upgrade did not wait for the check"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&gen_path).unwrap(),
+            PAUSING_GENERATOR
+        );
+
+        std::fs::write(pause.join("resume"), "").unwrap();
+        let out = check.wait_with_output().unwrap();
+        assert_tlc_alias_trace(&out);
+        let upgraded = upgrade.wait_with_output().unwrap();
+        assert!(upgraded.status.success(), "{}", text(&upgraded));
+        assert!(
+            String::from_utf8_lossy(&upgraded.stderr).contains("waiting for running checks"),
+            "{}",
+            text(&upgraded)
+        );
+        assert_eq!(
+            std::fs::read_to_string(&gen_path).unwrap(),
+            fake_binary("tla-gpu-gen", "99.0.0")
+        );
+
+        // WARPSPEC_GEN in a directory no upgrade locks, replaced by a copy after generating
+        let external = t.path().join(format!("external-{backend}"));
+        std::fs::create_dir_all(&external).unwrap();
+        let gen_path = external.join("tla-gpu-gen");
+        write_exe(&gen_path, PAUSING_GENERATOR);
+        let pause = t.path().join(format!("pause-external-{backend}"));
+        let check = paused_alias_check(
+            env!("CARGO_BIN_EXE_warpspec").as_ref(),
+            &gen_path,
+            true,
+            &pause,
+            backend,
+        );
+        let replacement = external.join("replacement");
+        write_exe(&replacement, PAUSING_GENERATOR);
+        std::fs::rename(&replacement, &gen_path).unwrap();
+        std::fs::write(pause.join("resume"), "").unwrap();
+        let out = check.wait_with_output().unwrap();
+        assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+        let report: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+        assert_eq!(report["trace"], serde_json::Value::Null, "{}", text(&out));
+        assert!(
+            report.to_string().contains("changed while the check ran"),
+            "{}",
+            text(&out)
+        );
+    }
+}

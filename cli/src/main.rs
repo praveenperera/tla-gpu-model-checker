@@ -125,7 +125,8 @@ enum Cmd {
     /// Report whether this machine can check specs: warpspec and tla-gpu-gen, the CPU and
     /// Cranelift, the GPU (Metal, or the CUDA driver and NVRTC), Rust and the cache. Exits 0
     /// when a CPU check can run, which needs no GPU and no Rust toolchain, and 1 when
-    /// tla-gpu-gen is missing or broken or the cache is not writable
+    /// tla-gpu-gen is missing or broken, this build has no embedded runtime sources, or the
+    /// cache is not writable
     Doctor(DoctorArgs),
     /// Replace warpspec and tla-gpu-gen with the latest GitHub release's (or `--version TAG`'s),
     /// checked against the release's SHA-256 sums first; `--check` only reports whether one is

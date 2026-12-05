@@ -86,7 +86,7 @@ impl GeneratorKind {
 const THIS_GENERATOR: GeneratorKind = GeneratorKind::Companion;
 
 /// The name of the lock file in the install directory that serializes upgrades
-const LOCK_FILE: &str = ".warpspec-upgrade.lock";
+const LOCK_FILE: &str = crate::generator::UPGRADE_LOCK;
 
 /// A release target this binary can be replaced from, as release.yml names its archives
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -348,6 +348,14 @@ enum WorkspaceTarget {
         includes_root: bool,
         members: Vec<String>,
     },
+    /// Some workspace patterns use glob syntax this matcher does not read (extglobs, escapes,
+    /// POSIX classes), so the members they name, and so who declares warpspec, are unknown
+    Unresolved {
+        includes_root: bool,
+        /// The members the patterns it could read name that declare warpspec
+        members: Vec<String>,
+        patterns: Vec<String>,
+    },
 }
 
 /// Whether a local npm install's directory has a package.json that records it
@@ -443,6 +451,27 @@ impl Owner {
                     } else {
                         format!("{base} (members: {})", members.join(", "))
                     }
+                }
+                WorkspaceTarget::Unresolved {
+                    includes_root,
+                    members,
+                    patterns,
+                } => {
+                    let mut known = Vec::new();
+                    if *includes_root {
+                        known.push("the workspace root".to_owned());
+                    }
+                    known.extend(members.iter().cloned());
+                    let found = if known.is_empty() {
+                        String::new()
+                    } else {
+                        format!("; it is declared by {} and maybe others", known.join(", "))
+                    };
+                    format!(
+                        "npm --prefix {} install --workspace=<member> {npm_spec} (warpspec could not read the workspace patterns {}, so it cannot tell which members declare warpspec{found})",
+                        quote(root),
+                        patterns.join(", ")
+                    )
                 }
             },
             Self::Npm(NpmScope::Npx) => format!("npx {npm_spec}"),
@@ -830,7 +859,7 @@ fn links_global_command(prefix: &Path, lib: &Path) -> bool {
 
 /// Identifies the workspace member(s) depending on warpspec when `manifest_path` defines npm
 /// workspaces; returns None when the project is not a workspace root or only the root itself
-/// depends on warpspec
+/// depends on warpspec, which is never assumed while a pattern could not be read
 fn npm_workspace_target(root: &Path, manifest_path: &Path) -> Option<WorkspaceTarget> {
     let text = std::fs::read_to_string(manifest_path).ok()?;
     let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
@@ -839,7 +868,17 @@ fn npm_workspace_target(root: &Path, manifest_path: &Path) -> Option<WorkspaceTa
         return None;
     }
     let root_depends = package_depends_on_warpspec(&pkg);
-    let members = find_warpspec_workspace_members(root, &patterns);
+    let WorkspaceMembers {
+        members,
+        unresolved,
+    } = find_warpspec_workspace_members(root, &patterns);
+    if !unresolved.is_empty() {
+        return Some(WorkspaceTarget::Unresolved {
+            includes_root: root_depends,
+            members,
+            patterns: unresolved,
+        });
+    }
     match (root_depends, members.as_slice()) {
         (true, []) => None,
         (false, [only]) => Some(WorkspaceTarget::Member(only.clone())),
@@ -873,14 +912,32 @@ fn package_depends_on_warpspec(pkg: &serde_json::Value) -> bool {
         })
 }
 
-fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Vec<String> {
+/// The workspace members that declare warpspec, from the patterns this matcher reads, and the
+/// patterns it cannot
+struct WorkspaceMembers {
+    members: Vec<String>,
+    unresolved: Vec<String>,
+}
+
+fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> WorkspaceMembers {
     // npm matches workspaces with brace expansion, so `packages/{a,b}` names two patterns
     let mut included = Vec::new();
     let mut excluded = Vec::new();
+    let mut unresolved = Vec::new();
     for raw in patterns {
-        match raw.strip_prefix('!') {
-            Some(rest) => excluded.extend(expand_braces(rest)),
-            None => included.extend(expand_braces(raw)),
+        let (negated, body) = match raw.strip_prefix('!') {
+            Some(rest) => (true, rest),
+            None => (false, raw.as_str()),
+        };
+        let expanded = expand_braces(body);
+        if !expanded.iter().all(|p| glob_supported(p)) {
+            unresolved.push(raw.clone());
+            continue;
+        }
+        if negated {
+            excluded.extend(expanded);
+        } else {
+            included.extend(expanded);
         }
     }
     let positives: Vec<Vec<&str>> = included
@@ -931,7 +988,50 @@ fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Vec<Stri
             selectors.insert(selector);
         }
     }
-    selectors.into_iter().collect()
+    WorkspaceMembers {
+        members: selectors.into_iter().collect(),
+        unresolved,
+    }
+}
+
+/// Whether the brace-expanded `pattern` uses only glob syntax this matcher reads as npm's
+/// glob does: `*`, `?`, `**`, and bracket classes such as `[ab]`, `[a-z]` and `[!a]`. An
+/// extglob (`@(a|b)`, `!(a)`, `+(a)`, `*(a)`, `?(a)`), an escape, a POSIX class (`[[:alpha:]]`)
+/// or an unclosed bracket is not read
+fn glob_supported(pattern: &str) -> bool {
+    let chars: Vec<char> = pattern.chars().collect();
+    let mut i = 0;
+    while i < chars.len() {
+        match chars[i] {
+            '\\' | '(' | ')' | '|' => return false,
+            '[' => match class_end(&chars, i) {
+                Some(end) if !chars[i..end].contains(&'/') => {
+                    let body: String = chars[i + 1..end].iter().collect();
+                    if body.contains("[:") || body.contains("[.") || body.contains("[=") {
+                        return false;
+                    }
+                    i = end;
+                }
+                _ => return false,
+            },
+            _ => {}
+        }
+        i += 1;
+    }
+    true
+}
+
+/// The index of the `]` closing the bracket class that opens at `open`; a `]` first in the
+/// class, after any `!` or `^`, is a member of it
+fn class_end(chars: &[char], open: usize) -> Option<usize> {
+    let mut i = open + 1;
+    if matches!(chars.get(i), Some('!' | '^')) {
+        i += 1;
+    }
+    if chars.get(i) == Some(&']') {
+        i += 1;
+    }
+    (i..chars.len()).find(|&j| chars[j] == ']')
 }
 
 /// The patterns `pattern` stands for after brace expansion, as npm's glob expands them: each
@@ -1009,15 +1109,16 @@ fn collect_matching_dirs(
             if !ft.is_dir() {
                 continue;
             }
+            // npm's glob never walks `**` into a dot directory
             let name = entry.file_name();
-            if name == "node_modules" || name == ".git" {
+            if name == "node_modules" || name.to_string_lossy().starts_with('.') {
                 continue;
             }
             collect_matching_dirs(root, &entry.path(), segments, out);
         }
         return;
     }
-    if !head.contains('*') && !head.contains('?') {
+    if !head.contains(['*', '?', '[']) {
         if head == ".." || head == "node_modules" || head == ".git" {
             return;
         }
@@ -1061,14 +1162,35 @@ fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
     }
 }
 
+/// Whether the path segment `text` matches the glob segment `pattern` (`*`, `?` and bracket
+/// classes), as npm's glob matches it: a wildcard never matches a leading dot, which only a
+/// pattern that starts with one does
 fn wildcard_match(pattern: &str, text: &str) -> bool {
     let p: Vec<char> = pattern.chars().collect();
     let t: Vec<char> = text.chars().collect();
+    if t.first() == Some(&'.') && p.first() != Some(&'.') {
+        return false;
+    }
+    // the length of the single-character element at `pi` and whether it matches `c`
+    let one = |pi: usize, c: char| -> Option<(usize, bool)> {
+        match p[pi] {
+            '?' => Some((1, true)),
+            '[' => {
+                let end = class_end(&p, pi)?;
+                Some((end + 1 - pi, class_matches(&p[pi + 1..end], c)))
+            }
+            '*' => None,
+            literal => Some((1, literal == c)),
+        }
+    };
     let (mut pi, mut ti) = (0, 0);
     let mut star: Option<(usize, usize)> = None;
     while ti < t.len() {
-        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
-            pi += 1;
+        if pi < p.len()
+            && p[pi] != '*'
+            && let Some((len, true)) = one(pi, t[ti])
+        {
+            pi += len;
             ti += 1;
         } else if pi < p.len() && p[pi] == '*' {
             star = Some((pi, ti));
@@ -1085,6 +1207,27 @@ fn wildcard_match(pattern: &str, text: &str) -> bool {
         pi += 1;
     }
     pi == p.len()
+}
+
+/// Whether `c` is in the bracket class whose body (between `[` and `]`) is `body`: single
+/// characters and `a-z` ranges, negated by a leading `!` or `^`
+fn class_matches(body: &[char], c: char) -> bool {
+    let (negated, body) = match body.split_first() {
+        Some(('!' | '^', rest)) => (true, rest),
+        _ => (false, body),
+    };
+    let mut i = 0;
+    let mut found = false;
+    while i < body.len() {
+        if i + 2 < body.len() && body[i + 1] == '-' {
+            found |= (body[i]..=body[i + 2]).contains(&c);
+            i += 3;
+        } else {
+            found |= body[i] == c;
+            i += 1;
+        }
+    }
+    found != negated
 }
 
 /// Where a release's metadata and assets come from
@@ -1384,16 +1527,19 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
         }
         return Ok(());
     }
-    remove_spares(&lock, &gen_dest);
-    remove_spares(&lock, &install.exe);
-    // both new binaries are written beside the old ones before either is replaced, and a
-    // failure replacing warpspec puts the old generator back, so the pair never mixes releases
+    // both new binaries are written in a directory of this upgrade's own beside the old ones
+    // before either is replaced, and a failure replacing warpspec puts the old generator back,
+    // so the pair never mixes releases
+    let staging = Staging::create(&lock, &install.dir)?;
     let staged_gen = match &release.generator {
-        NewGenerator::Companion(new_gen) => Some(Staged::write(new_gen, &gen_dest)?),
+        NewGenerator::Companion(new_gen) => Some(Staged::write(&staging, new_gen, &gen_dest)?),
         NewGenerator::Builtin => None,
     };
-    let staged_bin = Staged::write(&release.bin, &install.exe)?;
+    let staged_bin = Staged::write(&staging, &release.bin, &install.exe)?;
     install_pair(staged_gen, staged_bin)?;
+    // only now that a working pair is in place can what earlier upgrades kept go
+    remove_stale_staging(&lock, &install.dir, &[&gen_dest, &install.exe], &staging);
+    drop(staging);
     eprintln!(
         "warpspec: upgraded {installed} to {} in {}",
         wanted.tag(),
@@ -1435,8 +1581,10 @@ fn remove_companion(_lock: &InstallLock, exe: &Path, gen_path: &Path) -> Result<
 }
 
 /// An exclusive lock on the install directory's upgrade lock file, held until dropped; the
-/// functions that change the install take it as proof. The file stays: removing it would let
-/// a waiting upgrade and a new one each hold a lock
+/// functions that change the install take it as proof. A check holds the same file shared
+/// while it runs the generator there (`generator::Generator::pin`), so an upgrade waits for
+/// running checks too. The file stays: removing it would let a waiting upgrade and a new one
+/// each hold a lock
 struct InstallLock {
     _file: std::fs::File,
 }
@@ -1450,8 +1598,20 @@ impl InstallLock {
             .write(true)
             .open(&path)
             .map_err(|e| format!("open {}: {e}", path.display()))?;
-        file.lock()
-            .map_err(|e| format!("lock {}: {e}", path.display()))?;
+        match file.try_lock() {
+            Ok(()) => {}
+            Err(std::fs::TryLockError::WouldBlock) => {
+                eprintln!(
+                    "warpspec: waiting for running checks and other upgrades in {} to finish",
+                    dir.display()
+                );
+                file.lock()
+                    .map_err(|e| format!("lock {}: {e}", path.display()))?;
+            }
+            Err(std::fs::TryLockError::Error(e)) => {
+                return Err(format!("lock {}: {e}", path.display()));
+            }
+        }
         Ok(Self { _file: file })
     }
 }
@@ -1552,6 +1712,12 @@ fn scratch_dir() -> Result<download::TempDir, String> {
 /// umask), so nobody else can swap the release files between their checksum and their
 /// install. The name is created exclusively, never reusing a directory someone made first
 fn private_dir_in(parent: &Path) -> Result<download::TempDir, String> {
+    create_private_dir(parent, "warpspec-upgrade-").map(download::TempDir)
+}
+
+/// Creates a directory named `<prefix><pid>-<time>-<attempt>` in `parent` that only this user
+/// can enter, never one that already exists
+fn create_private_dir(parent: &Path, prefix: &str) -> Result<PathBuf, String> {
     #[cfg(unix)]
     let builder = {
         use std::os::unix::fs::DirBuilderExt;
@@ -1566,12 +1732,9 @@ fn private_dir_in(parent: &Path) -> Result<download::TempDir, String> {
         .map_or(0, |d| d.as_nanos());
     let mut last = None;
     for attempt in 0..100u32 {
-        let dir = parent.join(format!(
-            "warpspec-upgrade-{}-{stamp}-{attempt}",
-            std::process::id()
-        ));
+        let dir = parent.join(format!("{prefix}{}-{stamp}-{attempt}", std::process::id()));
         match builder.create(&dir) {
-            Ok(()) => return Ok(download::TempDir(dir)),
+            Ok(()) => return Ok(dir),
             Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => last = Some(e),
             Err(e) => return Err(format!("create {}: {e}", dir.display())),
         }
@@ -1726,8 +1889,15 @@ fn make_executable(_: &Path) -> Result<(), String> {
     Ok(())
 }
 
-/// A file an upgrade keeps beside a binary it replaces, named `.<name>.<kind>-<pid>` so it
-/// never takes a name the user's own files have, such as `<name>.old`
+/// The start of a staging directory's name in the install directory
+const STAGING_PREFIX: &str = ".warpspec-staging-";
+
+/// The file an upgrade creates first in its staging directory, which marks the directory as
+/// one an upgrade made
+const STAGING_MARKER: &str = "warpspec-staging";
+
+/// A file an upgrade keeps in its staging directory for a binary it replaces, named
+/// `<binary>.<kind>`
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Spare {
     /// The new binary, written before the swap
@@ -1741,64 +1911,126 @@ impl Spare {
 
     fn kind(self) -> &'static str {
         match self {
-            Self::Staged => "upgrade",
+            Self::Staged => "new",
             Self::Previous => "previous",
         }
     }
 
-    /// This process's spare of `dest`
-    fn path(self, dest: &Path) -> PathBuf {
-        let name = dest.file_name().unwrap_or_default().to_string_lossy();
-        dest.with_file_name(format!(".{name}.{}-{}", self.kind(), std::process::id()))
-    }
-
-    /// Whether `file` is this kind of spare of the binary named `name`, from any upgrade
-    fn names(self, name: &str, file: &str) -> bool {
-        file.strip_prefix('.')
-            .and_then(|f| f.strip_prefix(name))
-            .and_then(|f| f.strip_prefix('.'))
-            .and_then(|f| f.strip_prefix(self.kind()))
-            .and_then(|f| f.strip_prefix('-'))
-            .is_some_and(|pid| !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
+    /// This spare's name for the binary that replaces or is replaced at `dest`
+    fn name(self, dest: &Path) -> String {
+        let binary = dest.file_name().unwrap_or_default().to_string_lossy();
+        format!("{binary}.{}", self.kind())
     }
 }
 
-/// Removes the spares of `dest` that earlier upgrades left: a killed one's staged binary, or on
-/// Windows the old binary still running when its upgrade committed. Only upgrades write these
-/// names, and the lock means none is in progress; one still in use stays for the next upgrade
-fn remove_spares(_lock: &InstallLock, dest: &Path) {
-    let (Some(dir), Some(name)) = (dest.parent(), dest.file_name().and_then(|n| n.to_str())) else {
-        return;
-    };
+/// A directory one upgrade creates exclusively in the install directory, only this user can
+/// enter, and marks as its own: the new binaries wait there before the swap and the old ones
+/// until it commits. The upgrade only ever removes files it names there, so nothing the user
+/// owns is touched. Dropped, the directory goes once it holds nothing but its marker; an old
+/// binary Windows still runs, or the backup a failed restore names, keeps it for a later upgrade
+/// to clear once that one has installed a working pair
+struct Staging {
+    dir: PathBuf,
+}
+
+impl Staging {
+    fn create(_lock: &InstallLock, install_dir: &Path) -> Result<Self, String> {
+        let dir = create_private_dir(install_dir, STAGING_PREFIX)?;
+        let marker = dir.join(STAGING_MARKER);
+        if let Err(e) = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&marker)
+        {
+            let _ = std::fs::remove_dir(&dir);
+            return Err(format!("create {}: {e}", marker.display()));
+        }
+        Ok(Self { dir })
+    }
+
+    /// Where this upgrade keeps `spare` of the binary at `dest`
+    fn path(&self, spare: Spare, dest: &Path) -> PathBuf {
+        self.dir.join(spare.name(dest))
+    }
+}
+
+impl Drop for Staging {
+    fn drop(&mut self) {
+        remove_if_only_marker(&self.dir);
+    }
+}
+
+/// Removes the staging directory `dir` and its marker when nothing else is in it
+fn remove_if_only_marker(dir: &Path) {
     let Ok(entries) = std::fs::read_dir(dir) else {
         return;
     };
-    for entry in entries.flatten() {
-        let file = entry.file_name();
-        let is_spare = file
-            .to_str()
-            .is_some_and(|f| Spare::ALL.iter().any(|s| s.names(name, f)));
-        if is_spare && entry.file_type().is_ok_and(|t| t.is_file()) {
-            let _ = std::fs::remove_file(entry.path());
-        }
+    let only_marker = entries
+        .map(|e| e.map(|e| e.file_name()))
+        .all(|name| name.is_ok_and(|n| n == STAGING_MARKER));
+    if only_marker {
+        let _ = std::fs::remove_file(dir.join(STAGING_MARKER));
+        let _ = std::fs::remove_dir(dir);
     }
 }
 
-/// A new binary written, made executable and synced beside the one it replaces; removed when
-/// dropped, which after a successful swap finds nothing left to remove
+/// Clears what earlier upgrades left in their staging directories in `install_dir`: a killed
+/// one's binaries, or on Windows the old binary still running when its upgrade committed. Only
+/// a directory with an upgrade's name and marker is read, only the spares of `dests` in it are
+/// removed, and the directory goes only once nothing else is left. Called after this upgrade
+/// installed a working pair, so a recovery backup stays until something replaced it
+fn remove_stale_staging(
+    _lock: &InstallLock,
+    install_dir: &Path,
+    dests: &[&Path],
+    current: &Staging,
+) {
+    let Ok(entries) = std::fs::read_dir(install_dir) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let dir = entry.path();
+        let named = entry
+            .file_name()
+            .to_str()
+            .is_some_and(|n| n.starts_with(STAGING_PREFIX));
+        // a link is never followed, so a directory elsewhere is never read
+        let is_dir = std::fs::symlink_metadata(&dir).is_ok_and(|m| m.file_type().is_dir());
+        let marked = std::fs::symlink_metadata(dir.join(STAGING_MARKER))
+            .is_ok_and(|m| m.file_type().is_file());
+        if !named || !is_dir || !marked || dir == current.dir {
+            continue;
+        }
+        for dest in dests {
+            for spare in Spare::ALL {
+                let file = dir.join(spare.name(dest));
+                if std::fs::symlink_metadata(&file).is_ok_and(|m| m.file_type().is_file()) {
+                    let _ = std::fs::remove_file(&file);
+                }
+            }
+        }
+        remove_if_only_marker(&dir);
+    }
+}
+
+/// A new binary written, made executable and synced in the upgrade's staging directory; removed
+/// when dropped, which after a successful swap finds nothing left to remove
 struct Staged {
     path: PathBuf,
     dest: PathBuf,
+    /// Where the binary it replaces is kept until the upgrade commits or rolls back
+    backup: PathBuf,
 }
 
 impl Staged {
-    fn write(new: &Path, dest: &Path) -> Result<Self, String> {
-        let path = Spare::Staged.path(dest);
+    fn write(staging: &Staging, new: &Path, dest: &Path) -> Result<Self, String> {
+        let path = staging.path(Spare::Staged, dest);
         copy_new(new, &path).map_err(|e| format!("write {}: {e}", path.display()))?;
         // owned, and so removed when dropped, only once this upgrade created it
         let staged = Self {
             path,
             dest: dest.to_path_buf(),
+            backup: staging.path(Spare::Previous, dest),
         };
         make_executable(&staged.path)?;
         Ok(staged)
@@ -1896,8 +2128,8 @@ impl Swapped {
     fn install(staged: &Staged) -> Result<Self, SwapError> {
         let dest = &staged.dest;
         let backup = if dest.is_file() {
-            let backup = Spare::Previous.path(dest);
-            let _ = std::fs::remove_file(&backup);
+            // a name in this upgrade's own staging directory, so nothing is there to remove
+            let backup = staged.backup.clone();
             // a copy keeps the old binary's mode, so a rollback leaves it runnable
             std::fs::hard_link(dest, &backup)
                 .or_else(|_| {
@@ -1928,17 +2160,15 @@ impl Swapped {
     }
 
     /// Windows cannot rename over a running executable but can rename it away, so the old
-    /// file moves to this upgrade's own spare name (removed by the next upgrade if it is still
-    /// running at commit) and the new one takes its name
+    /// file moves into this upgrade's staging directory (cleared by a later upgrade if it is
+    /// still running at commit) and the new one takes its name
     #[cfg(not(unix))]
     fn install(staged: &Staged) -> Result<Self, SwapError> {
         let dest = &staged.dest;
-        let backup = swap_via_backup_with(
-            &staged.path,
-            dest,
-            Spare::Previous.path(dest),
-            |from, to| std::fs::rename(from, to),
-        )?;
+        let backup =
+            swap_via_backup_with(&staged.path, dest, staged.backup.clone(), |from, to| {
+                std::fs::rename(from, to)
+            })?;
         Ok(Self {
             dest: dest.clone(),
             backup,
@@ -1962,7 +2192,8 @@ impl Swapped {
         })
     }
 
-    /// Drops the old binary; on Windows a running one stays as its spare until the next upgrade
+    /// Drops the old binary; on Windows a running one stays in the staging directory until a
+    /// later upgrade
     fn commit(self) {
         if let Some(b) = &self.backup {
             let _ = std::fs::remove_file(b);
@@ -2266,11 +2497,19 @@ mod tests {
             std::fs::write(new.join("tla-gpu-gen"), "new gen").unwrap();
             std::fs::write(new.join("warpspec"), "new warpspec").unwrap();
 
+            let lock = InstallLock::acquire(&dir).unwrap();
+            let staging = Staging::create(&lock, &dir).unwrap();
             let generator =
-                Staged::write(&new.join("tla-gpu-gen"), &dir.join("tla-gpu-gen")).unwrap();
-            let bin = Staged::write(&new.join("warpspec"), &dir.join("warpspec")).unwrap();
+                Staged::write(&staging, &new.join("tla-gpu-gen"), &dir.join("tla-gpu-gen"))
+                    .unwrap();
+            let bin =
+                Staged::write(&staging, &new.join("warpspec"), &dir.join("warpspec")).unwrap();
             let err = install_pair(Some(generator), bin).unwrap_err();
             assert!(err.contains("nothing was replaced"), "{err}");
+            // a rollback that put everything back leaves the staging directory empty, so it goes
+            drop(staging);
+            drop(lock);
+            std::fs::remove_file(dir.join(LOCK_FILE)).unwrap();
 
             let mut names: Vec<_> = std::fs::read_dir(&dir)
                 .unwrap()
@@ -2432,42 +2671,69 @@ mod tests {
         }
     }
 
-    /// Only names an upgrade writes are its spares; a user's `warpspec.old` never is
+    /// Cleanup takes only what an upgrade wrote: the spares in a marked staging directory of
+    /// its own. Files with an upgrade-like name, an unmarked directory with the staging name and
+    /// anything else in a marked one stay
     #[test]
-    fn spares_are_named_by_the_upgrade() {
+    fn stale_staging_cleanup_removes_only_owned_files() {
         let t = tempfile::tempdir().unwrap();
-        let dest = t.path().join("warpspec");
-        for (file, spare) in [
-            (".warpspec.previous-123", true),
-            (".warpspec.upgrade-9", true),
-            ("warpspec.old", false),
-            (".warpspec.previous-", false),
-            (".warpspec.previous-12x", false),
-            (".tla-gpu-gen.previous-123", false),
-            ("warpspec", false),
-        ] {
-            std::fs::write(t.path().join(file), file).unwrap();
-            let named = Spare::ALL.iter().any(|s| s.names("warpspec", file));
-            assert_eq!(named, spare, "{file}");
+        let bin = t.path().join("warpspec");
+        let generator = t.path().join("tla-gpu-gen");
+        let user_files = [
+            ".warpspec.previous-12345",
+            ".tla-gpu-gen.upgrade-12345",
+            "warpspec.old",
+        ];
+        for f in user_files {
+            std::fs::write(t.path().join(f), f).unwrap();
         }
+        // a directory named like a staging directory, with no marker: the user's
+        let unmarked = t.path().join(format!("{STAGING_PREFIX}1-2-3"));
+        std::fs::create_dir(&unmarked).unwrap();
+        std::fs::write(unmarked.join("warpspec.previous"), "user's").unwrap();
+        // a killed upgrade's staging directory, holding a note the upgrade never wrote
+        let shared = t.path().join(format!("{STAGING_PREFIX}4-5-6"));
+        std::fs::create_dir(&shared).unwrap();
+        for f in [
+            STAGING_MARKER,
+            "warpspec.previous",
+            "tla-gpu-gen.new",
+            "note",
+        ] {
+            std::fs::write(shared.join(f), f).unwrap();
+        }
+        // one holding only an upgrade's spares
+        let owned = t.path().join(format!("{STAGING_PREFIX}7-8-9"));
+        std::fs::create_dir(&owned).unwrap();
+        for f in [STAGING_MARKER, "warpspec.previous", "tla-gpu-gen.previous"] {
+            std::fs::write(owned.join(f), f).unwrap();
+        }
+
         let lock = InstallLock::acquire(t.path()).unwrap();
-        remove_spares(&lock, &dest);
-        let mut left: Vec<_> = std::fs::read_dir(t.path())
+        let staging = Staging::create(&lock, t.path()).unwrap();
+        let current = staging.dir.clone();
+        std::fs::write(staging.path(Spare::Previous, &bin), "running").unwrap();
+        remove_stale_staging(&lock, t.path(), &[&generator, &bin], &staging);
+        // this upgrade's backup stays until its own commit
+        assert!(staging.path(Spare::Previous, &bin).is_file());
+        std::fs::remove_file(staging.path(Spare::Previous, &bin)).unwrap();
+        drop(staging);
+        assert!(!current.exists());
+
+        for f in user_files {
+            assert_eq!(std::fs::read_to_string(t.path().join(f)).unwrap(), f);
+        }
+        assert_eq!(
+            std::fs::read_to_string(unmarked.join("warpspec.previous")).unwrap(),
+            "user's"
+        );
+        let mut left: Vec<_> = std::fs::read_dir(&shared)
             .unwrap()
             .map(|e| e.unwrap().file_name().into_string().unwrap())
             .collect();
         left.sort();
-        assert_eq!(
-            left,
-            [
-                ".tla-gpu-gen.previous-123",
-                ".warpspec-upgrade.lock",
-                ".warpspec.previous-",
-                ".warpspec.previous-12x",
-                "warpspec",
-                "warpspec.old"
-            ]
-        );
+        assert_eq!(left, ["note", STAGING_MARKER]);
+        assert!(!owned.exists());
     }
 
     /// This build runs tla-gpu-gen, so it never tells an older warpspec it may drop it
@@ -2965,6 +3231,95 @@ mod tests {
         );
     }
 
+    /// A bracket class names the members npm's glob does, so a member that declares warpspec
+    /// beside the root is never hidden; a pattern the matcher cannot read leaves the target
+    /// unresolved rather than the root's alone
+    #[test]
+    fn workspace_classes_and_unread_patterns_never_hide_a_member() {
+        assert!(wildcard_match("review-[ab]", "review-a"));
+        assert!(wildcard_match("[a-c]x", "bx"));
+        assert!(!wildcard_match("[!a]", "a"));
+        assert!(wildcard_match("[^a]", "b"));
+        assert!(wildcard_match("[]a]", "]"));
+        assert!(!wildcard_match("*", ".hidden"));
+        assert!(wildcard_match(".*", ".hidden"));
+        for unread in [
+            "packages/@(a|b)",
+            "packages/!(x)",
+            r"packages/\*",
+            "p/[[:alpha:]]",
+            "p/[ab",
+        ] {
+            assert!(!glob_supported(unread), "{unread}");
+        }
+        assert!(glob_supported("packages/[ab]/**/*"));
+
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("ws");
+        let bin_dir = ws.join("node_modules/@warpspec/linux-x64-gnu");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        for (dir, deps) in [
+            ("packages/a", r#","dependencies":{"warpspec":"0.2.1"}"#),
+            ("packages/b", ""),
+        ] {
+            std::fs::create_dir_all(ws.join(dir)).unwrap();
+            std::fs::write(
+                ws.join(dir).join("package.json"),
+                format!(r#"{{"name":"review-{}"{deps}}}"#, &dir[dir.len() - 1..]),
+            )
+            .unwrap();
+        }
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/[ab]"],"dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        let owner = owner_of(&at(&bin_dir), &env_with(Vec::new()));
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Ambiguous {
+                    includes_root: true,
+                    members: vec!["review-a".to_owned()],
+                },
+            })
+        );
+        assert_eq!(
+            owner.upgrade_command(Wanted::Latest),
+            format!(
+                "npm --prefix {} install --workspace=<member> warpspec@latest (workspace root and members: review-a)",
+                quote_arg(&ws.to_string_lossy(), cfg!(windows))
+            )
+        );
+
+        // an extglob the matcher cannot read never leaves the root as the only owner
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"name":"root","private":true,"workspaces":["packages/@(a|b)"],"dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        let owner = owner_of(&at(&bin_dir), &env_with(Vec::new()));
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Unresolved {
+                    includes_root: true,
+                    members: Vec::new(),
+                    patterns: vec!["packages/@(a|b)".to_owned()],
+                },
+            })
+        );
+        assert_eq!(
+            owner.upgrade_command(Wanted::Latest),
+            format!(
+                "npm --prefix {} install --workspace=<member> warpspec@latest (warpspec could not read the workspace patterns packages/@(a|b), so it cannot tell which members declare warpspec; it is declared by the workspace root and maybe others)",
+                quote_arg(&ws.to_string_lossy(), cfg!(windows))
+            )
+        );
+    }
+
     /// The upgrade's scratch directory is created fresh and private, and staged files never
     /// write through a path that already exists
     #[cfg(unix)]
@@ -2986,14 +3341,21 @@ mod tests {
         let victim = t.path().join("victim");
         std::fs::write(&victim, "keep").unwrap();
         let dest = t.path().join("warpspec");
-        std::os::unix::fs::symlink(&victim, Spare::Staged.path(&dest)).unwrap();
-        assert!(Staged::write(&new, &dest).is_err());
+        let lock = InstallLock::acquire(t.path()).unwrap();
+        let staging = Staging::create(&lock, t.path()).unwrap();
+        let mode = std::fs::metadata(&staging.dir)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o700);
+        std::os::unix::fs::symlink(&victim, staging.path(Spare::Staged, &dest)).unwrap();
+        assert!(Staged::write(&staging, &new, &dest).is_err());
         assert_eq!(std::fs::read_to_string(&victim).unwrap(), "keep");
-        // the refused path is someone else's, so it stays
-        assert!(Spare::Staged.path(&dest).is_symlink());
+        // the refused path is not the upgrade's, so it stays
+        assert!(staging.path(Spare::Staged, &dest).is_symlink());
 
-        std::fs::remove_file(Spare::Staged.path(&dest)).unwrap();
-        let staged = Staged::write(&new, &dest).unwrap();
+        std::fs::remove_file(staging.path(Spare::Staged, &dest)).unwrap();
+        let staged = Staged::write(&staging, &new, &dest).unwrap();
         let mode = std::fs::metadata(&staged.path)
             .unwrap()
             .permissions()
