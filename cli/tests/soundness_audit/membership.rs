@@ -11,7 +11,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
+use crate::support::{BACKENDS, Step, Tlc, arg, check_all_modes, steps_follow_tlc, write_spec};
 
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init`, on `backend`
 fn check(dir: &Path, name: &str, init: &str, inv: &str, backend: &str) -> (Option<i32>, Value) {
@@ -846,6 +846,212 @@ fn union_with_infinite_set_preserves_tlc_order() {
                 "v = 1",
                 r"v \in ((STRING \cup Nat) \cup {1})",
                 (1, 2, 1),
+            ),
+        ],
+    );
+}
+
+/// TLC's counts where a [`Step`] holds: both states, three generated, depth 2
+const STEP: Tlc = Tlc::Holds((2, 3, 2));
+
+/// TLC's `OPCODE_cup` builds a reducible operand's union on that operand: `{} \cup S` is S
+/// itself, two reducible sets merge with each member of the right tested against the left,
+/// and one reducible operand goes first whichever side it is on. So `{1} \cup {"a"}` is
+/// TLC's error even where nothing is a member, and `{} \cup ({1} \X {2})` leaves a product
+/// whose members TLC compares after `Nat`'s. The generator once merged or reordered by its
+/// own rules and passed where TLC stops
+#[test]
+fn union_follows_tlc_reducible_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    steps_follow_tlc(
+        dir.path(),
+        &[
+            Step::new(
+                "UnionFiniteProduct",
+                r"<<v, 2>> \in (Nat \cup ({} \cup ({1} \X {2})))",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "UnionFiniteProductConst",
+                r"<<1, 2>> \in (Nat \cup ({} \cup ({1} \X {2})))",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "UnionFiniteSubset",
+                r"{} \in ([a : Nat] \cup SUBSET {})",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "UnionFiniteSubsetRuntime",
+                r"(IF v = 1 THEN {} ELSE {1}) \in ([a : Nat] \cup SUBSET {})",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "UnionFoldUntyped",
+                r#"~(m \in ({1} \cup {"a"}))"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "UnionFoldHetero",
+                r#"1 \in (({1} \cup {"a"}) \cup Nat)"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "UnionConstSwitch",
+                r"v \in ((STRING \cup {1}) \cup Seq(Nat))",
+                STEP,
+            ),
+            Step::new(
+                "UnionConstBefore",
+                r"v \in ((STRING \cup Seq(Nat)) \cup {1})",
+                STEP,
+            ),
+            Step::new(
+                "UnionConstMiddle",
+                r"v \in (STRING \cup ({1} \cup Seq(Nat)))",
+                Tlc::Errs,
+            ),
+            Step {
+                f: Some(("<<>>", r"[i \in {0} |-> 1]")),
+                ..Step::new(
+                    "UnionMapFinitePart",
+                    r"IF DOMAIN f = {} THEN TRUE ELSE f \in (Nat \cup ({} \cup [{0} -> {1}]))",
+                    Tlc::Errs,
+                )
+            },
+        ],
+    );
+}
+
+/// TLC tests a function against `[D -> R]` value by value in its own key order (strings in
+/// the order it first saw them), stopping at the first outside, so a value it cannot compare
+/// with `R`'s members stops it only where no earlier key's value is outside. A function
+/// whose keys are integers but no tuple's is simply outside a product. The generator once
+/// tested them in its own order, and stopped on such a function
+#[test]
+fn function_sets_and_products_follow_tlc_key_order() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    steps_follow_tlc(
+        dir.path(),
+        &[
+            Step::new(
+                "FcnRangeOrder",
+                r#"~([z |-> 0, a |-> "q"] \in [{"z", "a"} -> {1}])"#,
+                STEP,
+            ),
+            Step::new(
+                "FcnRangeOrderRt",
+                r#"~([z |-> v, a |-> "q"] \in [{"z", "a"} -> {2}])"#,
+                STEP,
+            ),
+            Step::new(
+                "FcnRangeOrderInv",
+                r#"~([z |-> "q", a |-> 0] \in [{"z", "a"} -> {1}])"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "FcnRangeOrderInvRt",
+                r#"~([z |-> "q", a |-> v] \in [{"z", "a"} -> {2}])"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "FcnRangeGeneric",
+                r#"~([i \in {"z", "a"} |-> IF i = "z" THEN 0 ELSE "q"] \in [{"z", "a"} -> {1}])"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "FcnRangeRtDomSet",
+                r#"~([z |-> "q", a |-> v] \in [(IF v = 1 THEN {"z", "a"} ELSE {"a"}) -> {v+1}])"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "MembershipProductKey",
+                r"~([i \in {2, 3} |-> 1] \in (Nat \X Nat))",
+                STEP,
+            ),
+            Step::new(
+                "MembershipProductKeyRt",
+                r"~([i \in {2, 3} |-> v] \in (Nat \X Nat))",
+                STEP,
+            ),
+            Step::new(
+                "MembershipProductMvKeyRt",
+                r"~([i \in {m, 1} |-> v] \in (Nat \X Nat))",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "MembershipSeqKeyRt",
+                r"~([i \in {2} |-> v] \in Seq(Nat))",
+                Tlc::Errs,
+            ),
+        ],
+    );
+}
+
+/// TLC's EXCEPT key test follows how the function was built: one built on an interval (also
+/// `{} \cup 1..2`, which TLC's union leaves an interval) stops on a key that is no integer,
+/// even where the interval is empty, a tuple stops on it, and a listed domain compares the
+/// key with each member. The generator once judged the domain by its members alone
+#[test]
+fn except_follows_tlc_domain_kind() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    steps_follow_tlc(
+        dir.path(),
+        &[
+            Step::new(
+                "ExceptMapInterval",
+                r"DOMAIN [[i \in 0..v |-> i] EXCEPT ![m] = 3] = 0..v",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ExceptIntervalCupEmpty",
+                r"DOMAIN [[i \in {} \cup (1..2) |-> i] EXCEPT ![m] = 3] = {1,2}",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ExceptIntervalCupEmptyRt",
+                r"DOMAIN [[i \in {} \cup (0..v) |-> i] EXCEPT ![m] = 3] = 0..v",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ExceptIntervalCupEmptyString",
+                r#"DOMAIN [[i \in {} \cup (1..0) |-> i] EXCEPT !["a"] = 3] = {}"#,
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ExceptRtDomEmpty",
+                r"DOMAIN [[i \in (v+1)..v |-> i] EXCEPT ![m] = 3] = {}",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ExceptUnionEmptyRT",
+                r"[[i \in {} \cup 1..v |-> i] EXCEPT ![m] = 3][1] = 1",
+                STEP,
+            ),
+            Step::new(
+                "ExceptIf",
+                r"[[i \in IF v = 1 THEN 1..2 ELSE {1, 2} |-> i] EXCEPT ![m] = 3][1] = 1",
+                STEP,
+            ),
+            Step::new(
+                "ExceptModelAbsentRhs",
+                r"[[i \in {1} |-> i] EXCEPT ![m] = 1 \div (1-v)][1] = 1",
+                STEP,
+            ),
+            Step {
+                f: Some(("<<>>", "f")),
+                ..Step::new(
+                    "ExceptStateEmpty",
+                    r"DOMAIN [f EXCEPT ![m] = 3] = {}",
+                    Tlc::Errs,
+                )
+            },
+            // a tuple in one arm and a listed function in the other: the run cannot tell
+            // which the EXCEPT updates, and stops where TLC does
+            Step::new(
+                "ExceptIfEmpty",
+                r"DOMAIN [(IF v = 1 THEN <<>> ELSE [i \in {} |-> i]) EXCEPT ![m] = 3] = {}",
+                Tlc::StopsUnsure,
             ),
         ],
     );

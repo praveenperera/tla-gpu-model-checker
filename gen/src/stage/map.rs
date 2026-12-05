@@ -1587,11 +1587,52 @@ impl<'a> Gen<'a> {
         key: &V,
         rest: &[V],
         e: &'a Ast,
+        how: super::IntDomain,
         rest_doms: &[super::IntDomain],
     ) -> R<V> {
-        // TLC looks the key up by comparing it with the domain's keys, and stops on one it
-        // cannot compare with them; a key that may be of several kinds is taken apart by the
-        // kind it holds
+        use super::IntDomain;
+        // TLC looks a key up in a function built on an interval as an integer and in a
+        // record as a string, stopping on any other key, even where the function is empty
+        // (`FcnRcdValue.select`, `RecordValue.select`); it looks one up in a function on
+        // a listed set by comparing it with the domain's keys
+        match how {
+            IntDomain::Interval => self.key_stops(cx, key, |t| t != Top::Int)?,
+            IntDomain::Record => self.key_stops(cx, key, |t| t != Top::Str)?,
+            IntDomain::Listed | IntDomain::Unknown => {
+                self.listed_key_stops(cx, &keys, &dom, key, how == IntDomain::Unknown)?
+            }
+        }
+        for i in 0..keys.len() {
+            if !may(&dom, i) {
+                continue;
+            }
+            let hit = self.eq(cx, key, &V::C(keys.list[i].clone()))?;
+            if matches!(hit, V::C(CV::Bool(false))) {
+                continue;
+            }
+            let bit = self.dom_bit(cx, &dom, i);
+            let hit = self.and(cx, hit, bit)?;
+            let old = vals[i].clone();
+            // TLC evaluates the replacement only where the key is in the domain
+            vals[i] = self.except_where(cx, env, &hit, old, rest, e, rest_doms)?;
+        }
+        Ok(V::Map { keys, dom, vals })
+    }
+
+    /// TLC's stops looking EXCEPT key `key` up in a function on a listed set whose keys
+    /// are those of `keys` in `dom`: it compares the key with them and stops on one it cannot
+    /// compare with them. Where how the function was built is `unknown`, it may instead be
+    /// a tuple or a function on an interval, which stop on a key that is no integer, so the
+    /// run stops where TLC's result turns on which
+    fn listed_key_stops(
+        &self,
+        cx: &mut Cx,
+        keys: &Rc<Univ>,
+        dom: &[(String, u64)],
+        key: &V,
+        unknown: bool,
+    ) -> R<()> {
+        // a key that may be of several kinds is taken apart by the kind it holds
         let kinds: Vec<(Top, V)> = match (top(key), key) {
             (Some(c), _) => vec![(c, V::C(CV::Bool(true)))],
             (None, V::E(u, _)) => {
@@ -1616,24 +1657,28 @@ impl<'a> Gen<'a> {
         let mut sure = V::C(CV::Bool(false));
         let mut unsure = V::C(CV::Bool(false));
         for (i, k) in keys.list.iter().enumerate() {
-            if !may(&dom, i) {
+            if !may(dom, i) {
                 continue;
             }
             let (s, u) = self.clash_with(cx, key, k)?;
             if matches!((&s, &u), (V::C(CV::Bool(false)), V::C(CV::Bool(false)))) {
                 continue;
             }
-            let bit = self.dom_bit(cx, &dom, i);
+            let bit = self.dom_bit(cx, dom, i);
             let s = self.and(cx, bit.clone(), s)?;
             let u = self.and(cx, bit, u)?;
             sure = self.or(cx, sure, s)?;
             unsure = self.or(cx, unsure, u)?;
         }
         self.raise_sure(cx, (sure, unsure))?;
+        if !unknown {
+            return Ok(());
+        }
         // on an empty domain TLC stops for such a key on the tuple <<>> but not on a function
-        // built empty, which the run does not tell apart
+        // built empty, and on a domain of integers it stops for an untyped model value in a
+        // function built on an interval but not in one on a listed set
         if !matches!(other, V::C(CV::Bool(false))) {
-            let empty = self.masks_eq(cx, &dom, &const_words(&keys, []))?;
+            let empty = self.masks_eq(cx, dom, &const_words(keys, []))?;
             let both = self.and(cx, other, empty)?;
             if !matches!(both, V::C(CV::Bool(false))) {
                 let ok = self.not(cx, both)?;
@@ -1641,21 +1686,7 @@ impl<'a> Gen<'a> {
                 self.check(cx, bv(&ok)?, k);
             }
         }
-        for i in 0..keys.len() {
-            if !may(&dom, i) {
-                continue;
-            }
-            let hit = self.eq(cx, key, &V::C(keys.list[i].clone()))?;
-            if matches!(hit, V::C(CV::Bool(false))) {
-                continue;
-            }
-            let bit = self.dom_bit(cx, &dom, i);
-            let hit = self.and(cx, hit, bit)?;
-            let old = vals[i].clone();
-            // TLC evaluates the replacement only where the key is in the domain
-            vals[i] = self.except_where(cx, env, &hit, old, rest, e, rest_doms)?;
-        }
-        Ok(V::Map { keys, dom, vals })
+        self.interval_stops(cx, key, keys.list.iter(), super::IntDomain::Unknown)
     }
 
     /// A map packed as the sequence type `t`, where its domain is 1..n: its length, then its
@@ -1927,7 +1958,20 @@ impl<'a> Gen<'a> {
         self.raise_sure(cx, clash)?;
         let same = self.eq(cx, &V::Set(keys.clone(), dom.to_vec()), d)?;
         let mut acc = same;
-        for i in 0..keys.len() {
+        // TLC tests the values in its order of the keys once it normalizes the function
+        let all: Vec<&CV> = keys.list.iter().collect();
+        let order = match self.order.members(&all) {
+            Some(order) => order,
+            None if (0..keys.len()).filter(|&i| may(dom, i)).count() < 2 => {
+                (0..keys.len()).collect()
+            }
+            None => {
+                return Err(format!(
+                    "a function on {all:?}, whose values TLC tests in an order not known here"
+                ));
+            }
+        };
+        for i in order {
             if matches!(acc, V::C(CV::Bool(false))) {
                 break;
             }

@@ -258,6 +258,42 @@ fn all_in_set<'c>(
     Ok(Some(true))
 }
 
+/// `all_in_set` where TLC's order of `items` is not known: inside where all are, outside
+/// where one is and none stops TLC, TLC's error where one stops it and none is outside, and
+/// None where whether TLC stops depends on that order
+fn any_order_in_set<'c>(
+    items: impl IntoIterator<Item = &'c CV>,
+    s: &CV,
+    ord: &TlcOrder,
+) -> R<Option<bool>> {
+    let m = Members::new(s);
+    let (mut stop, mut out, mut odd) = (None, false, false);
+    for v in items {
+        match m.test(v, ord) {
+            Ok(Some(true)) => {}
+            Ok(Some(false)) => out = true,
+            Ok(None) => odd = true,
+            Err(e) if e.starts_with(EVAL_ERROR) => {
+                stop.get_or_insert(e);
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    match stop {
+        _ if odd => Ok(None),
+        Some(_) if out => Ok(None),
+        Some(e) => Err(e),
+        None => Ok(Some(!out)),
+    }
+}
+
+/// Whether `x` is a function whose keys are all integers, which TLC finds outside a
+/// product where it is no tuple, rather than stopping (`SetOfTuplesValue.member`)
+pub(crate) fn int_keyed(x: &CV) -> bool {
+    x.graph()
+        .is_some_and(|g| g.iter().all(|(k, _)| matches!(k, CV::Int(_))))
+}
+
 /// TLC's `x \subseteq b` (and `x \in SUBSET b` for a set `x`) on two constants: TLC
 /// normalizes a listed `x` first, stopping on two incomparable elements whatever `b` holds,
 /// then tests each element in its normalized order up to the first outside `b`
@@ -374,6 +410,8 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
         Sym::Product(ss) => match tuple_items(x) {
             Some(items) if items.len() == ss.len() => all_in(items.iter().zip(ss), ord),
             Some(_) => Ok(Some(false)),
+            // a function on integers that is no tuple is outside (`SetOfTuplesValue.member`)
+            None if int_keyed(x) => Ok(Some(false)),
             None => shapeless("non-tuple"),
         },
         Sym::RecSet(fs) => {
@@ -395,7 +433,12 @@ fn sym_mem(x: &CV, s: &CV, sym: &Sym, ord: &TlcOrder) -> R<Option<bool>> {
             if !cv_tlc_eq(d, &dom, ord)? {
                 return Ok(Some(false));
             }
-            all_in_set(g.iter().map(|(_, v)| v), c, ord)
+            // TLC normalizes the function first, testing its values in its order of the keys
+            let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
+            match ord.members(&keys) {
+                Some(order) => all_in_set(order.into_iter().map(|i| &g[i].1), c, ord),
+                None => any_order_in_set(g.iter().map(|(_, v)| v), c, ord),
+            }
         }
         // TLC stops on anything but a set, a model value included
         Sym::Subset(b) => match x {

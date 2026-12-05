@@ -2649,6 +2649,7 @@ fn new_gen<'a>(
         actions: Default::default(),
         dead_actions: Default::default(),
         quiet_sets: Default::default(),
+        var_doms: Default::default(),
         quiet_mem: Default::default(),
         cont: Default::default(),
         cdot,

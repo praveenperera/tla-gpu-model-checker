@@ -8,7 +8,7 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::harness::{counts, json, run};
-use crate::support::{BACKENDS, arg, check_all_modes, write_spec};
+use crate::support::{BACKENDS, Step, Tlc, arg, check_all_modes, steps_follow_tlc, write_spec};
 
 /// The exit code and report of checking `Inv` over `VARIABLE v` with `init` and `next`, on
 /// `backend`
@@ -218,4 +218,63 @@ fn lazy_apply_mixed_domain_stops_safely() {
             assert_eq!(v["error"]["kind"], "encoding_overflow", "{at}: {v}");
         });
     }
+}
+
+/// TLC applies a constructor lazily also through an EXCEPT of it and where an application
+/// returns it: an EXCEPT key outside the domain leaves it as it is, and the body is
+/// evaluated at the applied key alone. With several bounds it tests the key's parts against
+/// their sets in order, stopping on a part it cannot compare with a member, and takes the
+/// first parts of a longer tuple. The generator once built the whole function there, raising
+/// errors at keys TLC never reaches or missing TLC's
+#[test]
+fn applications_through_except_and_nesting_stay_lazy() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let holds = Tlc::Holds((2, 3, 2));
+    steps_follow_tlc(
+        dir.path(),
+        &[
+            Step::new(
+                "ApplyExceptOnSet",
+                r"[[i \in {1, 2} |-> 1 \div (2 - i)] EXCEPT ![m] = 0][v] = 1",
+                holds,
+            ),
+            Step::new(
+                "ApplyExceptOnInterval",
+                r"[[i \in 1..2 |-> 1 \div (2 - i)] EXCEPT ![2] = 0][v] = 1",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ApplyNestedReturned",
+                r"[i \in {1} |-> [j \in {1, 2} |-> 1 \div (2 - j)]][v][v] = 1",
+                holds,
+            ),
+            // `{"a", v}` holds a string and an integer the run knows only at run time, which
+            // its encoding cannot hold: it stops where TLC stops on comparing them
+            Step::new(
+                "ApplyLazyMultiComparability",
+                r#"[i \in {0, 1}, j \in {"a", v} |-> i][v,v] = 1"#,
+                Tlc::StopsUnsure,
+            ),
+            Step::new(
+                "ApplyLazyListDomainWrongLength",
+                r"[i \in {1}, j \in {2} |-> 1][<<1,2,v>>] = 1",
+                holds,
+            ),
+            Step::new(
+                "ApplyLazyRecordFcnKey",
+                r"[i \in {1}, j \in {2} |-> 1][[a |-> v, b |-> v+1]] = 1",
+                Tlc::Errs,
+            ),
+            Step::new(
+                "ApplyLazyConstOverride",
+                r"[i \in IF v = 1 THEN {1, 2} ELSE {} |-> 1 \div (2 - i)][v] = 1",
+                holds,
+            ),
+            Step::new(
+                "ApplyModelDomain",
+                r"([i \in 1..2 |-> i])[m] = 1",
+                Tlc::Errs,
+            ),
+        ],
+    );
 }
