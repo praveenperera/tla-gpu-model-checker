@@ -74,6 +74,9 @@ pub enum Verdict {
     Violated(i32, &'static str),
     /// An error with this exit code: 75 evaluating, 77 a tautology, 151 the cfg
     Error(i32),
+    /// An error with this exit code and the trace to the state it stops on, each state by
+    /// the value TLC prints for the variable named first
+    ErrorTrace(i32, &'static str, &'static [&'static str]),
     /// TLC stops with an error warpspec does not reproduce, so it refuses (exit 1) rather
     /// than answer
     Refused,
@@ -117,6 +120,17 @@ pub fn assert_verdicts(
                 Verdict::Error(exit) => {
                     assert_eq!(code, Some(exit), "{at}: {v}");
                     assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                }
+                Verdict::ErrorTrace(exit, var, states) => {
+                    assert_eq!(code, Some(exit), "{at}: {v}");
+                    assert_eq!(v["violation"], Value::Null, "{at}: {v}");
+                    let trace: Vec<&str> = v["trace"]
+                        .as_array()
+                        .unwrap_or_else(|| panic!("{at}: no trace: {v}"))
+                        .iter()
+                        .map(|s| s["tla"][var].as_str().unwrap_or_default())
+                        .collect();
+                    assert_eq!(trace, states, "{at}: {v}");
                 }
                 Verdict::Refused => assert_eq!(code, Some(1), "{at}: {v}"),
             }

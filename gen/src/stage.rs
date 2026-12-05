@@ -11,7 +11,8 @@
 //! stays linear in the spec; LLVM removes what a block doesn't use and merges repeats
 
 use crate::cv::{
-    CV, Clash, R, SortShape, Sym, Top, Univ, clash, eval_error, model_type, set_eq, top_cv,
+    CV, Clash, FcnDomain, R, SortShape, Sym, Top, Univ, clash, eval_error, model_type, set_eq,
+    top_cv, tuple_order,
 };
 use crate::ty::{Edge, Lay, Layout, Past, Pos, Reach, Ty, clog2};
 use std::cell::{Cell, RefCell};
@@ -77,6 +78,19 @@ pub enum V {
     /// whether `S` holds it, and `e` there (see `rtfun`). Unlike `Map`, its members may be a
     /// sparse set's slots
     RtFun(Box<V>, Vec<(V, V, V)>),
+}
+
+/// One of TLC's sets of functions, by its parts as values
+#[derive(Clone, Copy)]
+enum FcnSet<'s> {
+    /// `Seq(S)`
+    Seq(&'s V),
+    /// `S1 \X ... \X Sn`
+    Product(&'s [V]),
+    /// `[D -> C]`
+    Fcns(&'s V, &'s V),
+    /// `[f1 : S1, ...]`
+    Rcds(&'s [(String, V)]),
 }
 
 /// A set described by runtime parts; it supports membership and ranging over its elements
@@ -1535,6 +1549,27 @@ fn graph(v: &V) -> Option<Vec<(CV, V)>> {
     }
 }
 
+/// The shape TLC compares `v` by (see `SortShape`), where the kinds of all its parts are known
+/// statically; None where a part's is not, such as a packed sequence's or a runtime set's
+fn v_shape(v: &V) -> Option<SortShape> {
+    match v {
+        V::C(c) => Some(SortShape::of(c)),
+        V::I(_) => Some(SortShape::Int),
+        V::B(_) => Some(SortShape::Bool),
+        V::E(u, _) => Some(SortShape::all(u.list.iter())),
+        V::Rec(_) | V::Fun(_) | V::Tup(_) => {
+            let g = graph(v)?;
+            let dom = SortShape::all(g.iter().map(|(k, _)| k));
+            let kv = g
+                .iter()
+                .map(|(k, x)| Some((k.clone(), v_shape(x)?)))
+                .collect::<Option<BTreeMap<CV, SortShape>>>()?;
+            Some(SortShape::Fun(Box::new(dom), kv))
+        }
+        _ => None,
+    }
+}
+
 /// The fields of `v` by name when it is a record: a record, or a function whose nonempty
 /// domain is all strings, which TLC holds to be the same value
 fn rec_fields(v: &V) -> Option<Vec<(String, V)>> {
@@ -2131,6 +2166,14 @@ fn unsortable(xs: &[Sig], ord: &TlcOrder) -> Stops {
 /// Whether TLC stops sorting the set `xs`, which it does before comparing it with anything:
 /// whether two of its elements are ones it cannot compare (see `unsortable`)
 pub(crate) fn sort_stops(xs: &[CV], ord: &TlcOrder) -> bool {
+    // values of one scalar kind always compare
+    let scalar = |k: fn(&CV) -> bool| xs.iter().all(k);
+    if scalar(|x| matches!(x, CV::Int(_)))
+        || scalar(|x| matches!(x, CV::Bool(_)))
+        || scalar(|x| matches!(x, CV::Str(_)))
+    {
+        return false;
+    }
     let all = || xs.iter().enumerate();
     stop_rows(all(), all(), xs, xs, ord)
         .iter()
@@ -5426,21 +5469,22 @@ impl<'a> Gen<'a> {
                 // TLC compares x with the members it meets and stops on one of a kind it does
                 // not compare with x's: where x equals no other member, it meets them all; else
                 // which it meets first only the order the spec wrote the set in decides
-                if let Some(k) = top(x) {
-                    let (stop, rest): (Vec<CV>, Vec<CV>) = xs
+                if let Some(k) = top(x)
+                    && xs.iter().any(|m| clash(top_cv(m), k) == Some(Clash::Error))
+                {
+                    let rest: Vec<CV> = xs
                         .iter()
+                        .filter(|m| clash(top_cv(m), k) != Some(Clash::Error))
                         .cloned()
-                        .partition(|m| clash(top_cv(m), k) == Some(Clash::Error));
-                    if !stop.is_empty() {
-                        let found = self.mem(cx, x, &C(CV::set(rest)))?;
-                        if !matches!(found, C(CV::Bool(false))) {
-                            return Err(format!(
-                                "a value \\in {sc}: whether TLC compares it with a member of another kind before it finds it depends on the order the spec wrote the set in, which the generator does not keep"
-                            ));
-                        }
-                        self.check(cx, "false".to_string(), Kind::Error);
-                        return Ok(C(CV::Bool(false)));
+                        .collect();
+                    let found = self.mem(cx, x, &C(CV::set(rest)))?;
+                    if !matches!(found, C(CV::Bool(false))) {
+                        return Err(format!(
+                            "a value \\in {sc}: whether TLC compares it with a member of another kind before it finds it depends on the order the spec wrote the set in, which the generator does not keep"
+                        ));
                     }
+                    self.check(cx, "false".to_string(), Kind::Error);
+                    return Ok(C(CV::Bool(false)));
                 }
                 if let Map { keys, dom, vals } = x {
                     return self.map_in_listed(cx, keys, dom, vals, xs);
@@ -5503,8 +5547,11 @@ impl<'a> Gen<'a> {
                     init: cx.init,
                     ..Cx::default()
                 };
-                // TLC asks each member `y.equals(x)`, so member goes on the left
+                // TLC asks each member `y.equals(x)`, so member goes on the left. Where x's
+                // shape unifies with each member's, no comparison can stop, which spares
+                // staging a comparison per member of a large set
                 let can_stop = !matches!(x, I(_) | B(_))
+                    && v_shape(x).is_none_or(|sx| sx.bad() || xs.iter().any(|y| !sx.takes(y)))
                     && xs.iter().any(|y| {
                         self.tri(&mut scratch, &C(y.clone()), x)
                             .is_ok_and(|t| !matches!(t.err, C(CV::Bool(false))))
@@ -5760,20 +5807,6 @@ impl<'a> Gen<'a> {
     /// x \in a described runtime set
     fn mem_x(&self, cx: &mut Cx, x: &V, sx: &SetX) -> R<V> {
         use V::*;
-        // TLC tests the parts in order and stops at the first outside, so an error testing
-        // a later part is raised only where the earlier ones are inside
-        let all = |g: &Self, cx: &mut Cx, pairs: Vec<(V, &V)>| -> R<V> {
-            let mut acc = C(CV::Bool(true));
-            for (v, s) in pairs {
-                let reached = acc.clone();
-                let inside = g.test_reached(cx, &reached, |cx| g.mem(cx, &v, s))?;
-                acc = g.and(cx, acc, inside)?;
-                if matches!(acc, C(CV::Bool(false))) {
-                    break;
-                }
-            }
-            Ok(acc)
-        };
         if let SetX::Guarded(_) = sx {
             return self.mem_guarded(cx, x, sx);
         }
@@ -5818,55 +5851,158 @@ impl<'a> Gen<'a> {
             };
         }
         match sx {
-            SetX::Product(ss) => {
-                if let Seq(t, code) = x {
-                    return self.seq_in(cx, t, code, ss);
-                }
-                let Some(g) = seq_graph(x) else {
-                    return Ok(C(CV::Bool(false)));
-                };
+            SetX::Product(ss) => self.mem_fcn_set(cx, x, FcnSet::Product(ss)),
+            SetX::FuncSet(d, c) => self.mem_fcn_set(cx, x, FcnSet::Fcns(d, c)),
+            SetX::RecSet(fs) => self.mem_fcn_set(cx, x, FcnSet::Rcds(fs)),
+            SetX::Subset(s) => self.subseteq(cx, x, s),
+            SetX::Guarded(_) => unreachable!(),
+        }
+    }
+
+    /// `x \in set` for one of TLC's sets of functions, as TLC tests it (`member` of
+    /// `Sequences`, `SetOfTuplesValue`, `SetOfFcnsValue` and `SetOfRcdsValue`): `Seq` takes
+    /// only a tuple, a product a tuple of its arity and finds any other function on integers
+    /// outside, a record set takes only a record, and a function set a function whose domain
+    /// equals its own, comparing the two domains' members. Any other value stops TLC. The
+    /// values are tested in order up to the first outside, so no later test raises an error
+    fn mem_fcn_set(&self, cx: &mut Cx, x: &V, set: FcnSet) -> R<V> {
+        use V::*;
+        let stop = |cx: &mut Cx| {
+            self.check(cx, "false".into(), Kind::Error);
+            Ok(C(CV::Bool(false)))
+        };
+        match x {
+            Seq(t, code) => return self.seq_in_fcn_set(cx, t, code, set),
+            C(c) if c.graph().is_none() => return c.outside_fn_set().map(|b| C(CV::Bool(b))),
+            I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_) => return stop(cx),
+            _ => {}
+        }
+        let Some(g) = graph(x) else {
+            return Err(format!("membership of {x:?} in a set of functions"));
+        };
+        let dom = FcnDomain::of(g.iter().map(|(k, _)| k));
+        let in_order = |g: &[(CV, V)]| -> Vec<V> {
+            tuple_order(g.iter().map(|(k, _)| k))
+                .map(|i| g[i].1.clone())
+                .collect()
+        };
+        match set {
+            FcnSet::Seq(e) if dom.tuple => {
+                let vs = in_order(&g);
+                self.mem_all(cx, vs.iter().map(|v| (v, e)))
+            }
+            FcnSet::Product(ss) if dom.tuple => {
                 if g.len() != ss.len() {
                     return Ok(C(CV::Bool(false)));
                 }
-                all(self, cx, g.into_iter().map(|(_, v)| v).zip(ss).collect())
+                let vs = in_order(&g);
+                self.mem_all(cx, vs.iter().zip(ss))
             }
-            SetX::FuncSet(d, c) => {
-                let Some(g) = graph(x) else {
-                    return match x {
-                        Seq(..) => Err("membership of a packed sequence in a function set".into()),
-                        // TLC's error whatever the domain, as for a constant domain
-                        C(c) => c.outside_fn_set().map(|b| C(CV::Bool(b))),
-                        I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_) => {
-                            self.check(cx, "false".into(), Kind::Error);
-                            Ok(C(CV::Bool(false)))
-                        }
-                        _ => Ok(C(CV::Bool(false))),
-                    };
-                };
+            FcnSet::Product(_) if dom.ints => Ok(C(CV::Bool(false))),
+            FcnSet::Rcds(fs) if dom.record => {
+                let rf: Vec<(String, V)> = g
+                    .into_iter()
+                    .filter_map(|(k, v)| match k {
+                        CV::Str(n) => Some((n, v)),
+                        _ => None,
+                    })
+                    .collect();
+                self.mem_rec_fields(cx, &rf, fs)
+            }
+            FcnSet::Seq(_) | FcnSet::Product(_) | FcnSet::Rcds(_) => stop(cx),
+            FcnSet::Fcns(d, c) => {
                 let keys = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
-                // a runtime domain must equal the function's constant one
                 let same = match d {
-                    C(d) => C(CV::Bool(set_eq(&keys, d)?)),
+                    C(d) => match crate::cv::fn_domain_eq(&keys, d, &self.order) {
+                        Ok(b) => C(CV::Bool(b)),
+                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => return stop(cx),
+                        Err(m) => return Err(m),
+                    },
                     _ => self.eq(cx, d, &C(keys))?,
                 };
-                if matches!(same, C(CV::Bool(false))) {
-                    return Ok(same);
-                }
                 let vals = self.test_reached(cx, &same, |cx| self.mem_func_vals(cx, &g, c))?;
                 self.and(cx, same, vals)
             }
-            SetX::Guarded(_) => unreachable!(),
-            SetX::Subset(s) => self.subseteq(cx, x, s),
-            SetX::RecSet(fs) => {
-                let Some(rf) = rec_fields(x) else {
-                    if matches!(x, I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_)) {
-                        self.check(cx, "false".into(), Kind::Error);
+        }
+    }
+
+    /// A packed sequence's membership in one of TLC's sets of functions (see `mem_fcn_set`).
+    /// Its length is known only at run time, so each element is tested only where the
+    /// sequence is that long and every element before it was inside
+    fn seq_in_fcn_set(&self, cx: &mut Cx, t: &Ty, code: &str, set: FcnSet) -> R<V> {
+        use V::C;
+        let (_, _, cap) = Self::seq_parts(t);
+        match set {
+            FcnSet::Product(ss) => self.seq_in(cx, t, code, ss),
+            FcnSet::Seq(e) => {
+                let len = self.seq_len(cx, t, code);
+                let mut acc = C(CV::Bool(true));
+                for k in 1..=cap {
+                    let at = C(CV::Int(k as i64));
+                    let within = self.arith(cx, "<=", at.clone(), len.clone())?;
+                    let reached = self.and(cx, acc.clone(), within.clone())?;
+                    let inside = self.test_reached(cx, &reached, |cx| {
+                        let el = self.seq_at(cx, t, code, &at)?;
+                        self.mem(cx, &el, e)
+                    })?;
+                    let past = self.not(cx, within)?;
+                    let ok = self.or(cx, past, inside)?;
+                    acc = self.and(cx, acc, ok)?;
+                    if matches!(acc, C(CV::Bool(false))) {
+                        break;
                     }
-                    return Ok(C(CV::Bool(false)));
-                };
-                self.mem_rec_fields(cx, &rf, fs)
+                }
+                Ok(acc)
+            }
+            // TLC compares the domain 1..Len(s) with d, which stops on a length whose domain
+            // has d's size but a member it cannot compare with d's
+            FcnSet::Fcns(C(d), c) => {
+                let len = self.seq_len(cx, t, code);
+                let mut acc = C(CV::Bool(false));
+                for n in 0..=cap {
+                    let dom = CV::set((1..=n as i64).map(CV::Int).collect());
+                    match crate::cv::fn_domain_eq(&dom, d, &self.order) {
+                        Ok(true) => {
+                            let sets = vec![c.clone(); n];
+                            let hit = self.seq_in(cx, t, code, &sets)?;
+                            acc = self.or(cx, acc, hit)?;
+                        }
+                        Ok(false) => {}
+                        Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
+                            let at = self.eq(cx, &len, &C(CV::Int(n as i64)))?;
+                            self.raise_if(cx, at, Kind::Error)?;
+                        }
+                        Err(m) => return Err(m),
+                    }
+                }
+                Ok(acc)
+            }
+            FcnSet::Fcns(..) => Err("membership of a packed sequence in a function set".into()),
+            // the empty sequence is the record with no fields, outside any record set; TLC
+            // stops on any other
+            FcnSet::Rcds(fs) => {
+                let len = self.seq_len(cx, t, code);
+                let some = self.arith(cx, ">", len, C(CV::Int(0)))?;
+                self.raise_if(cx, some, Kind::Error)?;
+                Ok(C(CV::Bool(fs.is_empty())))
             }
         }
+    }
+
+    /// Whether each value is in its set, tested in order as TLC does and stopping at the
+    /// first outside, so an error testing a later one is raised only where the earlier ones
+    /// are inside
+    fn mem_all<'v>(&self, cx: &mut Cx, pairs: impl IntoIterator<Item = (&'v V, &'v V)>) -> R<V> {
+        let mut acc = V::C(CV::Bool(true));
+        for (v, s) in pairs {
+            let reached = acc.clone();
+            let inside = self.test_reached(cx, &reached, |cx| self.mem(cx, v, s))?;
+            acc = self.and(cx, acc, inside)?;
+            if matches!(acc, V::C(CV::Bool(false))) {
+                break;
+            }
+        }
+        Ok(acc)
     }
 
     /// `r \in [f1 : S1, ...]` for a record `r` with fixed fields `rf` and a record set with
@@ -6496,139 +6632,33 @@ impl<'a> Gen<'a> {
             }
             // TLC's Any holds every value
             Sym::Any => C(CV::Bool(true)),
-            Sym::Seq(e) => match x {
-                Seq(t, c) => {
-                    let Ty::Seq { cap, .. } = &**t else {
-                        unreachable!()
-                    };
-                    let len = self.seq_len(cx, t, c);
-                    let mut acc = C(CV::Bool(true));
-                    for k in 1..=cap.unwrap() {
-                        let el = self.seq_at(cx, t, c, &C(CV::Int(k as i64)))?;
-                        let inside = self.mem(cx, &el, &C(e.clone()))?;
-                        let past = self.arith(cx, "<", len.clone(), C(CV::Int(k as i64)))?;
-                        let ok = self.or(cx, past, inside)?;
-                        acc = self.and(cx, acc, ok)?;
-                    }
-                    acc
-                }
-                _ => match graph(x) {
-                    Some(g)
-                        if g.iter()
-                            .enumerate()
-                            .all(|(i, (k, _))| *k == CV::Int(i as i64 + 1)) =>
-                    {
-                        let mut acc = C(CV::Bool(true));
-                        for (_, v) in g {
-                            let reached = acc.clone();
-                            let inside = self
-                                .test_reached(cx, &reached, |cx| self.mem(cx, &v, &C(e.clone())))?;
-                            acc = self.and(cx, acc, inside)?;
-                            if matches!(acc, C(CV::Bool(false))) {
-                                break;
-                            }
+            Sym::Seq(e) => self.mem_fcn_set(cx, x, FcnSet::Seq(&C(e.clone())))?,
+            Sym::FuncSet(d, c) => match x {
+                // an enum is in the set where its value is a member that is, and TLC's error
+                // where its value is no function, as for a constant
+                E(u, _) => {
+                    let (mut inside, mut stop) = (Vec::new(), Vec::new());
+                    let s = CV::Sym(Box::new(sym.clone()));
+                    for v in &u.list {
+                        match v.member(&s, &self.order) {
+                            Ok(true) => inside.push(v.clone()),
+                            Ok(false) => {}
+                            Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => stop.push(v.clone()),
+                            Err(m) => return Err(m),
                         }
-                        acc
                     }
-                    _ => C(CV::Bool(false)),
-                },
+                    if !stop.is_empty() {
+                        let hit = self.mem(cx, x, &C(CV::set(stop)))?;
+                        let ok = self.not(cx, hit)?;
+                        self.check(cx, bv(&ok)?, Kind::Error);
+                    }
+                    return self.mem(cx, x, &C(CV::set(inside)));
+                }
+                _ => self.mem_fcn_set(cx, x, FcnSet::Fcns(&C(d.clone()), &C(c.clone())))?,
             },
-            Sym::FuncSet(d, c) => {
-                if let Seq(t, code) = x {
-                    // a sequence's domain is 1..Len, so d must be 1..k for some k
-                    let ds = d.elems()?;
-                    if ds
-                        .iter()
-                        .enumerate()
-                        .any(|(i, k)| *k != CV::Int(i as i64 + 1))
-                    {
-                        return Ok(C(CV::Bool(false)));
-                    }
-                    let sets = vec![C(c.clone()); ds.len()];
-                    return self.seq_in(cx, t, code, &sets);
-                }
-                let g = match (graph(x), x) {
-                    (Some(g), _) => g,
-                    (None, C(c)) => return c.outside_fn_set().map(|b| C(CV::Bool(b))),
-                    // an enum is in the set where its value is a member that is, and TLC's
-                    // error where its value is no function, as for a constant
-                    (None, E(u, _)) => {
-                        let (mut inside, mut stop) = (Vec::new(), Vec::new());
-                        let s = CV::Sym(Box::new(sym.clone()));
-                        for v in &u.list {
-                            match v.member(&s, &self.order) {
-                                Ok(true) => inside.push(v.clone()),
-                                Ok(false) => {}
-                                Err(m) if m.starts_with(crate::cv::EVAL_ERROR) => {
-                                    stop.push(v.clone())
-                                }
-                                Err(m) => return Err(m),
-                            }
-                        }
-                        if !stop.is_empty() {
-                            let hit = self.mem(cx, x, &C(CV::set(stop)))?;
-                            let ok = self.not(cx, hit)?;
-                            self.check(cx, bv(&ok)?, Kind::Error);
-                        }
-                        return self.mem(cx, x, &C(CV::set(inside)));
-                    }
-                    // an integer, Boolean or set is no function, TLC's error where it is reached
-                    (None, I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_)) => {
-                        self.check(cx, "false".into(), Kind::Error);
-                        return Ok(C(CV::Bool(false)));
-                    }
-                    (None, _) => return Ok(C(CV::Bool(false))),
-                };
-                if !set_eq(&CV::set(g.iter().map(|(k, _)| k.clone()).collect()), d)? {
-                    return Ok(C(CV::Bool(false)));
-                }
-                self.mem_func_vals(cx, &g, &C(c.clone()))?
-            }
+            // TLC tests each element x holds against b, as `x \subseteq b` does
             Sym::Subset(b) => match x {
-                Sparse(..) => self.subseteq(cx, x, &C(b.clone()))?,
-                Set(u, ws) => {
-                    // an infinite base such as Seq(S) is never listed. Its members are tested
-                    // one by one, and a possible member outside it is refused: TLC can report
-                    // testing it as an error (FALSE \in Seq({0})), which a false here would hide
-                    let base = b.elems().ok();
-                    let inside = |x: &CV| -> R<bool> {
-                        match &base {
-                            Some(list) => Ok(list.binary_search(x).is_ok()),
-                            None if x.member(b, &self.order)? => Ok(true),
-                            None => Err(format!(
-                                "{x} may be a member of a subset of {b} it is not in"
-                            )),
-                        }
-                    };
-                    let mut acc = C(CV::Bool(true));
-                    for (w, (code, m)) in ws.iter().enumerate() {
-                        let mut outside = 0u64;
-                        for i in 0..64.min(u.len() - 64 * w) {
-                            if m >> i & 1 == 1 && !inside(&u.list[64 * w + i])? {
-                                outside |= 1 << i;
-                            }
-                        }
-                        if outside != 0 {
-                            let ok =
-                                B(self.t(cx, "bool", format!("{code} & {outside:#x}u64 == 0")));
-                            acc = self.and(cx, acc, ok)?;
-                        }
-                    }
-                    acc
-                }
-                Elems(xs) => {
-                    let mut acc = C(CV::Bool(true));
-                    for y in xs {
-                        let reached = acc.clone();
-                        let inside =
-                            self.test_reached(cx, &reached, |cx| self.mem(cx, y, &C(b.clone())))?;
-                        acc = self.and(cx, acc, inside)?;
-                        if matches!(acc, C(CV::Bool(false))) {
-                            break;
-                        }
-                    }
-                    acc
-                }
+                Sparse(..) | Set(..) | Elems(_) => self.subseteq(cx, x, &C(b.clone()))?,
                 // an enum is in the powerset when its value is one of the universe's members
                 // that is, listed rather than canonical so the test does not come back here
                 E(u, _) => {
@@ -6657,12 +6687,6 @@ impl<'a> Gen<'a> {
                         fs.iter().map(|(n, s)| (n.clone(), C(s.clone()))).collect();
                     self.var_in_rec_set(cx, x, &fs)?
                 }
-                Rec(..) | Fun(..) | C(CV::Rec(_)) if rec_fields(x).is_some() => {
-                    let rf = rec_fields(x).expect("a record");
-                    let fs: Vec<(String, V)> =
-                        fs.iter().map(|(n, s)| (n.clone(), C(s.clone()))).collect();
-                    self.mem_rec_fields(cx, &rf, &fs)?
-                }
                 E(u, _) => {
                     let s = CV::Sym(Box::new(sym.clone()));
                     let (mut sub, mut stop) = (Vec::new(), Vec::new());
@@ -6681,34 +6705,15 @@ impl<'a> Gen<'a> {
                     }
                     return self.mem(cx, x, &C(CV::set(sub)));
                 }
-                I(_) | B(_) | Set(..) | Sparse(..) | Elems(_) | X(_) => {
-                    self.check(cx, "false".into(), Kind::Error);
-                    C(CV::Bool(false))
+                _ => {
+                    let fs: Vec<(String, V)> =
+                        fs.iter().map(|(n, s)| (n.clone(), C(s.clone()))).collect();
+                    self.mem_fcn_set(cx, x, FcnSet::Rcds(&fs))?
                 }
-                _ => C(CV::Bool(false)),
             },
             Sym::Product(ss) => {
-                if let Seq(t, code) = x {
-                    let sets: Vec<V> = ss.iter().map(|s| C(s.clone())).collect();
-                    return self.seq_in(cx, t, code, &sets);
-                }
-                let Some(g) = graph(x) else {
-                    return Ok(C(CV::Bool(false)));
-                };
-                if g.len() != ss.len() {
-                    return Ok(C(CV::Bool(false)));
-                }
-                let mut acc = C(CV::Bool(true));
-                for ((_, v), s) in g.iter().zip(ss) {
-                    let reached = acc.clone();
-                    let inside =
-                        self.test_reached(cx, &reached, |cx| self.mem(cx, v, &C(s.clone())))?;
-                    acc = self.and(cx, acc, inside)?;
-                    if matches!(acc, C(CV::Bool(false))) {
-                        break;
-                    }
-                }
-                acc
+                let ss: Vec<V> = ss.iter().map(|s| C(s.clone())).collect();
+                self.mem_fcn_set(cx, x, FcnSet::Product(&ss))?
             }
         })
     }
@@ -6820,6 +6825,9 @@ impl<'a> Gen<'a> {
 
     /// Whether packed sequence `c` has one element per set in `sets`, each in its set: its
     /// membership in `S1 \X ... \X Sn`, or in `[1..n -> S]`
+    /// A packed sequence's membership in the product `sets[0] \X ...`: its length must be the
+    /// product's arity, and each element is tested only where it is and every element before
+    /// it was inside, so a slot past the length or after a failing element raises nothing
     fn seq_in(&self, cx: &mut Cx, t: &Ty, c: &str, sets: &[V]) -> R<V> {
         let (_, _, cap) = Self::seq_parts(t);
         if sets.len() > cap {
@@ -6828,9 +6836,15 @@ impl<'a> Gen<'a> {
         let len = self.seq_len(cx, t, c);
         let mut acc = self.eq(cx, &len, &V::C(CV::Int(sets.len() as i64)))?;
         for (k, s) in sets.iter().enumerate() {
-            let x = self.seq_at(cx, t, c, &V::C(CV::Int(k as i64 + 1)))?;
-            let inside = self.mem(cx, &x, s)?;
+            let reached = acc.clone();
+            let inside = self.test_reached(cx, &reached, |cx| {
+                let x = self.seq_at(cx, t, c, &V::C(CV::Int(k as i64 + 1)))?;
+                self.mem(cx, &x, s)
+            })?;
             acc = self.and(cx, acc, inside)?;
+            if matches!(acc, V::C(CV::Bool(false))) {
+                break;
+            }
         }
         Ok(acc)
     }
@@ -13452,8 +13466,10 @@ impl<'a> Gen<'a> {
     ) -> R<(V, WrittenOrders)> {
         let Ast::SetEnum(items) = set else {
             let s = self.ev(cx, env, set)?;
-            if let V::C(CV::Set(xs)) = &s {
-                self.domain_sort_check(cx, &xs.iter().cloned().map(V::C).collect::<Vec<_>>());
+            if let V::C(CV::Set(xs)) = &s
+                && sort_stops(xs, &self.order)
+            {
+                self.check(cx, "false".into(), Kind::Error);
             }
             return Ok((s, HashMap::new()));
         };

@@ -212,3 +212,42 @@ fn standard_operator_cfg_value_remains_java_method_for_cfg_checks() {
         assert_verdict(label, &base(ext, extra), cfg, &[], Verdict::Ok(1, 2));
     }
 }
+
+/// TLC puts the root's definitions, constants and their cfg values into its cfg table first,
+/// then replaces with its Java method every definition of a loaded standard module that has
+/// one, a module loaded only by a named INSTANCE included, and only then applies `x <- y`. So
+/// a spec's own `Nat` beside `I == INSTANCE Naturals` is the Java method to the cfg's
+/// INVARIANT, CONSTRAINT and `<-` (exit 151), while `Inv == Nat` still means the spec's.
+/// Checked against TLC 2.19
+#[test]
+fn a_named_instance_java_method_wins_the_cfg_table() {
+    let base = |defs: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS TLC\nVARIABLES x\nInit == x = 0\nNext == x' = x\n{defs}\n====\n"
+        )
+    };
+    for (defs, cfg) in [
+        ("I == INSTANCE Naturals\nNat == x = 0", "INVARIANT Nat\n"),
+        (
+            "I == INSTANCE Naturals\nCONSTANT Nat\nInv == Nat",
+            "CONSTANT Nat = TRUE\nINVARIANT Nat\n",
+        ),
+        ("I == INSTANCE Sequences\nLen == x = 0", "INVARIANT Len\n"),
+        (
+            "I == INSTANCE Naturals\nNat == x = 0\nC == FALSE",
+            "CONSTANT C <- Nat\nINVARIANT C\n",
+        ),
+        ("I == INSTANCE Naturals\nNat == x # 0", "CONSTRAINT Nat\n"),
+        ("I == INSTANCE Naturals\nNat == Next", "INVARIANT Nat\n"),
+        (
+            "I == INSTANCE Naturals\nNat == x = 0\nC == FALSE\nInv == C",
+            "CONSTANT C <- Nat\nINVARIANT Inv\n",
+        ),
+    ] {
+        let cfg = format!("INIT Init\nNEXT Next\n{cfg}");
+        assert_verdict(defs, &base(defs), &cfg, &[], Verdict::Error(151));
+    }
+    let defs = "I == INSTANCE Naturals\nNat == x = 0\nInv == Nat";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    assert_verdict(defs, &base(defs), cfg, &[], Verdict::Ok(1, 2));
+}

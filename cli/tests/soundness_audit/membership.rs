@@ -118,3 +118,87 @@ fn nested_powerset_membership_stays_fast() {
     let cfg = "INIT Init\nNEXT Next\n";
     assert_verdict("nested powerset", tla, cfg, &[], Verdict::Ok(1, 2));
 }
+
+/// A packed sequence's membership in `S1 \X ... \X Sn`, `[D -> S]` and `Seq(S)` tests an
+/// element only where the sequence is that long and every element before it was inside, as
+/// TLC's `member` stops at a length that differs or the first element outside; a function set
+/// compares the sequence's domain 1..Len(s) with D first, which stops on keys TLC cannot
+/// compare. Checked against TLC 2.19
+#[test]
+fn packed_sequence_membership_tests_only_reached_elements() {
+    let grow = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES s\nInit == s = <<2>>\nNext == s' = IF Len(s) = 1 THEN Append(s, 3) ELSE s\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for inv in ["s \\notin ({1} \\X {TRUE})", "s \\notin [1..2 -> {1}]"] {
+        assert_verdict(inv, &grow(inv), cfg, &[], Verdict::Ok(2, 3));
+    }
+    // the second element is reached only in the second state, where `3 \in {TRUE}` stops TLC
+    for inv in ["s \\notin ({2} \\X {TRUE})", "s \\notin [1..2 -> {TRUE}]"] {
+        assert_verdict(
+            inv,
+            &grow(inv),
+            cfg,
+            &[],
+            Verdict::ErrorTrace(76, "s", &["<<2>>", "<<2, 3>>"]),
+        );
+    }
+    let inv = "s \\notin [{\"key\"} -> {2}]";
+    assert_verdict(inv, &grow(inv), cfg, &[], Verdict::Error(75));
+    let empty = "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES s\nInit == s \\in {<<>>, <<2>>}\nNext == s' = IF Len(s) = 0 THEN Append(s, 2) ELSE s\nInv == IF Len(s) = 0 THEN s \\in Seq({TRUE}) ELSE TRUE\n====\n";
+    assert_verdict("empty sequence in Seq", empty, cfg, &[], Verdict::Ok(2, 4));
+    let model = "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES s\nCONSTANTS a_A, u\nInit == s = <<u>>\nNext == s' = IF Len(s) = 1 THEN Append(s, a_A) ELSE s\nInv == s \\notin Seq(Nat)\n====\n";
+    let model_cfg = "INIT Init\nNEXT Next\nCONSTANTS a_A = a_A u = u\nINVARIANT Inv\n";
+    assert_verdict(
+        "untyped model value first in Seq(Nat)",
+        model,
+        model_cfg,
+        &[],
+        Verdict::Ok(2, 3),
+    );
+}
+
+/// TLC's sets of functions take a value only as their own `member` converts it: `Seq(S)` a
+/// function on exactly 1..n, `S1 \X S2` one too, finding any other function on integers
+/// outside, `[f : S]` a function on strings, and `[D -> S]` any function whose domain equals
+/// D, compared member by member. Any other value, and keys TLC cannot compare with D's, stop
+/// it, and `x \in SUBSET S` compares each element of x with S's as `x \subseteq S` does.
+/// Checked against TLC 2.19
+#[test]
+fn function_set_membership_converts_values_as_tlc_does() {
+    let one = |inv: &str| {
+        format!(
+            "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x\nInit == x = 0\nNext == x' = x\nInv == {inv}\n====\n"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for inv in [
+        "[i \\in {2} |-> x] \\notin Seq({0})",
+        "[field |-> x] \\notin Seq({0})",
+        "[a |-> x, b |-> x] \\notin ({0} \\X {0})",
+        "[i \\in {\"a\", \"b\"} |-> x] \\notin ({0} \\X {0})",
+        "[a |-> x, b |-> x] \\notin ({x} \\X {x})",
+        "[a |-> x] \\notin [1..1 -> {0}]",
+        "x = 0 /\\ ([a |-> 1] \\notin [1..1 -> {0}])",
+        "<<x>> \\notin [a: {x}]",
+    ] {
+        assert_verdict(inv, &one(inv), cfg, &[], Verdict::Error(75));
+    }
+    for inv in [
+        "[i \\in {2, 3} |-> x] \\notin ({0} \\X {0})",
+        "[i \\in {\"a\"} |-> x] \\in [a: {0}]",
+        "x = 0 /\\ (<<>> \\notin [a: {0}])",
+    ] {
+        assert_verdict(inv, &one(inv), cfg, &[], Verdict::Ok(1, 2));
+    }
+    let mask = "---- MODULE M ----\nEXTENDS Integers, Sequences, TLC\nVARIABLES x\nInit == x = {1}\nNext == x' = {2}\nInv == x \\notin SUBSET {TRUE}\n====\n";
+    assert_verdict(
+        "bitmask in SUBSET {TRUE}",
+        mask,
+        cfg,
+        &[],
+        Verdict::Error(75),
+    );
+}

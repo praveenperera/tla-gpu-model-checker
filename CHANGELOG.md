@@ -53,6 +53,8 @@
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
 - A state holding a set TLC cannot fingerprint, such as `{1, TRUE}`, stops the check as TLC does instead of passing, and membership in nested sets, `Seq(S)` and `Nat`, `Int` or `STRING` raises TLC's errors.
+- Membership in `Seq(S)`, `S \X T`, `[D -> S]`, `[f : S]` and `SUBSET S` takes a value as TLC does: a sequence's elements are tested only up to its length and its first element outside, and a function that is no sequence, a record tested against a product, or a domain TLC cannot compare with `D` raises TLC's error.
+- A standard operator that a loaded module computes in Java, even one loaded only by a named `INSTANCE`, is the Java method wherever the cfg names it (`INVARIANT`, `CONSTRAINT`, `x <- Nat`), as in TLC (exit 151), though the spec defines or declares the same name.
 - An unscoped cfg override reaches a named instance's references to the declaration it overrides, as in TLC, and a PROPERTY conjunct that is FALSE, or a `CONSTANT <-` that fails to compute, is refused at startup (exit 151). `ENABLED`, `TLCGet` and infix `\/` chains no longer make a PROPERTY a false tautology.
 
 ## [0.2.1] - 2026-12-03

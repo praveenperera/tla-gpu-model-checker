@@ -286,6 +286,79 @@ impl CV {
         }
     }
 
+    /// The graph of a function TLC's `toTuple` takes, its values in index order: its domain
+    /// is exactly 1..n
+    pub(crate) fn tuple_graph(&self) -> Option<Vec<CV>> {
+        let g = self.graph()?;
+        FcnDomain::of(g.iter().map(|(k, _)| k))
+            .tuple
+            .then(|| tuple_order(g.iter().map(|(k, _)| k)).map(|i| g[i].1.clone()))
+            .map(Iterator::collect)
+    }
+}
+
+/// What TLC's sets of tuples, sequences and records make of a function by its domain alone
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct FcnDomain {
+    /// `toTuple` takes it: its domain is exactly 1..n, which the empty function's is
+    pub tuple: bool,
+    /// `toRcd` takes it: every key is a string, which holds for the empty function
+    pub record: bool,
+    /// every key is an integer, so a set of tuples finds it outside rather than stopping
+    pub ints: bool,
+}
+
+impl FcnDomain {
+    pub(crate) fn of<'c>(keys: impl IntoIterator<Item = &'c CV>) -> FcnDomain {
+        let (mut ints, mut record, mut all_ints) = (Vec::new(), true, true);
+        for k in keys {
+            match k {
+                CV::Int(i) => {
+                    ints.push(*i);
+                    record = false;
+                }
+                CV::Str(_) => all_ints = false,
+                _ => (all_ints, record) = (false, false),
+            }
+        }
+        ints.sort_unstable();
+        FcnDomain {
+            tuple: all_ints && ints.iter().zip(1..).all(|(&k, i)| k == i),
+            record,
+            ints: all_ints,
+        }
+    }
+}
+
+/// The positions of a tuple's keys 1..n in index order
+pub(crate) fn tuple_order<'c>(
+    keys: impl IntoIterator<Item = &'c CV>,
+) -> impl Iterator<Item = usize> {
+    let mut at: Vec<(i64, usize)> = keys
+        .into_iter()
+        .enumerate()
+        .map(|(i, k)| match k {
+            CV::Int(n) => (*n, i),
+            _ => (i64::MAX, i),
+        })
+        .collect();
+    at.sort_unstable();
+    at.into_iter().map(|(_, i)| i)
+}
+
+/// TLC's test that a function on the domain `dom` has the domain `d` of `[d -> r]`
+/// (`SetEnumValue.equals`): sets of different sizes are unequal, and sets of one size compare
+/// their sorted members pairwise, stopping on two it cannot compare, as `1` and `"a"`
+pub(crate) fn fn_domain_eq(dom: &CV, d: &CV, ord: &TlcOrder) -> R<bool> {
+    if eq_stops(d, dom, ord) {
+        return Err(eval_error(format!(
+            "Attempted to check equality of the domain {dom} of a function with {d}"
+        )));
+    }
+    set_eq(dom, d)
+}
+
+impl CV {
     /// The rank of a value's kind, which orders values of different kinds: an untyped model
     /// value first, as TLC orders it before any other value, tuples, records and functions
     /// as one kind, since TLC compares them as functions, and listed and described finite
@@ -719,8 +792,9 @@ impl CV {
                     // ("Attempted to check if the typed model value a_A is an element of")
                     _ => self.wrong_kind(s),
                 },
-                Sym::Seq(e) => match self {
-                    CV::Tup(xs) => {
+                // TLC takes only a function on 1..n, stopping on any other
+                Sym::Seq(e) => match self.tuple_graph() {
+                    Some(xs) => {
                         for x in xs {
                             if !x.member(e, ord)? {
                                 return Ok(false);
@@ -728,15 +802,14 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    // TLC converts no other value to a sequence
-                    _ => self.wrong_kind(s),
+                    None => self.wrong_kind(s),
                 },
                 Sym::FuncSet(d, c) => {
                     let Some(g) = self.graph() else {
                         return self.outside_fn_set();
                     };
                     let dom = CV::set(g.iter().map(|(k, _)| k.clone()).collect());
-                    if !set_eq(&dom, d)? {
+                    if !fn_domain_eq(&dom, d, ord)? {
                         return Ok(false);
                     }
                     let keys: Vec<&CV> = g.iter().map(|(k, _)| k).collect();
@@ -815,8 +888,16 @@ impl CV {
                         (None, missing) => Ok(!missing),
                     }
                 }
-                Sym::RecSet(fs) => match self {
-                    CV::Rec(rf) => {
+                // TLC takes only a function whose keys are all strings, stopping on any other
+                Sym::RecSet(fs) => match self.graph() {
+                    Some(g) if FcnDomain::of(g.iter().map(|(k, _)| k)).record => {
+                        let rf: Vec<(String, CV)> = g
+                            .into_iter()
+                            .filter_map(|(k, v)| match k {
+                                CV::Str(n) => Some((n, v)),
+                                _ => None,
+                            })
+                            .collect();
                         if rf.len() != fs.len() {
                             return Ok(false);
                         }
@@ -858,9 +939,6 @@ impl CV {
                             (None, missing) => Ok(!missing),
                         }
                     }
-                    // the empty tuple is the record with no fields to TLC
-                    CV::Tup(xs) if xs.is_empty() => Ok(fs.is_empty()),
-                    // TLC converts no other value to a record
                     _ => self.wrong_kind(s),
                 },
                 Sym::Cup(ss) => {
@@ -881,8 +959,10 @@ impl CV {
                     let range = CV::set(g.iter().map(|(_, v)| v.clone()).collect());
                     Ok(set_eq(&dom, b)? && set_eq(&range, b)?)
                 }
-                Sym::Product(ss) => match self {
-                    CV::Tup(xs) if xs.len() == ss.len() => {
+                // TLC takes a tuple, finds any other function on integers outside, and stops
+                // on any other value
+                Sym::Product(ss) => match (self.tuple_graph(), self.graph()) {
+                    (Some(xs), _) if xs.len() == ss.len() => {
                         for (x, s) in xs.iter().zip(ss) {
                             if !x.member(s, ord)? {
                                 return Ok(false);
@@ -890,15 +970,12 @@ impl CV {
                         }
                         Ok(true)
                     }
-                    CV::Tup(_) => Ok(false),
-                    // a function of integers other than 1..n, and an untyped model value,
-                    // TLC finds in no set of tuples
-                    CV::Fun(kv) if kv.iter().all(|(k, _)| matches!(k, CV::Int(_))) => Ok(false),
-                    CV::Model(m) if model_type(m).is_none() => Ok(false),
-                    // TLC takes no other value
-                    _ => Err(eval_error(format!(
-                        "{self}, which is no tuple, tested for membership in {s}"
+                    (Some(_), _) => Ok(false),
+                    (None, Some(g)) if FcnDomain::of(g.iter().map(|(k, _)| k)).ints => Ok(false),
+                    (None, Some(_)) => Err(eval_error(format!(
+                        "Attempted to check if non-tuple {self} is in the set of tuples {s}"
                     ))),
+                    (None, None) => self.wrong_kind(s),
                 },
             },
             _ => Err(format!("membership in a non-set {s}")),
@@ -1068,6 +1145,29 @@ impl SortShape {
             }
             (a, b) if a == b && a != SortShape::Bad => a,
             _ => SortShape::Bad,
+        }
+    }
+
+    /// Whether `c` unifies with this shape, `!self.unify(SortShape::of(c)).bad()`, for a shape
+    /// that is not bad itself, without building `c`'s shape for a scalar or a tuple
+    pub(crate) fn takes(&self, c: &CV) -> bool {
+        match (self, c) {
+            // an untyped model value's shape is Any, which leaves this one as it is
+            (_, CV::Model(m)) if model_type(m).is_none() => true,
+            (SortShape::Bool, CV::Bool(_))
+            | (SortShape::Int, CV::Int(_))
+            | (SortShape::Str, CV::Str(_)) => true,
+            (SortShape::Model(t), CV::Model(m)) => model_type(m) == Some(*t),
+            (SortShape::Bool | SortShape::Int | SortShape::Str | SortShape::Model(_), _) => false,
+            // a tuple's keys are integers, and a key only one side has keeps its own shape
+            (SortShape::Fun(dom, kv), CV::Tup(xs)) => {
+                (xs.is_empty() || dom.takes(&CV::Int(1)))
+                    && xs.iter().zip(1..).all(|(x, i)| match kv.get(&CV::Int(i)) {
+                        Some(s) => s.takes(x),
+                        None => !SortShape::of(x).bad(),
+                    })
+            }
+            (s, c) => !s.clone().unify(SortShape::of(c)).bad(),
         }
     }
 

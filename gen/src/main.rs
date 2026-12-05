@@ -2948,6 +2948,7 @@ fn front(args: &Args) -> Result<Front> {
     refuse_written_reads(&modules, &cfg, &root_overridden, &sources.levels)?;
     let standard_substs =
         resolve_standard_substitutions(&mut modules, &scopes, &mut cfg, &uses.standard_defs)?;
+    let java_methods = java_methods(&uses.standard_defs, standard_substs, &cfg.substitutions);
     // the definition the cfg names (through a `<-`) as its module wrote it, before the
     // module-scoped overrides replace its body
     let written = |n: &String| {
@@ -3032,6 +3033,7 @@ fn front(args: &Args) -> Result<Front> {
     for n in modules
         .iter()
         .flat_map(|m| m.constants.iter().chain(m.defs.iter().map(|d| &d.name)))
+        .filter(|n| !java_methods.contains_key(*n))
     {
         let target = match cfg.substitutions.iter().find(|(x, _)| x == n) {
             Some((_, y))
@@ -3121,19 +3123,6 @@ fn front(args: &Args) -> Result<Front> {
         }
         if found {
             tables.push((name, cfg_cv(v)));
-        }
-    }
-    // standard module operators that no user definition, declared constant or explicit `<-`
-    // substitution replaces remain Java methods in TLC's top-level cfg table even when the cfg
-    // gives them an expression-level value (`CONSTANT Nat = TRUE`); an explicit `x <- StdOp`
-    // also binds `x` to that Java method
-    let mut java_methods = standard_substs;
-    for s in &uses.standard_defs {
-        let user = modules.iter().any(|m| m.defs.iter().any(|d| d.name == *s));
-        let declared = modules.iter().any(|m| m.constants.contains(s));
-        let explicit_sub = cfg.substitutions.iter().any(|(x, _)| x == s);
-        if !user && !declared && !explicit_sub {
-            java_methods.insert(s.clone(), s.clone());
         }
     }
     cfg.substitutions.extend(standard_values);
@@ -6161,9 +6150,27 @@ fn resolve_standard_substitutions(
     let lowered = |x: &str| spelling(x).filter(|_| operator_symbol(x));
     let standard =
         |x: &str| lowered(x).filter(|l| !defined.contains(*l) && standard_defs.contains(*l));
-    // a standard operator named by a word, which no definition of the spec's shadows
-    let named_standard =
-        |y: &str| !operator_symbol(y) && !defined.contains(y) && standard_defs.contains(y);
+    // a standard operator named by a word: TLC reads the right side of `x <- y` from its cfg
+    // table after the Java methods replaced every definition of their names, so a definition
+    // of the spec's own of that name does not shadow it there (see `java_methods`)
+    let named_standard = |y: &str| !operator_symbol(y) && standard_defs.contains(y);
+    // what the generator calls the standard operator y by: y itself, or where a definition
+    // of the spec's hides it, a named instance's copy of it taking the k arguments x does
+    let standard_ref = |x: &str, y: &str, k: usize| -> Result<String> {
+        if !defined.contains(y) {
+            return Ok(y.to_string());
+        }
+        modules
+            .iter()
+            .flat_map(|md| md.defs.iter().map(move |d| (md, d)))
+            .find(|(md, d)| standard_copy(scopes, md, d) == Some(y) && d.params.len() == k)
+            .map(|(_, d)| d.name.clone())
+            .ok_or_else(|| {
+                eyre!(
+                    "CONSTANT {x} <- {y}: TLC binds {x} to the standard Java operator {y}, which a definition of the spec named {y} hides from the generator"
+                )
+            })
+    };
     // a symbol the spec defines, by the name its lowered definition has
     let spec_symbol = |x: &mut String| {
         if let Some(l) = lowered(x).filter(|l| defined.contains(*l)) {
@@ -6250,8 +6257,10 @@ fn resolve_standard_substitutions(
             }
             // TLC calls the Java operator with as many arguments as x takes, whatever its own
             // arity, so two replacements by it may take different numbers of them
+            let target = standard_ref(x, y, k)?;
             let name = format!("{}/{k}", cfg::table_name(y));
-            named.push((std::mem::replace(y, name.clone()), k, name));
+            *y = name.clone();
+            named.push((target, k, name));
         }
     }
     // the root module, loaded after every module it reads
@@ -6310,6 +6319,29 @@ fn resolve_standard_substitutions(
         }
     }
     Ok(standard_substs)
+}
+
+/// The names TLC's top-level cfg table (`Defns`) holds a standard Java method for, each with
+/// that method's name. `SpecProcessor` puts the root's declarations and definitions, and the
+/// cfg's values for them, into the table first, then overrides with its Java method every
+/// definition of a loaded module that has one, however the module was loaded (EXTENDS or an
+/// INSTANCE, named or not), and only then applies the cfg's `x <- y`, which reads `y` from the
+/// table. So a Java method wins over a definition or a constant of the spec of the same name
+/// and over a value the cfg gives it, and only `x <- y` for the name itself replaces it, while
+/// `x <- StdOp` binds `x` to the Java method. An expression naming the spec's own definition
+/// still means that definition, as SANY resolved it
+fn java_methods(
+    standard_defs: &HashSet<String>,
+    standard_substs: HashMap<String, String>,
+    substitutions: &[(String, String)],
+) -> HashMap<String, String> {
+    let mut java = standard_substs;
+    for s in standard_defs {
+        if !substitutions.iter().any(|(x, _)| x == s) {
+            java.insert(s.clone(), s.clone());
+        }
+    }
+    java
 }
 
 /// The standard operator whose own declaration a named instance copied as `d` (`I!+`), which
