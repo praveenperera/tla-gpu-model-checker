@@ -1324,11 +1324,22 @@ pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Re
     Ok(Rendered { text, json: Value::Array(steps) })
 }
 
+/// An initial state a check fails on
+pub enum Initial<'a, St> {
+    /// One the search keeps
+    Kept(&'a St),
+    /// The one at this index of `SpecMeta::init_pruned`, which the CONSTRAINT prunes
+    Pruned(usize),
+}
+
 /// The initial state `state` that falsifies the state-predicate conjunct of PROPERTY
 /// `property`, as TLC prints it inside its message, and its one-state trace
-pub fn render_initial_property<P: Spec>(property: &str, state: &P::St) -> Result<Rendered> {
+pub fn render_initial_property<P: Spec>(property: &str, state: Initial<'_, P::St>) -> Result<Rendered> {
     crate::progress::pause();
-    let shown = Shown::Kept(state);
+    let shown = match state {
+        Initial::Kept(s) => Shown::Kept(s),
+        Initial::Pruned(j) => Shown::Init(j),
+    };
     let text = format!(
         "Error: Property {property} is violated by the initial state:\n{}\n\n",
         shown.text::<P>()?
