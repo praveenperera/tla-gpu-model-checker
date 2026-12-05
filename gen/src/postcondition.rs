@@ -132,7 +132,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // a run that stopped with an error after its initial states checks nothing after it, but
     // TLC evaluated the predicates on each initial state and each successor it met first, so
     // one that failed on any of them, which the witness log holds up to the run's error,
-    // stopped TLC before that error
+    // stopped TLC before that error; a log that cannot tell leaves that unknown
     if req["after_error"].as_bool() == Some(true) {
         let log = req["possible_log"].as_str().map(Path::new);
         let workers = g.builtins.workers() as u64;
@@ -140,15 +140,10 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
             || Err("the run kept no witness log".into()),
             |log| possible::count(&g, &cfg, &preds, log, &models, workers),
         );
-        // Init's copies are all computed before the search, whatever the log could tell
-        let stopped = match met {
-            Ok(_) => Ok(()),
-            Err(possible::Uncounted::Inexact(_)) => possible::init_failure(&g, &cfg, &preds),
-            Err(e) => Err(e),
-        };
-        let results = match stopped {
-            Ok(()) | Err(possible::Uncounted::Inexact(_)) => Vec::new(),
-            Err(possible::Uncounted::Stops(s)) => vec![possible_stop(&preds, &s)],
+        let results = match possible::Replay::of(&g, &cfg, &preds, met) {
+            possible::Replay::Clean(_) => Vec::new(),
+            possible::Replay::Stops(s) => vec![possible_stop(&preds, &s)],
+            possible::Replay::Unknown(why) => vec![possible_unknown(&preds, &why)],
         };
         std::fs::write(
             &args.out,
@@ -179,14 +174,15 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     // what TLC counted, when the cfg names a _POSSIBLE: over the run's witness log, unless
     // the run kept none it could count as TLC does
     let counts = (!preds.is_empty()).then(|| {
-        match (&req["possible_log"], &req["possible_missing"], foreign) {
+        let counted = match (&req["possible_log"], &req["possible_missing"], foreign) {
             (.., Some(why)) => Err(possible::Uncounted::Inexact(why)),
             (_, Value::String(why), _) => Err(possible::Uncounted::Inexact(why.clone())),
             (Value::String(log), ..) => {
                 possible::count(&g, &cfg, &preds, Path::new(log), &models, workers)
             }
             _ => Err("the run kept no witness log".into()),
-        }
+        };
+        possible::Replay::of(&g, &cfg, &preds, counted)
     });
     g.builtins.set_finished(Finished {
         mode: req["mode"].as_str().unwrap_or("bfs").to_string(),
@@ -200,10 +196,10 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         named_unknown: search_sets_named(&g, &cfg, None).then(|| {
             "the spec may write a named register as it explores, whose value warpspec does not keep".to_string()
         }),
-        possible: counts.as_ref().map(|c| {
-            c.as_ref()
-                .map(|c| possible::record(&preds, c))
-                .map_err(|u| u.message())
+        possible: counts.as_ref().map(|r| match r {
+            possible::Replay::Clean(c) => Ok(possible::record(&preds, c)),
+            possible::Replay::Stops(s) => Err(s.message()),
+            possible::Replay::Unknown(why) => Err(why.clone()),
         }),
     });
 
@@ -215,7 +211,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     let mut stopped = false;
     // a predicate that fails where TLC evaluates it, or prints there, stops TLC there, so
     // TLC checks nothing after it
-    if let Some(Err(possible::Uncounted::Stops(s))) = &counts {
+    if let Some(possible::Replay::Stops(s)) = &counts {
         results.push(possible_stop(&preds, s));
         stopped = true;
     }
@@ -274,13 +270,13 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     }
     for (i, p) in preds.iter().enumerate().filter(|_| !stopped) {
         let (outcome, message) = match counts.as_ref().expect("counted when there are predicates") {
-            Err(possible::Uncounted::Inexact(why)) => ("refused", Some(why.clone())),
-            Err(possible::Uncounted::Stops(_)) => unreachable!("stopped above"),
-            Ok(c) if c[i].is_none_or(|n| n == 0) => {
+            possible::Replay::Unknown(why) => ("unknown", Some(why.clone())),
+            possible::Replay::Stops(_) => unreachable!("stopped above"),
+            possible::Replay::Clean(c) if c[i].is_none_or(|n| n == 0) => {
                 printed_counts = Some(possible::printed(&preds, c, |n| g.order.rank(n)));
                 ("false", None)
             }
-            Ok(_) => ("true", None),
+            possible::Replay::Clean(_) => ("true", None),
         };
         results.push(json!({"kind": "possible", "name": p.name, "location": p.location, "outcome": outcome, "message": message}));
         if outcome != "true" {
@@ -319,6 +315,16 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
         )?,
     )?;
     Ok(())
+}
+
+/// The result of the `_POSSIBLE` predicates when whether TLC's evaluation of them succeeded
+/// up to where the run stopped is not known (`why`), given as the first's: `unknown`, which
+/// the CLI never lets stand for a TLC verdict TLC may not give
+fn possible_unknown(preds: &[possible::Pred], why: &str) -> Value {
+    let (name, at) = preds
+        .first()
+        .map_or_else(Default::default, |p| (p.name.clone(), p.location.clone()));
+    json!({"kind": "possible", "name": name, "location": at, "outcome": "unknown", "message": why})
 }
 
 /// The result of a `_POSSIBLE` predicate that stops TLC where it evaluates it: `init_error`

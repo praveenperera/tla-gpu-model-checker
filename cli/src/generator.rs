@@ -54,8 +54,9 @@ pub struct GenFlags {
     /// from and `TLCGet("config").seed` reports, as generated, searched and evaluated after
     /// the run alike; `check` sets it from the simulation's seed or the search's `-seed`
     pub seed: u64,
-    /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports
-    pub fp: FpIndex,
+    /// TLC's `-fp` (`--fp`), which `TLCGet("config").fingerprint` reports; without it TLC
+    /// picks one at random, so the generator refuses to read it
+    pub fp: Option<FpIndex>,
     /// TLC's workers (`--workers`), which `TLCGet("config").worker` reports and `_POSSIBLE`'s
     /// and the named registers' copies follow; `check` sets it
     pub workers: TlcWorkers,
@@ -75,9 +76,9 @@ impl Default for TlcWorkers {
     }
 }
 
-/// TLC's `-fp N`: which of its 131 irreducible polynomials fingerprints the states, 0 unless
-/// given, where TLC picks one at random; warpspec's own fingerprints do not depend on it
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+/// TLC's `-fp N`: which of its 131 irreducible polynomials fingerprints the states;
+/// warpspec's own fingerprints do not depend on it
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct FpIndex(u8);
 
 impl FpIndex {
@@ -99,10 +100,11 @@ impl FpIndex {
 fn run_settings(cmd: &mut Command, flags: &GenFlags) {
     cmd.arg("--seed")
         .arg(flags.seed.to_string())
-        .arg("--fp")
-        .arg(flags.fp.get().to_string())
         .arg("--workers")
         .arg(flags.workers.0.to_string());
+    if let Some(fp) = flags.fp {
+        cmd.arg("--fp").arg(fp.get().to_string());
+    }
     if flags.no_deadlock {
         cmd.arg("--no-deadlock");
     }
@@ -783,13 +785,13 @@ pub fn input_key(
     part(&read(cfg)?);
     part(
         format!(
-            "{:?} {} {} {:?} {} {} {} {}",
+            "{:?} {} {} {:?} {} {:?} {} {}",
             flags.ints,
             flags.skip_liveness,
             flags.all_init,
             flags.postconditions,
             flags.seed,
-            flags.fp.get(),
+            flags.fp.map(FpIndex::get),
             flags.workers.0,
             flags.no_deadlock
         )

@@ -120,9 +120,9 @@ struct Args {
     #[arg(long, default_value_t = 0)]
     seed: u64,
     /// TLC's `-fp`: which of TLC's fingerprint polynomials `TLCGet("config").fingerprint`
-    /// reports
-    #[arg(long, default_value_t = 0, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]
-    fp: u8,
+    /// reports; without it TLC picks one at random, so reading it is refused
+    #[arg(long, value_parser = clap::value_parser!(u8).range(0..fp64::POLYS.len() as i64))]
+    fp: Option<u8>,
     /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
     /// register
     #[arg(long, default_value_t = NonZeroUsize::MIN)]
@@ -2685,7 +2685,7 @@ fn builtins_config(
 ) -> Result<const_eval::Config> {
     Ok(const_eval::Config {
         seed: args.seed,
-        fingerprint: fp64::POLYS[usize::from(args.fp)],
+        fingerprint: args.fp.map(|i| fp64::POLYS[usize::from(i)]),
         workers: args.workers,
         deadlock: cfg.check_deadlock && !args.no_deadlock,
         io_dir: args.io_dir.clone().unwrap_or_else(|| PathBuf::from(".")),

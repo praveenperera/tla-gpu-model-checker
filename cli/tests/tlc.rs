@@ -1913,6 +1913,100 @@ fn possible_failures_come_before_what_the_search_finds_after() {
     }
 }
 
+/// A `_POSSIBLE` predicate TLC may have failed on before what the search found, where the
+/// witness log cannot say, stops the check rather than giving a verdict TLC does not give.
+/// TLC 2026.11.28: HiddenWitness's W fails on x = 1 before the pruned x = 2 (exit 14);
+/// UnknownNext's P fails on x = 1 before Next's Assert (exit 75); EarlyInit's P fails on the
+/// initial x = 0 before Inv on x = 1 (exit 75)
+#[test]
+fn an_unknown_possible_replay_stops_before_the_search_verdict() {
+    let cases = [
+        (
+            "HiddenWitness",
+            "Error: _POSSIBLE W: a successor the CONSTRAINT prunes fails a check, and which of the other successors TLC generated before it is not known, so whether TLC stopped evaluating it before what the check found is not known\n",
+            "Invariant Good is violated",
+        ),
+        (
+            "UnknownNext",
+            "Error: _POSSIBLE P: it cannot be evaluated: membership in a non-set 1, so whether TLC stopped evaluating it before what the check found is not known\n",
+            "LATE",
+        ),
+        (
+            "EarlyInit",
+            "Error: _POSSIBLE P: it cannot be evaluated: membership in a non-set 1, so whether TLC stopped evaluating it before what the check found is not known\n",
+            "Invariant Inv is violated",
+        ),
+    ];
+    for backend in BACKENDS {
+        for (spec, stop, hidden) in cases {
+            let spec = format!("{DIR}/{spec}");
+            let out = tlc_on(backend, &repo(), &["-workers", "1", &spec]);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(1), "{backend} {spec}: {text}");
+            assert!(text.contains(stop), "{backend} {spec}: {text}");
+            assert!(!text.contains(hidden), "{backend} {spec}: {text}");
+        }
+    }
+}
+
+/// Without -fp TLC picks its fingerprint polynomial at random, so a spec that reads it is
+/// refused, while the config record's other fields still read (TLC 2026.11.28: FpDefault
+/// exits 0 under -fp 0, 12 under -fp 1 and either without; FpMode exits 0)
+#[test]
+fn a_fingerprint_tlc_picks_at_random_is_refused() {
+    for backend in BACKENDS {
+        let run = |args: &[&str], spec: &str| {
+            let spec = format!("{DIR}/{spec}");
+            let out = tlc_on(
+                backend,
+                &repo(),
+                &[&["-workers", "1"][..], args, &[spec.as_str()]].concat(),
+            );
+            (out.status.code(), stdout(&out))
+        };
+        let (code, text) = run(&[], "FpDefault");
+        assert_eq!(code, Some(1), "{backend}: {text}");
+        assert!(
+            text.contains("TLCGet(\"config\").fingerprint: TLC picks its fingerprint polynomial at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -fp N (0 to 130)"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&["-fp", "0"], "FpDefault");
+        assert_eq!(code, Some(0), "{backend}: {text}");
+        let (code, text) = run(&["-fp", "1"], "FpDefault");
+        assert_eq!(code, Some(12), "{backend}: {text}");
+        assert!(
+            text.contains("Error: Invariant Inv is violated by the initial state:\nx = \"-2699332217222594175\"\n"),
+            "{backend}: {text}"
+        );
+        let (code, text) = run(&[], "FpMode");
+        assert_eq!(code, Some(0), "{backend}: {text}");
+    }
+}
+
+/// -view stops printing the trace at the first state whose VIEW fails to evaluate, with that
+/// error, and the violation's exit code stands (TLC 2026.11.28 prints state 1 as `1`, then
+/// `The second argument of \div is 0.`, exit 12). The JIT does not run a VIEW, so the
+/// default backend, the rustc runner, checks it
+#[test]
+fn view_printing_stops_at_a_state_whose_view_fails() {
+    for backend in [None, Some("rustc")] {
+        let spec = format!("{DIR}/BadView");
+        let args = ["-workers", "1", "-view", spec.as_str()];
+        let out = match backend {
+            Some(b) => tlc_on(b, &repo(), &args),
+            None => tlc(&args),
+        };
+        let text = stdout(&out);
+        assert_eq!(out.status.code(), Some(12), "{backend:?}: {text}");
+        assert!(
+            text.contains("Error: Invariant Inv is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\n1\nError: TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: integer overflow or division by zero in 1 \\div 0\n"),
+            "{backend:?}: {text}"
+        );
+        assert!(!text.contains("State 2:"), "{backend:?}: {text}");
+        assert!(!text.contains("x = 0"), "{backend:?}: {text}");
+    }
+}
+
 /// A -dumpTrace whose file Java cannot open is TLC's POSTCONDITION that writes it failing,
 /// which stops the dumps and POSTCONDITIONs after it; the json dump makes the directories
 /// its path names, the tla one does not (TLC 2026.11.28)

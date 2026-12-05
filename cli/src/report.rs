@@ -85,6 +85,16 @@ pub struct Timings {
     pub total_s: f64,
 }
 
+/// A counterexample state whose VIEW fails to evaluate under `-view`, where TLC stops
+/// printing the trace with that error
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewError {
+    /// The state's place in the trace, from 0, after at least one state that prints
+    pub state: std::num::NonZeroUsize,
+    /// TLC's error
+    pub message: String,
+}
+
 /// Everything known about a check before its verdict
 #[derive(Debug)]
 pub struct Draft {
@@ -121,6 +131,9 @@ pub struct Draft {
     /// prints a VIEW value that is no tuple of the variables, so TLC prints the next line, or
     /// closes the message, right after it
     pub trace_bare_end: bool,
+    /// Where `-view` stops printing `trace_text`: the first state whose VIEW fails to
+    /// evaluate, as TLC stops printing there with that error
+    pub view_error: Option<ViewError>,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
@@ -171,6 +184,7 @@ impl Draft {
             lasso_trace: None,
             trace_text: None,
             trace_bare_end: false,
+            view_error: None,
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,

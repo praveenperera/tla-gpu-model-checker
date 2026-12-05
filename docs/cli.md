@@ -38,7 +38,8 @@ Without `--cpu` or `--gpu`, a check runs on the GPU when there is one and the mo
 - The GPU runs the plain breadth-first search and `--simulate`. `--continue`, `--dfid`, `--checkpoint`, `--coverage`, `--dump-dot`, `--dump-states`, `VIEW` and TLC's runtime operators (`TLCGet`, `TLCSet`, `Print`) run on the CPU, as do the checks on states a `CONSTRAINT` prunes in a model whose liveness `PROPERTIES` a GPU checks. A model with `PROPERTIES` simulates on the CPU unless `--skip-liveness`.
 - TLC's state counters while states are explored, such as `TLCGet("distinct")`, are refused. A `POSTCONDITION` reads the finished run's counters.
 - `_POSSIBLE` is counted only by the CPU's breadth-first search, so `--gpu`, `--simulate`, `--continue`, `--dfid`, `--compact`, `--spill` and checkpoints are refused with it. What depends on TLC's exploration order, worker timing or prints as it explores is refused rather than guessed (see [architecture.md](architecture.md#_possible)).
-- `TLCGet("config")` reports polynomial 0 without `-fp` and seed 0 for a search without `-seed`, where TLC picks both at random.
+- Without `-fp`, TLC picks its fingerprint polynomial at random, so a spec that reads `TLCGet("config").fingerprint`, or the whole `TLCGet("config")` record, is refused until `-fp N` (0 to 130) gives one; its other fields, such as `.mode`, `.worker` and `.seed`, still read. A search without `-seed` reports seed 0, where TLC picks one at random.
+- A `_POSSIBLE` predicate TLC may have failed on before the violation or error the search found, where warpspec cannot tell, stops the check (exit 1) rather than reporting what TLC may not.
 
 ### Output
 
@@ -95,7 +96,7 @@ warpspec tlc -help
 
 It always uses TLC's 32-bit integers (`--tlc-ints`). It runs `-coverage`, `-dump`, `-dump dot`, `-dumpTrace json|tla` and `-difftrace`; [architecture.md](architecture.md#exit-codes-and-tlcs-command-line) lists where its output differs from TLC's.
 
-`-postCondition MOD!OP` checks an operator of another module once the check is done, before the cfg's `_POSSIBLE` predicates and `POSTCONDITION`s. `-userFile FILE` sends what `Print` and `PrintT` print to `FILE`, `-view` prints each counterexample state as the cfg's `VIEW` of it, and `-fp N` and `-seed N` are what `TLCGet("config")` reports, all as TLC does.
+`-postCondition MOD!OP` checks an operator of another module once the check is done, before the cfg's `_POSSIBLE` predicates and `POSTCONDITION`s. `-userFile FILE` sends what `Print` and `PrintT` print to `FILE`, `-view` prints each counterexample state as the cfg's `VIEW` of it, stopping at a state whose `VIEW` fails to evaluate with that error, and `-fp N` and `-seed N` are what `TLCGet("config")` reports, all as TLC does.
 
 Under `SYMMETRY`, `warpspec tlc` checks temporal `PROPERTIES` over the reduced graph as TLC does, with TLC's warning that this can miss violations. Its one option of its own, `--sound-symmetry-liveness`, checks them over every state as `warpspec check` does.
 

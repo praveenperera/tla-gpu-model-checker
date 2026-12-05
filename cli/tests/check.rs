@@ -11054,14 +11054,18 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
         "[aril |-> \"0\", deadlock |-> FALSE, depth |-> 7, install |-> \"\", mode |-> \"simulate\", sched |-> \"random\", seed |-> \"42\", traces |-> 4, worker |-> 1]",
         "{v}"
     );
-    let (_, p, v) = printed("Post", "PostConfig", &["--threads", "2"]);
-    let bfs = p[0].as_str().expect("a line");
+    // a search's record holds the fingerprint polynomial, which TLC picks at random without
+    // -fp, so it is refused, while its other fields read
+    let (code, _, v) = printed("Post", "PostConfig", &["--threads", "2"]);
+    assert_eq!(code, Some(1), "{v}");
     assert!(
-        bfs.contains("mode |-> \"bfs\"")
-            && bfs.contains("worker |-> 2")
-            && bfs.contains("deadlock |-> FALSE"),
+        v.to_string()
+            .contains("TLC picks its fingerprint polynomial at random"),
         "{v}"
     );
+    let (code, p, v) = printed("Post", "PostConfigFields", &["--threads", "2"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(p[0], "<<\"bfs\", 2, FALSE>>", "{v}");
 
     // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering
     let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];

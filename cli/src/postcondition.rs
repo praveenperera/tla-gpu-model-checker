@@ -63,6 +63,10 @@ pub enum Holds {
     FailedAtInit(String),
     /// The generator cannot evaluate it, for this reason, where TLC would
     Refused(String),
+    /// For a `_POSSIBLE` predicate, whether every evaluation of it TLC made up to where the
+    /// check stopped succeeded is not known, for this reason, so neither is whether TLC
+    /// stopped there before anything the check found
+    Unknown(String),
 }
 
 impl Checked {
@@ -73,7 +77,7 @@ impl Checked {
         let (name, at) = (&self.name, &self.location);
         match (&self.holds, self.kind) {
             // TLC stops its search there, before checking anything after the run
-            (Holds::True | Holds::Refused(_) | Holds::FailedAtInit(_), _)
+            (Holds::True | Holds::Refused(_) | Holds::FailedAtInit(_) | Holds::Unknown(_), _)
             | (Holds::Failed(_), AfterKind::Possible) => None,
             (Holds::False, AfterKind::Possible) => Some(format!(
                 "The _POSSIBLE predicate {name} at {at} was never witnessed.\nOthers may be unwitnessed too; only witnessed predicates appear with a\nnon-zero count in the record printed above.\nSee https://explain.tlapl.us/possible-conditions for additional details."
@@ -139,11 +143,23 @@ impl PostconditionReport {
                 (Holds::Refused(m), AfterKind::Postcondition) => {
                     Some(format!("POSTCONDITION {}: {m}", c.name))
                 }
-                (Holds::Refused(m), AfterKind::Possible) => {
+                (Holds::Refused(m) | Holds::Unknown(m), AfterKind::Possible) => {
                     Some(format!("_POSSIBLE {}: {m}", c.name))
                 }
                 _ => None,
             })
+        })
+    }
+
+    /// Why whether TLC stopped on a `_POSSIBLE` predicate before what the check found is not
+    /// known, when it is not: such a check gives no verdict of TLC's
+    pub fn unknown(&self) -> Option<String> {
+        self.checked.iter().find_map(|c| match &c.holds {
+            Holds::Unknown(m) => Some(format!(
+                "_POSSIBLE {}: {m}, so whether TLC stopped evaluating it before what the check found is not known",
+                c.name
+            )),
+            _ => None,
         })
     }
 
@@ -173,6 +189,7 @@ impl PostconditionReport {
                     Holds::Failed(m) => ("failed", Some(m)),
                     Holds::FailedAtInit(m) => ("failed_at_init", Some(m)),
                     Holds::Refused(m) => ("refused", Some(m)),
+                    Holds::Unknown(m) => ("unknown", Some(m)),
                 };
                 json!({ "kind": c.kind.name(), "name": c.name, "location": c.location, "outcome": outcome, "message": message })
             })
@@ -325,7 +342,7 @@ pub fn apply(
                 if let Some(e) = report.init_failure() {
                     fail_at_init(e, dumps, draft, verdict);
                     draft.postcondition = Some(report);
-                } else if let Some(why) = report.stopped_search() {
+                } else if let Some(why) = report.stopped_search().or_else(|| report.unknown()) {
                     *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why).with_hint(
                         "remove the _POSSIBLE entry from the cfg to check the model without it",
                     ));
@@ -391,9 +408,15 @@ pub fn apply(
         }
     };
     let finished_clean = matches!(verdict, Verdict::Passed(_) | Verdict::Simulated);
+    // TLC may have stopped on a predicate before the violation the search found, which is
+    // then not TLC's verdict; a -continue search's violations stand, its refusal reported
+    let found_unknown = match verdict {
+        Verdict::Passed(_) | Verdict::Simulated | Verdict::Violations { .. } => None,
+        _ => report.unknown(),
+    };
     if let Some(e) = report.init_failure() {
         fail_at_init(e, dumps, draft, verdict);
-    } else if let Some(why) = report.stopped_search() {
+    } else if let Some(why) = report.stopped_search().or(found_unknown) {
         // TLC would have stopped at that state, before whatever the search went on to find
         *verdict = Verdict::Stopped(
             Stop::new(StopKind::Generation, why)
@@ -629,6 +652,7 @@ fn parse(v: &Value) -> Result<PostconditionReport, String> {
                 Some("error") => Holds::Failed(text(r, "message")),
                 Some("init_error") => Holds::FailedAtInit(text(r, "message")),
                 Some("refused") => Holds::Refused(text(r, "message")),
+                Some("unknown") => Holds::Unknown(text(r, "message")),
                 o => return Err(format!("POSTCONDITION: unknown outcome {o:?}")),
             };
             Ok(Checked {

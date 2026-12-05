@@ -23,4 +23,6 @@ Config == PrintT(TLCGet("config"))
 \* fails at 2 without bounding x, so the search runs to 3 past it under -continue
 NotTwo == x # 2
 Totals == PrintT(<<TLCGet("distinct"), TLCGet("diameter"), TLCGet("stats").generated, Cardinality(CounterExample.state)>>)
+\* the config record's fields but the fingerprint, which TLC picks at random without -fp
+ConfigFields == PrintT(<<TLCGet("config").mode, TLCGet("config").worker, TLCGet("config").deadlock>>)
 ====

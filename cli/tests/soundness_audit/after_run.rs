@@ -124,3 +124,128 @@ Check == TLCGet(\"generated\") > 0 /\\ JsonDeserialize(\"{0}\")[1]
         assert_eq!(v["violation"]["property"], "Check", "{b}: {v}");
     }
 }
+
+/// TLC (2026.11.28): WITNESS ERROR generating x = 1, exit 14, before the pruned x = 2 that
+/// fails Good; the witness log cannot say which successor TLC generated first
+const HIDDEN_WITNESS: &str = "---- MODULE HiddenWitness ----
+EXTENDS TLC, Naturals
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \\/ (x' = 2)
+Good == x # 2
+W == IF x = 1 THEN Assert(FALSE, \"WITNESS\") ELSE TRUE
+====
+";
+
+/// TLC (2026.11.28): P fails on the initial x = 0 before Inv fails on x = 1, exit 75; warpspec
+/// cannot evaluate P on x = 1, so which initial state TLC computed first is not known
+const EARLY_INIT: &str = "---- MODULE EarlyInit ----
+EXTENDS TLC, Naturals
+VARIABLE x
+Init == x \\in {0, 1}
+Next == UNCHANGED x
+P == IF x = 0 THEN Assert(FALSE, \"FIRST\") ELSE x \\in 1
+Inv == x # 1
+====
+";
+
+#[test]
+fn an_unknown_possible_replay_stops_rather_than_report_the_violation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        for (name, tla, cfg) in [
+            (
+                "HiddenWitness",
+                HIDDEN_WITNESS,
+                "INIT Init\nNEXT Next\nCONSTRAINT Good\nINVARIANT Good\n_POSSIBLE W\n",
+            ),
+            (
+                "EarlyInit",
+                EARLY_INIT,
+                "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n",
+            ),
+        ] {
+            let (code, v) = check(dir.path(), name, tla, cfg, b);
+            assert_eq!(code, Some(1), "{b} {name}: {v}");
+            assert_eq!(v["result"], "stopped", "{b} {name}: {v}");
+            assert!(v["violation"].is_null(), "{b} {name}: {v}");
+            let checked = &v["postcondition"]["checked"][0];
+            assert_eq!(checked["kind"], "possible", "{b} {name}: {v}");
+            assert_eq!(checked["outcome"], "unknown", "{b} {name}: {v}");
+        }
+    }
+}
+
+/// `--no-trace` hides the counterexample from the dumps as from the report, as before the
+/// dumps were written among the POSTCONDITIONs
+#[test]
+fn a_hidden_trace_is_dumped_nowhere() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE Hidden ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == x' = 1
+Inv == x = 0
+====
+";
+    for b in BACKENDS {
+        let (spec, conf) = write_spec(
+            dir.path(),
+            "Hidden",
+            tla,
+            "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+        );
+        let dump = dir.path().join(format!("{b}.json"));
+        let out = run(&[
+            "check",
+            arg(&spec),
+            arg(&conf),
+            "--cpu",
+            "--cpu-backend",
+            b,
+            "--threads",
+            "1",
+            "--tlc-ints",
+            "--no-trace",
+            "--dump-trace-json",
+            arg(&dump),
+            "--json",
+        ]);
+        let v = json(&out);
+        assert_eq!(out.status.code(), Some(12), "{b}: {v}");
+        assert!(v["trace"].is_null(), "{b}: {v}");
+        assert!(!dump.exists(), "{b}: {v}");
+    }
+}
+
+/// TLC picks its fingerprint polynomial at random unless -fp gives one, so `warpspec check`,
+/// which takes no -fp, refuses to read it, and still reads the config record's other fields
+#[test]
+fn a_random_fingerprint_is_refused_and_the_other_fields_read() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spec = |field: &str, value: &str| {
+        format!(
+            "---- MODULE Fp ----
+EXTENDS TLC
+VARIABLE x
+Init == x = TLCGet(\"config\").{field}
+Next == UNCHANGED x
+Inv == x = {value}
+====
+"
+        )
+    };
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "Fp", &spec("mode", "\"bfs\""), cfg, b);
+        assert_eq!(code, Some(0), "{b}: {v}");
+        let (code, v) = check(dir.path(), "Fp", &spec("fingerprint", "\"0\""), cfg, b);
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert!(
+            v.to_string()
+                .contains("TLC picks its fingerprint polynomial at random"),
+            "{b}: {v}"
+        );
+    }
+}

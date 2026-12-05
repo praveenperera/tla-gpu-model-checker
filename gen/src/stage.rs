@@ -9123,6 +9123,28 @@ impl<'a> Gen<'a> {
         }
     }
 
+    /// `TLCGet("config").f`, read as that one field, so a field TLC picks at random that the
+    /// run did not give, the fingerprint polynomial without `-fp`, refuses only what reads
+    /// it; None for anything else, which the rest of the evaluator reads
+    fn config_field(&self, env: &Env<'a>, r: &'a Ast, f: &str) -> Option<R<CV>> {
+        let Ast::Apply(n, args) = r else {
+            return None;
+        };
+        // the call `apply_op` leaves to the evaluator's own TLCGet, which no definition takes
+        let builtin = match n.strip_prefix(STANDARD) {
+            Some(n) => n == "TLCGet",
+            None => {
+                n == "TLCGet"
+                    && lookup(env, n).is_none()
+                    && matches!(self.user_call(env, n, args), Ok(None))
+            }
+        };
+        match args.as_slice() {
+            [Ast::Str(k)] if builtin && k == "config" => self.builtins.config_field(f),
+            _ => None,
+        }
+    }
+
     fn apply_op(&self, cx: &mut Cx, env: &Env<'a>, n: &str, args: &'a [Ast]) -> R<V> {
         if let Some(n) = n.strip_prefix(STANDARD) {
             return self.apply_standard(cx, env, n, args);
@@ -12220,10 +12242,13 @@ impl<'a> Gen<'a> {
                 }
                 return self.ev_apply(cx, env, f, args);
             }
-            Ast::Field(r, f) => {
-                let rv = self.ev(cx, env, r)?;
-                self.field(cx, &rv, f)?
-            }
+            Ast::Field(r, f) => match self.config_field(env, r, f) {
+                Some(v) => V::C(v?),
+                None => {
+                    let rv = self.ev(cx, env, r)?;
+                    self.field(cx, &rv, f)?
+                }
+            },
             Ast::Tuple(xs) => {
                 let mut vs = Vec::new();
                 for x in xs {

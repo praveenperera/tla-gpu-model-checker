@@ -29,8 +29,8 @@ pub struct Config {
     /// The seed `RandomElement` draws from, which `TLCGet("config").seed` reports
     pub seed: u64,
     /// The polynomial TLC fingerprints states with, which `TLCGet("config").fingerprint`
-    /// reports
-    pub fingerprint: i64,
+    /// reports; None when the run did not give it, where TLC picks one at random
+    pub fingerprint: Option<i64>,
     /// TLC's workers, which `TLCGet("config").worker` reports and each keep a copy of every
     /// register
     pub workers: NonZeroUsize,
@@ -72,7 +72,7 @@ impl Default for Config {
     fn default() -> Self {
         Self {
             seed: 0,
-            fingerprint: crate::fp64::POLYS[0],
+            fingerprint: None,
             workers: NonZeroUsize::MIN,
             deadlock: true,
             io_dir: PathBuf::from("."),
@@ -83,6 +83,15 @@ impl Default for Config {
             run: Vec::new(),
         }
     }
+}
+
+/// Why a field of `TLCGet("config")` the run did not give cannot be read: TLC picks it at
+/// random
+fn unpicked(field: &str) -> String {
+    format!(
+        "TLCGet(\"config\").{field}: TLC picks its fingerprint polynomial at random unless the command line gives one, so the value it reports is not known; give warpspec tlc -fp N (0 to {})",
+        crate::fp64::POLYS.len() - 1
+    )
 }
 
 /// What kind of evaluation a frame is, which decides what `TLCGet` reads there
@@ -1163,7 +1172,7 @@ impl Builtins {
                     .ok_or_else(|| eval_error(format!("TLCGet({i}) of a register never set")))
             }
             CV::Str(s) => match s.as_str() {
-                "config" => Ok(self.config()),
+                "config" => self.config(),
                 "level" | "diameter" | "distinct" | "generated" | "queue" | "duration" => {
                     if !self.in_assume() {
                         return Err(per_state(
@@ -1208,7 +1217,7 @@ impl Builtins {
             ));
         };
         match s.as_str() {
-            "config" => Ok(self.config_of(&run.mode)),
+            "config" => self.config_of(&run.mode),
             // TLC evaluates a POSTCONDITION outside any state
             "level" => Ok(CV::Int(0)),
             // the named registers, each a tuple of its value on each of TLC's workers: those
@@ -1365,13 +1374,32 @@ impl Builtins {
     }
 
     /// `TLCGet("config")`: TLC's breadth-first search, as the generated model runs it
-    fn config(&self) -> CV {
+    fn config(&self) -> R<CV> {
         self.config_of("bfs")
     }
 
-    /// `TLCGet("config")` of a run in TLC's `mode`
-    fn config_of(&self, mode: &str) -> CV {
-        CV::rec(self.config_fields(mode))
+    /// `TLCGet("config")` of a run in TLC's `mode`, refused when a field is one TLC picks at
+    /// random and the run did not give
+    fn config_of(&self, mode: &str) -> R<CV> {
+        let mut fields = Vec::new();
+        for (k, v) in self.config_fields(mode) {
+            fields.push((k.clone(), v.ok_or_else(|| unpicked(&k))?));
+        }
+        Ok(CV::rec(fields))
+    }
+
+    /// `TLCGet("config").name`, read on its own, so that a run that did not give a field TLC
+    /// picks at random still reads the others; None when the record has no such field
+    pub fn config_field(&self, name: &str) -> Option<R<CV>> {
+        let mode = match self.in_post() {
+            true => self.finished.borrow().as_ref()?.mode.clone(),
+            false => "bfs".to_string(),
+        };
+        let (k, v) = self
+            .config_fields(&mode)
+            .into_iter()
+            .find(|(k, _)| k == name)?;
+        Some(v.ok_or_else(|| unpicked(&k)))
     }
 
     /// The workers the run had, which TLC keeps a copy of each register for
@@ -1379,29 +1407,30 @@ impl Builtins {
         self.config.workers.get()
     }
 
-    /// The fields of `TLCGet("config")` in TLC's `mode`; the simulator's has no fingerprint
-    fn config_fields(&self, mode: &str) -> Vec<(String, CV)> {
+    /// The fields of `TLCGet("config")` in TLC's `mode`, None for one TLC picks at random that
+    /// the run did not give; the simulator's has no fingerprint
+    fn config_fields(&self, mode: &str) -> Vec<(String, Option<CV>)> {
         let mut f = vec![
-            ("mode".into(), CV::Str(mode.into())),
-            ("deadlock".into(), CV::Bool(self.config.deadlock)),
-            ("worker".into(), CV::Int(self.workers() as i64)),
+            ("mode".into(), Some(CV::Str(mode.into()))),
+            ("deadlock".into(), Some(CV::Bool(self.config.deadlock))),
+            ("worker".into(), Some(CV::Int(self.workers() as i64))),
             // TLC reports its seed and polynomial as the Java longs they are
             (
                 "seed".into(),
-                CV::Str((self.config.seed as i64).to_string()),
+                Some(CV::Str((self.config.seed as i64).to_string())),
             ),
-            ("install".into(), CV::Str(String::new())),
+            ("install".into(), Some(CV::Str(String::new()))),
         ];
         if mode != "simulate" {
             f.push((
                 "fingerprint".into(),
-                CV::Str(self.config.fingerprint.to_string()),
+                self.config.fingerprint.map(|p| CV::Str(p.to_string())),
             ));
         }
         for (k, v) in &self.config.run {
             match f.iter_mut().find(|(n, _)| n == k) {
-                Some(field) => field.1 = v.clone(),
-                None => f.push((k.clone(), v.clone())),
+                Some(field) => field.1 = Some(v.clone()),
+                None => f.push((k.clone(), Some(v.clone()))),
             }
         }
         f

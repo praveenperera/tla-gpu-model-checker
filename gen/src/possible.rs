@@ -89,6 +89,35 @@ pub fn preds<'a>(
 /// `_Possible!_Counts` leaves out
 pub type Counts = Vec<Option<u64>>;
 
+/// What replaying the run, up to where it stopped, proves about every evaluation of the
+/// predicates TLC made there
+#[derive(Clone, Debug)]
+pub enum Replay {
+    /// Every one succeeded, and each predicate held this often
+    Clean(Counts),
+    /// One stops TLC where it evaluates it
+    Stops(Stop),
+    /// Whether every one succeeded is not known, for this reason, so neither is whether TLC
+    /// stopped on one before anything the run went on to find
+    Unknown(String),
+}
+
+impl Replay {
+    /// What counting the predicates (`counted`) proves. When it cannot tell, Init's copies,
+    /// all of which TLC computes before its search, still tell whether one fails there, which
+    /// stops TLC before anything else
+    pub fn of(g: &Gen, cfg: &Base, preds: &[Pred], counted: Result<Counts, Uncounted>) -> Self {
+        match counted {
+            Ok(c) => Replay::Clean(c),
+            Err(Uncounted::Stops(s)) => Replay::Stops(s),
+            Err(Uncounted::Inexact(why)) => match init_held(g, cfg, preds) {
+                Err(Uncounted::Stops(s)) => Replay::Stops(s),
+                Ok(_) | Err(Uncounted::Inexact(_)) => Replay::Unknown(why),
+            },
+        }
+    }
+}
+
 /// Why the predicates were not counted as TLC counts them
 #[derive(Clone, Debug)]
 pub enum Uncounted {
@@ -133,13 +162,6 @@ impl Stop {
 }
 
 impl Uncounted {
-    pub fn message(&self) -> String {
-        match self {
-            Uncounted::Inexact(m) => m.clone(),
-            Uncounted::Stops(s) => s.message(),
-        }
-    }
-
     /// The same failure, met on an initial state
     fn at_init(self) -> Self {
         match self {
@@ -285,13 +307,6 @@ fn init_held(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<Vec<Vec<Option<bool>
         Some(e) => Err(Uncounted::Stops(e)),
         None => Ok(held),
     }
-}
-
-/// Whether a predicate fails to evaluate on an initial state TLC computes, which stops TLC
-/// there (exit 75) before anything its search would find: the `_POSSIBLE` check of a run
-/// that stopped with an error after its initial states. Ok when none does
-pub fn init_failure(g: &Gen, cfg: &Base, preds: &[Pred]) -> Result<(), Uncounted> {
-    init_held(g, cfg, preds).map(drop)
 }
 
 /// What TLC evaluated the predicates on when an initial state failed an invariant or a

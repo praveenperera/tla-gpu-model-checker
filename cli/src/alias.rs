@@ -16,8 +16,8 @@ use std::path::Path;
 use serde_json::{Value, json};
 
 use crate::generator::{After, AfterCheck};
-use crate::outcome::Verdict;
-use crate::report::Draft;
+use crate::outcome::{Stop, StopKind, Verdict};
+use crate::report::{Draft, ViewError};
 
 /// What the report says about the ALIAS
 #[derive(Clone, Debug, Default, PartialEq)]
@@ -231,6 +231,41 @@ pub fn apply_view(
             return false;
         }
     };
+    // TLC stops printing a trace at the first state it prints through the VIEW that fails to
+    // evaluate, with that error, which a safety counterexample prints after the states
+    // before it; any other is refused rather than printed differently
+    let printed =
+        |i: usize, n: usize| diff.is_none_or(|whole_last| i == 0 || (whole_last && i + 1 == n));
+    let failed_at = |from: usize, n: usize| {
+        (0..n).find(|&i| printed(i, n) && results[from + i]["kind"] == "eval_error")
+    };
+    let trace_len = draft.trace.as_ref().map_or(0, |t| trace_steps(t).len());
+    let lasso = draft.lasso_trace.is_some();
+    let in_trace = (!lasso).then(|| failed_at(0, trace_len)).flatten();
+    let elsewhere = results[if lasso { 0 } else { trace_len }..]
+        .iter()
+        .find(|r| r["kind"] == "eval_error");
+    // the failing state's place in a safety trace, or None for one anywhere else
+    let failure = match (in_trace, elsewhere) {
+        (Some(i), _) => Some((Some(i), &results[i])),
+        (None, Some(r)) => Some((None, r)),
+        (None, None) => None,
+    };
+    if let Some((at, r)) = failure {
+        let message = r["message"].as_str().unwrap_or_default().to_string();
+        match at.and_then(std::num::NonZeroUsize::new) {
+            Some(state) => draft.view_error = Some(ViewError { state, message }),
+            None => {
+                *verdict = Verdict::Stopped(Stop::new(
+                    StopKind::Generation,
+                    format!(
+                        "-view: the VIEW fails to evaluate on a state of the counterexample ({message}), where TLC stops printing it, which warpspec reproduces only after a safety counterexample's first state"
+                    ),
+                ));
+                return false;
+            }
+        }
+    }
     let saved = (draft.trace_text.clone(), verdict.clone());
     let mut at = 0;
     let mut blocks = |n: usize| -> Vec<String> {

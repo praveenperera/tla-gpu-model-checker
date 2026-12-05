@@ -62,20 +62,27 @@ impl View {
         }
     }
 
-    /// The VIEW of `state` as `--eval-alias` reports it under `-view`: the state's text, and
-    /// for a state it cannot print why (`kind` "refused"), which then prints its variables
+    /// The VIEW of `state` as `--eval-alias` reports it under `-view`: the state's text; for
+    /// a state whose VIEW fails to evaluate, TLC's error (`kind` "eval_error"), where TLC
+    /// stops printing the trace; and for a state it cannot print, why (`kind` "refused"),
+    /// which then prints its variables
     pub fn step(&self, g: &Gen, state: &[(String, CV)]) -> Value {
+        let raw = |m: &str| {
+            let refused = Aliased::Refused(m.to_string());
+            print(&refused, state)
+                .expect("a state's variables print")
+                .text
+        };
         match self.text(g, state) {
             Ok(text) => json!({"kind": "view", "text": text}),
-            Err(m) => {
-                let refused = Aliased::Refused(m.clone());
-                let p = print(&refused, state).expect("a state's variables print");
-                json!({"kind": "refused", "message": m, "text": p.text})
+            Err(Unprinted::Fails(m)) => {
+                json!({"kind": "eval_error", "message": m, "text": raw(&m)})
             }
+            Err(Unprinted::Refused(m)) => json!({"kind": "refused", "message": m, "text": raw(&m)}),
         }
     }
 
-    fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, String> {
+    fn text(&self, g: &Gen, state: &[(String, CV)]) -> Result<String, Unprinted> {
         let over: Rc<BTreeMap<String, V>> = Rc::new(
             state
                 .iter()
@@ -104,9 +111,10 @@ impl View {
         }
     }
 
-    fn eval(&self, g: &Gen, over: &Rc<BTreeMap<String, V>>) -> Result<CV, String> {
+    fn eval(&self, g: &Gen, over: &Rc<BTreeMap<String, V>>) -> Result<CV, Unprinted> {
         let name = &self.name;
-        let cannot = |why: &str| format!("-view: VIEW {name} cannot be printed: {why}");
+        let cannot =
+            |why: &str| Unprinted::Refused(format!("-view: VIEW {name} cannot be printed: {why}"));
         let mut cx = Cx {
             over: Some(over.clone()),
             ..Default::default()
@@ -114,16 +122,11 @@ impl View {
         let v =
             g.ev(&mut cx, &None, &self.def.body)
                 .map_err(|m| match m.strip_prefix(EVAL_ERROR) {
-                    Some(m) => cannot(&format!(
-                        "evaluating it fails ({m}), where TLC's printing stops"
-                    ))
-                    .to_string(),
+                    Some(m) => Unprinted::Fails(m.to_string()),
                     None => cannot(&m),
                 })?;
         if let Some(m) = cx.failed.take() {
-            return Err(cannot(&format!(
-                "evaluating it fails ({m}), where TLC's printing stops"
-            )));
+            return Err(Unprinted::Fails(m));
         }
         if !cx
             .checks
@@ -141,6 +144,14 @@ impl View {
             )),
         }
     }
+}
+
+/// Why a state does not print through the VIEW
+enum Unprinted {
+    /// Evaluating it fails with TLC's error, which stops TLC printing the trace there
+    Fails(String),
+    /// The generator cannot evaluate it, for this reason, where TLC would
+    Refused(String),
 }
 
 /// How deep [`printed`] follows definitions, past which a value prints normalized

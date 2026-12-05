@@ -338,8 +338,12 @@ pub fn run(mut opts: CheckOptions) -> Report {
             let diffed = crate::alias::apply_view(&check, diff, &mut draft, &mut verdict);
             trace_output.diff &= !diffed;
         }
-        // the dumps hold the states as they print, through the ALIAS
-        let dumps = pending.insert(trace_output.render(&opts.generator.libs, &draft, &verdict));
+        // the dumps hold the states as they print, through the ALIAS; a trace the check hides
+        // is dumped nowhere, the POSTCONDITIONs' place for the dumps included
+        let dumps = pending.insert(match hide_trace {
+            true => Vec::new(),
+            false => trace_output.render(&opts.generator.libs, &draft, &verdict),
+        });
         // TLC evaluates the POSTCONDITIONs over the counterexample as it printed it, aliased
         if postconditions {
             let log = opts.diagnostics.possible_log.as_deref();

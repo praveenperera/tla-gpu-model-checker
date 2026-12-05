@@ -27,7 +27,7 @@ use crate::outcome::{
     Verdict,
 };
 use crate::progress;
-use crate::report::{self, Draft, Mode, Report};
+use crate::report::{self, Draft, Mode, Report, ViewError};
 use crate::runner::{self, DumpFormat, StateDump};
 use crate::symmetry_liveness::SymmetryRequest;
 use crate::trace_dump::{ModuleName, TraceFormat, TraceOutput};
@@ -100,7 +100,8 @@ Options:
   -seed N             with -simulate, the seed of every random choice; a search
                       reports it as the config record's seed
   -fp N               which of TLC's 131 fingerprint polynomials the config record's
-                      fingerprint reports; warpspec fingerprints states its own way
+                      fingerprint reports; warpspec fingerprints states its own way, and
+                      without -fp refuses to read it, as TLC picks one at random
   -checkpoint MIN     save the search every MIN minutes into -metadir; 0 saves none
                       [default: 0, where TLC's is 30]
   -recover DIR        resume the search a checkpoint in DIR saved
@@ -254,8 +255,9 @@ pub struct Invocation {
     /// `TLCGet("config").seed` reports it
     pub seed: Option<u64>,
     /// `-fp N`: warpspec fingerprints the states its own way, but
-    /// `TLCGet("config").fingerprint` reports TLC's polynomial N
-    pub fp: FpIndex,
+    /// `TLCGet("config").fingerprint` reports TLC's polynomial N; without it TLC picks one at
+    /// random, so reading it is refused
+    pub fp: Option<FpIndex>,
     /// The last `-userFile FILE`, where what Print and PrintT print goes instead of the
     /// standard output; reading the command line created, and so truncated, each one given,
     /// as TLC does, before it reads the options after it
@@ -349,7 +351,7 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
         trace_output: TraceOutput::default(),
         postconditions: Vec::new(),
         seed: None,
-        fp: FpIndex::default(),
+        fp: None,
         user_file: None,
         ignored: Vec::new(),
         lib_first: Vec::new(),
@@ -402,13 +404,13 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
             }
             "-fp" => {
                 let v = value("-fp")?;
-                inv.fp = v.parse().ok().and_then(FpIndex::new).ok_or_else(|| {
+                inv.fp = Some(v.parse().ok().and_then(FpIndex::new).ok_or_else(|| {
                     bad(
                         "-fp",
                         &v,
                         format!("expected an integer from 0 to {}", FpIndex::MAX),
                     )
-                })?;
+                })?);
             }
             "-checkpoint" => {
                 let v = value("-checkpoint")?;
@@ -1545,8 +1547,11 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         v => failure(
             out,
             v,
-            draft.trace_text.as_deref(),
-            draft.trace_bare_end,
+            Trace {
+                text: draft.trace_text.as_deref(),
+                bare_end: draft.trace_bare_end,
+                view_error: draft.view_error.as_ref(),
+            },
             dfid,
             &draft.notes,
         ),
@@ -1794,9 +1799,12 @@ fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
     failure(
         out,
         &f.failure.verdict(),
-        f.trace_text.as_deref(),
         // -view never applies: -continue is refused under a VIEW
-        false,
+        Trace {
+            text: f.trace_text.as_deref(),
+            bare_end: false,
+            view_error: None,
+        },
         dfid,
         notes,
     );
@@ -1809,18 +1817,24 @@ fn found_failure(out: &mut Lines, f: &Found, dfid: bool, notes: &[String]) {
     }
 }
 
-/// TLC's messages for one failure: what failed, then the counterexample in `trace_text`, the
-/// runner's TLC-format trace, when there is one
-/// with `bare_end` when its last state prints with no newline after it
-fn failure(
-    out: &mut Lines,
-    v: &Verdict,
-    trace_text: Option<&str>,
+/// A failure's counterexample as TLC prints it
+struct Trace<'a> {
+    /// The runner's TLC-format trace, when there is one
+    text: Option<&'a str>,
+    /// Its last state prints with no newline after it
     bare_end: bool,
-    dfid: bool,
-    notes: &[String],
-) {
-    let steps = trace_text.map(|t| steps(t, bare_end)).unwrap_or_default();
+    /// Where `-view` stops printing it, with TLC's error
+    view_error: Option<&'a ViewError>,
+}
+
+/// TLC's messages for one failure: what failed, then its counterexample
+fn failure(out: &mut Lines, v: &Verdict, trace: Trace, dfid: bool, notes: &[String]) {
+    let Trace {
+        text: trace_text,
+        bare_end,
+        view_error,
+    } = trace;
+    let mut steps = trace_text.map(|t| steps(t, bare_end)).unwrap_or_default();
     // the newline that ends a violating initial state's text, unless it prints bare
     let end = if bare_end { "" } else { "\n" };
     // the state a runner prints inside its message when an initial state fails
@@ -1999,6 +2013,11 @@ fn failure(
     if matches!(v, Verdict::Violated { .. }) && steps.len() == 1 {
         return;
     }
+    // TLC chose its message over the whole trace, then stops printing it at the state whose
+    // VIEW fails to evaluate, with that error
+    if let Some(e) = view_error {
+        steps.truncate(e.state.get());
+    }
     for step in steps {
         out.push(match step {
             // TLC's depth-first search prints a deadlocked behavior's states without actions
@@ -2025,6 +2044,16 @@ fn failure(
                 ..Msg::new(2122, Class::State, format!("{n}: Back to state: {label}\n"))
             },
         });
+    }
+    if let Some(e) = view_error {
+        out.push(Msg::new(
+            CODE_GENERAL,
+            Class::Error,
+            format!(
+                "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: {}",
+                e.message
+            ),
+        ));
     }
 }
 
@@ -2427,11 +2456,13 @@ mod tests {
             let inv = parsed(&[flag, v, "S"]).unwrap_or_else(|e| panic!("{flag} {v}: {e}"));
             assert_eq!(inv.ignored[0].0, flag);
         }
-        // -fp is parsed, for the config record's fingerprint
+        // -fp is parsed, for the config record's fingerprint, which TLC picks at random
+        // without it
         for v in ["0", "130"] {
             let inv = parsed(&["-fp", v, "S"]).unwrap_or_else(|e| panic!("-fp {v}: {e}"));
-            assert_eq!(inv.fp.get().to_string(), v);
+            assert_eq!(inv.fp.map(|f| f.get().to_string()).as_deref(), Some(v));
         }
+        assert_eq!(parsed(&["S"]).expect("no -fp").fp, None);
         for v in ["0", "2147483647"] {
             assert!(
                 parsed(&["-coverage", v, "S"]).is_ok_and(|inv| inv.coverage),

@@ -166,8 +166,8 @@
               "name": { "type": "string" },
               "location": { "type": "string", "description": "Where its definition is, as TLC names it" },
               "outcome": {
-                "enum": ["true", "false", "failed", "failed_at_init", "refused"],
-                "description": "failed: evaluating it raised an error, as TLC's would (for a _POSSIBLE predicate, on a state the search met, where TLC stops its search with that error); failed_at_init: a _POSSIBLE predicate's evaluation raised an error on an initial state, which is the check's error (possible_evaluation); refused: warpspec cannot evaluate it"
+                "enum": ["true", "false", "failed", "failed_at_init", "refused", "unknown"],
+                "description": "failed: evaluating it raised an error, as TLC's would (for a _POSSIBLE predicate, on a state the search met, where TLC stops its search with that error); failed_at_init: a _POSSIBLE predicate's evaluation raised an error on an initial state, which is the check's error (possible_evaluation); refused: warpspec cannot evaluate it; unknown: for a _POSSIBLE predicate, whether TLC's evaluation of it succeeded up to where the check stopped is not known, so the check stops"
               },
               "message": { "type": ["string", "null"], "description": "Why it failed or was refused" }
             }
