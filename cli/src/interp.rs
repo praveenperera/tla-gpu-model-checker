@@ -386,7 +386,9 @@ pub(crate) fn fallback(
                 }
                 found
             }
-            Ok(Some(found)) => Verdict::Stopped(
+            Ok(Some(found)) => stop_compiled(
+                report,
+                after,
                 Stop::new(
                     StopKind::Runner,
                     format!(
@@ -435,7 +437,7 @@ pub(crate) fn fallback(
                 t.outcome = Outcome::Fallback;
                 t.reason = Some(why);
             }
-            Verdict::Stopped(stop)
+            stop_compiled(report, after, stop)
         }
         _ => {
             report.tier0 = tried.tier0.map(|t| Tier0 {
@@ -461,10 +463,20 @@ fn error_message(v: &warpspec_interp::Verdict) -> String {
     }
 }
 
+/// Replaces a rejected or superseded compiled verdict with `stop`, clearing its derived
+/// public trace, stop totals, and post-search hooks together while leaving any raw compiled
+/// output in `report.runner` as diagnostic data
+fn stop_compiled(report: &mut Draft, after: &mut Option<AfterCheck>, stop: Stop) -> Verdict {
+    report.clear_verdict_outputs();
+    *after = None;
+    Verdict::Stopped(stop)
+}
+
 /// The compiled pipeline's verdict `v` on a cold check, unless tier 0 met an evaluation
 /// error TLC raises too and handed it on, and `v` is no error or one TLC exits with another
-/// code for: the two disagree, and the check stops rather than give an answer TLC does not
-pub(crate) fn agree(report: &Draft, v: Verdict) -> Verdict {
+/// code for: the two disagree, and the check stops rather than give an answer TLC does not,
+/// clearing the rejected compiled trace and derived outputs together
+pub(crate) fn agree(report: &mut Draft, after: &mut Option<AfterCheck>, v: Verdict) -> Verdict {
     let Some(met) = report.tier0.as_ref().and_then(|t| t.handed.as_ref()) else {
         return v;
     };
@@ -486,16 +498,15 @@ pub(crate) fn agree(report: &Draft, v: Verdict) -> Verdict {
         Verdict::Error(_) => format!("an error TLC exits {} for", v.exit_code()),
         v => format!("`{}`", v.label()),
     };
-    Verdict::Stopped(
-        Stop::new(
-            StopKind::Runner,
-            format!(
-                "the tier-0 interpreter met an evaluation error TLC raises{tlc} ({}), where the \
-                 compiled pipeline found {found}; the two disagree, so the check gives neither",
-                met.message
-            ),
-        )
-        .with_hint("check this spec with TLC"),
+    let message = format!(
+        "the tier-0 interpreter met an evaluation error TLC raises{tlc} ({}), where the \
+         compiled pipeline found {found}; the two disagree, so the check gives neither",
+        met.message
+    );
+    stop_compiled(
+        report,
+        after,
+        Stop::new(StopKind::Runner, message).with_hint("check this spec with TLC"),
     )
 }
 
@@ -824,5 +835,48 @@ mod tests {
             json(&checked),
             serde_json::json!({"outcome": "checked", "seconds": 0.0})
         );
+    }
+
+    #[test]
+    fn rejecting_a_compiled_verdict_clears_public_traces_and_keeps_runner_diagnostics() {
+        let mut draft = Draft::new(None);
+        draft.tier0 = Some(Tier0 {
+            outcome: Outcome::Declined,
+            reason: Some("it met an evaluation error".into()),
+            seconds: 0.01,
+            handed: Some(Handed {
+                message: "evaluating Inv: type mismatch".into(),
+                exit: Some(75),
+            }),
+        });
+        draft.trace = Some(serde_json::json!([{"state": 1, "vars": {"x": 0}}]));
+        draft.lasso_trace = Some(serde_json::json!({"stem": [], "cycle": []}));
+        draft.trace_text = Some("Error: Invariant Inv is violated.\nState 1:\nx = 0".into());
+        draft.stopped_bfs = Some(StoppedBfs::Compiled(BfsTotals {
+            depth: 1,
+            generated: 1,
+            distinct: 1,
+            queue: 1,
+            init: None,
+        }));
+        draft.runner = Some(serde_json::json!({"violation": {"name": "Inv"}, "trace": []}));
+        let mut after = None;
+
+        let verdict = agree(
+            &mut draft,
+            &mut after,
+            Verdict::Violated {
+                property: "Inv".into(),
+            },
+        );
+        assert!(matches!(
+            verdict,
+            Verdict::Stopped(ref s) if s.kind == StopKind::Runner
+        ));
+        assert!(draft.trace.is_none());
+        assert!(draft.lasso_trace.is_none());
+        assert!(draft.trace_text.is_none());
+        assert!(draft.stopped_bfs.is_none());
+        assert!(draft.runner.is_some());
     }
 }

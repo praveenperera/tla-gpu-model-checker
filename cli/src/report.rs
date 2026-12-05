@@ -197,6 +197,22 @@ impl Draft {
             auto_widen: None,
         }
     }
+
+    /// Drops the counterexample trace fields that belong to a verdict the check no longer reports
+    pub fn clear_trace(&mut self) {
+        self.trace = None;
+        self.lasso_trace = None;
+        self.trace_text = None;
+    }
+
+    /// Drops the public verdict-derived outputs (traces, stop totals, alias and postcondition
+    /// reports) while keeping any raw compiled output in `runner` and `runner_log` as diagnostics
+    pub fn clear_verdict_outputs(&mut self) {
+        self.clear_trace();
+        self.stopped_bfs = None;
+        self.alias = None;
+        self.postcondition = None;
+    }
 }
 
 impl Report {

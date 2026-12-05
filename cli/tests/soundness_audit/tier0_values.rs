@@ -67,6 +67,16 @@ fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
     assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
     let v = assert_tlc("TypedSetTail", "auto", &Tlc::Stopped("runner"));
     assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
+    assert!(v["trace"].is_null(), "{v}");
+    // when the compiled tier produces a counterexample trace that disagrees with tier 0's
+    // evaluation error, the agreement stop drops the rejected trace and lasso trace too
+    let v = assert_tlc("RejectedTrace", "interp", &Tlc::Evaluation);
+    assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
+    let v = assert_tlc("RejectedTrace", "auto", &Tlc::Stopped("runner"));
+    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
+    assert!(v["violation"].is_null(), "{v}");
+    assert!(v["trace"].is_null(), "rejected trace leaked: {v}");
+    assert!(v["lasso_trace"].is_null(), "{v}");
     // ToString of a set TLC cannot list is TLC's error, which both tiers raise
     let v = assert_tlc("TlcEvalUnlisted", "interp", &Tlc::Evaluation);
     assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
@@ -165,4 +175,59 @@ fn an_interval_past_the_set_bound_is_walked_never_a_false_error() {
     for module in ["LargeSubset", "SubsetDeadline"] {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
     }
+}
+
+#[test]
+fn let_aliases_assign_variables_identically_across_every_cpu_run() {
+    // LET aliases in Next, Init, ENABLED, chained LETs, operator-shadowed LETs, membership
+    // assignments, UNCHANGED, and LHS LET wrappers match TLC on every backend and storage mode
+    let step = [json!({ "x": 0 }), json!({ "x": 1 })];
+    for module in ["LetAssign", "LetInitAssign", "LetChainedAssign"] {
+        assert_every_run(
+            module,
+            &[],
+            &Expect::everywhere(Tlc::Violated("Inv", &step)),
+        );
+    }
+    // the generator refuses a LET wrapper directly on Init's LHS, so tier 0 answers it
+    assert_every_run(
+        "LetLhsAssign",
+        &[],
+        &Expect {
+            tier0: Tlc::Violated("Inv", &step),
+            compiled: Tlc::Refused,
+            compact: Tlc::Refused,
+        },
+    );
+    assert_every_run(
+        "EnabledLet",
+        &[],
+        &Expect::everywhere(Tlc::Passed((2, 3, 2))),
+    );
+    let shadow = [json!({ "x": 0, "y": 0 }), json!({ "x": 1, "y": 2 })];
+    assert_every_run(
+        "LetArgShadow",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &shadow)),
+    );
+    let in_step = [json!({ "x": 0 }), json!({ "x": 2 })];
+    assert_every_run(
+        "LetInAssign",
+        &[],
+        &Expect::everywhere(Tlc::Violated("Inv", &in_step)),
+    );
+    assert_every_run(
+        "LetUnchangedAssign",
+        &[],
+        &Expect::everywhere(Tlc::Passed((1, 3, 1))),
+    );
+    assert_every_run(
+        "LetLhsUnchanged",
+        &[],
+        &Expect {
+            tier0: Tlc::Passed((1, 2, 1)),
+            compiled: Tlc::Refused,
+            compact: Tlc::Refused,
+        },
+    );
 }

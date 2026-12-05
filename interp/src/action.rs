@@ -269,12 +269,15 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     /// The variable an assignment's left side names, when it is one this mode assigns and
     /// it is not yet assigned
-    fn target(&self, lhs: &'p Expr, env: &Env<'p>) -> Option<u32> {
-        let i = match (self.var_of(lhs, env, false, 0)?, self.init) {
-            ((i, true), false) | ((i, false), true) => i,
-            _ => return None,
+    fn target(&self, lhs: &'p Expr, env: &Env<'p>) -> R<Option<u32>> {
+        let Some((i, primed)) = self.var_of(lhs, env, false)? else {
+            return Ok(None);
         };
-        self.next[i as usize].is_none().then_some(i)
+        let i = match (primed, self.init) {
+            (true, false) | (false, true) => i,
+            _ => return Ok(None),
+        };
+        Ok(self.next[i as usize].is_none().then_some(i))
     }
 
     /// The function constructor `f` evaluates to, with the frames it is evaluated in, when TLC
@@ -311,25 +314,69 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
         })
     }
 
-    /// The variable `e` names, and whether primed: through the definitions an INSTANCE
-    /// substitutes for its parameters, which are calls of a definition that is a variable,
-    /// and through an operator's parameter passed one, as `Set(x')` passes `x'` for `p` to
-    /// assign in `p = 1`
-    fn var_of(&self, e: &'p Expr, env: &Env<'p>, primed: bool, fuel: u32) -> Option<(u32, bool)> {
+    /// Follows zero-argument definitions, local LET aliases, `LET ... IN` wrappers, and
+    /// operator arguments to the underlying expression in its own frame, stopping at the
+    /// evaluator's depth limit so a cycle or deep chain is refused rather than misreported as
+    /// a TLC evaluation error
+    fn resolve_alias(&self, e: &'p Expr, env: Env<'p>) -> R<(&'p Expr, Env<'p>)> {
+        let _g = self.m.enter()?;
         match e {
-            Expr::Var(i) => Some((*i, primed)),
-            Expr::Primed(i) if !primed => Some((*i, true)),
-            Expr::Prime(x) if !primed => self.var_of(x, env, true, fuel),
-            Expr::Call(id, args) if args.is_empty() && fuel < 8 => {
-                self.var_of(&self.m.prog.ops[*id as usize].body, &None, primed, fuel + 1)
-            }
-            Expr::Local(s) if fuel < 8 => match lookup(env, *s) {
-                (Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _), _) => {
-                    self.var_of(x, &tenv.clone(), primed, fuel + 1)
+            Expr::Call(id, args) if args.is_empty() => {
+                let op = &self.m.prog.ops[*id as usize];
+                if op.params.is_empty() && !op.kept {
+                    return self.resolve_alias(&op.body, None);
                 }
-                _ => None,
-            },
-            _ => None,
+            }
+            Expr::Local(s) => {
+                let (b, frame) = lookup(&env, *s);
+                match b {
+                    Binding::Thunk(x, tenv) | Binding::Arg(x, tenv, _) => {
+                        return self.resolve_alias(x, tenv.clone());
+                    }
+                    Binding::Let(d, ..) if d.params.is_empty() => {
+                        return self.resolve_alias(&d.body, Some(frame.clone()));
+                    }
+                    Binding::Op(Closure::Global(id)) => {
+                        let op = &self.m.prog.ops[*id as usize];
+                        if op.params.is_empty() && !op.kept {
+                            return self.resolve_alias(&op.body, None);
+                        }
+                    }
+                    Binding::Op(Closure::Let(d, f)) if d.params.is_empty() => {
+                        return self.resolve_alias(&d.body, Some(f.clone()));
+                    }
+                    _ => {}
+                }
+            }
+            Expr::Let(g, body) => {
+                let fenv = let_frame(g, &env, LetFrom::Action);
+                return self.resolve_alias(body, fenv);
+            }
+            _ => {}
+        }
+        Ok((e, env))
+    }
+
+    /// The variable `e` names, and whether primed: through zero-argument definitions (such as
+    /// an INSTANCE substitution), local LET aliases in their own frames, and operator
+    /// arguments such as `Set(x')` passing `x'` for `p` to assign in `p = 1`
+    fn var_of(&self, e: &'p Expr, env: &Env<'p>, primed: bool) -> R<Option<(u32, bool)>> {
+        let (e, env) = self.resolve_alias(e, env.clone())?;
+        match e {
+            Expr::Var(i) => Ok(Some((*i, primed))),
+            Expr::Primed(i) => {
+                if primed {
+                    return Err(Fault::unsupported("a primed expression inside a prime"));
+                }
+                Ok(Some((*i, true)))
+            }
+            Expr::Prime(x) => {
+                if primed {
+                    return Err(Fault::unsupported("a primed expression inside a prime"));
+                }
+                self.var_of(x, &env, true)
+            }
+            _ => Ok(None),
         }
     }
 
@@ -600,7 +647,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             Expr::Eq(lhs, rhs) => {
                 let act = act.fix();
-                if let Some(i) = self.target(lhs, env) {
+                if let Some(i) = self.target(lhs, env)? {
                     let v = {
                         let cx = self.cx();
                         self.m.eval(rhs, env, &cx)?.normalized(self.m.budget())?
@@ -611,7 +658,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             }
             Expr::In(lhs, set) => {
                 let act = act.fix();
-                if let Some(i) = self.target(lhs, env) {
+                if let Some(i) = self.target(lhs, env)? {
                     let s = {
                         let cx = self.cx();
                         self.m.eval(set, env, &cx)?
@@ -763,31 +810,12 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
     /// itself, as `C <- Ref` with `Ref == C` does, stops at the evaluator's depth limit
     fn flatten_unchanged(&self, x: &'p Expr, env: &Env<'p>, out: &mut Vec<Same<'p>>) -> R<()> {
         let _g = self.m.enter()?;
-        match x {
+        let (e, eenv) = self.resolve_alias(x, env.clone())?;
+        match e {
             Expr::Var(i) => out.push(Same::Var(*i)),
             Expr::Tuple(xs) => {
                 for y in xs {
-                    self.flatten_unchanged(y, env, out)?;
-                }
-            }
-            Expr::Call(id, args) if args.is_empty() => {
-                let op = &self.m.prog.ops[*id as usize];
-                if op.params.is_empty() {
-                    self.flatten_unchanged(&op.body, &None, out)?;
-                } else {
-                    out.push(Same::Expr(x, env.clone()));
-                }
-            }
-            Expr::Local(s) => {
-                let (b, frame) = lookup(env, *s);
-                match b {
-                    Binding::Let(d, ..) if d.params.is_empty() => {
-                        self.flatten_unchanged(&d.body, &Some(frame.clone()), out)?;
-                    }
-                    Binding::Thunk(y, tenv) | Binding::Arg(y, tenv, _) => {
-                        self.flatten_unchanged(y, tenv, out)?;
-                    }
-                    _ => out.push(Same::Expr(x, env.clone())),
+                    self.flatten_unchanged(y, &eenv, out)?;
                 }
             }
             _ => out.push(Same::Expr(x, env.clone())),

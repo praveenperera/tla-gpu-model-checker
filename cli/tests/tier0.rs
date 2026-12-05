@@ -1439,3 +1439,162 @@ fn an_interval_subset_test_finishes_within_a_cold_time_limit() {
     assert_eq!(out.status.code(), Some(0), "{v}");
     assert_eq!(counts(&v), (1, 2, 1), "{v}");
 }
+
+#[test]
+fn let_assignment_targets_agree_with_tlc_across_cold_promoted_and_warm_paths() {
+    let dir = harness::target().join("cli-test-tier0-let-assign");
+    let _ = std::fs::remove_dir_all(&dir);
+    let run = |spec: &str, extra: &[&str], env: &[(&str, &str)]| {
+        let mut args = vec!["check", spec, "--cpu", "--json"];
+        args.extend_from_slice(extra);
+        let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+            .args(&args)
+            .arg("--cache-dir")
+            .arg(&dir)
+            .env("WARPSPEC_GEN", harness::generator())
+            .env_remove("WARPSPEC_TIER0")
+            .env_remove("WARPSPEC_CACHE_DIR")
+            .envs(env.iter().copied())
+            .current_dir(harness::repo())
+            .output()
+            .expect("run warpspec");
+        (out.status.code(), json(&out))
+    };
+    let trace_x = |v: &Value| -> Vec<String> {
+        v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| s["tla"]["x"].as_str().expect("x").to_string())
+            .collect()
+    };
+    // LetAssign and LetInitAssign violate Inv with x = 0 -> x = 1 on every backend and auto mode
+    for name in ["LetAssign", "LetInitAssign"] {
+        let spec = format!("interp/tests/specs/{name}.tla");
+        for (label, extra, env) in [
+            (
+                "interp",
+                &["--no-cache", "--cpu-backend", "interp"][..],
+                &[][..],
+            ),
+            (
+                "auto-cold",
+                &["--no-cache", "--cpu-backend", "auto"][..],
+                &[][..],
+            ),
+            (
+                "auto-promoted",
+                &["--no-cache", "--cpu-backend", "auto"][..],
+                &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+            ),
+            ("jit", &["--cpu-backend", "jit"][..], &[][..]),
+            ("rustc", &["--cpu-backend", "rustc"][..], &[][..]),
+            ("auto-warm", &["--cpu-backend", "auto"][..], &[][..]),
+        ] {
+            let (code, v) = run(&spec, extra, env);
+            assert_eq!(code, Some(12), "{name} {label}: {v}");
+            assert_eq!(v["result"], "violation", "{name} {label}: {v}");
+            assert_eq!(v["violation"]["property"], "Inv", "{name} {label}: {v}");
+            assert_eq!(trace_x(&v), ["0", "1"], "{name} {label}: {v}");
+            if label == "auto-warm" {
+                assert_eq!(v["cache"]["hit"], true, "{name} {label}: {v}");
+            }
+        }
+    }
+    // EnabledLet passes with 2 distinct, 3 generated, depth 2 on every backend and auto mode
+    let spec = "interp/tests/specs/EnabledLet.tla";
+    for (label, extra, env) in [
+        (
+            "interp",
+            &["--no-cache", "--cpu-backend", "interp"][..],
+            &[][..],
+        ),
+        (
+            "auto-cold",
+            &["--no-cache", "--cpu-backend", "auto"][..],
+            &[][..],
+        ),
+        (
+            "auto-promoted",
+            &["--no-cache", "--cpu-backend", "auto"][..],
+            &[("WARPSPEC_TIER0_MAX_STATES", "0")][..],
+        ),
+        ("jit", &["--cpu-backend", "jit"][..], &[][..]),
+        ("rustc", &["--cpu-backend", "rustc"][..], &[][..]),
+        ("auto-warm", &["--cpu-backend", "auto"][..], &[][..]),
+    ] {
+        let (code, v) = run(spec, extra, env);
+        assert_eq!(code, Some(0), "EnabledLet {label}: {v}");
+        assert_eq!(counts(&v), (2, 3, 2), "EnabledLet {label}: {v}");
+        if label == "auto-warm" {
+            assert_eq!(v["cache"]["hit"], true, "EnabledLet {label}: {v}");
+        }
+    }
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn engine_disagreement_clears_the_rejected_compiled_trace_in_json_and_text() {
+    // RejectedTrace fails Inv on the initial state x = 0 in TLC and tier 0 (exit 75), while
+    // the compiled pipeline reports a violation x = 0 -> x = 1; cold auto rejects that
+    // compiled verdict and must publish no rejected counterexample in JSON or text output
+    let spec = "interp/tests/specs/RejectedTrace.tla";
+    let interp = tier0(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "interp",
+        "--no-cache",
+        "--json",
+    ])
+    .output()
+    .expect("run warpspec interp");
+    let iv = json(&interp);
+    assert_eq!(interp.status.code(), Some(75), "{iv}");
+    assert_eq!(outcome(&iv), "checked", "{iv}");
+
+    let auto_json = tier0(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "auto",
+        "--no-cache",
+        "--json",
+    ])
+    .output()
+    .expect("run warpspec auto json");
+    let v = json(&auto_json);
+    assert_eq!(auto_json.status.code(), Some(1), "{v}");
+    assert_eq!(v["result"], "stopped", "{v}");
+    assert_eq!(v["error"]["kind"], "runner", "{v}");
+    assert!(v["violation"].is_null(), "{v}");
+    assert!(v["trace"].is_null(), "rejected trace leaked: {v}");
+    assert!(v["lasso_trace"].is_null(), "{v}");
+    assert!(v["stopped_bfs"].is_null(), "{v}");
+    assert!(v["compiled_bfs"].is_null(), "{v}");
+    assert!(v["runner"].is_object(), "raw runner diagnostics kept: {v}");
+
+    let auto_text = tier0(&[
+        "check",
+        spec,
+        "--cpu",
+        "--cpu-backend",
+        "auto",
+        "--no-cache",
+    ])
+    .output()
+    .expect("run warpspec auto text");
+    let stdout = String::from_utf8_lossy(&auto_text.stdout);
+    assert_eq!(auto_text.status.code(), Some(1), "{stdout}");
+    assert!(stdout.contains("disagree"), "{stdout}");
+    assert!(
+        !stdout.contains("State 1:"),
+        "rejected trace in text: {stdout}"
+    );
+    assert!(
+        !stdout.contains("Invariant Inv is violated"),
+        "rejected violation in text: {stdout}"
+    );
+}

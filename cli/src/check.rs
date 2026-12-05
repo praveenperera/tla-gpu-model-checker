@@ -416,7 +416,7 @@ pub fn run(mut opts: CheckOptions) -> Report {
         if compiled {
             verdict =
                 crate::interp::fallback(&opts, &mut generator, &mut draft, &mut after, verdict);
-            verdict = crate::interp::agree(&draft, verdict);
+            verdict = crate::interp::agree(&mut draft, &mut after, verdict);
         }
         if let Some(failed) = unsettled
             && matches!(verdict, Verdict::Error(EvalError::EncodingOverflow(_)))
@@ -434,18 +434,12 @@ pub fn run(mut opts: CheckOptions) -> Report {
         {
             // what the passes before the stop rewrote is no longer TLC's answer, so the check
             // reports no trace beside the stop
-            draft.trace = None;
-            draft.lasso_trace = None;
-            draft.trace_text = None;
-            draft.alias = None;
-            draft.postcondition = None;
+            draft.clear_verdict_outputs();
             verdict = Verdict::Stopped(stop);
         }
         initial_invariant_error(&mut draft, &mut verdict);
         if hide_trace {
-            draft.trace = None;
-            draft.lasso_trace = None;
-            draft.trace_text = None;
+            draft.clear_trace();
         }
         // the dumps hold the states as they print, through the ALIAS
         opts.trace_output.apply(
@@ -480,9 +474,7 @@ fn unsettled_level(draft: &mut Draft, verdict: &mut Verdict) -> String {
         action: None,
         site: None,
     }));
-    draft.trace = None;
-    draft.lasso_trace = None;
-    draft.trace_text = None;
+    draft.clear_trace();
     failed
 }
 

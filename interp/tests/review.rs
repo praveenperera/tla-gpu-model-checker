@@ -1472,3 +1472,87 @@ fn a_deadline_stops_an_interval_subset_test_as_it_runs() {
         start.elapsed()
     );
 }
+
+#[test]
+fn let_aliases_resolve_as_assignment_targets_in_init_next_unchanged_and_enabled() {
+    // Next, Init, chained LETs, and LHS LET wrappers assign through zero-arg LET aliases in
+    // their captured frames, matching TLC's violation and two-state trace x = 0 -> x = 1
+    for name in [
+        "LetAssign",
+        "LetInitAssign",
+        "LetChainedAssign",
+        "LetLhsAssign",
+    ] {
+        let r = run(name).unwrap_or_else(|e| panic!("{name} checks: {e:?}"));
+        assert_eq!(
+            r.verdict,
+            Verdict::Violated {
+                invariant: "Inv".into()
+            },
+            "{name}"
+        );
+        assert_eq!(trace_states(&r), ["x=0", "x=1"], "{name}");
+        assert_eq!(totals(&r), (Some((1, 1)), 2, 2, 0, 2), "{name}");
+    }
+    // ENABLED (LET y == x IN y' = 1) holds on both states (2 distinct, 3 generated, depth 2)
+    assert_eq!(passed("EnabledLet"), (2, 3, 2));
+    // LET shadowed inside a called operator preserves each alias's captured frame
+    let r = run("LetArgShadow").expect("LetArgShadow checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_states(&r), ["x=0 y=0", "x=1 y=2"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 2, 2, 0, 2));
+    // y' \in {1, 2} assigns each member through the LET alias
+    let r = run("LetInAssign").expect("LetInAssign checks");
+    assert_eq!(
+        r.verdict,
+        Verdict::Violated {
+            invariant: "Inv".into()
+        }
+    );
+    assert_eq!(trace_states(&r), ["x=0", "x=2"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 3, 3, 1, 2));
+    // UNCHANGED a, UNCHANGED <<a, b>>, and UNCHANGED (LET a == x IN a) assign variables
+    assert_eq!(passed("LetUnchangedAssign"), (1, 3, 1));
+    assert_eq!(passed("LetLhsUnchanged"), (1, 2, 1));
+    // TLC does not assign through a parameterized LET call `f(x)' = 1` (exit 75 in Next)
+    let r = run("LetParamAssign").expect("LetParamAssign checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::NextError {
+                cause: NextCause::Eval,
+                ..
+            }
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(trace_states(&r), ["x=0"]);
+    // a cyclic alias target hits the depth limit as Unsupported, never a false TLC eval error
+    assert!(
+        matches!(run("CyclicAssignTarget"), Err(Stop::Unsupported(_))),
+        "{:?}",
+        run("CyclicAssignTarget")
+    );
+    // RejectedTrace fails Inv on the initial state x = 0 with TLC's error and totals 1/1/1/1
+    let r = run("RejectedTrace").expect("RejectedTrace checks");
+    assert!(
+        matches!(
+            &r.verdict,
+            Verdict::InvariantError {
+                invariant,
+                initial: true,
+                ..
+            } if invariant == "Inv"
+        ),
+        "{:?}",
+        r.verdict
+    );
+    assert_eq!(trace_states(&r), ["x=0"]);
+    assert_eq!(totals(&r), (None, 1, 1, 1, 1));
+}
