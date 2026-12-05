@@ -155,12 +155,13 @@ pub trait Sink {
 /// Steps a call may take by default
 pub const DEFAULT_FUEL: u64 = 100_000_000;
 
-/// How much stack one [`Interp::call`] may take before a statement or expression reports
-/// running out rather than overflow its thread's stack, small enough that a thread of 512 KiB
-/// keeps room for the frames past the check. Every statement and expression checks it, not
-/// only a call, so a recursion, or a nest of blocks, passes it by one statement's or
-/// expression's frames, about 16 KiB in an unoptimized build on Linux. The models do not recurse: the deepest checked-in search reaches about 43 KiB in
-/// an unoptimized build
+/// How much stack one [`Interp::call`] may take by default before a statement or expression
+/// reports running out rather than overflow its thread's stack, small enough that a thread of
+/// 512 KiB keeps room for the frames past the check. Every statement and expression checks it,
+/// not only a call, so a recursion, or a nest of blocks, passes it by one statement's or
+/// expression's frames, about 16 KiB in an unoptimized build on Linux. A caller on a larger
+/// stack sets its own ([`Interp::with_stack_budget`]), as a large model's deeply nested
+/// `successors` passes this one in an unoptimized build
 pub const STACK_BUDGET: usize = 384 << 10;
 
 /// An interpreter over one module, whose constants it evaluates once
@@ -168,6 +169,8 @@ pub struct Interp<'m> {
     funcs: HashMap<&'m str, &'m Func>,
     consts: HashMap<&'m str, Value>,
     fuel: u64,
+    /// Bytes of stack a call may take ([`STACK_BUDGET`] by default)
+    stack_budget: usize,
 }
 
 impl<'m> Interp<'m> {
@@ -185,6 +188,7 @@ impl<'m> Interp<'m> {
             funcs: m.funcs.iter().map(|f| (f.name.as_str(), f)).collect(),
             consts,
             fuel: DEFAULT_FUEL,
+            stack_budget: STACK_BUDGET,
         })
     }
 
@@ -192,6 +196,13 @@ impl<'m> Interp<'m> {
     /// iteration takes one
     pub fn with_fuel(mut self, fuel: u64) -> Self {
         self.fuel = fuel;
+        self
+    }
+
+    /// The same interpreter with `bytes` of stack per call, for a caller whose thread's stack
+    /// holds that much past the frames below the call
+    pub fn with_stack_budget(mut self, bytes: usize) -> Self {
+        self.stack_budget = bytes;
         self
     }
 
@@ -300,7 +311,7 @@ struct Frame<'f> {
 impl<'i, 'm, 's> Run<'i, 'm, 's> {
     /// Running out when the call has taken its stack budget
     fn stack_room(&self) -> R<()> {
-        if self.stack.abs_diff(stack_addr()) > STACK_BUDGET {
+        if self.stack.abs_diff(stack_addr()) > self.it.stack_budget {
             return Err(Error::OutOfFuel);
         }
         Ok(())

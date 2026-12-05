@@ -1878,6 +1878,9 @@ pub struct Model {
     /// checks them
     pub init_at: Vec<u32>,
     pub init_generated: usize,
+    /// The distinct views among `init`'s states under the cfg's VIEW, which the search keeps
+    /// one state of each; `init.len()` without one
+    pub init_views: usize,
     /// The initial states the CONSTRAINT prunes that fail a check TLC makes on them. A state
     /// failing several invariants has one entry for each, its first failure first
     pub init_pruned: Vec<InitPruned>,
@@ -3300,6 +3303,8 @@ fn compile_staged(
     let mut seen = HashSet::new();
     let one_branch = init_brs.iter().filter(|b| !b.dead).count() == 1;
     let lay = g.layout.as_ref().unwrap();
+    // the packed views of the initial states listed so far
+    let mut init_views: HashSet<Vec<u64>> = HashSet::new();
     let mut init_error = None;
     let init_reads = g.rt.reads() > reads_before_init;
     let sets_before_checks = g.rt.sets();
@@ -3507,6 +3512,7 @@ fn compile_staged(
                         let mut vw = vec![0u64; vc.words];
                         g.pack_const(&vc.lay, &v, &mut vw)
                             .map_err(|m| eyre!("VIEW {n} of an initial state: {m}"))?;
+                        init_views.insert(vw);
                     }
                     // TLC stops here, once the initial states before this one are checked
                     Err(m) if m.starts_with(cv::EVAL_ERROR) => {
@@ -4091,6 +4097,11 @@ fn compile_staged(
     // TLC counts every state Init emits as generated, including equal states emitted by
     // separate branches, before deduplicating into the fingerprint set
     let init_generated = usize::try_from(emitted).unwrap_or(usize::MAX);
+    let init_views = if view.is_some() && stream == InitStream::Search {
+        init_views.len()
+    } else {
+        init.len()
+    };
     let pruned_slots = slots.iter().filter(|s| s.pruned.is_some()).count();
     if pruned_slots > 0 {
         notes.push(format!(
@@ -4178,6 +4189,7 @@ fn compile_staged(
         init_at,
         init_pruned,
         init_generated,
+        init_views,
         slots,
         invariants,
         constraints: (cfg.constraints.iter().map(|c| ("CONSTRAINT", c.clone())))
@@ -6715,8 +6727,9 @@ mod tests {
     type CfgCase<'a> = (&'a str, &'a [(&'a str, &'a str)], &'a str);
 
     /// TLC fingerprints a state by its VIEW: the view is hashed in `fingerprint` from words of
-    /// its own, so the state keeps the words it has without a VIEW, Init keeps the first state
-    /// with each view, and an error evaluating the view stops the run where TLC stops
+    /// its own, so the state keeps the words it has without a VIEW, Init lists every state and
+    /// the search keeps the first with each view, and an error evaluating the view stops the
+    /// run where TLC stops
     #[test]
     fn view_fingerprints_the_view_without_state_words() {
         let main = "EXTENDS Naturals, Sequences\nVARIABLES x, tag, hist\nInit == x \\in 0..2 /\\ tag \\in {\"a\", \"b\"} /\\ hist = <<>>\nNext == x < 3 /\\ x' = x + 1 /\\ UNCHANGED tag /\\ hist' = Append(hist, x)\nW == [i \\in 0..2 |-> i * 10]\nPlain == x\nPicky == W[x]\nPair == <<x, {x, 3 - x}, [k |-> tag]>>";
@@ -6745,12 +6758,13 @@ mod tests {
                 r.notes.iter().any(|n| n.contains("exploration order")),
                 "{v}"
             );
-            // six initial states, three views
+            // six initial states, three views, all listed for TLC's second pass over Init
             assert_eq!((base.init.len(), base.init_generated), (6, 6));
+            assert_eq!(m.init.len(), 6, "{v}");
             let kept = if v == "Pair" { 6 } else { 3 };
             assert_eq!(
                 (
-                    m.init.len(),
+                    m.init_views,
                     m.init_generated,
                     m.init_error == Some(crate::InitStop::View)
                 ),
@@ -6770,8 +6784,9 @@ mod tests {
         let (m, _) =
             compile_model("view-init", &[("Main", &init_fail)], &cfg("VIEW Picky\n")).unwrap();
         assert_eq!(m.init_error, Some(crate::InitStop::View));
-        // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3
-        assert_eq!(m.init.len(), 3);
+        // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3, each with
+        // both tags
+        assert_eq!((m.init.len(), m.init_views), (6, 3));
         // and in TLC's value order, which takes strings by when TLC interned each, so a VIEW
         // every state shares keeps the first written, whatever its text
         let strings = "VARIABLE x\nInit == x \\in {\"zz_kept\", \"aa_dropped\"}\nNext == UNCHANGED x\nV == 0\nInv == x # \"aa_dropped\"";
@@ -6788,7 +6803,9 @@ mod tests {
         // is 0 and "zz_kept" 1
         assert_eq!(all.init, [[1], [0]], "x = \"zz_kept\" comes first");
         assert_eq!(m.init_generated, 2);
-        assert_eq!(m.init, [[1]], "the VIEW keeps x = \"zz_kept\"");
+        // both listed in that order, so the search keeps x = "zz_kept" for the one view
+        assert_eq!(m.init, [[1], [0]], "x = \"zz_kept\" comes first");
+        assert_eq!(m.init_views, 1);
     }
 
     /// The view TLC evaluates is the cfg's substitute for it, and one that fails, or that TLC
@@ -6879,7 +6896,7 @@ mod tests {
         let kept = |rest: &str| {
             let cfg = format!("INIT Init\nNEXT Next\nCHECK_DEADLOCK FALSE\nVIEW ViewOp\n{rest}");
             let (m, _) = compile_model("scoped", &[("Main", main), ("Sub", sub)], &cfg).unwrap();
-            m.init.len()
+            m.init_views
         };
         // TLC's view stays x past a module-scoped override, and takes Rep through `<-`
         assert_eq!(kept("CONSTANT ViewOp <-[Sub] Rep\n"), 3);
@@ -6904,7 +6921,7 @@ mod tests {
                 .unwrap()
                 .0
         };
-        // (cfg, initial states kept, init error, the view fails everywhere)
+        // (cfg, distinct views among the initial states, init error, the view fails everywhere)
         let cases = [
             ("VIEW Zero\nCONSTANT Zero <- Pass\n", 3, false, false),
             // TLC keeps a numeral or string literal a definition, so every state has one view
@@ -6940,7 +6957,7 @@ mod tests {
             let vc = m.view.as_ref().expect("a VIEW model has view code");
             assert_eq!(
                 (
-                    m.init.len(),
+                    m.init_views,
                     m.init_error == Some(crate::InitStop::View),
                     vc.ok == "false"
                 ),
@@ -8408,7 +8425,11 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
             }
         }
         let m = warpspec_lir::lower(&emit::file(model, report)).expect("the model lowers");
-        let it = Interp::new(&m).expect("an interpreter");
+        // the callers run on a thread of GEN_STACK, where an unoptimized build's frames for a
+        // large model's nested successors pass the interpreter's default budget
+        let it = Interp::new(&m)
+            .expect("an interpreter")
+            .with_stack_budget(crate::GEN_STACK / 2);
         let mut seen = std::collections::HashSet::new();
         let mut queue: std::collections::VecDeque<Vec<u64>> = model.init.iter().cloned().collect();
         let mut out = Vec::new();
