@@ -142,7 +142,7 @@ impl Cause {
                 ),
             },
             Cause::Unknown => "the run did not name the value that left the encoding".into(),
-            Cause::SameLevel => "a successor left the encoding in the level where an invariant failed, and may fail an invariant TLC checks first".into(),
+            Cause::SameLevel => "a successor in the level where an invariant failed left the encoding or raised an error, which TLC may meet before that invariant".into(),
         }
     }
 }

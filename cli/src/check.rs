@@ -441,7 +441,7 @@ fn unsettled_level(opts: &CheckOptions, draft: &mut Draft, verdict: &mut Verdict
         draft,
         opts,
         format!(
-            "{failed} failed in a level where a successor left the encoding, which may fail an invariant TLC checks first, so the check stops on the overflow"
+            "{failed} failed in a level where a successor left the encoding or raised an error, which TLC may meet before {failed}, so the check stops on the overflow"
         ),
     );
 }

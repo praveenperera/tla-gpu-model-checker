@@ -659,6 +659,21 @@ pub(crate) fn traced<P: Spec>(
     if let Cause::Invariant { code, failure: InvFailure::EvalError(_) } = stop.cause {
         stop.initial = fails_initially::<P>(threads, code);
     }
+    // an overflow beside a failed invariant is settled with a wider layout, which may hold
+    // the successor that left the encoding; an error TLC raises fails in every layout, so when
+    // each failing state of the level meets the invariant first, or each meets such an error
+    // first, that is TLC's verdict whatever order it takes the states in
+    if matches!(stop.cause, Cause::Invariant { .. }) && stop.other & ERR_ENCODING != 0 {
+        match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks)) {
+            Some(trace::LevelFirst::Invariant) => stop.other &= !ERR_ENCODING,
+            Some(trace::LevelFirst::Error) => {
+                stop.cause = Cause::Overflow;
+                stop.other &= !ERR_ENCODING;
+                stop.initial = false;
+            }
+            Some(trace::LevelFirst::Unsettled) | None => {}
+        }
+    }
     let inv = match stop.cause {
         Cause::Invariant { failure, .. } => Some(failure),
         _ => None,

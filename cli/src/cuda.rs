@@ -691,11 +691,6 @@ fn search(
         parsed.verdict,
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { .. }))
     );
-    if !violation || !opts.traces(overflow) {
-        report.level_overflow = level_overflow;
-        return Ok(Ok(Stage::Done(parsed.verdict)));
-    }
-    let mut verdict = parsed.verdict;
     let to_cpu_trace = |verdict: Verdict| {
         Stage::Then(
             Backend::Cpu,
@@ -707,6 +702,19 @@ fn search(
             }),
         )
     };
+    // an overflow beside the invariant its level failed may be an error TLC raises, which
+    // every layout raises, rather than a value a wider layout holds; the CPU runner tells them
+    // apart, so it settles the level before the check widens for it
+    if crate::widen::Cause::of(&parsed.verdict, &[], level_overflow)
+        == Some(crate::widen::Cause::SameLevel)
+    {
+        return Ok(Ok(to_cpu_trace(parsed.verdict)));
+    }
+    if !violation || !opts.traces(overflow) {
+        report.level_overflow = level_overflow;
+        return Ok(Ok(Stage::Done(parsed.verdict)));
+    }
+    let mut verdict = parsed.verdict;
     let failure = ran
         .stop
         .as_ref()

@@ -7873,12 +7873,11 @@ fn dump_dot_and_coverage_match_tlc() {
         },
         Case {
             // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
-            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
-            // on it (75) rather than report the violation
+            // evaluate, as TLC tries Big first; Div's error fails in every layout, and the
+            // level's one state meets the violation first, so the run reports it as TLC does
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 75,
+            exit: 12,
             coverage: None,
             pruned: 0,
         },
@@ -8177,7 +8176,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -10818,9 +10817,9 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
-        // Small's level stops the run
-        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
+        // the dump keeps Big's step, built before Div fails to evaluate, and the violation
+        // Big's step meets first stops the run, as in TLC
+        ("cli/tests/specs/DivStep.tla", &[], "violation", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",

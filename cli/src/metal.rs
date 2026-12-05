@@ -1174,6 +1174,20 @@ pub fn stage(
             replay: None,
         }));
     }
+    // an overflow beside the invariant its level failed may be an error TLC raises, which
+    // every layout raises, rather than a value a wider layout holds; the CPU runner tells them
+    // apart, so it settles the level before the check widens for it
+    if crate::widen::Cause::of(&verdict, &[], report.level_overflow)
+        == Some(crate::widen::Cause::SameLevel)
+    {
+        describe(report, opts, &Backend::Cpu);
+        return Ok(Stage::Trace(crate::cuda::Found {
+            gpu: crate::eligibility::Gpu::Metal,
+            level: crate::outcome::level_failures(&ran.stderr),
+            verdict,
+            replay: None,
+        }));
+    }
     let failed = ran
         .stop
         .as_ref()
