@@ -24,7 +24,8 @@ use crate::compile::{Compiler, Globals};
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Env, lookup};
 use crate::ir::{Bi, Expr, OpDef, OpId, PathEl, Slot};
-use crate::value::{Interner, Value};
+use crate::java::{EffectPolicy, Java, Reach};
+use crate::value::{Atom, Interner, Value};
 
 /// Modules TLC builds in, whose operators are evaluated natively and never read from source
 const STANDARD: &[&str] = &[
@@ -83,8 +84,18 @@ pub struct Program {
     pub(crate) symmetry: Option<Expr>,
     /// Each ASSUME, with where it is (`line l, col c to ... of module M`)
     pub(crate) assumes: Vec<(String, Expr)>,
-    /// The constant definitions TLC evaluates at startup for what they print or set
+    /// The constant definitions TLC evaluates at startup for what they print, set, read,
+    /// write, run or make
     pub(crate) startup: Vec<OpId>,
+    /// Whether the check writes files and starts processes
+    pub(crate) effects: EffectPolicy,
+    /// The model values the cfg defines, which CBOR's decoder reads back
+    pub(crate) model_values: HashSet<String>,
+    /// How many strings and names were interned when the spec loaded, before evaluation
+    /// made any
+    pub(crate) interned_at_load: usize,
+    /// Whether a record TLC prints unnormalized may show another order than tier 0's
+    pub(crate) record_order: RecordOrder,
     pub(crate) check_deadlock: bool,
     /// Why each PROPERTY is checked as it is, as the generator words it
     pub(crate) notes: Vec<String>,
@@ -145,6 +156,9 @@ pub struct Options {
     pub skip_liveness: bool,
     /// Report no deadlock whatever the cfg says (`--no-deadlock`)
     pub no_deadlock: bool,
+    /// Whether the check writes files and starts processes as TLC does, or refuses the spec
+    /// at the first operator that would
+    pub effects: EffectPolicy,
 }
 
 /// A load's result: a refusal, or an error in the spec or cfg as TLC reports it
@@ -784,15 +798,23 @@ impl<'a> Loader<'a> {
             .iter()
             .map(|d| d.op_arity.iter().map(|&a| a as u32).collect())
             .collect();
-        // a cfg replacement `MapThenFoldSet <- R` calls R, as TLC does, so only the
-        // definition Folds gives runs natively
-        let natives: HashSet<String> = self
+        // TLC binds a Java override by the module and name of the definition, wherever the
+        // module's source comes from, and a cfg replacement `Op <- R` calls R, as TLC does
+        let natives: HashMap<String, (Bi, Vec<u32>)> = self
             .index
-            .get("MapThenFoldSet")
-            .filter(|&&id| self.origins[id as usize] == ("Folds".into(), "MapThenFoldSet".into()))
-            .filter(|_| !self.replace.contains_key("MapThenFoldSet"))
-            .map(|_| "MapThenFoldSet".to_string())
-            .into_iter()
+            .iter()
+            .filter(|(name, _)| !self.replace.contains_key(*name))
+            .filter_map(|(name, &id)| {
+                let (om, on) = &self.origins[id as usize];
+                let native = match crate::compile::native(on) {
+                    Some((bi, arities)) if om == "Folds" => (bi, arities.to_vec()),
+                    _ => {
+                        let (op, n) = Java::of(om, on)?;
+                        (Bi::Java(op), vec![0; n])
+                    }
+                };
+                (native.1.len() == op_params[id as usize].len()).then(|| (name.clone(), native))
+            })
             .collect();
         let g = Globals {
             vars: &self.vars,
@@ -813,7 +835,13 @@ impl<'a> Loader<'a> {
             .map(|((d, (om, on)), params)| {
                 let java = bundled::refused(om, on)
                     || JAVA_DIFFERS.iter().any(|(m, o)| m == om && o == on);
-                let body = if java {
+                // an operator computed natively runs where it is applied; its definition,
+                // which says something else, is never evaluated, even passed as an argument
+                let body = if Java::of(om, on).is_some() {
+                    Expr::Unsupported(Rc::from(format!(
+                        "{om}!{on} passed as an operator, which tier 0 computes only where it is applied"
+                    )))
+                } else if java {
                     Expr::Unsupported(Rc::from(format!("{om}!{on}, which TLC computes in Java")))
                 } else {
                     Compiler::new(&g).def(d)
@@ -1099,19 +1127,51 @@ impl<'a> Loader<'a> {
                 assumes.push((format!("{} of module {}", a.range, m.name), top(&a.expr)));
             }
         }
+        let effectful = op_effects(&ops);
         let startup = ops
             .iter()
             .enumerate()
-            .filter(|(_, op)| op.kept && op.params.is_empty() && has_effects(&op.body))
+            .filter(|&(i, op)| op.kept && op.params.is_empty() && effectful[i])
             .map(|(i, _)| i as OpId)
             .collect();
+        let mut model_values = HashSet::new();
+        for c in &cfg.constants {
+            match c {
+                Constant::Value { value, .. } => model_names(value, &mut model_values),
+                Constant::Point { args, value, .. } => {
+                    args.iter().for_each(|a| model_names(a, &mut model_values));
+                    model_names(value, &mut model_values);
+                }
+                Constant::Replace { .. } => {}
+            }
+        }
 
+        let record_order = {
+            let mut all: Vec<&Expr> = ops
+                .iter()
+                .zip(&self.origins)
+                .filter(|(_, (om, on))| !MERGED_LITERALS.contains(&(om.as_str(), on.as_str())))
+                .map(|(op, _)| &op.body)
+                .collect();
+            all.extend([&init, &next]);
+            for list in [&invariants, &init_props, &action_props, &assumes] {
+                all.extend(list.iter().map(|(_, e)| e));
+            }
+            all.extend(constraints.iter().chain(&action_constraints));
+            all.extend(view.iter().chain(&symmetry));
+            record_order(&all, &self.interner)
+        };
         let Loader {
             interner,
             var_names,
             ..
         } = self;
+        let interned_at_load = interner.len();
         Ok(Program {
+            record_order,
+            effects: opts.effects,
+            model_values,
+            interned_at_load,
             interner,
             vars: var_names,
             ops,
@@ -1329,9 +1389,10 @@ fn is_standard_op(n: &str) -> bool {
     crate::compile::builtin(n).is_some()
 }
 
-/// Whether evaluating `e` may print or set TLC's registers
+/// Whether `e` itself, apart from the operators it calls, may print, set TLC's registers,
+/// read or write a file, start a process or make a model value
 fn has_effects(e: &Expr) -> bool {
-    if matches!(e, Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _)) {
+    if is_effect(e) {
         return true;
     }
     let mut any = false;
@@ -1339,12 +1400,167 @@ fn has_effects(e: &Expr) -> bool {
     any
 }
 
+/// Whether `e` is an operator with an effect [`has_effects`] looks for
+fn is_effect(e: &Expr) -> bool {
+    match e {
+        Expr::Builtin(Bi::Print | Bi::PrintT | Bi::TlcSet, _) => true,
+        Expr::Builtin(Bi::Java(op), _) => op.reach() != Reach::Pure,
+        _ => false,
+    }
+}
+
+/// The model values a cfg value names
+fn model_names(v: &cfg::Value, out: &mut HashSet<String>) {
+    match v {
+        cfg::Value::Model(m) => {
+            out.insert(m.clone());
+        }
+        cfg::Value::Set(xs) | cfg::Value::Tuple(xs) => xs.iter().for_each(|x| model_names(x, out)),
+        cfg::Value::Int(_) | cfg::Value::Bool(_) | cfg::Value::Str(_) => {}
+    }
+}
+
+/// Which operators may, evaluated, print, set TLC's registers, read or write a file, start
+/// a process or make a model value, through the operators they reach: TLC computes the
+/// constant ones at startup, so those effects happen then, in module order
+fn op_effects(ops: &[OpDef]) -> Vec<bool> {
+    fn reaches(e: &Expr, eff: &[bool]) -> bool {
+        match e {
+            e if is_effect(e) => true,
+            Expr::Call(id, _) | Expr::OpRef(id) if eff[*id as usize] => true,
+            _ => {
+                let mut any = false;
+                e.each_child(&mut |c| any = any || reaches(c, eff));
+                any
+            }
+        }
+    }
+    let mut eff = vec![false; ops.len()];
+    loop {
+        let mut changed = false;
+        for (i, op) in ops.iter().enumerate() {
+            if !eff[i] && reaches(&op.body, &eff) {
+                eff[i] = true;
+                changed = true;
+            }
+        }
+        if !changed {
+            return eff;
+        }
+    }
+}
+
+/// Whether TLC holds every record of a spec with its fields in its order of their names,
+/// the only order tier 0 holds. TLC keeps a record as it was built until something
+/// normalizes it (Print, equality, a set of records, a state), and ToString, the JSON
+/// writers, CSVWrite and SVGElemToString print it as it is
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum RecordOrder {
+    Interned,
+    /// A record literal or a Java operator may build one in another order, as named
+    MayDiffer(String),
+}
+
+/// Bundled definitions whose records reach no caller as they were built: SVG's shapes pass
+/// their literals and `@@` chains to its Merge, which builds a function TLC holds normalized
+const MERGED_LITERALS: &[(&str, &str)] = &[
+    ("SVG", "Line"),
+    ("SVG", "Circle"),
+    ("SVG", "Rect"),
+    ("SVG", "Text"),
+    ("SVG", "Image"),
+    ("SVG", "SVGDoc"),
+];
+
+/// The [`RecordOrder`] of a spec whose expressions are `all`
+fn record_order(all: &[&Expr], interner: &Interner) -> RecordOrder {
+    // `seen_whole` is false for a record literal its parent only compares, reads a field
+    // of, or gives a Java operator that normalizes it first, so its order never shows
+    fn find(e: &Expr, seen_whole: bool, xy_reversed: bool) -> Option<String> {
+        let ascending = |xs: &[Expr]| {
+            let atoms: Option<Vec<&Atom>> = xs
+                .iter()
+                .map(|x| match x {
+                    Expr::Lit(Value::Str(a)) => Some(a),
+                    _ => None,
+                })
+                .collect();
+            atoms.is_some_and(|a| a.windows(2).all(|w| w[0] < w[1]))
+        };
+        match e {
+            Expr::Record(fs) if seen_whole && fs.windows(2).any(|w| w[0].0 >= w[1].0) => {
+                let names: Vec<&str> = fs.iter().map(|(a, _)| a.as_str()).collect();
+                return Some(format!(
+                    "the record [{} |-> ...] written out of that order",
+                    names.join(" |-> ..., ")
+                ));
+            }
+            // TLC's f @@ g lists f's fields, then g's others
+            Expr::Builtin(Bi::AtAt, _) if seen_whole => {
+                return Some("@@, whose record TLC lists with the left side's fields first".into());
+            }
+            // the Java builds these records in its own order of their fields: CSVRead's
+            // in the order of the columns it is given
+            Expr::Builtin(Bi::Java(Java::CsvRead), args) if matches!(args.first(), Some(Expr::Tuple(cols)) if ascending(cols)) =>
+                {}
+            Expr::Builtin(
+                Bi::Java(j @ (Java::CsvRead | Java::JsonDeserialize | Java::NdJsonDeserialize)),
+                _,
+            ) => {
+                return Some(format!(
+                    "{}, whose records keep the order the Java reads",
+                    j.name()
+                ));
+            }
+            Expr::Builtin(Bi::Java(j @ (Java::PointOnLine | Java::NodeOfRingNetwork)), _)
+                if xy_reversed =>
+            {
+                return Some(format!(
+                    "{}, whose records the Java builds as [x, y]",
+                    j.name()
+                ));
+            }
+            _ => {}
+        }
+        let consumes = matches!(
+            e,
+            Expr::Eq(..)
+                | Expr::Neq(..)
+                | Expr::In(..)
+                | Expr::NotIn(..)
+                | Expr::Field(..)
+                // TLC reads the domains of these normalized
+                | Expr::Builtin(Bi::AtAt | Bi::Domain, _)
+                | Expr::Builtin(
+                    Bi::Java(
+                        Java::ChiSquare | Java::CsvWriteRecord | Java::ToCbor | Java::CborSerialize
+                    ),
+                    _
+                )
+        );
+        let mut found = None;
+        e.each_child(&mut |c| {
+            if found.is_none() {
+                found = find(c, !consumes, xy_reversed);
+            }
+        });
+        found
+    }
+    let xy_reversed = matches!(
+        (interner.get("x"), interner.get("y")),
+        (Some(x), Some(y)) if x > y
+    );
+    all.iter()
+        .find_map(|e| find(e, true, xy_reversed))
+        .map_or(RecordOrder::Interned, RecordOrder::MayDiffer)
+}
+
 /// Which operators reach `TLCGet` or `TLCSet`, whose value TLC computes at each use even at
 /// constant level, as it does not keep it at startup
 fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     fn reaches(e: &Expr, vol: &[bool]) -> bool {
         match e {
-            Expr::Builtin(Bi::TlcGet | Bi::TlcSet, _) => true,
+            Expr::Builtin(Bi::TlcGet | Bi::TlcSet | Bi::Java(Java::TlcGetOrDefault), _) => true,
             Expr::Call(id, _) | Expr::OpRef(id) if vol[*id as usize] => true,
             _ => {
                 let mut any = false;
@@ -1368,8 +1584,8 @@ fn op_volatile(ops: &[OpDef]) -> Vec<bool> {
     }
 }
 
-/// Each operator's level, as SANY computes it with its parameters taken as constants: 0 for
-/// a constant, 1 for a state function, 2 for an action, 3 for a temporal formula
+/// Each operator's level, as TLC bounds it with its parameters taken as constants: 0 for a
+/// constant, 1 for a state function, 2 for an action, 3 for a temporal formula
 fn op_levels(ops: &[OpDef]) -> Vec<u8> {
     let mut levels = vec![0u8; ops.len()];
     // levels only rise, and at most three times per operator
@@ -1392,6 +1608,9 @@ fn op_levels(ops: &[OpDef]) -> Vec<u8> {
 pub(crate) fn level_of(e: &Expr, levels: &[u8]) -> u8 {
     let own = match e {
         Expr::Var(_) | Expr::Enabled(_) => 1,
+        // TLC's Java for these declares a least level of 1, so a definition reaching one is
+        // not computed at startup or kept, but run at each use
+        Expr::Builtin(Bi::Java(j), _) if j.reach() == Reach::Runs => 1,
         Expr::Primed(_) | Expr::Prime(_) | Expr::Unchanged(_) => 2,
         Expr::SquareAct(..) | Expr::AngleAct(..) => 2,
         Expr::Temporal(..) => 3,

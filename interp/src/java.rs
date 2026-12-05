@@ -1,0 +1,1423 @@
+//! The CommunityModules and TLCExt operators TLC computes in Java, which tier 0 computes as
+//! the Java does, value for value, as the generator computes them (`gen/src/const_eval.rs`)
+//!
+//! Each operator is bound by its module of origin and name, as TLC binds an override, so a
+//! cfg replacement or another module's definition of the same name is evaluated as written.
+//! What an operator does outside the spec decides where it may run:
+//!
+//! - a pure one (Json's and CBOR's codecs, SVG, ChiSquare, SetToSeq, atoi, TLCModelValue)
+//!   runs wherever TLC evaluates it
+//! - a read (a file, or the environment) runs anywhere too: nothing tier 0 runs changes a
+//!   file during the search, so a read there sees what TLC's would
+//! - a file write or a process runs only in the definitions and ASSUMEs TLC evaluates once
+//!   at startup, and only when the check's [`EffectPolicy`] performs effects: TLC performs
+//!   one each time it evaluates the call, which for a state tier 0 does not promise to
+//!   match, and a speculative check must leave the world as it found it
+//!
+//! Where TLC's answer rests on what tier 0 cannot reproduce (a Java exception's text, a
+//! Java hash map's order, a value the Java holds as a function where an equal tuple or
+//! record would pass) the operator is refused with the reason
+
+use std::path::{Component, Path, PathBuf};
+
+use crate::error::{Fault, R};
+use crate::eval::{
+    Binding, Closure, Ctx, Effects, Env, LetFrom, Machine, Stage, let_frame, lookup, push,
+};
+use crate::ir::{Bi, Expr, PathEl};
+use crate::list::List;
+use crate::load::RecordOrder;
+use crate::value::{Atom, Lazy, Value};
+use crate::{cbor, formats};
+
+/// Whether a check may change what lies outside the spec: write files and start processes,
+/// as the IOUtils, CSV, Json and CBOR operators do when TLC evaluates the constants
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum EffectPolicy {
+    /// Writes and starts nothing, and refuses the spec at the first operator that would, so a
+    /// caller can hand it to another engine that performs them once (a speculative check,
+    /// whose verdict may be set aside)
+    #[default]
+    Decline,
+    /// Writes and starts nothing, and refuses the spec at the first operator that would, as
+    /// the compiled pipeline that ran before this check did them already and TLC does each
+    /// once
+    Performed,
+    /// Writes the files and starts the processes the startup definitions and ASSUMEs call
+    /// for, once each, in TLC's order, as TLC does
+    Perform,
+}
+
+/// An operator TLC computes in Java that tier 0 computes as well
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum Java {
+    IoEnv,
+    /// `IOEnv.name`, which reads one variable without listing the environment
+    IoEnvField,
+    IoExec,
+    IoEnvExec,
+    IoExecTemplate,
+    IoEnvExecTemplate,
+    Serialize,
+    Deserialize,
+    Atoi,
+    CsvWrite,
+    CsvWriteRecord,
+    CsvRead,
+    CsvRecords,
+    ToJson,
+    ToJsonArray,
+    ToJsonObject,
+    JsonSerialize,
+    JsonDeserialize,
+    NdJsonSerialize,
+    NdJsonDeserialize,
+    ToCbor,
+    FromCbor,
+    CborSerialize,
+    CborDeserialize,
+    SvgElemToString,
+    NodeOfRingNetwork,
+    PointOnLine,
+    ChiSquare,
+    TlcModelValue,
+    TlcGetOrDefault,
+    SetToSeq,
+    SetToSeqs,
+}
+
+/// What evaluating an operator does beyond computing its value
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Reach {
+    /// Nothing: its value follows from its arguments
+    Pure,
+    /// Makes a model value, which CBOR's decoder reads back afterwards
+    Names,
+    /// Reads TLC's registers, which TLC reads at each evaluation
+    Registers,
+    /// Reads a file or the environment
+    Reads,
+    /// Writes a file
+    Writes,
+    /// Starts a process, which may change any file
+    Runs,
+}
+
+/// Each operator by its module and name, with its number of arguments
+const TABLE: &[(&str, &str, Java, usize)] = &[
+    ("IOUtils", "IOEnv", Java::IoEnv, 0),
+    ("IOUtils", "IOExec", Java::IoExec, 1),
+    ("IOUtils", "IOEnvExec", Java::IoEnvExec, 2),
+    ("IOUtils", "IOExecTemplate", Java::IoExecTemplate, 2),
+    ("IOUtils", "IOEnvExecTemplate", Java::IoEnvExecTemplate, 3),
+    ("IOUtils", "Serialize", Java::Serialize, 3),
+    ("IOUtils", "Deserialize", Java::Deserialize, 2),
+    ("IOUtils", "atoi", Java::Atoi, 1),
+    ("CSV", "CSVWrite", Java::CsvWrite, 3),
+    ("CSV", "CSVWriteRecord", Java::CsvWriteRecord, 4),
+    ("CSV", "CSVRead", Java::CsvRead, 3),
+    ("CSV", "CSVRecords", Java::CsvRecords, 1),
+    ("Json", "ToJson", Java::ToJson, 1),
+    ("Json", "ToJsonArray", Java::ToJsonArray, 1),
+    ("Json", "ToJsonObject", Java::ToJsonObject, 1),
+    ("Json", "JsonSerialize", Java::JsonSerialize, 2),
+    ("Json", "JsonDeserialize", Java::JsonDeserialize, 1),
+    ("Json", "ndJsonSerialize", Java::NdJsonSerialize, 2),
+    ("Json", "ndJsonDeserialize", Java::NdJsonDeserialize, 1),
+    ("CBOR", "ToCBOR", Java::ToCbor, 1),
+    ("CBOR", "FromCBOR", Java::FromCbor, 1),
+    ("CBOR", "CBORSerialize", Java::CborSerialize, 2),
+    ("CBOR", "CBORDeserialize", Java::CborDeserialize, 1),
+    ("SVG", "SVGElemToString", Java::SvgElemToString, 1),
+    ("SVG", "NodeOfRingNetwork", Java::NodeOfRingNetwork, 5),
+    ("SVG", "PointOnLine", Java::PointOnLine, 3),
+    ("Statistics", "ChiSquare", Java::ChiSquare, 3),
+    ("TLCExt", "TLCModelValue", Java::TlcModelValue, 1),
+    ("TLCExt", "TLCGetOrDefault", Java::TlcGetOrDefault, 2),
+    ("SequencesExt", "SetToSeq", Java::SetToSeq, 1),
+    ("SequencesExt", "SetToSeqs", Java::SetToSeqs, 1),
+];
+
+impl Java {
+    /// The operator TLC's Java computes for operator `op` of module `module`, with its number
+    /// of arguments
+    pub fn of(module: &str, op: &str) -> Option<(Java, usize)> {
+        TABLE
+            .iter()
+            .find(|(m, o, ..)| *m == module && *o == op)
+            .map(|&(_, _, j, n)| (j, n))
+    }
+
+    /// `Module!Op`, as messages name it
+    pub fn name(self) -> String {
+        if self == Java::IoEnvField {
+            return "IOUtils!IOEnv".into();
+        }
+        TABLE
+            .iter()
+            .find(|(.., j, _)| *j == self)
+            .map(|(m, o, ..)| format!("{m}!{o}"))
+            .unwrap_or_else(|| format!("{self:?}"))
+    }
+
+    /// Whether it gives the record of `exitValue`, `stdout` and `stderr` the Java builds
+    pub(crate) fn gives_result_record(self) -> bool {
+        use Java::*;
+        matches!(
+            self,
+            IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate | Serialize | Deserialize
+        )
+    }
+
+    /// What evaluating it does beyond computing its value
+    pub fn reach(self) -> Reach {
+        use Java::*;
+        match self {
+            IoEnv | IoEnvField | Deserialize | CsvRead | CsvRecords | JsonDeserialize
+            | NdJsonDeserialize | CborDeserialize => Reach::Reads,
+            Serialize | CsvWrite | CsvWriteRecord | JsonSerialize | NdJsonSerialize
+            | CborSerialize => Reach::Writes,
+            IoExec | IoEnvExec | IoExecTemplate | IoEnvExecTemplate => Reach::Runs,
+            TlcModelValue => Reach::Names,
+            TlcGetOrDefault => Reach::Registers,
+            Atoi | ToJson | ToJsonArray | ToJsonObject | ToCbor | FromCbor | SvgElemToString
+            | NodeOfRingNetwork | PointOnLine | ChiSquare | SetToSeq | SetToSeqs => Reach::Pure,
+        }
+    }
+}
+
+/// Whether `v` holds a record of two fields or more, which TLC may print in another order
+/// than tier 0's
+fn holds_wide_record(v: &Value) -> bool {
+    match v {
+        Value::Bool(_) | Value::Int(_) | Value::Str(_) | Value::Model(_) => false,
+        Value::Rec(fs) => fs.len() > 1 || fs.iter().any(|(_, x)| holds_wide_record(x)),
+        Value::Set(xs) | Value::Seq(xs) => xs.iter().any(holds_wide_record),
+        Value::Fun(ps) => ps
+            .iter()
+            .any(|(k, x)| holds_wide_record(k) || holds_wide_record(x)),
+        Value::Lazy(l) => match &**l {
+            Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings => false,
+            Lazy::Subset(x) | Lazy::Seq(x) => holds_wide_record(x),
+            Lazy::FunSet(a, b) | Lazy::Cup(a, b) | Lazy::Diff(a, b) => {
+                holds_wide_record(a) || holds_wide_record(b)
+            }
+            Lazy::RecSet(fs) => fs.iter().any(|(_, x)| holds_wide_record(x)),
+            Lazy::Product(xs) => xs.iter().any(holds_wide_record),
+        },
+    }
+}
+
+/// How much of a Java operator's value its caller takes
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Taken {
+    Whole,
+    /// One field of a result record, whose order of fields the caller cannot see
+    OneField,
+}
+
+/// Whether TLC holds a value as a function (`FcnRcdValue`) rather than as the tuple or
+/// record it may equal, which some Java takes only as a tuple or record
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Held {
+    Function,
+    Plain,
+    /// Tier 0 cannot tell
+    Unknown,
+}
+
+impl Held {
+    fn join(self, other: Held) -> Held {
+        if self == other { self } else { Held::Unknown }
+    }
+}
+
+/// How far [`Machine::held`] follows definitions and arguments
+const HELD_DEPTH: u32 = 64;
+
+/// What a path held when an operator looked at it
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FileWas {
+    Missing,
+    Dir,
+    Bytes(Vec<u8>),
+    /// A file reading gave this error for
+    Unreadable(String),
+}
+
+/// What file `p` holds on disk now
+fn file_was(p: &Path) -> FileWas {
+    if p.is_dir() {
+        return FileWas::Dir;
+    }
+    match std::fs::read(p) {
+        Ok(b) => FileWas::Bytes(b),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => FileWas::Missing,
+        Err(e) => FileWas::Unreadable(e.to_string()),
+    }
+}
+
+/// Whether `p` is itself a link, which Java's `CREATE_NEW` finds there even when it leads
+/// nowhere
+fn is_link(p: &Path) -> bool {
+    p.symlink_metadata()
+        .is_ok_and(|m| m.file_type().is_symlink())
+}
+
+/// Whether this user may not open file `p` to write, which Java fails on
+fn write_denied(p: &Path) -> bool {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .open(p)
+        .is_err_and(|e| e.kind() == std::io::ErrorKind::PermissionDenied)
+}
+
+/// `p` with the part of it that exists spelled canonically, links followed
+fn on_disk(p: &Path) -> PathBuf {
+    let mut base = p.to_path_buf();
+    let mut rest = Vec::new();
+    loop {
+        if let Ok(mut c) = base.canonicalize() {
+            for r in rest.iter().rev() {
+                c.push(r);
+            }
+            return c;
+        }
+        match (base.file_name().map(|f| f.to_os_string()), base.parent()) {
+            (Some(f), Some(up)) => {
+                rest.push(f);
+                base = up.to_path_buf();
+            }
+            _ => return p.to_path_buf(),
+        }
+    }
+}
+
+/// The exit value Java's `Process.waitFor` gives
+fn exit_value(s: &std::process::ExitStatus) -> i64 {
+    if let Some(c) = s.code() {
+        return c as i64;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt as _;
+        if let Some(sig) = s.signal() {
+            return 128 + sig as i64;
+        }
+    }
+    -1
+}
+
+/// The line break Java's `System.lineSeparator` gives, which the CSV operators end lines with
+const NL: &str = if cfg!(windows) { "\r\n" } else { "\n" };
+
+/// The refusal of what an argument's error becomes in an operator that turns any exception
+/// into its own result record, whose Java text tier 0 does not reproduce
+fn caught(op: Java, f: Fault) -> Fault {
+    match f {
+        Fault::Eval(m) | Fault::Assert(m) => Fault::unsupported(format!(
+            "{}'s argument failing ({m}), which TLC's Java reports in its result as the Java exception's text",
+            op.name()
+        )),
+        u => u,
+    }
+}
+
+impl<'p> Machine<'p> {
+    /// The value of Java operator `op` applied to `args`, of which the caller takes what
+    /// `taken` says
+    pub(crate) fn java(
+        &self,
+        op: Java,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        taken: Taken,
+    ) -> R<Value> {
+        // the names' order is fixed at load, so this refuses before any effect
+        if taken == Taken::Whole && op.gives_result_record() {
+            self.result_order(op)?;
+        }
+        // the Java of these turns its arguments' errors into its result record, and reads
+        // its options first
+        match op {
+            Java::Serialize => return self.serialize(args, env, cx),
+            Java::Deserialize => return self.deserialize(args, env, cx),
+            _ => {}
+        }
+        let vals = args
+            .iter()
+            .map(|a| self.eval(a, env, cx))
+            .collect::<R<Vec<Value>>>()?;
+        match (op, vals.as_slice()) {
+            (
+                Java::ToJson
+                | Java::ToJsonArray
+                | Java::ToJsonObject
+                | Java::JsonSerialize
+                | Java::NdJsonSerialize
+                | Java::CsvWrite,
+                vs,
+            ) => vs
+                .iter()
+                .try_for_each(|v| self.record_order_holds(&op.name(), v))?,
+            (Java::SvgElemToString, [e]) => self.svg_attrs_order_holds(e)?,
+            (Java::IoEnvExec | Java::IoEnvExecTemplate, [Value::Rec(vars), ..]) => vars
+                .iter()
+                .try_for_each(|(_, v)| self.record_order_holds(&op.name(), v))?,
+            _ => {}
+        }
+        let i = &self.prog.interner;
+        let str_of = |s: &str| Value::Str(i.atom(s));
+        let typed = || {
+            Fault::eval(format!(
+                "{} of {}, an argument of a type TLC's Java rejects",
+                op.name(),
+                vals.iter()
+                    .map(Value::to_string)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ))
+        };
+        match (op, vals.as_slice()) {
+            (Java::IoEnv, []) => Err(Fault::unsupported(
+                "IOUtils!IOEnv as a whole record, whose names and values TLC interns in a Java hash map's order (IOEnv.name reads one variable)",
+            )),
+            (Java::IoEnvField, [Value::Str(name)]) => self.env_var(name),
+            (Java::IoExec, [cmd]) => self.exec(op, None, cmd, &args[0], None, env),
+            (Java::IoEnvExec, [vars, cmd]) => self.exec(op, Some(vars), cmd, &args[1], None, env),
+            (Java::IoExecTemplate, [cmd, ps]) => {
+                self.exec(op, None, cmd, &args[0], Some((ps, &args[1])), env)
+            }
+            (Java::IoEnvExecTemplate, [vars, cmd, ps]) => {
+                self.exec(op, Some(vars), cmd, &args[1], Some((ps, &args[2])), env)
+            }
+            (Java::Atoi, [Value::Str(s)]) => s
+                .as_str()
+                .parse::<i32>()
+                .map(|n| Value::Int(n.into()))
+                .map_err(|_| Fault::eval(format!("atoi of \"{}\"", s.as_str()))),
+            (Java::Atoi, [v]) => Err(Fault::eval(format!("atoi of a non-string {v}"))),
+            (Java::CsvWrite, [Value::Str(t), v, Value::Str(p)]) => {
+                self.csv_write(t.as_str(), v, p.as_str())
+            }
+            (Java::CsvWriteRecord, [r, Value::Str(d), Value::Bool(h), Value::Str(p)]) => {
+                self.csv_write_record(r, d.as_str(), *h, p.as_str())
+            }
+            (Java::CsvRead, [cols, Value::Str(d), Value::Str(p)]) => {
+                self.csv_read(cols, d.as_str(), p.as_str())
+            }
+            (Java::CsvRecords, [Value::Str(p)]) => Ok(Value::Int(
+                match self.read_if_exists(p.as_str(), "CSVRecords")? {
+                    Some(text) => formats::java_lines(&text).len() as i64,
+                    None => 0,
+                },
+            )),
+            (Java::ToJson, [v]) => Ok(str_of(&formats::to_json(v)?)),
+            (Java::ToJsonArray, [v]) => Ok(str_of(&formats::to_json_array(v)?)),
+            (Java::ToJsonObject, [v]) => Ok(str_of(&formats::to_json_object(v)?)),
+            (Java::JsonSerialize, [Value::Str(p), v]) => {
+                if !matches!(v, Value::Seq(_) | Value::Rec(_)) {
+                    return Err(Fault::eval(format!(
+                        "JsonSerialize of {v}, which is not a sequence or record"
+                    )));
+                }
+                let text = formats::json_file_text(v)?;
+                self.write_file(op, p.as_str(), text.as_bytes(), false, true)?;
+                Ok(Value::TRUE)
+            }
+            (Java::NdJsonSerialize, [Value::Str(p), v]) => {
+                if !matches!(v, Value::Seq(_)) {
+                    return Err(Fault::eval(format!(
+                        "ndJsonSerialize of {v}, which is not a sequence"
+                    )));
+                }
+                let text = formats::nd_json_file_text(v)?;
+                self.write_file(op, p.as_str(), text.as_bytes(), false, true)?;
+                Ok(Value::TRUE)
+            }
+            (Java::JsonDeserialize, [Value::Str(p)]) => {
+                let text = self.read_file(p.as_str(), "JsonDeserialize")?;
+                formats::json_file_value(&text, p.as_str(), i)
+            }
+            (Java::NdJsonDeserialize, [Value::Str(p)]) => {
+                let text = self.read_file(p.as_str(), "ndJsonDeserialize")?;
+                formats::nd_json_file_value(&text, p.as_str(), i)
+            }
+            (Java::ToCbor, [v]) => Ok(bytes_tuple(cbor::encode(v, "ToCBOR")?)),
+            (Java::FromCbor, [v]) => self.decode_cbor(v),
+            (Java::CborSerialize, [Value::Str(p), v]) => {
+                // encoded whole first, so a value the Java refuses leaves the file as it was
+                let bytes = cbor::encode(v, "CBORSerialize")?;
+                self.write_file(op, p.as_str(), &bytes, false, true)?;
+                Ok(Value::TRUE)
+            }
+            (Java::CborDeserialize, [Value::Str(p)]) => self.cbor_deserialize(p.as_str()),
+            (Java::SvgElemToString, [e]) => {
+                match self.held_if_ambiguous(e, &args[0], env) {
+                    Held::Function => {
+                        return Err(Fault::eval(format!(
+                            "SVGElemToString of {e}, a function rather than a record"
+                        )));
+                    }
+                    Held::Unknown => return Err(unheld(op, e)),
+                    Held::Plain => {}
+                }
+                Ok(str_of(&formats::svg_elem(e)?))
+            }
+            (Java::NodeOfRingNetwork, [a, b, c, d, e]) => formats::ring_node([a, b, c, d, e], i),
+            (Java::PointOnLine, [from, to, k]) => formats::point_on_line(from, to, k, i),
+            (Java::ChiSquare, [e, a, Value::Str(alpha)]) => {
+                formats::chi_square(e, a, alpha.as_str())
+            }
+            (Java::TlcModelValue, [Value::Str(m)]) => {
+                self.made_models.borrow_mut().insert(m.as_str().to_string());
+                Ok(Value::Model(m.clone()))
+            }
+            (Java::TlcModelValue, [v]) => {
+                Err(Fault::eval(format!("TLCModelValue of a non-string {v}")))
+            }
+            (Java::TlcGetOrDefault, [k, d]) => match k {
+                Value::Int(n) if *n >= 0 => Ok(self
+                    .regs
+                    .borrow()
+                    .get(n)
+                    .cloned()
+                    .unwrap_or_else(|| d.clone())),
+                Value::Str(s) if s.as_str().starts_with("s:") => Err(Fault::unsupported(format!(
+                    "TLCGetOrDefault({k}, ...), a named register"
+                ))),
+                // a key that names no register, a negative index included, gives the default
+                _ => Ok(d.clone()),
+            },
+            (Java::SetToSeq, [s]) => {
+                if !s.is_set() {
+                    return Err(Fault::eval(format!("SetToSeq of {s}, which is not a set")));
+                }
+                // the Java lists the set as TLC normalizes it, which is its order here
+                Ok(Value::Seq(s.members()?))
+            }
+            (Java::SetToSeqs, [s]) => self.set_to_seqs(s),
+            (
+                Java::JsonSerialize
+                | Java::NdJsonSerialize
+                | Java::JsonDeserialize
+                | Java::NdJsonDeserialize
+                | Java::CsvWrite
+                | Java::CsvWriteRecord
+                | Java::CsvRead
+                | Java::CsvRecords
+                | Java::CborSerialize
+                | Java::CborDeserialize
+                | Java::ChiSquare,
+                _,
+            ) => Err(typed()),
+            _ => Err(Fault::unsupported(format!(
+                "{} applied to {} arguments",
+                op.name(),
+                vals.len()
+            ))),
+        }
+    }
+
+    /// Refuses an operator that changes what lies outside the spec where tier 0 does not
+    /// perform it: during the search, or under any [`EffectPolicy`] but `Perform`
+    fn changes_world(&self, op: Java, what: &str) -> R<()> {
+        if self.stage.get() == Stage::Search {
+            return Err(Fault::unsupported(format!(
+                "{} {what}, which TLC does each time it evaluates the call, for each state; tier 0 does it only in the definitions and ASSUMEs TLC evaluates once at startup",
+                op.name()
+            )));
+        }
+        match self.prog.effects {
+            EffectPolicy::Perform => Ok(()),
+            EffectPolicy::Decline => Err(Fault::unsupported(format!(
+                "{} {what}, an effect this speculative tier-0 check does not perform",
+                op.name()
+            ))),
+            EffectPolicy::Performed => Err(Fault::unsupported(format!(
+                "{} {what}, which the compiled pipeline did already, and TLC does once",
+                op.name()
+            ))),
+        }
+    }
+
+    /// One environment variable, `IOEnv.name`. TLC interns every variable's value when it
+    /// loads IOUtils, before it evaluates anything, so a value is new to tier 0 only while
+    /// no evaluation has interned a string, else it would rank after strings TLC ranks it
+    /// before
+    fn env_var(&self, name: &Atom) -> R<Value> {
+        let Some(v) = std::env::var_os(name.as_str()) else {
+            return Err(Fault::eval(format!(
+                "Attempted to access nonexistent field {} of the record IOEnv",
+                name.as_str()
+            )));
+        };
+        let v = v.to_string_lossy();
+        let i = &self.prog.interner;
+        // TLC interned it as it loaded IOUtils, after the spec's own strings and before any
+        // it evaluates, which tier 0 matches only for a string interned by then or the first
+        // one after
+        let fresh = match i.get(&v) {
+            Some(a) => a.rank() > self.prog.interned_at_load,
+            None => i.len() > self.prog.interned_at_load,
+        };
+        if fresh {
+            return Err(Fault::unsupported(format!(
+                "IOEnv.{}, a string TLC interned when it loaded IOUtils, before the strings this check has made since",
+                name.as_str()
+            )));
+        }
+        Ok(Value::Str(i.atom(&v)))
+    }
+
+    /// `p` resolved against the working directory as the system resolves it: a `..` steps
+    /// out of what the name before it links to, and fails after a directory that is not on
+    /// disk. Whatever part exists is spelled canonically
+    fn path(&self, p: &str, op: &str) -> R<PathBuf> {
+        let raw = Path::new(p);
+        let full = if raw.is_absolute() {
+            raw.to_path_buf()
+        } else {
+            std::path::absolute(raw).unwrap_or_else(|_| raw.to_path_buf())
+        };
+        let missing = || Fault::eval(format!("{op}: {p}: No such file or directory"));
+        let mut cur = PathBuf::new();
+        for c in full.components() {
+            match c {
+                Component::CurDir => {}
+                Component::ParentDir => {
+                    if !cur.is_dir() {
+                        return Err(missing());
+                    }
+                    cur = cur.canonicalize().map_err(|_| missing())?;
+                    cur.pop();
+                }
+                c => cur.push(c),
+            }
+        }
+        Ok(on_disk(&cur))
+    }
+
+    /// Writes `data` to `path`, appending or replacing, making its directories when
+    /// `mkdir`, as the Json and CBOR writers do and CSVWrite does not
+    fn write_file(&self, op: Java, path: &str, data: &[u8], append: bool, mkdir: bool) -> R<()> {
+        self.changes_world(op, &format!("writes {path}"))?;
+        let name = op.name();
+        let short = name.rsplit('!').next().unwrap_or(&name);
+        let p = self.path(path, short)?;
+        if let Some(dir) = p.parent()
+            && !dir.as_os_str().is_empty()
+            && !dir.is_dir()
+        {
+            if !mkdir {
+                return Err(Fault::eval(format!(
+                    "{short}: {}: no such directory",
+                    p.display()
+                )));
+            }
+            std::fs::create_dir_all(dir)
+                .map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", dir.display())))?;
+        }
+        if p.is_dir() {
+            return Err(Fault::eval(format!(
+                "{short}: {}: is a directory",
+                p.display()
+            )));
+        }
+        let r = if append {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .create(true)
+                .append(true)
+                .open(&p)
+                .and_then(|mut f| f.write_all(data))
+        } else {
+            std::fs::write(&p, data)
+        };
+        r.map_err(|e| Fault::unsupported(format!("{short}: {}: {e}", p.display())))
+    }
+
+    /// The bytes of a file
+    fn read_bytes(&self, path: &str, op: &str) -> R<Vec<u8>> {
+        let p = self.path(path, op)?;
+        match file_was(&p) {
+            FileWas::Bytes(b) => Ok(b),
+            FileWas::Missing => Err(Fault::eval(format!(
+                "{op}: {}: No such file or directory (os error 2)",
+                p.display()
+            ))),
+            FileWas::Dir => Err(Fault::eval(format!(
+                "{op}: {}: Is a directory (os error 21)",
+                p.display()
+            ))),
+            FileWas::Unreadable(e) => Err(Fault::eval(format!("{op}: {}: {e}", p.display()))),
+        }
+    }
+
+    /// The text of a file
+    fn read_file(&self, path: &str, op: &str) -> R<String> {
+        let bytes = self.read_bytes(path, op)?;
+        String::from_utf8(bytes).map_err(|_| {
+            let p = self.path(path, op).map(|p| p.display().to_string());
+            Fault::eval(format!(
+                "{op}: {}: stream did not contain valid UTF-8",
+                p.unwrap_or_else(|_| path.to_string())
+            ))
+        })
+    }
+
+    /// The text of file `path`, or `None` when nothing is there
+    fn read_if_exists(&self, path: &str, op: &str) -> R<Option<String>> {
+        let p = self.path(path, op)?;
+        if file_was(&p) == FileWas::Missing {
+            return Ok(None);
+        }
+        self.read_file(path, op).map(Some)
+    }
+
+    /// CSVWrite: the sequence's members, each as TLC prints it, formatted into the template
+    /// and appended as a line
+    fn csv_write(&self, template: &str, v: &Value, path: &str) -> R<Value> {
+        let Value::Seq(xs) = v else {
+            return Err(Fault::eval(format!(
+                "CSVWrite of {v}, which is not a sequence"
+            )));
+        };
+        let params: Vec<String> = xs.iter().map(Value::to_string).collect();
+        let mut line = formats::java_format(template, &params)?;
+        line.push_str(NL);
+        self.write_file(Java::CsvWrite, path, line.as_bytes(), true, false)?;
+        Ok(Value::TRUE)
+    }
+
+    /// CSVWriteRecord: the record's field names (when `headers` holds) and then its values,
+    /// each as TLC prints it, joined by `delim`, appended as lines in TLC's order of the names
+    fn csv_write_record(&self, r: &Value, delim: &str, headers: bool, path: &str) -> R<Value> {
+        let fields: Vec<(Atom, Value)> = match r {
+            Value::Rec(fs) => fs.to_vec(),
+            Value::Seq(xs) if xs.is_empty() => Vec::new(),
+            _ => {
+                return Err(Fault::eval(format!(
+                    "CSVWriteRecord of {r}, which is not a record"
+                )));
+            }
+        };
+        let mut text = String::new();
+        if headers {
+            let names: Vec<&str> = fields.iter().map(|(n, _)| n.as_str()).collect();
+            text.push_str(&names.join(delim));
+            text.push_str(NL);
+        }
+        let vals: Vec<String> = fields.iter().map(|(_, v)| v.to_string()).collect();
+        text.push_str(&vals.join(delim));
+        text.push_str(NL);
+        self.write_file(Java::CsvWriteRecord, path, text.as_bytes(), true, false)?;
+        Ok(Value::TRUE)
+    }
+
+    /// CSVRead: each line of the file, split where Java's `String.split` splits it on
+    /// `delim`, as a record of `columns`; `<<>>` for a file that does not exist
+    fn csv_read(&self, columns: &Value, delim: &str, path: &str) -> R<Value> {
+        let Value::Seq(cols) = columns else {
+            return Err(Fault::eval(format!(
+                "CSVRead of the columns {columns}, which are not a sequence"
+            )));
+        };
+        // the Java reads the columns' names only once it has a file to read
+        let Some(text) = self.read_if_exists(path, "CSVRead")? else {
+            return Ok(Value::empty_seq());
+        };
+        let names = cols
+            .iter()
+            .map(|c| match c {
+                Value::Str(n) => Ok(n.clone()),
+                _ => Err(Fault::eval(format!(
+                    "CSVRead of the column {c}, which is no string"
+                ))),
+            })
+            .collect::<R<Vec<Atom>>>()?;
+        let mut out = Vec::new();
+        for line in formats::java_lines(&text) {
+            let vals = formats::java_split(line, delim)?;
+            // TLC's Java pairs the names and the values as given, which leaves a record it
+            // cannot use when their counts differ
+            if vals.len() != names.len() {
+                return Err(Fault::unsupported(format!(
+                    "CSVRead of a line with {} fields for {} columns, which TLC's Java leaves malformed",
+                    vals.len(),
+                    names.len()
+                )));
+            }
+            let i = &self.prog.interner;
+            out.push(Value::rec(
+                names
+                    .iter()
+                    .cloned()
+                    .zip(vals.iter().map(|v| Value::Str(i.atom(v))))
+                    .collect(),
+            )?);
+        }
+        Ok(Value::Seq(List::from(out)))
+    }
+
+    /// FromCBOR: the value a sequence of bytes encodes
+    fn decode_cbor(&self, v: &Value) -> R<Value> {
+        let not_bytes = || {
+            Fault::eval(format!(
+                "The argument of FromCBOR should be a sequence of integers in 0..255, but instead it is: {v}"
+            ))
+        };
+        let Value::Seq(xs) = v else {
+            return Err(not_bytes());
+        };
+        let bytes = xs
+            .iter()
+            .map(|x| match x {
+                Value::Int(b) => u8::try_from(*b).map_err(|_| not_bytes()),
+                _ => Err(not_bytes()),
+            })
+            .collect::<R<Vec<u8>>>()?;
+        cbor::decode(&bytes, "FromCBOR", &self.prog.interner, &|m| {
+            self.has_model(m)
+        })
+    }
+
+    /// Whether model value `m` exists for CBOR's decoder: the cfg defines it or a
+    /// `TLCModelValue` call made it
+    fn has_model(&self, m: &str) -> bool {
+        self.prog.model_values.contains(m) || self.made_models.borrow().contains(m)
+    }
+
+    /// CBORDeserialize: the value a file's bytes encode
+    fn cbor_deserialize(&self, path: &str) -> R<Value> {
+        let op = format!("CBORDeserialize could not read {path}");
+        let p = self.path(path, "CBORDeserialize")?;
+        let bytes = match file_was(&p) {
+            FileWas::Missing => {
+                return Err(Fault::eval(format!("{op}: the file does not exist.")));
+            }
+            FileWas::Dir => {
+                return Err(Fault::eval(format!(
+                    "{op}: java.io.IOException: Is a directory"
+                )));
+            }
+            FileWas::Bytes(b) => b,
+            FileWas::Unreadable(_) => self.read_bytes(path, "CBORDeserialize")?,
+        };
+        cbor::decode(&bytes, &op, &self.prog.interner, &|m| self.has_model(m))
+    }
+
+    /// SetToSeqs: every sequence holding each member of the finite set once, as a set
+    fn set_to_seqs(&self, s: &Value) -> R<Value> {
+        if !s.is_set() {
+            return Err(Fault::unsupported(format!(
+                "SetToSeqs of {s}, which is not a set, whose Java error tier 0 does not word as TLC does"
+            )));
+        }
+        if matches!(s, Value::Lazy(l) if crate::value::is_infinite(l)) {
+            return Err(Fault::unsupported(format!(
+                "SetToSeqs of the infinite set {s}"
+            )));
+        }
+        let xs = s.members()?;
+        let n = xs.len();
+        if n > 9 {
+            return Err(Fault::unsupported(format!(
+                "SetToSeqs of a set of {n} members"
+            )));
+        }
+        let mut out = Vec::new();
+        let mut idx: Vec<usize> = (0..n).collect();
+        crate::builtins::permute(&mut idx, 0, &mut |p| {
+            out.push(Value::Seq(p.iter().map(|&j| xs[j].clone()).collect()));
+        });
+        Value::set(out)
+    }
+
+    /// The record IOUtils' process and serialization operators give, its fields in TLC's
+    /// order of their names; [`Machine::java`] refuses it whole where that order is not the
+    /// Java's
+    fn exec_record(&self, exit: i64, stdout: &str, stderr: &str) -> R<Value> {
+        let i = &self.prog.interner;
+        Value::rec(vec![
+            (i.atom("exitValue"), Value::Int(exit)),
+            (i.atom("stdout"), Value::Str(i.atom(stdout))),
+            (i.atom("stderr"), Value::Str(i.atom(stderr))),
+        ])
+    }
+
+    /// Refuses `op`'s result record taken whole where TLC's order of the names `exitValue`,
+    /// `stdout`, `stderr` is not the Java's. The Java builds the record unnormalized, so
+    /// ToString and the JSON and CSV writers show the Java's order, while Print, equality and
+    /// a state normalize it; tier 0 holds only the normalized one
+    fn result_order(&self, op: Java) -> R<()> {
+        let i = &self.prog.interner;
+        let names = [i.atom("exitValue"), i.atom("stdout"), i.atom("stderr")];
+        if names[0] < names[1] && names[1] < names[2] {
+            return Ok(());
+        }
+        Err(Fault::unsupported(format!(
+            "{}'s result record taken whole, which TLC holds with its fields in the Java's order exitValue, stdout, stderr, unlike its order of those names here (reading one field is computed)",
+            op.name()
+        )))
+    }
+
+    /// Refuses `what` of `v` where `v` holds a record TLC may print in the order it was
+    /// built, unlike tier 0
+    pub(crate) fn record_order_holds(&self, what: &str, v: &Value) -> R<()> {
+        match &self.prog.record_order {
+            RecordOrder::MayDiffer(why) if holds_wide_record(v) => {
+                Err(Fault::unsupported(format!(
+                    "{what} of a record, which TLC writes with its fields in the order it was built where nothing normalized it, while tier 0 holds only TLC's order of their names; this spec has {why}"
+                )))
+            }
+            _ => Ok(()),
+        }
+    }
+
+    /// [`Machine::record_order_holds`] for SVGElemToString, which writes each element's
+    /// attributes in their order and reads the rest of an element by name
+    fn svg_attrs_order_holds(&self, e: &Value) -> R<()> {
+        let Value::Rec(fs) = e else {
+            return Ok(());
+        };
+        for (k, v) in fs.iter() {
+            match k.as_str() {
+                "attrs" => self.record_order_holds("SVG!SVGElemToString", v)?,
+                "children" => match v {
+                    Value::Seq(xs) | Value::Set(xs) => {
+                        xs.iter().try_for_each(|c| self.svg_attrs_order_holds(c))?
+                    }
+                    Value::Rec(cs) => cs
+                        .iter()
+                        .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
+                    Value::Fun(cs) => cs
+                        .iter()
+                        .try_for_each(|(_, c)| self.svg_attrs_order_holds(c))?,
+                    _ => {}
+                },
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    /// IOUtils' process operators: runs `cmd`, a sequence of strings, each first formatted
+    /// with `params` as Java's `String.format` does for the template operators, in the
+    /// working directory with the environment plus `vars`, and gives its exit value and output
+    fn exec(
+        &self,
+        op: Java,
+        vars: Option<&Value>,
+        cmd: &Value,
+        cmd_expr: &'p Expr,
+        params: Option<(&Value, &'p Expr)>,
+        env: &Env<'p>,
+    ) -> R<Value> {
+        let name = op.name();
+        let short = name.rsplit('!').next().unwrap_or(&name).to_string();
+        // the Java takes the command and its parameters only as tuples
+        for (v, e) in std::iter::once((cmd, cmd_expr)).chain(params) {
+            match self.held_if_ambiguous(v, e, env) {
+                Held::Function => {
+                    return Err(Fault::eval(format!(
+                        "The argument of {short} should be a sequence, but instead it is:\n{v}"
+                    )));
+                }
+                Held::Unknown => return Err(unheld(op, v)),
+                Held::Plain => {}
+            }
+        }
+        let strings = |v: &Value| -> R<Vec<String>> {
+            let Value::Seq(xs) = v else {
+                return Err(Fault::eval(format!(
+                    "{short} of {v}, which is not a sequence of strings"
+                )));
+            };
+            xs.iter()
+                .map(|x| match x {
+                    Value::Str(s) => Ok(s.as_str().to_string()),
+                    _ => Err(Fault::eval(format!(
+                        "{short} of {v}, which holds {x}, not a string"
+                    ))),
+                })
+                .collect()
+        };
+        let mut argv = strings(cmd)?;
+        if let Some((ps, _)) = params {
+            let ps = strings(ps)?;
+            for a in &mut argv {
+                *a = formats::java_format(a, &ps).map_err(|f| match f {
+                    Fault::Eval(m) => Fault::eval(m.replacen("CSVWrite", &short, 1)),
+                    f => f,
+                })?;
+            }
+        }
+        let vars: Vec<(String, String)> = match vars {
+            None => Vec::new(),
+            Some(Value::Rec(fs)) => fs
+                .iter()
+                // TLC passes a string as it is and any other value as it prints it
+                .map(|(k, v)| {
+                    let v = match v {
+                        Value::Str(s) => s.as_str().to_string(),
+                        v => v.to_string(),
+                    };
+                    (k.as_str().to_string(), v)
+                })
+                .collect(),
+            Some(Value::Seq(xs)) if xs.is_empty() => Vec::new(),
+            Some(e) => {
+                return Err(Fault::eval(format!(
+                    "{short} of the environment {e}, which is not a record"
+                )));
+            }
+        };
+        if argv.is_empty() {
+            return Err(Fault::eval(format!("{short} of an empty command")));
+        }
+        self.changes_world(op, &format!("runs {}", argv.join(" ")))?;
+        let out = std::process::Command::new(&argv[0])
+            .args(&argv[1..])
+            .envs(vars.iter().map(|(k, v)| (k, v)))
+            .stdin(std::process::Stdio::null())
+            .output()
+            .map_err(|e| {
+                Fault::eval(format!("{short}: Cannot run program \"{}\": {e}", argv[0]))
+            })?;
+        self.exec_record(
+            exit_value(&out.status),
+            &String::from_utf8_lossy(&out.stdout),
+            &String::from_utf8_lossy(&out.stderr),
+        )
+    }
+
+    /// Evaluates argument `a` of `op`, an operator whose Java turns an argument's error into
+    /// its result record
+    fn caught_arg(&self, op: Java, a: &'p Expr, env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        self.eval(a, env, cx).map_err(|f| caught(op, f))
+    }
+
+    /// The TXT options of Serialize or Deserialize, or the record the Java gives for them:
+    /// `Err` holds what the operator gives instead
+    fn txt_options(
+        &self,
+        op: Java,
+        opts: &Value,
+        e: &'p Expr,
+        env: &Env<'p>,
+    ) -> R<Result<formats::TxtOptions, Value>> {
+        let name = op.name();
+        let short = name.rsplit('!').next().unwrap_or(&name).to_string();
+        match self.held_if_ambiguous(opts, e, env) {
+            Held::Function => {
+                return Ok(Err(self.exec_record(1,
+                    "",
+                    &format!(
+                        "{short} error invalid parameters: java.lang.ClassCastException: class tlc2.value.impl.FcnRcdValue cannot be cast to class tlc2.value.impl.RecordValue (tlc2.value.impl.FcnRcdValue and tlc2.value.impl.RecordValue are in unnamed module of loader 'app')"
+                    ),
+                )?));
+            }
+            Held::Unknown => return Err(unheld(op, opts)),
+            Held::Plain => {}
+        }
+        match formats::txt_options(opts, &short)? {
+            Some(o) => Ok(Ok(o)),
+            None => Err(Fault::unsupported(format!(
+                "{name} of the options {opts}, which TLC's Java does not read as the TXT format"
+            ))),
+        }
+    }
+
+    /// IOUtils' Serialize in the TXT format, which writes string `v` to `dest` with the
+    /// options' charset and open options and reports how that went
+    fn serialize(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let op = Java::Serialize;
+        // the Java reads the options first
+        let opts = self.caught_arg(op, &args[2], env, cx)?;
+        let txt = match self.txt_options(op, &opts, &args[2], env)? {
+            Ok(t) => t,
+            Err(record) => return Ok(record),
+        };
+        // the Java casts the open options to a tuple
+        if let Some(a) = self.prog.interner.get("openOptions") {
+            match self.held_field(&args[2], env, &a, 0) {
+                Held::Plain => {}
+                _ => {
+                    return Err(Fault::unsupported(
+                        "Serialize's open options, which tier 0 cannot tell TLC holds as a tuple rather than a function",
+                    ));
+                }
+            }
+        }
+        let payload = self.caught_arg(op, &args[0], env, cx)?;
+        let dest = self.caught_arg(op, &args[1], env, cx)?;
+        let (Value::Str(payload), Value::Str(path)) = (&payload, &dest) else {
+            return Err(Fault::unsupported(format!(
+                "Serialize of {payload} to {dest}, which TLC's Java fails to cast with an exception text tier 0 does not reproduce"
+            )));
+        };
+        let (payload, path) = (payload.as_str(), path.as_str());
+        let Some(open) = &txt.open else {
+            return Err(Fault::unsupported(
+                "Serialize's open options, which TLC's Java fails on with an exception text tier 0 does not reproduce",
+            ));
+        };
+        if !txt.charset_holds(payload) {
+            return Err(Fault::unsupported(
+                "Serialize of characters outside its charset, which Java replaces in a way tier 0 does not reproduce",
+            ));
+        }
+        let failed = |m: String| {
+            self.exec_record(1, "", &format!("Serialize error writing to the file: {m}"))
+        };
+        let mut set: Vec<&str> = Vec::new();
+        for o in open {
+            match formats::OPEN_OPTIONS.iter().find(|x| **x == o.as_str()) {
+                Some(x) => {
+                    if !set.contains(x) {
+                        set.push(x);
+                    }
+                }
+                None => {
+                    return failed(format!(
+                        "java.lang.IllegalArgumentException: No enum constant java.nio.file.StandardOpenOption.{o}"
+                    ));
+                }
+            }
+        }
+        // Files.writeString opens with CREATE, TRUNCATE_EXISTING and WRITE when given none
+        if set.is_empty() {
+            set.extend(["CREATE", "TRUNCATE_EXISTING", "WRITE"]);
+        }
+        let has = |o: &str| set.contains(&o);
+        if has("READ") {
+            return failed("java.lang.IllegalArgumentException: READ not allowed".into());
+        }
+        if has("APPEND") && has("TRUNCATE_EXISTING") {
+            return failed(
+                "java.lang.IllegalArgumentException: APPEND + TRUNCATE_EXISTING not allowed".into(),
+            );
+        }
+        // options that change how the file is kept on disk, not what it holds
+        if has("DELETE_ON_CLOSE") || has("SPARSE") || has("SYNC") || has("DSYNC") {
+            return Err(Fault::unsupported(format!(
+                "Serialize with the open options {open:?}, which change how the file is kept on disk"
+            )));
+        }
+        self.changes_world(op, &format!("writes {path}"))?;
+        let p = match self.path(path, "Serialize") {
+            Ok(p) => p,
+            Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
+        };
+        let was = file_was(&p);
+        let is_dir = was == FileWas::Dir;
+        // Java writes bytes without decoding what was there, so any bytes may be replaced;
+        // it reads none, so a file it may write but not read takes a write that replaces or
+        // extends it whole
+        let whole = has("TRUNCATE_EXISTING") || has("APPEND");
+        let prior = match was {
+            // CREATE_NEW finds the link itself and makes nothing where it leads
+            FileWas::Missing if has("CREATE_NEW") && is_link(&p) => {
+                return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
+            }
+            FileWas::Missing => None,
+            FileWas::Dir => Some(Vec::new()),
+            FileWas::Bytes(b) => Some(b),
+            FileWas::Unreadable(_) if whole || has("CREATE_NEW") || write_denied(&p) => {
+                Some(Vec::new())
+            }
+            FileWas::Unreadable(e) => {
+                return Err(Fault::unsupported(format!(
+                    "Serialize over part of {}, which tier 0 cannot read to keep the rest: {e}",
+                    p.display()
+                )));
+            }
+        };
+        let missing_dir = p
+            .parent()
+            .is_some_and(|d| !d.as_os_str().is_empty() && !d.is_dir());
+        match &prior {
+            None if missing_dir || !(has("CREATE") || has("CREATE_NEW")) => {
+                return failed(format!("java.nio.file.NoSuchFileException: {path}"));
+            }
+            Some(_) if has("CREATE_NEW") => {
+                return failed(format!("java.nio.file.FileAlreadyExistsException: {path}"));
+            }
+            Some(_) if is_dir => {
+                return failed(format!(
+                    "java.nio.file.FileSystemException: {path}: Is a directory"
+                ));
+            }
+            // a file this user may not write, which Java opens and fails on
+            Some(_) if write_denied(&p) => {
+                return failed(format!("java.nio.file.AccessDeniedException: {path}"));
+            }
+            _ => {}
+        }
+        // without APPEND or TRUNCATE_EXISTING the payload overwrites the file from its start
+        // and leaves what lies past it
+        let bytes = payload.as_bytes();
+        let (data, append) = match prior {
+            Some(_) if has("APPEND") => (bytes.to_vec(), true),
+            Some(old) if !has("TRUNCATE_EXISTING") && old.len() > bytes.len() => {
+                ([bytes, &old[bytes.len()..]].concat(), false)
+            }
+            _ => (bytes.to_vec(), false),
+        };
+        let r = if append {
+            use std::io::Write as _;
+            std::fs::OpenOptions::new()
+                .append(true)
+                .open(&p)
+                .and_then(|mut f| f.write_all(&data))
+        } else {
+            std::fs::write(&p, &data)
+        };
+        r.map_err(|e| Fault::unsupported(format!("Serialize: {}: {e}", p.display())))?;
+        self.exec_record(0, "Finish writing to the file with success!", "")
+    }
+
+    /// IOUtils' Deserialize in the TXT format: the file's text as `stdout`, or the error
+    /// reading it gave
+    fn deserialize(&self, args: &'p [Expr], env: &Env<'p>, cx: &Ctx) -> R<Value> {
+        let op = Java::Deserialize;
+        let opts = self.caught_arg(op, &args[1], env, cx)?;
+        let txt = match self.txt_options(op, &opts, &args[1], env)? {
+            Ok(t) => t,
+            Err(record) => return Ok(record),
+        };
+        let src = self.caught_arg(op, &args[0], env, cx)?;
+        let Value::Str(path) = &src else {
+            return Err(Fault::unsupported(format!(
+                "Deserialize of {src}, which TLC's Java fails to cast with an exception text tier 0 does not reproduce"
+            )));
+        };
+        let path = path.as_str();
+        let failed = |m: String| {
+            self.exec_record(
+                1,
+                "",
+                &format!("Deserialize error reading from the file: {m}"),
+            )
+        };
+        let missing = || failed(format!("java.nio.file.NoSuchFileException: {path}"));
+        let p = match self.path(path, "Deserialize") {
+            Ok(p) => p,
+            Err(Fault::Eval(_)) => return missing(),
+            Err(f) => return Err(f),
+        };
+        match file_was(&p) {
+            FileWas::Missing => missing(),
+            FileWas::Dir => failed("java.io.IOException: Is a directory".into()),
+            FileWas::Bytes(bytes) => match String::from_utf8(bytes) {
+                Ok(text) if txt.charset_holds(&text) => self.exec_record(0, &text, ""),
+                Err(e) if !txt.ascii => failed(format!(
+                    "java.nio.charset.MalformedInputException: Input length = {}",
+                    formats::java_malformed_len(e.as_bytes())
+                )),
+                _ => Err(Fault::unsupported(
+                    "Deserialize of characters outside its charset, whose Java error tier 0 does not reproduce",
+                )),
+            },
+            FileWas::Unreadable(e) => Err(Fault::unsupported(format!(
+                "Deserialize of {}, which reading fails on with an error whose Java text tier 0 does not reproduce: {e}",
+                p.display()
+            ))),
+        }
+    }
+
+    /// [`Self::held`] of `e`, whose value is `v`, where TLC could hold `v` as either a
+    /// function or the tuple or record it equals; any other value is the one it is
+    fn held_if_ambiguous(&self, v: &Value, e: &'p Expr, env: &Env<'p>) -> Held {
+        match v {
+            Value::Seq(_) | Value::Rec(_) => self.held(e, env, 0),
+            Value::Fun(_) => Held::Function,
+            _ => Held::Plain,
+        }
+    }
+
+    /// The expression and environment `e` stands for one step on: the body of the
+    /// definition or LET it names, the argument a parameter was passed, or a LET's body
+    fn follow(&self, e: &'p Expr, env: &Env<'p>) -> Option<(&'p Expr, Env<'p>)> {
+        match e {
+            Expr::Local(s) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Arg(x, xenv, _) | Binding::Thunk(x, xenv) => Some((x, xenv.clone())),
+                    Binding::Let(d, ..) if d.params.is_empty() => {
+                        Some((&d.body, Some(frame.clone())))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Call(id, args) => {
+                let op = &self.prog.ops[*id as usize];
+                if op.params.is_empty() {
+                    return Some((&op.body, None));
+                }
+                let slots = self.unevaluated(args, &op.params, env)?;
+                Some((&op.body, push(&None, slots)))
+            }
+            Expr::CallLocal(s, args) => {
+                let (b, frame) = lookup(env, *s);
+                match b {
+                    Binding::Let(d, ..) if !d.params.is_empty() => {
+                        let slots = self.unevaluated(args, &d.params, env)?;
+                        Some((&d.body, push(&Some(frame.clone()), slots)))
+                    }
+                    Binding::Op(Closure::Lambda(l, lenv)) => {
+                        let slots = self.unevaluated(args, &vec![0; args.len()], env)?;
+                        Some((&l.body, push(lenv, slots)))
+                    }
+                    Binding::Op(Closure::Global(id)) => {
+                        let op = &self.prog.ops[*id as usize];
+                        let slots = self.unevaluated(args, &op.params, env)?;
+                        Some((&op.body, push(&None, slots)))
+                    }
+                    _ => None,
+                }
+            }
+            Expr::Let(g, body) => Some((body, let_frame(g, env, LetFrom::Expression))),
+            _ => None,
+        }
+    }
+
+    /// A frame binding `args` to parameters of arities `params` without evaluating them
+    fn unevaluated(
+        &self,
+        args: &'p [Expr],
+        params: &[u32],
+        env: &Env<'p>,
+    ) -> Option<Vec<Binding<'p>>> {
+        if args.len() != params.len() {
+            return None;
+        }
+        args.iter()
+            .zip(params)
+            .map(|(a, &k)| match k {
+                0 => Some(Binding::Arg(a, env.clone(), std::cell::RefCell::new(None))),
+                _ => self.closure_of(a, env).ok().map(Binding::Op),
+            })
+            .collect()
+    }
+
+    /// Whether TLC holds the value of `e` as a function: a function constructor, `:>` or
+    /// `@@`, or an EXCEPT of one, through definitions, LETs and arguments; a tuple, record,
+    /// the Sequences operators' results and the Java's own are not, and anything else tier
+    /// 0 cannot tell
+    fn held(&self, e: &'p Expr, env: &Env<'p>, depth: u32) -> Held {
+        if depth > HELD_DEPTH {
+            return Held::Unknown;
+        }
+        match e {
+            Expr::FuncCons(..) | Expr::Builtin(Bi::ColonGt | Bi::AtAt, _) => Held::Function,
+            Expr::Tuple(_) | Expr::Record(_) | Expr::Lit(_) => Held::Plain,
+            // TLC's Sequences operators build tuples, and the Java builds tuples and records
+            Expr::Builtin(
+                Bi::Append
+                | Bi::Tail
+                | Bi::SubSeq
+                | Bi::Concat
+                | Bi::SelectSeq
+                | Bi::SortSeq
+                | Bi::Java(_),
+                _,
+            ) => Held::Plain,
+            Expr::Except(base, _) => self.held(base, env, depth + 1),
+            Expr::If(_, a, b) => self
+                .held(a, env, depth + 1)
+                .join(self.held(b, env, depth + 1)),
+            Expr::Case(arms, other) => {
+                let mut h: Option<Held> = None;
+                for x in arms.iter().map(|(_, x)| x).chain(other.as_deref()) {
+                    let hx = self.held(x, env, depth + 1);
+                    h = Some(h.map_or(hx, |h| h.join(hx)));
+                }
+                h.unwrap_or(Held::Unknown)
+            }
+            _ => match self.follow(e, env) {
+                Some((x, xenv)) => self.held(x, &xenv, depth + 1),
+                None => Held::Unknown,
+            },
+        }
+    }
+
+    /// [`Self::held`] of field `field` of the record `e` builds
+    fn held_field(&self, e: &'p Expr, env: &Env<'p>, field: &Atom, depth: u32) -> Held {
+        if depth > HELD_DEPTH {
+            return Held::Unknown;
+        }
+        match e {
+            Expr::Record(fs) => fs
+                .iter()
+                .find(|(n, _)| n == field)
+                .map_or(Held::Unknown, |(_, x)| self.held(x, env, depth + 1)),
+            Expr::Except(base, ups) => {
+                for (path, x) in ups.iter().rev() {
+                    match path.as_slice() {
+                        [PathEl::Field(f)] if f == field => {
+                            // the new value is in a frame of its own, `@`, which is the old
+                            // value, whose form is not followed
+                            let at = push(env, vec![Binding::Val(Value::TRUE)]);
+                            return self.held(x, &at, depth + 1);
+                        }
+                        [PathEl::Field(f), ..] if f == field => return Held::Unknown,
+                        [PathEl::Field(_), ..] => {}
+                        _ => return Held::Unknown,
+                    }
+                }
+                self.held_field(base, env, field, depth + 1)
+            }
+            _ => match self.follow(e, env) {
+                Some((x, xenv)) => self.held_field(x, &xenv, field, depth + 1),
+                None => Held::Unknown,
+            },
+        }
+    }
+}
+
+/// The refusal of `v` passed to `op`, whose Java takes only a tuple or record, where tier 0
+/// cannot tell whether TLC holds it as a function
+fn unheld(op: Java, v: &Value) -> Fault {
+    Fault::unsupported(format!(
+        "{} of {v}, which TLC's Java takes only as a tuple or record, where tier 0 cannot tell whether TLC holds it as a function",
+        op.name()
+    ))
+}
+
+/// A sequence of bytes, as ToCBOR gives one
+fn bytes_tuple(bytes: Vec<u8>) -> Value {
+    Value::Seq(bytes.into_iter().map(|b| Value::Int(b.into())).collect())
+}
+
+impl<'p> Machine<'p> {
+    /// [`Self::java`], where an operator that reads or acts outside the spec may run: not in
+    /// a trace label's arguments, which TLC never evaluates, nor among the entries of a
+    /// function built in full, which TLC evaluates only at the entries it applies
+    pub(crate) fn java_gated(
+        &self,
+        op: Java,
+        args: &'p [Expr],
+        env: &Env<'p>,
+        cx: &Ctx,
+        taken: Taken,
+    ) -> R<Value> {
+        if op.reach() != Reach::Pure {
+            match self.effects.get() {
+                Effects::Run => {}
+                Effects::Label => {
+                    return Err(Fault::eval("a trace label's argument with an effect"));
+                }
+                Effects::Deferred => {
+                    return Err(Fault::unsupported(format!(
+                        "{} in the entries of a function built in full, which TLC evaluates only at the entries it applies",
+                        op.name()
+                    )));
+                }
+            }
+        }
+        self.java(op, args, env, cx, taken)
+    }
+}

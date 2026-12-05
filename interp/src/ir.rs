@@ -74,6 +74,8 @@ pub enum Bi {
     TlcEval,
     // the CommunityModules operator evaluated natively, whose TLA+ definition TLC overrides
     MapThenFoldSet,
+    /// An operator TLC computes in Java, as the Java does
+    Java(crate::java::Java),
 }
 
 /// A bound of `\E`, `\A`, `CHOOSE`, a set or function constructor: one name, or a tuple of

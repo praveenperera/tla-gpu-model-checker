@@ -11,6 +11,7 @@ use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def, PathEl as LPathEl};
 
 use crate::ir::{Bi, Bind, Expr, Lambda, LetDef, LetGroup, OpId, PathEl, Slot, Temporal};
+use crate::java::{Java, Reach};
 use crate::value::{Interner, Value};
 
 /// What a global name means, apart from the locals in scope
@@ -25,9 +26,10 @@ pub(crate) struct Globals<'a> {
     pub op_params: &'a [Vec<u32>],
     /// Names that resolve to no definition because two modules define them differently
     pub ambiguous: &'a HashMap<String, String>,
-    /// The definitions evaluated natively: those of [`native`] whose definition in scope is
-    /// the CommunityModules' own
-    pub natives: &'a std::collections::HashSet<String>,
+    /// The definitions evaluated natively, by the name in scope, with the arity of each
+    /// parameter: those of [`native`] and the Java operators whose definition in scope is
+    /// their module's own
+    pub natives: &'a HashMap<String, (Bi, Vec<u32>)>,
     /// The instances not expanded, by name (a bare one's by its module's), whose qualified
     /// names are refused rather than read as the standard operator of the same name
     pub skipped: &'a std::collections::HashSet<String>,
@@ -220,6 +222,11 @@ impl<'a> Compiler<'a> {
         if let Some(why) = self.g.ambiguous.get(name) {
             return unsupported(why.clone());
         }
+        if let Some((bi, arities)) = self.g.natives.get(name)
+            && arities.is_empty()
+        {
+            return Expr::Builtin(*bi, Vec::new());
+        }
         if let Some(id) = self.global_op(name) {
             return if self.g.op_params[id as usize].is_empty() {
                 Expr::Call(id, Vec::new())
@@ -303,8 +310,7 @@ impl<'a> Compiler<'a> {
                 "the operator constant {name}, which the cfg gives a value"
             ));
         }
-        if self.g.natives.contains(name)
-            && let Some((bi, arities)) = native(name)
+        if let Some((bi, arities)) = self.g.natives.get(name)
             && arities.len() == args.len()
         {
             let args = args
@@ -312,7 +318,7 @@ impl<'a> Compiler<'a> {
                 .zip(arities)
                 .map(|(a, &k)| self.arg(a, k))
                 .collect();
-            return Expr::Builtin(bi, args);
+            return Expr::Builtin(*bi, args);
         }
         if let Some(id) = self.global_op(name) {
             let arities = self.g.op_params[id as usize].clone();
@@ -501,7 +507,17 @@ impl<'a> Compiler<'a> {
                 Expr::Except(f, ups)
             }
             Ast::App(f, args) => Expr::App(self.b(f), self.all(args)),
-            Ast::Field(r, n) => Expr::Field(self.b(r), self.g.interner.atom(n)),
+            Ast::Field(r, n) => {
+                let field = self.g.interner.atom(n);
+                match self.expr(r) {
+                    // one variable of the environment, rather than the whole record
+                    Expr::Builtin(Bi::Java(Java::IoEnv), args) if args.is_empty() => Expr::Builtin(
+                        Bi::Java(Java::IoEnvField),
+                        vec![Expr::Lit(Value::Str(field))],
+                    ),
+                    r => Expr::Field(Box::new(r), field),
+                }
+            }
             Ast::Tuple(v) => Expr::Tuple(self.all(v)),
             Ast::Lambda(ps, body) => self.lambda(ps, body),
             Ast::BoxAction(x, v) => Expr::SquareAct(self.b(x), self.b(v)),
@@ -585,6 +601,7 @@ fn reads_beyond_values(e: &Expr, depth: u32) -> bool {
             Bi::TlcGet | Bi::TlcSet | Bi::RandomElement | Bi::Print | Bi::PrintT | Bi::JavaTime,
             _,
         ) => true,
+        Expr::Builtin(Bi::Java(op), _) if op.reach() != Reach::Pure => true,
         // a local of a frame outside `e` may be a lazy argument, or a LET definition
         Expr::Local(s) | Expr::CallLocal(s, _) if s.depth >= depth => true,
         // a global operator's level is not known here

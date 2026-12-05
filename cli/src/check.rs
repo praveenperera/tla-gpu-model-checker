@@ -629,9 +629,11 @@ pub(crate) fn prepare(
         // TLC prints what came before the ASSUME it stops on
         Err(f) => {
             report.prints = f.prints;
+            report.generator_effects = Some(f.effects);
             return Ok(Prep::Done(*f.verdict));
         }
     };
+    report.generator_effects = Some(generated.effects.clone());
     report.timings.generate_s = generated.seconds;
     // the summary states the cfg's deadlock check, which --no-deadlock overrides at run time
     report.model_summary = generated.summary.as_ref().map(|s| {

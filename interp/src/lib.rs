@@ -22,11 +22,14 @@
 mod action;
 mod builtins;
 mod bundled;
+mod cbor;
 mod check;
 mod compile;
 mod error;
 mod eval;
+mod formats;
 mod ir;
+mod java;
 mod list;
 mod load;
 mod value;
@@ -34,6 +37,7 @@ mod value;
 use std::path::{Path, PathBuf};
 
 pub use check::{Limits, PropertyKind, Report, Stats, Stop, Trace, Verdict};
+pub use java::EffectPolicy;
 pub use load::Options;
 
 /// Loads and checks the spec `spec` under the cfg `cfg`, on a thread of its own with a stack

@@ -95,6 +95,22 @@ enum Use {
     Fallback,
 }
 
+/// Whether a tier-0 check writes files and starts processes. A cold check may hand the spec
+/// on, and the compiled pipeline then performs them, so it declines the spec instead. A
+/// fallback performs them only where the generator run before it performed none, so each
+/// happens once, as under TLC
+fn effect_policy(how: Use, report: &Draft) -> warpspec_interp::EffectPolicy {
+    use warpspec_interp::EffectPolicy::{Decline, Perform, Performed};
+    match how {
+        Use::Cold => Decline,
+        Use::Only => Perform,
+        Use::Fallback => match &report.generator_effects {
+            Some(e) if e.changed_world() => Performed,
+            _ => Perform,
+        },
+    }
+}
+
 /// Whether tier 0 is turned off by `WARPSPEC_TIER0`
 fn disabled() -> bool {
     std::env::var(ENV).is_ok_and(|v| {
@@ -277,6 +293,8 @@ pub(crate) fn fallback(
         return v;
     };
     let mut tried = Draft::new(Some(&opts.spec));
+    // what the generator did outside the spec decides whether tier 0 may do it again
+    tried.generator_effects = report.generator_effects.clone();
     let mut tried_after = None;
     let limits = warpspec_interp::Limits::default();
     match run(
@@ -346,6 +364,7 @@ fn run(
         libs: opts.generator.libs.clone(),
         skip_liveness: opts.generator.skip_liveness,
         no_deadlock: opts.no_deadlock,
+        effects: effect_policy(how, report),
     };
     let res = warpspec_interp::check(&inputs.spec, &inputs.cfg, &iopts, limits);
     let seconds = start.elapsed().as_secs_f64();

@@ -60,28 +60,31 @@ pub fn source(name: &str) -> Option<&'static str> {
 /// The operators TLC computes in Java from I/O, randomness, the trace or its own value order,
 /// or otherwise than their definition (IsABag is FALSE for a value that is no function,
 /// where its definition fails on `DOMAIN`), which the interpreter does not reproduce, by
-/// module
+/// module; those it computes as the Java does are in [`crate::java`]
 const REFUSED: &[(&str, &[&str])] = &[
     ("Bags", &["IsABag"]),
     (
         "TLCExt",
         &[
+            // a failing evaluation's message, TLC's own exception text
             "AssertError",
-            "TLCGetOrDefault",
+            // a register read and written as one step, which TLC's workers share
             "TLCGetAndSet",
+            // the current behavior and counterexample, which only TLC's search holds
             "Trace",
             "CounterExample",
             "ToTrace",
-            "TLCModelValue",
+            // evaluation TLC postpones, caches or steers by its own search
             "TLCDefer",
             "TLCCache",
             "PickSuccessor",
+            // TLC's fingerprint, from its random polynomial
             "TLCFP",
             "TLCEvalDefinition",
-            "TLCNoOp",
         ],
     ),
     (
+        // draws from TLC's random stream, which tier 0 does not reproduce
         "Randomization",
         &[
             "RandomSubset",
@@ -91,57 +94,14 @@ const REFUSED: &[(&str, &[&str])] = &[
             "RandomSetOfSubsetsSet",
         ],
     ),
-    (
-        "IOUtils",
-        &[
-            "IOSerialize",
-            "IODeserialize",
-            "Serialize",
-            "Deserialize",
-            "IOExec",
-            "IOEnvExec",
-            "IOExecTemplate",
-            "IOEnvExecTemplate",
-            "IOEnv",
-            "atoi",
-            "zeroPadN",
-        ],
-    ),
-    (
-        "CSV",
-        &["CSVWrite", "CSVWriteRecord", "CSVRead", "CSVRecords"],
-    ),
-    (
-        "Json",
-        &[
-            "ToJson",
-            "ToJsonArray",
-            "ToJsonObject",
-            "JsonSerialize",
-            "JsonDeserialize",
-            "ndJsonSerialize",
-            "ndJsonDeserialize",
-        ],
-    ),
-    (
-        "CBOR",
-        &["ToCBOR", "FromCBOR", "CBORSerialize", "CBORDeserialize"],
-    ),
-    ("Statistics", &["ChiSquare"]),
-    (
-        "SVG",
-        &[
-            "NodeOfRingNetwork",
-            "NodesOfDirectedMultiGraph",
-            "PointOnLine",
-            "SVGElemToString",
-            "SVGSerialize",
-        ],
-    ),
+    // TLC's binary serialization format
+    ("IOUtils", &["IOSerialize", "IODeserialize"]),
+    // a Java layout library's coordinates
+    ("SVG", &["NodesOfDirectedMultiGraph"]),
+    // the Java's hash map order and TLC's trace
     ("GraphViz", &["DotDiGraph"]),
     ("VectorClocks", &["CausalOrder"]),
     ("ShiViz", &["Host", "Clock"]),
-    ("SequencesExt", &["SetToSeq", "SetToSeqs"]),
 ];
 
 /// Whether TLC computes operator `op` of module `module` in a way the interpreter does not
