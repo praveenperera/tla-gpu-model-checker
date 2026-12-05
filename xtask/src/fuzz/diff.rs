@@ -546,9 +546,12 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             ws.outcome.to_string(),
         ));
     }
-    // a -continue run searches every reachable state whatever it finds, so its counts compare
-    // even when the verdicts differ
-    let full_search = rules.violations || (same && reference.outcome == Outcome::Pass);
+    // a -continue run searches every reachable state past its violations, so its counts compare
+    // even when the verdicts differ, unless an error stopped it, as one evaluating Init does
+    // before any state is counted
+    let stopped = |r: &Run| matches!(r.outcome, Outcome::EvalError | Outcome::Assumption);
+    let full_search = (rules.violations && !stopped(reference) && !stopped(ws))
+        || (same && reference.outcome == Outcome::Pass);
     if full_search {
         let (r, w) = (reference.stats, ws.stats);
         let pick = |f: fn(&super::oracle::Stats) -> Option<u64>| {
@@ -589,7 +592,9 @@ fn compare(check: Check, rules: &Rules, reference: &Run, ws: &Run) -> CheckResul
             out.push(mismatch(Field::Trace, opt(reference.trace), opt(ws.trace)));
         }
     }
-    if rules.violations && reference.violations != ws.violations {
+    // a run stopped before its search lists no violations, as TLC's lists none
+    let listed = |r: &Run| r.violations.clone().unwrap_or_default();
+    if rules.violations && listed(reference) != listed(ws) {
         out.push(mismatch(
             Field::Violations,
             format!("{:?}", reference.violations),
@@ -937,7 +942,10 @@ pub fn run_spec(c: &Campaign, index: u64) -> Result<SpecResult> {
     let runs;
     {
         let mut session = Session::for_spec(oracles, &dir, dfid);
-        for &c in checks {
+        for &c in checks
+            .iter()
+            .filter(|c| !template.random_tlc_order().contains(c))
+        {
             results.insert(c, session.check(c)?);
         }
         runs = session.runs();
@@ -1541,6 +1549,32 @@ mod tests {
             assert_eq!(mismatches[0].field, Field::Fault);
             assert_eq!(mismatches[0].reference, "the runner crashed");
         }
+    }
+
+    #[test]
+    fn continue_compares_no_counts_of_a_search_init_stopped() {
+        // TLC counts no state of an Init it fails to evaluate and lists no violations; warpspec
+        // stops before its search and reports neither
+        let cont = Rules::for_check(Check::Continue);
+        let tlc = Run {
+            violations: Some(BTreeMap::new()),
+            ..run(Outcome::EvalError, Some((0, 0, 0)), None)
+        };
+        let ws = run(Outcome::EvalError, None, None);
+        assert_eq!(
+            compare(Check::Continue, &cont, &tlc, &ws),
+            CheckResult::Agree
+        );
+        // a violation one side lists is still a mismatch
+        let listed = Run {
+            violations: Some(BTreeMap::from([("Inv".to_string(), 1)])),
+            ..ws.clone()
+        };
+        let CheckResult::Mismatch { mismatches } = compare(Check::Continue, &cont, &tlc, &listed)
+        else {
+            panic!("no mismatch");
+        };
+        assert_eq!(mismatches[0].field, Field::Violations);
     }
 
     #[test]

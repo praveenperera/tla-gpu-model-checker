@@ -22,6 +22,7 @@ use std::fmt::Write as _;
 use clap::ValueEnum;
 use serde::Serialize;
 
+use super::diff::Check;
 use super::spec::{MODULE, Rng};
 
 /// Which generator `fuzz diff` draws its specs from
@@ -53,6 +54,21 @@ impl Template {
             Template::Symmetry => "symmetry",
             Template::HostileText => "hostile-text",
             Template::Multiplicity => "multiplicity",
+        }
+    }
+
+    /// The checks whose TLC answer depends on TLC's random successor order, so TLC can answer
+    /// them differently from run to run
+    ///
+    /// Under `-dfid` TLC takes successors in a random order, so which member of an orbit stands
+    /// for it, and so an asymmetric invariant's verdict, changes between TLC's own runs
+    pub fn random_tlc_order(self) -> &'static [Check] {
+        match self {
+            Template::Symmetry => &[Check::Dfid],
+            Template::Random
+            | Template::Override
+            | Template::HostileText
+            | Template::Multiplicity => &[],
         }
     }
 
