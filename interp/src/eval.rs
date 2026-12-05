@@ -968,7 +968,7 @@ impl<'p> Machine<'p> {
             env,
             s,
             &mut next,
-            &mut crate::action::Sink::new(&mut |_, _| {
+            &mut crate::action::Sink::new(&mut |_, _, _| {
                 found = true;
                 Ok(false)
             }),

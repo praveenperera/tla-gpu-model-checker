@@ -12,6 +12,7 @@ use std::time::{Duration, Instant};
 use serde_json::{Map, Value as Json, json};
 
 use crate::action::{Label, Sink, Succ, enumerate_init, enumerate_named};
+use crate::early::{Decided, Known};
 use crate::error::{Fault, R};
 use crate::eval::{Ctx, Machine, St};
 use crate::ir::Expr;
@@ -640,11 +641,17 @@ impl<'m, 'p> Search<'m, 'p> {
 
     /// Whether `t`, a state at TLC level `level`, passes the CONSTRAINTs and, from `s`, the
     /// ACTION_CONSTRAINTs
-    fn in_model(&self, s: Option<&[Value]>, t: St<'_>, level: u64) -> R<bool> {
+    fn in_model(&self, s: Option<&[Value]>, t: St<'_>, level: u64, known: &Known) -> R<bool> {
         self.m.level.set(level);
+        // the conjuncts the enumeration asked hold, and the one after them gives its verdict
+        match &known.decided {
+            Some(Decided::False) => return Ok(false),
+            Some(Decided::Failed(f)) => return Err(f.clone()),
+            None => {}
+        }
         let cx = Ctx::succ(None, t);
-        for c in &self.prog.constraints {
-            if !self.m.bool(c, &None, &cx)? {
+        for c in &self.prog.conjuncts[known.held..] {
+            if !self.m.bool(c.at.expr(self.prog), &None, &cx)? {
                 return Ok(false);
             }
         }
@@ -687,7 +694,7 @@ impl<'m, 'p> Search<'m, 'p> {
         let res = {
             let this = &mut *self;
             let (found, level) = (&mut found, &mut level);
-            let mut emit = |t: Succ<'_>, _: &crate::action::Act| -> R<bool> {
+            let mut emit = |t: Succ<'_>, _: &crate::action::Act, _: &Known| -> R<bool> {
                 let t: List<Value> = t.to_list();
                 this.stats.generated += 1;
                 if !uniq.insert(Value::Seq(t.clone())) {
@@ -734,16 +741,17 @@ impl<'m, 'p> Search<'m, 'p> {
                 let res = {
                     let this = &mut *self;
                     let (found, next_level) = (&mut found, &mut next_level);
-                    let mut emit = |t: Succ<'_>, act: &crate::action::Act| -> R<bool> {
-                        count += 1;
-                        *found = this.successor(i, &s, t, act, depth + 1, next_level)?;
-                        m.level.set(depth);
-                        // and within one state's successors, however many it has
-                        if found.is_none() {
-                            this.within_limits()?;
-                        }
-                        Ok(found.is_none())
-                    };
+                    let mut emit =
+                        |t: Succ<'_>, act: &crate::action::Act, known: &Known| -> R<bool> {
+                            count += 1;
+                            *found = this.successor(i, &s, t, act, known, next_level)?;
+                            m.level.set(depth);
+                            // and within one state's successors, however many it has
+                            if found.is_none() {
+                                this.within_limits()?;
+                            }
+                            Ok(found.is_none())
+                        };
                     let mut sink = Sink::new(&mut emit);
                     enumerate_named(m, &prog.next, &None, &s, &mut buf, &start, &mut sink)
                 };
@@ -778,7 +786,7 @@ impl<'m, 'p> Search<'m, 'p> {
     fn initial(&mut self, t: List<Value>, level: &mut Vec<u32>) -> R<Option<Failure>> {
         // an error evaluating the CONSTRAINT or VIEW of an initial state stops the run as
         // one computing Init does
-        let at = if self.in_model(None, St::Full(&t), 1)? {
+        let at = if self.in_model(None, St::Full(&t), 1, &Known::NONE)? {
             match self.admit(State::Built(&t), None, None)? {
                 None => return Ok(None),
                 Some(id) => {
@@ -803,17 +811,19 @@ impl<'m, 'p> Search<'m, 'p> {
     }
 
     /// Checks successor `t` of kept state `i` as TLC does when it generates it: a state the
-    /// CONSTRAINT or ACTION_CONSTRAINT prunes, at TLC level `depth`, has its invariants
-    /// checked each time, and a kept one the first time
+    /// CONSTRAINT or ACTION_CONSTRAINT prunes has its invariants checked each time, and a
+    /// kept one the first time; `known` is what the enumeration asked of its CONSTRAINT
     fn successor(
         &mut self,
         i: u32,
         s: &List<Value>,
         t: Succ<'_>,
         act: &crate::action::Act,
-        depth: u64,
+        known: &Known,
         next_level: &mut Vec<u32>,
     ) -> R<Option<Failure>> {
+        // its TLC level, one past the state expanded
+        let depth = self.stats.depth + 1;
         /// Where the successor went, its state built only when a failure shows it
         enum Went {
             Pruned,
@@ -834,7 +844,7 @@ impl<'m, 'p> Search<'m, 'p> {
             },
         };
         // an error evaluating a constraint is one computing the successor
-        let went = if !self.in_model(Some(s), t.st(), depth)? {
+        let went = if !self.in_model(Some(s), t.st(), depth, known)? {
             Went::Pruned
         } else {
             match self.admit(State::Held(t), Some(i), Some(act.label()))? {

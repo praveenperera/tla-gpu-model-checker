@@ -96,3 +96,63 @@ fn successors_checked_in_place_count_and_trace_as_tlc() {
     assert_eq!((d, g), (10, 17));
     assert_eq!(trace, states(&[[0, 0, 0], [0, 0, 1], [0, 0, 0]]));
 }
+
+/// The verdict, distinct and generated states of checking `EarlyCon` under `config`
+fn early(config: &str) -> (Verdict, u64, u64) {
+    let r = run_with("EarlyCon", config).unwrap_or_else(|e| panic!("{config}: {e:?}"));
+    (r.verdict, r.stats.distinct, r.stats.generated)
+}
+
+#[test]
+fn constraint_asked_before_the_successor_is_built_answers_as_tlc() {
+    // a conjunct reading x fails on the branch x' = 3, which the later guard leaves with
+    // no successor, so TLC never asks it there
+    assert_eq!(early("EarlyConGuarded"), (Verdict::Passed, 6, 55));
+    // the conjunct on y comes first and is false wherever the one on x would fail, so the
+    // one on x is not asked out of order
+    assert_eq!(early("EarlyConPaired"), (Verdict::Passed, 2, 9));
+    // every branch with x' = 3 completes, so the failure is raised on its first successor
+    let (v, d, g) = early("EarlyConOpen");
+    assert!(
+        matches!(&v, Verdict::NextError { action: Some(a), assert: false, .. } if a == "Open"),
+        "{v:?}"
+    );
+    assert_eq!((d, g), (6, 11));
+    let (v, d, g) = early("EarlyConAssert");
+    assert_eq!(
+        v,
+        Verdict::NextError {
+            action: Some("Open".into()),
+            message: "The first argument of Assert evaluated to FALSE; the second argument was:\n\"x is too big\""
+                .into(),
+            assert: true,
+        }
+    );
+    assert_eq!((d, g), (6, 11));
+    // the action fails assigning y on the branch where the conjunct on x already failed, and
+    // TLC reports the action's error
+    let (v, d, g) = early("EarlyConFailing");
+    assert!(
+        matches!(&v, Verdict::NextError { action: Some(a), message, assert: false }
+            if a == "Failing" && message.contains("CHOOSE")),
+        "{v:?}"
+    );
+    assert_eq!((d, g), (3, 4));
+}
+
+#[test]
+fn constraint_that_prints_is_asked_where_tlc_asks_it() {
+    // the conjunct on x is asked as x' is assigned, the printing one after it only once the
+    // successor is built, after the action's own print
+    let r = run_with("EarlyCon", "EarlyConPrinting").expect("checks");
+    assert_eq!(r.verdict, Verdict::Passed);
+    assert_eq!((r.stats.distinct, r.stats.generated), (4, 33));
+    let a = |x: i64| format!("<<\"a\", {x}>>");
+    let c = |x: i64, y: i64| format!("<<\"c\", {x}, {y}>>");
+    let mut want = vec![c(0, 0)];
+    for _ in 0..4 {
+        want.extend([a(0), c(0, 0), c(0, 1), a(1), c(1, 0), c(1, 1), a(2), a(3)]);
+    }
+    let got: Vec<String> = r.prints.into_iter().map(|p| p.join("  ")).collect();
+    assert_eq!(got, want);
+}

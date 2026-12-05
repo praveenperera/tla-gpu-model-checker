@@ -12,6 +12,7 @@
 
 use std::rc::Rc;
 
+use crate::early::{self, Known};
 use crate::error::{Fault, R};
 use crate::eval::{
     Binding, Closure, Ctx, Defer, Effects, Env, LetFrom, Machine, Members, St, let_frame, lookup,
@@ -138,14 +139,14 @@ impl<'a> Succ<'a> {
     }
 }
 
-/// Receives each successor: the next state and the action's name; returns false to stop
-/// the enumeration
+/// Receives each successor: the next state, the action's name, and what the enumeration
+/// asked of its CONSTRAINT; returns false to stop the enumeration
 pub(crate) struct Sink<'s> {
-    emit: &'s mut dyn FnMut(Succ<'_>, &Act) -> R<bool>,
+    emit: &'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>,
 }
 
 impl<'s> Sink<'s> {
-    pub fn new(emit: &'s mut dyn FnMut(Succ<'_>, &Act) -> R<bool>) -> Self {
+    pub fn new(emit: &'s mut dyn FnMut(Succ<'_>, &Act, &Known) -> R<bool>) -> Self {
         Sink { emit }
     }
 }
@@ -197,6 +198,8 @@ struct Enum<'m, 'p, 's, 'k> {
     /// Testing ENABLED: an action that completes is a witness, whatever it left unassigned,
     /// as TLC's `enabled` takes it
     witness: bool,
+    /// Enumerating Next's successors: what this branch has asked of their CONSTRAINT
+    early: Option<Known>,
 }
 
 /// Enumerates the successors of state `s` under action `a`, from the partial next state
@@ -219,6 +222,12 @@ pub(crate) fn enumerate_named<'p>(
         init: false,
         failed_in: None,
         witness: false,
+        early: m
+            .prog
+            .conjuncts
+            .first()
+            .is_some_and(|c| c.early.is_some())
+            .then_some(Known::NONE),
     };
     match e.go(a, env, None, &Act::new(start)) {
         Ok(_) => Ok(()),
@@ -242,6 +251,7 @@ pub(crate) fn enumerate_init<'p>(
         init: true,
         failed_in: None,
         witness: false,
+        early: None,
     };
     e.go(a, &None, None, &Act::new("Init"))?;
     Ok(())
@@ -265,6 +275,7 @@ pub(crate) fn witnesses<'p>(
         init: false,
         failed_in: None,
         witness: true,
+        early: None,
     };
     e.go(a, env, None, &Act::new("Next"))?;
     Ok(())
@@ -395,7 +406,7 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn emit(&mut self, act: &Act) -> R<bool> {
         if self.witness {
-            return (self.sink.emit)(Succ::WITNESS, act);
+            return (self.sink.emit)(Succ::WITNESS, act, &Known::NONE);
         }
         let Some(t) = Succ::complete(self.next) else {
             let missing: Vec<&str> = self
@@ -411,15 +422,39 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
                 missing.join(", ")
             )));
         };
-        (self.sink.emit)(t, act)
+        let known = self.early.as_ref().unwrap_or(&Known::NONE);
+        (self.sink.emit)(t, act, known)
     }
 
     /// Assigns `x'` to `v` for the rest of the conjuncts
     fn assign(&mut self, i: u32, v: Value, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
         self.next[i as usize] = Some(v);
+        let asked = self.ask();
         let r = self.proceed(k, act);
         self.next[i as usize] = None;
+        self.unask(asked);
         r
+    }
+
+    /// Asks what of the CONSTRAINT the variables now assigned decide, giving how many
+    /// conjuncts held before, for [`Self::unask`]; once every variable is assigned the
+    /// successor is emitted next, or not at all, so the rest is asked there
+    fn ask(&mut self) -> Option<usize> {
+        let known = self.early.as_mut()?;
+        if known.decided.is_some() || self.next.iter().all(Option::is_some) {
+            return None;
+        }
+        let held = known.held;
+        early::ask(self.m, self.next, known);
+        Some(held)
+    }
+
+    /// Forgets what [`Self::ask`] asked, as the variable it followed is unassigned
+    fn unask(&mut self, asked: Option<usize>) {
+        if let (Some(held), Some(known)) = (asked, self.early.as_mut()) {
+            known.held = held;
+            known.decided = None;
+        }
     }
 
     fn go(&mut self, e: &'p Expr, env: &Env<'p>, k: Option<&Cont<'_, 'p>>, act: &Act) -> R<bool> {
@@ -815,8 +850,10 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
             &Same::Var(i) => match &self.next[i as usize] {
                 None => {
                     self.next[i as usize] = Some(self.s[i as usize].clone());
+                    let asked = self.ask();
                     let r = self.unchanged(more, k, act);
                     self.next[i as usize] = None;
+                    self.unask(asked);
                     r
                 }
                 Some(v) => {

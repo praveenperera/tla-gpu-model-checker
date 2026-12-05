@@ -24,6 +24,7 @@ mod builtins;
 mod bundled;
 mod check;
 mod compile;
+mod early;
 mod error;
 mod eval;
 mod ir;
