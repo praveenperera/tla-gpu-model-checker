@@ -209,33 +209,15 @@ impl CodeCache {
             .ensure_dir()
             .map_err(|e| format!("create {}: {e}", dir_path.display()))?;
         let path = self.path(key);
-        let tmp = dir_path.join(format!("{name}.partial-{}", std::process::id()));
-        std::fs::write(&tmp, &bytes).map_err(|e| format!("write {}: {e}", tmp.display()))?;
         let lock_path = dir_path.join(LOCK);
-        if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
-            && !meta.is_file()
-        {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!("lock {}: not a regular file", lock_path.display()));
-        }
-        let lock = std::fs::File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&lock_path)
+        let lock = self
+            .dir
+            .open_or_create_lock(LOCK)
             .and_then(|f| f.lock().map(|()| f))
-            .map_err(|e| {
-                let _ = std::fs::remove_file(&tmp);
-                format!("lock {}: {e}", lock_path.display())
-            })?;
-        if let Err(e) = std::fs::rename(&tmp, &path) {
-            let _ = std::fs::remove_file(&tmp);
-            return Err(format!(
-                "rename {} to {}: {e}",
-                tmp.display(),
-                path.display()
-            ));
-        }
+            .map_err(|e| format!("lock {}: {e}", lock_path.display()))?;
+        self.dir
+            .write_atomic(&name, &bytes)
+            .map_err(|e| format!("write {}: {e}", path.display()))?;
         if let Some(session) = &self.session {
             session.protect(&path);
             session.note_write();
@@ -347,9 +329,13 @@ enum Name<'a> {
 }
 
 fn parse_name(name: &str) -> Option<Name<'_>> {
-    if let Some((base, pid)) = name.split_once(".partial-") {
-        return (is_code_name(base) && !pid.is_empty() && pid.bytes().all(|b| b.is_ascii_digit()))
-            .then_some(Name::Partial);
+    if let Some((base, tail)) = name.split_once(".partial-") {
+        let digits = |s: &str| !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit());
+        let valid_tail = match tail.split_once('-') {
+            Some((pid, seq)) => digits(pid) && digits(seq),
+            None => digits(tail),
+        };
+        return (is_code_name(base) && valid_tail).then_some(Name::Partial);
     }
     is_code_name(name).then(|| Name::Code { build: &name[..16] })
 }

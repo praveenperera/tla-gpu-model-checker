@@ -99,8 +99,20 @@ fn populated() -> tempfile::TempDir {
     file(d, &format!("models/{NEW}/model.rs"), 4000, 1);
     file(d, &format!("models/{NEW}/zero/abc/model.c"), 500, 1);
     file(d, INPUT, 100, 30);
+    let target_marker = place(d, &format!("{TARGET}/.warpspec-target"));
+    std::fs::create_dir_all(target_marker.parent().unwrap()).unwrap();
+    std::fs::write(&target_marker, "warpspec-host-target\n0123456789abcdef\n").unwrap();
+    {
+        let when = SystemTime::now() - Duration::from_secs(5 * DAY);
+        File::options()
+            .write(true)
+            .open(&target_marker)
+            .unwrap()
+            .set_modified(when)
+            .unwrap();
+    }
     file(d, &format!("{TARGET}/CACHEDIR.TAG"), 44, 5);
-    file(d, &format!("{TARGET}/release/tla-gpu-host"), 7956, 5);
+    file(d, &format!("{TARGET}/release/tla-gpu-host"), 7918, 5);
     file(d, "ptx/0123456789abcdef0123.ptx", 300, 5);
     file(d, &format!("{NVRTC}/lib/libnvrtc.so"), 7000, 20);
     file(d, "tmp/gen-123-456-0/x", 10, 2);
@@ -161,7 +173,7 @@ fn status_reports_a_populated_cache_by_area() {
     assert_eq!(v["max_bytes"], 128u64 << 20);
     assert_eq!(v["cap"]["mode"], "bounded");
     assert_eq!(v["cap"]["bytes"], 128u64 << 20);
-    assert_eq!(v["total_files"], 14);
+    assert_eq!(v["total_files"], 15);
     assert_eq!(v["models"], 3);
     // three models and a record, a target, a kernel, an NVRTC, a scratch dir, two locks and
     // the stray file
@@ -943,5 +955,74 @@ fn doctor_fails_with_invalid_cache_cap_env() {
         assert!(text.contains("[FAIL] cache:"), "{text}");
         assert!(text.contains(var), "{text}");
         assert!(text.contains("not ready:"), "{text}");
+    }
+}
+
+/// Regression for PR #149 r6 P1-4 (`doctor-v1-file`): when `<cache>/v1` exists as a regular file
+/// or symlink (or `<cache>/v1/cache.lock` is not a regular file), `warpspec doctor` must report
+/// `ok: false`, `cache.ok: false` and exit 1, matching `warpspec check`
+#[test]
+fn doctor_fails_when_v1_layout_is_file_symlink_or_non_regular_lock() {
+    let t = tempfile::tempdir().unwrap();
+
+    // case 1: <cache>/v1 is a regular file (exact repro from review-cases.sh)
+    let file_cache = t.path().join("v1-file");
+    std::fs::create_dir_all(&file_cache).unwrap();
+    std::fs::write(file_cache.join("v1"), "review fixture\n").unwrap();
+    let o = doctor(generator(), true, &file_cache);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let v = json(&o);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["cache"]["ok"], false, "{v}");
+    assert_eq!(v["cache"]["writable"], false, "{v}");
+    assert!(
+        v["cache"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a real directory"),
+        "{v}"
+    );
+    let text_o = doctor(generator(), false, &file_cache);
+    assert_eq!(text_o.status.code(), Some(1));
+    let text = stdout(&text_o);
+    assert!(text.contains("[FAIL] cache:"), "{text}");
+    assert!(text.contains("not a real directory"), "{text}");
+
+    // case 2: <cache>/v1/cache.lock is a directory instead of a regular file
+    let lock_dir_cache = t.path().join("v1-lock-dir");
+    std::fs::create_dir_all(lock_dir_cache.join("v1/cache.lock")).unwrap();
+    let o = doctor(generator(), true, &lock_dir_cache);
+    assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
+    let v = json(&o);
+    assert_eq!(v["ok"], false, "{v}");
+    assert_eq!(v["cache"]["ok"], false, "{v}");
+    assert!(
+        v["cache"]["error"]
+            .as_str()
+            .unwrap()
+            .contains("not a regular file"),
+        "{v}"
+    );
+
+    // case 3: <cache>/v1 is a symlink to another directory (or a dangling symlink)
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::symlink;
+        let real_target = t.path().join("real-target");
+        std::fs::create_dir_all(&real_target).unwrap();
+        for (name, dest) in [
+            ("v1-symlink-dir", real_target.as_path()),
+            ("v1-symlink-dangling", t.path().join("missing-v1").as_path()),
+        ] {
+            let c = t.path().join(name);
+            std::fs::create_dir_all(&c).unwrap();
+            symlink(dest, c.join("v1")).unwrap();
+            let o = doctor(generator(), true, &c);
+            assert_eq!(o.status.code(), Some(1), "{name}: {}", stdout(&o));
+            let v = json(&o);
+            assert_eq!(v["ok"], false, "{name}: {v}");
+            assert_eq!(v["cache"]["ok"], false, "{name}: {v}");
+            assert_eq!(v["cache"]["writable"], false, "{name}: {v}");
+        }
     }
 }

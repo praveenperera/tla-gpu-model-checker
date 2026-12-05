@@ -477,14 +477,9 @@ impl Setup<'_> {
 
 /// Holds the lock on `<cache>/nvrtc` until dropped, waiting for another holder
 pub fn lock(cache_root: &Path) -> Result<std::fs::File, String> {
-    let dir = cache_root.join(crate::cache::NVRTC);
-    std::fs::create_dir_all(&dir).map_err(|e| format!("create {}: {e}", dir.display()))?;
-    let path = dir.join("install.lock");
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
+    let rel = Path::new(crate::cache::NVRTC).join(crate::cache::NVRTC_INSTALL_LOCK);
+    let path = cache_root.join(&rel);
+    let file = warpspec_cachefile::open_or_create_lock_under(cache_root, &rel)
         .map_err(|e| format!("open {}: {e}", path.display()))?;
     file.lock()
         .map_err(|e| format!("lock {}: {e}", path.display()))?;
@@ -573,7 +568,8 @@ pub fn install(
 ) -> Result<PathBuf, String> {
     let dest = install_dir(cache_root, release);
     let parent = dest.parent().expect("install_dir has a parent");
-    std::fs::create_dir_all(parent).map_err(|e| format!("create {}: {e}", parent.display()))?;
+    warpspec_cachefile::ensure_real_dir_under(cache_root, Path::new(crate::cache::NVRTC))
+        .map_err(|e| format!("create {}: {e}", parent.display()))?;
     recover(cache_root, release)?;
     let backup = backup_dir(cache_root, release);
     // staging sits beside the destination so the final rename stays on one file system
@@ -630,10 +626,29 @@ pub fn install(
 
     let from = unpacked.join(top);
     // a copy already there failed discovery; it waits outside staging, which the error paths
-    // delete, until the new one is in place, and goes back if the new one cannot be
-    let moved_old = dest.exists();
+    // delete, until the new one is in place, and goes back if the new one cannot be. Refuse a
+    // symlink or a directory with foreign files rather than deleting user data
+    let moved_old = match std::fs::symlink_metadata(&dest) {
+        Ok(meta) => {
+            if meta.is_symlink() || !meta.is_dir() || !crate::cache::is_nvrtc_tree(&dest) {
+                return Err(format!(
+                    "refusing to replace foreign entry {}",
+                    dest.display()
+                ));
+            }
+            true
+        }
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => false,
+        Err(e) => return Err(format!("read {}: {e}", dest.display())),
+    };
     if moved_old {
-        if backup.exists() {
+        if let Ok(meta) = std::fs::symlink_metadata(&backup) {
+            if meta.is_symlink() || !meta.is_dir() || !crate::cache::is_nvrtc_tree(&backup) {
+                return Err(format!(
+                    "refusing to remove foreign entry {}",
+                    backup.display()
+                ));
+            }
             std::fs::remove_dir_all(&backup)
                 .map_err(|e| format!("remove {}: {e}", backup.display()))?;
         }

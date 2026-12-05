@@ -20,8 +20,20 @@ use crate::runtime::{self, Tree};
 pub fn tree(plan: &BuildPlan, tc: &GpuToolchain, model: &Path) -> Result<Tree, BuildError> {
     let io =
         |what: &str, e: color_eyre::Report| Stop::new(StopKind::Build, format!("{what}: {e:#}"));
+    let model_cache = plan.cache.dir_for(plan.model_dir);
+    model_cache
+        .verify_dir()
+        .map_err(|e| io("verify the model directory", e.into()))?;
     let dir = plan.model_dir.join("gpu-src");
-    let _ = std::fs::remove_dir_all(&dir);
+    if let Ok(meta) = std::fs::symlink_metadata(&dir) {
+        if !meta.is_dir() || !crate::cache::is_gpu_src_tree(&dir) {
+            return Err(BuildError::Other(Stop::new(
+                StopKind::Build,
+                format!("refusing to overwrite foreign directory {}", dir.display()),
+            )));
+        }
+        std::fs::remove_dir_all(&dir).map_err(|e| io("clean the GPU sources", e.into()))?;
+    }
     let tree = runtime::write_into(&dir).map_err(|e| io("write the GPU sources", e))?;
     std::fs::write(tree.kernels_dir().join("src/models.rs"), models_rs(model)?)
         .map_err(|e| io("write kernels/src/models.rs", e.into()))?;
@@ -33,9 +45,30 @@ pub fn tree(plan: &BuildPlan, tc: &GpuToolchain, model: &Path) -> Result<Tree, B
         );
     }
     let ptx_tmp = plan.model_dir.join("ptx-out");
-    let _ = std::fs::remove_dir_all(&ptx_tmp);
+    if let Ok(meta) = std::fs::symlink_metadata(&ptx_tmp) {
+        let only_ptx = meta.is_dir()
+            && std::fs::read_dir(&ptx_tmp).is_ok_and(|rd| {
+                rd.filter_map(Result::ok).all(|e| {
+                    e.file_type().is_ok_and(|ft| ft.is_file())
+                        && e.file_name().to_str().is_some_and(|n| n.ends_with(".ptx"))
+                })
+            });
+        if !only_ptx {
+            return Err(BuildError::Other(Stop::new(
+                StopKind::Build,
+                format!(
+                    "refusing to overwrite foreign directory {}",
+                    ptx_tmp.display()
+                ),
+            )));
+        }
+        std::fs::remove_dir_all(&ptx_tmp).map_err(|e| io("clean the PTX directory", e.into()))?;
+    }
     std::fs::create_dir_all(&ptx_tmp).map_err(|e| io("create the PTX directory", e.into()))?;
-    let target = plan.cache.oxide_target_dir(&tc.arch);
+    let target = plan
+        .cache
+        .prepare_oxide_target_dir(&tc.arch)
+        .map_err(|e| io("prepare the oxide build directory", e))?;
     let oxide = tc.oxide().ok_or_else(|| {
         Stop::new(
             StopKind::Build,

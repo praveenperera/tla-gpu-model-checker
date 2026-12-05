@@ -451,25 +451,19 @@ fn read_valid_string(
 }
 
 /// Stores what NVRTC made under `key`; each file goes in under a temporary name and is
-/// renamed into place, so a concurrent check never reads half a file
+/// renamed into place through the root-anchored cache directory, so a concurrent check never
+/// reads half a file and a symlink is never followed or overwritten
 pub(crate) fn write_cached(
     dir: &CacheDir,
     key: &str,
     cubin: Option<&[u8]>,
     ptx: Option<&str>,
 ) -> std::io::Result<()> {
-    dir.ensure_dir()?;
-    let path = dir.path();
-    let put = |ext: &str, bytes: &[u8]| -> std::io::Result<()> {
-        let tmp = path.join(format!("{key}.{ext}.{}.tmp", std::process::id()));
-        std::fs::write(&tmp, bytes)?;
-        std::fs::rename(&tmp, path.join(format!("{key}.{ext}")))
-    };
     if let Some(c) = cubin {
-        put("cubin", c)?;
+        dir.write_atomic(format!("{key}.cubin"), c)?;
     }
     if let Some(p) = ptx {
-        put("ptx", p.as_bytes())?;
+        dir.write_atomic(format!("{key}.ptx"), p.as_bytes())?;
     }
     Ok(())
 }

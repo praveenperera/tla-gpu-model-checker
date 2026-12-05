@@ -286,10 +286,13 @@ impl Cache {
             || format!("create cache directory {}", base.join(LAYOUT_DIR).display()),
         )?;
         let root = base.join(LAYOUT_DIR);
-        let path = root.join(IN_USE_LOCK);
-        let lock = open_lock_file(&path)?;
+        let lock = warpspec_cachefile::open_or_create_lock_under(
+            &base,
+            &Path::new(LAYOUT_DIR).join(IN_USE_LOCK),
+        )
+        .wrap_err_with(|| format!("open {}", root.join(IN_USE_LOCK).display()))?;
         lock.lock_shared()
-            .wrap_err_with(|| format!("lock {}", path.display()))?;
+            .wrap_err_with(|| format!("lock {}", root.join(IN_USE_LOCK).display()))?;
         let trim = match (use_, policy.total) {
             (CacheUse::Bypass, _) | (_, CacheLimit::Unlimited) => Trim::Never,
             (CacheUse::Reuse, CacheLimit::Bytes(_)) => Trim::Clean,
@@ -396,10 +399,29 @@ impl Cache {
         self.root.join(MODELS).join(key)
     }
 
-    /// Root-anchored directory handle for `models/<key>/`, for safe archive reads and writes
-    #[cfg_attr(not(all(feature = "metal", target_os = "macos")), allow(dead_code))]
+    /// Root-anchored directory handle for `models/<key>/`, for safe reads and writes
     pub fn model_cache_dir(&self, key: &str) -> CacheDir {
         CacheDir::under(&self.root, Path::new(MODELS).join(key))
+    }
+
+    /// Root-anchored directory handle for `models/<key>/zero/<lowered[..20]>/`
+    pub fn model_zero_cache_dir(&self, key: &str, lowered: &str) -> CacheDir {
+        CacheDir::under(
+            &self.root,
+            Path::new(MODELS)
+                .join(key)
+                .join("zero")
+                .join(&lowered[..lowered.len().min(20)]),
+        )
+    }
+
+    /// Root-anchored directory handle for `path` when it sits beneath this cache's layout root,
+    /// else anchored at `path` itself
+    pub fn dir_for(&self, path: &Path) -> CacheDir {
+        match path.strip_prefix(&self.root) {
+            Ok(rel) if !rel.as_os_str().is_empty() => CacheDir::under(&self.root, rel),
+            _ => CacheDir::root(path),
+        }
     }
 
     /// Root-anchored directory handle for `ptx/` (kernels warpspec-ptx wrote)
@@ -441,17 +463,13 @@ impl Cache {
 
     /// Records `generated` as what the generator wrote for the inputs `key`
     pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
-        warpspec_cachefile::ensure_real_dir_under(&self.root, Path::new(INPUTS))
-            .wrap_err_with(|| format!("create {}", self.root.join(INPUTS).display()))?;
-        let path = self.inputs_file(key);
-        write_atomic(&path, &serde_json::to_vec(generated)?)?;
+        let rel = Path::new(INPUTS).join(format!("{key}.json"));
+        let path = self.root.join(&rel);
+        warpspec_cachefile::write_atomic_under(&self.root, &rel, &serde_json::to_vec(generated)?)
+            .wrap_err_with(|| format!("write {}", path.display()))?;
         self.protect(&path);
         self.note_write();
         Ok(())
-    }
-
-    fn inputs_file(&self, key: &str) -> PathBuf {
-        self.root.join(INPUTS).join(format!("{key}.json"))
     }
 
     /// Lowercase hex SHA-256 of the executable at `path` before the program runs, without side
@@ -509,11 +527,15 @@ impl Cache {
         let Some(id) = &computed.memo_id else {
             return false;
         };
-        if warpspec_cachefile::ensure_real_dir_under(&self.root, Path::new(DIGESTS)).is_err() {
-            return false;
-        }
-        let memo_path = self.digest_memo(id);
-        if write_atomic(&memo_path, format!("{id}\n{}", computed.digest).as_bytes()).is_ok() {
+        let rel = Path::new(DIGESTS).join(&id[..32]);
+        let memo_path = self.root.join(&rel);
+        if warpspec_cachefile::write_atomic_under(
+            &self.root,
+            &rel,
+            format!("{id}\n{}", computed.digest).as_bytes(),
+        )
+        .is_ok()
+        {
             self.protect(&memo_path);
             self.note_write();
             true
@@ -545,14 +567,47 @@ impl Cache {
         Some(computed.digest)
     }
 
-    fn digest_memo(&self, id: &str) -> PathBuf {
-        self.root.join(DIGESTS).join(&id[..32])
-    }
-
     /// The cargo target directory the runners built from runtime `hash` share. Another
     /// warpspec's runtime gets its own, so it never builds over this one's host library
+    #[cfg(test)]
     pub fn target_dir(&self, hash: &str) -> PathBuf {
         self.root.join(TARGETS).join(hash)
+    }
+
+    /// Creates or verifies warpspec's own cargo target directory `targets/<hash>/`, stamping it
+    /// with [`TARGET_MARKER`] when newly created and refusing any pre-existing directory that
+    /// lacks a matching marker (so foreign directories are never claimed or overwritten)
+    pub fn prepare_host_target_dir(&self, hash: &str) -> Result<PathBuf> {
+        self.prepare_target_dir(TARGETS, hash, "host")
+    }
+
+    /// Creates or verifies warpspec's own cuda-oxide target directory `target-oxide/<arch>/`,
+    /// stamping it with [`TARGET_MARKER`] when newly created and refusing any pre-existing
+    /// directory that lacks a matching marker
+    pub fn prepare_oxide_target_dir(&self, arch: &str) -> Result<PathBuf> {
+        self.prepare_target_dir(OXIDE_TARGETS, arch, "oxide")
+    }
+
+    fn prepare_target_dir(&self, top: &str, key: &str, kind: &str) -> Result<PathBuf> {
+        let rel = Path::new(top).join(key);
+        let path = self.root.join(&rel);
+        let created = warpspec_cachefile::create_real_dir_under(&self.root, &rel)
+            .wrap_err_with(|| format!("create build directory {}", path.display()))?;
+        if created {
+            let marker = target_marker_text(kind, key);
+            warpspec_cachefile::write_atomic_under(
+                &self.root,
+                &rel.join(TARGET_MARKER),
+                marker.as_bytes(),
+            )
+            .wrap_err_with(|| format!("mark build directory {}", path.display()))?;
+        } else if !has_target_marker(&path, kind, key) {
+            return Err(eyre!(
+                "refusing to build into foreign directory {}: missing warpspec target marker ({TARGET_MARKER})",
+                path.display()
+            ));
+        }
+        Ok(path)
     }
 
     /// A fresh directory under `tmp/` for one invocation's scratch files, removed when the
@@ -563,22 +618,25 @@ impl Cache {
             .duration_since(SystemTime::UNIX_EPOCH)
             .map(|d| d.as_nanos())
             .unwrap_or(0);
-        let dir = self.root.join(TMP).join(format!(
+        let name = format!(
             "{tag}-{}-{nanos}-{}",
             std::process::id(),
             SEQ.fetch_add(1, Ordering::Relaxed)
-        ));
-        std::fs::create_dir_all(&dir).wrap_err_with(|| format!("create {}", dir.display()))?;
+        );
+        let rel = Path::new(TMP).join(&name);
+        let dir = self.root.join(&rel);
+        warpspec_cachefile::ensure_real_dir_under(&self.root, &rel)
+            .wrap_err_with(|| format!("create {}", dir.display()))?;
         Ok(Scratch(dir))
     }
 
     /// Holds the lock for runtime `hash` until dropped, serializing writes and stale-tree
     /// replacement for that runtime directory across processes and versions
     pub fn runtime_lock(&self, hash: &str) -> Result<File> {
-        std::fs::create_dir_all(&self.root)
-            .wrap_err_with(|| format!("create {}", self.root.display()))?;
-        let path = self.root.join(runtime_lock_name(hash));
-        let file = open_lock_file(&path)?;
+        let name = runtime_lock_name(hash);
+        let path = self.root.join(&name);
+        let file = warpspec_cachefile::open_or_create_lock_under(&self.root, Path::new(&name))
+            .wrap_err_with(|| format!("open {}", path.display()))?;
         file.lock()
             .wrap_err_with(|| format!("lock {}", path.display()))?;
         Ok(file)
@@ -588,7 +646,8 @@ impl Cache {
     /// the binary cargo writes at one fixed path out of it, so they take turns
     pub fn build_lock(&self, on_wait: impl FnOnce()) -> Result<File> {
         let path = self.root.join(BUILD_LOCK);
-        let file = open_lock_file(&path)?;
+        let file = warpspec_cachefile::open_or_create_lock_under(&self.root, Path::new(BUILD_LOCK))
+            .wrap_err_with(|| format!("open {}", path.display()))?;
         match file.try_lock() {
             Ok(()) => {}
             Err(std::fs::TryLockError::WouldBlock) => {
@@ -623,23 +682,18 @@ pub struct ComputedDigest {
     memo_id: Option<String>,
 }
 
-/// Opens (creating) a lock file at `path`, refusing symlinks and non-regular files
-fn open_lock_file(path: &Path) -> Result<File> {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && !meta.is_file()
-    {
-        return Err(eyre!("{} is not a regular file", path.display()));
-    }
-    File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)
-        .wrap_err_with(|| format!("open {}", path.display()))
-}
-
 pub fn runtime_lock_name(hash: &str) -> String {
     format!("{RUNTIME_LOCK_PREFIX}{hash}{LOCK_SUFFIX}")
+}
+
+/// Ownership marker file warpspec writes inside `v1/targets/<hash>/` and
+/// `v1/target-oxide/<arch>/` when it creates a build directory
+pub const TARGET_MARKER: &str = ".warpspec-target";
+
+/// Exact contents of [`TARGET_MARKER`] for a build directory of `kind` (`host` or `oxide`)
+/// and `key` (`<hash>` or `<arch>`)
+pub fn target_marker_text(kind: &str, key: &str) -> String {
+    format!("warpspec-{kind}-target\n{key}\n")
 }
 
 pub const MODELS: &str = "models";
@@ -862,12 +916,31 @@ impl Retention {
     }
 }
 
-/// The area of `name`, a child of the top-level directory `top` at `path`: `top`'s own only
-/// when its name, file kind and directory contents (where it is a tree) are provably ones
-/// warpspec writes there, `Locks` for a lock, and `Other` for anything else (including symlinks,
-/// special files, or a directory holding any foreign file, symlink or `.tla` module), so `clean`,
-/// `prune` and auto-eviction never delete anything warpspec did not write
+/// The area of `name`, a child of the top-level directory `top` at `path` inside the layout
+/// (`v1/`): `top`'s own only when its name, file kind, warpspec ownership marker and directory
+/// contents (where it is a tree) are provably ones warpspec writes there, `Locks` for a lock,
+/// and `Other` for anything else (including symlinks, special files, or a directory holding any
+/// foreign file, symlink or `.tla` module), so `clean`, `prune` and auto-eviction never delete
+/// anything warpspec did not write
 pub fn child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
+    child_area_with(top, name, kind, path, true)
+}
+
+/// Like [`child_area`], for legacy entries written directly under the cache directory by releases
+/// before the `v1/` layout (which did not write [`TARGET_MARKER`] in `targets/` or
+/// `target-oxide/`). Legacy entries are never auto-evicted or pruned; only `cache clean` removes
+/// them
+pub fn legacy_child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
+    child_area_with(top, name, kind, path, false)
+}
+
+fn child_area_with(
+    top: &str,
+    name: &str,
+    kind: FileKind,
+    path: &Path,
+    require_target_marker: bool,
+) -> Area {
     if kind == FileKind::Special {
         return Area::Other;
     }
@@ -885,11 +958,17 @@ pub fn child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
         }
         CODE if is_file && name == code_cache::LOCK => return Area::Locks,
         CODE => is_file && code_cache::is_cache_file(name),
-        TARGETS => is_dir && is_hex(name, 16) && is_cargo_host_target(path),
+        TARGETS => {
+            is_dir
+                && is_hex(name, 16)
+                && is_cargo_host_target(path, require_target_marker.then_some(name))
+        }
         RUNTIME => is_dir && is_hex(name, 16) && is_runtime_tree(name, path),
         BUNDLED => is_dir && is_hex(name, 16) && is_bundled_tree(name, path),
         OXIDE_TARGETS => {
-            is_dir && name.strip_prefix("sm_").is_some_and(is_digits) && is_oxide_target(path)
+            is_dir
+                && name.strip_prefix("sm_").is_some_and(is_digits)
+                && is_oxide_target(path, require_target_marker.then_some(name))
         }
         // legacy `target/` is classified atomically as one tree by `is_legacy_target`, never
         // child-by-child, so its marker cannot be separated from its build artifacts
@@ -943,17 +1022,42 @@ pub fn is_legacy_target(root: &Path, target_dir: &Path) -> bool {
     ) {
         return false;
     }
-    is_cargo_host_target(target_dir)
+    is_cargo_host_target(target_dir, None)
+}
+
+/// Reads [`TARGET_MARKER`] directly under `dir` (never following a symlink) and checks that it
+/// equals [`target_marker_text(kind, key)`]
+fn has_target_marker(dir: &Path, kind: &str, key: &str) -> bool {
+    let Ok(mut file) = warpspec_cachefile::open_regular_under(dir, Path::new(TARGET_MARKER)) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() > 128 {
+        return false;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).is_ok() && text == target_marker_text(kind, key)
 }
 
 /// Whether `target_dir` is provably a cargo target directory for warpspec's `tla-gpu-host`
-/// release build, with no foreign files, symlinks, special files or `.tla` modules at any depth
-fn is_cargo_host_target(target_dir: &Path) -> bool {
-    if !std::fs::symlink_metadata(target_dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file()) {
+/// release build, with no foreign files, symlinks, special files or `.tla` modules at any depth.
+/// When `expected_hash` is `Some` (every `v1/targets/<hash>/` directory), warpspec's own
+/// [`TARGET_MARKER`] must also be present and match `expected_hash`
+fn is_cargo_host_target(target_dir: &Path, expected_hash: Option<&str>) -> bool {
+    let marked = expected_hash.is_some();
+    if let Some(hash) = expected_hash {
+        if !has_target_marker(target_dir, "host", hash) {
+            return false;
+        }
+    } else if warpspec_cachefile::open_regular_under(target_dir, Path::new("CACHEDIR.TAG")).is_err()
+    {
         return false;
     }
     let mut host = false;
     let owned = each_child(target_dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, TARGET_MARKER) => marked,
         (FileKind::File, "CACHEDIR.TAG" | ".rustc_info.json") => true,
         (FileKind::File, lock) if is_cargo_lock(lock) => true,
         (FileKind::Dir, "tmp") => is_empty_dir(path),
@@ -971,17 +1075,26 @@ fn is_cargo_host_target(target_dir: &Path) -> bool {
         }
         _ => false,
     });
-    owned && host
+    owned && (marked || host)
 }
 
 /// Whether `target_dir` is provably a `cargo oxide build` target directory for warpspec's
-/// `tla-gpu-kernels` crate, with no foreign files, symlinks, special files or `.tla` modules
-fn is_oxide_target(target_dir: &Path) -> bool {
-    if !std::fs::symlink_metadata(target_dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file()) {
+/// `tla-gpu-kernels` crate, with no foreign files, symlinks, special files or `.tla` modules.
+/// When `expected_arch` is `Some` (every `v1/target-oxide/<arch>/` directory), warpspec's own
+/// [`TARGET_MARKER`] must also be present and match `expected_arch`
+fn is_oxide_target(target_dir: &Path, expected_arch: Option<&str>) -> bool {
+    let marked = expected_arch.is_some();
+    if let Some(arch) = expected_arch {
+        if !has_target_marker(target_dir, "oxide", arch) {
+            return false;
+        }
+    } else if warpspec_cachefile::open_regular_under(target_dir, Path::new("CACHEDIR.TAG")).is_err()
+    {
         return false;
     }
     let mut kernels = false;
     let owned = each_child(target_dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, TARGET_MARKER) => marked,
         (FileKind::File, "CACHEDIR.TAG" | ".rustc_info.json") => true,
         (FileKind::File, lock) if is_cargo_lock(lock) => true,
         (FileKind::Dir, "tmp") => is_empty_dir(path),
@@ -999,7 +1112,7 @@ fn is_oxide_target(target_dir: &Path) -> bool {
         }
         _ => false,
     });
-    owned && kernels
+    owned && (marked || kernels)
 }
 
 /// Calls `owned` on each child of `dir` with its non-following kind, name and path, and whether
@@ -1037,14 +1150,24 @@ fn is_host_profile(release: &Path, host: &mut bool) -> bool {
             *host = true;
             true
         }
-        (FileKind::Dir, ".fingerprint" | "build" | "incremental") => {
-            each_child(path, |kind, name, path| {
-                if kind == FileKind::Dir && is_host_crate_dir(name) {
-                    *host = true;
-                }
-                kind == FileKind::Dir && is_crate_output(name) && holds_no_module(path)
-            })
-        }
+        (FileKind::Dir, ".fingerprint") => each_child(path, |kind, name, path| {
+            if kind == FileKind::Dir && is_host_crate_dir(name) {
+                *host = true;
+            }
+            kind == FileKind::Dir && is_crate_output(name) && is_fingerprint_dir(path)
+        }),
+        (FileKind::Dir, "build") => each_child(path, |kind, name, path| {
+            if kind == FileKind::Dir && is_host_crate_dir(name) {
+                *host = true;
+            }
+            kind == FileKind::Dir && is_crate_output(name) && is_build_script_dir(path)
+        }),
+        (FileKind::Dir, "incremental") => each_child(path, |kind, name, path| {
+            if kind == FileKind::Dir && is_host_crate_dir(name) {
+                *host = true;
+            }
+            kind == FileKind::Dir && is_crate_output(name) && is_incremental_dir(path)
+        }),
         (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, _| {
             if kind == FileKind::File && is_host_dep_artifact(name) {
                 *host = true;
@@ -1063,14 +1186,24 @@ fn is_oxide_profile(release: &Path, kernels: &mut bool) -> bool {
             *kernels = true;
             true
         }
-        (FileKind::Dir, ".fingerprint" | "build" | "incremental") => {
-            each_child(path, |kind, name, path| {
-                if kind == FileKind::Dir && is_oxide_crate_dir(name) {
-                    *kernels = true;
-                }
-                kind == FileKind::Dir && is_crate_output(name) && holds_no_module(path)
-            })
-        }
+        (FileKind::Dir, ".fingerprint") => each_child(path, |kind, name, path| {
+            if kind == FileKind::Dir && is_oxide_crate_dir(name) {
+                *kernels = true;
+            }
+            kind == FileKind::Dir && is_crate_output(name) && is_fingerprint_dir(path)
+        }),
+        (FileKind::Dir, "build") => each_child(path, |kind, name, path| {
+            if kind == FileKind::Dir && is_oxide_crate_dir(name) {
+                *kernels = true;
+            }
+            kind == FileKind::Dir && is_crate_output(name) && is_build_script_dir(path)
+        }),
+        (FileKind::Dir, "incremental") => each_child(path, |kind, name, path| {
+            if kind == FileKind::Dir && is_oxide_crate_dir(name) {
+                *kernels = true;
+            }
+            kind == FileKind::Dir && is_crate_output(name) && is_incremental_dir(path)
+        }),
         (FileKind::Dir, "deps" | "examples") => each_child(path, |kind, name, _| {
             if kind == FileKind::File && is_oxide_dep_artifact(name) {
                 *kernels = true;
@@ -1079,6 +1212,128 @@ fn is_oxide_profile(release: &Path, kernels: &mut bool) -> bool {
         }),
         _ => false,
     })
+}
+
+/// Cargo's `.fingerprint/<crate>/` directory: only flat fingerprint metadata files, never foreign
+/// files or subdirectories
+fn is_fingerprint_dir(dir: &Path) -> bool {
+    each_child(dir, |kind, name, _| {
+        kind == FileKind::File && is_fingerprint_file(name)
+    })
+}
+
+fn is_fingerprint_file(name: &str) -> bool {
+    if name == "invoked.timestamp" {
+        return true;
+    }
+    let stem = name.strip_suffix(".json").unwrap_or(name);
+    [
+        "dep-",
+        "lib-",
+        "bin-",
+        "output-",
+        "build-script-",
+        "run-build-script-",
+        "custom-build-",
+        "test-",
+        "doc-",
+        "bench-",
+        "example-",
+    ]
+    .iter()
+    .any(|prefix| stem.starts_with(prefix))
+        && is_crate_output(stem)
+}
+
+/// Cargo's `incremental/<crate>/` directory: session lock files and `s-*/` incremental cache dirs
+fn is_incremental_dir(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| match kind {
+        FileKind::File => name.starts_with("s-") && name.ends_with(".lock"),
+        FileKind::Dir => {
+            name.starts_with("s-")
+                && each_child(path, |kind, name, _| {
+                    kind == FileKind::File
+                        && (matches!(
+                            name,
+                            "dep-graph.bin" | "query-cache.bin" | "work-products.bin"
+                        ) || name.ends_with(".o")
+                            || name.ends_with(".bin")
+                            || name.ends_with(".rmeta")
+                            || name.ends_with(".bc")
+                            || name.ends_with(".lock"))
+                })
+        }
+        FileKind::Special => false,
+    })
+}
+
+/// Cargo's `build/<crate>/` directory: compiled build-script binaries, cargo's build-script run
+/// metadata, `out/` generated code/objects, or Cargo's `<16-hex>/` build-dir hash subdirectory
+/// (which holds `out/`, `fingerprint/`, and `run/`)
+fn is_build_script_dir(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| match (kind, name) {
+        (FileKind::File, "invoked.timestamp" | "output" | "root-output" | "stderr" | "stdout") => {
+            true
+        }
+        (FileKind::File, f)
+            if (f.starts_with("build-script-") || f.starts_with("build_script_"))
+                && is_crate_artifact(f) =>
+        {
+            true
+        }
+        (FileKind::Dir, "out") => is_build_out_dir(path),
+        (FileKind::Dir, "fingerprint") => is_fingerprint_dir(path),
+        (FileKind::Dir, "run") => each_child(path, |kind, name, _| {
+            kind == FileKind::File
+                && matches!(
+                    name,
+                    "invoked.timestamp" | "output" | "root-output" | "stderr" | "stdout"
+                )
+        }),
+        (FileKind::Dir, h) if is_hex(h, 16) => is_build_script_dir(path),
+        _ => false,
+    })
+}
+
+/// Generated files inside a crate's `build/<crate>/out/` directory (such as `serde`'s
+/// `private.rs`, `eyre`'s `probe.rs` or `proc-macro2`'s `probe/`): rejects foreign text, notes or
+/// `.tla` modules
+fn is_build_out_dir(dir: &Path) -> bool {
+    each_child(dir, |kind, name, path| match kind {
+        FileKind::File => is_build_out_file(name),
+        FileKind::Dir => is_crate_output(name) && is_build_out_dir(path),
+        FileKind::Special => false,
+    })
+}
+
+fn is_build_out_file(name: &str) -> bool {
+    let (stem, ext) = name.split_once('.').unwrap_or((name, ""));
+    is_crate_output(stem)
+        && (ext.is_empty()
+            || matches!(
+                ext,
+                "rs" | "c"
+                    | "h"
+                    | "def"
+                    | "rlib"
+                    | "rmeta"
+                    | "d"
+                    | "so"
+                    | "dylib"
+                    | "dll"
+                    | "lib"
+                    | "pdb"
+                    | "exp"
+                    | "a"
+                    | "o"
+                    | "exe"
+                    | "dwp"
+                    | "dll.lib"
+                    | "dll.exp"
+                    | "bc"
+                    | "ll"
+                    | "ptx"
+            ))
 }
 
 fn is_host_crate_dir(name: &str) -> bool {
@@ -1326,7 +1581,7 @@ fn is_model_partial_file(name: &str) -> bool {
     is_partial
         && matches!(
             base,
-            "model" | "model.rs" | "source" | "source.txt" | "runner" | "runner.exe"
+            "model" | "model.rs" | "models.rs" | "source" | "source.txt" | "runner" | "runner.exe"
         )
 }
 
@@ -1380,7 +1635,7 @@ fn is_zero_file(name: &str) -> bool {
 }
 
 /// `models/<key>/gpu-src/` written by `gpu_build::tree`
-fn is_gpu_src_tree(dir: &Path) -> bool {
+pub(crate) fn is_gpu_src_tree(dir: &Path) -> bool {
     each_child(dir, |kind, name, path| match (kind, name) {
         (FileKind::Dir, "host") => each_child(path, |kind, name, path| match (kind, name) {
             (FileKind::File, "Cargo.toml" | "Cargo.lock") => true,
@@ -1441,7 +1696,7 @@ fn scratch_tree_ok(dir: &Path, parent_name: Option<&str>, grandparent_name: Opti
 /// Whether `dir` is an `nvrtc/<install>` tree with no `.tla` modules, no special files, and no
 /// symlinks pointing outside `dir` (NVIDIA's Linux archives contain internal relative SONAME
 /// symlinks such as `libnvrtc.so -> libnvrtc.so.12`)
-fn is_nvrtc_tree(dir: &Path) -> bool {
+pub(crate) fn is_nvrtc_tree(dir: &Path) -> bool {
     nvrtc_tree_ok(dir, 0)
 }
 
@@ -1524,11 +1779,19 @@ fn is_target_triple(name: &str) -> bool {
             .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
 }
 
-/// Splits `<base>.partial-<pid>` into `(base, true)`, or `(name, false)` otherwise
+/// Splits `<base>.partial-<pid>` or `<base>.partial-<pid>-<seq>` into `(base, true)`, or
+/// `(name, false)` otherwise
 fn split_partial(name: &str) -> (&str, bool) {
     match name.split_once(".partial-") {
-        Some((base, pid)) if is_digits(pid) => (base, true),
+        Some((base, tail)) if is_partial_tail(tail) => (base, true),
         _ => (name, false),
+    }
+}
+
+fn is_partial_tail(tail: &str) -> bool {
+    match tail.split_once('-') {
+        Some((pid, seq)) => is_digits(pid) && is_digits(seq),
+        None => is_digits(tail),
     }
 }
 
@@ -1547,12 +1810,17 @@ fn is_digits(s: &str) -> bool {
     !s.is_empty() && s.bytes().all(|b| b.is_ascii_digit())
 }
 
-/// `<key>.ptx` or `<key>.cubin`, or one being written, `<key>.<ext>.<pid>.tmp`
+/// `<key>.ptx` or `<key>.cubin`, or one being written (`<key>.<ext>.<pid>.tmp` or
+/// `<key>.<ext>.partial-<pid>[-<seq>]`)
 fn is_kernel_file(name: &str) -> bool {
-    let Some((key, rest)) = name.split_once('.') else {
+    let (base, is_partial) = split_partial(name);
+    let Some((key, rest)) = base.split_once('.') else {
         return false;
     };
     let ext_ok = |e: &str| e == "ptx" || e == "cubin";
+    if is_partial {
+        return is_hex(key, 20) && ext_ok(rest);
+    }
     is_hex(key, 20)
         && match rest.split_once('.') {
             None => ext_ok(rest),
@@ -1561,6 +1829,12 @@ fn is_kernel_file(name: &str) -> bool {
 }
 
 fn is_kernel_tmp(name: &str) -> bool {
+    let (base, is_partial) = split_partial(name);
+    if is_partial {
+        return base
+            .split_once('.')
+            .is_some_and(|(key, ext)| is_hex(key, 20) && (ext == "ptx" || ext == "cubin"));
+    }
     let Some((key, rest)) = name.split_once('.') else {
         return false;
     };
@@ -1662,7 +1936,7 @@ pub enum Maintenance {
 /// Takes the layout's `cache.lock` at `layout` exclusively without waiting, for deleting from
 /// the layout, which exists as a real directory
 pub fn maintenance(layout: &Path) -> std::io::Result<Maintenance> {
-    match try_exclusive(&layout.join(IN_USE_LOCK))? {
+    match try_exclusive(layout, Path::new(IN_USE_LOCK))? {
         Some(file) => Ok(Maintenance::Held(vec![file])),
         None => Ok(Maintenance::Busy),
     }
@@ -1674,7 +1948,7 @@ pub fn maintenance(layout: &Path) -> std::io::Result<Maintenance> {
 /// earlier read a warm tree under no lock at all, which no lock can exclude, so only an explicit
 /// `cache clean` deletes legacy entries
 pub fn legacy_maintenance(base: &Path) -> std::io::Result<Maintenance> {
-    let Some(file) = try_exclusive(&base.join(IN_USE_LOCK))? else {
+    let Some(file) = try_exclusive(base, Path::new(IN_USE_LOCK))? else {
         return Ok(Maintenance::Busy);
     };
     let Some(mut locks) = try_acquire_legacy_locks(base)? else {
@@ -1684,22 +1958,10 @@ pub fn legacy_maintenance(base: &Path) -> std::io::Result<Maintenance> {
     Ok(Maintenance::Held(locks))
 }
 
-/// Opens (creating) the regular lock file at `path` and takes it exclusively without waiting,
-/// None while another process holds it
-fn try_exclusive(path: &Path) -> std::io::Result<Option<File>> {
-    if let Ok(meta) = std::fs::symlink_metadata(path)
-        && !meta.is_file()
-    {
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", path.display()),
-        ));
-    }
-    let file = File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(path)?;
+/// Opens (creating) the regular lock file at `rel` beneath `root` without following symlinks and
+/// takes it exclusively without waiting, None while another process holds it
+fn try_exclusive(root: &Path, rel: &Path) -> std::io::Result<Option<File>> {
+    let file = warpspec_cachefile::open_or_create_lock_under(root, rel)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(file)),
         Err(std::fs::TryLockError::WouldBlock) => Ok(None),
@@ -1798,25 +2060,6 @@ pub fn file_identity(path: &Path) -> Option<String> {
         &modified.to_le_bytes(),
         extra.as_bytes(),
     ]))
-}
-
-/// Writes `bytes` to `to` through a temporary file and a rename, so no reader sees part of it
-fn write_atomic(to: &Path, bytes: &[u8]) -> Result<()> {
-    let dir = to.parent().expect("a cache file has a parent");
-    std::fs::create_dir_all(dir).wrap_err_with(|| format!("create {}", dir.display()))?;
-    let tmp = to.with_extension(format!("partial-{}", std::process::id()));
-    std::fs::write(&tmp, bytes).wrap_err_with(|| format!("write {}", tmp.display()))?;
-    std::fs::rename(&tmp, to)
-        .wrap_err_with(|| format!("rename {} to {}", tmp.display(), to.display()))
-}
-
-/// Copies `from` to `to` through a temporary file and a rename, keeping the permissions
-pub fn copy_atomic(from: &Path, to: &Path) -> Result<()> {
-    let tmp = to.with_extension(format!("partial-{}", std::process::id()));
-    std::fs::copy(from, &tmp)
-        .wrap_err_with(|| format!("copy {} to {}", from.display(), tmp.display()))?;
-    std::fs::rename(&tmp, to)
-        .wrap_err_with(|| format!("rename {} to {}", tmp.display(), to.display()))
 }
 
 #[cfg(test)]

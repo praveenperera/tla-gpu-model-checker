@@ -97,7 +97,7 @@ pub fn shared_host_dir(cache: &Cache) -> PathBuf {
 pub fn shared(cache: &Cache) -> Result<SharedTree> {
     let hash = hash();
     let root = cache.runtime_dir(hash);
-    ensure_tree(cache, &root, hash, shared_file)?;
+    ensure_tree(cache, crate::cache::RUNTIME, hash, shared_file)?;
     Ok(SharedTree { root })
 }
 
@@ -105,16 +105,17 @@ pub fn shared(cache: &Cache) -> Result<SharedTree> {
 pub fn bundled(cache: &Cache) -> Result<Bundled> {
     let hash = hash();
     let root = cache.bundled_dir(hash);
-    ensure_tree(cache, &root, hash, bundled_file)?;
+    ensure_tree(cache, crate::cache::BUNDLED, hash, bundled_file)?;
     Ok(Bundled { root })
 }
 
-/// Installs the tree at `root` unless it is complete, marking it used by this session so its
-/// own trim keeps it, and noting the write when it installed one. Under `--no-cache` the
-/// session never trims, so installing a shared dependency there evicts nothing
-fn ensure_tree(cache: &Cache, root: &Path, hash: &str, keep: impl Fn(&str) -> bool) -> Result<()> {
-    cache.protect(root);
-    if is_complete(root) {
+/// Installs the tree at `<cache.root>/<top>/<hash>/` unless it is complete, marking it used by
+/// this session so its own trim keeps it, and noting the write when it installed one. Under
+/// `--no-cache` the session never trims, so installing a shared dependency there evicts nothing
+fn ensure_tree(cache: &Cache, top: &str, hash: &str, keep: impl Fn(&str) -> bool) -> Result<()> {
+    let root = cache.root.join(top).join(hash);
+    cache.protect(&root);
+    if is_complete(cache, top, hash) {
         return Ok(());
     }
 
@@ -123,14 +124,115 @@ fn ensure_tree(cache: &Cache, root: &Path, hash: &str, keep: impl Fn(&str) -> bo
     // flock on Linux and macOS and LockFileEx on Windows, each held per open file, so threads
     // of one process that each open the lock exclude each other too
     let _lock = cache.runtime_lock(hash)?;
-    install(cache, root, hash, keep, |_| {})?;
+    install(cache, top, hash, keep, |_| {})?;
     cache.note_write();
     Ok(())
 }
 
-/// Whether `root` holds a finished tree: one only ever arrives whole, by rename
-fn is_complete(root: &Path) -> bool {
-    root.join(".complete").is_file()
+/// Whether `<cache.root>/<top>/<hash>/` holds a finished tree: anchored at `cache.root` without
+/// following symlinks, with `.complete` equal to `hash`
+fn is_complete(cache: &Cache, top: &str, hash: &str) -> bool {
+    use std::io::Read;
+    let rel = Path::new(top).join(hash).join(".complete");
+    let Ok(mut file) = warpspec_cachefile::open_regular_under(&cache.root, &rel) else {
+        return false;
+    };
+    let Ok(meta) = file.metadata() else {
+        return false;
+    };
+    if meta.len() > 64 {
+        return false;
+    }
+    let mut text = String::new();
+    file.read_to_string(&mut text).is_ok() && text.trim() == hash
+}
+
+/// Verifies that an incomplete directory at `root` contains only real directories and regular
+/// files that belong to the embedded tree `keep` selects (plus `.complete`), with no foreign
+/// files, symlinks or special files, so replacing it can never destroy user data
+fn verify_replaceable_incomplete_tree(root: &Path, keep: &impl Fn(&str) -> bool) -> Result<()> {
+    use std::collections::BTreeSet;
+    let meta = std::fs::symlink_metadata(root)
+        .wrap_err_with(|| format!("read incomplete cache directory {}", root.display()))?;
+    if meta.is_symlink() || !meta.is_dir() {
+        return Err(eyre!(
+            "refusing to replace {}: not a real directory",
+            root.display()
+        ));
+    }
+    let mut allowed_files: BTreeSet<&str> = BTreeSet::new();
+    let mut allowed_dirs: BTreeSet<String> = BTreeSet::new();
+    allowed_files.insert(".complete");
+    for (rel, _) in FILES.iter().filter(|(rel, _)| keep(rel)) {
+        allowed_files.insert(*rel);
+        let mut cur = *rel;
+        while let Some((parent, _)) = cur.rsplit_once('/') {
+            allowed_dirs.insert(parent.to_string());
+            cur = parent;
+        }
+    }
+    fn walk(
+        root: &Path,
+        cur: &Path,
+        prefix: &str,
+        allowed_files: &BTreeSet<&str>,
+        allowed_dirs: &BTreeSet<String>,
+    ) -> Result<()> {
+        let entries = std::fs::read_dir(cur)
+            .wrap_err_with(|| format!("read incomplete cache directory {}", cur.display()))?;
+        for entry in entries {
+            let entry = entry.wrap_err_with(|| format!("read entry in {}", cur.display()))?;
+            let ft = entry
+                .file_type()
+                .wrap_err_with(|| format!("stat {}", entry.path().display()))?;
+            let name = entry.file_name();
+            let Some(name) = name.to_str() else {
+                return Err(eyre!(
+                    "refusing to replace incomplete cache directory {}: contains non-UTF-8 entry {}",
+                    root.display(),
+                    entry.path().display()
+                ));
+            };
+            if ft.is_symlink() {
+                return Err(eyre!(
+                    "refusing to replace incomplete cache directory {}: contains symlink {}",
+                    root.display(),
+                    entry.path().display()
+                ));
+            }
+            let rel = if prefix.is_empty() {
+                name.to_string()
+            } else {
+                format!("{prefix}/{name}")
+            };
+            if ft.is_dir() {
+                if !allowed_dirs.contains(&rel) {
+                    return Err(eyre!(
+                        "refusing to replace incomplete cache directory {}: contains unexpected directory {}",
+                        root.display(),
+                        entry.path().display()
+                    ));
+                }
+                walk(root, &entry.path(), &rel, allowed_files, allowed_dirs)?;
+            } else if ft.is_file() {
+                if !allowed_files.contains(rel.as_str()) {
+                    return Err(eyre!(
+                        "refusing to replace incomplete cache directory {}: contains unexpected file {}",
+                        root.display(),
+                        entry.path().display()
+                    ));
+                }
+            } else {
+                return Err(eyre!(
+                    "refusing to replace incomplete cache directory {}: contains special entry {}",
+                    root.display(),
+                    entry.path().display()
+                ));
+            }
+        }
+        Ok(())
+    }
+    walk(root, root, "", &allowed_files, &allowed_dirs)
 }
 
 /// The points in `install` where a test publishes a tree the way a binary from before the
@@ -145,32 +247,35 @@ enum Step {
 /// another process keeps rewriting
 const INSTALL_ATTEMPTS: usize = 4;
 
-/// Installs the embedded files `keep` picks at `root` unless a complete one is there. A binary from before
-/// the runtime lock may publish a complete tree at any point without it; one for the same
-/// hash holds the same files, so a complete tree found at `root` is kept rather than moved
-/// aside or treated as a failed install
+/// Installs the embedded files `keep` picks at `<cache.root>/<top>/<hash>/` unless a complete one
+/// is there. A binary from before the runtime lock may publish a complete tree at any point
+/// without it; one for the same hash holds the same files, so a complete tree found there is kept
+/// rather than moved aside or treated as a failed install. An incomplete directory that holds any
+/// foreign file or symlink is refused and preserved untouched
 fn install(
     cache: &Cache,
-    root: &Path,
+    top: &str,
     hash: &str,
     keep: impl Fn(&str) -> bool,
     mut at: impl FnMut(Step),
 ) -> Result<()> {
-    if is_complete(root) {
+    if is_complete(cache, top, hash) {
         return Ok(());
     }
 
+    let root = cache.root.join(top).join(hash);
     let stage = cache.scratch("runtime")?;
-    write_files(stage.path(), keep)?;
+    write_files(stage.path(), &keep)?;
     std::fs::write(stage.path().join(".complete"), hash)?;
-    std::fs::create_dir_all(root.parent().expect("a tree has a parent"))?;
+    warpspec_cachefile::ensure_real_dir_under(&cache.root, Path::new(top))
+        .wrap_err_with(|| format!("create {}", cache.root.join(top).display()))?;
     at(Step::Staged);
 
     for _ in 0..INSTALL_ATTEMPTS {
-        if is_complete(root) {
+        if is_complete(cache, top, hash) {
             return Ok(());
         }
-        let err = match std::fs::rename(stage.path(), root) {
+        let err = match std::fs::rename(stage.path(), &root) {
             Ok(()) => return Ok(()),
             Err(err) => err,
         };
@@ -179,15 +284,15 @@ fn install(
                 format!("could not write the runtime sources to {}", root.display())
             });
         }
-        if is_complete(root) {
+        if is_complete(cache, top, hash) {
             return Ok(());
         }
 
-        // a tree without its marker never finished or was pruned since, as a CI cache's
-        // cleanup of target/ prunes it, and it moves aside rather than blocking every later
-        // check
+        // only replace an incomplete tree that contains exclusively warpspec's own embedded
+        // files; never delete a directory that holds foreign user files or symlinks
+        verify_replaceable_incomplete_tree(&root, &keep)?;
         let stale = cache.scratch("runtime-stale")?;
-        match std::fs::rename(root, stale.path().join("tree")) {
+        match std::fs::rename(&root, stale.path().join("tree")) {
             Ok(()) => {}
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
             Err(e) => {
@@ -202,7 +307,7 @@ fn install(
         at(Step::MovedAside);
     }
 
-    if is_complete(root) {
+    if is_complete(cache, top, hash) {
         return Ok(());
     }
     Err(eyre!(
@@ -246,10 +351,10 @@ mod tests {
         Cache::for_test(dir.to_path_buf())
     }
 
-    /// A tree with the host sources but no marker, as a CI cache's cleanup leaves it
+    /// A tree with a partial embedded file and no marker, as a CI cache's cleanup leaves it
     fn prune(root: &Path) {
         std::fs::create_dir_all(root.join("host")).expect("a pruned tree");
-        std::fs::write(root.join("host/leftover"), "").expect("a leftover file");
+        std::fs::write(root.join("host/Cargo.toml"), "truncated").expect("a pruned manifest");
     }
 
     /// Publishes a complete tree at `root` the way a binary from before the runtime lock
@@ -276,7 +381,7 @@ mod tests {
         prune(&root);
 
         let mut steps = Vec::new();
-        install(&cache, &root, hash(), shared_file, |step| {
+        install(&cache, crate::cache::RUNTIME, hash(), shared_file, |step| {
             steps.push(step);
             if step == Step::MovedAside {
                 publish_unlocked(&cache, &root);
@@ -285,7 +390,7 @@ mod tests {
         .expect("install accepts the published tree");
 
         assert_eq!(steps, [Step::Staged, Step::MovedAside]);
-        assert!(is_complete(&root));
+        assert!(is_complete(&cache, crate::cache::RUNTIME, hash()));
         assert!(
             root.join("unlocked").is_file(),
             "the published tree was replaced"
@@ -302,7 +407,7 @@ mod tests {
         prune(&root);
 
         let mut steps = Vec::new();
-        install(&cache, &root, hash(), shared_file, |step| {
+        install(&cache, crate::cache::RUNTIME, hash(), shared_file, |step| {
             steps.push(step);
             if step == Step::Staged {
                 std::fs::remove_dir_all(&root).expect("the pruned tree");
@@ -328,10 +433,45 @@ mod tests {
 
         let tree = shared(&cache).expect("the shared tree");
         assert_eq!(tree.root, root);
-        assert!(is_complete(&root));
-        assert!(root.join("host/Cargo.toml").is_file());
-        assert!(!root.join("host/leftover").exists());
+        assert!(is_complete(&cache, crate::cache::RUNTIME, hash()));
+        let manifest = std::fs::read_to_string(root.join("host/Cargo.toml")).unwrap();
+        assert_ne!(manifest, "truncated");
+        assert!(manifest.contains("tla-gpu-host"));
         assert_eq!(scratch_entries(&cache), Vec::<PathBuf>::new());
+    }
+
+    #[test]
+    fn incomplete_bundled_or_runtime_with_foreign_file_is_refused_and_preserved() {
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let cache = cache(dir.path());
+        let b = bundled(&cache).expect("initial bundled install");
+        let notes = b.root.join("notes.txt");
+        std::fs::remove_file(b.root.join(".complete")).unwrap();
+        std::fs::write(&notes, "review fixture notes\n").unwrap();
+
+        let err = bundled(&cache).expect_err("must refuse incomplete bundled dir with notes.txt");
+        assert!(
+            err.to_string().contains("unexpected file"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&notes).unwrap(),
+            "review fixture notes\n"
+        );
+
+        let r = cache.runtime_dir(hash());
+        prune(&r);
+        let r_notes = r.join("notes.txt");
+        std::fs::write(&r_notes, "keep runtime notes\n").unwrap();
+        let err = shared(&cache).expect_err("must refuse incomplete runtime dir with notes.txt");
+        assert!(
+            err.to_string().contains("unexpected file"),
+            "unexpected error: {err:#}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&r_notes).unwrap(),
+            "keep runtime notes\n"
+        );
     }
 
     #[test]
@@ -357,8 +497,11 @@ mod tests {
         });
         for cache in &caches {
             let root = cache.runtime_dir(hash());
-            assert!(is_complete(&root));
-            assert!(!root.join("host/leftover").exists());
+            assert!(is_complete(cache, crate::cache::RUNTIME, hash()));
+            assert_ne!(
+                std::fs::read_to_string(root.join("host/Cargo.toml")).unwrap(),
+                "truncated"
+            );
         }
     }
 

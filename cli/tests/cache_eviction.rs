@@ -118,8 +118,18 @@ fn set_age(path: &Path, ago: Duration) {
         .unwrap();
 }
 
-/// Plants a valid warpspec `targets/<hash>/` cargo build directory with mtime `ago`
+/// Plants a valid warpspec `v1/targets/<hash>/` cargo build directory with its ownership marker
+/// and mtime `ago`
 fn plant_host_target(cache: &Path, hash: &str, bin_bytes: u64, ago: Duration) -> PathBuf {
+    let marker = cache.join(format!("targets/{hash}/.warpspec-target"));
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, format!("warpspec-host-target\n{hash}\n")).unwrap();
+    set_age(&marker, ago);
+    plant_legacy_host_target(cache, hash, bin_bytes, ago)
+}
+
+/// Plants a legacy (pre-`v1/`, markerless) `targets/<hash>/` cargo build directory with mtime `ago`
+fn plant_legacy_host_target(cache: &Path, hash: &str, bin_bytes: u64, ago: Duration) -> PathBuf {
     write_aged(
         cache,
         &format!("targets/{hash}/CACHEDIR.TAG"),
@@ -134,8 +144,13 @@ fn plant_host_target(cache: &Path, hash: &str, bin_bytes: u64, ago: Duration) ->
     )
 }
 
-/// Plants a valid warpspec `target-oxide/<arch>/` cargo build directory with mtime `ago`
+/// Plants a valid warpspec `v1/target-oxide/<arch>/` cargo build directory with its ownership
+/// marker and mtime `ago`
 fn plant_oxide_target(cache: &Path, arch: &str, lib_bytes: usize, ago: Duration) -> PathBuf {
+    let marker = cache.join(format!("target-oxide/{arch}/.warpspec-target"));
+    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
+    std::fs::write(&marker, format!("warpspec-oxide-target\n{arch}\n")).unwrap();
+    set_age(&marker, ago);
     write_aged(
         cache,
         &format!("target-oxide/{arch}/CACHEDIR.TAG"),
@@ -1664,7 +1679,7 @@ fn plant_legacy_release(cache: &Path) -> Vec<PathBuf> {
     vec![
         plant_runtime(cache, "0000000000000000", 4096, 2 * DAY),
         plant_bundled(cache, "0000000000000000", 4096, 2 * DAY),
-        plant_host_target(cache, "0000000000000000", 8192, 2 * DAY),
+        plant_legacy_host_target(cache, "0000000000000000", 8192, 2 * DAY),
         write_aged(cache, "models/aaaaaaaaaaaaaaaaaaaa/model.rs", 4096, 2 * DAY),
         write_aged(
             cache,
@@ -1986,4 +2001,207 @@ fn symlinked_cache_area_directories_never_read_touch_or_mutate_outside_files() {
             path.display()
         );
     }
+}
+
+/// Regression for PR #149 r6 P0-1 (`foreign-build`): a hand-crafted `v1/targets/<hash>/` without
+/// warpspec's `.warpspec-target` marker (even with `CACHEDIR.TAG` and `release/tla-gpu-host`), or
+/// any target directory holding a foreign file such as `release/build/<crate>/out/notes.txt`, is
+/// classified as `other` and survives `--cache-max 0`, `cache prune --max-bytes 0`, and
+/// `cache clean --all`
+#[test]
+fn foreign_build_without_marker_or_with_foreign_out_file_survives_trim_prune_and_clean() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+
+    // exact repro from review-cases.sh: markerless v1/targets/0123456789abcdef with out/notes.txt
+    let target = v1.join("targets/0123456789abcdef");
+    std::fs::create_dir_all(target.join("release/build/proc-macro2-0123456789abcdef/out")).unwrap();
+    std::fs::write(target.join("CACHEDIR.TAG"), TAG).unwrap();
+    std::fs::write(target.join("release/tla-gpu-host"), b"").unwrap();
+    let notes = target.join("release/build/proc-macro2-0123456789abcdef/out/notes.txt");
+    std::fs::write(&notes, "review fixture notes\n").unwrap();
+
+    // markerless v1/targets/1111111111111111 with ONLY CACHEDIR.TAG + release/tla-gpu-host
+    let markerless_bin = plant_legacy_host_target(&v1, "1111111111111111", 64, 2 * DAY);
+
+    // marked v1/targets/2222222222222222 WITH a foreign out/notes.txt
+    let _marked_bin = plant_host_target(&v1, "2222222222222222", 64, 2 * DAY);
+    let marked_notes = write_aged(
+        &v1,
+        "targets/2222222222222222/release/build/proc-macro2-0123456789abcdef/out/notes.txt",
+        21,
+        2 * DAY,
+    );
+
+    // legacy v1/target/ WITH a foreign out/notes.txt
+    let _legacy = legacy_target(&v1);
+    let legacy_notes = write_aged(
+        &v1,
+        "target/release/build/proc-macro2-0123456789abcdef/out/notes.txt",
+        21,
+        2 * DAY,
+    );
+
+    let st = status_json(&cache, None);
+    assert_eq!(
+        st["managed_bytes"], 0,
+        "foreign targets counted as managed: {st}"
+    );
+    let other = st["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "other")
+        .expect("foreign build targets reported under other");
+    assert_eq!(other["entries"], 4, "{st}");
+
+    let tla = spec(t.path(), "ForeignBuildCheck", 4);
+    let out = json(&run_ok(check_cmd(&tla, &cache).args(["--cache-max", "0"])));
+    assert_eq!(counts(&out).0, 4, "{out}");
+
+    prune_json(&cache, false);
+    run_ok(bare(&["cache", "clean", "--all", "--json", "--cache-dir"]).arg(&cache));
+
+    for kept in [&notes, &markerless_bin, &marked_notes, &legacy_notes] {
+        assert!(
+            kept.is_file(),
+            "foreign build file was deleted: {}",
+            kept.display()
+        );
+    }
+    assert_eq!(
+        std::fs::read_to_string(&notes).unwrap(),
+        "review fixture notes\n"
+    );
+}
+
+/// Regression for PR #149 r6 P0-2 (`symlink-model`): replacing `<model_dir>/source.txt` with a
+/// symlink to an external file must never follow the symlink or overwrite the external file on a
+/// warm `warpspec check`
+#[cfg(unix)]
+#[test]
+fn symlinked_model_source_txt_never_overwrites_outside_file_on_warm_check() {
+    use std::os::unix::fs::symlink;
+
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "SymSource", 4);
+
+    let first = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&first).0, 4, "{first}");
+    let model_dir = PathBuf::from(first["cache"]["dir"].as_str().unwrap());
+
+    let notes = t.path().join("symlink-model-notes.txt");
+    std::fs::write(&notes, "review fixture notes\n").unwrap();
+    set_age(&notes, 2 * DAY);
+    let old_mtime = mtime(&notes);
+
+    std::fs::remove_file(model_dir.join("source.txt")).unwrap();
+    symlink(&notes, model_dir.join("source.txt")).unwrap();
+
+    let second = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&second).0, 4, "{second}");
+    assert_eq!(second["cache"]["hit"], true, "{second}");
+    assert_eq!(
+        std::fs::read_to_string(&notes).unwrap(),
+        "review fixture notes\n",
+        "warm check overwrote outside file through source.txt symlink"
+    );
+    assert_eq!(
+        mtime(&notes),
+        old_mtime,
+        "warm check touched mtime of outside file through source.txt symlink"
+    );
+    assert!(
+        model_dir.join("source.txt").is_symlink(),
+        "symlink at source.txt was unexpectedly replaced"
+    );
+}
+
+/// Regression for PR #149 r6 P0-3 (`incomplete-bundled`): removing `.complete` inside
+/// `v1/bundled/<hash>/` and placing a foreign file `notes.txt` must cause a subsequent
+/// `warpspec check` to refuse replacing that directory and preserve `notes.txt` untouched
+#[test]
+fn incomplete_bundled_with_foreign_file_is_refused_and_preserved() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "IncompleteBundled", 4);
+
+    let first = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&first).0, 4, "{first}");
+
+    let bundled_dir = only_file(&v1.join("bundled"));
+    std::fs::remove_file(bundled_dir.join(".complete")).unwrap();
+    let notes = bundled_dir.join("notes.txt");
+    std::fs::write(&notes, "review fixture notes\n").unwrap();
+
+    let second = check_cmd(&tla, &cache).output().unwrap();
+    assert_eq!(
+        second.status.code(),
+        Some(1),
+        "expected refusal on incomplete bundled dir with foreign file: {}",
+        stdout(&second)
+    );
+    assert!(
+        notes.is_file(),
+        "foreign notes.txt inside incomplete bundled/ was deleted"
+    );
+    assert_eq!(
+        std::fs::read_to_string(&notes).unwrap(),
+        "review fixture notes\n"
+    );
+}
+
+/// A real `--cpu-backend rustc` build stamps `v1/targets/<hash>/.warpspec-target`, is classified
+/// cleanly as managed `build` (with zero `other` entries), and is removed cleanly by
+/// `cache prune --max-bytes 0`
+#[test]
+fn rustc_build_marks_target_dir_and_is_classified_as_managed_build() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "RustcTargetMark", 3);
+
+    let mut cmd = bare(&[
+        "check",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+        "--cache-dir",
+    ]);
+    cmd.arg(&cache).arg(&tla).env("WARPSPEC_GEN", generator());
+    let out = json(&run_ok(&mut cmd));
+    assert_eq!(counts(&out).0, 3, "{out}");
+
+    let target_dir = only_file(&v1.join("targets"));
+    let hash = target_dir
+        .file_name()
+        .unwrap()
+        .to_string_lossy()
+        .into_owned();
+    let marker = std::fs::read_to_string(target_dir.join(".warpspec-target")).unwrap();
+    assert_eq!(marker, format!("warpspec-host-target\n{hash}\n"));
+
+    let st = status_json(&cache, None);
+    let areas = st["areas"].as_array().unwrap();
+    let build = areas
+        .iter()
+        .find(|a| a["name"] == "build")
+        .unwrap_or_else(|| panic!("rustc target dir not classified as build: {st}"));
+    assert_eq!(build["managed"], true, "{st}");
+    assert_eq!(build["entries"], 1, "{st}");
+    assert!(
+        areas.iter().all(|a| a["name"] != "other"),
+        "real rustc build produced unexpected other entries: {st}"
+    );
+
+    let pruned = prune_json(&cache, false);
+    assert_eq!(pruned["refused"], Value::Null, "{pruned}");
+    assert!(
+        !target_dir.exists(),
+        "prune --max-bytes 0 kept real rustc target dir"
+    );
 }

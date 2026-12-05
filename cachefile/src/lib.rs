@@ -9,10 +9,11 @@
 //! (at the leaf, at its parent, or at an intermediate area directory such as `models/`) never
 //! lets warpspec read, touch, write or remove a file outside the cache
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io::{self, ErrorKind};
 use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, SystemTime};
 
 /// How old a cache file's modification time may grow before a warm hit refreshes it
@@ -72,6 +73,28 @@ impl CacheDir {
         open_regular_under(&self.root, &joined)
     }
 
+    /// Opens (creating if missing) the regular lock file `name` inside this directory without
+    /// following any symlink below [`Self::cache_root`]
+    pub fn open_or_create_lock(&self, name: impl AsRef<Path>) -> io::Result<File> {
+        let joined = self.join_rel(name.as_ref());
+        open_or_create_lock_under(&self.root, &joined)
+    }
+
+    /// Writes `bytes` to the regular file `name` inside this directory through a freshly created
+    /// temporary file and an atomic rename, refusing any symlink or non-regular destination
+    pub fn write_atomic(&self, name: impl AsRef<Path>, bytes: &[u8]) -> io::Result<()> {
+        let joined = self.join_rel(name.as_ref());
+        write_atomic_under(&self.root, &joined, bytes)
+    }
+
+    /// Copies the regular file `src` to `name` inside this directory through a freshly created
+    /// temporary file and an atomic rename, keeping its permissions and refusing any symlink or
+    /// non-regular destination
+    pub fn copy_atomic(&self, src: &Path, name: impl AsRef<Path>) -> io::Result<()> {
+        let joined = self.join_rel(name.as_ref());
+        copy_atomic_under(&self.root, src, &joined)
+    }
+
     /// Removes the regular file `name` inside this directory without following any symlink below
     /// [`Self::cache_root`]
     pub fn remove_regular(&self, name: impl AsRef<Path>) -> io::Result<()> {
@@ -89,6 +112,13 @@ impl CacheDir {
     /// directories, refusing any symlink or non-directory component beneath the root
     pub fn ensure_dir(&self) -> io::Result<()> {
         ensure_real_dir_under(&self.root, &self.rel)
+    }
+
+    /// Creates this directory under [`Self::cache_root`] if missing and reports whether this call
+    /// created it (`true`) or found an existing real directory (`false`), refusing any symlink or
+    /// non-directory component
+    pub fn create_dir(&self) -> io::Result<bool> {
+        create_real_dir_under(&self.root, &self.rel)
     }
 
     fn join_rel(&self, name: &Path) -> PathBuf {
@@ -131,6 +161,39 @@ pub enum ExistingLock {
 pub fn open_existing_lock_under(root: &Path, rel: &Path) -> io::Result<ExistingLock> {
     let comps = normal_components(rel, false)?;
     platform::open_existing_lock_under(root, &comps)
+}
+
+/// Opens (creating if missing) a lock file at `rel` beneath `root` with read/write access,
+/// ensuring every parent component beneath `root` is a real directory and refusing any symlink,
+/// reparse point, directory or special file
+pub fn open_or_create_lock_under(root: &Path, rel: &Path) -> io::Result<File> {
+    let comps = normal_components(rel, false)?;
+    platform::open_or_create_lock_under(root, &comps)
+}
+
+/// Writes `bytes` to `rel` beneath `root` through a freshly created unique temporary file and an
+/// atomic rename in the verified parent directory, refusing any symlink, reparse point, directory
+/// or special file at any component beneath `root` or at the destination leaf
+pub fn write_atomic_under(root: &Path, rel: &Path, bytes: &[u8]) -> io::Result<()> {
+    let comps = normal_components(rel, false)?;
+    platform::write_atomic_under(root, &comps, bytes)
+}
+
+/// Copies the file `src` to `rel` beneath `root` through a freshly created unique temporary file
+/// and an atomic rename in the verified parent directory, keeping permissions where supported and
+/// refusing any symlink, reparse point, directory or special file beneath `root` or at the leaf
+pub fn copy_atomic_under(root: &Path, src: &Path, rel: &Path) -> io::Result<()> {
+    let comps = normal_components(rel, false)?;
+    platform::copy_atomic_under(root, src, &comps)
+}
+
+/// Creates missing parent components of `rel` beneath `root` as real directories, then creates
+/// the leaf directory if absent: returns `Ok(true)` when this call created the leaf fresh, or
+/// `Ok(false)` when a real directory already stood there, refusing any symlink, reparse point or
+/// non-directory at any component beneath `root`
+pub fn create_real_dir_under(root: &Path, rel: &Path) -> io::Result<bool> {
+    let comps = normal_components(rel, false)?;
+    platform::create_real_dir_under(root, &comps)
 }
 
 /// Removes the regular file at `rel` beneath `root` without following any symlink or reparse
@@ -196,14 +259,27 @@ fn normal_components(rel: &Path, allow_empty: bool) -> io::Result<Vec<&OsStr>> {
     Ok(out)
 }
 
+/// Unique partial filename beside `leaf` in the same directory: `<leaf>.partial-<pid>-<seq>`
+fn next_partial_name(leaf: &OsStr) -> OsString {
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let mut name = leaf.to_os_string();
+    name.push(format!(
+        ".partial-{}-{}",
+        std::process::id(),
+        SEQ.fetch_add(1, Ordering::Relaxed)
+    ));
+    name
+}
+
 #[cfg(unix)]
 mod platform {
     use std::ffi::{CString, OsStr};
 
-    use super::ExistingLock;
+    use super::{ExistingLock, next_partial_name};
     use std::fs::File;
-    use std::io::{self, ErrorKind};
+    use std::io::{self, ErrorKind, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
+    use std::os::unix::fs::PermissionsExt;
     use std::path::Path;
 
     fn to_cstring(s: &OsStr) -> io::Result<CString> {
@@ -400,7 +476,7 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn ensure_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
+    fn ensure_parents(root: &Path, comps: &[&OsStr]) -> io::Result<OwnedFd> {
         std::fs::create_dir_all(root)?;
         let mut dir = open_root_dir(root)?;
         for comp in comps {
@@ -420,6 +496,188 @@ mod platform {
                 Err(e) => return Err(e),
             };
         }
+        Ok(dir)
+    }
+
+    pub(super) fn open_or_create_lock_under(root: &Path, comps: &[&OsStr]) -> io::Result<File> {
+        let (leaf, parents) = comps.split_last().expect("non-empty components");
+        let dir = ensure_parents(root, parents)?;
+        match found_at(&dir, leaf)? {
+            Found::Missing | Found::File => {}
+            Found::Dir | Found::Other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{} is not a regular file", leaf.to_string_lossy()),
+                ));
+            }
+        }
+        let c = to_cstring(leaf)?;
+        let fd = unsafe {
+            libc::openat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                libc::O_RDWR
+                    | libc::O_CREAT
+                    | libc::O_NOFOLLOW
+                    | libc::O_NONBLOCK
+                    | libc::O_CLOEXEC,
+                0o666,
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
+        if !file.metadata()?.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{} is not a regular file", leaf.to_string_lossy()),
+            ));
+        }
+        Ok(file)
+    }
+
+    pub(super) fn create_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<bool> {
+        let (leaf, parents) = comps.split_last().expect("non-empty components");
+        let dir = ensure_parents(root, parents)?;
+        let c = to_cstring(leaf)?;
+        let rc = unsafe { libc::mkdirat(dir.as_raw_fd(), c.as_ptr(), 0o777) };
+        if rc == 0 {
+            return Ok(true);
+        }
+        let err = io::Error::last_os_error();
+        if err.kind() == ErrorKind::AlreadyExists {
+            let _existing = open_dir_component(&dir, leaf)?;
+            return Ok(false);
+        }
+        Err(err)
+    }
+
+    fn write_atomic_with_mode(
+        root: &Path,
+        comps: &[&OsStr],
+        bytes: &[u8],
+        mode: Option<u32>,
+    ) -> io::Result<()> {
+        let (leaf, parents) = comps.split_last().expect("non-empty components");
+        let dir = ensure_parents(root, parents)?;
+        match found_at(&dir, leaf)? {
+            Found::Missing | Found::File => {}
+            Found::Dir | Found::Other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-regular cache entry {}",
+                        leaf.to_string_lossy()
+                    ),
+                ));
+            }
+        }
+        let (tmp_c, mut file) = {
+            let mut created = None;
+            for _ in 0..64 {
+                let candidate = next_partial_name(leaf);
+                let c = to_cstring(&candidate)?;
+                let fd = unsafe {
+                    libc::openat(
+                        dir.as_raw_fd(),
+                        c.as_ptr(),
+                        libc::O_WRONLY
+                            | libc::O_CREAT
+                            | libc::O_EXCL
+                            | libc::O_NOFOLLOW
+                            | libc::O_CLOEXEC,
+                        0o666,
+                    )
+                };
+                if fd >= 0 {
+                    created = Some((c, File::from(unsafe { OwnedFd::from_raw_fd(fd) })));
+                    break;
+                }
+                let err = io::Error::last_os_error();
+                if err.kind() != ErrorKind::AlreadyExists {
+                    return Err(err);
+                }
+            }
+            created.ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!(
+                        "could not create temporary file beside {}",
+                        leaf.to_string_lossy()
+                    ),
+                )
+            })?
+        };
+        let cleanup = |dir: &OwnedFd, tmp_c: &CString| {
+            let _ = unsafe { libc::unlinkat(dir.as_raw_fd(), tmp_c.as_ptr(), 0) };
+        };
+        if let Err(e) = file.write_all(bytes) {
+            drop(file);
+            cleanup(&dir, &tmp_c);
+            return Err(e);
+        }
+        if let Some(m) = mode {
+            let rc = unsafe { libc::fchmod(file.as_raw_fd(), (m & 0o7777) as libc::mode_t) };
+            if rc < 0 {
+                let err = io::Error::last_os_error();
+                drop(file);
+                cleanup(&dir, &tmp_c);
+                return Err(err);
+            }
+        }
+        drop(file);
+        match found_at(&dir, leaf) {
+            Ok(Found::Missing | Found::File) => {}
+            Ok(Found::Dir | Found::Other) => {
+                cleanup(&dir, &tmp_c);
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!(
+                        "refusing to overwrite non-regular cache entry {}",
+                        leaf.to_string_lossy()
+                    ),
+                ));
+            }
+            Err(e) => {
+                cleanup(&dir, &tmp_c);
+                return Err(e);
+            }
+        }
+        let leaf_c = to_cstring(leaf)?;
+        let rc = unsafe {
+            libc::renameat(
+                dir.as_raw_fd(),
+                tmp_c.as_ptr(),
+                dir.as_raw_fd(),
+                leaf_c.as_ptr(),
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            cleanup(&dir, &tmp_c);
+            return Err(err);
+        }
+        Ok(())
+    }
+
+    pub(super) fn write_atomic_under(
+        root: &Path,
+        comps: &[&OsStr],
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        write_atomic_with_mode(root, comps, bytes, None)
+    }
+
+    pub(super) fn copy_atomic_under(root: &Path, src: &Path, comps: &[&OsStr]) -> io::Result<()> {
+        let meta = std::fs::metadata(src)?;
+        let mode = meta.permissions().mode();
+        let bytes = std::fs::read(src)?;
+        write_atomic_with_mode(root, comps, &bytes, Some(mode))
+    }
+
+    pub(super) fn ensure_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
+        let _dir = ensure_parents(root, comps)?;
         Ok(())
     }
 }
@@ -428,9 +686,9 @@ mod platform {
 mod platform {
     use std::ffi::OsStr;
 
-    use super::ExistingLock;
+    use super::{ExistingLock, next_partial_name};
     use std::fs::File;
-    use std::io::{self, ErrorKind};
+    use std::io::{self, ErrorKind, Write};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
     use std::path::{Path, PathBuf};
 
@@ -601,7 +859,7 @@ mod platform {
         Ok(())
     }
 
-    pub(super) fn ensure_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
+    fn ensure_chain(root: &Path, comps: &[&OsStr]) -> io::Result<PathBuf> {
         std::fs::create_dir_all(root)?;
         let root_meta = std::fs::metadata(root)?;
         if !root_meta.is_dir() {
@@ -633,6 +891,140 @@ mod platform {
                 Err(e) => return Err(e),
             }
         }
+        Ok(cur)
+    }
+
+    pub(super) fn open_or_create_lock_under(root: &Path, comps: &[&OsStr]) -> io::Result<File> {
+        let (leaf, parents) = comps.split_last().expect("non-empty components");
+        let dir = ensure_chain(root, parents)?;
+        let full = dir.join(leaf);
+        match found_at(&full)? {
+            Found::Missing | Found::File => {}
+            Found::Dir | Found::Other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{} is not a regular file", full.display()),
+                ));
+            }
+        }
+        let mut options = std::fs::OpenOptions::new();
+        options
+            .create(true)
+            .truncate(false)
+            .access_mode(GENERIC_READ | GENERIC_WRITE)
+            .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+        let file = options.open(&full)?;
+        let meta = file.metadata()?;
+        if is_reparse(&meta) || !meta.is_file() {
+            return Err(io::Error::new(
+                ErrorKind::InvalidInput,
+                format!("{} is not a regular file", full.display()),
+            ));
+        }
+        verify_chain(root, parents)?;
+        confirm_contained(root, &full)?;
+        Ok(file)
+    }
+
+    pub(super) fn create_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<bool> {
+        let (leaf, parents) = comps.split_last().expect("non-empty components");
+        let dir = ensure_chain(root, parents)?;
+        let full = dir.join(leaf);
+        match std::fs::create_dir(&full) {
+            Ok(()) => {
+                check_real_dir(&full)?;
+                confirm_contained(root, &full)?;
+                Ok(true)
+            }
+            Err(e) if e.kind() == ErrorKind::AlreadyExists => {
+                check_real_dir(&full)?;
+                confirm_contained(root, &full)?;
+                Ok(false)
+            }
+            Err(e) => Err(e),
+        }
+    }
+
+    pub(super) fn write_atomic_under(
+        root: &Path,
+        comps: &[&OsStr],
+        bytes: &[u8],
+    ) -> io::Result<()> {
+        let (leaf, parents) = comps.split_last().expect("non-empty components");
+        let dir = ensure_chain(root, parents)?;
+        let full = dir.join(leaf);
+        match found_at(&full)? {
+            Found::Missing | Found::File => {}
+            Found::Dir | Found::Other => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("refusing to overwrite non-regular {}", full.display()),
+                ));
+            }
+        }
+        let (tmp, mut file) = {
+            let mut created = None;
+            for _ in 0..64 {
+                let candidate = dir.join(next_partial_name(leaf));
+                let mut options = std::fs::OpenOptions::new();
+                options
+                    .write(true)
+                    .create_new(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+                match options.open(&candidate) {
+                    Ok(f) => {
+                        created = Some((candidate, f));
+                        break;
+                    }
+                    Err(e) if e.kind() == ErrorKind::AlreadyExists => continue,
+                    Err(e) => return Err(e),
+                }
+            }
+            created.ok_or_else(|| {
+                io::Error::new(
+                    ErrorKind::AlreadyExists,
+                    format!("could not create temporary file beside {}", full.display()),
+                )
+            })?
+        };
+        if let Err(e) = file.write_all(bytes) {
+            drop(file);
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        drop(file);
+        if let Err(e) = verify_chain(root, parents).and_then(|_| confirm_contained(root, &tmp)) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        match found_at(&full) {
+            Ok(Found::Missing | Found::File) => {}
+            Ok(Found::Dir | Found::Other) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("refusing to overwrite non-regular {}", full.display()),
+                ));
+            }
+            Err(e) => {
+                let _ = std::fs::remove_file(&tmp);
+                return Err(e);
+            }
+        }
+        if let Err(e) = std::fs::rename(&tmp, &full) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(e);
+        }
+        Ok(())
+    }
+
+    pub(super) fn copy_atomic_under(root: &Path, src: &Path, comps: &[&OsStr]) -> io::Result<()> {
+        let bytes = std::fs::read(src)?;
+        write_atomic_under(root, comps, &bytes)
+    }
+
+    pub(super) fn ensure_real_dir_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
+        let _dir = ensure_chain(root, comps)?;
         Ok(())
     }
 }
@@ -645,7 +1037,12 @@ mod tests {
 
     use super::{
         CacheDir, ExistingLock, ensure_real_dir_under, open_existing_lock_under,
-        open_regular_under, remove_regular_under, touch_if_stale, verify_real_dir_under,
+        open_or_create_lock_under, open_regular_under, touch_if_stale,
+    };
+    #[cfg(unix)]
+    use super::{
+        copy_atomic_under, create_real_dir_under, remove_regular_under, verify_real_dir_under,
+        write_atomic_under,
     };
 
     fn age(path: &Path, ago: Duration) -> SystemTime {
@@ -826,5 +1223,95 @@ mod tests {
                 .unwrap(),
             old
         );
+    }
+
+    #[test]
+    fn write_copy_lock_and_create_dir_work_for_real_paths() {
+        let t = tempfile::tempdir().unwrap();
+        let cache = t.path().join("cache");
+        let dir = CacheDir::under(&cache, Path::new("models").join("0123456789abcdef0123"));
+        assert!(dir.create_dir().unwrap());
+        assert!(!dir.create_dir().unwrap());
+
+        dir.write_atomic("source.txt", b"first\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("source.txt")).unwrap(),
+            "first\n"
+        );
+        dir.write_atomic("source.txt", b"second\n").unwrap();
+        assert_eq!(
+            std::fs::read_to_string(dir.path().join("source.txt")).unwrap(),
+            "second\n"
+        );
+
+        let src = t.path().join("src.bin");
+        std::fs::write(&src, b"payload").unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&src, std::fs::Permissions::from_mode(0o755)).unwrap();
+        }
+        dir.copy_atomic(&src, "runner").unwrap();
+        assert_eq!(
+            std::fs::read(dir.path().join("runner")).unwrap(),
+            b"payload"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(dir.path().join("runner"))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o111, 0o111);
+        }
+
+        let lock = open_or_create_lock_under(&cache, Path::new("cache.lock")).unwrap();
+        assert!(lock.metadata().unwrap().is_file());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn write_copy_lock_and_create_dir_refuse_symlinks_without_touching_targets() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir(&outside).unwrap();
+        let secret = outside.join("secret.txt");
+        std::fs::write(&secret, "keep me\n").unwrap();
+        let old = age(&secret, Duration::from_secs(86_400));
+
+        let cache = t.path().join("cache");
+        let dir = CacheDir::under(&cache, Path::new("models").join("0123456789abcdef0123"));
+        dir.ensure_dir().unwrap();
+
+        // leaf symlink at destination
+        symlink(&secret, dir.path().join("source.txt")).unwrap();
+        assert!(dir.write_atomic("source.txt", b"clobbered\n").is_err());
+        let src = t.path().join("src");
+        std::fs::write(&src, b"clobbered\n").unwrap();
+        assert!(dir.copy_atomic(&src, "source.txt").is_err());
+        assert!(dir.path().join("source.txt").is_symlink());
+
+        // leaf symlink at lock
+        symlink(&secret, cache.join("cache.lock")).unwrap();
+        assert!(open_or_create_lock_under(&cache, Path::new("cache.lock")).is_err());
+        assert!(cache.join("cache.lock").is_symlink());
+
+        // intermediate directory symlink
+        symlink(&outside, cache.join("inputs")).unwrap();
+        assert!(write_atomic_under(&cache, Path::new("inputs/a.json"), b"{}").is_err());
+        assert!(copy_atomic_under(&cache, &src, Path::new("inputs/b.json")).is_err());
+        assert!(open_or_create_lock_under(&cache, Path::new("inputs/w.lock")).is_err());
+        assert!(create_real_dir_under(&cache, Path::new("inputs/sub")).is_err());
+        assert!(create_real_dir_under(&cache, Path::new("inputs")).is_err());
+
+        // external file untouched
+        assert_eq!(std::fs::read_to_string(&secret).unwrap(), "keep me\n");
+        assert_eq!(std::fs::metadata(&secret).unwrap().modified().unwrap(), old);
+        assert!(!outside.join("a.json").exists());
+        assert!(!outside.join("b.json").exists());
+        assert!(!outside.join("w.lock").exists());
+        assert!(!outside.join("sub").exists());
     }
 }

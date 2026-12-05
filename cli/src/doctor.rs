@@ -328,7 +328,7 @@ fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<Pa
         Ok(()) => true,
         Err(e) => {
             hints.push(format!(
-                "the cache directory {} is not writable: fix it, or point WARPSPEC_CACHE_DIR or --cache-dir at a writable directory",
+                "the cache at {} cannot be used ({e}): fix it, or point WARPSPEC_CACHE_DIR or --cache-dir at a writable directory",
                 path.display()
             ));
             errors.push(e);
@@ -361,11 +361,50 @@ fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<Pa
     (check, Some(path))
 }
 
-/// Whether a file can be made in the cache, or, before it exists, in the nearest directory
-/// above it, where a check would create it
+/// Whether a file can be made in the cache's layout (`<cache>/v1/`), or, before it exists, in
+/// the cache directory or the nearest directory above it, where a check would create it. If
+/// `<cache>/v1` already exists as a regular file, symlink or reparse point, or `<cache>/v1/cache.lock`
+/// is not a regular file, this fails just as `warpspec check` fails
 fn writable(root: &Root) -> Result<(), String> {
-    let dir = match root {
-        Root::Dir(d) => d.as_path(),
+    let probe_dir: PathBuf = match root {
+        Root::Dir(d) => {
+            let layout = d.join(crate::cache::LAYOUT_DIR);
+            match std::fs::symlink_metadata(&layout) {
+                Ok(_) => {
+                    warpspec_cachefile::verify_real_dir_under(
+                        d,
+                        Path::new(crate::cache::LAYOUT_DIR),
+                    )
+                    .map_err(|_| {
+                        format!("cache layout {} is not a real directory", layout.display())
+                    })?;
+                    match warpspec_cachefile::open_existing_lock_under(
+                        &layout,
+                        Path::new(crate::cache::IN_USE_LOCK),
+                    ) {
+                        Ok(warpspec_cachefile::ExistingLock::Foreign) => {
+                            return Err(format!(
+                                "{} is not a regular file",
+                                layout.join(crate::cache::IN_USE_LOCK).display()
+                            ));
+                        }
+                        Err(e) => {
+                            return Err(format!(
+                                "open {}: {e}",
+                                layout.join(crate::cache::IN_USE_LOCK).display()
+                            ));
+                        }
+                        Ok(
+                            warpspec_cachefile::ExistingLock::Absent
+                            | warpspec_cachefile::ExistingLock::Opened(_),
+                        ) => {}
+                    }
+                    layout
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => d.clone(),
+                Err(e) => return Err(format!("read {}: {e}", layout.display())),
+            }
+        }
         Root::Missing(p) => {
             // the nearest entry above that exists, a broken symlink included
             let above = p
@@ -380,15 +419,15 @@ fn writable(root: &Root) -> Result<(), String> {
                     above.display()
                 ));
             }
-            above
+            above.to_path_buf()
         }
     };
-    let probe = dir.join(format!(".warpspec-doctor-{}", std::process::id()));
+    let probe = probe_dir.join(format!(".warpspec-doctor-{}", std::process::id()));
     std::fs::OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&probe)
-        .map_err(|e| format!("create a file in {}: {e}", dir.display()))?;
+        .map_err(|e| format!("create a file in {}: {e}", probe_dir.display()))?;
     let _ = std::fs::remove_file(&probe);
     Ok(())
 }
@@ -619,9 +658,7 @@ pub fn print(r: &Report) {
                     "not created yet".to_string()
                 }
             );
-            if let Some(e) = &cache.error
-                && cache.writable
-            {
+            if let Some(e) = &cache.error {
                 println!("       {e}");
             }
         }

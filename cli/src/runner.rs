@@ -222,10 +222,20 @@ impl From<Stop> for BuildError {
 
 /// The runner in `model_dir`, compiled unless it is there already
 pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
-    let bin = plan
-        .model_dir
-        .join(format!("runner{}", std::env::consts::EXE_SUFFIX));
-    if bin.is_file() {
+    let bin_name = format!("runner{}", std::env::consts::EXE_SUFFIX);
+    let model_cache = plan.cache.dir_for(plan.model_dir);
+    let bin = plan.model_dir.join(&bin_name);
+    let check_cached = || -> Result<bool, Stop> {
+        match model_cache.open_regular(&bin_name) {
+            Ok(_) => Ok(true),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(false),
+            Err(e) => Err(Stop::new(
+                StopKind::Build,
+                format!("open {}: {e}", bin.display()),
+            )),
+        }
+    };
+    if check_cached()? {
         return Ok(Runner {
             path: bin,
             cached: true,
@@ -244,7 +254,7 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
         })
         .map_err(|e| io("build lock", e))?;
     // another process may have built it while this one waited
-    if bin.is_file() {
+    if check_cached()? {
         return Ok(Runner {
             path: bin,
             cached: true,
@@ -283,13 +293,15 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
     } else {
         ""
     };
-    std::fs::write(
-        &list,
-        format!(
-            "// written by warpspec check\nmodels! {{\n    {MODEL_NAME} => {model_lit:?}{flag},\n}}\n"
-        ),
-    )
-    .map_err(|e| io("write models.rs", e.into()))?;
+    model_cache
+        .write_atomic(
+            "models.rs",
+            format!(
+                "// written by warpspec check\nmodels! {{\n    {MODEL_NAME} => {model_lit:?}{flag},\n}}\n"
+            )
+            .as_bytes(),
+        )
+        .map_err(|e| io("write models.rs", e.into()))?;
 
     if plan.progress {
         eprintln!(
@@ -297,7 +309,10 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
             if plan.gpu.is_some() { "GPU" } else { "CPU" }
         );
     }
-    let target = plan.cache.target_dir(crate::runtime::hash());
+    let target = plan
+        .cache
+        .prepare_host_target_dir(crate::runtime::hash())
+        .map_err(|e| io("prepare the build directory", e))?;
     let mut cmd = cargo();
     cmd.args([
         "build",
@@ -332,7 +347,9 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
             "cargo reported no tla-gpu-host executable for the runner",
         )
     })?;
-    cache::copy_atomic(&built, &bin).map_err(|e| io("store the runner", e))?;
+    model_cache
+        .copy_atomic(&built, &bin_name)
+        .map_err(|e| io("store the runner", e.into()))?;
     plan.cache.protect(plan.model_dir);
     plan.cache.protect(&target);
     plan.cache

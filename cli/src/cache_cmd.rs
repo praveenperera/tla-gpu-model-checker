@@ -188,7 +188,12 @@ fn scan_level(dir: &Path, level: Level, entries: &mut Vec<Entry>) -> io::Result<
                         Err(e) => return Err(e),
                     };
                     let child_path = child.path();
-                    let area = cache::child_area(&top, &name, child_kind, &child_path);
+                    let area = match level {
+                        Level::Layout => cache::child_area(&top, &name, child_kind, &child_path),
+                        Level::Base => {
+                            cache::legacy_child_area(&top, &name, child_kind, &child_path)
+                        }
+                    };
                     push(entries, area, top.clone(), child_path);
                 }
             }
@@ -780,24 +785,11 @@ pub fn clean(root: &Root, plan: &CleanPlan) -> io::Result<Clean> {
 
 /// `nvrtc/install.lock` taken without waiting, when `nvrtc/` exists as a real directory
 fn nvrtc_lock(dir: &Path) -> io::Result<Option<Maintenance>> {
-    let nvrtc = dir.join(cache::NVRTC);
-    if !std::fs::symlink_metadata(&nvrtc).is_ok_and(|m| m.is_dir()) {
+    if warpspec_cachefile::verify_real_dir_under(dir, Path::new(cache::NVRTC)).is_err() {
         return Ok(None);
     }
-    let lock_path = nvrtc.join(cache::NVRTC_INSTALL_LOCK);
-    if let Ok(meta) = std::fs::symlink_metadata(&lock_path)
-        && !meta.is_file()
-    {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidInput,
-            format!("{} is not a regular file", lock_path.display()),
-        ));
-    }
-    let file = std::fs::File::options()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&lock_path)?;
+    let rel = Path::new(cache::NVRTC).join(cache::NVRTC_INSTALL_LOCK);
+    let file = warpspec_cachefile::open_or_create_lock_under(dir, &rel)?;
     match file.try_lock() {
         Ok(()) => Ok(Some(Maintenance::Held(vec![file]))),
         Err(std::fs::TryLockError::WouldBlock) => Ok(Some(Maintenance::Busy)),

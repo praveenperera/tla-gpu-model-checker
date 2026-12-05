@@ -270,13 +270,37 @@ impl Archive {
             return;
         }
         let path = self.dir.path().join(&self.name);
+        if let Ok(meta) = std::fs::symlink_metadata(&path)
+            && !meta.is_file()
+        {
+            self.status.set(Status::ReadOnly);
+            return;
+        }
         let n = WRITES.fetch_add(1, Ordering::Relaxed);
         let tmp = path.with_extension(format!("{ARCHIVE_EXT}.partial-{}-{n}", std::process::id()));
+        if std::fs::symlink_metadata(&tmp).is_ok() {
+            self.status.set(Status::ReadOnly);
+            return;
+        }
         let url = NSURL::fileURLWithPath(&NSString::from_str(&tmp.to_string_lossy()));
         let written = self.raw.serializeToURL_error(&url).is_ok();
-        let size = |p: &Path| std::fs::symlink_metadata(p).map(|m| m.len()).ok();
+        let size = |p: &Path| {
+            std::fs::symlink_metadata(p)
+                .ok()
+                .filter(|m| m.is_file())
+                .map(|m| m.len())
+        };
+        let target_ok = match std::fs::symlink_metadata(&path) {
+            Ok(m) => m.is_file(),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => true,
+            Err(_) => false,
+        };
         let fuller = written && size(&path) > size(&tmp);
-        let wrote = written && !fuller && std::fs::rename(&tmp, &path).is_ok();
+        let wrote = written
+            && target_ok
+            && !fuller
+            && self.dir.verify_dir().is_ok()
+            && std::fs::rename(&tmp, &path).is_ok();
         if wrote {
             SAVED_WRITES.fetch_add(1, Ordering::Release);
         }

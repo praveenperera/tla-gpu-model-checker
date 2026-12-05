@@ -971,7 +971,7 @@ pub(crate) fn prepare(
         }
         if !opts.no_cache {
             cache.protect(&model_dir);
-            match store_model(&model_dir, &model_src, &inputs) {
+            match store_model(&cache.model_cache_dir(&key), &model_src, &inputs) {
                 Ok(wrote) => {
                     if wrote {
                         cache.note_write();
@@ -1187,17 +1187,20 @@ fn adopt_speculative(
     zero: bool,
 ) -> Option<Generation> {
     if g.inputs_hit {
-        let dir = plan.cache.model_dir(&runner::cache_key(
+        let key = runner::cache_key(
             &recorded_arch(backend, &g.generated)?,
             &g.generated.digest,
             &runtime::shared_host_dir(&plan.cache),
-        ));
+        );
+        let dir = plan.cache.model_dir(&key);
+        let cache_dir = plan.cache.model_cache_dir(&key);
         // a model missing now, as `cache clean` from before the probe began can leave it, means
         // the speculative hit is discarded and the check generates cleanly
         plan.cache.protect(&dir);
-        let model = dir.join("model.rs");
-        let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);
-        let usable = model.is_file()
+        let lowered = |hash: &str| {
+            zero_rustc::ModelFiles::holds_in(&plan.cache.model_zero_cache_dir(&key, hash), hash)
+        };
+        let usable = cache_dir.open_regular("model.rs").is_ok()
             && (!zero
                 || g.generated.gpu_blockers.as_ref().is_some_and(|b| {
                     !b.is_empty() || g.generated.lowered.as_deref().is_some_and(lowered)
@@ -1291,18 +1294,23 @@ fn generate_for(
         .zip(known_digest.as_ref())
         .and_then(|(k, d)| {
             let (g, hit) = cache.recorded(&k.key(&d.digest))?;
-            let dir = cache.model_dir(&runner::cache_key(
+            let key = runner::cache_key(
                 &recorded_arch(backend, &g)?,
                 &g.digest,
                 &runtime::shared_host_dir(cache),
-            ));
+            );
+            let dir = cache.model_dir(&key);
+            let cache_dir = cache.model_cache_dir(&key);
             if !speculative {
                 cache.protect(&dir);
             }
             let model = dir.join("model.rs");
-            // a lowering the record says succeeded must be in the model's directory
-            let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);
-            let usable = model.is_file()
+            // a lowering the record says succeeded must be in the model's directory as regular
+            // files beneath the cache root (never followed through a symlink)
+            let lowered = |hash: &str| {
+                zero_rustc::ModelFiles::holds_in(&cache.model_zero_cache_dir(&key, hash), hash)
+            };
+            let usable = cache_dir.open_regular("model.rs").is_ok()
                 && (!zero
                     || g.gpu_blockers.as_ref().is_some_and(|b| {
                         !b.is_empty() || g.lowered.as_deref().is_some_and(lowered)
@@ -1542,26 +1550,31 @@ fn zero_rustc_stage(
         );
     };
     let files = zero_rustc::ModelFiles::cached(model_dir, hash);
+    let lowering_cache = cache.dir_for(files.lowering_dir());
     // a lowering this run wrote goes under its hash, beside the model, in place of any there
     // that is not that lowering; a recorded one is there already
-    if !files.holds(hash) {
-        std::fs::create_dir_all(files.lowering_dir())
+    if !zero_rustc::ModelFiles::holds_in(&lowering_cache, hash) {
+        lowering_cache
+            .ensure_dir()
             .map_err(|e| build(format!("create {}: {e}", files.lowering_dir().display())))?;
         // the IR, which the lowering's hash covers when the generator wrote one, goes first:
         // the description in place says the lowering is whole
         if lowered.lir.is_file() {
-            cache::copy_atomic(&lowered.lir, &files.lir).map_err(|e| build(format!("{e:#}")))?;
+            lowering_cache
+                .copy_atomic(&lowered.lir, "model.lir")
+                .map_err(|e| build(format!("copy {}: {e}", files.lir.display())))?;
         } else {
             // a lowering without IR leaves none of an earlier one's for the JIT to read
-            match std::fs::remove_file(&files.lir) {
+            match lowering_cache.remove_regular("model.lir") {
                 Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
                     return Err(build(format!("remove {}: {e}", files.lir.display())));
                 }
                 _ => {}
             }
         }
-        cache::copy_atomic(&lowered.description, &files.description)
-            .map_err(|e| build(format!("{e:#}")))?;
+        lowering_cache
+            .copy_atomic(&lowered.description, "model.json")
+            .map_err(|e| build(format!("copy {}: {e}", files.description.display())))?;
         cache.note_write();
     }
     let warpspec = match std::env::current_exe() {
@@ -1767,20 +1780,41 @@ fn recorded_arch(backend: &Backend, g: &Generated) -> Option<String> {
     }
 }
 
-/// Keeps the generated model `model_src` in its cache directory `model_dir`, with the spec
-/// and cfg it came from; returns whether `model.rs` was newly written (cache miss)
-fn store_model(model_dir: &Path, model_src: &Path, inputs: &Inputs) -> Result<bool, Stop> {
+/// Keeps the generated model `model_src` in its root-anchored cache directory `model_dir`, with
+/// the spec and cfg it came from; returns whether `model.rs` was newly written (cache miss).
+/// Every directory creation, read and write is anchored to the cache root without following
+/// symlinks, so a symlink planted at `models/`, `models/<key>/`, `model.rs` or `source.txt`
+/// never touches or overwrites anything outside the cache
+fn store_model(
+    model_dir: &warpspec_cachefile::CacheDir,
+    model_src: &Path,
+    inputs: &Inputs,
+) -> Result<bool, Stop> {
     let build = |what: String| Stop::new(StopKind::Build, what);
-    std::fs::create_dir_all(model_dir)
-        .map_err(|e| build(format!("create {}: {e}", model_dir.display())))?;
-    let stored = model_dir.join("model.rs");
-    let wrote = !stored.is_file();
-    if wrote {
-        cache::copy_atomic(model_src, &stored).map_err(|e| build(format!("{e:#}")))?;
-    }
-    let _ = std::fs::write(
-        model_dir.join("source.txt"),
-        format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display()),
+    model_dir
+        .ensure_dir()
+        .map_err(|e| build(format!("create {}: {e}", model_dir.path().display())))?;
+    let wrote = match model_dir.open_regular("model.rs") {
+        Ok(_) => false,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            model_dir.copy_atomic(model_src, "model.rs").map_err(|e| {
+                build(format!(
+                    "store {}: {e}",
+                    model_dir.path().join("model.rs").display()
+                ))
+            })?;
+            true
+        }
+        Err(e) => {
+            return Err(build(format!(
+                "open {}: {e}",
+                model_dir.path().join("model.rs").display()
+            )));
+        }
+    };
+    let _ = model_dir.write_atomic(
+        "source.txt",
+        format!("{}\n{}\n", inputs.spec.display(), inputs.cfg.display()).as_bytes(),
     );
     Ok(wrote)
 }
@@ -1937,10 +1971,20 @@ mod tests {
             spec: "S.tla".into(),
             cfg: "S.cfg".into(),
         };
-        let stop = store_model(&blocker.join("key"), &src, &inputs).expect_err("a file blocks it");
+        let stop = store_model(
+            &warpspec_cachefile::CacheDir::under(dir.path(), Path::new("models").join("key")),
+            &src,
+            &inputs,
+        )
+        .expect_err("a file blocks it");
         assert_eq!(stop.kind, StopKind::Build);
         assert!(stop.message.contains("create"), "{}", stop.message);
-        store_model(&dir.path().join("ok"), &src, &inputs).expect("a writable directory");
+        store_model(
+            &warpspec_cachefile::CacheDir::under(dir.path(), "ok"),
+            &src,
+            &inputs,
+        )
+        .expect("a writable directory");
         assert!(dir.path().join("ok/model.rs").is_file());
 
         let cli = crate::Cli::try_parse_from(["warpspec", "check", "S.tla", "--simulate"])
