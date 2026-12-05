@@ -1295,6 +1295,11 @@ impl<'a> Loader<'a> {
             var_names,
             ..
         } = self;
+        // the compiled tier's liveness pass checks initial-state and [][A]_v PROPERTIES on its
+        // own graph and takes no --slots, so a bound on the plain table does not stop those runs
+        let slots = (init_props.is_empty() && action_props.is_empty())
+            .then_some(opts.slots)
+            .flatten();
         Ok(Program {
             interner,
             vars: var_names,
@@ -1313,7 +1318,7 @@ impl<'a> Loader<'a> {
             assumes,
             startup,
             check_deadlock: cfg.check_deadlock() && !opts.no_deadlock,
-            slots: opts.slots,
+            slots,
             after_assigned: opts.after_assigned,
             max_set_size: opts.max_set_size,
             notes,

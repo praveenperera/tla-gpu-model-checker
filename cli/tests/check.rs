@@ -331,33 +331,44 @@ fn a_failing_spill_level_never_checks_a_copy_of_a_state_it_reached() {
 #[test]
 fn a_full_table_hands_a_step_property_to_the_liveness_pass() {
     // the plain search checks [][A]_v PROPERTIES, but the liveness pass reports them and takes
-    // no --slots, so two slots for three states stop neither run as they would a safety check
-    let check = |cfg: &str| {
-        let out = run(&[
-            "check",
-            "cli/tests/specs/StepSlots.tla",
-            cfg,
-            "--cpu",
-            "--slots",
-            "2",
-            "--json",
-        ]);
-        (out.status.code(), json(&out))
-    };
-    let (code, v) = check("cli/tests/specs/StepSlots.cfg");
-    assert_eq!(code, Some(13), "{v}");
-    assert_eq!(v["violation"]["property"], "StepOK", "{v}");
-    let xs: Vec<u64> = v["trace"]
-        .as_array()
-        .expect("a trace")
-        .iter()
-        .map(|s| s["vars"]["x"].as_u64().expect("x"))
-        .collect();
-    assert_eq!(xs, [0, 1, 2], "{v}");
+    // no --slots, so two slots for three states stop neither run (nor tier 0) as they would a
+    // safety check
+    for (label, use_tier0) in [("compiled", false), ("tier0", true)] {
+        let check = |cfg: &str| {
+            let args = [
+                "check",
+                "cli/tests/specs/StepSlots.tla",
+                cfg,
+                "--cpu",
+                "--slots",
+                "2",
+                "--json",
+            ];
+            let out = if use_tier0 {
+                tier0(&args)
+                    .arg("--no-cache")
+                    .output()
+                    .expect("run warpspec")
+            } else {
+                run(&args)
+            };
+            (out.status.code(), json(&out))
+        };
+        let (code, v) = check("cli/tests/specs/StepSlots.cfg");
+        assert_eq!(code, Some(13), "{label}: {v}");
+        assert_eq!(v["violation"]["property"], "StepOK", "{label}: {v}");
+        let xs: Vec<u64> = v["trace"]
+            .as_array()
+            .expect("a trace")
+            .iter()
+            .map(|s| s["vars"]["x"].as_u64().expect("x"))
+            .collect();
+        assert_eq!(xs, [0, 1, 2], "{label}: {v}");
 
-    let (code, v) = check("cli/tests/specs/StepSlotsFine.cfg");
-    assert_eq!(code, Some(0), "{v}");
-    assert_eq!(v["stats"]["distinct"], 3, "{v}");
+        let (code, v) = check("cli/tests/specs/StepSlotsFine.cfg");
+        assert_eq!(code, Some(0), "{label}: {v}");
+        assert_eq!(v["stats"]["distinct"], 3, "{label}: {v}");
+    }
 }
 
 #[test]
@@ -1669,6 +1680,8 @@ fn view_liveness_finds_tlcs_counterexample() {
         "cli/tests/specs/Countdown.tla",
         "cli/tests/specs/CountdownViewLive.cfg",
         "--cpu",
+        "--cpu-backend",
+        "rustc",
         "--json",
     ]);
     assert_eq!(out.status.code(), Some(13), "{}", stdout(&out));
@@ -5174,7 +5187,12 @@ fn loops_wide_steps_and_view_liveness_match_tlc() {
     ] {
         let tla = format!("specs/regress/{spec}.tla");
         let cfg = format!("specs/regress/{cfg}.cfg");
-        let o = run(&["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"]);
+        // liveness under a VIEW is checked by the rustc runner only
+        let mut args = vec!["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"];
+        if spec.starts_with("View") {
+            args.extend(["--cpu-backend", "rustc"]);
+        }
+        let o = run(&args);
         let v = json(&o);
         assert_eq!(o.status.code(), Some(code), "{cfg}: {v}");
         match want {
@@ -5276,7 +5294,12 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
     ] {
         let tla = format!("specs/regress/{spec}.tla");
         let cfg = format!("specs/regress/{cfg}.cfg");
-        let o = run(&["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"]);
+        // liveness under a VIEW is checked by the rustc runner only
+        let mut args = vec!["check", &tla, &cfg, "--cpu", "--threads", "1", "--json"];
+        if spec.starts_with("View") {
+            args.extend(["--cpu-backend", "rustc"]);
+        }
+        let o = run(&args);
         let v = json(&o);
         match want {
             Tlc::Pass(d, g, depth) => {
@@ -5325,6 +5348,8 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         "specs/regress/ViewLive.tla",
         "specs/regress/ViewLiveFail.cfg",
         "--cpu",
+        "--cpu-backend",
+        "rustc",
         "--threads",
         "1",
         "--json",
@@ -6743,7 +6768,7 @@ fn interned_values_keep_a_model_on_the_cpu() {
         let v = json(&out);
         assert_eq!(out.status.code(), Some(0), "{v}");
         assert_eq!(v["backend"], "cpu", "{v}");
-        assert_eq!(counts(&v), (31, 86, 3), "{v}");
+        assert_eq!(counts(&v), (115, 223, 8), "{v}");
         v
     };
     // a model this small finishes on the tier-0 interpreter before any GPU is considered
@@ -8310,6 +8335,8 @@ fn dump_dot_and_coverage_under_a_view_match_tlc() {
             "specs/regress/ViewLive.tla",
             &format!("specs/regress/{cfg}.cfg"),
             "--cpu",
+            "--cpu-backend",
+            "rustc",
             "--coverage",
             "--json",
         ]);

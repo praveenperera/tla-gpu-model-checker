@@ -694,8 +694,10 @@ impl<'a> Gen<'a> {
         //
         // once every variable is assigned TLC evaluates the rest of Next as a Boolean, so a
         // fork there yields one successor and a disjunct after one that holds is never
-        // evaluated; under -nowarning it keeps walking (Tool.java getNextStates0)
-        if !br.init && !br.witness && !self.walk_assigned && self.all_assigned(&br) {
+        // evaluated; under -nowarning it keeps walking (Tool.java getNextStates0). Liveness
+        // step atoms pre-assign every variable too, and stage their own witness loops in
+        // `liveness.rs`
+        if !br.init && !br.witness && !br.live && !self.walk_assigned && self.all_assigned(&br) {
             return self.guard_expr(br, env, e).map(|b| b.into_iter().collect());
         }
         if let Some(folded) = self.enumerate_folded(e, env, &br)? {
