@@ -165,12 +165,12 @@ impl Value {
 
     /// The empty set
     pub fn empty_set() -> Value {
-        Value::Set(List::from(Vec::new()))
+        Value::Set(empty())
     }
 
     /// The empty sequence
     pub fn empty_seq() -> Value {
-        Value::Seq(List::from(Vec::new()))
+        Value::Seq(empty())
     }
 
     pub fn kind(&self) -> Kind {
@@ -226,12 +226,12 @@ impl Value {
             normalize_in_place(x)?;
         }
         unsorted(sort_dedup(&mut xs), "a set")?;
-        Ok(Value::Set(List::from(xs)))
+        Ok(Value::Set(list(xs)))
     }
 
     /// A set from members already sorted and deduplicated
     pub(crate) fn set_sorted(xs: Vec<Value>) -> Value {
-        Value::Set(List::from(xs))
+        Value::Set(list(xs))
     }
 
     /// A sequence or tuple
@@ -239,7 +239,7 @@ impl Value {
         for x in &mut xs {
             normalize_in_place(x)?;
         }
-        Ok(Value::Seq(List::from(xs)))
+        Ok(Value::Seq(list(xs)))
     }
 
     /// A function from its graph, keys in any order and distinct, in its canonical form
@@ -503,6 +503,25 @@ impl Value {
     }
 }
 
+thread_local! {
+    /// The empty list of values, which every empty set and sequence shares
+    static EMPTY: List<Value> = List::from(Vec::new());
+}
+
+/// The empty list of values, shared
+fn empty() -> List<Value> {
+    EMPTY.with(List::clone)
+}
+
+/// A list of `xs`, the shared empty one when there are none
+pub(crate) fn list(xs: Vec<Value>) -> List<Value> {
+    if xs.is_empty() {
+        empty()
+    } else {
+        List::from(xs)
+    }
+}
+
 /// Writes `s` as a TLA+ string literal, escaped as TLC prints it
 pub fn write_str_lit(out: &mut String, s: &str) {
     out.push('"');
@@ -595,6 +614,11 @@ impl Value {
                 mix(H_LAZY ^ h.finish())
             }
         }
+    }
+
+    /// The [`Self::hash64`] of the sequence of `parts`, computed without building it
+    pub fn seq_hash<'a>(parts: impl ExactSizeIterator<Item = &'a Value>) -> u64 {
+        mix(H_SEQ ^ crate::list::hash_parts(parts))
     }
 
     /// Whether a model value is in the value, at any depth: a value without one is its own

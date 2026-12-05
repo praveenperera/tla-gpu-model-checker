@@ -90,14 +90,62 @@ enum Same<'p> {
     Expr(&'p Expr, Env<'p>),
 }
 
-/// Receives each successor: the next state's values and the action's name; returns false
-/// to stop the enumeration
+/// A successor as the enumeration holds it, every variable assigned in place: the search
+/// probes and checks it there, and builds a state of its own only for one it keeps
+#[derive(Clone, Copy)]
+pub(crate) struct Succ<'a>(&'a [Option<Value>]);
+
+impl<'a> Succ<'a> {
+    /// The successor in `next`, when every variable is assigned
+    fn complete(next: &'a [Option<Value>]) -> Option<Self> {
+        next.iter().all(Option::is_some).then_some(Succ(next))
+    }
+
+    /// The empty successor of an ENABLED witness, which no one reads
+    const WITNESS: Succ<'static> = Succ(&[]);
+
+    /// Variable `i`'s value
+    pub fn get(self, i: usize) -> &'a Value {
+        self.0[i]
+            .as_ref()
+            .expect("a successor has every variable assigned")
+    }
+
+    /// The values, in variable order
+    pub fn iter(self) -> impl ExactSizeIterator<Item = &'a Value> + 'a {
+        let all = self.0;
+        (0..all.len()).map(move |i| Succ(all).get(i))
+    }
+
+    /// The successor as a state of its own
+    pub fn to_list(self) -> List<Value> {
+        self.iter().cloned().collect()
+    }
+
+    /// The state as `St`, which reads it in place
+    pub fn st(self) -> St<'a> {
+        St::Partial(self.0)
+    }
+
+    /// The hash of the state built from it, [`Value::hash64`] of its sequence
+    pub fn hash64(self) -> u64 {
+        Value::seq_hash(self.iter())
+    }
+
+    /// Whether it holds the values of state `t`
+    pub fn same_as(self, t: &[Value]) -> bool {
+        t.len() == self.0.len() && self.iter().zip(t).all(|(a, b)| a == b)
+    }
+}
+
+/// Receives each successor: the next state and the action's name; returns false to stop
+/// the enumeration
 pub(crate) struct Sink<'s> {
-    emit: &'s mut dyn FnMut(&[Value], &Act) -> R<bool>,
+    emit: &'s mut dyn FnMut(Succ<'_>, &Act) -> R<bool>,
 }
 
 impl<'s> Sink<'s> {
-    pub fn new(emit: &'s mut dyn FnMut(&[Value], &Act) -> R<bool>) -> Self {
+    pub fn new(emit: &'s mut dyn FnMut(Succ<'_>, &Act) -> R<bool>) -> Self {
         Sink { emit }
     }
 }
@@ -347,29 +395,23 @@ impl<'m, 'p, 's, 'k> Enum<'m, 'p, 's, 'k> {
 
     fn emit(&mut self, act: &Act) -> R<bool> {
         if self.witness {
-            return (self.sink.emit)(&[], act);
+            return (self.sink.emit)(Succ::WITNESS, act);
         }
-        let mut t = Vec::with_capacity(self.next.len());
-        for v in self.next.iter() {
-            match v {
-                Some(v) => t.push(v.clone()),
-                None => {
-                    let missing: Vec<&str> = self
-                        .next
-                        .iter()
-                        .enumerate()
-                        .filter(|(_, v)| v.is_none())
-                        .map(|(j, _)| self.m.prog.vars[j].as_str())
-                        .collect();
-                    return Err(Fault::eval(format!(
-                        "Successor state is not completely specified by action {}. The following variables are not assigned: {}.",
-                        act.name,
-                        missing.join(", ")
-                    )));
-                }
-            }
-        }
-        (self.sink.emit)(&t, act)
+        let Some(t) = Succ::complete(self.next) else {
+            let missing: Vec<&str> = self
+                .next
+                .iter()
+                .enumerate()
+                .filter(|(_, v)| v.is_none())
+                .map(|(j, _)| self.m.prog.vars[j].as_str())
+                .collect();
+            return Err(Fault::eval(format!(
+                "Successor state is not completely specified by action {}. The following variables are not assigned: {}.",
+                act.name,
+                missing.join(", ")
+            )));
+        };
+        (self.sink.emit)(t, act)
     }
 
     /// Assigns `x'` to `v` for the rest of the conjuncts
