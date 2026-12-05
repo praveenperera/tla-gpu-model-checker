@@ -106,6 +106,134 @@ const REFUSED: &[(&str, &[&str])] = &[
     ("SequencesExt", &["SetToSeq"]),
 ];
 
+/// Operators TLC replaces with Java by module and operator name, wherever the module's
+/// source comes from, that the generator evaluates from their TLA+ definitions: the built-in
+/// text's definitions mean what the Java computes, a modified copy's need not. TLC binds
+/// the Java of tla2tools' class-named modules (Bags, TransitiveClosure, AnySet) whenever the
+/// module is loaded, and the CommunityModules' `@TLAPlusOperator`s with their jar on the
+/// classpath, which the bundled CommunityModules stand for. The operators `NATIVE` computes
+/// whatever the source and those `REFUSED` lists are left out
+const JAVA_DEFINED: &[(&str, &[&str])] = &[
+    (
+        "Bags",
+        &[
+            "BagToSet",
+            "SetToBag",
+            "BagIn",
+            "EmptyBag",
+            "\\oplus",
+            "\\ominus",
+            "BagUnion",
+            "\\sqsubseteq",
+            "BagOfAll",
+            "BagCardinality",
+            "CopiesIn",
+        ],
+    ),
+    ("BagsExt", &["FoldBag"]),
+    ("Bitwise", &["And", "Or", "Xor"]),
+    ("Combinatorics", &["choose", "factorial"]),
+    ("FiniteSetsExt", &["FoldSet", "Quantify", "kSubset"]),
+    (
+        "Functions",
+        &[
+            "AntiFunction",
+            "FoldFunction",
+            "FoldFunctionOnSet",
+            "IsInjective",
+        ],
+    ),
+    ("Graphs", &["IsStronglyConnected", "SimplePath"]),
+    (
+        "UndirectedGraphs",
+        &["AreConnectedIn", "ConnectedComponents", "SimplePath"],
+    ),
+    (
+        "SequencesExt",
+        &[
+            "AllSubSeqs",
+            "Contains",
+            "FoldLeft",
+            "FoldLeftDomain",
+            "FoldRight",
+            "FoldRightDomain",
+            "FoldSeq",
+            "IsPrefix",
+            "RemoveFirst",
+            "RemoveFirstMatch",
+            "SelectInSeq",
+            "SelectInSubSeq",
+            "SelectLastInSeq",
+            "SelectLastInSubSeq",
+            "SetToSeqs",
+            "Suffixes",
+        ],
+    ),
+    ("TransitiveClosure", &["Warshall"]),
+    ("AnySet", &["ANY"]),
+];
+
+/// The operators of `JAVA_DEFINED` that module `name` read from `src` defines with a meaning
+/// that may not be the Java's: all it defines, unless every definition of the built-in text
+/// is in `src` as written there, so a copy that only reformats or adds to it keeps them. A
+/// module with no built-in text has no definition the Java is known to match
+pub fn java_differs(name: &str, src: &str) -> Vec<&'static str> {
+    let Some((_, ops)) = JAVA_DEFINED.iter().find(|(m, _)| *m == name) else {
+        return Vec::new();
+    };
+    let Ok(local) = warpspec_syntax::lower::parse_module(name, src) else {
+        // the loader reports the copy's own error
+        return Vec::new();
+    };
+    let same = source(name)
+        .and_then(|b| warpspec_syntax::lower::parse_module(name, b).ok())
+        .is_some_and(|builtin| {
+            builtin
+                .defs
+                .iter()
+                .all(|d| local.defs.iter().any(|l| **l == **d))
+        });
+    if same {
+        return Vec::new();
+    }
+    ops.iter()
+        .copied()
+        .filter(|op| local.defs.iter().any(|d| d.name == *op))
+        .collect()
+}
+
+/// Rewrites the body of each operator of `m` named in `differs` (see [`java_differs`]) to
+/// fail staging where it is called: TLC runs its Java in place of the copy's definition,
+/// which the generator would stage as written
+pub fn refuse_modified_java(m: &mut Module, differs: &[&str]) {
+    for d in &mut m.defs {
+        if differs.contains(&d.name.as_str()) {
+            *d = Rc::new(Def {
+                name: d.name.clone(),
+                params: d.params.clone(),
+                op_arity: d.op_arity.clone(),
+                body: Ast::Apply(
+                    MODIFIED_JAVA.into(),
+                    vec![Ast::Str(format!("{}!{}", m.name, d.name))],
+                ),
+            });
+        }
+    }
+}
+
+/// The name a copy's operator that TLC replaces with Java is rewritten to call; not an
+/// identifier, so no module can define or write it
+pub const MODIFIED_JAVA: &str = "!modified-java";
+
+const MODIFIED_ERROR: &str = "is implemented by TLC in Java, which TLC runs in place of the definition in the local copy of its module; that copy is not the built-in text the generator evaluates";
+
+/// The staging error for a call of `op` (`Module!Op`) that [`refuse_modified_java`] refused
+pub fn modified_java_error(op: &str) -> String {
+    format!(
+        "{op} {MODIFIED_ERROR}, so remove the copy, keep it the built-in text, or rename the operator"
+    )
+}
+
 /// How TLC binds the Java that a native operator reproduces
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Binding {
@@ -306,7 +434,7 @@ pub fn qualified_native_error(op: &str) -> String {
 
 /// Whether staging error `e` comes from a refused operator, which no fallback may hide
 pub fn is_override_error(e: &str) -> bool {
-    e.contains(OVERRIDE_ERROR) || e.contains(QUALIFIED_ERROR)
+    e.contains(OVERRIDE_ERROR) || e.contains(QUALIFIED_ERROR) || e.contains(MODIFIED_ERROR)
 }
 
 /// Rewrites the body of each refused operator of `m` to call `JAVA_OVERRIDE` with its name
@@ -378,6 +506,47 @@ mod tests {
             &lf.replacen("MapThenFoldSet", "MapThenFold", 1)
         ));
         assert!(!is_builtin_text("Folds", ""));
+    }
+
+    #[test]
+    fn every_java_defined_operator_is_defined_in_its_bundled_module() {
+        for (m, ops) in JAVA_DEFINED {
+            let Some(src) = source(m) else {
+                // tla2tools' class-named modules warpspec does not bundle
+                assert!(
+                    ["TransitiveClosure", "AnySet"].contains(m),
+                    "{m} is not bundled"
+                );
+                continue;
+            };
+            let module = warpspec_syntax::lower::parse_module(m, src).unwrap();
+            for op in *ops {
+                assert!(
+                    module.defs.iter().any(|d| d.name == *op),
+                    "{m}!{op} is not defined in the bundled source"
+                );
+                assert!(
+                    !refused(m, op) && !has_native(m, op),
+                    "{m}!{op} is listed twice"
+                );
+            }
+        }
+    }
+
+    /// A copy that only reformats the built-in text keeps its operators; one that changes a
+    /// definition, even one TLC does not replace, refuses those TLC replaces
+    #[test]
+    fn a_modified_copy_refuses_what_tlc_replaces() {
+        let bags = source("Bags").unwrap();
+        assert!(java_differs("Bags", &format!("\n\n{}", bags.replace("==", " == "))).is_empty());
+        let changed = bags.replacen("[e \\in S |-> 1]", "[e \\in S |-> 2]", 1);
+        assert_ne!(changed, bags);
+        let differs = java_differs("Bags", &changed);
+        assert!(
+            differs.contains(&"SetToBag") && differs.contains(&"\\oplus"),
+            "{differs:?}"
+        );
+        assert!(java_differs("Naturals", "---- MODULE Naturals ----\n====").is_empty());
     }
 
     #[test]

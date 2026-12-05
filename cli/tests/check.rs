@@ -9798,6 +9798,14 @@ fn a_generator_of_another_contract_is_refused() {
             "names no generator contract".to_string(),
         ),
         (
+            "stderr",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"",
+                warpspec_trace::GENERATOR_CONTRACT
+            ),
+            "names no generator contract".to_string(),
+        ),
+        (
             "older",
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
@@ -9805,7 +9813,7 @@ fn a_generator_of_another_contract_is_refused() {
         (
             "later",
             format!(
-                "echo 'contract: {}' >&2\nexit 1",
+                "while [ \"$1\" != --meta-out ]; do shift; done\necho '{{\"contract\":{}}}' > \"$2\"\nexit 1",
                 warpspec_trace::GENERATOR_CONTRACT + 1
             ),
             format!(

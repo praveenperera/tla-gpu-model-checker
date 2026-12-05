@@ -1,0 +1,88 @@
+//! The `--meta-out` record: every fact warpspec reads from a generator run, as typed JSON
+//! ([`GenMeta`]). The run's stderr also shows the notes, prints and summary to a person, but
+//! it carries spec text, so warpspec reads none of it
+//!
+//! A run writes the record once its arguments parse, naming only the contract, and again
+//! when it ends, so a run that crashes leaves one warpspec reads as unfinished
+
+use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+use color_eyre::Result;
+use color_eyre::eyre::eyre;
+use warpspec_trace::gen_meta::{Effect, GenFailure, GenMeta, Site, Summary, UnderSymmetry};
+
+/// The record so far, and where it goes; None for a run without `--meta-out`
+static META: Mutex<Option<(PathBuf, GenMeta)>> = Mutex::new(None);
+
+fn with(f: impl FnOnce(&mut GenMeta)) {
+    let mut meta = META.lock().unwrap_or_else(|p| p.into_inner());
+    if let Some((_, m)) = meta.as_mut() {
+        f(m);
+    }
+}
+
+fn write(path: &Path, meta: &GenMeta) -> Result<()> {
+    let text = serde_json::to_string(meta)?;
+    std::fs::write(path, text).map_err(|e| eyre!("--meta-out {}: {e}", path.display()))
+}
+
+/// Starts the record at `path`, writing the contract it is read under
+pub fn start(path: &Path) -> Result<()> {
+    let meta = GenMeta::started();
+    write(path, &meta)?;
+    *META.lock().unwrap_or_else(|p| p.into_inner()) = Some((path.to_path_buf(), meta));
+    Ok(())
+}
+
+/// Ends the record with how the run ended and writes it
+pub fn finish(failure: Option<GenFailure>) -> Result<()> {
+    let meta = META.lock().unwrap_or_else(|p| p.into_inner()).take();
+    let Some((path, mut meta)) = meta else {
+        return Ok(());
+    };
+    meta.finished = true;
+    meta.failure = failure;
+    write(&path, &meta)
+}
+
+/// A note for the user
+pub fn note(n: String) {
+    eprintln!("note: {n}");
+    with(|m| m.notes.push(n));
+}
+
+/// A line the constants printed through Print or PrintT, as TLC prints it before its search
+pub fn print(line: &str) {
+    eprintln!("print: {line}");
+    with(|m| m.prints.push(line.to_string()));
+}
+
+/// What evaluating the constants did outside the spec and cfg, every one of it
+pub fn effects(effects: &[Effect]) {
+    for e in effects {
+        eprintln!("effects: {e}");
+    }
+    with(|m| m.effects = Some(effects.to_vec()));
+}
+
+/// The written model's size
+pub fn summary(out: &Path, s: Summary) {
+    eprintln!("{}: {s}", out.display());
+    with(|m| m.summary = Some(s));
+}
+
+/// The model's overflow sites, in id order
+pub fn sites(sites: Vec<Site>) {
+    with(|m| m.sites = sites);
+}
+
+/// Next's actions in TLC's coverage order
+pub fn actions(actions: &[String]) {
+    with(|m| m.actions = actions.to_vec());
+}
+
+/// The temporal checks under the cfg's SYMMETRY
+pub fn symmetry_liveness(u: &UnderSymmetry) {
+    with(|m| m.symmetry_liveness = Some(u.clone()));
+}

@@ -1,5 +1,6 @@
 //! Counterexample traces for any warpspec backend, with no code compiled per spec
 //!
+//! - [`gen_meta`]: what a `tla-gpu-gen` run tells warpspec, as typed JSON
 //! - [`layout`]: the self-describing state layout the generator writes beside a lowered
 //!   model, which decodes a state's words into TLA+ values
 //! - [`value`]: those values, printed as TLC prints them and as the runner's JSON
@@ -13,6 +14,7 @@
 //! The output matches the CPU runner's (host/src/trace.rs), which compiles the same decoders
 //! into each generated model
 
+pub mod gen_meta;
 pub mod lasso;
 pub mod layout;
 pub mod render;
@@ -30,8 +32,9 @@ pub use search::{
 pub use value::Val;
 
 /// The version of what `tla-gpu-gen` writes for warpspec to read: the generated model's
-/// source and overflow sites, the layout beside a lowering and the LIR. Given `--contract`,
-/// the generator prints it first (`contract: N`), and warpspec refuses a generator that
-/// prints another or none, which would write what warpspec misreads, such as a first state word
-/// that is no overflow site. Bump it with any change that either side reads differently
-pub const GENERATOR_CONTRACT: u32 = 1;
+/// source, the layout beside a lowering, the LIR and the `--meta-out` record
+/// ([`gen_meta::GenMeta`]), which names it first. warpspec refuses a generator whose record
+/// names another or that writes none, which would write what warpspec misreads, such as a
+/// first state word that is no overflow site. Bump it with any change that either side reads
+/// differently
+pub const GENERATOR_CONTRACT: u32 = 2;

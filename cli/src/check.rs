@@ -710,6 +710,7 @@ pub(crate) fn prepare(
         flags: opts.generator.clone(),
         bundled: bundled.modules_dir(),
         cache: cache.clone(),
+        io_replay: None,
     });
 
     report.continue_search = opts.continue_search;
@@ -808,6 +809,16 @@ pub(crate) fn prepare(
         }
     };
     report.timings.generate_s = generated.seconds;
+    // what the generation's startup definitions read, which the evaluations after the check
+    // read again as TLC computed them once
+    if let (Some(a), Some(record)) = (after.as_mut(), &generated.io_record) {
+        a.io_replay = Some(std::fs::read_to_string(record).map_err(|e| {
+            Stop::new(
+                StopKind::Generation,
+                format!("read the generation's I/O record {}: {e}", record.display()),
+            )
+        })?);
+    }
     // the summary states the cfg's deadlock check, which --no-deadlock overrides at run time
     report.model_summary = generated.summary.as_ref().map(|s| {
         if opts.no_deadlock {
@@ -819,19 +830,6 @@ pub(crate) fn prepare(
             s.clone()
         }
     });
-    // a tla-gpu-gen older than this warpspec skips an ASSUME it cannot evaluate with a note,
-    // which this one stops on, so a pass never rests on an unchecked ASSUME
-    if let Some(n) = generated
-        .notes
-        .iter()
-        .find(|n| n.starts_with("ASSUME ") && n.contains(" not checked"))
-    {
-        return Err(Stop::new(
-            StopKind::Generation,
-            format!("unsupported: the generator left an ASSUME unchecked ({n})"),
-        )
-        .with_hint("install the tla-gpu-gen released with this warpspec, which stops on it, or point WARPSPEC_GEN at it"));
-    }
     for n in &generated.notes {
         if opts.progress {
             eprintln!("warpspec: note: {n}");

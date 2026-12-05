@@ -23,6 +23,7 @@ mod gpu;
 mod layout;
 mod liveness;
 mod locate;
+mod meta;
 mod pinst;
 mod postcondition;
 mod rt;
@@ -48,6 +49,7 @@ use warpspec_modules::Standard;
 use warpspec_syntax::lower::{Assume, Ast, Def, Module};
 use warpspec_syntax::resolved::Level;
 use warpspec_syntax::{Library, SearchDir, check_file};
+use warpspec_trace::gen_meta::{GenFailure, Site as MetaSite, Summary};
 
 #[derive(Clone, clap::Parser)]
 #[command(version)]
@@ -78,10 +80,11 @@ struct Args {
     /// each successor rather than as the sequence's bound
     #[arg(long)]
     seq_cap_room: bool,
-    /// Print `contract: N` before anything else, the version of what the generator writes
-    /// for warpspec (`warpspec_trace::GENERATOR_CONTRACT`), which warpspec checks
-    #[arg(long, hide = true)]
-    contract: bool,
+    /// Write what the run tells warpspec here as typed JSON (`warpspec_trace::gen_meta`):
+    /// first the contract it is read under (`warpspec_trace::GENERATOR_CONTRACT`), then,
+    /// once the run ends, its notes, prints, effects, overflow sites, actions and failure
+    #[arg(long, hide = true, value_name = "PATH")]
+    meta_out: Option<PathBuf>,
     /// Extra directories to look for EXTENDS modules in, before the built-in CommunityModules
     #[arg(long)]
     lib: Vec<PathBuf>,
@@ -266,6 +269,8 @@ pub enum Rejected {
     /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an error
     /// TLC raises too, such as a false Assert or a division by zero: TLC's exit 75
     Init(String),
+    /// An ASSUME is false, or evaluating it fails as TLC's evaluation does
+    Assumption(String),
 }
 
 impl Rejected {
@@ -276,6 +281,21 @@ impl Rejected {
             Self::Config(_) => 151,
             Self::TooBig { .. } => 255,
             Self::Init(_) => 75,
+            Self::Assumption(_) => 1,
+        }
+    }
+
+    /// The failure warpspec reads from the `--meta-out` record
+    fn failure(&self) -> GenFailure {
+        match self {
+            Self::Spec(m) => GenFailure::Spec(m.clone()),
+            Self::Config(m) => GenFailure::Config(m.clone()),
+            Self::TooBig { numeral, in_cfg } => GenFailure::TooBig {
+                numeral: numeral.clone(),
+                in_cfg: *in_cfg,
+            },
+            Self::Init(m) => GenFailure::Init(m.clone()),
+            Self::Assumption(m) => GenFailure::Assumption(m.clone()),
         }
     }
 }
@@ -283,8 +303,7 @@ impl Rejected {
 impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::Spec(m) | Self::Config(m) | Self::Init(m) => f.write_str(m),
-            // the CLI reads the numeral and where it was back from this text
+            Self::Spec(m) | Self::Config(m) | Self::Init(m) | Self::Assumption(m) => f.write_str(m),
             Self::TooBig { numeral, in_cfg } => {
                 let place = if *in_cfg { " in the cfg" } else { "" };
                 write!(f, "{TOO_BIG}{place}: {numeral}")
@@ -369,6 +388,9 @@ struct Uses {
     fresh: HashMap<(String, String), BTreeSet<String>>,
     /// the modules whose source is the built-in text, wherever it was read from
     builtin_text: HashSet<String>,
+    /// per module read from a copy that is not the built-in text, the operators TLC
+    /// replaces with Java that the copy may define otherwise (`bundled::java_differs`)
+    java_differs: HashMap<String, Vec<&'static str>>,
     /// (module, x) for each `INSTANCE .. WITH x <- x` a module writes, where x must mean
     /// that module's own x
     identity: Vec<(String, String)>,
@@ -514,6 +536,11 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         }
         if bundled::is_builtin_text(&file.name, &file.text) {
             uses.builtin_text.insert(file.name.to_string());
+        } else {
+            let differs = bundled::java_differs(&file.name, &file.text);
+            if !differs.is_empty() {
+                uses.java_differs.insert(file.name.to_string(), differs);
+            }
         }
         let lowered = warpspec_syntax::lower::lower_selecting(&file.module, &selections);
         // TLC reads every numeral of the modules it loads before it computes a state
@@ -607,6 +634,9 @@ fn load(
         .map(|i| (i.name.clone(), i.params.clone()))
         .collect();
     bundled::refuse_overrides(&mut m);
+    if let Some(differs) = uses.java_differs.get(name) {
+        bundled::refuse_modified_java(&mut m, differs);
+    }
     let mut locals = Locals::default();
     for d in &m.decls {
         if let warpspec_syntax::lower::Decl::Sym {
@@ -649,7 +679,7 @@ fn load(
             if e.downcast_ref::<NotLowered>().is_none() {
                 return Err(e);
             }
-            eprintln!("note: INSTANCE {} not loaded: {e}", inst.module);
+            meta::note(format!("INSTANCE {} not loaded: {e}", inst.module));
             skipped.push(inst.module.clone());
             continue;
         }
@@ -682,7 +712,7 @@ fn load(
                     Some(ps)
                 }
                 Err(e) => {
-                    eprintln!("note: INSTANCE {} not expanded: {e}", inst.module);
+                    meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
                     skipped.push(inst.module.clone());
                     continue;
                 }
@@ -841,7 +871,7 @@ fn load(
                 m.origins.extend(x.origins);
             }
             Err(e) => {
-                eprintln!("note: INSTANCE {} not expanded: {e}", inst.module);
+                meta::note(format!("INSTANCE {} not expanded: {e}", inst.module));
                 skipped.push(inst.module.clone());
             }
         }
@@ -1465,12 +1495,8 @@ fn check_constant_checks(
 /// without it could pass where TLC fails
 fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
     // TLC computes its constant definitions before the ASSUMEs, so what they print, draw
-    // and write comes first; one it cannot compute is computed at its use instead
-    g.builtins.set_startup(true);
-    for n in &g.startup {
-        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
-    }
-    g.builtins.set_startup(false);
+    // and write comes first
+    startup_pass(g);
     for m in modules {
         for a in &m.assumes {
             let at = format!("{} of module {}", a.range, m.name);
@@ -1486,7 +1512,10 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
             // simply false, such as `Assert(FALSE, msg)`'s, is one TLC raises evaluating it,
             // whatever the staging met after it
             if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) {
-                bail!("ASSUME at {at}: evaluating it fails (a false Assert or an evaluation error)")
+                return Err(Rejected::Assumption(format!(
+                    "ASSUME at {at}: evaluating it fails (a false Assert or an evaluation error)"
+                ))
+                .into());
             }
             let why = match v {
                 // a check raised while staging is an error TLC would report if it were reached
@@ -1494,11 +1523,14 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
                 Ok(V::C(CV::Bool(true))) => continue,
                 // TLC's words
                 Ok(V::C(CV::Bool(false))) => {
-                    bail!("Assumption {at} is false")
+                    return Err(Rejected::Assumption(format!("Assumption {at} is false")).into());
                 }
                 // a constant TLC evaluates and finds no Boolean
                 Ok(V::C(c)) => {
-                    bail!("ASSUME at {at}: its value {c} is not a Boolean")
+                    return Err(Rejected::Assumption(format!(
+                        "ASSUME at {at}: its value {c} is not a Boolean"
+                    ))
+                    .into());
                 }
                 Ok(v) => format!("it is not a constant boolean: {v:?}"),
                 Err(m) => m,
@@ -1507,11 +1539,11 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
             // TLC's does; one calling Java the generator does not reproduce is TLC's to decide,
             // so it is refused below rather than reported as TLC's failure
             if why.starts_with(EVAL_ERROR) || g.builtins.take_failed() {
-                bail!("ASSUME at {at}: {why}");
+                return Err(Rejected::Assumption(format!("ASSUME at {at}: {why}")).into());
             }
-            // not TLC's error, so the message must not start as `Assumption` or `ASSUME`,
-            // which warpspec reports as TLC's exit 10; leaving it unchecked would let a FALSE
-            // one pass, and no corpus model relies on one the generator cannot evaluate
+            // not TLC's error, so no `Rejected::Assumption`, which warpspec reports as TLC's
+            // exit 10; leaving it unchecked would let a FALSE one pass, and no corpus model
+            // relies on one the generator cannot evaluate
             bail!(
                 "unsupported: the generator cannot evaluate the ASSUME at {at} ({why}), and TLC \
                  checks every ASSUME before any state, so the check stops rather than pass \
@@ -1521,6 +1553,31 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
         }
     }
     Ok(())
+}
+
+/// Computes the definitions TLC computes once at startup (`Gen::startup`), so each keeps the
+/// value it has then; one it cannot compute is computed at its use instead
+fn startup_pass(g: &Gen) {
+    g.builtins.set_startup(true);
+    for n in &g.startup {
+        let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
+    }
+    g.builtins.set_startup(false);
+}
+
+/// For an evaluation after the check (ALIAS, POSTCONDITION, `--explain-error`): computes
+/// the definitions TLC computed at startup as the check's generation did, reading files as
+/// its `--io-replay` record says they were, so a definition keeps the value TLC gave it
+/// rather than one read after the check's own writes. What that pass printed and wrote is
+/// left out of the returned mark's [`const_eval::Io::since`], as TLC did it once, before its
+/// search; the evaluation that follows still sees those writes when it reads the file
+pub(crate) fn replay_startup(g: &mut Gen, modules: &[Module]) -> const_eval::IoMark {
+    g.startup = startup_defs(modules, g)
+        .into_iter()
+        .map(String::from)
+        .collect();
+    startup_pass(g);
+    g.builtins.io_mark()
 }
 
 /// The operators that print, draw, or read or write a file through TLC's Java
@@ -1637,16 +1694,12 @@ fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
     Ok(())
 }
 
-/// Names what evaluating the constants read, printed or wrote (`effects:` lines), with
-/// `--no-effects` too, which skips the prints and writes: a caller that ran this generation
-/// to see the model learns it cannot stand for one that performs them. The last line says
-/// they are all named, so a caller reads a run that stops before it, or a generator that
-/// never says so, as one whose effects are unknown
+/// Names what evaluating the constants read, printed or wrote, with `--no-effects` too,
+/// which skips the prints and writes: a caller that ran this generation to see the model
+/// learns it cannot stand for one that performs them. A run that stops before naming them
+/// leaves them unknown in the `--meta-out` record
 fn report_effects(io: Option<&const_eval::Io>) {
-    for e in io.iter().flat_map(|io| &io.effects) {
-        eprintln!("effects: {e}");
-    }
-    eprintln!("effects reported");
+    meta::effects(io.map_or(&[], |io| &io.effects));
 }
 
 /// Checks a cfg with no behavior, which TLC runs only to check the ASSUMEs: it names nothing
@@ -2150,8 +2203,10 @@ impl<'a> Gen<'a> {
                 // holds, which a SYMMETRY must then map (specs/regress/SymEmptySeq.tla)
                 let wide = |n: usize| {
                     elem.width().is_ok_and(|w| {
-                        u64::from(ty::clog2(n as u128 + 1)) + n as u64 * u64::from(w)
-                            > u64::from(ty::MAX_SEQ_BITS)
+                        (n as u64)
+                            .checked_mul(u64::from(w))
+                            .and_then(|b| b.checked_add(u64::from(ty::clog2(n as u128 + 1))))
+                            .is_none_or(|b| b > u64::from(ty::MAX_SEQ_BITS))
                     })
                 };
                 // with room for one element past a CONSTRAINT's cap, a successor the CONSTRAINT
@@ -2159,6 +2214,12 @@ impl<'a> Gen<'a> {
                 // CONSTRAINT is then evaluated on it, as a sparse set's is
                 let cap_room = from_constraint && cap_room;
                 let h = h as usize;
+                // a bound no layout holds, such as `Len(s) <= 2^30`, gives no cap: the
+                // sequence is encoded as one without a bound, which a longer value overflows
+                // and widens, and the bound stays a check
+                if wide(h) || h > ty::MAX_SEQ_LEN {
+                    return Applied::No;
+                }
                 let room = if cap_room {
                     h + 1
                 } else if from_constraint || h == 0 || wide(h + 1) {
@@ -4676,7 +4737,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         tables,
         ..
     } = front(args)?;
-    let g = new_gen(
+    let mut g = new_gen(
         &modules,
         &mut uses,
         &cfg,
@@ -4688,6 +4749,7 @@ fn eval_alias(args: &Args, input: &Path) -> Result<()> {
         order.clone(),
         const_eval::Builtins::new(builtins_config(args, &cfg, &scoped_values)?, order),
     );
+    replay_startup(&mut g, &modules);
     let name = cfg
         .alias
         .as_deref()
@@ -4841,7 +4903,20 @@ fn refuse_shared_outputs(args: &Args) -> Result<()> {
 
 fn main() -> Result<()> {
     color_eyre::install()?;
-    let out = dispatch();
+    let args = Args::parse();
+    // first, so warpspec reads the contract even from a run that crashes
+    if let Some(p) = &args.meta_out {
+        meta::start(p)?;
+    }
+    let out = dispatch(args);
+    let failure = out
+        .as_ref()
+        .err()
+        .map(|e| match e.downcast_ref::<Rejected>() {
+            Some(r) => r.failure(),
+            None => GenFailure::Other(format!("{e:#}")),
+        });
+    meta::finish(failure)?;
     if let Err(e) = &out
         && let Some(rejected) = e.downcast_ref::<Rejected>()
     {
@@ -4852,14 +4927,8 @@ fn main() -> Result<()> {
     out
 }
 
-/// Reads the command line and checks its outputs, then generates on a thread with
-/// `GEN_STACK` of stack
-fn dispatch() -> Result<()> {
-    let mut args = Args::parse();
-    // first, so warpspec reads it even from a run that fails
-    if args.contract {
-        eprintln!("contract: {}", warpspec_trace::GENERATOR_CONTRACT);
-    }
+/// Checks the command line's outputs, then generates on a thread with `GEN_STACK` of stack
+fn dispatch(mut args: Args) -> Result<()> {
     // TLC's integers are 32-bit, so an open side gets as many bits, clamped to TLC's range
     if args.tlc_ints {
         args.int_bits = Some(32);
@@ -4974,11 +5043,11 @@ fn run(args: &Args) -> Result<()> {
         if let Some(io) = &io {
             if !args.no_effects {
                 for line in &io.printed {
-                    eprintln!("print: {line}");
+                    meta::print(line);
                 }
             }
             if let Err(w) = perform_effects(args, io) {
-                eprintln!("note: {w}");
+                meta::note(format!("{w}"));
             }
         }
         report_effects(io.as_ref());
@@ -5105,47 +5174,52 @@ fn run(args: &Args) -> Result<()> {
         None => {
             for (target, bs) in &refused {
                 for b in bs {
-                    eprintln!(
-                        "note: the {} backend cannot check this model: {b}; {}",
+                    meta::note(format!(
+                        "the {} backend cannot check this model: {b}; {}",
                         target.backend(),
                         b.hint
-                    );
+                    ));
                 }
             }
         }
     }
     // each overflow site a slot's `build` may leave in t[0], which a run that stops on an
     // overflow reports and `warpspec check` reads to widen the encoding
-    for (i, site) in model.sites.iter().enumerate() {
-        eprintln!(
-            "site: {}",
-            serde_json::json!({ "id": i + 1, "kind": site.why.name(), "at": site.at, "detail": site.detail })
-        );
-    }
-    eprintln!(
-        "{}: {} words, {} slots, {} initial states, deadlock check {}, {} liveness checks",
-        args.out.display(),
-        model.layout.words,
-        model.slots.len(),
-        model.init.len(),
-        model.check_deadlock,
-        model.live.checks.len()
+    meta::sites(
+        model
+            .sites
+            .iter()
+            .enumerate()
+            .map(|(i, site)| MetaSite {
+                id: i as u64 + 1,
+                kind: site.why.kind(),
+                at: site.at.clone(),
+                detail: site.detail.clone(),
+            })
+            .collect(),
+    );
+    meta::summary(
+        &args.out,
+        Summary {
+            words: model.layout.words as u64,
+            slots: model.slots.len() as u64,
+            initial_states: model.init.len() as u64,
+            deadlock: model.check_deadlock,
+            liveness_checks: model.live.checks.len() as u64,
+        },
     );
     for n in &report.notes {
-        eprintln!("note: {n}");
+        meta::note(n.clone());
     }
     if let Some(u) = &model.live.under_symmetry {
-        eprintln!("{}", u.line());
+        meta::symmetry_liveness(u);
     }
-    // after the summary line, which tools read first
     if !args.no_effects {
         for line in &report.io.printed {
-            eprintln!("print: {line}");
+            meta::print(line);
         }
     }
-    for a in &report.actions {
-        eprintln!("action: {a}");
-    }
+    meta::actions(&report.actions);
     Ok(())
 }
 
@@ -6954,8 +7028,20 @@ mod tests {
         );
         assert_eq!(std::fs::read_to_string(&out).unwrap(), "[2,[1,2]]");
         assert_eq!(std::fs::read_to_string(&csv).unwrap().trim_end(), "2#{3}");
-        assert!(report.io.effects.iter().any(|e| e.starts_with("reads ")));
-        assert!(report.io.effects.iter().any(|e| e.starts_with("writes ")));
+        assert!(
+            report
+                .io
+                .effects
+                .iter()
+                .any(|e| matches!(e, warpspec_trace::gen_meta::Effect::Reads(_)))
+        );
+        assert!(
+            report
+                .io
+                .effects
+                .iter()
+                .any(|e| matches!(e, warpspec_trace::gen_meta::Effect::Writes(_)))
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

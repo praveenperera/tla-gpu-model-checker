@@ -963,13 +963,15 @@ pub enum Why {
 }
 
 impl Why {
-    pub fn name(self) -> &'static str {
+    /// The kind warpspec reads from the `--meta-out` record's site table
+    pub fn kind(self) -> warpspec_trace::gen_meta::SiteKind {
+        use warpspec_trace::gen_meta::SiteKind;
         match self {
-            Why::Int => "int",
-            Why::SeqLen => "seq_len",
-            Why::Value => "value",
-            Why::Limit => "limit",
-            Why::Cut => "cut",
+            Why::Int => SiteKind::Int,
+            Why::SeqLen => SiteKind::SeqLen,
+            Why::Value => SiteKind::Value,
+            Why::Limit => SiteKind::Limit,
+            Why::Cut => SiteKind::Cut,
         }
     }
 }
@@ -1323,6 +1325,10 @@ fn gcd(a: i64, b: i64) -> i64 {
 
 /// The most values `possible` lists for one runtime value
 const MAX_POSSIBLE: usize = 4096;
+
+/// The most members a constant interval `a..b` is listed with; the generator holds a constant
+/// set by its members, and one past this would exhaust memory before any bound applies
+const MAX_LISTED_RANGE: usize = 1 << 22;
 
 /// Every constant a runtime value can take, when that is small and known: enums, Booleans,
 /// integers with known bounds, records or tuples of them, and every subset of the elements a
@@ -9479,6 +9485,13 @@ impl<'a> Gen<'a> {
                     None => Err(crate::bundled::override_error(op)),
                 };
             }
+            crate::bundled::MODIFIED_JAVA => {
+                let op = match args {
+                    [Ast::Str(op)] => op.as_str(),
+                    _ => "an operator",
+                };
+                return Err(crate::bundled::modified_java_error(op));
+            }
             crate::bundled::QUALIFIED_NATIVE => {
                 let op = match args {
                     [Ast::Str(op)] => op.as_str(),
@@ -13457,6 +13470,14 @@ impl<'a> Gen<'a> {
             }
         }
         if let (C(CV::Int(lo)), C(CV::Int(hi))) = (x, y) {
+            // listed before anything bounds it, so a span past what memory holds is refused
+            // rather than allocated
+            let span = i128::from(*hi) - i128::from(*lo) + 1;
+            if span > MAX_LISTED_RANGE as i128 {
+                return Err(format!(
+                    "unsupported: the interval {lo}..{hi} has {span} members, more than the {MAX_LISTED_RANGE} the generator lists; TLC tests membership in it without listing it"
+                ));
+            }
             return Ok(C(CV::set((*lo..=*hi).map(CV::Int).collect())));
         }
         self.runtime_range(cx, x, y)

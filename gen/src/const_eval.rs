@@ -21,6 +21,7 @@ use std::cell::{Cell, RefCell};
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write as _;
 use std::path::{Path, PathBuf};
+use warpspec_trace::gen_meta::Effect;
 
 /// What `TLCGet("config")` reports and where file operators resolve relative paths
 #[derive(Clone, Debug)]
@@ -250,8 +251,8 @@ pub struct Io {
     /// File writes, in order
     pub writes: Vec<Write>,
     /// What the evaluation read or did that another run may see differently, such as
-    /// `reads the environment (IOEnv)` or `writes out.csv`
-    pub effects: Vec<String>,
+    /// reading the environment (IOEnv) or writing out.csv
+    pub effects: Vec<Effect>,
     /// What each process the evaluation started gave, which a second run replays
     pub ran: BTreeMap<String, Ran>,
     /// What each file the evaluation read after a process held then, which a second run
@@ -261,7 +262,21 @@ pub struct Io {
     pub probed: Probed,
 }
 
+/// How much an [`Io`] held at one point, so what came after can be told apart
+#[derive(Clone, Copy, Debug, Default)]
+pub struct IoMark {
+    printed: usize,
+    writes: usize,
+}
+
 impl Io {
+    /// What was printed and written after `mark`, the rest kept as it is
+    pub fn since(mut self, mark: IoMark) -> Self {
+        self.printed.drain(..mark.printed.min(self.printed.len()));
+        self.writes.drain(..mark.writes.min(self.writes.len()));
+        self
+    }
+
     /// Performs the file writes, returning what each written file held before (`None` when
     /// it did not exist) and what the processes gave, which a later run over the same inputs
     /// reads instead
@@ -555,7 +570,7 @@ impl Builtins {
             }
             None if settled => {
                 if !f.prints.is_empty() {
-                    self.effect("prints".into());
+                    self.effect(Effect::Prints);
                 }
                 self.io.borrow_mut().printed.extend(f.prints);
                 self.registers.borrow_mut().extend(f.writes);
@@ -754,12 +769,21 @@ impl Builtins {
         }
     }
 
+    /// How much the constants printed and wrote so far
+    pub fn io_mark(&self) -> IoMark {
+        let io = self.io.borrow();
+        IoMark {
+            printed: io.printed.len(),
+            writes: io.writes.len(),
+        }
+    }
+
     /// What the constants printed, wrote and read so far, emptied
     pub fn take_io(&self) -> Io {
         std::mem::take(&mut self.io.borrow_mut())
     }
 
-    fn effect(&self, e: String) {
+    fn effect(&self, e: Effect) {
         let mut io = self.io.borrow_mut();
         if !io.effects.contains(&e) {
             io.effects.push(e);
@@ -856,7 +880,7 @@ impl Builtins {
             "JavaTime" => Some(if self.in_frame() {
                 // a cached generation would freeze the time TLC reads on every run, and a
                 // definition whose value depends on the state reads it again for each state
-                self.effect("reads the time (JavaTime)".into());
+                self.effect(Effect::Reads("the time (JavaTime)".into()));
                 self.mark_drawn("JavaTime");
                 let secs = std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
@@ -1269,7 +1293,7 @@ impl Builtins {
     }
 
     fn env(&self) -> CV {
-        self.effect("reads the environment (IOEnv)".into());
+        self.effect(Effect::Reads("the environment (IOEnv)".into()));
         self.env
             .borrow_mut()
             .get_or_insert_with(|| {
@@ -1487,7 +1511,7 @@ impl Builtins {
         if self.view(&p) == FileWas::Dir {
             return Err(eval_error(format!("{op}: {}: is a directory", p.display())));
         }
-        self.effect(format!("writes {}", p.display()));
+        self.effect(Effect::Writes(p.display().to_string()));
         self.io.borrow_mut().writes.push(Write {
             path: p,
             data: data.to_vec(),
@@ -1557,7 +1581,7 @@ impl Builtins {
     /// The bytes of a file, as the writes recorded so far leave it
     fn read_bytes(&self, path: &str, op: &str) -> R<Vec<u8>> {
         let p = self.path(path, op)?;
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         match self.view(&p) {
             FileWas::Bytes(b) => Ok(b),
             FileWas::Missing => Err(eval_error(format!(
@@ -1630,10 +1654,10 @@ impl Builtins {
         let op = format!("CBORDeserialize could not read {path}");
         let p = self.path(path, "CBORDeserialize")?;
         if !self.exists(&p) {
-            self.effect(format!("reads {}", p.display()));
+            self.effect(Effect::Reads(p.display().to_string()));
             return Err(eval_error(format!("{op}: the file does not exist.")));
         }
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         let bytes = match self.view(&p) {
             FileWas::Bytes(b) => b,
             FileWas::Dir => {
@@ -1745,7 +1769,7 @@ impl Builtins {
     fn read_if_exists(&self, path: &str, op: &str) -> R<Option<String>> {
         let p = self.path(path, op)?;
         if !self.exists(&p) {
-            self.effect(format!("reads {}", p.display()));
+            self.effect(Effect::Reads(p.display().to_string()));
             return Ok(None);
         }
         self.read_file(path, op).map(Some)
@@ -1866,7 +1890,7 @@ impl Builtins {
         };
         let key = format!("{call}#{n}");
         self.volatile();
-        self.effect(format!("runs {}", argv.join(" ")));
+        self.effect(Effect::Runs(argv.join(" ")));
         let known = (self
             .config
             .replay
@@ -2041,7 +2065,7 @@ impl Builtins {
             Ok(p) => p,
             Err(_) => return failed(format!("java.nio.file.NoSuchFileException: {path}")),
         };
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         let was = self.view(&p);
         let is_dir = was == FileWas::Dir;
         // Java writes bytes without decoding what was there, so any bytes may be replaced;
@@ -2126,7 +2150,7 @@ impl Builtins {
             Err(m) if m.starts_with(EVAL_ERROR) => return Some(Ok(missing())),
             Err(m) => return Some(Err(m)),
         };
-        self.effect(format!("reads {}", p.display()));
+        self.effect(Effect::Reads(p.display().to_string()));
         Some(Ok(match self.view(&p) {
             FileWas::Missing => missing(),
             FileWas::Dir => failed("java.io.IOException: Is a directory".into()),

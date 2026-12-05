@@ -9,9 +9,8 @@ use sha2::{Digest, Sha256};
 use warpspec_lir::gpu::Blocker;
 
 use crate::eligibility;
-use crate::outcome::{
-    EvalError, IntError, OverflowAt, Stop, StopKind, Verdict, parse_generator_failure, strip_ansi,
-};
+use crate::outcome::{EvalError, IntError, OverflowAt, Stop, StopKind, Verdict, generator_failure};
+use warpspec_trace::gen_meta::GenMeta;
 
 /// How the generator encodes an integer whose type and constraints leave a side open
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -74,82 +73,25 @@ pub enum EffectMode {
     },
 }
 
-/// One thing evaluating the constants did outside the spec and cfg, as an `effects:` line
-/// from the generator names it
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum Effect {
-    /// Printed through TLC's Print or PrintT (`prints`)
-    Prints,
-    /// Wrote a file (`writes <path>`)
-    Writes(String),
-    /// Started an IOUtils process (`runs <command>`), which `--no-effects` refuses unless
-    /// its `--io-replay` record holds what it gave
-    Runs(String),
-    /// Read the environment, the time or a file (`reads <what>`)
-    Reads(String),
-    /// A line this warpspec does not know, from another generator
-    Other(String),
-}
-
-impl Effect {
-    fn parse(line: &str) -> Self {
-        if line == "prints" {
-            Effect::Prints
-        } else if let Some(p) = line.strip_prefix("writes ") {
-            Effect::Writes(p.to_string())
-        } else if let Some(c) = line.strip_prefix("runs ") {
-            Effect::Runs(c.to_string())
-        } else if let Some(w) = line.strip_prefix("reads ") {
-            Effect::Reads(w.to_string())
-        } else {
-            Effect::Other(line.to_string())
-        }
-    }
-
-    /// Whether `--no-effects` skips it; a read happens regardless, as evaluating needs its
-    /// value, and an effect this warpspec cannot name may be one it skips
-    fn skipped(&self) -> bool {
-        !matches!(self, Effect::Reads(_))
-    }
-}
-
-impl std::fmt::Display for Effect {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        match self {
-            Effect::Prints => f.write_str("prints"),
-            Effect::Writes(p) => write!(f, "writes {p}"),
-            Effect::Runs(c) => write!(f, "runs {c}"),
-            Effect::Reads(w) => write!(f, "reads {w}"),
-            Effect::Other(l) => f.write_str(l),
-        }
-    }
-}
+pub use warpspec_trace::gen_meta::Effect;
 
 /// What evaluating the constants read, printed or wrote outside the spec and cfg, in the
 /// generator's order, whether the run performed the prints and writes or skipped them
 #[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(from = "Vec<String>", into = "Vec<String>")]
+#[serde(from = "Vec<Effect>", into = "Vec<Effect>")]
 pub enum Effects {
-    /// Every one, as the generator said it named them all (`effects reported`); a recorded
-    /// generation is one of these, with none
+    /// Every one, as the generator named them all; a recorded generation is one of these,
+    /// with none
     Reported(Vec<Effect>),
-    /// Not known: the generator stopped before it said it named them all, or predates
-    /// saying so, which a generator that fails without naming them did
+    /// Not known: the generator stopped before it named them all
     #[default]
     Unknown,
 }
 
 impl Effects {
-    fn parse(text: &str) -> Self {
-        if !text.lines().any(|l| l == EFFECTS_REPORTED) {
-            return Effects::Unknown;
-        }
-        Effects::Reported(
-            text.lines()
-                .filter_map(|l| l.strip_prefix(EFFECTS))
-                .map(Effect::parse)
-                .collect(),
-        )
+    /// What a generator's record says, None being a run that stopped before naming them
+    fn of(named: Option<Vec<Effect>>) -> Self {
+        named.map_or(Effects::Unknown, Effects::Reported)
     }
 
     /// No effect at all, so another run over the same inputs sees and does the same
@@ -167,27 +109,21 @@ impl Effects {
     }
 }
 
-impl From<Vec<String>> for Effects {
-    fn from(lines: Vec<String>) -> Self {
-        Effects::Reported(lines.iter().map(|l| Effect::parse(l)).collect())
+impl From<Vec<Effect>> for Effects {
+    fn from(es: Vec<Effect>) -> Self {
+        Effects::Reported(es)
     }
 }
 
-impl From<Effects> for Vec<String> {
+impl From<Effects> for Vec<Effect> {
     fn from(e: Effects) -> Self {
         match e {
-            Effects::Reported(es) => es.iter().map(Effect::to_string).collect(),
+            Effects::Reported(es) => es,
             // never recorded, as it is not empty
             Effects::Unknown => Vec::new(),
         }
     }
 }
-
-/// The prefix of the generator's lines naming an effect
-const EFFECTS: &str = "effects: ";
-
-/// The generator's line after its `effects:` lines, once it has named every effect
-const EFFECTS_REPORTED: &str = "effects reported";
 
 /// A model the generator wrote, recorded in the cache under its inputs' key so that a check
 /// whose inputs are unchanged skips the generator
@@ -195,7 +131,7 @@ const EFFECTS_REPORTED: &str = "effects reported";
 pub struct Generated {
     /// Lowercase hex SHA-256 of the model's source
     pub digest: String,
-    /// The generator's `note:` lines, such as liveness skipped
+    /// The generator's notes, such as liveness skipped
     pub notes: Vec<String>,
     /// Words, slots, initial states and whether deadlock is checked
     pub summary: Option<String>,
@@ -217,19 +153,16 @@ pub struct Generated {
     /// generation with any is never recorded, since another run may read or write differently
     #[serde(default)]
     pub effects: Effects,
-    /// Next's actions in the order TLC's coverage lists them (`action:` lines), the ones the
-    /// generator proved can never be taken among them, which no slot counts
+    /// Next's actions in the order TLC's coverage lists them, the ones the generator proved
+    /// can never be taken among them, which no slot counts
     #[serde(default)]
     pub actions: Vec<String>,
-    /// The temporal checks of a cfg with a SYMMETRY (the `symmetry-liveness:` line), which
-    /// the liveness pass checks over every state or over the orbits; None for a model without
-    /// both, or from a generator that predates the line, whose models the pass checks over
-    /// every state
+    /// The temporal checks of a cfg with a SYMMETRY, which the liveness pass checks over
+    /// every state or over the orbits; None for a model without both
     #[serde(default)]
     pub under_symmetry: Option<crate::symmetry_liveness::UnderSymmetry>,
-    /// The overflow sites the model's failed checks name (`site:` lines), which say what
-    /// value left the encoding when a run stops on an overflow; empty for a recording
-    /// older than them
+    /// The overflow sites the model's failed checks name, which say what value left the
+    /// encoding when a run stops on an overflow
     #[serde(default)]
     pub sites: Vec<crate::widen::Site>,
     /// Time the generator took; zero for a recorded generation
@@ -367,11 +300,13 @@ fn run(
     said: &mut Said,
 ) -> Result<Generated, Verdict> {
     let dir = spec_dir(spec);
+    let meta = MetaFile::beside(out)?;
     let mut cmd = Command::new(bin);
     cmd.arg(spec)
         .arg(cfg)
         .arg(out)
-        .arg("--contract")
+        .arg("--meta-out")
+        .arg(&meta.path)
         .current_dir(dir)
         .env("RUST_BACKTRACE", "0")
         .env("RUST_LIB_BACKTRACE", "0");
@@ -437,46 +372,23 @@ fn run(
     }
     .map_err(|e| Stop::new(StopKind::Usage, format!("run {}: {e}", bin.display())))?;
     let seconds = start.elapsed().as_secs_f64();
-    let stderr = String::from_utf8_lossy(&output.stderr);
-    let text = strip_ansi(&stderr);
+    // what another generator writes is read wrong, as when an overflow's site is taken for an
+    // error TLC raises, so nothing it says is read; one that refused a flag wrote nothing
+    let meta = meta.read(bin)?;
     // a failed run names what it printed and did before it stopped, as a finished one does
     *said = Said {
-        prints: text
-            .lines()
-            .filter_map(|l| l.strip_prefix("print: "))
-            .map(str::to_string)
-            .collect(),
-        effects: Effects::parse(&text),
+        prints: meta.prints.clone(),
+        effects: Effects::of(meta.effects.clone()),
     };
-    // what another generator writes is read wrong, as when an overflow's site is taken for an
-    // error TLC raises, so nothing it says is read; one that refused a flag printed nothing
-    contract(bin, &stderr)?;
-    let stderr: String = stderr
-        .lines()
-        .filter(|l| !l.starts_with("contract: "))
-        .map(|l| format!("{l}\n"))
-        .collect();
     if !output.status.success() {
-        let v = parse_generator_failure(&stderr, output.status.code());
+        let v = generator_failure(&meta, &output.stderr, output.status.code());
         return Err(match flags.ints {
             Ints::Tlc => init_overflow(v),
             Ints::Default | Ints::Bits(_) => v,
         });
     }
 
-    let notes = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("note: "))
-        .map(str::to_string)
-        .collect();
-    // `<out>: 4 words, 45 slots, 1 initial states, deadlock check true`, which an effect's
-    // file name before it may resemble
-    let summary = text
-        .lines()
-        .filter(|l| !l.starts_with(EFFECTS))
-        .find(|l| l.contains(" words, ") && l.contains(" slots, "))
-        .and_then(|l| l.rsplit_once(": "))
-        .map(|(_, s)| s.to_string());
+    let summary = meta.summary.map(|s| s.to_string());
     let gpu_blockers = gpu.map(eligibility::read).transpose()?;
     let lowered = match lowering {
         // the description says the lowering succeeded; a model with a liveness pass has no IR
@@ -492,61 +404,91 @@ fn run(
             format!("read the generated model {}: {e}", out.display()),
         )
     })?;
-    let actions = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("action: "))
-        .map(str::to_string)
-        .collect();
-    let under_symmetry = text
-        .lines()
-        .find_map(crate::symmetry_liveness::UnderSymmetry::parse);
-    let sites = text
-        .lines()
-        .filter_map(|l| l.strip_prefix("site: "))
-        .map(crate::widen::Site::parse)
-        .collect::<Result<Vec<_>, _>>()
-        .map_err(|e| Stop::new(StopKind::Generation, e))?;
     Ok(Generated {
         digest: hex(&Sha256::digest(&source)),
-        notes,
+        notes: meta.notes,
         summary,
         gpu_blockers,
         lowered,
         prints: said.prints.clone(),
         effects: said.effects.clone(),
-        actions,
-        under_symmetry,
-        sites,
+        actions: meta.actions,
+        under_symmetry: meta.symmetry_liveness,
+        sites: meta.sites,
         seconds,
         io_record: record.filter(|r| r.is_file()).map(Path::to_path_buf),
     })
 }
 
-/// Refuses a generator whose `contract:` line, which `--contract` asks it to print first,
-/// names another `GENERATOR_CONTRACT` than this warpspec reads, or that prints none, as one
-/// from before the flag refuses it
-fn contract(bin: &Path, stderr: &str) -> Result<(), Stop> {
-    let found = strip_ansi(stderr)
-        .lines()
-        .find_map(|l| l.strip_prefix("contract: ").map(|n| n.trim().to_string()));
-    let want = warpspec_trace::GENERATOR_CONTRACT;
-    if found.as_deref() == Some(want.to_string().as_str()) {
-        return Ok(());
+/// Where a generator run writes its `--meta-out` record: beside its output, so it shares that
+/// output's scratch directory and lifetime
+struct MetaFile {
+    path: PathBuf,
+}
+
+impl MetaFile {
+    /// The record's path for a run writing `out`, with any earlier run's record removed, so a
+    /// generator that writes none is never read as having written it
+    fn beside(out: &Path) -> Result<Self, Stop> {
+        let mut name = out.file_name().unwrap_or_default().to_os_string();
+        name.push(".meta.json");
+        let path = out.with_file_name(name);
+        match std::fs::remove_file(&path) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(Stop::new(
+                    StopKind::Usage,
+                    format!("remove {}: {e}", path.display()),
+                ));
+            }
+        }
+        Ok(Self { path })
     }
-    let what = match found {
-        Some(n) => format!("writes generator contract {n}"),
-        None => "names no generator contract, so it predates this warpspec".into(),
-    };
-    Err(Stop::new(
-        StopKind::Usage,
-        format!(
-            "{} {what}, and this warpspec reads contract {want}",
-            bin.display()
-        ),
-    )
-    .with_hint(format!(
-        "install the tla-gpu-gen released with this warpspec ({REINSTALL}), or point WARPSPEC_GEN at it"
-    )))
+
+    /// The record `bin` wrote, refusing a generator whose record names another
+    /// `GENERATOR_CONTRACT` than this warpspec reads, or that wrote none, as one from before
+    /// `--meta-out` refuses the flag
+    fn read(&self, bin: &Path) -> Result<GenMeta, Stop> {
+        let text = std::fs::read_to_string(&self.path).ok();
+        let _ = std::fs::remove_file(&self.path);
+        let value = text
+            .as_deref()
+            .and_then(|t| serde_json::from_str::<serde_json::Value>(t).ok());
+        let found = value
+            .as_ref()
+            .and_then(|v| v.get("contract"))
+            .and_then(serde_json::Value::as_u64);
+        let want = warpspec_trace::GENERATOR_CONTRACT;
+        if found == Some(u64::from(want)) {
+            return value
+                .map(serde_json::from_value::<GenMeta>)
+                .and_then(Result::ok)
+                .ok_or_else(|| {
+                    Stop::new(
+                        StopKind::Generation,
+                        format!(
+                            "{} wrote a --meta-out record that does not parse",
+                            bin.display()
+                        ),
+                    )
+                });
+        }
+        let what = match found {
+            Some(n) => format!("writes generator contract {n}"),
+            None => "names no generator contract, so it predates this warpspec".into(),
+        };
+        Err(Stop::new(
+            StopKind::Usage,
+            format!(
+                "{} {what}, and this warpspec reads contract {want}",
+                bin.display()
+            ),
+        )
+        .with_hint(format!(
+            "install the tla-gpu-gen released with this warpspec ({REINSTALL}), or point WARPSPEC_GEN at it"
+        )))
+    }
 }
 
 /// Gives the generator what TLC's Java operators read: the caller's environment and working
@@ -590,16 +532,23 @@ pub struct AfterCheck {
     pub flags: GenFlags,
     pub bundled: PathBuf,
     pub cache: crate::cache::Cache,
+    /// The `--io-record` the check's generation wrote, as JSON: what its startup
+    /// definitions read, which each evaluation replays so those definitions keep the values
+    /// TLC computed once, before its own writes. None for a generation that did no I/O
+    pub io_replay: Option<String>,
 }
 
 impl AfterCheck {
     /// Evaluates `what` over the request in `input`, writing the result into `out`, or says
     /// why it could not
     pub fn eval(&self, what: After, input: &Path, out: &Path) -> Result<(), String> {
+        let meta = MetaFile::beside(out).map_err(|s| s.message)?;
         let mut cmd = Command::new(&self.gen_bin);
         cmd.arg(&self.spec)
             .arg(&self.cfg)
             .arg(out)
+            .arg("--meta-out")
+            .arg(&meta.path)
             .arg(match what {
                 After::Alias => "--eval-alias",
                 After::Postcondition => "--eval-postcondition",
@@ -614,6 +563,13 @@ impl AfterCheck {
         if self.flags.ints == Ints::Tlc {
             cmd.arg("--tlc-ints");
         }
+        if let Some(record) = &self.io_replay {
+            let mut name = out.file_name().unwrap_or_default().to_os_string();
+            name.push(".io.json");
+            let path = out.with_file_name(name);
+            std::fs::write(&path, record).map_err(|e| format!("{}: {e}", path.display()))?;
+            cmd.arg("--io-replay").arg(path);
+        }
         java_io_args(&mut cmd);
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
@@ -623,14 +579,12 @@ impl AfterCheck {
         }
         let output = crate::proc::output(&mut cmd)
             .map_err(|e| format!("run {}: {e}", self.gen_bin.display()))?;
+        let meta = meta.read(&self.gen_bin).map_err(|s| s.message)?;
         if output.status.success() {
             return Ok(());
         }
         Err(
-            match parse_generator_failure(
-                &String::from_utf8_lossy(&output.stderr),
-                output.status.code(),
-            ) {
+            match generator_failure(&meta, &output.stderr, output.status.code()) {
                 Verdict::Stopped(s) => s.message,
                 v => format!("{v:?}"),
             },

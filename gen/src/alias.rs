@@ -468,6 +468,9 @@ impl<'a> Alias<'a> {
                     self.shaped(g, cx, &e2, a, d)
                 }
                 Some(_) => leaf(cx).map(Shaped::plain),
+                // a definition TLC computed once at startup has that value, not its body's
+                // value now, after the files it read were written
+                None if g.startup.iter().any(|s| s == n) => leaf(cx).map(Shaped::plain),
                 None => match global_body(g, n) {
                     Some(body) => self.shaped(g, cx, &None, body, d),
                     None => leaf(cx).map(Shaped::plain),
