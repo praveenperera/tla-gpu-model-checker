@@ -1,6 +1,7 @@
-//! Temporal formulas in negation normal form and their tableaux, shared by the generator
-//! (`tla-gpu-gen`) and the tier-0 interpreter (`warpspec-interp`), so the two build the same
-//! automaton for a liveness check and their product searches meet the same lassos
+//! Temporal formulas in negation normal form and their tableaux for the tier-0 interpreter
+//! (`warpspec-interp`), the generator's own (`gen/src/liveness.rs`) item for item, so the two
+//! build the same automaton for a liveness check and their product searches meet the same
+//! lassos; a change to one belongs in the other
 //!
 //! A formula is over numbered atoms: state atoms, read on a state, and step atoms, read on the
 //! step out of it. Its tableau is a generalized Büchi automaton built as in Gerth, Peled,

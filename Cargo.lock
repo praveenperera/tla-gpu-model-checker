@@ -1302,7 +1302,6 @@ dependencies = [
  "warpspec-lir",
  "warpspec-modules",
  "warpspec-syntax",
- "warpspec-tableau",
  "warpspec-trace",
 ]
 
