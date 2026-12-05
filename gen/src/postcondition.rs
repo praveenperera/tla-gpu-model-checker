@@ -130,7 +130,7 @@ pub fn evaluate(args: &crate::Args, input: &Path) -> Result<()> {
     }
 
     let io = g.builtins.take_io();
-    if !args.no_effects {
+    if !args.no_effects && !args.no_io {
         io.apply().map_err(|m| eyre!(m))?;
     }
     std::fs::write(

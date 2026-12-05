@@ -135,6 +135,10 @@ struct Args {
     /// run, and the `effects:` lines still name what it skipped
     #[arg(long)]
     no_effects: bool,
+    /// Refuse host I/O operators (`IOUtils` environment/process/file ops, `Json` file ops,
+    /// `CSV` file ops, and `CBOR` file ops) during generation and post-run evaluation
+    #[arg(long)]
+    no_io: bool,
     /// After performing the file writes, record here what a second run needs to see what
     /// this one saw, as a JSON object of `files` (each written file's bytes before this run
     /// wrote it, null when it did not exist), `ran` (each process's exit value and output),
@@ -1640,7 +1644,7 @@ fn read_io_record(p: &Path) -> Result<const_eval::Record> {
 /// Prints and writes what evaluating the constants printed and wrote, as TLC does before its
 /// search, and records what the writes replaced for `--io-record`
 fn perform_effects(args: &Args, io: &const_eval::Io) -> Result<()> {
-    if args.no_effects {
+    if args.no_effects || args.no_io {
         return Ok(());
     }
     let before = io.apply().map_err(|m| eyre!(m))?;
@@ -2550,6 +2554,7 @@ fn builtins_config(
         } else {
             const_eval::Effects::Perform
         },
+        no_io: args.no_io,
     })
 }
 
