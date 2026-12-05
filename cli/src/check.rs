@@ -15,7 +15,8 @@ use crate::eligibility::{self, Gpu};
 use crate::generator::{self, AfterCheck, EffectMode, GenFlags, Generated, Ints, Lowering};
 use crate::nvrtc_install;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, Verdict, parse_runner,
+    Diagnostics, EvalError, Failure, OverflowSite, Stop, StopKind, StoppedBfs, Verdict,
+    parse_runner,
 };
 use crate::report::{CacheInfo, Draft, Mode, Report, Simulation};
 use crate::runner::{self, BuildError, BuildPlan, Exe, RunPlan, Search, Simulate};
@@ -282,6 +283,17 @@ fn initial_invariant_error(draft: &mut Draft, verdict: &mut Verdict) {
 fn no_next_action(draft: &mut Draft, verdict: &mut Verdict) {
     if !draft.no_next_action || !verdict.computing_a_successor_failed() {
         return;
+    }
+    // a --continue search runs to its end and names no level it stopped in, and Next
+    // generates nothing here, so its totals are Init's, where TLC stops as level 1 starts
+    if let Verdict::Violations { stats, .. } = &*verdict {
+        draft.stopped_bfs = Some(StoppedBfs {
+            depth: 1,
+            generated: stats.generated,
+            distinct: stats.distinct,
+            queue: stats.distinct,
+            init: Some(stats.search.init),
+        });
     }
     *verdict = Verdict::Error(EvalError::NoNextAction);
     draft.trace = None;
