@@ -532,18 +532,33 @@ fn package_manager_installs_get_their_own_command() {
     server.latest("v99.0.0");
     publish(&server, t.path(), "v99.0.0", Gen::Shipped);
 
+    // the commands name canonical paths, which hold no character a shell needs quoted here
+    let root = std::fs::canonicalize(t.path()).unwrap();
+    let git = "--git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen";
+    std::fs::create_dir_all(t.path().join("app")).unwrap();
+    std::fs::write(t.path().join("app/package.json"), "{}").unwrap();
     let cases = [
         (
             t.path().join("Cellar/warpspec/0.2.1/bin"),
-            "brew upgrade warpspec",
+            "brew upgrade warpspec".to_owned(),
         ),
         (
             t.path().join(".cargo/bin"),
-            "cargo install --locked --force",
+            format!(
+                "cargo install --locked --force --root {} {git}",
+                root.join(".cargo").display()
+            ),
         ),
         (
             t.path().join("lib/node_modules/@warpspec/linux-x64-gnu"),
-            "npm install -g warpspec@latest",
+            "npm install -g warpspec@latest".to_owned(),
+        ),
+        (
+            t.path().join("app/node_modules/@warpspec/linux-x64-gnu"),
+            format!(
+                "cd {} && npm install warpspec@latest",
+                root.join("app").display()
+            ),
         ),
     ];
     for (dir, command) in cases {
@@ -552,7 +567,7 @@ fn package_manager_installs_get_their_own_command() {
         let out = upgrade(&server, &exe, t.path(), &["--yes"]);
         assert_eq!(out.status.code(), Some(1), "{}", text(&out));
         assert!(
-            String::from_utf8_lossy(&out.stderr).contains(command),
+            String::from_utf8_lossy(&out.stderr).contains(&format!("upgrade it with: {command}")),
             "{}",
             text(&out)
         );
@@ -560,8 +575,11 @@ fn package_manager_installs_get_their_own_command() {
 
         let out = upgrade(&server, &exe, t.path(), &["--check"]);
         assert!(out.status.success(), "{}", text(&out));
+        let want = format!("upgrade with: {command}");
         assert!(
-            String::from_utf8_lossy(&out.stdout).contains(&format!("upgrade with: {command}")),
+            String::from_utf8_lossy(&out.stdout)
+                .lines()
+                .any(|l| l == want),
             "{}",
             text(&out)
         );
@@ -594,11 +612,12 @@ fn package_manager_installs_get_their_own_command() {
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
 }
 
-/// `--remove-legacy-gen` on an install at the latest release removes the generator only once
-/// that release's verified archive shows it ships none
+/// `--remove-legacy-gen` on an install at the latest release asks the installed warpspec, not
+/// the release: this build runs tla-gpu-gen, so a same-version release with a built-in
+/// generator never takes it away, and the install still checks a spec
 #[cfg(unix)]
 #[test]
-fn legacy_generator_removed_at_the_current_version() {
+fn legacy_cleanup_keeps_a_generator_the_install_runs() {
     let server = Server::start();
     let t = tmp();
     let tag = format!("v{INSTALLED}");
@@ -607,26 +626,18 @@ fn legacy_generator_removed_at_the_current_version() {
     let bin = t.path().join("bin");
     let exe = install(&bin);
     let before = std::fs::read(&exe).unwrap();
-    write_exe(&bin.join("tla-gpu-gen"), "legacy generator");
+    std::fs::copy(harness::generator(), bin.join("tla-gpu-gen")).unwrap();
 
-    let out = upgrade(&server, &exe, t.path(), &["--remove-legacy-gen"]);
-    assert!(out.status.success(), "{}", text(&out));
-    assert!(!bin.join("tla-gpu-gen").exists(), "{}", text(&out));
-    assert_eq!(std::fs::read(&exe).unwrap(), before);
-
-    // a current release that still ships the generator keeps it, and says so
-    let server = Server::start();
-    server.latest(&tag);
-    publish(&server, &t.path().join("shipped"), &tag, Gen::Shipped);
-    write_exe(&bin.join("tla-gpu-gen"), "generator");
     let out = upgrade(&server, &exe, t.path(), &["--remove-legacy-gen"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("still ships it"));
-    assert_eq!(
-        std::fs::read_to_string(bin.join("tla-gpu-gen")).unwrap(),
-        "generator"
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains("the installed warpspec runs it"),
+        "{}",
+        text(&out)
     );
+    assert!(bin.join("tla-gpu-gen").is_file());
     assert_eq!(std::fs::read(&exe).unwrap(), before);
+    check_lock(&exe, t.path());
 }
 
 /// A tla-gpu-gen entry that is a link is refused before anything changes, never read as a
@@ -732,7 +743,16 @@ fn custom_cargo_roots_are_cargos() {
     let before = std::fs::read(&exe).unwrap();
     let out = upgrade(&server, &exe, t.path(), &["--yes"]);
     assert_eq!(out.status.code(), Some(1), "{}", text(&out));
-    assert!(String::from_utf8_lossy(&out.stderr).contains("cargo install --locked --force"));
+    // the printed command names this root, which a bare `cargo install` would not reach
+    let want = format!(
+        "upgrade it with: cargo install --locked --force --root {} --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen",
+        std::fs::canonicalize(&root).unwrap().display()
+    );
+    assert!(
+        String::from_utf8_lossy(&out.stderr).contains(&want),
+        "{}",
+        text(&out)
+    );
     assert_eq!(std::fs::read(&exe).unwrap(), before);
     let out = upgrade(&server, &exe, t.path(), &["--yes", "--force"]);
     assert!(out.status.success(), "{}", text(&out));
@@ -861,7 +881,13 @@ fn real_release_installs_a_working_pair() {
         std::fs::read(harness::generator()).unwrap()
     );
 
-    let specs = t.path().join("specs");
+    check_lock(&exe, t.path());
+}
+
+/// Checks the skill's Lock example with the warpspec at `exe`, which must find its generator
+/// beside it, and asserts TLC's result
+fn check_lock(exe: &Path, work: &Path) {
+    let specs = work.join("specs");
     std::fs::create_dir_all(&specs).unwrap();
     for f in ["Lock.tla", "Lock.cfg"] {
         std::fs::copy(
@@ -870,7 +896,7 @@ fn real_release_installs_a_working_pair() {
         )
         .unwrap();
     }
-    let out = Command::new(&exe)
+    let out = Command::new(exe)
         .args(["check", "Lock.tla", "--cpu", "--json", "--cache-dir"])
         .arg(harness::cache_dir())
         .current_dir(&specs)

@@ -304,35 +304,76 @@ impl Checksums {
 }
 
 /// Who owns the installed binary, and so who replaces it
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq)]
 enum Owner {
     /// install.sh, install.ps1, a release archive or a hand copy: this command replaces it
     Standalone,
     Homebrew,
-    Cargo,
-    Npm,
+    /// `cargo install` into `root`, whose bin/ holds the binary
+    Cargo {
+        root: PathBuf,
+    },
+    Npm(NpmScope),
+}
+
+/// Which npm install a binary under node_modules belongs to
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum NpmScope {
+    /// `npm install -g`, under the global prefix
+    Global,
+    /// A project's own dependency, in `project`/node_modules
+    Local { project: PathBuf },
+    /// npx's cache, which `npx warpspec@latest` refreshes
+    Npx,
 }
 
 impl Owner {
-    /// The command that upgrades an install this owner manages
-    fn upgrade_command(self) -> Option<&'static str> {
+    /// The command that upgrades this install where it is, or none for a standalone one
+    fn upgrade_command(&self) -> Option<String> {
         match self {
             Self::Standalone => None,
-            Self::Homebrew => Some("brew upgrade warpspec"),
-            Self::Cargo => Some(
-                "cargo install --locked --force --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen",
-            ),
-            Self::Npm => Some("npm install -g warpspec@latest"),
+            Self::Homebrew => Some("brew upgrade warpspec".to_owned()),
+            // --root names this install, as CARGO_INSTALL_ROOT or install.root could send a
+            // bare `cargo install` elsewhere
+            Self::Cargo { root } => Some(format!(
+                "cargo install --locked --force --root {} --git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen",
+                shell_quote(root)
+            )),
+            Self::Npm(NpmScope::Global) => Some("npm install -g warpspec@latest".to_owned()),
+            Self::Npm(NpmScope::Local { project }) => Some(format!(
+                "cd {} && npm install warpspec@latest",
+                shell_quote(project)
+            )),
+            Self::Npm(NpmScope::Npx) => Some("npx warpspec@latest".to_owned()),
         }
     }
 
-    fn name(self) -> &'static str {
+    fn name(&self) -> &'static str {
         match self {
             Self::Standalone => "a standalone install",
             Self::Homebrew => "Homebrew",
-            Self::Cargo => "cargo",
-            Self::Npm => "npm",
+            Self::Cargo { .. } => "cargo",
+            Self::Npm(_) => "npm",
         }
+    }
+}
+
+/// `path` as a shell argument: bare when it holds only characters no shell treats specially,
+/// else quoted (single quotes on Unix, double quotes on Windows, whose paths cannot hold `"`)
+fn shell_quote(path: &Path) -> String {
+    let text = path.to_string_lossy();
+    // canonical Windows paths carry the verbatim prefix, which cmd and PowerShell need not see
+    let text = text.strip_prefix(r"\\?\").unwrap_or(&text);
+    let safe = !text.is_empty()
+        && text.chars().all(|c| {
+            c.is_ascii_alphanumeric() || "/._-+:,@%".contains(c) || (cfg!(windows) && c == '\\')
+        });
+    if safe {
+        text.to_owned()
+    } else if cfg!(windows) {
+        format!("\"{text}\"")
+    } else {
+        format!("'{}'", text.replace('\'', r"'\''"))
     }
 }
 
@@ -402,10 +443,20 @@ fn owner_of(dir: &Path, cargo_bins: &[PathBuf]) -> Owner {
     let names: Vec<_> = dir.components().map(|c| c.as_os_str()).collect();
     if names.iter().any(|n| *n == "Cellar") {
         Owner::Homebrew
-    } else if names.iter().any(|n| *n == "node_modules") {
-        Owner::Npm
+    } else if let Some(at) = names.iter().position(|n| *n == "node_modules") {
+        let project: PathBuf = dir.components().take(at).collect();
+        let scope = if names.iter().any(|n| *n == "_npx") {
+            NpmScope::Npx
+        } else if project.join("package.json").is_file() {
+            NpmScope::Local { project }
+        } else {
+            NpmScope::Global
+        };
+        Owner::Npm(scope)
     } else if cargo_bins.iter().any(|b| b == dir) || cargo_records_list_warpspec(dir) {
-        Owner::Cargo
+        Owner::Cargo {
+            root: dir.parent().unwrap_or(dir).to_path_buf(),
+        }
     } else {
         Owner::Standalone
     }
@@ -588,17 +639,17 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
     let managed = install.owner.upgrade_command();
     let blocked = match install.owner {
         Owner::Standalone => false,
-        Owner::Cargo => !args.force,
-        Owner::Homebrew | Owner::Npm => true,
+        Owner::Cargo { .. } => !args.force,
+        Owner::Homebrew | Owner::Npm(_) => true,
     };
     if blocked && !args.check {
         let mut msg = format!(
             "{} is managed by {}; upgrade it with: {}",
             install.exe.display(),
             install.owner.name(),
-            managed.expect("a managed install has a command")
+            managed.as_deref().expect("a managed install has a command")
         );
-        if install.owner == Owner::Cargo {
+        if matches!(install.owner, Owner::Cargo { .. }) {
             msg.push_str(" (or pass --force to replace it anyway)");
         }
         return Err(msg);
@@ -648,7 +699,8 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
             wanted.tag()
         );
         if args.remove_legacy_gen && gen_dest.is_file() {
-            remove_legacy_gen_when_current(&source, &wanted, &state, target, &scratch, &gen_dest)?;
+            let lock = InstallLock::acquire(&install.dir)?;
+            remove_companion(&lock, &install.exe, &gen_dest)?;
         }
         return Ok(());
     }
@@ -666,7 +718,7 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
 
     let release = fetch_release(&source, &wanted, target, &scratch)?;
     // one upgrade at a time per install, so two never interleave their renames
-    let _lock = lock_install(&install.dir)?;
+    let lock = InstallLock::acquire(&install.dir)?;
     // both new binaries are written beside the old ones before either is replaced, and a
     // failure replacing warpspec puts the old generator back, so the pair never mixes releases
     let staged_gen = match &release.generator {
@@ -683,7 +735,13 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
 
     let builtin = release.generator == NewGenerator::Builtin;
     if builtin && gen_dest.is_file() {
-        handle_legacy_gen(&gen_dest, args.remove_legacy_gen, prompt)?;
+        handle_legacy_gen(
+            &lock,
+            &install.exe,
+            &gen_dest,
+            args.remove_legacy_gen,
+            prompt,
+        )?;
     } else if args.remove_legacy_gen && !builtin {
         eprintln!(
             "warpspec: kept {}: {} still ships it and warpspec runs it",
@@ -694,50 +752,41 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
     Ok(())
 }
 
-/// `--remove-legacy-gen` on an install already at the latest release: the generator goes only
-/// once that release's verified archive shows it no longer ships one
-fn remove_legacy_gen_when_current(
-    source: &Source,
-    latest: &Version,
-    state: &Status,
-    target: Target,
-    scratch: &download::TempDir,
-    gen_dest: &Path,
-) -> Result<(), String> {
-    if *state == Status::Ahead {
+/// Removes tla-gpu-gen only when the warpspec installed at `exe` now reports a built-in
+/// generator: that file, not a release of the same version, is what runs next, and a source
+/// build of that version may still need its companion
+fn remove_companion(_lock: &InstallLock, exe: &Path, gen_path: &Path) -> Result<(), String> {
+    if !reports_builtin_generator(exe) {
         return Err(format!(
-            "kept {}: this warpspec is newer than release {}, so no release says whether it still needs the generator",
-            gen_dest.display(),
-            latest.tag()
+            "kept {}: the installed warpspec runs it",
+            gen_path.display()
         ));
     }
-    let release = fetch_release(source, latest, target, scratch)?;
-    if release.generator != NewGenerator::Builtin {
-        return Err(format!(
-            "kept {}: {} still ships it and warpspec runs it",
-            gen_dest.display(),
-            latest.tag()
-        ));
-    }
-    let _lock = lock_install(gen_dest.parent().unwrap_or(Path::new(".")))?;
-    std::fs::remove_file(gen_dest).map_err(|e| format!("remove {}: {e}", gen_dest.display()))?;
-    eprintln!("warpspec: removed {}", gen_dest.display());
+    std::fs::remove_file(gen_path).map_err(|e| format!("remove {}: {e}", gen_path.display()))?;
+    eprintln!("warpspec: removed {}", gen_path.display());
     Ok(())
 }
 
-/// Holds an exclusive lock on the install directory's upgrade lock file until dropped. The
-/// file stays: removing it would let a waiting upgrade and a new one each hold a lock
-fn lock_install(dir: &Path) -> Result<std::fs::File, String> {
-    let path = dir.join(LOCK_FILE);
-    let file = std::fs::OpenOptions::new()
-        .create(true)
-        .truncate(false)
-        .write(true)
-        .open(&path)
-        .map_err(|e| format!("open {}: {e}", path.display()))?;
-    file.lock()
-        .map_err(|e| format!("lock {}: {e}", path.display()))?;
-    Ok(file)
+/// An exclusive lock on the install directory's upgrade lock file, held until dropped; the
+/// functions that change the install take it as proof. The file stays: removing it would let
+/// a waiting upgrade and a new one each hold a lock
+struct InstallLock {
+    _file: std::fs::File,
+}
+
+impl InstallLock {
+    fn acquire(dir: &Path) -> Result<Self, String> {
+        let path = dir.join(LOCK_FILE);
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .write(true)
+            .open(&path)
+            .map_err(|e| format!("open {}: {e}", path.display()))?;
+        file.lock()
+            .map_err(|e| format!("lock {}: {e}", path.display()))?;
+        Ok(Self { _file: file })
+    }
 }
 
 /// Where the new release's warpspec gets its generator
@@ -800,6 +849,8 @@ fn fetch_release(
 }
 
 fn handle_legacy_gen(
+    lock: &InstallLock,
+    exe: &Path,
     gen_path: &Path,
     remove_flag: bool,
     prompt: &mut impl download::Prompt,
@@ -813,9 +864,7 @@ fn handle_legacy_gen(
         LegacyGen::Keep => false,
     };
     if remove {
-        std::fs::remove_file(gen_path)
-            .map_err(|e| format!("remove {}: {e}", gen_path.display()))?;
-        eprintln!("warpspec: removed {}", gen_path.display());
+        remove_companion(lock, exe, gen_path)?;
     } else {
         eprintln!(
             "warpspec: kept {}, which this release no longer needs; remove it with `warpspec upgrade --remove-legacy-gen` or by hand",
@@ -1127,10 +1176,99 @@ mod tests {
         );
         assert_eq!(
             owner("/usr/lib/node_modules/@warpspec/linux-x64-gnu"),
-            Owner::Npm
+            Owner::Npm(NpmScope::Global)
         );
-        assert_eq!(owner("/home/u/.cargo/bin"), Owner::Cargo);
+        assert_eq!(
+            owner("/home/u/.npm/_npx/0123abcd/node_modules/@warpspec/linux-x64-gnu"),
+            Owner::Npm(NpmScope::Npx)
+        );
+        assert_eq!(
+            owner("/home/u/.cargo/bin"),
+            Owner::Cargo {
+                root: PathBuf::from("/home/u/.cargo")
+            }
+        );
         assert_eq!(owner("/home/u/.local/bin"), Owner::Standalone);
+
+        // a project's own dependency, which has a package.json beside its node_modules
+        let t = tempfile::tempdir().unwrap();
+        let dir = t.path().join("app/node_modules/@warpspec/linux-x64-gnu");
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(t.path().join("app/package.json"), "{}").unwrap();
+        assert_eq!(
+            owner_of(&dir, &[]),
+            Owner::Npm(NpmScope::Local {
+                project: t.path().join("app")
+            })
+        );
+    }
+
+    /// Each owner's command upgrades the install where it is
+    #[cfg(unix)]
+    #[test]
+    fn upgrade_commands_name_the_install() {
+        let git = "--git https://github.com/praveenperera/warpspec warpspec tla-gpu-gen";
+        let cases = [
+            (Owner::Standalone, None),
+            (Owner::Homebrew, Some("brew upgrade warpspec".to_owned())),
+            (
+                Owner::Cargo {
+                    root: PathBuf::from("/home/u/.cargo"),
+                },
+                Some(format!(
+                    "cargo install --locked --force --root /home/u/.cargo {git}"
+                )),
+            ),
+            (
+                Owner::Cargo {
+                    root: PathBuf::from("/opt/my tools/it's"),
+                },
+                Some(format!(
+                    "cargo install --locked --force --root '/opt/my tools/it'\\''s' {git}"
+                )),
+            ),
+            (
+                Owner::Npm(NpmScope::Global),
+                Some("npm install -g warpspec@latest".to_owned()),
+            ),
+            (
+                Owner::Npm(NpmScope::Local {
+                    project: PathBuf::from("/srv/app"),
+                }),
+                Some("cd /srv/app && npm install warpspec@latest".to_owned()),
+            ),
+            (
+                Owner::Npm(NpmScope::Npx),
+                Some("npx warpspec@latest".to_owned()),
+            ),
+        ];
+        for (owner, command) in cases {
+            assert_eq!(owner.upgrade_command(), command, "{owner:?}");
+        }
+    }
+
+    /// Only an installed warpspec that reports a built-in generator lets tla-gpu-gen go; one
+    /// that fails the flag, as releases before it do, needs its companion
+    #[cfg(unix)]
+    #[test]
+    fn companion_removed_only_beside_a_builtin_warpspec() {
+        use std::os::unix::fs::PermissionsExt;
+        let t = tempfile::tempdir().unwrap();
+        let generator = t.path().join("tla-gpu-gen");
+        let exe = t.path().join("warpspec");
+        let lock = InstallLock::acquire(t.path()).unwrap();
+        for (script, removed) in [
+            ("echo 'generator: companion'", false),
+            ("exit 2", false),
+            ("echo 'generator: builtin'", true),
+        ] {
+            std::fs::write(&generator, "old").unwrap();
+            std::fs::write(&exe, format!("#!/bin/sh\n{script}\n")).unwrap();
+            std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let result = remove_companion(&lock, &exe, &generator);
+            assert_eq!(result.is_ok(), removed, "{script}: {result:?}");
+            assert_eq!(generator.exists(), !removed, "{script}");
+        }
     }
 
     /// `--yes` never stands in for the removal flag or a terminal's answer
@@ -1228,7 +1366,10 @@ mod tests {
             "[v1]\n\"warpspec 0.2.1\" = [\"tla-gpu-gen\", \"warpspec\"]\n",
         )
         .unwrap();
-        assert_eq!(owner_of(&root.join("bin"), &[]), Owner::Cargo);
+        assert_eq!(
+            owner_of(&root.join("bin"), &[]),
+            Owner::Cargo { root: root.clone() }
+        );
         assert_eq!(owner_of(&root, &[]), Owner::Standalone);
     }
 
