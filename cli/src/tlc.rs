@@ -36,6 +36,9 @@ use crate::trace_dump::{ModuleName, TraceDump, TraceFormat, TraceOutput};
 const CODE_BAD_COMMAND_LINE: u16 = 1102;
 /// TLC's code for a message with no code of its own (`EC.GENERAL`)
 const CODE_GENERAL: u16 = 1000;
+/// TLC's code for a successor that leaves a variable unassigned
+/// (`EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT`)
+const CODE_INCOMPLETE: u16 = 2109;
 /// TLC's code for a numeral outside its integers (`EC.TLC_NUMBER_TOO_BIG`)
 const CODE_NUMBER_TOO_BIG: u16 = 2265;
 /// TLC's code for a cfg it cannot read (`EC.CFG_ERROR_READING_FILE`)
@@ -1877,6 +1880,14 @@ fn failure(
                     2113,
                     format!("Evaluating action property {property} failed."),
                 ),
+                // TLC's EC.TLC_STATE_NOT_COMPLETELY_SPECIFIED_NEXT
+                EvalError::Incomplete { .. } => {
+                    let text = report::describe(v);
+                    error(
+                        CODE_INCOMPLETE,
+                        text.strip_prefix("Error: ").unwrap_or(&text).to_string(),
+                    )
+                }
                 EvalError::NoNextAction => error(
                     2115,
                     "No next state actions defined to generate successor states from.".into(),
@@ -1884,6 +1895,8 @@ fn failure(
                 // TLC raises these while it computes a state, or sets up the liveness checks,
                 // as a general error
                 EvalError::LivenessSetup(_)
+                | EvalError::LivenessAtom(_)
+                | EvalError::Composed { .. }
                 | EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
                 | EvalError::Init(_)

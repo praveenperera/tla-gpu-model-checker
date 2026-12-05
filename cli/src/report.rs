@@ -245,6 +245,8 @@ impl Report {
                         raised: Raised::Error,
                         ..
                     } => ("next_evaluation", None),
+                    EvalError::Composed { .. } => ("composed_evaluation", None),
+                    EvalError::Incomplete { .. } => ("incomplete_successor", None),
                     EvalError::ActionProperty {
                         raised: Raised::Assert,
                         ..
@@ -258,6 +260,7 @@ impl Report {
                     EvalError::NoNextAction => ("no_next_action", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::LivenessSetup(_) => ("liveness_setup", None),
+                    EvalError::LivenessAtom(_) => ("liveness_evaluation", None),
                     EvalError::Int { at, error } => (
                         match error {
                             IntError::Overflow { .. } => "int_overflow",
@@ -280,10 +283,13 @@ impl Report {
                         at: OverflowAt::Next { action },
                         ..
                     }
-                    | EvalError::Next { action, .. } => error["action"] = json!(action),
+                    | EvalError::Next { action, .. }
+                    | EvalError::Composed { action }
+                    | EvalError::Incomplete { action } => error["action"] = json!(action),
                     EvalError::ActionProperty { property, .. } => {
                         error["property"] = json!(property)
                     }
+                    EvalError::LivenessAtom(atom) => error["atom"] = json!(atom),
                     _ => {}
                 }
                 if let EvalError::NumberTooBig { numeral, in_cfg } = e {
@@ -690,6 +696,13 @@ fn plural(n: u64) -> &'static str {
     if n == 1 { "" } else { "s" }
 }
 
+/// The words naming the action a successor was computed with, if the trace names one
+fn with_action(action: Option<&str>) -> String {
+    action
+        .map(|a| format!(" with action {a}"))
+        .unwrap_or_default()
+}
+
 /// One failure of a `--continue` search, how often and how deep it first occurred
 fn found_line(f: &Found) -> String {
     let n = f.states;
@@ -715,6 +728,14 @@ fn found_line(f: &Found) -> String {
                 Raised::Error => format!("Evaluating a successor{with} failed in"),
             }
         }
+        Failure::Composed { action } => format!(
+            "Evaluating an action composition{} failed in",
+            with_action(action.as_deref())
+        ),
+        Failure::Incomplete { action } => format!(
+            "A successor{} leaves a variable unassigned in",
+            with_action(action.as_deref())
+        ),
         Failure::Deadlock => "Deadlock reached in".to_string(),
         Failure::Init(m) => return format!("{m}, after the initial states before it."),
     };
@@ -958,12 +979,18 @@ pub fn describe(v: &Verdict) -> String {
                 Raised::Error => format!("Error: Evaluating Next failed computing a successor{with}."),
             }
         }
+        Verdict::Error(EvalError::Composed { action }) => format!("Error: Evaluating an action composition (\\cdot) failed computing a successor{}.", with_action(action.as_deref())),
+        Verdict::Error(EvalError::Incomplete { action }) => match action {
+            Some(a) => format!("Error: Successor state is not completely specified by action {a} of the next-state relation."),
+            None => "Error: Successor state is not completely specified by the next-state action.".to_string(),
+        },
         Verdict::Error(EvalError::ActionProperty { property, raised }) => match raised {
             Raised::Assert => format!("Error: Evaluating action property {property} failed: the first argument of Assert evaluated to FALSE."),
             Raised::Error => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::LivenessSetup(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::LivenessAtom(a)) => format!("Error: Evaluating the liveness check {a} failed."),
         Verdict::Error(EvalError::NoNextAction) => "Error: No next state actions defined to generate successor states from.".to_string(),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
@@ -1006,6 +1033,9 @@ pub fn eval_hint(
         (EvalError::Invariant(_) | EvalError::InitInvariant(_), _) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),
         ),
+        (EvalError::LivenessAtom(_), _) => Some(
+            "TLC stops with this error too as it checks the temporal PROPERTY or fairness condition on a state or step, such as a division by zero".to_string(),
+        ),
         (EvalError::LivenessSetup(_), _) => Some(
             "TLC evaluates each constant part of a temporal formula once before any state, and stops with this error too; fix the expression the PROPERTY or the fairness condition evaluates".to_string(),
         ),
@@ -1015,11 +1045,15 @@ pub fn eval_hint(
         (EvalError::Init(_), _) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),
         ),
+        (EvalError::Incomplete { .. }, _) => Some(
+            "TLC stops with this error too: each branch of the action must assign every variable, such as with `UNCHANGED y`".to_string(),
+        ),
         (
             EvalError::Next {
                 raised: Raised::Error,
                 ..
             }
+            | EvalError::Composed { .. }
             | EvalError::ActionProperty {
                 raised: Raised::Error,
                 ..

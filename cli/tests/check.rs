@@ -5593,6 +5593,8 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         EvalError(&'static str),
         /// An error evaluating the named action property
         ActionEvalError(&'static str),
+        /// An error evaluating an atom of the named temporal property, TLC's general error
+        LivenessEvalError(&'static str),
         /// The named invariant violated by a trace of the given length
         Violation(&'static str, usize),
         /// TLC's verdict on the named temporal property rests on a tableau node it expands
@@ -5617,7 +5619,7 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
         (
             "ViewTableau",
             "ViewTableauError",
-            Tlc::EvalError("ReachesOneError"),
+            Tlc::LivenessEvalError("ReachesOneError"),
         ),
         // TLC flips on both ViewEdgeOrder configs between -fp 0 and -fp 34 because Wrong and
         // Right both reach (view 0, q0) with different <<Right>>_x bits
@@ -5679,6 +5681,12 @@ fn view_edges_witness_order_and_subscripts_match_tlc() {
                     "{cfg}: {v}"
                 );
                 assert_eq!(v["error"]["property"], name, "{cfg}: {v}");
+            }
+            Tlc::LivenessEvalError(name) => {
+                assert_eq!(o.status.code(), Some(255), "{cfg}: {v}");
+                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{cfg}: {v}");
+                let atom = v["error"]["atom"].as_str().unwrap_or_default();
+                assert!(atom.starts_with(&format!("{name}:")), "{cfg}: {v}");
             }
             Tlc::Violation(name, len) => {
                 assert_eq!(o.status.code(), Some(12), "{cfg}: {v}");
@@ -9940,28 +9948,28 @@ fn cpu_backends_agree_on_liveness() {
         (r, "FairScope", "FairScope", &[], "ok", 0),
         (r, "FairScope", "FairScopeArgs", &[], "ok", 0),
         (r, "FairScope", "FairScopeOwn", &[], "violation", 13),
-        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 76),
+        (r, "SearchOrder", "SearchOrderLiveFails", &[], "error", 255),
         (t, "MiniLock", "MiniLock", &[], "ok", 0),
         (t, "MiniLock", "MiniLockWeak", &[], "violation", 13),
         (t, "MiniLock", "MiniLockWeak", &["--skip-liveness"], "ok", 0),
-        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 76),
+        (t, "LiveAtomErrors", "LiveAtomStateErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
             "LiveAtomStateOverflow",
             &[],
             "error",
-            76,
+            255,
         ),
-        (t, "LiveAtomErrors", "LiveAtomFairErr", &[], "error", 76),
-        (t, "LiveAtomErrors", "LiveAtomStepErr", &[], "error", 76),
+        (t, "LiveAtomErrors", "LiveAtomFairErr", &[], "error", 255),
+        (t, "LiveAtomErrors", "LiveAtomStepErr", &[], "error", 255),
         (
             t,
             "LiveAtomErrors",
             "LiveAtomStepOverflow",
             &[],
             "error",
-            76,
+            255,
         ),
         // TLC exits 255 for an error evaluating a [][A]_v property
         (t, "LiveAtomErrors", "LiveAtomActionErr", &[], "error", 255),
@@ -10683,8 +10691,9 @@ fn the_jit_runs_the_generators_ir_or_lowers_the_model_itself() {
 
 /// A generator of another contract than this warpspec's stops the check with what to do,
 /// whatever it wrote: one from before the contract that refuses a flag, one that wrote a
-/// model whose first state word means something else (an overflow read as TLC's error), and
-/// one of a later contract. None is recorded, so the right generator runs next time
+/// model whose first state word means something else (an overflow read as TLC's error), one
+/// of the previous contract that writes a model (whose action walk counts what TLC does not),
+/// and one of a later contract. None is recorded, so the right generator runs next time
 #[cfg(unix)]
 #[test]
 fn a_generator_of_another_contract_is_refused() {
@@ -10701,6 +10710,17 @@ fn a_generator_of_another_contract_is_refused() {
             "older",
             "echo '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2".to_string(),
             "names no generator contract".to_string(),
+        ),
+        (
+            "previous",
+            format!(
+                "echo 'contract: {}' >&2\necho '// a model' > \"$3\"\necho \"$3: 1 words, 1 slots, 1 initial states, deadlock check true\" >&2",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
+            format!(
+                "writes generator contract {}",
+                warpspec_trace::GENERATOR_CONTRACT - 1
+            ),
         ),
         (
             "later",

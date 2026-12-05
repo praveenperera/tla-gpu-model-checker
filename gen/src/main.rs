@@ -2313,28 +2313,50 @@ enum Measure {
 type BoundAtom = ((String, Vec<Step>), Measure, Option<i64>, Option<i64>);
 
 impl<'a> Gen<'a> {
-    /// Whether `a` is a conjunction of `[]P` with each P a state predicate, collecting the Ps
-    fn boxed_state_preds(&self, a: &'a Ast, out: &mut Vec<&'a Ast>) -> bool {
+    /// Whether `a`, which definition `def` gives, is a conjunction of `[]P` with each P a state
+    /// predicate, collecting each P with the name TLC reports its violation by: the definition
+    /// P applies with no arguments, as in `[](Inv)`, else the innermost definition the box came
+    /// from (`SpecProcessor.processConfigProps`)
+    fn boxed_state_preds(&self, def: &str, a: &'a Ast, out: &mut Vec<(String, &'a Ast)>) -> bool {
         match a {
-            Ast::And(xs) => xs.iter().all(|x| self.boxed_state_preds(x, out)),
+            Ast::And(xs) => xs.iter().all(|x| self.boxed_state_preds(def, x, out)),
             Ast::Temporal("[]", xs) if xs.len() == 1 => {
                 // [][]P is []P, which TLC checks as an invariant too, also through a name
                 // such as `Q == []P` in `[]Q`
                 let x = self.unfold(&xs[0]);
                 if matches!(x, Ast::Temporal("[]", _)) {
-                    return self.boxed_state_preds(x, out);
+                    return self.boxed_state_preds(def, x, out);
                 }
                 if self.temporal(x) || !self.is_primeless(&xs[0], &None) {
                     return false;
                 }
-                out.push(&xs[0]);
+                let name = match &xs[0] {
+                    Ast::Ident(n) if !std::ptr::eq(x, &xs[0]) => n.as_str(),
+                    _ => def,
+                };
+                out.push((name.to_string(), &xs[0]));
                 true
             }
-            Ast::Ident(_) => {
-                let x = self.unfold(a);
-                !std::ptr::eq(x, a) && self.boxed_state_preds(x, out)
-            }
+            Ast::Ident(n) => match self.unfold_once(a) {
+                Some(x) => self.boxed_state_preds(n, x, out),
+                None => false,
+            },
             _ => false,
+        }
+    }
+
+    /// The definition the name `a` of an operator without parameters stands for, or the one the
+    /// cfg puts in its place (`Q <- R`)
+    fn unfold_once(&self, a: &'a Ast) -> Option<&'a Ast> {
+        match a {
+            Ast::Ident(n) if !self.vars.contains(n) => {
+                let n = self.subst.get(n).map_or(n.as_str(), String::as_str);
+                self.defs
+                    .get(n)
+                    .filter(|d| d.params.is_empty())
+                    .map(|d| &d.body)
+            }
+            _ => None,
         }
     }
 
@@ -2345,15 +2367,9 @@ impl<'a> Gen<'a> {
         // a bound, since a definition may name itself only through RECURSIVE, which needs
         // parameters, but a cycle must not hang the generator
         for _ in 0..64 {
-            match a {
-                Ast::Ident(n) if !self.vars.contains(n) => {
-                    let n = self.subst.get(n).map_or(n.as_str(), String::as_str);
-                    match self.defs.get(n) {
-                        Some(d) if d.params.is_empty() => a = &d.body,
-                        _ => break,
-                    }
-                }
-                _ => break,
+            match self.unfold_once(a) {
+                Some(b) => a = b,
+                None => break,
             }
         }
         a
@@ -3268,11 +3284,11 @@ fn compile_staged(
                     && probe.actions.is_empty()
                     && probe.temporal.is_empty());
         }
-        if d.params.is_empty() && g.boxed_state_preds(&d.body, &mut ps) {
+        if d.params.is_empty() && g.boxed_state_preds(n, &d.body, &mut ps) {
             notes.push(format!(
                 "PROPERTY {n} is []P with P a state predicate, checked as an invariant"
             ));
-            prop_invs.extend(ps.into_iter().map(|p| (n.clone(), p, None)));
+            prop_invs.extend(ps.into_iter().map(|(name, p)| (name, p, None)));
         } else if args.skip_liveness {
             // TLC refuses a PROPERTY it cannot read as it reads the cfg, so skipping
             // liveness does not skip that
@@ -4034,12 +4050,15 @@ fn compile_staged(
         // TLC raises an error before evaluating the guards after it, so an error that precedes
         // some of the branch's guards gets a slot of its own under only the guards before it
         let full = (b.pre.len(), b.post.len(), b.family.len());
-        let mut at: BTreeMap<(usize, usize, usize), Vec<(String, stage::Kind)>> = BTreeMap::new();
-        for (ok, np, nq, nf, k) in &b.err_at {
+        // each error with whether it is raised inside an action composition
+        type Errs = Vec<(String, stage::Kind, bool)>;
+        let mut at: BTreeMap<(usize, usize, usize), Errs> = BTreeMap::new();
+        for (i, (ok, np, nq, nf, k)) in b.err_at.iter().enumerate() {
             if b.dead || (*np, *nq, *nf) != full {
+                let composed = b.composed_err_from.is_some_and(|c| c <= i);
                 at.entry((*np, *nq, *nf))
                     .or_default()
-                    .push((ok.clone(), k.stopping()));
+                    .push((ok.clone(), k.stopping(), composed));
             }
         }
         for ((np, nq, nf), oks) in at {
@@ -4051,7 +4070,7 @@ fn compile_staged(
                 b.pre[..np].to_vec(),
                 b.post[..nq].to_vec(),
                 fkey,
-                oks.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>(),
+                oks.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>(),
             );
             if !probes.insert(key) {
                 continue;
@@ -4060,7 +4079,10 @@ fn compile_staged(
             p.pre.truncate(np);
             p.post.truncate(nq);
             p.family.truncate(nf);
-            p.checks = oks;
+            // err_at only grows, so the errors raised inside the composition come last
+            p.composed_from = oks.iter().position(|(_, _, composed)| *composed);
+            p.composed_err_from = None;
+            p.checks = oks.into_iter().map(|(c, k, _)| (c, k)).collect();
             p.mult.clear();
             p.probe = true;
             // the branch's own slot runs its effects, after the guards that come before them
@@ -4153,8 +4175,7 @@ fn compile_staged(
             // slot stops the run once its guards hold, before any CONSTRAINT could prune it
             incomplete.push(format!("{label} ({})", missing.join(", ")));
             b.checks.clear();
-            let k = stage::overflow(stage::Why::Value, "Next", "a value for every variable");
-            b.checks.push(("false".into(), k));
+            b.checks.push(("false".into(), stage::Kind::Incomplete));
             writes.clear();
         } else {
             // an ACTION_CONSTRAINT prunes the transition as a CONSTRAINT prunes the state; its

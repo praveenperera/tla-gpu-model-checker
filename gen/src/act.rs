@@ -1218,13 +1218,15 @@ impl<'a> Gen<'a> {
     }
 
     // TLC (with tlc2.tool.impl.Tool.cdot) collects A's successors, each A followed by the
-    // conjuncts after the composition, counting each as generated, then takes B from each as
-    // the current state, starting again from the assignments made before the composition,
+    // conjuncts after the composition, then counts each as generated, then takes B from each
+    // as the current state, starting again from the assignments made before the composition,
     // and followed by those conjuncts again (Tool.java getNextStatesApplSwitch). A starts
     // from a state in which each variable assigned before the composition holds its current
-    // value (`s0.copyWith(s1)`), and all of A is searched before any B, so A's errors come
-    // first and no B hides one. ENABLED searches A alone and B with the conjuncts after it,
-    // and builds no successor of A
+    // value (`s0.copyWith(s1)`), and all of A is searched before any is counted or any B
+    // runs, so an error A raises stops the run with none of A's successors counted, and no B
+    // hides one. An error TLC raises anywhere in the composition is its general error
+    // (`composed_from`). ENABLED searches A alone and B with the conjuncts after it, and
+    // builds no successor of A
     fn enumerate_cdot(&self, a: &'a Ast, b: &'a Ast, env: &Env<'a>, br: Cx) -> R<Vec<Cx>> {
         if br.cdot_second || br.init {
             return Err("\\cdot inside the second action of \\cdot, or in Init".into());
@@ -1236,6 +1238,8 @@ impl<'a> Gen<'a> {
         }
         let inner = br.cdot_inner;
         let mut br = br;
+        br.composed_from.get_or_insert(br.checks.len());
+        br.composed_err_from.get_or_insert(br.err_at.len());
         br.no_family = true;
         br.act.fixed = true;
         let before = std::mem::take(&mut br.assigns);
@@ -1255,7 +1259,10 @@ impl<'a> Gen<'a> {
         br.walk = Walk::Successors;
         // A's successor is no step of the composition, so B compares the subscript
         let changed = std::mem::take(&mut br.changed);
+        // A's failures, then the successors of A it counts, as TLC counts them only once A
+        // is collected
         let mut firsts = Vec::new();
+        let mut ghosts = Vec::new();
         let mut mids = Vec::new();
         for ab in self.isolated(|| self.enumerate(a, env, br))? {
             // TLC's count for a composition inside A differs from one per branch
@@ -1288,17 +1295,29 @@ impl<'a> Gen<'a> {
                         carrier.dead = true;
                         firsts.push(carrier);
                     }
-                } else if !inner {
+                    mids.push(t);
+                    continue;
+                }
+                // the errors A raised on the way to t, which TLC meets collecting A, before
+                // it counts any successor of A; the branch's own slot runs its effects
+                if !t.err_at.is_empty() {
+                    let mut carrier = t.clone();
+                    carrier.dead = true;
+                    carrier.effects.clear_run();
+                    firsts.push(carrier);
+                }
+                if !inner {
                     let mut ghost = t.clone();
                     ghost.ghost = true;
                     ghost.rest_done = walk_rest;
                     ghost.label.push("(first of \\cdot)".into());
-                    firsts.push(ghost);
+                    ghosts.push(ghost);
                 }
                 mids.push(t);
             }
         }
         let mut out = firsts;
+        out.extend(ghosts);
         for t in mids {
             let mut b0 = t;
             let mid = std::mem::replace(&mut b0.assigns, before.clone());

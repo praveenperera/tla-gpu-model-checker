@@ -232,6 +232,23 @@ pub fn stopped(at: Option<Stop>) {
     }
 }
 
+/// Records a breadth-first search that stopped while it computed the initial states, having
+/// generated `generated` of them and found `distinct`, each queued as TLC queues it: TLC's
+/// totals there, at depth 1, where TLC reports no total of Init
+pub fn stopped_in_init(generated: u64, distinct: u64) {
+    let hook = hook();
+    let on = hook.is_none() && enabled();
+    let snapshot = Snapshot::Bfs { depth: 1, generated, distinct, queue: distinct, init: None, init_generated: None };
+    {
+        let mut l = LATEST.lock().unwrap_or_else(PoisonError::into_inner);
+        l.snapshot = Some(snapshot);
+        l.dirty = on;
+    }
+    if let Some(h) = hook {
+        h(Event::Count(snapshot));
+    }
+}
+
 /// The counts of the last level a breadth-first search started, as JSON: what TLC reports as
 /// its totals when the search stops on a violation or an error
 pub fn last_level() -> Option<Value> {

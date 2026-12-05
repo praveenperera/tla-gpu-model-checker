@@ -123,7 +123,20 @@ fn fault_code(kind: Kind) -> &'static str {
     match kind.stopping() {
         Kind::Assert => "FAULT_ASSERT",
         Kind::Error => "FAULT_EVAL",
-        Kind::Overflow(_) | Kind::Truncated | Kind::Constrained => "FAULT_OVERFLOW",
+        Kind::Overflow(_) | Kind::Incomplete | Kind::Truncated | Kind::Constrained => {
+            "FAULT_OVERFLOW"
+        }
+    }
+}
+
+/// The site a failed check `i` of kind `k` in slot `sl` leaves in `t[0]`: an error TLC raises
+/// inside an action composition is its general error, which no other error of Next is
+fn check_site(sl: &crate::Slot, i: usize, k: Kind) -> u64 {
+    match k.stopping() {
+        Kind::Error if sl.cx.composed_from.is_some_and(|c| c <= i) && i < sl.ac_from => {
+            crate::stage::COMPOSED_SITE
+        }
+        k => crate::stage::site_of(k),
     }
 }
 
@@ -151,16 +164,21 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
         .map(|c| c.ix)
         .filter(|&i| sl.cx.checks.get(i).is_some_and(|(_, k)| k.overflows()))
         .collect();
-    // each error check, and each check of a value cut short, in the order the conjunction
-    // evaluates them, so the first that fails names both the fault and the site, and an error
-    // that reads a cut value leaves the cut's site; they all come before any pruning, as what
-    // the pruning reads of a value cut short is wrong
-    let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind)> {
+    // each error check, each successor left incomplete, and each check of a value cut short,
+    // in the order the conjunction evaluates them, so the first that fails names both the
+    // fault and the site, and an error that reads a cut value leaves the cut's site; they all
+    // come before any pruning, as what the pruning reads of a value cut short is wrong, and
+    // TLC rejects an incomplete successor before its constraints
+    let stops_at = |i: usize| {
+        let k = sl.cx.checks[i].1;
+        k.raises() || k == Kind::Incomplete || cut_at.contains(&i)
+    };
+    let pick_stops = |range: std::ops::Range<usize>| -> Vec<(String, Kind, u64)> {
         range
-            .filter(|i| sl.cx.checks[*i].1.raises() || cut_at.contains(i))
+            .filter(|&i| stops_at(i))
             .map(|i| {
                 let (c, k) = &sl.cx.checks[i];
-                (format!("({c})"), *k)
+                (format!("({c})"), *k, check_site(sl, i, *k))
             })
             .collect()
     };
@@ -169,22 +187,22 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     let cons = pick(next, &|k| k.prunes());
     let action_cons = pick(action, &|k| k.prunes());
     // any other encoding check only fails to pack a successor, which a pruned one never needs
-    let ovf: Vec<(String, Kind)> = sl
+    let ovf: Vec<(String, Kind, u64)> = sl
         .cx
         .checks
         .iter()
         .enumerate()
-        .filter(|(i, (_, k))| k.overflows() && !cut_at.contains(i))
-        .map(|(_, (c, k))| (format!("({c})"), *k))
+        .filter(|&(i, (_, k))| k.overflows() && !stops_at(i))
+        .map(|(i, (c, k))| (format!("({c})"), *k, check_site(sl, i, *k)))
         .collect();
     let post: Vec<String> = sl.cx.post.iter().map(|c| format!("({c})")).collect();
     let mut roots: Vec<&str> = Vec::new();
     roots.extend(post.iter().map(|s| s.as_str()));
-    roots.extend(stops_next.iter().map(|(s, _)| s.as_str()));
+    roots.extend(stops_next.iter().map(|(s, _, _)| s.as_str()));
     roots.extend(cons.iter().map(|s| s.as_str()));
-    roots.extend(stops_action.iter().map(|(s, _)| s.as_str()));
+    roots.extend(stops_action.iter().map(|(s, _, _)| s.as_str()));
     roots.extend(action_cons.iter().map(|s| s.as_str()));
-    roots.extend(ovf.iter().map(|(s, _)| s.as_str()));
+    roots.extend(ovf.iter().map(|(s, _, _)| s.as_str()));
     if let Some(c) = &sl.constraint {
         roots.extend(c.checks.iter().map(|(s, _)| s.as_str()));
         roots.push(&c.holds);
@@ -281,11 +299,11 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     if sl.cx.probe {
         // an error TLC raises, or a value cut short that TLC reads, before evaluating the
         // branch's later guards, which may be false; each check leaves its own site
-        for (c, k) in &sl.cx.checks {
+        for (i, (c, k)) in sl.cx.checks.iter().enumerate() {
             writeln!(
                 o,
                 "{ind}    if !({c}) {{ t[0] = {}; break 'b (1 << 2) | OVERFLOW; }}",
-                crate::stage::site_of(k.stopping())
+                check_site(sl, i, *k)
             )
             .unwrap();
         }
@@ -301,23 +319,22 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     // cut short stops the run before anything reads it. The rest of the encoding is checked
     // last, as TLC has none and a pruned successor is never packed
     // the checks in order, so the first that fails names the fault and leaves its site; the
-    // hot path tells an error TLC raises apart only by its site, 0, so a run of them is one
-    // branch, and each encoding check is one of its own
-    let stop = |o: &mut String, xs: &[(String, Kind)]| {
+    // hot path tells errors TLC raises apart only by their site, 0 or COMPOSED_SITE, so a run
+    // of them with one site is one branch, and each encoding check is one of its own
+    let stop = |o: &mut String, xs: &[(String, Kind, u64)]| {
         if fault {
-            for (c, k) in xs {
+            for (c, k, _) in xs {
                 writeln!(o, "{ind}    if !{c} {{ break 'b {}; }}", fault_code(*k)).unwrap();
             }
             return;
         }
-        for run in xs.chunk_by(|(_, a), (_, b)| {
-            crate::stage::site_of(a.stopping()) == 0 && crate::stage::site_of(b.stopping()) == 0
-        }) {
-            let site = crate::stage::site_of(run[0].1.stopping());
-            let c = if site == 0 {
+        let raised = |k: Kind| k.stopping().raises();
+        for run in xs.chunk_by(|(_, a, sa), (_, b, sb)| sa == sb && raised(*a) && raised(*b)) {
+            let site = run[0].2;
+            let c = if raised(run[0].1) {
                 format!(
                     "({})",
-                    conj(&run.iter().map(|(c, _)| c.clone()).collect::<Vec<_>>())
+                    conj(&run.iter().map(|(c, _, _)| c.clone()).collect::<Vec<_>>())
                 )
             } else {
                 run[0].0.clone()
@@ -344,7 +361,12 @@ fn slot_body(m: &Model, k: usize, ind: &str, body: Body) -> String {
     if let Some(c) = &sl.constraint {
         // an error evaluating the CONSTRAINT, which TLC raises too: the first check that fails
         // names it
-        stop(&mut o, &c.checks);
+        let checks: Vec<_> = c
+            .checks
+            .iter()
+            .map(|(c, k)| (c.clone(), *k, crate::stage::site_of(k.stopping())))
+            .collect();
+        stop(&mut o, &checks);
         if c.holds != "true" {
             prune(&mut o, &[format!("({})", c.holds)]);
         }
@@ -495,7 +517,7 @@ fn pruned_fn(k: usize, sl: &Slot, p: &Pruned) -> String {
         for (c, k) in oks {
             let bits = match k.stopping() {
                 Kind::Assert => "INV_EVAL_ERROR | INV_OVERFLOW",
-                Kind::Overflow(_) => "INV_OVERFLOW",
+                Kind::Overflow(_) | Kind::Incomplete => "INV_OVERFLOW",
                 _ => "INV_EVAL_ERROR",
             };
             writeln!(
@@ -1113,7 +1135,7 @@ pub const FAULT_ASSERT: u32 = 3;
         for (ok, k) in c.checks.iter().rev() {
             status = format!(
                 "if !{ok} {{\n        {}\n    }} else {status}",
-                u64::from(crate::stage::site_of(k.stopping())) + 2
+                crate::stage::site_of(k.stopping()) + 2
             );
         }
         writeln!(o, "    {status}\n}}\n").unwrap();

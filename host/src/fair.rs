@@ -383,6 +383,9 @@ struct FirstSink<'a, P: Spec> {
     checks: PrunedChecks,
     /// Whether the last event was `generated`, for the successor the next event is about
     building: bool,
+    /// Whether the overflow that stopped the search took back the count of the successor it
+    /// was building, which `overflow_counts` may give back
+    uncounted: bool,
 }
 
 impl<P: Spec> FirstSink<'_, P> {
@@ -462,6 +465,7 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
         // TLC never generates the successor whose evaluation raised its error
         if !self.failed() && std::mem::take(&mut self.building) {
             self.f.gen_all -= 1;
+            self.uncounted = true;
         }
         self.stop(SafetyStop::Overflow);
     }
@@ -509,6 +513,7 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             f: Firsts::default(),
             checks,
             building: false,
+            uncounted: false,
         };
         let target = d + 1 == depth;
         for (i, s) in level.iter().enumerate() {
@@ -517,6 +522,9 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             sink.cur_fps.clear();
             if P::successors(s, false, &mut sink) == 0 && deadlock {
                 sink.stop(SafetyStop::Deadlock);
+            }
+            if std::mem::take(&mut sink.uncounted) && crate::generated::overflow_counts::<P>(s) {
+                sink.f.gen_all += 1;
             }
             // finish this source state's temporal graph checks before expanding the next,
             // keeping each solution's action, source-state and tableau checks together

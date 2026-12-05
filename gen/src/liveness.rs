@@ -16,7 +16,7 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup, witness_groups};
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use warpspec_syntax::lower::Ast;
 
 /// A temporal formula in negation normal form over the model's atoms
@@ -443,7 +443,8 @@ pub struct Fair {
 pub struct Live<'a> {
     pub state: Vec<Atom<'a>>,
     pub step: Vec<Atom<'a>>,
-    /// `[]P` conjuncts, checked as invariants: the property's name, P and its scope
+    /// `[]P` conjuncts, checked as invariants: the name TLC reports P's violation by, P and
+    /// its scope
     pub invs: Vec<(String, &'a Ast, Env<'a>)>,
     /// state predicates checked on the initial states: the property's name and the atom
     pub inits: Vec<(String, usize)>,
@@ -456,6 +457,10 @@ pub struct Live<'a> {
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
     /// such as `<>[][A]_v`, conjoined into every check
     pub assume: Vec<Tf>,
+    /// The bodies of the LET definitions a property's conjuncts were unfolded through, which
+    /// TLC names a conjunct by as it does a module's definitions, unlike an argument bound to
+    /// an operator's parameter
+    pub let_defs: HashSet<*const Ast>,
 }
 
 /// A temporal PROPERTY conjunct
@@ -1650,11 +1655,12 @@ impl<'a> Live<'a> {
             // action-level conjunct is named by the innermost definition, and an argument
             // reached through a parameter keeps the name of the call it was passed to
             _ => {
+                if let Ast::Let(defs, _) = a {
+                    self.let_defs
+                        .extend(defs.iter().map(|d| &d.body as *const Ast));
+                }
                 if let Some((b, e)) = Self::unfold(g, a, env)? {
-                    let def = match a {
-                        Ast::Ident(n) | Ast::Apply(n, _) if lookup(env, n).is_none() => n,
-                        _ => inner,
-                    };
+                    let def = self.def_name(g, a, env).unwrap_or(inner);
                     return self.conjunct(g, name, def, b, &e, top);
                 }
             }
@@ -1702,8 +1708,15 @@ impl<'a> Live<'a> {
                         );
                         self.actions.push((inner.to_string(), k));
                     }
+                    // TLC names the invariant by the definition P applies with no
+                    // arguments, as in `[](Inv)`, else by the innermost definition the box
+                    // came from (`SpecProcessor.processConfigProps`)
                     p if Self::level(g, p, env) == Level::State => {
-                        self.invs.push((name.to_string(), p, env.clone()));
+                        let def = match p {
+                            Ast::Ident(_) => self.def_name(g, p, env).unwrap_or(inner),
+                            _ => inner,
+                        };
+                        self.invs.push((def.to_string(), p, env.clone()));
                     }
                     _ => self.temporal(g, name, a, env)?,
                 },
@@ -1711,6 +1724,27 @@ impl<'a> Live<'a> {
             },
         }
         Ok(())
+    }
+
+    /// The definition the name or call `a` applies, a module's or a LET's, which TLC names a
+    /// conjunct it unfolds by; none for an operator parameter, whose argument keeps the name of
+    /// the call it was passed to
+    fn def_name(&self, g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> Option<&'a str> {
+        let (Ast::Ident(n) | Ast::Apply(n, _)) = a else {
+            return None;
+        };
+        match lookup(env, n) {
+            None => {
+                let d = g.subst.get(n).map_or(n.as_str(), String::as_str);
+                (!g.vars.contains(n) && g.defs.contains_key(d)).then_some(n.as_str())
+            }
+            Some(Bind::Lazy(b, _) | Bind::Op(_, _, b, _))
+                if self.let_defs.contains(&(*b as *const Ast)) =>
+            {
+                Some(n)
+            }
+            Some(_) => None,
+        }
     }
 
     /// Adds the temporal conjunct `a` of PROPERTY `name`

@@ -54,3 +54,9 @@ mod successor_order;
 
 #[path = "soundness_audit/primed_split.rs"]
 mod primed_split;
+
+#[path = "soundness_audit/composition.rs"]
+mod composition;
+
+#[path = "soundness_audit/property_names.rs"]
+mod property_names;

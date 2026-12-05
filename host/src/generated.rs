@@ -201,6 +201,26 @@ pub const TRUNCATED_SITE: u64 = u64::MAX - 1;
 /// failed and no layout flag widens; no entry of the generator's `site:` table
 pub const FORK_SITE: u64 = u64::MAX - 2;
 
+/// The overflow site a model names for a successor that leaves a variable unassigned, which
+/// TLC generates and then rejects with its error; no entry of the generator's `site:` table
+pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+
+/// The overflow site a model names for an error TLC raises inside an action composition
+/// `A \cdot B`, which TLC reports as its general error; no entry of the generator's `site:`
+/// table
+pub const COMPOSED_SITE: u64 = u64::MAX - 4;
+
+/// Whether the build that overflowed from `s`, the first in Next's order, is a successor TLC
+/// generates and then rejects, one that leaves a variable unassigned, which counts as
+/// generated where one whose evaluation raised an error does not. It expands `s` again, so a
+/// sink asks only once the model's `successors` returned, and with no effect
+pub(crate) fn overflow_counts<P: Spec>(s: &P::St) -> bool {
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    let action = P::overflow_action(s, crate::trace::PrunedChecks::Unchecked);
+    crate::rt::mute(was);
+    matches!(action, Some(OverflowAction::Slot { site: Some(INCOMPLETE_SITE), .. }))
+}
+
 /// The action of Next that overflowed from a state, as far as the model can name it
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum OverflowAction {
@@ -757,15 +777,12 @@ pub(crate) enum StopReplay {
 /// Stops a level past Init with error bits `err` and lowest failing invariant code `inv` on the
 /// first failure TLC meets in that level, recording TLC's totals there (`stopped_bfs`) and
 /// returning that failure as `Stopped`. `find` replays the level on one worker in TLC's order
-/// when the level has a spec error and no runtime operators. If replay is unavailable past
-/// `RECOUNT_STATES` and the level's failures could disagree on which TLC reports first, stops
-/// with an explicit error instead of guessing
+/// when the level has a spec error, with no effect ([`replay_quietly`]). If replay is
+/// unavailable past `RECOUNT_STATES` and the level's failures could disagree on which TLC
+/// reports first, stops with an explicit error instead of guessing
 pub(crate) fn check_level_stop<P: Spec>(err: u64, inv: u32, multi_inv: bool, find: impl FnOnce() -> StopReplay) -> Result<()> {
     if Cause::of::<P>(err, inv)?.is_none() {
         return check_err(err);
-    }
-    if P::meta().runtime.is_some() {
-        return check::<P>(err, inv);
     }
     match find() {
         StopReplay::Found(found) => {
@@ -823,6 +840,9 @@ struct OrderSink<'a, P: Spec> {
     generated: u64,
     /// Whether the last event was `generated`, for the successor the next event is about
     building: bool,
+    /// Whether the overflow that stopped the level took back the count of the successor it
+    /// was building, which [`overflow_counts`] may give back
+    uncounted: bool,
     added: u64,
     stop: Option<SafetyStop>,
     /// Whether the failing state is a new one, which TLC adds before it checks it but never
@@ -861,6 +881,7 @@ impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
         // the layout's limit is the layout's, which a wider one settles
         if self.stop.is_none() && std::mem::take(&mut self.building) {
             self.generated -= 1;
+            self.uncounted = true;
         }
         self.stop.get_or_insert(SafetyStop::Overflow);
     }
@@ -885,16 +906,19 @@ impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
 /// TLC's error, or, with `deadlock`, a state with no successor. `start` is the depth and the
 /// search's generated and distinct counts as the level started, and `new(fp)` whether a kept
 /// successor's fingerprint was first found in this level. The level's new states are kept
-/// when `keep`. The model has no TLC runtime operator, so the run has no effect
+/// when `keep`. A model with TLC's runtime operators runs it inside [`replay_quietly`], so it
+/// has no effect
 pub(crate) fn run_level<'s, P: Spec>(level: impl IntoIterator<Item = &'s P::St>, width: u64, start: (u64, u64, u64), new: &dyn Fn(u64) -> bool, keep: bool, deadlock: bool) -> LevelRun<P::St>
 where
     P::St: 's,
 {
-    debug_assert!(P::meta().runtime.is_none());
-    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, added: 0, stop: None, stop_added: false };
+    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, uncounted: false, added: 0, stop: None, stop_added: false };
     for (i, s) in level.into_iter().enumerate() {
         if P::successors(s, false, &mut sink) == 0 && deadlock && sink.stop.is_none() {
             sink.stop = Some(SafetyStop::Deadlock);
+        }
+        if std::mem::take(&mut sink.uncounted) && overflow_counts::<P>(s) {
+            sink.generated += 1;
         }
         if let Some(stop) = sink.stop {
             let (depth, generated, distinct) = start;
@@ -915,14 +939,43 @@ where
 /// level's states in memory, on one worker
 const RECOUNT_STATES: u64 = 1 << 22;
 
+/// Runs `replay`, which explores states the search already explored, as the search ran them
+/// but with no effect, for a model with TLC's runtime operators: no print, and the registers
+/// from `regs`, as the search had them where the replay starts, with the writes on so each
+/// state reads what the search read there. A model that writes no register needs no `regs`.
+/// Puts the effects and TLCGet("level") back as they were after
+pub(crate) fn replay_quietly<P: Spec, R>(regs: Option<&std::collections::BTreeMap<i64, i64>>, replay: impl FnOnce() -> R) -> R {
+    if P::meta().runtime.is_none() {
+        return replay();
+    }
+    let level = crate::rt::level();
+    let was = crate::rt::mute(crate::rt::Mute::All);
+    if let Some(r) = regs {
+        crate::rt::restore(r);
+        crate::rt::mute(crate::rt::Mute::Prints);
+    }
+    let out = replay();
+    crate::rt::mute(was);
+    crate::rt::set_level(u64::try_from(level).unwrap_or(0));
+    out
+}
+
 /// The first failure a one-worker search from Init meets, with TLC's totals there, for a
-/// search that no longer holds the failing level's states (`--compact`, `--spill`)
+/// search that no longer holds the failing level's states or did not expand it in TLC's order
+/// (`--compact`, `--spill`, several workers). A model that writes TLC's registers cannot be
+/// searched again from Init, as its registers were Init's only once
 pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> StopReplay {
-    if P::meta().runtime.is_some() || init_pruned_inv::<P>() != 0 {
+    if P::meta().runtime.is_some_and(|r| r.one_worker) || init_pruned_inv::<P>() != 0 {
         return StopReplay::NoFailure;
     }
+    replay_quietly::<P, _>(None, || recount_from_init::<P>(deadlock))
+}
+
+/// [`recount_stop`] once its effects are off, setting TLCGet("level") as the search does
+fn recount_from_init<P: Spec>(deadlock: bool) -> StopReplay {
     let mut seen = std::collections::HashSet::new();
     let mut cur = Vec::new();
+    crate::rt::set_level(0);
     for s in P::init() {
         if seen.insert(P::fingerprint(s)) {
             if P::invariants_hold(s) != 0 {
@@ -937,6 +990,7 @@ pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> StopReplay {
             return StopReplay::TooLarge;
         }
         depth += 1;
+        crate::rt::set_level(depth);
         let start = (depth, generated, seen.len() as u64);
         match run_level::<P>(&cur, cur.len() as u64, start, &|fp| !seen.contains(&fp), true, deadlock) {
             LevelRun::Stopped(s) => return StopReplay::Found(s),
@@ -2088,7 +2142,9 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
         if err & ERR_DEADLOCK != 0 {
             check_level_stop::<P>(err, inv, P::meta().invariant_names.len() > 1, || {
                 if threads == 1 {
-                    match run_level::<P>(cur.iter().flatten(), width as u64, (tot.depth, gen_all0, tot.distinct), &|fp| !v.has(fp), false, deadlock) {
+                    // --compact refuses a model that writes TLC's registers
+                    let run = || run_level::<P>(cur.iter().flatten(), width as u64, (tot.depth, gen_all0, tot.distinct), &|fp| !v.has(fp), false, deadlock);
+                    match replay_quietly::<P, _>(None, run) {
                         LevelRun::Stopped(s) => StopReplay::Found(s),
                         LevelRun::Done { .. } => StopReplay::NoFailure,
                     }
@@ -2845,6 +2901,8 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             crate::progress::level(tot.depth, tot.gen_all, tot.distinct, width);
         }
         crate::rt::set_level(tot.depth);
+        // TLC's registers as the level starts, which a replay of the level reads again
+        let regs = P::meta().runtime.filter(|r| r.one_worker).map(|_| crate::rt::snapshot());
 
         let chunks: Vec<(usize, usize)> = cur.iter().enumerate().flat_map(|(g, v)| (0..v.len()).step_by(CHUNK).map(move |a| (g, a))).collect();
         let mut part = Part::<P::St>::default();
@@ -3005,13 +3063,16 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
         // a level's errors stop the run once all of it has run, whichever worker found them,
         // replaying in TLC's one-worker order so verdict, trace and totals agree: on one worker
         // `cur` is already in that order (with new states in `part.next` and `part.pending`);
-        // with several workers, recount from Init so worker chunk order cannot change the stop
+        // with several workers, recount from Init so worker chunk order cannot change the stop.
+        // A model with runtime operators halted at its first failure, admitting nothing after
+        // it, so the replay stops there too, with no effect
         if !seed {
             check_level_stop::<P>(part.err, part.inv, P::meta().invariant_names.len() > 1, || {
                 if threads == 1 {
                     let mut new: std::collections::HashSet<u64> = part.next.iter().flatten().map(P::fingerprint).collect();
                     new.extend(table.lacks::<P>(&part.pending, threads).into_iter().map(P::fingerprint));
-                    match run_level::<P>(cur.iter().flatten(), width, (tot.depth, tot.gen_all, tot.distinct), &|fp| new.contains(&fp), false, deadlock) {
+                    let run = || run_level::<P>(cur.iter().flatten(), width, (tot.depth, tot.gen_all, tot.distinct), &|fp| new.contains(&fp), false, deadlock);
+                    match replay_quietly::<P, _>(regs.as_ref(), run) {
                         LevelRun::Stopped(s) => StopReplay::Found(s),
                         LevelRun::Done { .. } => StopReplay::NoFailure,
                     }

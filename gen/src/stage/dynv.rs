@@ -901,7 +901,7 @@ impl Gen<'_> {
         // raises them
         let rank = |k: &Kind| match k {
             Kind::Error => 0,
-            Kind::Overflow(_) => 1,
+            Kind::Overflow(_) | Kind::Incomplete => 1,
             Kind::Constrained => 2,
             Kind::Truncated => 3,
             Kind::Assert => 4,

@@ -463,7 +463,7 @@ P == []<> F
             let out = run(&args);
             let v = json(&out);
             let at = format!("AtomInitProgress {b} {extra:?}: {v}");
-            assert_eq!(out.status.code(), Some(76), "{at}");
+            assert_eq!(out.status.code(), Some(255), "{at}");
             assert_eq!(v["result"], "error", "{at}");
             assert_eq!(stopped(&v), (3, 1, 0, 1), "{at}");
             assert_eq!(v["runner"]["stopped_bfs"]["init"], 1, "{at}");
@@ -487,5 +487,108 @@ P == []<> F
             text.contains("The depth of the complete state graph search is 1."),
             "{at}"
         );
+    }
+}
+
+/// A spec, its cfg, the storage modes it runs under, TLC's totals and the trace's x
+type Ordered<'a> = (
+    &'a str,
+    &'a Path,
+    &'a Path,
+    &'a [&'a [&'a str]],
+    (u64, u64, u64, u64),
+    &'a [i64],
+);
+
+/// A search in TLC's order, as a model with TLC's runtime operators runs, stops with TLC's
+/// totals at the failure, not those of the level as it started. `LiveFirst` prints in the
+/// disjunct after the one whose new x = 2 fails Inv, so TLC stops before it prints, with
+/// (3, 3, 1, 2) and trace 0 -> 2, with its liveness PROPERTY or without it (`SafeFirst`).
+/// `CdotConstraintLevel`'s ACTION_CONSTRAINT reads `TLCGet("level")'`, and its x = 2 fails
+/// Inv two levels down, (3, 3, 0, 3) and trace 0 -> 1 -> 2. In memory, in the compact set and
+/// spilled, with and without a trace
+#[test]
+fn an_ordered_search_reports_tlcs_totals_at_the_failure() {
+    let regress = crate::harness::repo().join("specs/regress");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let live_first = std::fs::read_to_string(regress.join("LiveFirst.tla")).expect("LiveFirst");
+    let safe_first = live_first.replace("MODULE LiveFirst", "MODULE SafeFirst");
+    let (safe_p, safe_f) = write_spec(
+        dir.path(),
+        "SafeFirst",
+        &safe_first,
+        "INIT Init\nNEXT Next\nINVARIANT Inv\n",
+    );
+    let safety: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--compact", "64"],
+        &["--compact", "64", "--no-trace"],
+        &["--compact", "64", "--spill", spill, "--spill-ram", "0"],
+    ];
+    let liveness: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--spill", spill, "--spill-ram", "0"],
+        &["--spill", spill, "--spill-ram", "0", "--no-trace"],
+    ];
+    let level = regress.join("CdotConstraintLevel.tla");
+    let level_cfg = regress.join("CdotConstraintLevel.cfg");
+    let live_p = regress.join("LiveFirst.tla");
+    let live_f = regress.join("LiveFirst.cfg");
+    let cases: [Ordered; 3] = [
+        (
+            "LiveFirst",
+            &live_p,
+            &live_f,
+            liveness,
+            (3, 3, 1, 2),
+            &[0, 2],
+        ),
+        ("SafeFirst", &safe_p, &safe_f, safety, (3, 3, 1, 2), &[0, 2]),
+        (
+            "CdotConstraintLevel",
+            &level,
+            &level_cfg,
+            safety,
+            (3, 3, 0, 3),
+            &[0, 1, 2],
+        ),
+    ];
+    for b in BACKENDS {
+        for (name, p, f, modes, totals, xs) in cases {
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(p),
+                    arg(f),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(12), "{at}");
+                assert_eq!(v["violation"]["property"], "Inv", "{at}");
+                assert_eq!(stopped(&v), totals, "{at}");
+                if !extra.contains(&"--no-trace") {
+                    let want: Vec<Value> = xs.iter().map(|x| json!(x)).collect();
+                    assert_eq!(trace(&v), want, "{at}");
+                }
+                // TLC stops before the disjunct after the failing one prints; the compact set
+                // still expands the failing level whole before it replays it, a known gap
+                if !extra.contains(&"--compact") {
+                    assert_eq!(v["prints"], json!([]), "{at}");
+                }
+            }
+        }
     }
 }

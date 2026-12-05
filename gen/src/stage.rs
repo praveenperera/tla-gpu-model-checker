@@ -167,6 +167,10 @@ pub enum Kind {
     Truncated,
     /// outside the encoding: the run must stop with an error, which names the site
     Overflow(SiteId),
+    /// a successor that leaves a variable unassigned, which TLC generates and then rejects
+    /// with its error (exit 75), at [`INCOMPLETE_SITE`]: placed and merged as an encoding
+    /// check, which no wider layout settles
+    Incomplete,
     /// an error TLC raises while building the successor, such as a function applied outside
     /// its domain: the run stops even if a CONSTRAINT or ACTION_CONSTRAINT would prune the
     /// successor
@@ -184,6 +188,7 @@ pub enum CheckClass {
     Constrained,
     Truncated,
     Overflow(Why),
+    Incomplete,
     Error,
     Assert,
 }
@@ -205,6 +210,7 @@ impl Kind {
         match self {
             Kind::Truncated => cut(),
             Kind::Overflow(site) => Kind::Overflow(site),
+            Kind::Incomplete => Kind::Incomplete,
             Kind::Assert => Kind::Assert,
             Kind::Error | Kind::Constrained => Kind::Error,
         }
@@ -212,7 +218,7 @@ impl Kind {
 
     /// Whether a failed check of this kind leaves the encoding, whatever its site
     pub fn overflows(self) -> bool {
-        matches!(self, Kind::Overflow(_))
+        matches!(self, Kind::Overflow(_) | Kind::Incomplete)
     }
 
     pub fn class(self) -> CheckClass {
@@ -222,6 +228,7 @@ impl Kind {
             Kind::Overflow(id) => {
                 CheckClass::Overflow(SITES.with(|t| t.borrow().0[id.0 as usize - 1].why))
             }
+            Kind::Incomplete => CheckClass::Incomplete,
             Kind::Error => CheckClass::Error,
             Kind::Assert => CheckClass::Assert,
         }
@@ -358,6 +365,12 @@ pub struct Cx {
     pub over: Option<Rc<BTreeMap<String, V>>>,
     /// in the second action of `A \\cdot B`, which may not compose again
     pub cdot_second: bool,
+    /// The index in `checks` from which they are raised inside an action composition
+    /// `A \\cdot B`, whose errors TLC raises as its general error (`COMPOSED_SITE`)
+    pub composed_from: Option<usize>,
+    /// The index in `err_at` from which its errors are raised inside an action composition,
+    /// as `composed_from` is in `checks`
+    pub composed_err_from: Option<usize>,
     /// walking the conjuncts after an action of `A \\cdot B`, where TLC hands a composition's
     /// first successors to a vector that counts none as generated, so a composition there
     /// builds no ghost
@@ -507,11 +520,23 @@ impl StepLevels {
     }
 }
 
+/// The site a model names for a successor that leaves a variable unassigned
+/// ([`Kind::Incomplete`]), which TLC generates and then rejects; no entry of the site table.
+/// The host's and the trace readers' `INCOMPLETE_SITE`
+pub const INCOMPLETE_SITE: u64 = u64::MAX - 3;
+
+/// The site a model names for an error TLC raises inside an action composition `A \cdot B`,
+/// which TLC reports as its general error (exit 255) where the same error elsewhere in Next
+/// is its error computing a successor (exit 75); no entry of the site table. The host's and
+/// the trace readers' `COMPOSED_SITE`
+pub const COMPOSED_SITE: u64 = u64::MAX - 4;
+
 /// The overflow site a failed check of kind `k` leaves in `t[0]`: its entry in the site
-/// table, or 0 for an error TLC raises
-pub fn site_of(k: Kind) -> u32 {
+/// table, [`INCOMPLETE_SITE`], or 0 for an error TLC raises
+pub fn site_of(k: Kind) -> u64 {
     match k {
-        Kind::Overflow(site) => site.0,
+        Kind::Overflow(site) => u64::from(site.0),
+        Kind::Incomplete => INCOMPLETE_SITE,
         _ => 0,
     }
 }

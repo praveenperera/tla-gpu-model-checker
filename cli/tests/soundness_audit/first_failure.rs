@@ -400,7 +400,7 @@ fn constrained_and_cdot_states_before_first_action_failure_are_counted() {
 /// Expanding x = 1 generates x = 3, which divides by zero in P's state atom before expanding
 /// x = 2 in the same level generates x = 4 violating Inv. TLC stops on P's evaluation error
 /// (exit 255, 4 generated, 4 distinct, 2 on queue, depth 3, trace 0 -> 1); warpspec stops on
-/// evaluating P's atom (exit 76) rather than hiding it behind Inv (exit 12, trace 0 -> 2 -> 4)
+/// it too rather than hiding it behind Inv (exit 12, trace 0 -> 2 -> 4)
 const ATOM_THIS_LEVEL: &str = r"---- MODULE AtomThisLevel ----
 EXTENDS Integers
 VARIABLE x
@@ -433,9 +433,9 @@ fn an_earlier_source_states_atom_error_stops_before_a_later_invariant_in_the_sam
             let out = run(&args);
             let v = json(&out);
             let at = format!("{b} {extra:?}: {v}");
-            assert_eq!(out.status.code(), Some(76), "{at}");
+            assert_eq!(out.status.code(), Some(255), "{at}");
             assert_eq!(v["result"], "error", "{at}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+            assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
             assert!(v["violation"].is_null(), "{at}");
             assert!(v["trace"].is_null(), "{at}");
             assert!(
@@ -509,9 +509,9 @@ fn an_initial_tableau_atom_error_comes_before_the_initial_invariant() {
             let name = "InitGraphBeforeInv";
             let (code, v) = check(dir.path(), name, INIT_GRAPH_BEFORE_INV, cfg, b, extra);
             let at = format!("{b} {extra:?}: {v}");
-            assert_eq!(code, Some(76), "{at}");
+            assert_eq!(code, Some(255), "{at}");
             assert_eq!(v["result"], "error", "{at}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+            assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
             assert!(v["violation"].is_null(), "{at}");
             assert!(
                 v["error"]["message"]
@@ -548,14 +548,14 @@ P == <>((1 \div (x - x)) = 0)
 /// Once an initial state's tableau atom raises, TLC prints the error and computes Init again
 /// to find the expression that raised it, checking each state it already found and adding
 /// the rest to the liveness graph: a failed invariant there ends the replay and the run stops
-/// on the atom's error (TLC's exit 255, warpspec's 76), and an error there, Init's own or
+/// on the atom's error (exit 255), and an error there, Init's own or
 /// another state's atom's, is the run's error (TLC's exit 75)
 #[test]
 fn an_initial_tableau_atom_error_stops_where_tlcs_replay_of_init_does() {
     let dir = tempfile::tempdir().expect("temp dir");
     let cases = [
         ("InitAfterAtom", INIT_AFTER_ATOM, "", 75),
-        ("InitAfterAtom", INIT_AFTER_ATOM, "INVARIANT Inv\n", 76),
+        ("InitAfterAtom", INIT_AFTER_ATOM, "INVARIANT Inv\n", 255),
         ("TwoAtoms", TWO_ATOMS, "", 75),
         ("TwoAtoms", TWO_ATOMS, "INVARIANT Inv\n", 75),
     ];
@@ -568,7 +568,7 @@ fn an_initial_tableau_atom_error_stops_where_tlcs_replay_of_init_does() {
             let kind = if want == 75 {
                 "init_evaluation"
             } else {
-                "evaluation"
+                "liveness_evaluation"
             };
             assert_eq!(v["error"]["kind"], kind, "{at}");
             assert!(v["violation"].is_null(), "{at}");
@@ -591,7 +591,7 @@ Keep == x # 1
 ";
 
 /// TLC adds x = 0 to the liveness graph, whose tableau atom raises, before it checks the
-/// next initial state, so the run stops on the atom's error (TLC's exit 255, warpspec's 76)
+/// next initial state, so the run stops on the atom's error (exit 255)
 /// whether the CONSTRAINT prunes the x = 1 that fails Inv or keeps it: a pruned state's
 /// failed invariant never comes before an earlier kept state's tableau error. In memory and
 /// with the liveness graph spilled
@@ -606,8 +606,8 @@ fn a_kept_initial_states_tableau_error_comes_before_a_later_pruned_failure() {
                 let cfg = format!("INIT Init\nNEXT Next\nPROPERTY P\nINVARIANT Inv\n{constraint}");
                 let (code, v) = check(dir.path(), "InitOrderDiv", INIT_ORDER_DIV, &cfg, b, extra);
                 let at = format!("{constraint:?} {b} {extra:?}: {v}");
-                assert_eq!(code, Some(76), "{at}");
-                assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                assert_eq!(code, Some(255), "{at}");
+                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 assert!(
                     v["error"]["message"]
@@ -687,7 +687,7 @@ fn a_skipped_tableau_predicate_does_not_mask_an_invariant_or_pass() {
                 extra,
             );
             let at = format!("Short2 {b} {extra:?}: {v}");
-            assert_eq!(code, Some(76), "{at}");
+            assert_eq!(code, Some(255), "{at}");
             assert!(
                 v["error"]["message"]
                     .as_str()
@@ -704,7 +704,7 @@ fn a_skipped_tableau_predicate_does_not_mask_an_invariant_or_pass() {
                 extra,
             );
             let at = format!("Short3 {b} {extra:?}: {v}");
-            assert_eq!(code, Some(76), "{at}");
+            assert_eq!(code, Some(255), "{at}");
             assert!(
                 v["error"]["message"]
                     .as_str()
@@ -774,7 +774,7 @@ fn liveness_atom_errors_keep_each_solutions_checks_together() {
                 let cfg = format!("INIT Init\nNEXT {next}\nPROPERTIES {props}\n");
                 let (code, v) = check(dir.path(), "AtomOrder", ATOM_ORDER, &cfg, b, extra);
                 let at = format!("{next} [{props}] {b} {extra:?}: {v}");
-                assert_eq!(code, Some(76), "{at}");
+                assert_eq!(code, Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 assert!(

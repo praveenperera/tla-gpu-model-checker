@@ -23,8 +23,7 @@ Fails == <>(x = 1)
 ";
 
 /// TLC stops with its error evaluating the fairness condition on the initial state (exit
-/// 255), whether the PROPERTY holds or not; warpspec stops with an error evaluating it (exit
-/// 76, as for any error TLC raises evaluating a fairness condition), where `x + 1`, which
+/// 255), whether the PROPERTY holds or not, and so does warpspec, where `x + 1`, which
 /// --tlc-ints checks for overflow, once let it drop the branch and pass or report a violation
 #[test]
 fn an_error_in_a_fairness_subscript_stops_the_run() {
@@ -50,7 +49,7 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{property} {b} {extra:?}: {v}");
-                assert_eq!(out.status.code(), Some(76), "{at}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
             }
@@ -61,8 +60,9 @@ fn an_error_in_a_fairness_subscript_stops_the_run() {
 /// TLC's ENABLED takes each conjunct as an action: `x' = 0` leaves x unchanged, so the walk
 /// moves on to the disjunction, and its second branch divides by zero, TLC's error evaluating
 /// the fairness condition on the initial state (exit 255) whichever PROPERTY the cfg checks.
-/// warpspec stops with an error evaluating it (exit 76) where it once took `x' = 0` as the
-/// witness and passed `Stay` or reported `Reach` violated
+/// warpspec stops with the same error, and TLC's totals (2 generated, 1 distinct, none on the
+/// queue, depth 1), where it once took `x' = 0` as the witness and passed `Stay` or reported
+/// `Reach` violated
 #[test]
 fn a_fairness_witness_walks_on_past_an_unchanged_subscript() {
     let regress = crate::harness::repo().join("specs/regress");
@@ -87,7 +87,7 @@ fn a_fairness_witness_walks_on_past_an_unchanged_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{cfg} {b} {extra:?}: {v}");
-                assert_eq!(out.status.code(), Some(76), "{at}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 assert!(
@@ -96,6 +96,62 @@ fn a_fairness_witness_walks_on_past_an_unchanged_subscript() {
                         .is_some_and(|m| m.contains("ENABLED <<A>>_v")),
                     "{at}"
                 );
+            }
+        }
+    }
+}
+
+/// An error TLC raises evaluating a temporal PROPERTY's or fairness condition's atom as it
+/// adds a state or step to the liveness graph is its general error (exit 255), with its
+/// totals where the search stopped, on an initial state too: TLC 2.19's (generated, distinct,
+/// queue, depth) with one worker, in memory and spilled, with and without a trace
+#[test]
+fn a_liveness_atom_error_exits_255_with_tlcs_totals() {
+    let regress = crate::harness::repo().join("specs/regress");
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    let cases = [
+        ("LiveFairWalk", (2, 1, 0, 1)),
+        ("LiveInitPruneDiv", (2, 1, 1, 1)),
+        ("LiveSourceAtom", (5, 4, 1, 2)),
+        ("LiveSquareOrder", (2, 2, 1, 2)),
+    ];
+    let modes: &[&[&str]] = &[
+        &[],
+        &["--no-trace"],
+        &["--spill", spill, "--spill-ram", "0"],
+        &["--spill", spill, "--spill-ram", "0", "--no-trace"],
+    ];
+    for b in BACKENDS {
+        for (name, totals) in cases {
+            let spec = regress.join(format!("{name}.tla"));
+            let cfg = regress.join(format!("{name}.cfg"));
+            for extra in modes {
+                let _ = std::fs::remove_dir_all(spill);
+                let mut args = vec![
+                    "check",
+                    arg(&spec),
+                    arg(&cfg),
+                    "--cpu",
+                    "--threads",
+                    "1",
+                    "--cpu-backend",
+                    b,
+                    "--json",
+                ];
+                args.extend(*extra);
+                let out = run(&args);
+                let v = json(&out);
+                let at = format!("{name} {b} {extra:?}: {v}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
+                assert_eq!(v["result"], "error", "{at}");
+                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
+                assert!(v["error"]["atom"].is_string(), "{at}");
+                let s = &v["runner"]["stopped_bfs"];
+                let got = ["generated", "distinct", "queue", "depth"]
+                    .map(|k| s[k].as_u64().unwrap_or_else(|| panic!("{k}: {at}")));
+                assert_eq!(got, <[u64; 4]>::from(totals), "{at}");
             }
         }
     }
@@ -259,9 +315,9 @@ fn a_square_action_evaluates_its_action_before_its_subscript() {
                 let out = run(&args);
                 let v = json(&out);
                 let at = format!("{name} {b} {extra:?}: {v}");
-                assert_eq!(out.status.code(), Some(76), "{at}");
+                assert_eq!(out.status.code(), Some(255), "{at}");
                 assert_eq!(v["result"], "error", "{at}");
-                assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                assert_eq!(v["error"]["kind"], "liveness_evaluation", "{at}");
                 assert!(v["violation"].is_null(), "{at}");
                 let stopped = &v["runner"]["stopped_bfs"];
                 assert_eq!(stopped["generated"], 2, "{at}");
