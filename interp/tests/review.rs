@@ -912,13 +912,14 @@ fn seq_empty_stays_non_enumerable_while_keeping_membership_and_finiteness() {
         matches!(run("SeqEmptyInit"), Err(Stop::Unsupported(_))),
         "SeqEmptyInit: expected Unsupported"
     );
-    for name in ["SeqEmptyCard", "SeqEmptyEq"] {
-        let got = run(name);
-        assert!(
-            matches!(got, Err(Stop::MaybeEval(_))),
-            "{name}: expected MaybeEval, got {got:?}"
-        );
-    }
+    let got = run("SeqEmptyEq");
+    assert!(
+        matches!(got, Err(Stop::MaybeEval(_))),
+        "SeqEmptyEq: expected MaybeEval, got {got:?}"
+    );
+    // Cardinality is TLC's size(), which fails on Seq({}) whatever its members
+    let message = inv_error_on_init("SeqEmptyCard");
+    assert!(message.contains("Seq({})"), "{message}");
     assert_eq!(passed("SeqEmptyCompat"), (1, 2, 1));
 }
 
@@ -1212,4 +1213,91 @@ fn promotion_deadline_bounds_large_set_construction() {
         "5 ms budget ran for {:?}",
         start.elapsed()
     );
+}
+
+/// Asserts `name`'s invariant `Inv` fails to evaluate on an initial state, which is TLC's
+/// exit 75, returning the error's message
+fn inv_error_on_init(name: &str) -> String {
+    match run(name) {
+        Ok(Report {
+            verdict:
+                Verdict::InvariantError {
+                    invariant,
+                    message,
+                    initial: true,
+                },
+            ..
+        }) if invariant == "Inv" => message,
+        other => panic!("{name}: expected Inv to fail on an initial state, got {other:?}"),
+    }
+}
+
+#[test]
+fn to_string_fails_where_tlc_cannot_list_the_set_and_writes_large_sets_as_tlc_does() {
+    // TLC's ToString lists a set it holds described, failing where listing or counting it
+    // fails (TLC 2026.11.28: exit 75), where a message writes such a set as an expression
+    for name in [
+        "ToStringDynamic",
+        "ToStringCupNat",
+        "ToStringSubsetNat",
+        "ToStringFunSetNat",
+        "ToStringRecSetNat",
+        "ToStringProductNat",
+        "ToStringSeqDiff",
+        "ToStringFunSetNonSet",
+    ] {
+        let message = inv_error_on_init(name);
+        assert!(!message.is_empty(), "{name}");
+    }
+    // past TLC's enumBound, or SUBSET of 7 or more, TLC writes the expression in its own form
+    assert_eq!(passed("ToStringAsWritten"), (1, 2, 1));
+}
+
+#[test]
+fn cardinality_asks_each_part_its_size_as_tlc_does() {
+    // [0..2147483647 -> {0}] has one member, but TLC asks the domain its size first, which
+    // overflows its 32 bits; a product asks each factor whether it is empty, in order
+    for name in [
+        "FunSetDomainOverflow",
+        "FunSetDomainOverflowWide",
+        "FunSetRangeOverflow",
+        "ProductOverflowFirst",
+    ] {
+        let message = inv_error_on_init(name);
+        assert!(message.contains("2147483647"), "{name}: {message}");
+    }
+    assert_eq!(passed("ProductEmptyFirst"), (1, 2, 1));
+}
+
+#[test]
+fn membership_of_a_value_of_another_kind_is_tlcs_error() {
+    // TLC tests a value against Nat, STRING, an interval or a listed set only when it can
+    // compare it with their members
+    for name in [
+        "IntervalKind",
+        "NatKind",
+        "StringKind",
+        "EnumIntervalKind",
+        "ListedKindBool",
+        "ListedKindInt",
+    ] {
+        inv_error_on_init(name);
+    }
+    // the empty interval holds nothing, whatever the value, which TLC answers by how it
+    // built the set, so the interpreter refuses it rather than guess
+    assert!(
+        matches!(run("EmptyIntervalKind"), Err(Stop::Unsupported(_))),
+        "{:?}",
+        run("EmptyIntervalKind")
+    );
+}
+
+#[test]
+fn a_failure_closes_with_tlcs_totals_at_the_failure() {
+    // TLC 2026.11.28: x = 2 violates Inv after A(1) and A(2) are generated from x = 0, so
+    // 3 generated, 3 distinct, x = 1 left on the queue, depth 2
+    let r = run("TraceOrder").expect("TraceOrder checks");
+    assert_eq!(violated(Ok(r.clone())), "Inv");
+    assert_eq!(trace_states(&r), ["x=0", "x=2"]);
+    assert_eq!(totals(&r), (Some((1, 1)), 3, 3, 1, 2));
 }

@@ -64,3 +64,12 @@ mod cfg_reading;
 
 #[path = "soundness_audit/tier0_values.rs"]
 mod tier0_values;
+
+#[path = "soundness_audit/strict_text.rs"]
+mod strict_text;
+
+#[path = "soundness_audit/observed_sizes.rs"]
+mod observed_sizes;
+
+#[path = "soundness_audit/membership_kinds.rs"]
+mod membership_kinds;

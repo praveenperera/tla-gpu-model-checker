@@ -182,6 +182,136 @@ impl CV {
         }
     }
 
+    /// How many members TLC's `size()` counts in this constant set, raising the errors it
+    /// raises: an interval of more than 2^31 - 1 members, a count past TLC's 32-bit integers,
+    /// a set TLC cannot list (`Nat`, `Seq(S)`, `Nat \cup {0}`) and a value that is not a
+    /// set. This is what TLC observes, which differs from the mathematical size
+    /// [`CV::count`] gives: TLC asks the size or emptiness of each part of a set of
+    /// functions, records or tuples in its own order, so `Cardinality([0..2147483647 -> {0}])`
+    /// fails on the domain's size although it is 1. A set the generator cannot count as TLC
+    /// does is refused
+    pub fn tlc_size(&self) -> R<u64> {
+        const MAX: u64 = i32::MAX as u64;
+        let over = || {
+            eval_error(format!(
+                "Overflow when computing the number of elements in {self}: TLC's integers are 32-bit"
+            ))
+        };
+        let sym = match self {
+            CV::Set(xs) => return Ok(xs.len() as u64),
+            CV::Sym(sym) => sym,
+            _ => {
+                return Err(eval_error(format!(
+                    "Attempted to compute the number of elements of {self}, which is not a set"
+                )));
+            }
+        };
+        match &**sym {
+            Sym::Interval(lo, hi) => {
+                let n = self.count().expect("an interval has a count");
+                if n > MAX as u128 {
+                    return Err(eval_error(format!(
+                        "Size of interval value exceeds the maximum representable size (32bits): {lo}..{hi}."
+                    )));
+                }
+                Ok(n as u64)
+            }
+            Sym::Nat | Sym::Int | Sym::Str | Sym::Seq(_) | Sym::Any | Sym::Diff(..) => {
+                Err(eval_error(format!(
+                    "Attempted to compute the number of elements in {self}, which TLC cannot list"
+                )))
+            }
+            // the generator keeps a union described when a side is infinite, which TLC
+            // cannot list, or too large for it to list
+            Sym::Cup(xs) => {
+                for x in xs {
+                    if !x.finite()? {
+                        return Err(eval_error(format!(
+                            "Attempted to compute the number of elements in {self}, which TLC cannot list"
+                        )));
+                    }
+                }
+                Err(format!("the number of elements in the large union {self}"))
+            }
+            // TLC lists Permutations(S) when it builds it
+            Sym::Perms(_) => match self.count() {
+                Some(n) if n <= MAX as u128 => Ok(n as u64),
+                _ => Err(format!("the number of elements in {self}")),
+            },
+            Sym::Subset(b) => match b.tlc_size()? {
+                n if n >= 31 => Err(over()),
+                n => Ok(1 << n),
+            },
+            Sym::FuncSet(d, c) => {
+                if d.tlc_is_empty()? {
+                    return Ok(1);
+                }
+                if c.tlc_is_empty()? {
+                    return Ok(0);
+                }
+                let cn = c.tlc_size()?;
+                if cn == 1 {
+                    return Ok(1);
+                }
+                let dn = d.tlc_size()?;
+                // cn is at least 2 here, so this stops within 32 rounds
+                let mut n = 1u64;
+                for _ in 0..dn {
+                    n *= cn;
+                    if n > MAX {
+                        return Err(over());
+                    }
+                }
+                Ok(n)
+            }
+            Sym::RecSet(fs) => tlc_product_size(fs.iter().map(|(_, s)| s), &over),
+            Sym::Product(ss) => tlc_product_size(ss.iter(), &over),
+        }
+    }
+
+    /// Whether this constant set is empty as TLC's `isEmpty()` tells it, raising the errors it
+    /// raises: it asks an interval its size, which fails past 2^31 - 1 members, and fails on a
+    /// value that is not a set, on `Seq(S)` and on `Any`. A union or difference, which TLC
+    /// answers by listing as it built it, is refused
+    pub fn tlc_is_empty(&self) -> R<bool> {
+        let sym = match self {
+            CV::Set(xs) => return Ok(xs.is_empty()),
+            CV::Sym(sym) => sym,
+            _ => {
+                return Err(eval_error(format!(
+                    "Attempted to check whether {self} is empty, which is not a set"
+                )));
+            }
+        };
+        match &**sym {
+            Sym::Interval(..) => Ok(self.tlc_size()? == 0),
+            Sym::Nat | Sym::Int | Sym::Str | Sym::Subset(_) | Sym::Perms(_) => Ok(false),
+            Sym::Seq(_) | Sym::Any => Err(eval_error(format!(
+                "Attempted to check whether {self} is empty, which TLC does not answer"
+            ))),
+            Sym::FuncSet(d, c) => Ok(!d.tlc_is_empty()? && c.tlc_is_empty()?),
+            Sym::RecSet(fs) => {
+                for (_, s) in fs {
+                    if s.tlc_is_empty()? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Sym::Product(ss) => {
+                for s in ss {
+                    if s.tlc_is_empty()? {
+                        return Ok(true);
+                    }
+                }
+                Ok(false)
+            }
+            Sym::Cup(_) | Sym::Diff(..) => Err(format!(
+                "whether {self} is empty, which TLC answers by listing it as it built it"
+            )),
+        }
+    }
+
     /// Which representation of a function a value is, to break a tie between two of them
     fn fun_form(&self) -> u8 {
         match self {
@@ -553,6 +683,8 @@ impl CV {
                 Sym::Interval(lo, hi) => match self {
                     CV::Int(i) => Ok(*lo <= *i && *i <= *hi),
                     CV::Model(m) if model_type(m).is_none() => Ok(false),
+                    // TLC answers FALSE for an empty interval whatever the value
+                    _ if hi < lo => Ok(false),
                     _ => Err(eval_error(format!(
                         "{self} compared with the members of {s}"
                     ))),
@@ -918,4 +1050,25 @@ impl PartialEq for Univ {
     fn eq(&self, o: &Self) -> bool {
         self.list == o.list
     }
+}
+
+/// TLC's `size()` of a set of records or tuples with parts `parts`: 0 when one is empty, asked
+/// of each in order until one is, and otherwise their product, failing past 32 bits
+fn tlc_product_size<'a>(
+    parts: impl Iterator<Item = &'a CV> + Clone,
+    over: &dyn Fn() -> String,
+) -> R<u64> {
+    for s in parts.clone() {
+        if s.tlc_is_empty()? {
+            return Ok(0);
+        }
+    }
+    let mut n = 1u64;
+    for s in parts {
+        n *= s.tlc_size()?;
+        if n > i32::MAX as u64 {
+            return Err(over());
+        }
+    }
+    Ok(n)
 }

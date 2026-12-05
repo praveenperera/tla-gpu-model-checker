@@ -847,11 +847,46 @@ pub struct RunnerOutcome {
     pub prints: Vec<String>,
 }
 
-/// Where a breadth-first search stopped on a failure, the totals TLC closes with: tier 0
-/// counts them at the failure, as TLC does, and a compiled search gives its counts as the
-/// failing level started
+/// Breadth-first counts from a search a failure stopped, typed by where they were measured,
+/// so a compiled search's earlier snapshot is never taken for TLC's closing totals
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct StoppedBfs {
+pub enum StoppedBfs {
+    /// TLC's closing totals, counted at the failure as TLC counts them (tier 0): the failing
+    /// successor generated and distinct but not queued, the rest of the level queued
+    AtFailure(BfsTotals),
+    /// A compiled search's own counts from before the failure, as the failing level started
+    /// or as its property check kept them, which TLC's closing totals need not match
+    Compiled(BfsTotals),
+}
+
+impl StoppedBfs {
+    /// The counts, wherever they were measured
+    pub fn totals(&self) -> BfsTotals {
+        match *self {
+            StoppedBfs::AtFailure(t) | StoppedBfs::Compiled(t) => t,
+        }
+    }
+
+    /// TLC's closing totals, when these are they
+    pub fn at_failure(&self) -> Option<BfsTotals> {
+        match *self {
+            StoppedBfs::AtFailure(t) => Some(t),
+            StoppedBfs::Compiled(_) => None,
+        }
+    }
+
+    /// A compiled search's snapshot, when these are one
+    pub fn compiled(&self) -> Option<BfsTotals> {
+        match *self {
+            StoppedBfs::Compiled(t) => Some(t),
+            StoppedBfs::AtFailure(_) => None,
+        }
+    }
+}
+
+/// A breadth-first search's counts at one point
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct BfsTotals {
     /// The depth TLC reports
     pub depth: u64,
     pub generated: u64,
@@ -863,7 +898,7 @@ pub struct StoppedBfs {
 }
 
 /// The totals, with `init` null while Init was not done
-impl Serialize for StoppedBfs {
+impl Serialize for BfsTotals {
     fn serialize<S: Serializer>(&self, s: S) -> Result<S::Ok, S::Error> {
         let mut m = s.serialize_map(None)?;
         m.serialize_entry("depth", &self.depth)?;
@@ -878,7 +913,7 @@ impl Serialize for StoppedBfs {
     }
 }
 
-impl StoppedBfs {
+impl BfsTotals {
     /// The runner's `stopped_bfs` object
     fn of(v: &Value) -> Option<Self> {
         let u = |k: &str| v.get(k).and_then(Value::as_u64);
@@ -1013,17 +1048,17 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         let lasso_trace = v.get("counterexample").cloned();
         // a [][A]_v property's trace is a safety trace through the step that violates it
         let trace = v.get("trace").cloned();
-        // an error verdict carries no totals, so TLC's closing ones come from the search's, its
-        // depth the level of the step that failed, where the behavior ends
+        // an error verdict carries no totals, so the search's stand in for TLC's closing
+        // ones, its depth the level of the step that failed, where the behavior ends
         let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
         let stopped_bfs = match (&verdict, stats_of(v)) {
-            (Verdict::Error(_), Some(s)) => Some(StoppedBfs {
+            (Verdict::Error(_), Some(s)) => Some(StoppedBfs::Compiled(BfsTotals {
                 depth: s.depth.max(steps),
                 generated: s.generated,
                 distinct: s.distinct,
                 queue: 0,
                 init: Some(s.search.init),
-            }),
+            })),
             _ => None,
         };
         return RunnerOutcome {
@@ -1089,7 +1124,8 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
     let stopped_bfs = raw
         .as_ref()
         .and_then(|v| v.get("stopped_bfs"))
-        .and_then(StoppedBfs::of);
+        .and_then(BfsTotals::of)
+        .map(StoppedBfs::Compiled);
     RunnerOutcome {
         verdict,
         raw,

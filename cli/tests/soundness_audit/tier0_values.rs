@@ -60,15 +60,18 @@ fn tlc_eval_lists_an_interval_and_a_state_keeps_one_as_written() {
 
 #[test]
 fn a_cold_check_never_passes_a_spec_whose_evaluation_error_tier0_found() {
-    // `0 \notin {1, TRUE}` and TLCEval of a set TLC cannot list are TLC's errors (exit 75),
-    // which the compiled tier does not raise: tier 0 alone reports them, and a cold check
-    // stops rather than report the compiled pass
-    for module in ["TypedSetTail", "TlcEvalUnlisted"] {
-        let v = assert_tlc(module, "interp", &Tlc::Evaluation);
-        assert_eq!(v["tier0"]["outcome"], "checked", "{module}: {v}");
-        let v = assert_tlc(module, "auto", &Tlc::Stopped("runner"));
-        assert_eq!(v["tier0"]["outcome"], "declined", "{module}: {v}");
-    }
+    // `0 \notin {1, TRUE}` is TLC's error (exit 75), which the compiled tier does not raise:
+    // tier 0 alone reports it, and a cold check stops rather than report the compiled pass
+    let v = assert_tlc("TypedSetTail", "interp", &Tlc::Evaluation);
+    assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
+    let v = assert_tlc("TypedSetTail", "auto", &Tlc::Stopped("runner"));
+    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
+    // ToString of a set TLC cannot list is TLC's error, which both tiers raise
+    let v = assert_tlc("TlcEvalUnlisted", "interp", &Tlc::Evaluation);
+    assert_eq!(v["tier0"]["outcome"], "checked", "{v}");
+    let (code, v) = crate::support::check_fixture("TlcEvalUnlisted", "auto");
+    assert_eq!(code, Some(75), "{v}");
+    assert_eq!(v["tier0"]["outcome"], "declined", "{v}");
 }
 
 #[test]
@@ -121,10 +124,19 @@ fn enabled_level_singleton_range_set_limits_and_warm_parity_match_tlc() {
     assert_every_run("UnionMixedHit", &[], &Expect::everywhere(Tlc::Evaluation));
     assert_every_run("UnionLeftLarge", &[], &Expect::everywhere(Tlc::Evaluation));
     // deferred operand checks match TLC passes everywhere (tier0_only where gen refuses)
-    for module in ["FinitenessUnknownEmpty", "ProductBadSide", "RecordBadField"] {
-        assert_every_run(module, &[], &tier0_only(Tlc::Passed((1, 2, 1))));
-    }
-    for module in ["FuncSetBadRange", "SeqInBadBase"] {
+    assert_every_run(
+        "FinitenessUnknownEmpty",
+        &[],
+        &tier0_only(Tlc::Passed((1, 2, 1))),
+    );
+    // TLC counts `{} \X 7` and `[a : {}, b : 7]` at their empty first part, as the generator
+    // now does too
+    for module in [
+        "FuncSetBadRange",
+        "SeqInBadBase",
+        "ProductBadSide",
+        "RecordBadField",
+    ] {
         assert_every_run(module, &[], &Expect::everywhere(Tlc::Passed((1, 2, 1))));
     }
     // warm and cold auto agree with TLC on ToString(1..3) and CHOOSE over strings

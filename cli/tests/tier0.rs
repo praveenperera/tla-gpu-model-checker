@@ -995,12 +995,41 @@ fn a_cold_default_check_runs_tier_0_first() {
 /// report exit-0 success across forced `interp`, cold `auto`, or promoted fallback
 #[test]
 fn non_enumerable_subseteq_and_seq_empty_never_report_false_success() {
+    // `Cardinality(Seq({}))` is TLC's size() of a set it cannot count, which every tier
+    // raises as TLC does (exit 75)
+    let s = "interp/tests/specs/SeqEmptyCard.tla";
+    for (backend, env) in [
+        ("interp", None),
+        ("auto", None),
+        ("auto", Some(("WARPSPEC_TIER0_MAX_STATES", "0"))),
+    ] {
+        let mut cmd = tier0(&[
+            "check",
+            s,
+            "--cpu",
+            "--cpu-backend",
+            backend,
+            "--no-cache",
+            "--json",
+        ]);
+        cmd.envs(env);
+        let out = cmd.output().expect("run warpspec");
+        let v = json(&out);
+        assert_eq!(
+            out.status.code(),
+            Some(75),
+            "SeqEmptyCard {backend} {env:?}: {v}"
+        );
+        assert_eq!(
+            v["error"]["kind"], "evaluation",
+            "SeqEmptyCard {backend} {env:?}: {v}"
+        );
+    }
     for name in [
         "NatSubsetInt",
         "NatSubsetNat",
         "IntSubsetInt",
         "SeqEmptyInit",
-        "SeqEmptyCard",
         "SeqEmptyEq",
     ] {
         let s = format!("interp/tests/specs/{name}.tla");
@@ -1186,6 +1215,60 @@ fn tier0_gives_tlcs_verdict_trace_and_totals_on_the_r12_repros() {
         assert_eq!(out.status.code(), Some(code), "{backend}: {v}");
         if let Some(kind) = kind {
             assert_eq!(v["error"]["kind"], kind, "{backend}: {v}");
+        }
+    }
+}
+
+/// TLC's closing totals after a failure are tier 0's alone: a compiled search records its
+/// counts as the failing level started, which the JSON report carries apart as
+/// `compiled_bfs` and never as `stopped_bfs`
+#[test]
+fn stopped_bfs_holds_only_tlcs_totals_at_the_failure() {
+    let s = "interp/tests/specs/TraceOrder.tla";
+    let totals = |b: &serde_json::Value| {
+        let n = |k: &str| b[k].as_u64();
+        (n("generated"), n("distinct"), n("queue"), n("depth"))
+    };
+    // (backend, environment, whether tier 0 answers), TLC 2026.11.28 closing with 3
+    // generated, 3 distinct, 1 left on the queue at depth 2
+    type Env = &'static [(&'static str, &'static str)];
+    let runs: &[(&str, Env, bool)] = &[
+        ("interp", &[], true),
+        ("auto", &[], true),
+        ("auto", &[("WARPSPEC_TIER0_MAX_STATES", "0")], false),
+        ("jit", &[], false),
+    ];
+    for &(backend, env, tier0_answers) in runs {
+        let out = tier0(&[
+            "check",
+            s,
+            "--cpu",
+            "--no-cache",
+            "--json",
+            "--cpu-backend",
+            backend,
+        ])
+        .envs(env.iter().copied())
+        .output()
+        .expect("run warpspec");
+        let v = json(&out);
+        let at = format!("{backend} {env:?}: {v}");
+        assert_eq!(out.status.code(), Some(12), "{at}");
+        assert_eq!(v["violation"]["property"], "Inv", "{at}");
+        if tier0_answers {
+            assert_eq!(
+                totals(&v["stopped_bfs"]),
+                (Some(3), Some(3), Some(1), Some(2)),
+                "{at}"
+            );
+            assert!(v["compiled_bfs"].is_null(), "{at}");
+        } else {
+            assert!(v["stopped_bfs"].is_null(), "{at}");
+            assert_eq!(
+                totals(&v["compiled_bfs"]),
+                (Some(1), Some(1), Some(1), Some(1)),
+                "{at}"
+            );
         }
     }
 }

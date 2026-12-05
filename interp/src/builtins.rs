@@ -5,7 +5,7 @@ use std::rc::Rc;
 use crate::error::{Fault, R};
 use crate::eval::{Binding, Closure, Ctx, Effects, Env, Machine, Members, lookup};
 use crate::ir::{Bi, Expr};
-use crate::value::{self, Lazy, Value, is_unlisted, lazy_len};
+use crate::value::{self, Lazy, Value, is_unlisted};
 
 /// TLC's integers are 32-bit, and leaving that range is its error
 fn int(n: i64, what: &str) -> R<Value> {
@@ -362,18 +362,12 @@ impl<'p> Machine<'p> {
                     v.describe()
                 ))),
             },
+            // TLC's Cardinality is its size(), which asks the size of each part of a set
+            // of functions, records or tuples, failing on one TLC cannot count even where
+            // the cardinality would not need it
             Bi::Cardinality => match ev(0)? {
                 Value::Set(xs) => count(xs.len() as u64, "Cardinality"),
-                Value::Lazy(l) => match lazy_len(&l)? {
-                    Some(n) => count(n, "Cardinality"),
-                    None if is_unlisted(&l) => Err(Fault::maybe_eval(format!(
-                        "computing Cardinality of the non-enumerable set {}",
-                        Value::Lazy(l.clone())
-                    ))),
-                    None => Err(Fault::eval(
-                        "Overflow when computing Cardinality: TLC's integers are 32-bit",
-                    )),
-                },
+                v @ Value::Lazy(_) => count(value::tlc_size(&v)?, "Cardinality"),
                 v => Err(Fault::eval(format!(
                     "Attempted to compute the cardinality of {} {v}, which is not a set",
                     v.describe()
@@ -479,7 +473,7 @@ impl<'p> Machine<'p> {
             }
             Bi::ToString => {
                 let v = ev(0)?;
-                Ok(Value::Str(self.prog.interner.atom(&v.to_string())))
+                Ok(Value::Str(self.prog.interner.atom(&v.to_tla_string()?)))
             }
             Bi::TlcEval => tlc_eval(ev(0)?),
             Bi::JavaTime | Bi::RandomElement | Bi::Any => Err(Fault::unsupported(format!(

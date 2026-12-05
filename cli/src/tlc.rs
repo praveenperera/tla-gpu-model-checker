@@ -25,8 +25,8 @@ use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{GenFlags, Ints};
 use crate::java::ModulePath;
 use crate::outcome::{
-    self, EvalError, Found, InitTotals, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind,
-    StoppedBfs, Verdict,
+    self, BfsTotals, EvalError, Found, InitTotals, IntError, OverflowAt, OverflowSite, Raised,
+    Stop, StopKind, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report};
@@ -1582,22 +1582,22 @@ fn coverage(out: &mut Lines, draft: &Draft, clock: &Clock) {
 }
 
 /// The breadth-first totals TLC closes with: the search's, or, when a failure stopped it,
-/// its counts as the failing level started
-fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<StoppedBfs> {
+/// tier 0's at the failure or a compiled search's counts as the failing level started
+fn closing(verdict: &Verdict, draft: &Draft, searched: bool) -> Option<BfsTotals> {
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
     // so it prints neither Init's total nor the search's
     if matches!(verdict, Verdict::PropertyViolated { kind, .. } if kind == "initial") {
         return None;
     }
     match verdict.stats() {
-        Some(s) => Some(StoppedBfs {
+        Some(s) => Some(BfsTotals {
             depth: s.depth,
             generated: s.generated,
             distinct: s.distinct,
             queue: 0,
             init: Some(s.search.init),
         }),
-        None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs,
+        None if searched && draft.mode == Mode::Exhaustive => draft.stopped_bfs.map(|b| b.totals()),
         None => None,
     }
 }

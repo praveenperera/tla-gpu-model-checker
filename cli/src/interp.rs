@@ -25,7 +25,8 @@ use crate::check::{CheckOptions, Inputs};
 use crate::cpu_backend::{CpuBackend, CpuBackendChoice};
 use crate::generator::{self, AfterCheck, Ints, Lowering};
 use crate::outcome::{
-    EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind, StoppedBfs, Verdict,
+    BfsTotals, EvalError, InitTotals, Raised, SearchStats, Stats, Stop, StopKind, StoppedBfs,
+    Verdict,
 };
 use crate::report::Draft;
 use crate::runtime;
@@ -628,13 +629,13 @@ fn stopped(v: &warpspec_interp::Verdict, s: &warpspec_interp::Stats) -> Option<S
         V::Passed | V::Assumption { .. } => None,
         // TLC prints no totals for a violation on an initial state
         V::Violated { .. } | V::PropertyViolated { .. } if s.init.is_none() => None,
-        _ => Some(StoppedBfs {
+        _ => Some(StoppedBfs::AtFailure(BfsTotals {
             depth: s.depth,
             generated: s.generated,
             distinct: s.distinct,
             queue: s.queue,
             init: s.init.map(init_totals),
-        }),
+        })),
     }
 }
 

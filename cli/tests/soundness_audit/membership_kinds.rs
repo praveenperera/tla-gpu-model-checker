@@ -1,0 +1,30 @@
+//! Membership of a value TLC cannot compare with a set's members (TLC 2026.11.28). TLC tests a
+//! value against `Nat`, `Int`, `STRING`, a nonempty interval or a listed set only when it is
+//! of the members' kind or an untyped model value, and stops otherwise, as on
+//! `FALSE \in 0..1000001`. The generator once answered FALSE, so the compiled tiers and a warm
+//! check passed where TLC and a cold check stopped
+
+use crate::support::{Expect, Tlc, assert_every_run, assert_promoted};
+
+#[test]
+fn a_value_of_another_kind_is_tlcs_error_on_every_run() {
+    for module in [
+        "IntervalKind",
+        "NatKind",
+        "StringKind",
+        "EnumIntervalKind",
+        "ListedKindBool",
+        "ListedKindInt",
+    ] {
+        assert_every_run(module, &[], &Expect::everywhere(Tlc::Evaluation));
+        assert_promoted(module, &Tlc::Evaluation);
+    }
+    // an empty interval holds no value, which TLC answers without comparing; tier 0, which
+    // cannot tell how TLC built the set, refuses it
+    let compiled_answers = Expect {
+        tier0: Tlc::Refused,
+        compiled: Tlc::Passed((2, 4, 1)),
+        compact: Tlc::Passed((2, 4, 1)),
+    };
+    assert_every_run("EmptyIntervalKind", &[], &compiled_answers);
+}

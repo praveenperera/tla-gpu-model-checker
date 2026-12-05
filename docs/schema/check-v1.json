@@ -40,7 +40,11 @@
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stats" }]
     },
     "stopped_bfs": {
-      "description": "Where a breadth-first search stopped on a failure, the totals TLC closes with: tier 0 counts them at the failure, a compiled search as the failing level started. Null after a pass, and for an initial state that violates an invariant or property, after which TLC prints no totals",
+      "description": "The totals TLC closes with after a failure stopped a breadth-first search, counted at the failure as TLC counts them: the failing successor generated and distinct but not queued, the rest of the level queued. Only tier 0 counts these; null after a pass, for a compiled search (see `compiled_bfs`), and for an initial state that violates an invariant or property, after which TLC prints no totals",
+      "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stopped_bfs" }]
+    },
+    "compiled_bfs": {
+      "description": "A compiled search's own counts after a failure stopped it, as the failing level started or as its property check kept them. These are not TLC's closing totals, which count part of the failing level too; null after a pass and when tier 0 checked the spec (see `stopped_bfs`)",
       "oneOf": [{ "type": "null" }, { "$ref": "#/$defs/stopped_bfs" }]
     },
     "simulation": {

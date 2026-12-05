@@ -481,17 +481,34 @@ impl Value {
         }
     }
 
-    /// The value as TLC prints it
+    /// The value as TLC prints it in a message, a trace or `Print`, where a set TLC cannot
+    /// list prints as written
     pub fn write_tla(&self, out: &mut String) {
-        let list = |out: &mut String, open: &str, xs: &[Value], close: &str| {
+        // diagnostic writing has no step that fails
+        let written = self.write_as(out, Writing::Diagnostic);
+        debug_assert!(written.is_ok(), "diagnostic writing failed: {written:?}");
+    }
+
+    /// The value as TLC's `ToString` writes it: TLC lists a set it holds described before it
+    /// writes it, and fails where listing or counting it fails (`ToString(Nat \ {0})`), where
+    /// [`Value::write_tla`] writes such a set as an expression instead
+    pub fn to_tla_string(&self) -> R<String> {
+        let mut s = String::new();
+        self.write_as(&mut s, Writing::Strict)?;
+        Ok(s)
+    }
+
+    fn write_as(&self, out: &mut String, mode: Writing) -> R<()> {
+        let list = |out: &mut String, open: &str, xs: &[Value], close: &str| -> R<()> {
             out.push_str(open);
             for (i, x) in xs.iter().enumerate() {
                 if i > 0 {
                     out.push_str(", ");
                 }
-                x.write_tla(out);
+                x.write_as(out, mode)?;
             }
             out.push_str(close);
+            Ok(())
         };
         match self {
             Value::Bool(b) => out.push_str(if *b { "TRUE" } else { "FALSE" }),
@@ -500,8 +517,8 @@ impl Value {
             }
             Value::Str(s) => write_str_lit(out, s.as_str()),
             Value::Model(m) => out.push_str(m.as_str()),
-            Value::Set(xs) => list(out, "{", xs, "}"),
-            Value::Seq(xs) => list(out, "<<", xs, ">>"),
+            Value::Set(xs) => list(out, "{", xs, "}")?,
+            Value::Seq(xs) => list(out, "<<", xs, ">>")?,
             Value::Rec(fs) => {
                 out.push('[');
                 for (i, (n, v)) in fs.iter().enumerate() {
@@ -510,7 +527,7 @@ impl Value {
                     }
                     out.push_str(n.as_str());
                     out.push_str(" |-> ");
-                    v.write_tla(out);
+                    v.write_as(out, mode)?;
                 }
                 out.push(']');
             }
@@ -520,9 +537,9 @@ impl Value {
                     if i > 0 {
                         out.push_str(" @@ ");
                     }
-                    k.write_tla(out);
+                    k.write_as(out, mode)?;
                     out.push_str(" :> ");
-                    v.write_tla(out);
+                    v.write_as(out, mode)?;
                 }
                 out.push(')');
             }
@@ -537,18 +554,22 @@ impl Value {
                 Lazy::Strings => out.push_str("STRING"),
                 Lazy::Seq(s) => {
                     out.push_str("Seq(");
-                    s.write_tla(out);
+                    s.write_as(out, mode)?;
                     out.push(')');
                 }
-                // an unlisted set prints as written, since listing it fails and its failure
-                // prints the set
-                l if is_unlisted(l) => l.write_unlisted(out),
-                l => match materialize(l) {
-                    Ok(v) => v.write_tla(out),
-                    Err(_) => l.write_unlisted(out),
+                l => match mode {
+                    Writing::Strict => write_strict_lazy(out, l)?,
+                    // an unlisted set prints as written, since listing it fails and its
+                    // failure prints the set
+                    Writing::Diagnostic if is_unlisted(l) => l.write_unlisted(out),
+                    Writing::Diagnostic => match materialize(l) {
+                        Ok(v) => v.write_tla(out),
+                        Err(_) => l.write_unlisted(out),
+                    },
                 },
             },
         }
+        Ok(())
     }
 
     /// The value as the runner's JSON: sets and sequences as arrays, records as objects, a
@@ -1174,6 +1195,282 @@ fn nonempty(v: &Value) -> bool {
             Lazy::Diff(..) => false,
         },
         _ => false,
+    }
+}
+
+/// How a value is written: as TLC's `ToString` writes it, failing where TLC fails, or as TLC
+/// writes it in a message, a trace or `Print`, where it swallows a failure to list a set and
+/// writes the set as an expression
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Writing {
+    Strict,
+    Diagnostic,
+}
+
+/// TLC's `enumBound`: TLC lists a set of functions, records or tuples it writes when it has
+/// fewer members than this, and writes it as an expression otherwise
+const TLC_ENUM_BOUND: u64 = 2000;
+
+/// TLC lists `SUBSET S` it writes when `S` has fewer members than this, and writes it as
+/// `SUBSET S` otherwise
+const TLC_LISTED_SUBSET_BASE: u64 = 7;
+
+/// The lazy set `l`, other than an interval, `Nat`, `Int`, `STRING` or `Seq(S)`, as TLC's
+/// `ToString` writes it, with TLC's sizes deciding whether it is listed and TLC's syntax for
+/// the expression it writes otherwise
+fn write_strict_lazy(out: &mut String, l: &Lazy) -> R<()> {
+    let listed = |out: &mut String| materialize(l)?.write_as(out, Writing::Strict);
+    let written = |v: &Value, out: &mut String| v.write_as(out, Writing::Strict);
+    match l {
+        // TLC lists a union or difference to write it, which fails when a side it must
+        // list is infinite
+        Lazy::Cup(..) | Lazy::Diff(..) => {
+            if !finite(l)? {
+                return Err(Fault::eval(format!(
+                    "Attempted to enumerate {}, which TLC cannot list, to compute ToString",
+                    Value::Lazy(Rc::new(l.clone()))
+                )));
+            }
+            listed(out)
+        }
+        Lazy::Subset(s) => {
+            if tlc_size(s)? < TLC_LISTED_SUBSET_BASE {
+                return listed(out);
+            }
+            match s {
+                Value::Lazy(b) if matches!(**b, Lazy::Interval(..)) => {
+                    out.push_str("SUBSET (");
+                    written(s, out)?;
+                    out.push(')');
+                }
+                // TLC parenthesizes a base it holds as a difference or an intersection,
+                // which the interpreter lists as it builds it, so how TLC writes this set
+                // is not known here
+                Value::Set(_) => {
+                    return Err(Fault::unsupported(
+                        "ToString of SUBSET S for a listed S of 7 or more members, which TLC writes as it built S",
+                    ));
+                }
+                _ => {
+                    out.push_str("SUBSET ");
+                    written(s, out)?;
+                }
+            }
+            Ok(())
+        }
+        Lazy::FunSet(d, r) => {
+            // TLC's count, which stops multiplying past 32 bits rather than failing
+            let n = if tlc_is_empty(d)? {
+                1
+            } else {
+                let (dn, rn) = (tlc_size(d)?, tlc_size(r)?);
+                if rn <= 1 {
+                    rn
+                } else {
+                    let mut n = 1u64;
+                    for _ in 0..dn {
+                        if n > i32::MAX as u64 {
+                            break;
+                        }
+                        n *= rn;
+                    }
+                    n
+                }
+            };
+            if n < TLC_ENUM_BOUND {
+                return listed(out);
+            }
+            out.push('[');
+            written(d, out)?;
+            out.push_str(" -> ");
+            written(r, out)?;
+            out.push(']');
+            Ok(())
+        }
+        Lazy::RecSet(fs) => {
+            if strict_product_len(fs.iter().map(|(_, s)| s))? < TLC_ENUM_BOUND {
+                return listed(out);
+            }
+            out.push('[');
+            for (i, (n, s)) in fs.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                out.push_str(n.as_str());
+                out.push_str(": ");
+                written(s, out)?;
+            }
+            out.push(']');
+            Ok(())
+        }
+        Lazy::Product(ss) => {
+            if strict_product_len(ss.iter())? < TLC_ENUM_BOUND {
+                return listed(out);
+            }
+            out.push('(');
+            for (i, s) in ss.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(" \\X ");
+                }
+                written(s, out)?;
+            }
+            out.push(')');
+            Ok(())
+        }
+        Lazy::Interval(..) | Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) => {
+            unreachable!("Value::write_as writes these sets itself")
+        }
+    }
+}
+
+/// TLC's count of a set of records or tuples as its `ToString` takes it: 0 at the first empty
+/// part, and otherwise the product, which stops multiplying past 32 bits rather than failing
+fn strict_product_len<'a>(parts: impl Iterator<Item = &'a Value>) -> R<u64> {
+    let mut n = 1u64;
+    for s in parts {
+        let k = tlc_size(s)?;
+        if k == 0 {
+            return Ok(0);
+        }
+        if n <= i32::MAX as u64 {
+            n *= k;
+        }
+    }
+    Ok(n)
+}
+
+/// How many members TLC's `size()` counts in the set `v`, raising the errors it raises: an
+/// interval of more than 2^31 - 1 members, a count past TLC's 32-bit integers, a set TLC
+/// cannot list (`Nat`, `Seq(S)`, `Nat \ {0}`) and a value that is not a set. This is what TLC
+/// observes, which differs from the mathematical size [`lazy_len`] gives: TLC asks the size
+/// or emptiness of each part of a set of functions, records or tuples in its own order, so
+/// `Cardinality([0..2147483647 -> {0}])` fails on the domain's size although it is 1
+pub fn tlc_size(v: &Value) -> R<u64> {
+    const MAX: u64 = i32::MAX as u64;
+    let over = || {
+        Fault::eval(format!(
+            "Overflow when computing the number of elements in {v}: TLC's integers are 32-bit"
+        ))
+    };
+    let l = match v {
+        Value::Set(xs) => return Ok(xs.len() as u64),
+        Value::Lazy(l) => l,
+        _ => {
+            return Err(Fault::eval(format!(
+                "Attempted to compute the number of elements of {} {v}, which is not a set",
+                v.describe()
+            )));
+        }
+    };
+    match &**l {
+        Lazy::Interval(a, b) => {
+            let n = interval_len(*a, *b);
+            if n > MAX {
+                return Err(Fault::eval(format!(
+                    "Size of interval value exceeds the maximum representable size (32bits): {a}..{b}."
+                )));
+            }
+            Ok(n)
+        }
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Seq(_) | Lazy::Cup(..) | Lazy::Diff(..) => {
+            Err(Fault::eval(format!(
+                "Attempted to compute the number of elements in {v}, which TLC cannot list"
+            )))
+        }
+        Lazy::Subset(s) => match tlc_size(s)? {
+            n if n >= 31 => Err(over()),
+            n => Ok(1 << n),
+        },
+        Lazy::FunSet(d, r) => {
+            if tlc_is_empty(d)? {
+                return Ok(1);
+            }
+            if tlc_is_empty(r)? {
+                return Ok(0);
+            }
+            let rn = tlc_size(r)?;
+            if rn == 1 {
+                return Ok(1);
+            }
+            let dn = tlc_size(d)?;
+            // rn is at least 2 here, so this stops within 32 rounds
+            let mut n = 1u64;
+            for _ in 0..dn {
+                n *= rn;
+                if n > MAX {
+                    return Err(over());
+                }
+            }
+            Ok(n)
+        }
+        Lazy::RecSet(fs) => tlc_product_size(fs.iter().map(|(_, s)| s), &over),
+        Lazy::Product(ss) => tlc_product_size(ss.iter(), &over),
+    }
+}
+
+/// TLC's `size()` of a set of records or tuples with parts `parts`: 0 when one is empty, asked
+/// of each in order until one is, and otherwise their product, failing past 32 bits
+fn tlc_product_size<'a>(
+    parts: impl Iterator<Item = &'a Value> + Clone,
+    over: &dyn Fn() -> Fault,
+) -> R<u64> {
+    for s in parts.clone() {
+        if tlc_is_empty(s)? {
+            return Ok(0);
+        }
+    }
+    let mut n = 1u64;
+    for s in parts {
+        n *= tlc_size(s)?;
+        if n > i32::MAX as u64 {
+            return Err(over());
+        }
+    }
+    Ok(n)
+}
+
+/// Whether the set `v` is empty as TLC's `isEmpty()` tells it, raising the errors it raises:
+/// it asks an interval its size, which fails past 2^31 - 1 members, and fails on a value
+/// that is not a set and on `Seq(S)`
+pub fn tlc_is_empty(v: &Value) -> R<bool> {
+    let l = match v {
+        Value::Set(xs) => return Ok(xs.is_empty()),
+        Value::Lazy(l) => l,
+        _ => {
+            return Err(Fault::eval(format!(
+                "Attempted to check whether {} {v} is empty, which is not a set",
+                v.describe()
+            )));
+        }
+    };
+    match &**l {
+        Lazy::Interval(..) => Ok(tlc_size(v)? == 0),
+        Lazy::Nat | Lazy::Int | Lazy::Strings | Lazy::Subset(_) => Ok(false),
+        Lazy::Seq(_) => Err(Fault::eval(format!(
+            "Attempted to check whether {v} is empty, which TLC does not answer"
+        ))),
+        Lazy::FunSet(d, r) => Ok(!tlc_is_empty(d)? && tlc_is_empty(r)?),
+        Lazy::RecSet(fs) => {
+            for (_, s) in fs {
+                if tlc_is_empty(s)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        Lazy::Product(ss) => {
+            for s in ss {
+                if tlc_is_empty(s)? {
+                    return Ok(true);
+                }
+            }
+            Ok(false)
+        }
+        // TLC asks a union or difference for its first member, which may list a side
+        // that is infinite or may not, depending on how TLC built it
+        Lazy::Cup(..) | Lazy::Diff(..) => Err(Fault::maybe_eval(format!(
+            "checking whether {v} is empty, which TLC answers by listing it"
+        ))),
     }
 }
 

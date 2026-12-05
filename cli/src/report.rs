@@ -121,7 +121,8 @@ pub struct Draft {
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
     pub stopped_dfid: Option<Stats>,
-    /// Where a breadth-first search was when a failure stopped it, which TLC reports
+    /// Where a breadth-first search was when a failure stopped it: tier 0's totals at the
+    /// failure, which TLC reports, or a compiled search's earlier snapshot
     pub stopped_bfs: Option<StoppedBfs>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
@@ -327,7 +328,8 @@ impl Report {
             "threads": self.draft.threads,
             "device": self.draft.device,
             "stats": stats,
-            "stopped_bfs": self.draft.stopped_bfs,
+            "stopped_bfs": self.draft.stopped_bfs.and_then(|b| b.at_failure()),
+            "compiled_bfs": self.draft.stopped_bfs.and_then(|b| b.compiled()),
             "simulation": self.draft.simulation.as_ref().map(Simulation::to_json),
             "violation": violation,
             "trace": self.draft.trace,

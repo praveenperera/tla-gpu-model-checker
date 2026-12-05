@@ -138,14 +138,36 @@ impl<'a> Expect<'a> {
 
 /// `warpspec check --cpu --json` of the fixture `module` with `args`
 pub fn check_fixture_with(module: &str, args: &[String]) -> (Option<i32>, Value) {
+    check_fixture_env(module, args, &[])
+}
+
+/// [`check_fixture_with`] with the environment variables `env` set, such as
+/// `WARPSPEC_TIER0_MAX_STATES=0`, which promotes a cold check before tier 0 searches
+pub fn check_fixture_env(
+    module: &str,
+    args: &[String],
+    env: &[(&str, &str)],
+) -> (Option<i32>, Value) {
     let (s, c) = (
         format!("{TIER0_SPECS}/{module}.tla"),
         format!("{TIER0_SPECS}/{module}.cfg"),
     );
     let mut all = vec!["check", &s, &c, "--cpu", "--json"];
     all.extend(args.iter().map(String::as_str));
-    let out = tier0(&all).output().expect("run warpspec");
+    let out = tier0(&all)
+        .envs(env.iter().copied())
+        .output()
+        .expect("run warpspec");
     (out.status.code(), json(&out))
+}
+
+/// Asserts a cold check of the fixture `module` on the default backend, promoted before tier
+/// 0 searches, reports `want`, returning the report: the compiled tier runs first, and tier
+/// 0 takes over where the generator refuses the spec
+pub fn assert_promoted(module: &str, want: &Tlc) -> Value {
+    let args = ["--no-cache", "--cpu-backend", "auto"].map(String::from);
+    let (code, v) = check_fixture_env(module, &args, &[("WARPSPEC_TIER0_MAX_STATES", "0")]);
+    assert_report(&format!("{module} promoted"), code, v, want)
 }
 
 /// `warpspec check` of the fixture `module` on `backend`, cold, so the default backend runs

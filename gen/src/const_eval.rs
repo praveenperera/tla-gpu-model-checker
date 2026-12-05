@@ -466,7 +466,15 @@ impl Builtins {
         }
     }
 
-    /// `v` as TLC's `ToString` and `PrintT` write it, in TLC's order
+    /// `v` as TLC's `ToString` writes it, in TLC's order: TLC lists a set it holds described
+    /// before it writes it, failing where counting or listing the set fails
+    /// (`ToString(Nat \cup {0})`), where [`Builtins::tlc_string`] writes it as an expression
+    pub fn tlc_string_strict(&self, v: &CV) -> R<String> {
+        check_strict_string(v)?;
+        Ok(self.tlc_string(v))
+    }
+
+    /// `v` as TLC's `PrintT` writes it, in TLC's order
     pub fn tlc_string(&self, v: &CV) -> String {
         let java = self.java_records.borrow();
         to_tlc_string_in(
@@ -833,13 +841,12 @@ impl Builtins {
 
     fn tlc_op(&self, op: &str, args: &[CV]) -> Option<R<CV>> {
         Some(match (op, args) {
-            ("ToString", [v]) => {
-                let s = self.tlc_string(v);
+            ("ToString", [v]) => self.tlc_string_strict(v).map(|s| {
                 if self.evaluates_once() {
                     self.order.intern(&s);
                 }
-                Ok(CV::Str(s))
-            }
+                CV::Str(s)
+            }),
             ("TLCEval", [v]) => Ok(v.clone()),
             ("Permutations", [s]) => permutations(s),
             ("RandomElement", [s]) => self.random_element(s),
@@ -2934,7 +2941,127 @@ pub fn sort_seq(xs: Vec<CV>, mut less: impl FnMut(&CV, &CV) -> R<bool>) -> R<CV>
     Ok(CV::Tup(out))
 }
 
-/// `v` as TLC's `ToString` and `PrintT` write it
+/// TLC's `enumBound`: TLC lists a set of functions, records or tuples it writes when it has
+/// fewer members than this, and writes it as an expression otherwise
+const TLC_ENUM_BOUND: u64 = 2000;
+
+/// TLC lists `SUBSET S` it writes when `S` has fewer members than this, and writes it as
+/// `SUBSET S` otherwise
+const TLC_LISTED_SUBSET_BASE: usize = 7;
+
+/// Raises the errors TLC's `ToString` raises writing `v`, and refuses a set TLC would write as
+/// an expression, which [`write_tlc`] lists: TLC lists a set it holds described only when it
+/// is small, and fails where counting or listing it fails
+fn check_strict_string(v: &CV) -> R<()> {
+    let members = |v: &CV| v.elems()?.iter().try_for_each(check_strict_string);
+    let as_written = || {
+        Err(
+            "ToString of a large set of functions, records, tuples or subsets, which TLC writes as an expression the generator does not reproduce"
+                .to_string(),
+        )
+    };
+    let sym = match v {
+        CV::Bool(_) | CV::Int(_) | CV::Str(_) | CV::Model(_) => return Ok(()),
+        // the generator lists SUBSET S for a small S, which TLC writes as SUBSET S from 7
+        // members on
+        CV::Set(_)
+            if v.powerset_base()
+                .is_some_and(|b| b.len() >= TLC_LISTED_SUBSET_BASE) =>
+        {
+            return as_written();
+        }
+        CV::Tup(xs) | CV::Set(xs) => return xs.iter().try_for_each(check_strict_string),
+        CV::Rec(fs) => return fs.iter().try_for_each(|(_, x)| check_strict_string(x)),
+        CV::Fun(kv) => {
+            return kv.iter().try_for_each(|(k, x)| {
+                check_strict_string(k)?;
+                check_strict_string(x)
+            });
+        }
+        CV::Sym(sym) => sym,
+    };
+    let product_len = |parts: &mut dyn Iterator<Item = &CV>| -> R<u64> {
+        let mut n = 1u64;
+        for s in parts {
+            let k = s.tlc_size()?;
+            if k == 0 {
+                return Ok(0);
+            }
+            if n <= i32::MAX as u64 {
+                n *= k;
+            }
+        }
+        Ok(n)
+    };
+    match &**sym {
+        Sym::Nat | Sym::Int | Sym::Str | Sym::Interval(..) => Ok(()),
+        Sym::Any => Err("ToString of Any".to_string()),
+        Sym::Seq(e) => check_strict_string(e),
+        // TLC lists a union or difference to write it, which fails on an infinite side
+        Sym::Cup(xs) => {
+            for x in xs {
+                if !x.finite()? {
+                    return Err(eval_error(format!(
+                        "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
+                    )));
+                }
+            }
+            members(v)
+        }
+        Sym::Diff(..) => Err(eval_error(format!(
+            "Attempted to enumerate {v}, which TLC cannot list, to compute ToString"
+        ))),
+        Sym::Perms(_) => members(v),
+        Sym::Subset(b) => {
+            if b.tlc_size()? < TLC_LISTED_SUBSET_BASE as u64 {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::FuncSet(d, c) => {
+            // TLC's count, which stops multiplying past 32 bits rather than failing
+            let n = if d.tlc_is_empty()? {
+                1
+            } else {
+                let (dn, cn) = (d.tlc_size()?, c.tlc_size()?);
+                if cn <= 1 {
+                    cn
+                } else {
+                    let mut n = 1u64;
+                    for _ in 0..dn {
+                        if n > i32::MAX as u64 {
+                            break;
+                        }
+                        n *= cn;
+                    }
+                    n
+                }
+            };
+            if n < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::RecSet(fs) => {
+            if product_len(&mut fs.iter().map(|(_, s)| s))? < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+        Sym::Product(ss) => {
+            if product_len(&mut ss.iter())? < TLC_ENUM_BOUND {
+                members(v)
+            } else {
+                as_written()
+            }
+        }
+    }
+}
+
+/// `v` as TLC's `PrintT` writes it
 pub fn to_tlc_string(v: &CV) -> String {
     to_tlc_string_in(v, None)
 }
