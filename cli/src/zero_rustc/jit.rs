@@ -858,15 +858,16 @@ fn each_event(buf: &StateBuf, mut f: impl FnMut(Event<'_>)) {
             f(Event::Constrained);
         }
     };
-    let mut pruned_until = |f: &mut dyn FnMut(Event<'_>), counted: &mut u64, i: usize, after_overflow: bool| {
-        while let Some(p) =
-            pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
-        {
-            // a slot reports its pruned copies' checks after generating them all
-            constrained(f, counted, p.generated);
-            f(Event::Pruned(p.code));
-        }
-    };
+    let mut pruned_until =
+        |f: &mut dyn FnMut(Event<'_>), counted: &mut u64, i: usize, after_overflow: bool| {
+            while let Some(p) =
+                pruned.next_if(|p| p.at < i || (p.at == i && (p.overflows == 0 || after_overflow)))
+            {
+                // a slot reports its pruned copies' checks after generating them all
+                constrained(f, counted, p.generated);
+                f(Event::Pruned(p.code));
+            }
+        };
     let overflows = |f: &mut dyn FnMut(Event<'_>), counted: &mut u64| {
         for _ in 0..buf.overflow_count() {
             *counted += 1;

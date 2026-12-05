@@ -92,9 +92,9 @@ struct Args {
     /// looks in its working directory first
     #[arg(long, value_name = "DIR")]
     lib_first: Vec<PathBuf>,
-    /// TLC's `-postCondition MOD!OP`: the root module extends MOD after the modules it lists,
-    /// and once the check is done OP is evaluated, before the cfg's _POSSIBLE predicates and
-    /// POSTCONDITIONs; may be given more than once
+    /// TLC's `-postCondition MOD!OP`: MOD is loaded beside the root module, in a scope of its
+    /// own, and once the check is done OP is evaluated, before the cfg's _POSSIBLE predicates
+    /// and POSTCONDITIONs; may be given more than once
     #[arg(long = "postcondition", value_name = "MOD!OP", value_parser = PostconditionOp::parse)]
     postconditions: Vec<PostconditionOp>,
     /// Check safety only: PROPERTY entries other than `[]P` are left unchecked instead of
@@ -420,6 +420,9 @@ struct Uses {
     /// (module, definition) -> how many leading parameters a definition brought by
     /// parameterized instances takes from them, `P(a, b)!X` two
     instance_params: HashMap<(String, String), usize>,
+    /// The modules TLC loads beside the root module for a `-postCondition Mod!Op` and the
+    /// spec does not load: each sees only its own names, and the spec sees none of them
+    beside: HashSet<String>,
 }
 
 /// A module's LOCAL scoping, which the generator's one namespace would read as global
@@ -512,6 +515,37 @@ impl PostconditionOp {
     }
 }
 
+/// Loads the module of each `-postCondition Mod!Op` after the spec's, as TLC loads it beside
+/// the root module, in a scope of its own: one the spec does not load itself has every
+/// definition it writes hidden from the spec's modules, as if LOCAL, so `rename_local_clashes`
+/// renames one that shares a name with the spec's, and TLC checks none of its ASSUMEs
+fn load_beside(
+    args: &Args,
+    sources: &Sources,
+    modules: &mut Vec<Module>,
+    uses: &mut Uses,
+    skipped: &mut Vec<String>,
+) -> Result<()> {
+    let spec = modules.len();
+    for p in &args.postconditions {
+        let before = modules.len();
+        load(sources, &p.module, modules, uses, skipped)?;
+        if let Some(m) = modules[before..].iter().find(|m| m.name == p.module) {
+            let own = m.defs.iter().map(|d| d.name.clone());
+            uses.locals
+                .entry(m.name.clone())
+                .or_default()
+                .own
+                .extend(own);
+            uses.beside.insert(m.name.clone());
+        }
+    }
+    for m in &mut modules[spec..] {
+        m.assumes.clear();
+    }
+    Ok(())
+}
+
 /// Checks each `-postCondition Mod!Op` names an operator Mod defines, which TLC looks up once
 /// the check is done and stops on without one; warpspec refuses it before the check
 fn check_postcondition_ops(modules: &[Module], ops: &[PostconditionOp]) -> Result<()> {
@@ -575,11 +609,11 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         ),
         Standard::Generator,
     );
-    // TLC adds the module of each -postCondition to the root module's EXTENDS
+    // TLC loads the module of each -postCondition beside the root module, in its own scope
     let library = args
         .postconditions
         .iter()
-        .fold(library, |l, p| l.extending(p.module.clone()));
+        .fold(library, |l, p| l.beside(p.module.clone()));
     let checked = check_file(&args.spec, &library);
     if !checked.accepted() {
         let errors: Vec<String> = checked.errors().iter().map(ToString::to_string).collect();
@@ -1177,6 +1211,7 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
         abstract_vars,
         instance_params,
         standard_defs,
+        beside,
         ..
     } = uses;
     // every distinct definition of each name, so copies of one module's definition are no clash
@@ -1233,9 +1268,14 @@ fn rename_local_clashes(modules: &mut [Module], uses: &mut Uses, root: &str) -> 
         for (j, d) in m.defs.iter().enumerate() {
             let x = &d.name;
             // a standard module's operator, which the evaluator computes natively under its
-            // name, is a definition of the name too
-            let clashes = bodies[x].len() > 1 || standard_defs.contains(x);
-            if !clashes || declared.contains(x) || substitutes.contains(x) {
+            // name, is a definition of the name too; a module loaded beside the root for a
+            // -postCondition is instantiated by none, so no substitution has taken its uses of a
+            // name the spec declares
+            let beside = beside.contains(&m.name);
+            let clashes = bodies[x].len() > 1
+                || standard_defs.contains(x)
+                || (beside && declared.contains(x));
+            if !clashes || (declared.contains(x) && !beside) || substitutes.contains(x) {
                 continue;
             }
             let group = l.groups.iter().find(|g| g.range.contains(&j));
@@ -2599,6 +2639,7 @@ fn front(args: &Args) -> Result<Front> {
         scoped_values,
     } = parsed.lower()?;
     load(&sources, &name, &mut modules, &mut uses, &mut skipped)?;
+    load_beside(args, &sources, &mut modules, &mut uses, &mut skipped)?;
     check_identity(&modules, &uses.identity)?;
     let cdot = modules
         .iter()
@@ -2785,7 +2826,10 @@ fn builtins_config(
             const_eval::Effects::Perform
         },
         mode: match args.simulate_depth {
-            Some(depth) => const_eval::RunMode::Simulate { num: args.simulate_num, depth },
+            Some(depth) => const_eval::RunMode::Simulate {
+                num: args.simulate_num,
+                depth,
+            },
             None => const_eval::RunMode::Bfs,
         },
     })

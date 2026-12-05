@@ -572,7 +572,11 @@ pub fn parse(args: &[OsString]) -> Result<Invocation, ArgError> {
                 seed.unwrap_or_else(check::random_seed),
             )
             .map_err(|why| {
-                bad("-simulate num", &traces.unwrap_or_default().to_string(), why)
+                bad(
+                    "-simulate num",
+                    &traces.unwrap_or_default().to_string(),
+                    why,
+                )
             })?,
         );
     } else {
@@ -2442,7 +2446,10 @@ mod tests {
         assert_eq!(sim.simulate.map(|s| (s.traces, s.num)), Some((6, Some(2))));
         let bad = parsed(&["-workers", "4", "-simulate", "num=9223372036854775807", "S"])
             .expect_err("more behaviors than warpspec counts");
-        assert!(matches!(&bad, ArgError::BadValue { flag, .. } if flag == "-simulate num"), "{bad:?}");
+        assert!(
+            matches!(&bad, ArgError::BadValue { flag, .. } if flag == "-simulate num"),
+            "{bad:?}"
+        );
         // -simulate without sub-options leaves the next argument alone
         let bare = parsed(&["-simulate", "S"]).expect("a bare -simulate parses");
         assert_eq!(bare.spec, PathBuf::from("S.tla"));

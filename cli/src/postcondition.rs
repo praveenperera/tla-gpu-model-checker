@@ -358,9 +358,7 @@ pub fn apply(
                     fail_at_init(e, dumps, draft, verdict);
                     draft.postcondition = Some(report);
                 } else if let Some(why) = report.stopped_search().or_else(|| report.unknown()) {
-                    *verdict = Verdict::Stopped(Stop::new(StopKind::Generation, why).with_hint(
-                        "remove the _POSSIBLE entry from the cfg to check the model without it",
-                    ));
+                    stop_before(why, draft, verdict);
                     draft.postcondition = Some(report);
                 }
             }
@@ -433,10 +431,7 @@ pub fn apply(
         fail_at_init(e, dumps, draft, verdict);
     } else if let Some(why) = report.stopped_search().or(found_unknown) {
         // TLC would have stopped at that state, before whatever the search went on to find
-        *verdict = Verdict::Stopped(
-            Stop::new(StopKind::Generation, why)
-                .with_hint("remove the _POSSIBLE entry from the cfg to check the model without it"),
-        );
+        stop_before(why, draft, verdict);
     } else if finished_clean {
         if let Some(c) = report.failed() {
             *verdict = Verdict::PostconditionFailed {
@@ -475,6 +470,18 @@ fn fail_at_init(e: EvalError, dumps: &mut Vec<Rendered>, draft: &mut Draft, verd
     draft.trace_text = None;
     draft.trace_dumps.clear();
     dumps.clear();
+}
+
+/// TLC may stop on a `_POSSIBLE` predicate before what the check found, for `why`, so the
+/// check stops with no verdict and none of the counterexamples it found
+fn stop_before(why: String, draft: &mut Draft, verdict: &mut Verdict) {
+    *verdict = Verdict::Stopped(
+        Stop::new(StopKind::Generation, why)
+            .with_hint("remove the _POSSIBLE entry from the cfg to check the model without it"),
+    );
+    draft.trace = None;
+    draft.lasso_trace = None;
+    draft.trace_text = None;
 }
 
 /// What the generator reads: `{"counters", "stats", "missing", "counterexample",

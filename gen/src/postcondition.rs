@@ -75,7 +75,11 @@ impl Outcome {
 /// (`req["assumed_io"]`) and performs nothing; what is evaluated after it reads the files as
 /// they are now. The definitions TLC computed at startup are those the generation computed,
 /// whose values the replay keeps, so evaluating one later neither prints nor reads again
-pub(crate) fn replay_startup<'a>(g: &mut stage::Gen<'a>, modules: &'a [Module], req: &Value) -> Result<()> {
+pub(crate) fn replay_startup<'a>(
+    g: &mut stage::Gen<'a>,
+    modules: &'a [Module],
+    req: &Value,
+) -> Result<()> {
     g.startup = crate::startup_defs(modules, g)
         .into_iter()
         .map(String::from)

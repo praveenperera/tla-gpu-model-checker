@@ -1,7 +1,10 @@
 //! The search that writes `_POSSIBLE`'s witness log met every failure of a level and then
 //! reported the one it ranked first, a deadlock or the invariant earliest in the cfg, while
 //! its witnesses and totals stopped at the first failure one-worker TLC meets; the verdict,
-//! its trace and the witnesses now all come from that first failure
+//! its trace and the witnesses now all come from that first failure. An action property's
+//! failure is placed among the invariants' by its successor, the totals count the successors
+//! a CONSTRAINT prunes up to the stop rather than falling back to the level's start, and a
+//! stop whose place TLC alone knows is refused
 
 use serde_json::{Value, json};
 
@@ -35,6 +38,75 @@ Late == x = 2
 ====
 ";
 
+/// TLC (2026.11.28): x = 1 breaks the action property A before x = 2 breaks I, exit 13,
+/// `[Seen |-> 1, Late |-> 0]`, 2 / 2 / 0 at depth 2
+const ACTION_FIRST: &str = "---- MODULE ActionFirst ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == IF x = 0 THEN (x' = 1) \\/ (x' = 2) ELSE UNCHANGED x
+A == [][x' # 1]_x
+I == x # 2
+Seen == x = 1
+Late == x = 2
+====
+";
+
+/// TLC (2026.11.28): Keep prunes x = 1, which counts as generated before x = 2 breaks I,
+/// exit 12, 3 / 2 / 0 at depth 2
+const PRUNED_BEFORE_STOP: &str = "---- MODULE PrunedBeforeStop ----
+EXTENDS Naturals
+VARIABLE x
+Init == x = 0
+Next == (x' = 1) \\/ (x' = 2)
+Keep == x # 1
+I == x # 2
+P == x = 2
+====
+";
+
+/// TLC (2026.11.28): both initial states break an invariant and TLC reports B at x = 0,
+/// exit 12; which state it checks first is not something warpspec knows
+const INIT_FIRST: &str = "---- MODULE InitFirst ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in {0, 1}
+Next == UNCHANGED x
+A == x # 1
+B == x # 0
+Never == x = 2
+====
+";
+
+/// TLC (2026.11.28): x = 1 breaks I before Next's Assert fails on x = 2, exit 12 with
+/// 2 / 2 / 0 at depth 2, and TLC then fails to print the trace
+const NEXT_AFTER_INVARIANT: &str = "---- MODULE NextAfterInvariant ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Next == x' \\in {1, 2} /\\ IF x' = 1 THEN TRUE ELSE Assert(FALSE, \"late\")
+I == x # 1
+Seen == x = 1
+Late == x = 2
+====
+";
+
+/// TLC (2026.11.28): Big's x = 2 breaks Small before Div divides by zero, exit 12 with the
+/// whole trace, since TLC rebuilds the step from Big alone, `[Seen |-> 1, Never |-> 0]`,
+/// 2 / 2 / 0 at depth 2
+const LATER_ACTION: &str = "---- MODULE LaterAction ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x = 0
+Big == x' = 2
+Div == x' = 1 \\div x
+Next == Big \\/ Div
+Small == x < 2
+Seen == x = 2
+Never == x = 3
+====
+";
+
 /// The exit code and report of checking `tla` with `cfg` on `backend`, one thread
 fn check(
     dir: &std::path::Path,
@@ -43,8 +115,20 @@ fn check(
     cfg: &str,
     backend: &str,
 ) -> (Option<i32>, Value) {
+    check_with(dir, name, tla, cfg, backend, &[])
+}
+
+/// As [`check`], with the further options `more`
+fn check_with(
+    dir: &std::path::Path,
+    name: &str,
+    tla: &str,
+    cfg: &str,
+    backend: &str,
+    more: &[&str],
+) -> (Option<i32>, Value) {
     let (spec, conf) = write_spec(dir, name, tla, cfg);
-    let out = run(&[
+    let mut args = vec![
         "check",
         arg(&spec),
         arg(&conf),
@@ -54,8 +138,16 @@ fn check(
         "--threads",
         "1",
         "--json",
-    ]);
+    ];
+    args.extend_from_slice(more);
+    let out = run(&args);
     (out.status.code(), json(&out))
+}
+
+/// The search's totals where it stopped, as TLC prints them
+fn stopped(v: &Value) -> Value {
+    let s = &v["runner"]["stopped_bfs"];
+    json!([s["generated"], s["distinct"], s["queue"], s["depth"]])
 }
 
 /// The trace's states, as the values of `x`
@@ -92,5 +184,108 @@ fn a_witness_search_reports_the_failure_tlc_meets_first() {
             json!(["[Seen |-> 1, Late |-> 0]"]),
             "{b}: {v}"
         );
+    }
+}
+
+#[test]
+fn a_witness_search_stops_where_tlc_does_with_its_totals() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill).to_string();
+    for b in BACKENDS {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY A\n_POSSIBLE Seen Late\n";
+        let (code, v) = check(dir.path(), "ActionFirst", ACTION_FIRST, cfg, b);
+        assert_eq!(code, Some(13), "{b}: {v}");
+        assert_eq!(
+            v["violation"],
+            json!({"kind": "action", "property": "A"}),
+            "{b}: {v}"
+        );
+        assert_eq!(xs(&v), [json!(0), json!(1)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1, Late |-> 0]"]),
+            "{b}: {v}"
+        );
+
+        let cfg = "INIT Init\nNEXT Next\nCONSTRAINT Keep\nINVARIANT I\n_POSSIBLE P\n";
+        let (code, v) = check(dir.path(), "PrunedBeforeStop", PRUNED_BEFORE_STOP, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([3, 2, 0, 2]), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT Small\n_POSSIBLE Seen Never\n";
+        let (code, v) = check(dir.path(), "LaterAction", LATER_ACTION, cfg, b);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Small", "{b}: {v}");
+        assert_eq!(xs(&v), [json!(0), json!(2)], "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["printed"],
+            json!(["[Seen |-> 1, Never |-> 0]"]),
+            "{b}: {v}"
+        );
+
+        // the witness search keeps every state, so the compact and spilling stores refuse it
+        let _ = std::fs::remove_dir_all(&spill);
+        let modes: [&[&str]; 2] = [
+            &["--compact", "16", "--skip-liveness"],
+            &[
+                "--compact",
+                "16",
+                "--slots",
+                "64",
+                "--spill",
+                &spill,
+                "--spill-ram",
+                "0",
+                "--skip-liveness",
+            ],
+        ];
+        for mode in modes {
+            let (code, v) = check_with(
+                dir.path(),
+                "PrunedBeforeStop",
+                PRUNED_BEFORE_STOP,
+                cfg,
+                b,
+                mode,
+            );
+            assert_eq!(code, Some(1), "{b} {mode:?}: {v}");
+            assert_eq!(v["error"]["kind"], "usage", "{b} {mode:?}: {v}");
+            assert_eq!(v["violation"], Value::Null, "{b} {mode:?}: {v}");
+        }
+    }
+}
+
+#[test]
+fn a_stop_only_tlc_can_place_is_refused() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    for b in BACKENDS {
+        let cfg = "INIT Init\nNEXT Next\nINVARIANTS A B\n_POSSIBLE Never\n";
+        let (code, v) = check(dir.path(), "InitFirst", INIT_FIRST, cfg, b);
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
+        assert_eq!(
+            v["postcondition"]["checked"][0]["outcome"], "unknown",
+            "{b}: {v}"
+        );
+        assert_eq!(v["postcondition"]["printed"], json!([]), "{b}: {v}");
+
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT I\n_POSSIBLE Seen Late\n";
+        let (code, v) = check(
+            dir.path(),
+            "NextAfterInvariant",
+            NEXT_AFTER_INVARIANT,
+            cfg,
+            b,
+        );
+        assert_eq!(code, Some(75), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "encoding_overflow", "{b}: {v}");
+        assert_eq!(v["violation"], Value::Null, "{b}: {v}");
+        assert_eq!(v["trace"], Value::Null, "{b}: {v}");
+        assert_eq!(stopped(&v), json!([2, 2, 0, 2]), "{b}: {v}");
     }
 }

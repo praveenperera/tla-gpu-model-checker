@@ -534,7 +534,9 @@ impl<'a> Gen<'a> {
             && matches!(e, Ast::Or(_) | Ast::Quant(..) | Ast::Bin("=>", ..))
             && self.vars.iter().all(|v| br.assigns.contains_key(v))
         {
-            return Ok(Some(self.guard_expr(br.clone(), env, e)?.into_iter().collect()));
+            return Ok(Some(
+                self.guard_expr(br.clone(), env, e)?.into_iter().collect(),
+            ));
         }
         // in Init an unprimed `x \in S` assigns, so only Next folds primeless forks; once
         // every variable is assigned a primed one is a value too, which an arena model folds

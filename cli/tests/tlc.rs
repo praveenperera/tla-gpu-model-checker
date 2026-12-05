@@ -1916,7 +1916,8 @@ fn possible_failures_come_before_what_the_search_finds_after() {
 }
 
 /// A `_POSSIBLE` predicate TLC may have failed on before what the search found, where the
-/// witness log cannot say, stops the check rather than giving a verdict TLC does not give.
+/// witness log cannot say, or did fail on with an error warpspec does not give, stops the
+/// check rather than giving a verdict TLC does not give.
 /// TLC 2026.11.28: HiddenWitness's W fails on x = 1 before the pruned x = 2 (exit 14);
 /// UnknownNext's P fails on x = 1 before Next's Assert (exit 75); EarlyInit's P fails on the
 /// initial x = 0 before Inv on x = 1 (exit 75)
@@ -1925,7 +1926,7 @@ fn an_unknown_possible_replay_stops_before_the_search_verdict() {
     let cases = [
         (
             "HiddenWitness",
-            "Error: _POSSIBLE W: a successor the CONSTRAINT prunes fails a check, and which of the other successors TLC generated before it is not known, so whether TLC stopped evaluating it before what the check found is not known\n",
+            "Error: _POSSIBLE W: evaluating it on a state the search met fails (the first argument of Assert evaluated to FALSE), where TLC stops its search with that error, before the state's invariants, which warpspec does not reproduce\n",
             "Invariant Good is violated",
         ),
         (
@@ -4336,5 +4337,360 @@ fn worker_and_simulation_counts_are_read_as_tlc_reads_them() {
             text.contains("it holds a copy of each of the 1 named registers for each of TLC's 2147483647 workers, more than the 1048576 copies warpspec builds"),
             "{backend}: {text}"
         );
+    }
+}
+
+/// One run TLC and warpspec answer alike: the fixtures copied into a fresh directory, a file
+/// written there first, TLC's options, its exit code, text it prints and does not print once
+/// each state's action location is dropped, and a file the run leaves behind
+struct Agree {
+    files: &'static [&'static str],
+    seed: Option<(&'static str, &'static str)>,
+    args: &'static [&'static str],
+    exit: i32,
+    says: &'static [&'static str],
+    lacks: &'static [&'static str],
+    leaves: Option<(&'static str, &'static str)>,
+    backends: &'static [&'static str],
+}
+
+/// What TLC and both CPU backends agree on where warpspec once answered differently: Init's
+/// Boolean disjunctions, the stop a witness search meets first and its totals, the startup
+/// values a VIEW and an ALIAS read, the simulator's behaviors per worker, a `-postCondition`
+/// module's scope and a `-userFile`'s offset (TLC 2026.11.28)
+const AGREE: &[Agree] = &[
+    // Init's disjunction after x is assigned is one Boolean, not two initial states
+    Agree {
+        files: &["IniFalsePass.tla", "IniFalsePass.cfg"],
+        seed: None,
+        args: &["IniFalsePass"],
+        exit: 10,
+        says: &[
+            "[P |-> 2]\nError: Postcondition Show at line 7, col 9 to line 7, col 43 of module IniFalsePass is false.\n",
+            "4 states generated, 2 distinct states found, 0 states left on queue.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["IniNested.tla", "IniNested.cfg"],
+        seed: None,
+        args: &["IniNested"],
+        exit: 0,
+        says: &[
+            "[P |-> 2]\n",
+            "4 states generated, 2 distinct states found, 0 states left on queue.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // x = 1 breaks the action property before x = 2 breaks the invariant
+    Agree {
+        files: &["ActionFirst.tla", "ActionFirst.cfg"],
+        seed: None,
+        args: &["ActionFirst"],
+        exit: 13,
+        says: &[
+            "Error: Action property A is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 1\n\n[Seen |-> 1, Late |-> 0]\nError: The _POSSIBLE predicate Late at line 9, col 9 to line 9, col 13 of module ActionFirst was never witnessed.\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &["Invariant I"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the CONSTRAINT's pruned x = 1 counts as generated before x = 2 breaks I
+    Agree {
+        files: &["PrunedBeforeStop.tla", "PrunedBeforeStop.cfg"],
+        seed: None,
+        args: &["PrunedBeforeStop"],
+        exit: 12,
+        says: &[
+            "Error: Invariant I is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Next>\nx = 2\n\n3 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // Div's error comes after Big's x = 2 in an action TLC does not rebuild the trace from
+    Agree {
+        files: &["LaterAction.tla", "LaterAction.cfg"],
+        seed: None,
+        args: &["LaterAction"],
+        exit: 12,
+        says: &[
+            "Error: Invariant Small is violated.\nError: The behavior up to this point is:\nState 1: <Initial predicate>\nx = 0\n\nState 2: <Big>\nx = 2\n\n[Seen |-> 1, Never |-> 0]\n",
+            "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // Snapshot is read at startup, before the ASSUME rewrites value.json
+    Agree {
+        files: &["AliasSnapshot.tla", "AliasSnapshot.cfg"],
+        seed: Some(("value.json", "[5]\n")),
+        args: &["AliasSnapshot"],
+        exit: 12,
+        says: &[
+            "State 1: <Initial predicate>\nz = 5\n\nState 2: <Next>\nz = 6\n\nState 3: <Next>\nz = 7\n\n",
+        ],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the JIT refuses a VIEW (see the refusals below)
+    Agree {
+        files: &["ViewSnapshot.tla", "ViewSnapshot.cfg"],
+        seed: Some(("value.json", "[5]\n")),
+        args: &["-view", "ViewSnapshot"],
+        exit: 12,
+        says: &["State 1: <Initial predicate>\n5\nState 2: <Next>\n6\nState 3: <Next>\n7\n"],
+        lacks: &[],
+        leaves: None,
+        backends: &["rustc"],
+    },
+    // each of the 3 workers walks num = 2 behaviors
+    Agree {
+        files: &["SimWorkerActual.tla", "SimWorkerActual.cfg"],
+        seed: None,
+        args: &[
+            "-workers",
+            "3",
+            "-simulate",
+            "num=2",
+            "-depth",
+            "2",
+            "-seed",
+            "3",
+            "SimWorkerActual",
+        ],
+        exit: 0,
+        says: &["6\n6\n", "The number of states generated: 13\n"],
+        lacks: &[],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the option module's P, not the root's false P or the constant it overrides
+    Agree {
+        files: &[
+            "PostOnCliDuplicate.tla",
+            "PostOnCliDuplicate.cfg",
+            "PostDupOps.tla",
+        ],
+        seed: None,
+        args: &["-postCondition", "PostDupOps!P", "PostOnCliDuplicate"],
+        exit: 0,
+        says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
+        lacks: &["Postcondition"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["PostScope.tla", "PostScope.cfg", "PostScopeOps.tla"],
+        seed: None,
+        args: &["-postCondition", "PostScopeOps!P", "PostScope"],
+        exit: 0,
+        says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
+        lacks: &["Postcondition"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the option module's ASSUMEs are not checked; its constant P is computed at startup
+    // and evaluated again after the run
+    Agree {
+        files: &["PostApart.tla", "PostApart.cfg", "PostApartAssume.tla"],
+        seed: None,
+        args: &["-postCondition", "PostApartAssume!P", "PostApart"],
+        exit: 0,
+        says: &[
+            "\"checked\"\nComputing initial states...\n",
+            "Finished computing initial states: 1 distinct state generated",
+            "\"checked\"\nModel checking completed. No error has been found.\n",
+        ],
+        lacks: &["\"assumed\""],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the option module does not see the root's names, nor the root the option module's,
+    // and it cannot extend the root
+    Agree {
+        files: &["PostApart.tla", "PostApart.cfg", "PostApartVar.tla"],
+        seed: None,
+        args: &["-postCondition", "PostApartVar!P", "PostApart"],
+        exit: 150,
+        says: &["Unknown operator: `x'."],
+        lacks: &["states generated"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["PostLeak.tla", "PostLeak.cfg", "PostLeakOps.tla"],
+        seed: None,
+        args: &["-postCondition", "PostLeakOps!P", "PostLeak"],
+        exit: 150,
+        says: &["Unknown operator: `Helper'."],
+        lacks: &["states generated"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    Agree {
+        files: &["PostApart.tla", "PostApart.cfg", "PostApartCycle.tla"],
+        seed: None,
+        args: &["-postCondition", "PostApartCycle!P", "PostApart"],
+        exit: 150,
+        says: &["ircular dependency among .tla files; dependency cycle is:"],
+        lacks: &["states generated"],
+        leaves: None,
+        backends: &BACKENDS,
+    },
+    // the print goes after the bytes JsonSerialize wrote through the same open file
+    Agree {
+        files: &["LogOverwrite.tla", "LogOverwrite.cfg"],
+        seed: None,
+        args: &["-userFile", "user.json", "LogOverwrite"],
+        exit: 0,
+        says: &["2 states generated, 1 distinct states found, 0 states left on queue.\n"],
+        lacks: &[],
+        leaves: Some(("user.json", "2\n]")),
+        backends: &BACKENDS,
+    },
+];
+
+/// `text` with the location TLC gives each state's action, which warpspec does not, dropped
+fn unlocated(text: &str) -> String {
+    text.lines()
+        .map(|l| match (l.find(" line "), l.rfind('>')) {
+            (Some(at), Some(end)) if l.starts_with("State ") && at < end => {
+                format!("{}{}\n", &l[..at], &l[end..])
+            }
+            _ => format!("{l}\n"),
+        })
+        .collect()
+}
+
+/// That a run of `c`, by `who` in `dir`, gave TLC's answer
+fn assert_agrees(c: &Agree, who: &str, dir: &Path, out: &Output) {
+    let text = unlocated(&stdout(out));
+    let at = format!("{who} {:?}", c.args);
+    assert_eq!(out.status.code(), Some(c.exit), "{at}: {text}");
+    for s in c.says {
+        assert!(text.contains(s), "{at} should say {s:?}: {text}");
+    }
+    for s in c.lacks {
+        assert!(!text.contains(s), "{at} should not say {s:?}: {text}");
+    }
+    if let Some((file, bytes)) = c.leaves {
+        let left = std::fs::read_to_string(dir.join(file)).expect("the file the run leaves");
+        assert_eq!(left, bytes, "{at}");
+    }
+}
+
+/// A fresh directory holding `c`'s fixtures and the file it starts from
+fn agree_dir(c: &Agree) -> tempfile::TempDir {
+    let work = workdir(c.files);
+    if let Some((file, bytes)) = c.seed {
+        std::fs::write(work.path().join(file), bytes).expect("write the starting file");
+    }
+    work
+}
+
+/// Each run of [`AGREE`] gives TLC's answer on every CPU backend it names
+#[test]
+fn answers_where_it_once_differed_as_tlc_does() {
+    for c in AGREE {
+        for backend in c.backends {
+            let work = agree_dir(c);
+            let args = [&["-workers", "1"][..], c.args].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            assert_agrees(c, backend, work.path(), &out);
+        }
+    }
+}
+
+/// The answers above are TLC's own, where TLC and the CommunityModules jar are at hand
+#[test]
+fn the_agreed_answers_are_tlcs() {
+    let Some(cp) = tlc_with_community_modules() else {
+        eprintln!("skipped: no TLC with CommunityModules-deps.jar beside it, or no java");
+        return;
+    };
+    std::thread::scope(|s| {
+        let runs: Vec<_> = AGREE
+            .iter()
+            .map(|c| {
+                let cp = &cp;
+                s.spawn(move || {
+                    let work = agree_dir(c);
+                    let meta = work.path().join("meta");
+                    let out = tlc_from(cp, work.path(), &meta, c.args);
+                    assert_agrees(c, "TLC", work.path(), &out);
+                })
+            })
+            .collect();
+        for run in runs {
+            run.join().expect("TLC agreed");
+        }
+    });
+}
+
+/// Where warpspec cannot know TLC's answer it stops with an error: two initial states break
+/// an invariant and a `_POSSIBLE` needs the one TLC checks first (TLC exits 12 with B); Next
+/// fails to evaluate beside the successor that breaks I (TLC exits 12 and then fails to
+/// print the trace, with 2 / 2 / 0 at depth 2); and the JIT cannot lower a VIEW
+#[test]
+fn what_tlc_would_answer_unknowably_is_refused() {
+    type Refusal = (
+        &'static [&'static str],
+        &'static [&'static str],
+        &'static [&'static str],
+        i32,
+        &'static [&'static str],
+        &'static [&'static str],
+    );
+    let cases: [Refusal; 3] = [
+        (
+            &["InitFirst.tla", "InitFirst.cfg"],
+            &["InitFirst"],
+            &BACKENDS,
+            1,
+            &["Error: _POSSIBLE Never: more than one initial state fails an invariant"],
+            &["is violated", "[Never |->"],
+        ),
+        (
+            &["NextAfterInvariant.tla", "NextAfterInvariant.cfg"],
+            &["NextAfterInvariant"],
+            &BACKENDS,
+            75,
+            &[
+                "Error: Encoding overflow",
+                "2 states generated, 2 distinct states found, 0 states left on queue.\nThe depth of the complete state graph search is 2.\n",
+            ],
+            &["The behavior up to this point", "[Seen |->"],
+        ),
+        (
+            &["ViewSnapshot.tla", "ViewSnapshot.cfg"],
+            &["-view", "ViewSnapshot"],
+            &["jit"],
+            1,
+            &["the cfg's VIEW V is checked by the rustc CPU runner"],
+            &["State 1"],
+        ),
+    ];
+    for (files, args, backends, exit, says, lacks) in cases {
+        for backend in backends {
+            let work = workdir(files);
+            let args = [&["-workers", "1"][..], args].concat();
+            let out = tlc_on(backend, work.path(), &args);
+            let text = stdout(&out);
+            assert_eq!(out.status.code(), Some(exit), "{backend} {args:?}: {text}");
+            for s in says {
+                assert!(text.contains(s), "{backend} {args:?}: {text}");
+            }
+            for s in lacks {
+                assert!(!text.contains(s), "{backend} {args:?}: {text}");
+            }
+        }
     }
 }

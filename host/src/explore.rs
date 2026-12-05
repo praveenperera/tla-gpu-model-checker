@@ -25,11 +25,11 @@ use crate::coverage::Coverage;
 use crate::dump::{DumpWriter, Format};
 use crate::witness::WitnessLog;
 use crate::generated::{
-    Fault, GenArgs, GenSink, PrunedFail, Spec, Stopped, check, first_failure, init_error,
+    Fault, GenArgs, GenSink, OverflowAction, PrunedFail, Spec, Stopped, check, first_failure, init_error,
     init_pruned_inv, summary,
 };
 use crate::liveness::{ActionFail, StepTo};
-use crate::trace::{self, PropertyKind};
+use crate::trace::{self, PropertyKind, PrunedChecks};
 use crate::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT, Totals};
 
 /// What the search reports besides its verdict
@@ -469,7 +469,8 @@ struct Stop<St> {
     /// TLC's totals there
     at: AtStop,
     /// A later successor of the state it stopped in failed to evaluate, or its value left the
-    /// encoding, which TLC meets again as it prints the trace and a wider layout settles
+    /// encoding, in the stop's own action or one the search cannot tell is later: TLC meets
+    /// the error again as it prints the trace, and a wider layout settles an encoding limit
     after: bool,
 }
 
@@ -1016,9 +1017,11 @@ fn search<P: Spec>(
                         w.rank(e.fp);
                     }
 
-                    // whether the first stop is among this state's successors, and whether one
-                    // after it failed to evaluate or left the encoding
+                    // whether the first stop is among this state's successors, the slot of the
+                    // kept successor it is on, and whether one after it failed to evaluate or
+                    // left the encoding
                     let (mut here, mut tail) = (false, false);
+                    let mut stop_slot = None;
                     let mut others = Others {
                         pruned: &chunk.pruned[e.pruned_first..e.pruned_first + e.pruned_len],
                         failed: e.failed_gen,
@@ -1092,6 +1095,7 @@ fn search<P: Spec>(
                             let at = at(s.at, next.len(), new);
                             dump.first = FirstStop::Placed(Stop { failure, at, after: false });
                             here = true;
+                            stop_slot = Some(s.slot);
                         }
                     }
                     while let Some(o) = others.before(u64::MAX) {
@@ -1107,7 +1111,20 @@ fn search<P: Spec>(
                                     w.inexact("a successor after the step that fails a [][A]_v conjunct fails to evaluate, and how TLC prints the step's trace is not known")?;
                                 }
                             }
-                            Failure::Deadlock | Failure::Invariant(_) => stop.after = true,
+                            // TLC rebuilds the trace's last step action by action, so it meets
+                            // the failure again unless that is in a later action; slots split
+                            // TLC's actions further but carry their names, so only a later slot
+                            // of another name is surely another action
+                            Failure::Deadlock | Failure::Invariant(_) => {
+                                let names = P::meta().slot_names;
+                                let failed = P::overflow_action(from, PrunedChecks::Checked);
+                                stop.after = match (stop_slot, failed) {
+                                    (Some(k), Some(OverflowAction::Slot { slot, .. })) => {
+                                        slot <= k || names.get(slot as usize) == names.get(k as usize)
+                                    }
+                                    _ => true,
+                                };
+                            }
                         }
                     }
                 }

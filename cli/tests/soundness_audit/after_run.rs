@@ -127,7 +127,7 @@ Check == TLCGet(\"generated\") > 0 /\\ JsonDeserialize(\"{0}\")[1]
 }
 
 /// TLC (2026.11.28): WITNESS ERROR generating x = 1, exit 14, before the pruned x = 2 that
-/// fails Good; the witness log cannot say which successor TLC generated first
+/// fails Good; the witness search places W's error first, an error warpspec does not give
 const HIDDEN_WITNESS: &str = "---- MODULE HiddenWitness ----
 EXTENDS TLC, Naturals
 VARIABLE x
@@ -151,28 +151,32 @@ Inv == x # 1
 ";
 
 #[test]
-fn an_unknown_possible_replay_stops_rather_than_report_the_violation() {
+fn a_possible_replay_tlc_may_stop_on_hides_the_violation() {
     let dir = tempfile::tempdir().expect("temp dir");
     for b in BACKENDS {
-        for (name, tla, cfg) in [
+        for (name, tla, cfg, outcome) in [
             (
                 "HiddenWitness",
                 HIDDEN_WITNESS,
                 "INIT Init\nNEXT Next\nCONSTRAINT Good\nINVARIANT Good\n_POSSIBLE W\n",
+                "failed",
             ),
             (
                 "EarlyInit",
                 EARLY_INIT,
                 "INIT Init\nNEXT Next\nINVARIANT Inv\n_POSSIBLE P\n",
+                "unknown",
             ),
         ] {
             let (code, v) = check(dir.path(), name, tla, cfg, b);
             assert_eq!(code, Some(1), "{b} {name}: {v}");
             assert_eq!(v["result"], "stopped", "{b} {name}: {v}");
             assert!(v["violation"].is_null(), "{b} {name}: {v}");
+            // no counterexample of a failure TLC need not reach
+            assert!(v["trace"].is_null(), "{b} {name}: {v}");
             let checked = &v["postcondition"]["checked"][0];
             assert_eq!(checked["kind"], "possible", "{b} {name}: {v}");
-            assert_eq!(checked["outcome"], "unknown", "{b} {name}: {v}");
+            assert_eq!(checked["outcome"], outcome, "{b} {name}: {v}");
         }
     }
 }

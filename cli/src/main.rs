@@ -1203,7 +1203,10 @@ mod tests {
         );
         // no TLC run walks 10,000 behaviors on three workers
         let odd = opts(&["--simulate", "--threads", "3"]).expect("the arguments parse");
-        assert_eq!(odd.simulate.map(|s| (s.traces, s.num)), Some((10_000, None)));
+        assert_eq!(
+            odd.simulate.map(|s| (s.traces, s.num)),
+            Some((10_000, None))
+        );
         let random = opts(&["--simulate", "--num-traces", "2^4", "--depth", "7"])
             .expect("the arguments parse")
             .simulate

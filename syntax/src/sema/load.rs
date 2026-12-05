@@ -152,13 +152,9 @@ fn load_with(
         by_name: HashMap::new(),
         mods: Vec::new(),
     };
-    let extra: Vec<&str> = library
-        .root_extends()
-        .iter()
-        .map(String::as_str)
-        .chain(extra)
-        .collect();
-    spec.load(&stem, path, root_src, &extra)
+    let beside: Vec<&str> = library.beside_root().iter().map(String::as_str).collect();
+    let extra: Vec<&str> = extra.into_iter().collect();
+    spec.load(&stem, path, root_src, &extra, &beside)
         .map_err(|error| vec![error])
 }
 
@@ -230,9 +226,18 @@ impl Spec {
         path: &Path,
         root_src: String,
         extra: &[&str],
+        beside: &[&str],
     ) -> Result<Vec<SourceFile>, Diagnostic> {
         let root_unit = self.parse_unit(root, Cow::Owned(root_src), false, Some(path.into()))?;
         let root_mod = self.units[root_unit].root;
+        // a module loaded beside the root is a dependency, so it loads first and a cycle
+        // through it is refused, the root module itself named so included, as TLC refuses
+        // them, while the root module does not extend it
+        for &name in beside {
+            if !self.mods[root_mod].extends.iter().any(|e| **e == *name) {
+                self.mods[root_mod].extends.push(Rc::from(name));
+            }
+        }
         for &extra in extra {
             // the root module named again extends itself, which the circularity test refuses
             // as SANY does

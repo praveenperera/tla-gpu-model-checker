@@ -551,17 +551,33 @@ impl Simulate {
                     )
                 })?,
         };
-        Ok(Self { traces, depth, seed, num: Some(num.unwrap_or(i64::MAX)) })
+        Ok(Self {
+            traces,
+            depth,
+            seed,
+            num: Some(num.unwrap_or(i64::MAX)),
+        })
     }
 
     /// warpspec's own simulation of `traces` behaviors in all on `workers` TLC workers, which
     /// a TLC run gives only when each walks as many
-    pub fn total(traces: u64, workers: crate::generator::TlcWorkers, depth: u64, seed: u64) -> Self {
+    pub fn total(
+        traces: u64,
+        workers: crate::generator::TlcWorkers,
+        depth: u64,
+        seed: u64,
+    ) -> Self {
         let w = u64::from(workers.get());
-        let num = (traces % w == 0)
+        let num = traces
+            .is_multiple_of(w)
             .then(|| i64::try_from(traces / w).ok())
             .flatten();
-        Self { traces, depth, seed, num }
+        Self {
+            traces,
+            depth,
+            seed,
+            num,
+        }
     }
 
     pub const DEFAULT_TRACES: u64 = 10_000;

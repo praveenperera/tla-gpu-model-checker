@@ -1532,7 +1532,11 @@ impl Builtins {
                 // TLC reports `num` times the workers as a Java int, the long product cut to
                 // its low 32 bits, so a run with no `num` reports -1 on one worker
                 let traces = num
-                    .map(|n| CV::Int(i64::from(n.wrapping_mul(i64::from(self.workers().get())) as i32)))
+                    .map(|n| {
+                        CV::Int(i64::from(
+                            n.wrapping_mul(i64::from(self.workers().get())) as i32
+                        ))
+                    })
                     .ok_or(Unknown::Traces);
                 f.extend([
                     ("mode", Ok(CV::Str("simulate".into()))),
