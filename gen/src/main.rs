@@ -6636,6 +6636,23 @@ mod tests {
         assert_eq!(m.init_error, Some(crate::InitStop::View));
         // the set is enumerated in value order, so x = 0, 1 and 2 come before x = 3
         assert_eq!(m.init.len(), 3);
+        // and in TLC's value order, which takes strings by when TLC interned each, so a VIEW
+        // every state shares keeps the first written, whatever its text
+        let strings = "VARIABLE x\nInit == x \\in {\"zz_kept\", \"aa_dropped\"}\nNext == UNCHANGED x\nV == 0\nInv == x # \"aa_dropped\"";
+        let cfg_strings = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+        let (all, _) =
+            compile_model("view-init-strings", &[("Main", strings)], cfg_strings).unwrap();
+        let (m, _) = compile_model(
+            "view-init-strings",
+            &[("Main", strings)],
+            &format!("{cfg_strings}VIEW V\n"),
+        )
+        .unwrap();
+        // x packs as its code in the enum, which lists the strings by their text: "aa_dropped"
+        // is 0 and "zz_kept" 1
+        assert_eq!(all.init, [[1], [0]], "x = \"zz_kept\" comes first");
+        assert_eq!(m.init_generated, 2);
+        assert_eq!(m.init, [[1]], "the VIEW keeps x = \"zz_kept\"");
     }
 
     /// The view TLC evaluates is the cfg's substitute for it, and one that fails, or that TLC

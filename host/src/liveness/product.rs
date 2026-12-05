@@ -516,6 +516,23 @@ pub(super) struct Outcome {
     /// before the selected one under some Tarjan traversal order (so TLC's counterexample
     /// depends on its fingerprint order)
     pub ambiguous_component: bool,
+    /// Under a VIEW with a violation, every shortest stem into the selected component, which
+    /// TLC's trace recovery may replay
+    pub stems: Stems,
+}
+
+/// The product edges on a shortest stem, in behavior steps as `zero_one` counts them, from
+/// an initial pair to a node of the selected fair accepting component. Which one TLC's trace
+/// recovery takes depends on its fingerprint order, as its breadth-first search for a path
+/// to the cycle takes successors in that order, so each must replay as TLC replays it
+#[derive(Default)]
+pub(super) struct Stems {
+    /// The initial pairs that start one: (node, state)
+    pub roots: Vec<(u32, u32)>,
+    /// Their edges, (from node, from state, to node, to state), by from node
+    pub edges: Vec<(u32, u32, u32, u32)>,
+    /// The component's nodes, ascending
+    pub targets: Vec<u32>,
 }
 
 /// The components' search: Pearce's index per node, its root bit, each node's label and the
@@ -537,6 +554,14 @@ struct Scc {
     reaches_target: Option<Arr<u64>>,
 }
 
+/// The nodes a pass searches, those labeled `lbl`, and on the outer pass the nodes whose
+/// reachers it records (`Scc::reaches_target`)
+#[derive(Clone, Copy)]
+struct Pass<'a> {
+    lbl: u32,
+    target: Option<&'a [u64]>,
+}
+
 /// What a component must meet: the tableau's acceptance sets, by tableau node, and the
 /// SPECIFICATION's fairness, (strong, ENABLED <<A>>_v state atom, <<A>>_v step atom)
 struct Rules<'a> {
@@ -555,11 +580,12 @@ impl Scc {
     }
 
     /// One pass over the nodes labeled `lbl`, starting from each of `roots` not yet reached
-    fn pass(&mut self, p: &Product, roots: &mut Roots<'_>, lbl: u32, rules: &Rules, target: Option<&[u64]>, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
-        if p.view { self.pass_mode::<true>(p, roots, lbl, rules, target, work, mem) } else { self.pass_mode::<false>(p, roots, lbl, rules, target, work, mem) }
+    fn pass(&mut self, p: &Product, roots: &mut Roots<'_>, on: Pass<'_>, rules: &Rules, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
+        if p.view { self.pass_mode::<true>(p, roots, on, rules, work, mem) } else { self.pass_mode::<false>(p, roots, on, rules, work, mem) }
     }
 
-    fn pass_mode<const VIEW: bool>(&mut self, p: &Product, roots: &mut Roots<'_>, lbl: u32, rules: &Rules, target: Option<&[u64]>, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
+    fn pass_mode<const VIEW: bool>(&mut self, p: &Product, roots: &mut Roots<'_>, on: Pass<'_>, rules: &Rules, work: &mut SpillStack<u32>, mem: &Mem) -> Result<()> {
+        let Pass { lbl, target } = on;
         // a frame is [node | next tableau successor << 32 | a step to itself seen << 63,
         // graph edge]
         let mut frames = SpillStack::<[u64; 2]>::new(mem);
@@ -772,7 +798,7 @@ impl Scc {
                 Ok(())
             })?;
             if set.len() > 0 {
-                self.pass(p, &mut |f| each_member(&set, f), lbl, rules, None, work, mem)?;
+                self.pass(p, &mut |f| each_member(&set, f), Pass { lbl, target: None }, rules, work, mem)?;
             }
             return Ok(());
         }
@@ -910,7 +936,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     }
     let m = p.len();
     if m == 0 {
-        return Ok(Outcome { nodes: 0, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), ambiguous_component: false });
+        return Ok(Outcome { nodes: 0, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), ambiguous_component: false, stems: Stems::default() });
     }
 
     let rules = Rules {
@@ -929,7 +955,7 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     let inits = p.inits();
     let scc = search(&p, &rules, &inits, g.view, false, None, mem)?;
     if !scc.found_any {
-        return Ok(Outcome { nodes: m, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), ambiguous_component: false });
+        return Ok(Outcome { nodes: m, lasso: None, comp_states: Vec::new(), accepting: Vec::new(), ambiguous_component: false, stems: Stems::default() });
     }
 
     let Scc { label, mut rindex, root, found, .. } = scc;
@@ -948,7 +974,9 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
     let mut comp_states = Vec::new();
     let mut accepting = Vec::new();
     let mut ambiguous_component = false;
+    let mut stems = Stems::default();
     if g.view {
+        stems = stems_into(&p, &inits, &found[..], mem)?;
         comp_states = comp.iter().map(|&v| p.st[v as usize]).collect();
         comp_states.sort_unstable();
         comp_states.dedup();
@@ -965,7 +993,105 @@ pub(super) fn check(g: &Graph, c: &LiveCheck, fair: &[(bool, u32, u32)], graph_r
         }
     }
 
-    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), comp_states, accepting, ambiguous_component })
+    Ok(Outcome { nodes: m, lasso: Some((stem, cycle)), comp_states, accepting, ambiguous_component, stems })
+}
+
+/// Every shortest stem from the initial pairs `inits` into the nodes `found`, by behavior
+/// steps as `zero_one` counts them. A breadth-first search gives each node its distance; an
+/// edge is on a shortest stem when it adds exactly its cost and leads, by such edges, to a
+/// node of `found` no farther than the farthest
+fn stems_into(p: &Product, inits: &[u32], found: &[u64], mem: &Mem) -> Result<Stems> {
+    let m = p.len();
+    let words = m.div_ceil(64);
+    let targets: Vec<u32> = (0..m as u32).filter(|&v| bit(found, v as usize)).collect();
+    // distances plus 1, 0 for not yet reached, and the nodes settled, by distance
+    let (mut dist, mut settled) = (mem.zeroed::<u32>(m)?, mem.zeroed::<u64>(words)?);
+    let mut seq = Column::<u32>::new();
+    let mut queue = SpillDeque::<u32>::new(mem);
+    for &s in inits {
+        dist[s as usize] = 1;
+        queue.push_back(s, mem)?;
+    }
+    let (mut left, mut far) = (targets.len(), 0);
+    while let Some(v) = queue.pop_front()? {
+        if bit(&settled, v as usize) {
+            continue;
+        }
+        let dv = dist[v as usize];
+        // past the farthest target no node is on a shortest stem to one
+        if left == 0 && dv > far {
+            break;
+        }
+        set_bit(&mut settled, v as usize);
+        seq.push(v);
+        seq.flush_if_full(mem)?;
+        if bit(found, v as usize) {
+            left -= 1;
+            far = dv;
+        }
+        let sv = p.st[v as usize];
+        let mut push = Ok(());
+        p.each(v, |w, _, t| {
+            let c = cost(sv, t);
+            let d = dv + c;
+            if push.is_ok() && (dist[w as usize] == 0 || d < dist[w as usize]) {
+                dist[w as usize] = d;
+                push = if c == 0 { queue.push_front(w, mem) } else { queue.push_back(w, mem) };
+            }
+        });
+        push?;
+    }
+    drop(queue);
+    let seq = seq.finish(mem)?;
+    let tight = |v: u32, w: u32, t: u32| bit(&settled, w as usize) && dist[w as usize] == dist[v as usize] + cost(p.st[v as usize], t);
+    // the nodes on a shortest stem, marked from the farthest back: a group of one distance
+    // is passed over again until no stuttering edge inside it marks another
+    let mut on = mem.zeroed::<u64>(words)?;
+    let mut hi = seq.len();
+    while hi > 0 {
+        let d = dist[seq[hi - 1] as usize];
+        let mut lo = hi;
+        while lo > 0 && dist[seq[lo - 1] as usize] == d {
+            lo -= 1;
+        }
+        loop {
+            let mut changed = false;
+            for &v in seq[lo..hi].iter().rev() {
+                if bit(&on, v as usize) {
+                    continue;
+                }
+                let mut hit = bit(found, v as usize);
+                if !hit {
+                    p.each(v, |w, _, t| hit |= tight(v, w, t) && bit(&on, w as usize));
+                }
+                if hit {
+                    set_bit(&mut on, v as usize);
+                    changed = true;
+                }
+            }
+            if !changed {
+                break;
+            }
+        }
+        hi = lo;
+    }
+    let roots = inits.iter().filter(|&&v| bit(&on, v as usize)).map(|&v| (v, p.st[v as usize])).collect();
+    let mut edges = Vec::new();
+    for &v in seq.iter() {
+        if !bit(&on, v as usize) {
+            continue;
+        }
+        let sv = p.st[v as usize];
+        p.each(v, |w, _, t| {
+            // a node's edge to itself replays nothing
+            if w != v && tight(v, w, t) && bit(&on, w as usize) {
+                edges.push((v, sv, w, t));
+            }
+        });
+    }
+    edges.sort_unstable();
+    edges.dedup();
+    Ok(Stems { roots, edges, targets })
 }
 
 /// Under VIEW, whether `first_found` is the unique minimal fair accepting component: every
@@ -1040,9 +1166,8 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: 
             }
             Ok(())
         },
-        0,
+        Pass { lbl: 0, target },
         rules,
-        target,
         &mut work,
         mem,
     )?;
@@ -1056,7 +1181,7 @@ fn search(p: &Product, rules: &Rules, inits: &[u32], first_only: bool, collect: 
             set.push(v);
             set.flush_if_full(mem)?;
         }
-        scc.pass(p, &mut |f| each_member(&set, f), lbl, rules, None, &mut work, mem)?;
+        scc.pass(p, &mut |f| each_member(&set, f), Pass { lbl, target: None }, rules, &mut work, mem)?;
     }
     Ok(scc)
 }
@@ -1420,5 +1545,32 @@ mod tests {
         let out = check(&g_chain, &c, &[], 0, &mem).unwrap();
         assert_eq!(out.lasso, Some((vec![0], vec![1])));
         assert!(!out.ambiguous_component);
+    }
+
+    #[test]
+    fn view_stems_hold_every_shortest_stem_into_the_component() {
+        let spill = super::super::LiveSpill { dir: std::env::temp_dir().join("warpspec-prod-unit"), ram: u64::MAX };
+        let mem = Mem::new(&spill);
+        const NODES: &[TNode] = &[(true, &[], &[0])];
+        let c: LiveCheck = ("P", NODES, &[]);
+
+        // ViewStemReplay's views, with a longer way in: 0 -> {1, 2, 5}, 1 -> 3, 2 -> 3,
+        // 3 -> 4, 4 -> 4, 5 -> 6, 6 -> 3. The component is {4}, two steps past 3, which 1 and
+        // 2 both reach in two steps and 6 only in three
+        let off = [0u64, 3, 4, 5, 6, 7, 8, 9];
+        let dst = [1u32, 2, 5, 3, 3, 4, 4, 6, 3];
+        let eb = [0u8; 9];
+        let sb = [0u8; 7];
+        let g = Graph { off: &off, dst: &dst, eb: &eb, ebw: 1, sb: &sb, sbw: 1, db: &[], dbw: 0, ch: &[], states: &[], w: 0, init: &[0], view: true, tableau: &[] };
+        let out = check(&g, &c, &[], 0, &mem).unwrap();
+        assert_eq!(out.lasso, Some((vec![0, 1, 3], vec![4])));
+        assert_eq!(out.stems.roots, [(0, 0)]);
+        assert_eq!(out.stems.edges, [(0, 0, 1, 1), (0, 0, 2, 2), (1, 1, 3, 3), (2, 2, 3, 3), (3, 3, 4, 4)]);
+        assert_eq!(out.stems.targets, [4]);
+
+        // without VIEW no stem is kept
+        let plain = Graph { view: false, ..g };
+        let out = check(&plain, &c, &[], 0, &mem).unwrap();
+        assert!(out.stems.edges.is_empty() && out.stems.roots.is_empty());
     }
 }

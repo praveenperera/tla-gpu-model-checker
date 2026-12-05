@@ -26,6 +26,7 @@ mod index;
 mod product;
 mod store;
 
+use std::collections::HashMap;
 use std::time::Instant;
 
 use color_eyre::eyre::{Result, bail, eyre};
@@ -1116,6 +1117,7 @@ fn explore<P: Spec>(
             // fingerprint order, so every one is checked, not only the one selected here
             if P::meta().view {
                 check_view_component_replay::<P>(&g, &view, &r.comp_states, c.0)?;
+                check_view_stem_replay::<P>(&g, &view, &r.stems, &r.comp_states, c.0)?;
                 for comp in &r.accepting {
                     check_view_component_replay::<P>(&g, &view, comp, c.0)?;
                 }
@@ -1212,6 +1214,52 @@ fn check_view_component_replay<P: Spec>(g: &Graph, view: &product::Graph, comp_s
                     bail!(
                         "liveness under the cfg's VIEW: {property} is violated in a component where TLC's concrete replay can fail on a view-colliding step"
                     );
+                }
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Under VIEW, refuses a violation when TLC's concrete replay can fail on a shortest stem into
+/// the selected component. TLC's trace recovery takes one such stem, which one depending on
+/// its fingerprint order, and replays it from the initial state of the stem's first view to
+/// the first successor in each next view, which need not be the state that view stands for.
+/// So every concrete state a shortest stem's replay can reach must step to the next view on
+/// that stem, and one that enters the component must step to each view its view steps to
+/// inside the component, as the cycle replayed from it may take any of them
+fn check_view_stem_replay<P: Spec>(g: &Graph, view: &product::Graph, stems: &product::Stems, comp_states: &[u32], property: &str) -> Result<()> {
+    let trap = || eyre!("liveness under the cfg's VIEW: {property} is violated, but TLC's concrete replay can fail on a view-colliding step of a shortest stem into its counterexample's component");
+    // the concrete states the replay can be at on each node, the node's state first
+    let mut at: HashMap<u32, (u32, Vec<P::St>)> = HashMap::new();
+    let mut work: Vec<(u32, P::St)> = Vec::new();
+    let reach = |at: &mut HashMap<u32, (u32, Vec<P::St>)>, work: &mut Vec<(u32, P::St)>, v: u32, s: u32, c: P::St| {
+        let (_, cs) = at.entry(v).or_insert_with(|| (s, Vec::new()));
+        if !cs.iter().any(|x| x.as_ref() == c.as_ref()) {
+            cs.push(c);
+            work.push((v, c));
+        }
+    };
+    for &(v, s) in &stems.roots {
+        reach(&mut at, &mut work, v, s, g.state::<P>(s));
+    }
+    while let Some((v, c)) = work.pop() {
+        let from = stems.edges.partition_point(|e| e.0 < v);
+        for &(_, sv, w, t) in stems.edges[from..].iter().take_while(|e| e.0 == v) {
+            // a step to the same view is a stuttering step of the stem, which TLC skips
+            let next = if t == sv { c } else { trace::first_of_view_step::<P>(&c, &g.state::<P>(t)).ok_or_else(trap)?.1 };
+            reach(&mut at, &mut work, w, t, next);
+        }
+    }
+    let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
+    for &v in &stems.targets {
+        let Some((s, cs)) = at.get(&v) else { continue };
+        let rep = g.state::<P>(*s);
+        for c in cs.iter().filter(|c| c.as_ref() != rep.as_ref()) {
+            for e in view.edges(*s) {
+                let t = view.dst[e];
+                if t != *s && in_comp(t) && trace::first_of_view_step::<P>(c, &g.state::<P>(t)).is_none() {
+                    return Err(trap());
                 }
             }
         }

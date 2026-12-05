@@ -8,8 +8,9 @@
 //! TLC's component order when one minimal component dominates the rest, and stops with an error
 //! whenever concrete first-of-view replay fails, any fair accepting component has a
 //! view-colliding step whose concrete target cannot continue replay, or multiple incomparable
-//! fair accepting components make TLC's counterexample depend on its fingerprint order; it
-//! never substitutes an alternate stem. Only the rustc runner checks a VIEW; the JIT refuses it
+//! fair accepting components make TLC's counterexample depend on its fingerprint order, or
+//! some shortest stem into the selected component, which TLC may replay in place of the
+//! check's own, cannot be replayed concretely; it never substitutes an alternate stem. Only the rustc runner checks a VIEW; the JIT refuses it
 
 use serde_json::Value;
 
@@ -163,6 +164,39 @@ fn a_view_lasso_with_unreplayable_step_is_refused() {
                 if backend == "rustc" {
                     assert!(message.contains("replay"), "{at}: {v}");
                 }
+            }
+        }
+    }
+}
+
+/// Under VIEW, TLC replays a stem it finds by a breadth-first search whose successor order
+/// follows its fingerprints. On ViewStemReplay, `x = 3` and `x = 4` share a view and both
+/// `x = 1` and `x = 2` step into it: under `-fp 0` TLC replays `0 -> 1 -> 3 -> 5` and reports
+/// P violated (results/tlc/regress/view_stem_replay-w1.log), while under `-fp 6` and `-fp 8`
+/// it takes `0 -> 2 -> 4`, where `x = 4` has no step to `x = 5`, and stops with "Failed to
+/// recover the next state from its fingerprint" (view_stem_replay_fp6-w1.log,
+/// view_stem_replay_fp8-w1.log). The check replayed only its own stem and reported P
+/// violated; every shortest stem into the component is now replayed, and the run refused
+/// across exact, spilled, labeled and `--no-trace` runs
+#[test]
+fn a_view_stem_with_an_unreplayable_alternate_is_refused() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut all_modes = modes(dir.path());
+    all_modes.push(vec!["--no-trace".to_string()]);
+    for backend in BACKENDS {
+        for mode in &all_modes {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("ViewStemReplay {backend} {mode:?}");
+            let (code, v) = check("ViewStemReplay", "ViewStemReplay", backend, &mode);
+            assert_eq!(code, Some(1), "{at}: {v}");
+            assert_ne!(v["result"], "violation", "{at}: {v}");
+            let message = v["error"]["message"].as_str().unwrap_or_default();
+            assert!(message.contains("VIEW"), "{at}: {v}");
+            if backend == "rustc" {
+                assert!(
+                    message.contains("replay") && message.contains("stem"),
+                    "{at}: {v}"
+                );
             }
         }
     }

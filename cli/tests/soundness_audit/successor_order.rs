@@ -11,7 +11,9 @@
 //! runtime effect or register read. A packed loop over `SUBSET` counted its submasks up, where
 //! TLC walks the smallest subsets first; it now steps in TLC's order (`subset_next`). A set of
 //! strings was taken in text order, where TLC takes them by when it interned each; it is now
-//! taken in TLC's order, and refused where that is not known. An action-level `\A` over a set
+//! taken in TLC's order, and refused where that is not known. Init, and a set of records,
+//! functions, tuples or subsets over strings, took them in text order too; every set an
+//! `x \in S` enumerates, in Init and in Next, now comes in TLC's order. An action-level `\A` over a set
 //! of interned values with an effect walks its runtime loop first-then-reverse, as TLC does
 
 use serde_json::{Value, json};
@@ -578,6 +580,68 @@ fn strings_follow_tlcs_intern_order() {
             assert_eq!(
                 lasso_of(&v, "x"),
                 (vec![json!("init"), json!("zq")], json!("Stuttering")),
+                "{at}: {v}"
+            );
+        }
+    }
+}
+
+/// Init takes its sets in TLC's order too, and so does a set of records, functions or tuples
+/// over strings: TLC interns `"zz_value_pr130"` before `"aa_value_pr130"`, so Inv first fails
+/// on it (results/tlc/regress/init_unique_strings_trace-w1.log), and under VIEW V, where both
+/// initial states share a view, TLC keeps it and P fails, with 3 states generated, 1 distinct,
+/// depth 1, under `-fp 0` and `-fp 3` (results/tlc/regress/view_init_unique_strings-w1.log,
+/// view_init_unique_strings_fp3-w1.log), where the check took the initial states by their text,
+/// kept `"aa_value_pr130"` and passed. A record set in Init and a function set in Next follow
+/// TLC's order too (results/tlc/regress/string_set_order_init-w1.log,
+/// string_set_order_next-w1.log)
+#[test]
+fn initial_states_and_built_sets_follow_tlcs_string_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in BACKENDS {
+        for mode in safety_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("InitUniqueStringsTrace {backend} {mode:?}");
+            let (code, v) = check_with(
+                "ViewInitUniqueStrings",
+                "InitUniqueStringsTrace",
+                backend,
+                &mode,
+            );
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(trace_of(&v, "x"), [json!("zz_value_pr130")], "{at}: {v}");
+        }
+        let (code, v) = check("StringSetOrder", "StringSetOrderInit", backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(trace_of(&v, "x"), [json!({"f": "zz_q"})], "{backend}: {v}");
+        let (code, v) = check("StringSetOrder", "StringSetOrderNext", backend);
+        assert_eq!(code, Some(12), "{backend}: {v}");
+        assert_eq!(
+            trace_of(&v, "x"),
+            [json!({"f": "zz_q"}), json!({"f": "zz_q"})],
+            "{backend}: {v}"
+        );
+        assert_eq!(
+            trace_of(&v, "y"),
+            [json!([]), json!(["zz_n", "zz_n"])],
+            "{backend}: {v}"
+        );
+    }
+    for mode in view_modes(dir.path()) {
+        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+        let at = format!("ViewInitUniqueStrings rustc {mode:?}");
+        let (code, v) = check_with(
+            "ViewInitUniqueStrings",
+            "ViewInitUniqueStrings",
+            "rustc",
+            &mode,
+        );
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(counts(&v), (1, 3, 1), "{at}: {v}");
+        if !mode.contains(&"--no-trace") {
+            assert_eq!(
+                lasso_of(&v, "x"),
+                (vec![json!("zz_value_pr130")], json!("Stuttering")),
                 "{at}: {v}"
             );
         }

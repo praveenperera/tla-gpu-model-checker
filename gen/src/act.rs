@@ -1384,9 +1384,15 @@ impl<'a> Gen<'a> {
             if let Some(out) = self.pick_sparse(&mut b0, &v, &s)? {
                 return Ok(out);
             }
-            // a listed set's members are taken as they are, not copied
+            // a listed set's members are taken as they are, not copied, unless TLC lists them
+            // in another order
             let s = match s {
                 V::C(CV::Set(xs)) if b0.init && !self.cont.get() && xs.len() > 1 => {
+                    let keys: Vec<&CV> = xs.iter().collect();
+                    let xs = match self.tlc_listing(&b0, env, rhs, false, &keys)? {
+                        None => xs,
+                        Some(order) => order.into_iter().map(|i| xs[i].clone()).collect(),
+                    };
                     return Ok(vec![Self::init_members(b0, v, xs)]);
                 }
                 s => s,
@@ -1398,18 +1404,12 @@ impl<'a> Gen<'a> {
                     return Ok(vec![b0]);
                 }
             };
-            // take the set in TLC's order: sorted for a set TLC builds as a value, while a
-            // lazy union, such as one with a set of tuples, lists its left operand first
-            if !b0.init || b0.witness {
-                // a runtime set's universe lists its members in value order, which need
-                // not be TLC's
-                if self.normalized_set(env, rhs) || matches!(s, V::Set(..)) {
-                    dom = self.tlc_sorted(dom)?;
-                } else if let Some(order) = self.rt.probe(|| self.lazy_order(&b0, env, rhs)).0 {
-                    dom.sort_by_key(|(x, _)| {
-                        order.iter().position(|y| y == x).unwrap_or(usize::MAX)
-                    });
-                }
+            // Init takes the set in TLC's order too, as the first initial state of each view
+            // is the one a VIEW keeps and the first that fails an invariant is the one reported
+            let keys: Vec<&CV> = dom.iter().map(|(x, _)| x).collect();
+            if let Some(order) = self.tlc_listing(&b0, env, rhs, matches!(s, V::Set(..)), &keys)? {
+                let mut slots: Vec<Option<(CV, V)>> = dom.into_iter().map(Some).collect();
+                dom = order.into_iter().filter_map(|i| slots[i].take()).collect();
             }
             // as for an \E, an empty set keeps the errors raised computing it
             if dom.is_empty() {
@@ -1800,6 +1800,42 @@ impl<'a> Gen<'a> {
     /// right's not among them (SetCupValue's enumerator). Each operand is listed in value
     /// order unless it is itself a lazy union; none where `s` is no lazy union or an operand
     /// cannot be listed
+    /// The order TLC enumerates the set `s` in, whose members are `keys`: a permutation of
+    /// `keys`, or None where they are listed in it already. A lazy union lists its left
+    /// operand first (`lazy_order`); every other set, built as a value (`runtime` for one
+    /// staged at run time) or enumerated from its parts, as a set of functions, records,
+    /// tuples or subsets is, comes in TLC's value order (`TlcOrder`), which orders strings
+    /// and model values by when TLC interned each. Refused where that order is not known
+    fn tlc_listing(
+        &self,
+        br: &Cx,
+        env: &Env<'a>,
+        s: &'a Ast,
+        runtime: bool,
+        keys: &[&CV],
+    ) -> R<Option<Vec<usize>>> {
+        if !runtime
+            && !self.normalized_set(env, s)
+            && let Some(order) = self.rt.probe(|| self.lazy_order(br, env, s)).0
+        {
+            let at: std::collections::HashMap<&CV, usize> = order
+                .iter()
+                .enumerate()
+                .map(|(i, x)| (x, i))
+                .rev()
+                .collect();
+            let mut ix: Vec<usize> = (0..keys.len()).collect();
+            ix.sort_by_key(|&i| at.get(keys[i]).copied().unwrap_or(usize::MAX));
+            return Ok(Some(ix));
+        }
+        if self.in_tlc_order(keys.iter().copied()) {
+            return Ok(None);
+        }
+        self.order.members(keys).map(Some).ok_or_else(|| {
+            "ranging over a set holding strings or model values in an order that depends on when TLC interned them, which is not known".to_string()
+        })
+    }
+
     fn lazy_order(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> Option<Vec<CV>> {
         match s {
             Ast::Ident(n) => match lookup(env, n) {
@@ -1831,12 +1867,8 @@ impl<'a> Gen<'a> {
         let mut probe = br.clone();
         let v = self.ev(&mut probe, env, s).ok()?;
         let dom = self.domain_of(&mut probe, &v).ok()?;
-        // a set TLC builds as a value, or a runtime set, lists in TLC's value order
-        let dom = if self.normalized_set(env, s) || matches!(v, V::Set(..)) {
-            self.tlc_sorted(dom).ok()?
-        } else {
-            dom
-        };
+        // a set that is no lazy union lists in TLC's value order (see `tlc_listing`)
+        let dom = self.tlc_sorted(dom).ok()?;
         Some(dom.into_iter().map(|(x, _)| x).collect())
     }
 
