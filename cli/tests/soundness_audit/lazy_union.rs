@@ -1420,3 +1420,57 @@ fn empty_union_preserves_shared_built_and_lazy_alias_identity() {
         }
     }
 }
+
+/// Under `VIEW`, a state variable omitted from the view is not fingerprinted by TLC. A variable
+/// whose every `Init` and `Next` branch holds a flat set may still be enumerated (covered by
+/// `SparseMemberOrder` / `SparseViewHold`), whereas one that can hold an unbuilt union — in
+/// `Init`, in a `Next` branch, or transitively through `s' = t` — must still be refused so
+/// warpspec never drops TLC's duplicate emissions (TLC prints `<<1, 1>>` twice on `ViewInitCup`)
+#[test]
+fn view_refuses_enumerating_unflat_state_variable() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let cases = [
+        (
+            "ViewInitCup",
+            "VARIABLES phase, x, s\n\
+             Init == phase = 0 /\\ x = <<0, 0>> /\\ s = {<<1, 1>>} \\cup ((1..1) \\X (1..1))\n\
+             Next == phase = 0 /\\ phase' = 1 /\\ x' \\in s /\\ UNCHANGED s\n\
+             V == phase\n",
+        ),
+        (
+            "ViewNextCup",
+            "VARIABLES phase, x, s\n\
+             Init == phase = 0 /\\ x = <<0, 0>> /\\ s = {<<1, 1>>}\n\
+             Next == \\/ (phase = 0 /\\ phase' = 1 /\\ s' = {<<1, 1>>} \\cup ((1..1) \\X (1..1)) /\\ UNCHANGED x)\n\
+                     \\/ (phase = 1 /\\ phase' = 2 /\\ x' \\in s /\\ UNCHANGED s)\n\
+             V == phase\n",
+        ),
+        (
+            "ViewFlowCup",
+            "VARIABLES phase, x, s, t\n\
+             Init == phase = 0 /\\ x = <<0, 0>> /\\ s = {<<1, 1>>} /\\ t = {<<1, 1>>}\n\
+             Next == \\/ (phase = 0 /\\ phase' = 1 /\\ t' = {<<1, 1>>} \\cup ((1..1) \\X (1..1)) /\\ UNCHANGED <<x, s>>)\n\
+                     \\/ (phase = 1 /\\ phase' = 2 /\\ s' = t /\\ UNCHANGED <<x, t>>)\n\
+                     \\/ (phase = 2 /\\ phase' = 3 /\\ x' \\in s /\\ UNCHANGED <<s, t>>)\n\
+             V == phase\n",
+        ),
+    ];
+    for (name, body) in cases {
+        let (tla, cfg) = write_spec(
+            dir.path(),
+            name,
+            &format!("---- MODULE {name} ----\nEXTENDS Naturals\n{body}====\n"),
+            "INIT Init\nNEXT Next\nVIEW V\nCHECK_DEADLOCK FALSE\n",
+        );
+        let (code, v) = check(&tla, &cfg, "rustc", &[]);
+        let what = format!("{name} rustc: {v}");
+        assert_eq!(code, Some(1), "{what}");
+        assert_eq!(v["error"]["kind"], "generation", "{what}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("normalization")),
+            "{what}"
+        );
+    }
+}

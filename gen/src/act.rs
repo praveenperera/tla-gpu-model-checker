@@ -10,10 +10,11 @@
 
 use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{
-    AssignedSet, Bind, Cx, Env, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh, Gen, Kind, Level,
-    MAX_CALL_DEPTH, SetX, V, bind, bound_before_enabled, is_fresh, lookup,
+    AssignedSet, Bind, Cx, Env, FAMILY_COPY_BYTES, FAMILY_LEVELS, FAMILY_MIN, FAMILY_SPAN, Fresh,
+    Gen, Kind, MAX_CALL_DEPTH, SetX, V, WITNESS_ELEMS, bind, bound_before_enabled, is_fresh,
+    lookup,
 };
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound, Def};
 
@@ -98,6 +99,18 @@ fn int_code(v: &V) -> String {
         V::I(c) => c.clone(),
         _ => unreachable!("an integer"),
     }
+}
+
+/// Snapshot of action-enumeration side state, restored when a speculative family loop
+/// attempt is discarded in favor of unrolling
+struct EnumSnap {
+    actions: Vec<String>,
+    dead_actions: BTreeSet<String>,
+    unrolled_members: bool,
+    over_cap: bool,
+    rt: crate::rt::RuntimeSnap,
+    view_flat_deps: BTreeSet<String>,
+    view_flat_flow: BTreeMap<String, BTreeSet<String>>,
 }
 
 /// Action composition
@@ -343,8 +356,14 @@ impl<'a> Gen<'a> {
     /// normalized enumeration does: its cursor is 0 before the empty set and after each
     /// subset holds the next with bit 63 set. A range level's cursor is 0 before `a`, or
     /// one more than the offset from `a`
-    fn family(&self, br: &Cx, env: &Env<'a>, bounds: &'a [Bound]) -> R<Option<(Cx, Env<'a>)>> {
-        if br.init || br.no_family {
+    fn family(
+        &self,
+        br: &Cx,
+        env: &Env<'a>,
+        bounds: &'a [Bound],
+        site: usize,
+    ) -> R<Option<(Cx, Env<'a>)>> {
+        if br.init || br.no_family || self.unroll_sites.borrow().contains(&site) {
             return Ok(None);
         }
         let [b] = bounds else { return Ok(None) };
@@ -352,6 +371,8 @@ impl<'a> Gen<'a> {
             return Ok(None);
         }
         let name = &b.names[0];
+        // a witness search's loop steps a cursor of its own (`Gen::witness_loop`)
+        let it: &str = br.cursor.as_deref().unwrap_or("it");
         let mut b0 = br.clone();
         b0.used_prime = false;
         let ranges: Option<Vec<(&'a Ast, &'a Ast)>> = match &b.set {
@@ -402,17 +423,16 @@ impl<'a> Gen<'a> {
                 let (lo, hi) = (int_code(&lo), int_code(&hi));
                 let x = self.ti(
                     &mut b0,
-                    format!("if it[{j}] == 0 {{ {lo} }} else {{ {lo} + (it[{j}] - 1) as i64 }}"),
+                    format!(
+                        "if {it}[{j}] == 0 {{ {lo} }} else {{ {lo} + ({it}[{j}] - 1) as i64 }}"
+                    ),
                     Some((lmin, hmax.max(lmin))),
                 );
                 let V::I(cur) = &x else { unreachable!() };
                 let has = self.t(&mut b0, "bool", format!("{lo} <= {hi}"));
                 let next = format!("if {cur} < {hi} {{ ({cur} - {lo} + 2) as u64 }} else {{ 0 }}");
-                b0.family.push(Level {
-                    cur: cur.clone(),
-                    has,
-                    next,
-                });
+                b0.family
+                    .push(self.loop_level(site, cur.clone(), has, next));
                 xs.push(x);
             }
             if xs.len() == 1 {
@@ -425,6 +445,12 @@ impl<'a> Gen<'a> {
                 return Ok(None);
             }
             let set = self.ev(&mut b0, env, &b.set)?;
+            if let V::Set(u, ws) = &set {
+                let Some((b1, x)) = self.member_level(br, b0, u, ws, it, site)? else {
+                    return Ok(None);
+                };
+                return Ok(Some(self.family_branch(br, b1, env, name, x)));
+            }
             // a set of interned values, or SUBSET of one, which the arena lists: the level
             // walks its members in TLC's order
             let listed = match &set {
@@ -454,7 +480,7 @@ impl<'a> Gen<'a> {
                 _ => None,
             };
             if let Some(h) = listed {
-                let (cur, level) = self.h_level(&mut b0, &h);
+                let (cur, level) = self.h_level(&mut b0, &h, site);
                 b0.family.push(level);
                 cur
             } else {
@@ -467,31 +493,93 @@ impl<'a> Gen<'a> {
                 let V::Set(u, ws) = self.materialize(&mut b0, &inner)? else {
                     return Ok(None);
                 };
-                // bit 63 of the cursor marks a walk in progress
-                if u.len() > 63 || ws.len() != 1 || ws[0].1.count_ones() <= FAMILY_MIN {
+                // bit 63 of the cursor marks a walk in progress. The cursor steps through the
+                // submasks in TLC's order (`subset_next`) of the members' bits permuted into
+                // TLC's order, where the universe lists them otherwise; a witness search, or
+                // one whose order is not known, unrolls the powerset instead
+                if u.len() > 63 || ws.len() != 1 || ws[0].1.count_ones() <= FAMILY_MIN || br.witness
+                {
                     return Ok(None);
                 }
+                let perm = if self.in_tlc_order(&u.list) {
+                    None
+                } else {
+                    match self.order.members(&u.list.iter().collect::<Vec<_>>()) {
+                        Some(p) => Some(p),
+                        None => return Ok(None),
+                    }
+                };
                 let j = b0.family.len();
                 let (code, may) = ws[0].clone();
                 let avail = self.t(&mut b0, "u64", code);
-                let sub = self.t(&mut b0, "u64", format!("it[{j}] & !(1u64 << 63)"));
-                b0.family.push(Level {
-                cur: sub.clone(),
-                has: "true".into(),
-                // the next submask up: carry through the bits outside S
-                next: format!(
-                    "if {sub} == {avail} {{ 0 }} else {{ (({sub} | !{avail}).wrapping_add(1) & {avail}) | (1u64 << 63) }}"
-                ),
-            });
-                V::Set(u, vec![(sub, may)])
+                // bit `from` of `x` moved to bit `to`, for each pair a member may take
+                let moved = |x: &str, pairs: &mut dyn Iterator<Item = (usize, usize)>| {
+                    let terms: Vec<String> = pairs
+                        .map(|(from, to)| format!("((({x}) >> {from}) & 1) << {to}"))
+                        .collect();
+                    if terms.is_empty() {
+                        "0u64".to_string()
+                    } else {
+                        terms.join(" | ")
+                    }
+                };
+                let held = |i: usize| may >> i & 1 == 1;
+                let walked = match &perm {
+                    None => avail.clone(),
+                    Some(perm) => {
+                        let e = moved(
+                            &avail,
+                            &mut perm
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &i)| held(i))
+                                .map(|(q, &i)| (i, q)),
+                        );
+                        self.t(&mut b0, "u64", e)
+                    }
+                };
+                let sub = self.t(&mut b0, "u64", format!("{it}[{j}] & !(1u64 << 63)"));
+                self.subset_walk.set(true);
+                let next = format!(
+                    "if {sub} == {walked} {{ 0 }} else {{ subset_next({sub}, {walked}) | (1u64 << 63) }}"
+                );
+                let value = match &perm {
+                    None => sub.clone(),
+                    Some(perm) => {
+                        let e = moved(
+                            &sub,
+                            &mut perm
+                                .iter()
+                                .enumerate()
+                                .filter(|&(_, &i)| held(i))
+                                .map(|(q, &i)| (q, i)),
+                        );
+                        self.t(&mut b0, "u64", e)
+                    }
+                };
+                b0.family
+                    .push(self.loop_level(site, sub, "true".into(), next));
+                V::Set(u, vec![(value, may)])
             }
         };
+        Ok(Some(self.family_branch(br, b0, env, name, value)))
+    }
+
+    /// The branch `b0` of `\E name \in D` from `br`, with a new loop level, and its scope
+    /// binding `name` to the level's `value`
+    fn family_branch(
+        &self,
+        br: &Cx,
+        mut b0: Cx,
+        env: &Env<'a>,
+        name: &str,
+        value: V,
+    ) -> (Cx, Env<'a>) {
         b0.used_prime = br.used_prime;
         b0.label.push(format!("{name}=*"));
         // TLC splits Next at an \E only over a constant domain
         b0.act.fixed = true;
-        let e2 = bind(env, name, Bind::Val(value));
-        Ok(Some((b0, e2)))
+        (b0, bind(env, name, Bind::Val(value)))
     }
     /// Runs `walk`, an action walked without the conjuncts after it (`Gen::cont` when
     /// `more` says some follow), so a lazy filter in it, whose members TLC interleaves with
@@ -511,7 +599,7 @@ impl<'a> Gen<'a> {
         }
         match cont.as_ref() {
             Cont::Done => {
-                if !self.cont.get() && !br.witness && !br.ghost {
+                if !self.cont.get() && !self.in_family_trial.get() && !br.witness && !br.ghost {
                     br.touch_assigned();
                 }
                 Ok(vec![br].into())
@@ -551,6 +639,7 @@ impl<'a> Gen<'a> {
             self.cont.set(detached);
             let w = r?;
             done.extend(w.done);
+            self.within_cap(&done)?;
             tail = w.tail;
         }
         Ok(done)
@@ -577,6 +666,7 @@ impl<'a> Gen<'a> {
                 let mut out = Vec::new();
                 if let Some(x) = self.guard(br.clone(), g.clone())? {
                     out.extend(self.force(self.enumerate_cont(body, env, x, &rest)?)?);
+                    self.within_cap(&out)?;
                 }
                 let mut b1 = br;
                 let used = b1.used_prime;
@@ -593,7 +683,7 @@ impl<'a> Gen<'a> {
     /// Runs `cont` on every branch in `brs` in order
     pub(super) fn run_cont_all(&self, brs: Vec<Cx>, cont: &Rc<Cont<'a>>) -> R<Walk<'a>> {
         if matches!(cont.as_ref(), Cont::Done) {
-            if !self.cont.get() {
+            if !self.cont.get() && !self.in_family_trial.get() {
                 for b in &brs {
                     if !b.dead && b.failed.is_none() && !b.witness && !b.ghost {
                         b.touch_assigned();
@@ -609,8 +699,143 @@ impl<'a> Gen<'a> {
                 return Ok(Walk::after(out, self.run_cont(b, cont)?));
             }
             out.extend(self.force(self.run_cont(b, cont)?)?);
+            self.within_cap(&out)?;
         }
         Ok(out.into())
+    }
+
+    /// The branch `b0` of `\E x \in S` over the runtime bitset S (universe `u`, words `ws`) with
+    /// a loop level walking S's members in universe order, and the member it is at, an index
+    /// into `u`; None where S's universe has at most `Gen::action_unroll` candidates (in a
+    /// search with its own cursor, `ENABLED` or a liveness atom, `WITNESS_ELEMS`), which unroll
+    /// unless that copies over `FAMILY_COPY_BYTES` of the branch's code, or where a witness
+    /// search would walk them in an order other than TLC's. The level's
+    /// cursor is 0 before the first member, else one more than the member's index
+    fn member_level(
+        &self,
+        br: &Cx,
+        mut b0: Cx,
+        u: &Rc<crate::cv::Univ>,
+        ws: &[(String, u64)],
+        it: &str,
+        site: usize,
+    ) -> R<Option<(Cx, V)>> {
+        let may: u32 = ws.iter().map(|(_, m)| m.count_ones()).sum();
+        let unroll = if br.cursor.is_some() {
+            WITNESS_ELEMS
+        } else {
+            self.action_unroll
+        };
+        let copies = || {
+            b0.stmts
+                .iter()
+                .map(crate::stage::Stmt::rendered_len)
+                .sum::<usize>()
+                * may as usize
+        };
+        if (may <= unroll && copies() <= FAMILY_COPY_BYTES) || br.family.len() >= FAMILY_LEVELS {
+            if may > WITNESS_ELEMS && br.cursor.is_none() {
+                self.unrolled_members.set(true);
+            }
+            return Ok(None);
+        }
+        // TLC enumerates a set in its own value order, which a universe need not list, as
+        // it lists strings and field names by their text: the level then walks the members'
+        // bits permuted into TLC's order, or unrolls where that order is not known
+        let perm = if self.in_tlc_order(&u.list) {
+            None
+        } else {
+            match self.order.members(&u.list.iter().collect::<Vec<_>>()) {
+                Some(p) => Some(p),
+                None => return Ok(None),
+            }
+        };
+        let j = b0.family.len();
+        let masked: Vec<(usize, String)> = ws
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, m))| *m != 0)
+            .map(|(k, (c, m))| (k, self.t(&mut b0, "u64", format!("({c}) & {m}"))))
+            .collect();
+        // the words the level walks: the members' bits in universe order, or at TLC position
+        // q the bit of member `perm[q]`
+        let words: Vec<(usize, String)> = match &perm {
+            None => masked,
+            Some(perm) => {
+                let mut out = Vec::new();
+                for (pk, qs) in perm.chunks(64).enumerate() {
+                    let terms: Vec<String> = qs
+                        .iter()
+                        .enumerate()
+                        .filter_map(|(b, &i)| {
+                            let (k, bit) = (i / 64, i % 64);
+                            let (_, w) = masked.iter().find(|(mk, _)| *mk == k)?;
+                            (ws[k].1 >> bit & 1 == 1)
+                                .then(|| format!("((({w}) >> {bit}) & 1) << {b}"))
+                        })
+                        .collect();
+                    if !terms.is_empty() {
+                        out.push((pk, self.t(&mut b0, "u64", terms.join(" | "))));
+                    }
+                }
+                out
+            }
+        };
+        // the first member at or past word `from`'s bits `mask`, as its position plus one
+        let first = |mask: &dyn Fn(usize) -> String| {
+            let mut e = "0".to_string();
+            for (k, w) in words.iter().rev() {
+                let m = mask(*k);
+                e = format!(
+                    "if ({w} & {m}) != 0 {{ {} + ({w} & {m}).trailing_zeros() as u64 }} else {{ {e} }}",
+                    k * 64 + 1
+                );
+            }
+            e
+        };
+        let start = first(&|_| "u64::MAX".to_string());
+        let cur = self.t(
+            &mut b0,
+            "u64",
+            format!("(if {it}[{j}] == 0 {{ {start} }} else {{ {it}[{j}] }}).wrapping_sub(1)"),
+        );
+        let has = if words.is_empty() {
+            "false".to_string()
+        } else {
+            words
+                .iter()
+                .map(|(_, w)| format!("{w} != 0"))
+                .collect::<Vec<_>>()
+                .join(" || ")
+        };
+        // the bits past `cur` in word k: none below its word, those above it in its word
+        let next = first(&|k| {
+            format!(
+                "(if ({cur} >> 6) < {k} {{ u64::MAX }} else if ({cur} >> 6) == {k} {{ (u64::MAX << ({cur} & 63)) << 1 }} else {{ 0 }})"
+            )
+        });
+        // the member at TLC position `cur`, as its index into the universe
+        let member = match &perm {
+            None => cur.clone(),
+            Some(perm) => {
+                fn pick(cur: &str, perm: &[usize], lo: usize) -> String {
+                    if perm.len() == 1 {
+                        return format!("{}u64", perm[0]);
+                    }
+                    let mid = perm.len() / 2;
+                    format!(
+                        "if {cur} < {} {{ {} }} else {{ {} }}",
+                        lo + mid,
+                        pick(cur, &perm[..mid], lo),
+                        pick(cur, &perm[mid..], lo + mid)
+                    )
+                }
+                self.t(&mut b0, "u64", pick(&cur, perm, 0))
+            }
+        };
+        b0.family
+            .push(self.loop_level(site, cur, format!("({has})"), next));
+        Ok(Some((b0, V::E(u.clone(), member))))
     }
 
     /// `enumerate_cont` for `e`, code a call or an argument enters, with the branch's fresh
@@ -632,8 +857,9 @@ impl<'a> Gen<'a> {
     }
 
     /// `v' \in s` where `s` is a sparse set, whose members are known only at run time: one
-    /// branch per slot, in value order, each taken where its slot holds a member; None for any
-    /// other set. Kept out of `enumerate`, whose frame every nested call of an action stacks
+    /// branch per slot, in TLC's value order, each taken where its slot holds a member; None
+    /// for any other set. Kept out of `enumerate`, whose frame every nested call of an action
+    /// stacks
     #[inline(never)]
     fn pick_sparse(&self, b0: &mut Cx, v: &str, s: &V) -> R<Option<Vec<Cx>>> {
         let Some(members) = self.sparse_members(b0, s)? else {
@@ -708,10 +934,13 @@ impl<'a> Gen<'a> {
                 };
                 for x in init {
                     out.extend(self.force(self.enumerate_cont(x, env, br.clone(), cont)?)?);
+                    self.within_cap(&out)?;
                 }
                 Ok(Walk::after(out, self.enumerate_cont(last, env, br, cont)?))
             }
-            Ast::Quant(false, bounds, body) => self.enumerate_exists(bounds, body, env, br, cont),
+            Ast::Quant(false, bounds, body) => {
+                self.enumerate_exists(e, bounds, body, env, br, cont)
+            }
             Ast::Quant(true, bounds, body) => self.enumerate_every(bounds, body, env, br, cont),
             Ast::If(c, a, b) => self.enumerate_if(br, env, c, a, Some(b), cont),
             // TLC walks Q as an action where P holds, so a fork in Q is searched with the
@@ -752,9 +981,15 @@ impl<'a> Gen<'a> {
                 };
                 self.run_cont(b, cont)
             }
-            Ast::Temporal(..) | Ast::BoxAction(..) => {
-                Err("temporal operator inside an action".into())
+            // [A]_v in an action is A \/ UNCHANGED v: TLC walks A's successors, then the
+            // one leaving v unchanged (Tool.java getNextStates, OPCODE_sa)
+            Ast::BoxAction(a, v) => self.enumerate_box_action(a, v, env, br, cont),
+            // <<A>>_v walks A's successors, then keeps the ones that change v before the
+            // conjuncts after it (Tool.java getNextStates and enabled, OPCODE_aa)
+            Ast::Temporal("<<>>_", xs) if xs.len() == 2 => {
+                self.enumerate_angle_action(&xs[0], &xs[1], env, br, cont)
             }
+            Ast::Temporal(..) => Err("temporal operator inside an action".into()),
             _ => {
                 let Some(b) = self.guard_expr(br, env, e)? else {
                     return Ok(Vec::new().into());
@@ -774,20 +1009,80 @@ impl<'a> Gen<'a> {
                 || self.is_let_fn_app(env, e))
             && (self.is_primeless(e, env) || (self.interned() && self.all_assigned(br)))
         {
+            let rt_snap = self.rt.snap();
+            let rt_uses = self.rt.uses();
             let folded = self.count_guard(br.clone(), env, e);
+            let rt_changed = self.rt.uses() != rt_uses
+                || matches!(&folded, Ok(Some(b)) if b.effects.run().len() != br.effects.run().len() || b.effects.start().len() != br.effects.start().len());
             // a search for a witness stops at the first disjunct or instance that holds, so
-            // one that can fail is walked in order as a fork instead
+            // one that can fail is walked in order as a fork instead; before all variables
+            // are assigned, TLC also walks an action's \A first-then-reverse, which changes
+            // the order of runtime effects and errors
             let fails = match &folded {
                 // an error can also merge into one raised before, changing its guard
                 Ok(Some(b)) => b.failed.is_some() || b.dead || b.err_at != br.err_at,
                 Ok(None) => false,
                 Err(m) => m.starts_with(EVAL_ERROR),
             };
-            if !(br.witness && fails) {
-                return Ok(Some(folded?.into_iter().collect()));
+            if (br.witness && fails)
+                || (!self.all_assigned(br)
+                    && !self.folds_forall_walk(br, env, e)
+                    && (rt_changed || (fails && matches!(e, Ast::Quant(true, ..)))))
+            {
+                self.rt.restore(&rt_snap);
+                return Ok(None);
             }
+            return Ok(Some(folded?.into_iter().collect()));
         }
         Ok(None)
+    }
+
+    /// Whether folding `e` walks it as TLC walks an action-level `\A` before every variable is
+    /// assigned, first-then-reverse: an `\A` of one bound over a set of interned values, whose
+    /// runtime loop takes that order (`stage::dynv::Walk`)
+    fn folds_forall_walk(&self, br: &Cx, env: &Env<'a>, e: &'a Ast) -> bool {
+        let Ast::Quant(true, bounds, _) = e else {
+            return false;
+        };
+        matches!(bounds.as_slice(), [b] if b.tuple || b.names.len() == 1)
+            && self.rt.probe(|| self.h_bounds(br, env, bounds)).0 == Ok(true)
+    }
+
+    /// Fails, and sets `over_cap`, where a conjunction has forked into more branches than
+    /// `branch_cap` allows
+    pub(super) fn within_cap(&self, brs: &[Cx]) -> R<()> {
+        if brs.len() > self.branch_cap.get() {
+            self.over_cap.set(true);
+            return Err(format!(
+                "a conjunction forks into over {} branches",
+                self.branch_cap.get()
+            ));
+        }
+        Ok(())
+    }
+
+    /// Snapshot of action-enumeration side state, restored when a speculative family loop
+    /// attempt is discarded in favor of unrolling
+    fn snap_enum(&self) -> EnumSnap {
+        EnumSnap {
+            actions: self.actions.borrow().clone(),
+            dead_actions: self.dead_actions.borrow().clone(),
+            unrolled_members: self.unrolled_members.get(),
+            over_cap: self.over_cap.get(),
+            rt: self.rt.snap(),
+            view_flat_deps: self.view_flat_deps.borrow().clone(),
+            view_flat_flow: self.view_flat_flow.borrow().clone(),
+        }
+    }
+
+    fn restore_enum(&self, snap: &EnumSnap) {
+        *self.actions.borrow_mut() = snap.actions.clone();
+        *self.dead_actions.borrow_mut() = snap.dead_actions.clone();
+        self.unrolled_members.set(snap.unrolled_members);
+        self.over_cap.set(snap.over_cap);
+        self.rt.restore(&snap.rt);
+        *self.view_flat_deps.borrow_mut() = snap.view_flat_deps.clone();
+        *self.view_flat_flow.borrow_mut() = snap.view_flat_flow.clone();
     }
 
     /// Each conjunct of `xs` in turn, depth-first through `cont` so lazy filter enumeration
@@ -808,6 +1103,69 @@ impl<'a> Gen<'a> {
             next = Rc::new(Cont::Conj(x, env.clone(), next));
         }
         self.enumerate_cont(first, env, br, &next)
+    }
+
+    #[inline(never)]
+    fn enumerate_box_action(
+        &self,
+        a: &'a Ast,
+        v: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        let out = self.force(self.enumerate_cont(a, env, br.clone(), cont)?)?;
+        self.within_cap(&out)?;
+        let mut b = br;
+        let mark = (b.checks.len(), b.err_at.len());
+        let unch = match self.enumerate_unchanged(v, env, b.clone()) {
+            Ok(bs) => bs,
+            // a search for a witness reaches UNCHANGED v only where A has none
+            // (Tool.java enabled, OPCODE_sa), so a v it cannot read there is an
+            // error of that state, which TLC never raises while A has a witness
+            Err(m) if b.witness && m.ends_with("read before it is assigned") => {
+                self.fail_branch(&mut b, mark, format!("{EVAL_ERROR}{m}"))?;
+                vec![b]
+            }
+            Err(m) => {
+                self.fail_branch(&mut b, mark, m)?;
+                vec![b]
+            }
+        };
+        Ok(Walk::after(out, self.run_cont_all(unch, cont)?))
+    }
+
+    #[inline(never)]
+    fn enumerate_angle_action(
+        &self,
+        a: &'a Ast,
+        v: &'a Ast,
+        env: &Env<'a>,
+        br: Cx,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        let mut out = Vec::new();
+        for mut b in self.detached(has_conj(cont), || self.enumerate(a, env, br))? {
+            if b.dead || b.failed.is_some() {
+                out.push(b);
+                continue;
+            }
+            let mark = (b.checks.len(), b.err_at.len());
+            let moved = self
+                .unchanged(&mut b, env, v)
+                .and_then(|same| self.not(&mut b, same));
+            match moved {
+                Ok(moved) => {
+                    b.used_prime = true;
+                    out.extend(self.guard(b, moved)?);
+                }
+                Err(m) => {
+                    self.fail_branch(&mut b, mark, m)?;
+                    out.push(b);
+                }
+            }
+        }
+        self.run_cont_all(out, cont)
     }
 
     // TLC (with tlc2.tool.impl.Tool.cdot) collects A's successors, counting each as
@@ -864,33 +1222,61 @@ impl<'a> Gen<'a> {
     /// An action-level \\E: one fork per binding, staged as a loop where it can be
     fn enumerate_exists(
         &self,
+        e: &'a Ast,
         bounds: &'a [Bound],
         body: &'a Ast,
         env: &Env<'a>,
         br: Cx,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
+        let site = e as *const Ast as usize;
         // a body the loop cannot stage, or whose forks it would undercount, or that
         // hits a fatal evaluation error on one iteration, unrolls
-        let fam = match self.family(&br, env, bounds) {
+        let fam = match self.family(&br, env, bounds, site) {
             // a domain TLC fails to evaluate fails the branch below
             Err(m) if m.starts_with(EVAL_ERROR) => None,
             r => r?,
         };
-        if let Some((b, e2)) = fam
-            && let Ok(out) = self.detached(has_conj(cont), || self.enumerate(body, &e2, b))
-            && !out.iter().any(|b| b.collapsed || b.failed.is_some())
-        {
-            return self.run_cont_all(out, cont);
+        let (outer, witness) = (br.family.len(), br.witness);
+        if let Some((b, e2)) = fam {
+            let snap = self.snap_enum();
+            let new: Vec<usize> = b.family[outer..].iter().map(|l| l.id).collect();
+            // each branch is a slot that walks the domain on its own, all its members before
+            // the next branch's, where TLC tries every branch at a member before the next
+            // member; running with `cont` ensures a branching later conjunct or `\A` instance
+            // splits `new` here and forces unrolling in TLC's per-member order
+            let one_slot = |out: &[Cx]| {
+                witness
+                    || new.iter().all(|&id| {
+                        out.iter()
+                            .filter(|b| b.family.iter().any(|l| l.id == id))
+                            .count()
+                            <= 1
+                    })
+            };
+            let was_trial = self.in_family_trial.replace(true);
+            let res = self
+                .enumerate_cont(body, &e2, b, cont)
+                .and_then(|w| self.force(w));
+            self.in_family_trial.set(was_trial);
+            if let Ok(out) = res
+                && !out.iter().any(|b| b.collapsed || b.failed.is_some())
+                && one_slot(&out)
+            {
+                if !self.cont.get() && !was_trial {
+                    for b in &out {
+                        if !b.dead && b.failed.is_none() && !b.witness && !b.ghost {
+                            b.touch_assigned();
+                        }
+                    }
+                }
+                return Ok(out.into());
+            }
+            self.restore_enum(&snap);
         }
         let mut b0 = br;
         let mark = (b0.checks.len(), b0.err_at.len());
-        let found = if b0.witness {
-            self.search_bindings(&mut b0, env, bounds)
-        } else {
-            self.bindings(&mut b0, env, bounds)
-        };
-        let combos = match found {
+        let combos = match self.search_bindings(&mut b0, env, bounds) {
             Ok(c) => c,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
@@ -939,12 +1325,7 @@ impl<'a> Gen<'a> {
         let mut b0 = br;
         b0.act.fixed = true;
         let mark = (b0.checks.len(), b0.err_at.len());
-        let found = if b0.witness {
-            self.search_bindings(&mut b0, env, bounds)
-        } else {
-            self.bindings(&mut b0, env, bounds)
-        };
-        let mut combos = match found {
+        let mut combos = match self.search_bindings(&mut b0, env, bounds) {
             Ok(c) => c,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
@@ -1138,12 +1519,22 @@ impl<'a> Gen<'a> {
         if let Some(v) = self.target(&br, env, lhs)
             && !br.assigns.contains_key(&v)
         {
-            return self.assign_member(br, &v, env, rhs, cont);
+            return self.assign_member(e, br, &v, env, rhs, cont);
         }
         let Some(b) = self.guard_expr(br, env, e)? else {
             return Ok(Vec::new().into());
         };
         self.run_cont(b, cont)
+    }
+
+    /// The one branch Init's last conjunct `v \\in S` over a constant set S with `members`
+    /// leaves: every member's branch would be `b0` with `v` assigned, so it stays one branch
+    /// listing them rather than a copy per member, which millions of initial states could not
+    /// hold (`Cx::init_states`)
+    fn init_members(mut b0: Cx, v: String, members: Vec<CV>) -> Cx {
+        b0.label.push(format!("{v}'=<{} members>", members.len()));
+        b0.init_members = Some((v, Rc::new(members)));
+        b0
     }
 
     /// UNCHANGED `x`: assigns each variable not yet assigned and guards the others
@@ -1152,16 +1543,34 @@ impl<'a> Gen<'a> {
         let mut guards = Vec::new();
         let (mut vars, mut exprs) = (Vec::new(), Vec::new());
         self.unchanged_parts(env, x, &b.fresh, &mut vars, &mut exprs);
-        let unchanged_set = if !b.init && !b.cdot_second && !self.has_view {
-            AssignedSet::Normalized
-        } else {
-            AssignedSet::Opaque
-        };
         for v in vars {
             let old = self.read_old(&mut b, &v)?;
             match b.assigns.get(&v).cloned() {
                 None => {
-                    b.assigned_sets.insert(v.clone(), unchanged_set.clone());
+                    let flat_view = !b.init
+                        && !b.cdot_second
+                        && self.has_view
+                        && self.view_flat_vars.borrow().contains(&v);
+                    let unchanged_set =
+                        if !b.init && !b.cdot_second && (!self.has_view || flat_view) {
+                            AssignedSet::Normalized
+                        } else {
+                            AssignedSet::Opaque
+                        };
+                    b.assigned_sets.insert(v.clone(), unchanged_set);
+                    if flat_view {
+                        Rc::make_mut(b.view_assigned_deps.get_or_insert_with(Default::default))
+                            .insert(v.clone(), BTreeSet::from([v.clone()]));
+                        if !b.witness {
+                            self.view_flat_flow
+                                .borrow_mut()
+                                .entry(v.clone())
+                                .or_default()
+                                .insert(v.clone());
+                        }
+                    } else if let Some(m) = b.view_assigned_deps.as_mut() {
+                        Rc::make_mut(m).remove(&v);
+                    }
                     b.assigns.insert(v, old);
                 }
                 Some(new) => {
@@ -1229,14 +1638,20 @@ impl<'a> Gen<'a> {
 
     /// `v' \\in S` for an interned set `S`: a family level walks its members in TLC's
     /// order. Apart from `enumerate` so its frame stays small for deep recursion
-    fn assign_h_member(&self, mut b0: Cx, v: &str, h: &str) -> R<Vec<Cx>> {
+    fn assign_h_member(&self, e: &'a Ast, mut b0: Cx, v: &str, h: &str) -> R<Vec<Cx>> {
+        let site = e as *const Ast as usize;
+        if b0.no_family || self.unroll_sites.borrow().contains(&site) {
+            return Err(format!(
+                "{v}' \\in S over a set of interned values cannot be kept as a loop here without reordering successors"
+            ));
+        }
         if b0.family.len() >= FAMILY_LEVELS {
             return Err(format!(
                 "{v}' \\in S over a set of interned values needs a loop level, \
                  past the {FAMILY_LEVELS} levels of an action"
             ));
         }
-        let (cur, level) = self.h_level(&mut b0, h);
+        let (cur, level) = self.h_level(&mut b0, h, site);
         b0.family.push(level);
         b0.act.fixed = true;
         b0.label.push(format!("{v}'=*"));
@@ -1297,12 +1712,14 @@ impl<'a> Gen<'a> {
 
     /// An action-level \\A over the instances `combos`. TLC walks the first instance, then
     /// pushes the rest onto its list of conjuncts to come, which takes them last first
-    /// (Tool.java getNextStates and enabled, OPCODE_bf), which decides which instance's
-    /// error TLC reaches. Where the domain is known only at run time, so is its first
-    /// member: a search for a witness forks on it, or, when the instances are plain tests,
-    /// tests them in that order without forking. Where no instance raises an error the order
-    /// cannot matter, and successor enumeration keeps value order there, as a fork per first
-    /// member would multiply its slots
+    /// (Tool.java getInitStates, getNextStates and enabled, OPCODE_bf). That order decides
+    /// which instance's error TLC reaches and, where instances fork, the order of the
+    /// successors, so the state a VIEW keeps and the first trace TLC reports. Where the
+    /// domain is known only at run time, so is its first member: the walk forks on it, or, in
+    /// a search for a witness whose instances are plain tests, tests them in that order
+    /// without forking. Value order is kept only where no instance raises an error and, for
+    /// successors, at most one instance may fork, as a fork per first member multiplies the
+    /// slots
     fn enumerate_forall(
         &self,
         env: &Env<'a>,
@@ -1312,25 +1729,18 @@ impl<'a> Gen<'a> {
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         let runtime = combos.iter().any(|(_, g, _)| !matches!(g, V::C(_)));
-        if combos.len() < 2 || (runtime && !b0.witness) {
+        if combos.len() < 2 {
             return self.enumerate_all(body, combos, b0, cont);
         }
         if !runtime {
             combos[1..].reverse();
             return self.enumerate_all(body, combos, b0, cont);
         }
-        if self.is_primeless(body, env) && !self.action_forks(body, env) {
+        if b0.witness && self.is_primeless(body, env) && !self.action_forks(body, env) {
             let tested: Vec<Cx> = self.forall_tests(body, &combos, b0)?.into_iter().collect();
             return self.run_cont_all(tested, cont);
         }
-        // whether an instance raises an error, as far as its own guards tell
-        let raises = combos.iter().any(|(e2, _, _)| {
-            self.enumerate(body, e2, b0.clone()).map_or(true, |brs| {
-                brs.iter()
-                    .any(|b| b.failed.is_some() || b.err_at != b0.err_at)
-            })
-        });
-        if !raises {
+        if !self.forall_order_matters(body, &combos, &b0) {
             return self.enumerate_all(body, combos, b0, cont);
         }
         let mut out = Vec::new();
@@ -1355,10 +1765,53 @@ impl<'a> Gen<'a> {
             )];
             order.extend(combos[f + 1..].iter().rev().cloned());
             out.extend(self.force(self.enumerate_all(body, order, b, cont)?)?);
+            self.within_cap(&out)?;
         }
         // an empty domain makes the \\A true
         let empty: Vec<Cx> = self.guard(b0, none_before)?.into_iter().collect();
         Ok(Walk::after(out, self.run_cont_all(empty, cont)?))
+    }
+
+    /// Whether the order TLC walks the instances `combos` of an \\A in can change what it
+    /// finds, as far as each instance's own branches on `b0` tell: one raises an error, stages
+    /// a runtime effect or register read, or, outside a search for a witness, two may each
+    /// take more than one successor, so their nesting orders the successors. An instance that
+    /// cannot be walked alone counts as order-sensitive
+    fn forall_order_matters(
+        &self,
+        body: &'a Ast,
+        combos: &[(Env<'a>, V, Vec<String>)],
+        b0: &Cx,
+    ) -> bool {
+        // the probes only look at the branches, so whatever they note is dropped
+        let snap = self.snap_enum();
+        let (matters, used_rt) = self.rt.probe(|| {
+            let mut forking = 0;
+            for (e2, _, _) in combos {
+                let Ok(brs) = self.enumerate(body, e2, b0.clone()) else {
+                    return true;
+                };
+                if brs.iter().any(|b| {
+                    b.failed.is_some()
+                        || b.err_at != b0.err_at
+                        || b.effects.run().len() != b0.effects.run().len()
+                        || b.effects.start().len() != b0.effects.start().len()
+                }) {
+                    return true;
+                }
+                let live = brs.iter().filter(|b| !b.dead).count();
+                let looped = brs.iter().any(|b| b.family.len() > b0.family.len());
+                if !b0.witness && (live > 1 || looped) {
+                    forking += 1;
+                    if forking > 1 {
+                        return true;
+                    }
+                }
+            }
+            false
+        });
+        self.restore_enum(&snap);
+        matters || used_rt
     }
 
     /// A search's \\A over the instances `combos`, of a domain known only at run time, whose
@@ -1530,6 +1983,8 @@ impl<'a> Gen<'a> {
                 ),
                 Ast::And(xs) => xs.iter().all(|x| fairness(g, x)),
                 Ast::Quant(_, _, body) => fairness(g, body),
+                // `c => WF_v(A)`, fairness under a condition on the quantifier's bound names
+                Ast::Bin("=>", _, q) => fairness(g, q),
                 Ast::Ident(n) => g.spec_def(n).is_some_and(|d| fairness(g, &d.body)),
                 _ => false,
             }

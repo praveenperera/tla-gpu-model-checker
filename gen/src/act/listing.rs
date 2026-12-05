@@ -11,7 +11,7 @@
 //! keeps uncertainty explicit (`Opaque`, `Normalized`), memoizes operator calls, and skips
 //! unreachable arms of constant conditions.
 
-use super::{Cont, Cx, Env, Gen, V, Walk};
+use super::{Cont, Cx, Env, Gen, V, Walk, has_conj};
 use crate::cv::{
     CV, CapSide, EVAL_ERROR, R, Sym, TlcEnumerableClass, UNDECIDED_ORDER, cap_enumerated_side,
 };
@@ -20,7 +20,7 @@ use crate::stage::{
     is_const, lookup, norm, op_scope_id, sort_stops,
 };
 use std::cmp::Ordering;
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::rc::Rc;
 use warpspec_syntax::lower::{Ast, Bound};
 
@@ -177,6 +177,8 @@ struct FormCtx<'b> {
     /// Set when a sub-walk hit `MAX_FORM_DEPTH` or a cycle, so intermediate results are not
     /// cached globally as depth-independent
     tainted: bool,
+    /// State variables assumed `Normalized` via `Gen::view_flat_vars` during this shape walk
+    view_vars: BTreeSet<String>,
 }
 
 /// A set TLC evaluated once, held as TLC's lazy value tree (`SetEnumValue`/`IntervalValue`,
@@ -377,11 +379,43 @@ impl<'a> Held<'a> {
     }
 }
 
+/// The `AssignedSet` form of each member of `rhs` in `v' \in rhs`, together with any
+/// `VIEW`-flat state variables that form relied on
+struct ElemForm {
+    form: AssignedSet,
+    deps: BTreeSet<String>,
+}
+
 /// One branch `Gen::held` leaves: the branch and its `Held` set, or `None` where evaluating
 /// the set ended the branch at TLC's error
 type Walked<'a> = (Cx, Option<Held<'a>>);
 
 impl<'a> Gen<'a> {
+    /// Records which unprimed state variables' `VIEW` flatness assumptions `v`'s assigned set
+    /// relied on, both on the branch (for same-step `v'` reads) and in `Gen::view_flat_flow`
+    fn record_view_flow(&self, b: &mut Cx, v: &str, aset: &AssignedSet, deps: &BTreeSet<String>) {
+        if self.has_view
+            && !b.init
+            && !deps.is_empty()
+            && matches!(
+                aset,
+                AssignedSet::Built(_) | AssignedSet::LazyFlat | AssignedSet::Normalized
+            )
+        {
+            Rc::make_mut(b.view_assigned_deps.get_or_insert_with(Default::default))
+                .insert(v.to_string(), deps.clone());
+            if !b.witness {
+                self.view_flat_flow
+                    .borrow_mut()
+                    .entry(v.to_string())
+                    .or_default()
+                    .extend(deps.iter().cloned());
+            }
+        } else if let Some(m) = b.view_assigned_deps.as_mut() {
+            Rc::make_mut(m).remove(v);
+        }
+    }
+
     /// `v = rhs` (in Init) or `v' = rhs` (in Next/ENABLED), tracking how TLC holds the assigned
     /// set in `br.assigned_sets` so a later membership in the same walk preserves its unbuilt
     /// unions and operand order
@@ -393,37 +427,9 @@ impl<'a> Gen<'a> {
         rhs: &'a Ast,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        let shape = self.set_shape(&br, env, rhs);
+        let (shape, deps) = self.set_shape_with_deps(&br, env, rhs);
         match shape {
-            SetShape::BuiltFlat => {
-                let b = br;
-                let ty = self.var_ty(v);
-                let (mut b, held) =
-                    crate::stage::assigning(ty.as_ref(), || self.held_built(b, env, rhs))?;
-                let Some(h) = held else {
-                    return Ok(vec![b].into());
-                };
-                let (val, aset) = match h {
-                    Held::Built(val, sb) => (val, AssignedSet::Built(sb)),
-                    other => {
-                        other.touch_all();
-                        let mark = (b.checks.len(), b.err_at.len());
-                        match self.held_value(&mut b, &other) {
-                            Ok(val) => (
-                                val,
-                                AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown)),
-                            ),
-                            Err(m) => {
-                                self.fail_branch(&mut b, mark, m)?;
-                                return Ok(vec![b].into());
-                            }
-                        }
-                    }
-                };
-                b.assigned_sets.insert(v.to_string(), aset);
-                b.assigns.insert(v.to_string(), val);
-                self.run_cont(b, cont)
-            }
+            SetShape::BuiltFlat => self.assign_eq_built(br, v, env, rhs, &deps, cont),
             SetShape::LazyFlat
             | SetShape::Normalized
             | SetShape::NotSet
@@ -441,72 +447,61 @@ impl<'a> Gen<'a> {
                     SetShape::Normalized => AssignedSet::Normalized,
                     _ => AssignedSet::Opaque,
                 };
+                self.record_view_flow(&mut b, v, &aset, &deps);
                 b.assigned_sets.insert(v.to_string(), aset);
                 b.assigns.insert(v.to_string(), val);
                 self.run_cont(b, cont)
             }
             SetShape::BuiltWalk | SetShape::LazyWalk | SetShape::BranchWalk => {
-                let ty = self.var_ty(v);
-                let mut out = Vec::new();
-                let walked = self.held(br, env, rhs)?;
-                let n = walked.len();
-                for (i, (mut b, held)) in walked.into_iter().enumerate() {
-                    let Some(h) = held else {
-                        out.push(b);
-                        continue;
-                    };
-                    let mark = (b.checks.len(), b.err_at.len());
-                    let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
-                    let val = crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &h));
-                    if h.has_filter()
-                        && (val.is_err()
-                            || b.checks.len() != mark.0
-                            || b.err_at.len() != mark.1
-                            || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before)
-                    {
-                        return Err(
-                            "assigning a lazy filter whose predicate raises errors or runs TLC runtime operators to a state variable is not supported"
-                                .into(),
-                        );
-                    }
-                    let val = match val {
-                        Ok(val) => val,
-                        Err(m) => {
-                            self.fail_branch(&mut b, mark, m)?;
-                            out.push(b);
-                            continue;
-                        }
-                    };
-                    let aset = match &h {
-                        Held::Built(_, sb) => AssignedSet::Built(sb.clone()),
-                        Held::Lazy(_) => AssignedSet::LazyFlat,
-                        Held::Normalized(_) => AssignedSet::Normalized,
-                        // `a' = s'` or `a' = {} \cup s'`: the one object both name
-                        Held::Shared(set) => AssignedSet::Held(set.clone()),
-                        _ => match h.to_assigned() {
-                            Some(ah) => AssignedSet::Held(Rc::new(SharedSet::new(ah))),
-                            None => {
-                                h.touch_all();
-                                AssignedSet::Opaque
-                            }
-                        },
-                    };
-                    b.assigned_sets.insert(v.to_string(), aset);
-                    b.assigns.insert(v.to_string(), val);
-                    let w = self.run_cont(b, cont)?;
-                    if i + 1 == n {
-                        return Ok(Walk::after(out, w));
-                    }
-                    out.extend(self.force(w)?);
-                }
-                Ok(out.into())
+                self.assign_eq_walk(br, v, env, rhs, cont)
             }
         }
     }
 
-    /// `v' \in rhs`, one branch per member TLC's enumerator yields, in its order, running `cont`
-    /// after each member before pulling the next from any lazy filter
-    pub(super) fn assign_member(
+    /// `assign_eq` arm for a `BuiltFlat` set, outlined to keep `assign_eq`'s frame small on deep
+    /// action recursion
+    #[inline(never)]
+    fn assign_eq_built(
+        &self,
+        br: Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        deps: &BTreeSet<String>,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        let ty = self.var_ty(v);
+        let (mut b, held) = crate::stage::assigning(ty.as_ref(), || self.held_built(br, env, rhs))?;
+        let Some(h) = held else {
+            return Ok(vec![b].into());
+        };
+        let (val, aset) = match h {
+            Held::Built(val, sb) => (val, AssignedSet::Built(sb)),
+            other => {
+                other.touch_all();
+                let mark = (b.checks.len(), b.err_at.len());
+                match self.held_value(&mut b, &other) {
+                    Ok(val) => (
+                        val,
+                        AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown)),
+                    ),
+                    Err(m) => {
+                        self.fail_branch(&mut b, mark, m)?;
+                        return Ok(vec![b].into());
+                    }
+                }
+            }
+        };
+        self.record_view_flow(&mut b, v, &aset, deps);
+        b.assigned_sets.insert(v.to_string(), aset);
+        b.assigns.insert(v.to_string(), val);
+        self.run_cont(b, cont)
+    }
+
+    /// `assign_eq` arm for a set whose TLC form needs walking, outlined to keep `assign_eq`'s
+    /// frame small on deep action recursion
+    #[inline(never)]
+    fn assign_eq_walk(
         &self,
         br: Cx,
         v: &str,
@@ -514,16 +509,56 @@ impl<'a> Gen<'a> {
         rhs: &'a Ast,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
-        let elem_form = self.elem_assigned_set(&br, env, rhs, 0);
+        let ty = self.var_ty(v);
         let mut out = Vec::new();
-        let walked = self.held(br, env, rhs)?;
+        let mut walk_deps = BTreeSet::new();
+        let walked = self.held(br, env, rhs, &mut walk_deps)?;
         let n = walked.len();
-        for (i, (b, held)) in walked.into_iter().enumerate() {
+        for (i, (mut b, held)) in walked.into_iter().enumerate() {
             let Some(h) = held else {
                 out.push(b);
                 continue;
             };
-            let w = self.assign_held(b, v, &h, &elem_form, cont)?;
+            let mark = (b.checks.len(), b.err_at.len());
+            let rt_before = (self.rt.reads(), self.rt.sets(), self.rt.ops().len());
+            let val = crate::stage::assigning(ty.as_ref(), || self.held_value(&mut b, &h));
+            if h.has_filter()
+                && (val.is_err()
+                    || b.checks.len() != mark.0
+                    || b.err_at.len() != mark.1
+                    || (self.rt.reads(), self.rt.sets(), self.rt.ops().len()) != rt_before)
+            {
+                return Err(
+                    "assigning a lazy filter whose predicate raises errors or runs TLC runtime operators to a state variable is not supported"
+                        .into(),
+                );
+            }
+            let val = match val {
+                Ok(val) => val,
+                Err(m) => {
+                    self.fail_branch(&mut b, mark, m)?;
+                    out.push(b);
+                    continue;
+                }
+            };
+            let aset = match &h {
+                Held::Built(_, sb) => AssignedSet::Built(sb.clone()),
+                Held::Lazy(_) => AssignedSet::LazyFlat,
+                Held::Normalized(_) => AssignedSet::Normalized,
+                // `a' = s'` or `a' = {} \cup s'`: the one object both name
+                Held::Shared(set) => AssignedSet::Held(set.clone()),
+                _ => match h.to_assigned() {
+                    Some(ah) => AssignedSet::Held(Rc::new(SharedSet::new(ah))),
+                    None => {
+                        h.touch_all();
+                        AssignedSet::Opaque
+                    }
+                },
+            };
+            self.record_view_flow(&mut b, v, &aset, &walk_deps);
+            b.assigned_sets.insert(v.to_string(), aset);
+            b.assigns.insert(v.to_string(), val);
+            let w = self.run_cont(b, cont)?;
             if i + 1 == n {
                 return Ok(Walk::after(out, w));
             }
@@ -532,22 +567,61 @@ impl<'a> Gen<'a> {
         Ok(out.into())
     }
 
+    /// `v' \in rhs`, one branch per member TLC's enumerator yields, in its order, running `cont`
+    /// after each member before pulling the next from any lazy filter
+    pub(super) fn assign_member(
+        &self,
+        e: &'a Ast,
+        br: Cx,
+        v: &str,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        cont: &Rc<Cont<'a>>,
+    ) -> R<Walk<'a>> {
+        let mut elem_deps = BTreeSet::new();
+        let elem = ElemForm {
+            form: self.elem_assigned_set(&br, env, rhs, 0, &mut elem_deps),
+            deps: elem_deps,
+        };
+        let mut out = Vec::new();
+        let mut enum_deps = BTreeSet::new();
+        let walked = self.held(br, env, rhs, &mut enum_deps)?;
+        if !enum_deps.is_empty() {
+            self.view_flat_deps.borrow_mut().extend(enum_deps);
+        }
+        let n = walked.len();
+        for (i, (b, held)) in walked.into_iter().enumerate() {
+            let Some(h) = held else {
+                out.push(b);
+                continue;
+            };
+            let w = self.assign_held(e, b, v, &h, &elem, cont)?;
+            if i + 1 == n {
+                return Ok(Walk::after(out, w));
+            }
+            out.extend(self.force(w)?);
+            self.within_cap(&out)?;
+        }
+        Ok(out.into())
+    }
+
     /// Enumerates `h` into `v`, running `cont` depth-first for each yielded member
     fn assign_held(
         &self,
+        e: &'a Ast,
         b0: Cx,
         v: &str,
         h: &Held<'a>,
-        elem_form: &AssignedSet,
+        elem: &ElemForm,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         match h {
             Held::Built(s, sb) => {
                 sb.touch();
-                self.assign_value(b0, v, s.clone(), true, elem_form, cont)
+                self.assign_value(e, b0, v, s.clone(), elem, cont)
             }
-            Held::Lazy(s) => self.assign_value(b0, v, s.clone(), false, elem_form, cont),
-            Held::Normalized(s) => self.assign_value(b0, v, s.clone(), true, elem_form, cont),
+            Held::Lazy(s) => self.assign_value(e, b0, v, s.clone(), elem, cont),
+            Held::Normalized(s) => self.assign_value(e, b0, v, s.clone(), elem, cont),
             _ => {
                 // TLC runs the conjuncts after `v' \in S` before it tests a lazy filter's next
                 // candidate, which a walk that does not carry them cannot order
@@ -563,7 +637,8 @@ impl<'a> Gen<'a> {
                 let res = self.walk_held(b0.clone(), &opened, &mut |mut b, m| {
                     any_member = true;
                     b.label.push(format!("{v}'={m}"));
-                    b.assigned_sets.insert(v.to_string(), elem_form.clone());
+                    self.record_view_flow(&mut b, v, &elem.form, &elem.deps);
+                    b.assigned_sets.insert(v.to_string(), elem.form.clone());
                     b.assigns.insert(v.to_string(), V::C(m));
                     // the next candidate is tested only after this member's conjuncts ran
                     self.force(self.run_cont(b, cont)?)
@@ -580,44 +655,100 @@ impl<'a> Gen<'a> {
         }
     }
 
-    /// `v' \in s` for a staged set `s` TLC meets each member of once: in value order, which is
-    /// TLC's order for a built or fingerprinted set (`sorted`) and for a clean lazy set
+    /// `v' \in s` for a staged set `s` TLC meets each member of once, in TLC's value order
     fn assign_value(
         &self,
+        e: &'a Ast,
         mut b0: Cx,
         v: &str,
         s: V,
-        sorted: bool,
-        elem_form: &AssignedSet,
+        elem: &ElemForm,
         cont: &Rc<Cont<'a>>,
     ) -> R<Walk<'a>> {
         if let V::H(h) = &s {
-            let mut brs = self.assign_h_member(b0, v, h)?;
+            let witness = b0.witness;
+            let outer = b0.family.len();
+            let mut brs = self.assign_h_member(e, b0, v, h)?;
+            let new: Vec<usize> = brs
+                .iter()
+                .flat_map(|b| b.family[outer..].iter().map(|l| l.id))
+                .collect();
             for b in &mut brs {
-                b.assigned_sets.insert(v.to_string(), elem_form.clone());
+                self.record_view_flow(b, v, &elem.form, &elem.deps);
+                if !matches!(elem.form, AssignedSet::Opaque) || b.assigned_sets.contains_key(v) {
+                    b.assigned_sets.insert(v.to_string(), elem.form.clone());
+                }
             }
-            return self.run_cont_all(brs, cont);
+            if witness || new.is_empty() || !has_conj(cont) {
+                return self.run_cont_all(brs, cont);
+            }
+            let out = self.force(self.run_cont_all(brs, cont)?)?;
+            let split = new.iter().any(|&id| {
+                out.iter()
+                    .filter(|b| b.family.iter().any(|l| l.id == id))
+                    .count()
+                    > 1
+            });
+            if split || out.iter().any(|b| b.collapsed || b.failed.is_some()) {
+                return Err(format!(
+                    "{v}' \\in S over a set of interned values cannot be kept as a loop here without reordering successors"
+                ));
+            }
+            return Ok(out.into());
         }
         let mark = (b0.checks.len(), b0.err_at.len());
         if let Some(mut out) = self.pick_sparse(&mut b0, v, &s)? {
             for b in &mut out {
-                b.assigned_sets.insert(v.to_string(), elem_form.clone());
+                self.record_view_flow(b, v, &elem.form, &elem.deps);
+                if !matches!(elem.form, AssignedSet::Opaque) || b.assigned_sets.contains_key(v) {
+                    b.assigned_sets.insert(v.to_string(), elem.form.clone());
+                }
             }
             return self.run_cont_all(out, cont);
         }
-        let mut dom = match self.domain_of(&mut b0, &s) {
+        // a listed set's members are taken as they are, not copied, unless TLC lists them in
+        // another order (compact huge-Init representation)
+        let s = match s {
+            V::C(CV::Set(xs)) if b0.init && !self.cont.get() && !has_conj(cont) && xs.len() > 1 => {
+                let xs = if self.in_tlc_order(xs.iter()) {
+                    xs
+                } else {
+                    let keys: Vec<&CV> = xs.iter().collect();
+                    let order = self.order.members(&keys).ok_or_else(|| {
+                        "ranging over a set holding strings or model values in an order that depends on when TLC interned them, which is not known".to_string()
+                    })?;
+                    order.into_iter().map(|i| xs[i].clone()).collect()
+                };
+                if !matches!(elem.form, AssignedSet::Opaque) || b0.assigned_sets.contains_key(v) {
+                    b0.assigned_sets.insert(v.to_string(), elem.form.clone());
+                }
+                return self.run_cont(Self::init_members(b0, v.to_string(), xs), cont);
+            }
+            s => s,
+        };
+        let dom = match self.domain_of(&mut b0, &s) {
             Ok(d) => d,
             Err(m) => {
                 self.fail_branch(&mut b0, mark, m)?;
                 return Ok(vec![b0].into());
             }
         };
-        if sorted && b0.witness {
-            dom = Self::tlc_sorted(dom);
-        }
+        let dom = self.tlc_sorted(dom)?;
         if dom.is_empty() {
             let dead: Vec<Cx> = self.guard(b0, V::C(CV::Bool(false)))?.into_iter().collect();
             return self.run_cont_all(dead, cont);
+        }
+        if b0.init
+            && !self.cont.get()
+            && !has_conj(cont)
+            && dom.len() > 1
+            && dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
+        {
+            let members = dom.into_iter().map(|(x, _)| x).collect();
+            if !matches!(elem.form, AssignedSet::Opaque) || b0.assigned_sets.contains_key(v) {
+                b0.assigned_sets.insert(v.to_string(), elem.form.clone());
+            }
+            return self.run_cont(Self::init_members(b0, v.to_string(), members), cont);
         }
         let mut out = Vec::new();
         let n = dom.len();
@@ -630,8 +761,9 @@ impl<'a> Gen<'a> {
                 continue;
             }
             b.label.push(format!("{v}'={x}"));
-            if !matches!(elem_form, AssignedSet::Opaque) || b.assigned_sets.contains_key(v) {
-                b.assigned_sets.insert(v.to_string(), elem_form.clone());
+            self.record_view_flow(&mut b, v, &elem.form, &elem.deps);
+            if !matches!(elem.form, AssignedSet::Opaque) || b.assigned_sets.contains_key(v) {
+                b.assigned_sets.insert(v.to_string(), elem.form.clone());
             }
             b.assigns.insert(v.to_string(), V::C(x));
             let w = self.run_cont(b, cont)?;
@@ -639,6 +771,7 @@ impl<'a> Gen<'a> {
                 return Ok(Walk::after(out, w));
             }
             out.extend(self.force(w)?);
+            self.within_cap(&out)?;
         }
         Ok(out.into())
     }
@@ -657,7 +790,7 @@ impl<'a> Gen<'a> {
                 sb.touch();
                 let mark = (b0.checks.len(), b0.err_at.len());
                 let dom = match self.domain_of(&mut b0, v) {
-                    Ok(d) => Self::tlc_sorted(d),
+                    Ok(d) => self.tlc_sorted(d)?,
                     Err(m) => {
                         self.fail_branch(&mut b0, mark, m)?;
                         return Ok(vec![b0]);
@@ -679,7 +812,7 @@ impl<'a> Gen<'a> {
             Held::Normalized(v) => {
                 let mark = (b0.checks.len(), b0.err_at.len());
                 let dom = match self.domain_of(&mut b0, v) {
-                    Ok(d) => Self::tlc_sorted(d),
+                    Ok(d) => self.tlc_sorted(d)?,
                     Err(m) => {
                         self.fail_branch(&mut b0, mark, m)?;
                         return Ok(vec![b0]);
@@ -701,7 +834,7 @@ impl<'a> Gen<'a> {
             Held::Lazy(v) => {
                 let mark = (b0.checks.len(), b0.err_at.len());
                 let dom = match self.domain_of(&mut b0, v) {
-                    Ok(d) => d,
+                    Ok(d) => self.tlc_sorted(d)?,
                     Err(m) => {
                         self.fail_branch(&mut b0, mark, m)?;
                         return Ok(vec![b0]);
@@ -968,20 +1101,27 @@ impl<'a> Gen<'a> {
 
     /// The set `s` evaluated once in branch `br`, held as TLC holds it: one branch for each
     /// arm an IF or CASE whose condition only the run decides may take
-    fn held(&self, br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Vec<Walked<'a>>> {
-        let shape = self.set_shape(&br, env, s);
+    fn held(
+        &self,
+        br: Cx,
+        env: &Env<'a>,
+        s: &'a Ast,
+        view_deps: &mut BTreeSet<String>,
+    ) -> R<Vec<Walked<'a>>> {
+        let (shape, deps) = self.set_shape_with_deps(&br, env, s);
         if !shape.needs_walk() {
+            view_deps.extend(deps);
             return self.held_whole(br, env, s, shape).map(|w| vec![w]);
         }
         match s {
             Ast::Bin(op @ ("\\cup" | "\\cap"), a, b) => {
                 let mut out = Vec::new();
-                for (cx, x) in self.held(br, env, a)? {
+                for (cx, x) in self.held(br, env, a, view_deps)? {
                     let Some(x) = x else {
                         out.push((cx, None));
                         continue;
                     };
-                    for (mut cx, y) in self.held(cx, env, b)? {
+                    for (mut cx, y) in self.held(cx, env, b, view_deps)? {
                         let Some(y) = y else {
                             out.push((cx, None));
                             continue;
@@ -999,12 +1139,12 @@ impl<'a> Gen<'a> {
             }
             Ast::Bin("\\", a, b) => {
                 let mut out = Vec::new();
-                for (cx, x) in self.held(br, env, a)? {
+                for (cx, x) in self.held(br, env, a, view_deps)? {
                     let Some(x) = x else {
                         out.push((cx, None));
                         continue;
                     };
-                    for (mut cx, y) in self.held(cx, env, b)? {
+                    for (mut cx, y) in self.held(cx, env, b, view_deps)? {
                         let Some(y) = y else {
                             out.push((cx, None));
                             continue;
@@ -1032,7 +1172,7 @@ impl<'a> Gen<'a> {
                     }
                 }
                 let mut out = Vec::new();
-                for (mut cx, x) in self.held(br, env, &bound.set)? {
+                for (mut cx, x) in self.held(br, env, &bound.set, view_deps)? {
                     let Some(x) = x else {
                         out.push((cx, None));
                         continue;
@@ -1043,10 +1183,10 @@ impl<'a> Gen<'a> {
                 }
                 Ok(out)
             }
-            Ast::Product(ps) => self.held_product(br, env, ps),
-            Ast::If(c, a, b) => self.held_if(br, env, c, a, b),
-            Ast::Case(arms, other) => self.held_case(br, env, arms, other),
-            Ast::Let(defs, body) => self.held(br, &self.bind_let(env, defs), body),
+            Ast::Product(ps) => self.held_product(br, env, ps, view_deps),
+            Ast::If(c, a, b) => self.held_if(br, env, c, a, b, view_deps),
+            Ast::Case(arms, other) => self.held_case(br, env, arms, other, view_deps),
+            Ast::Let(defs, body) => self.held(br, &self.bind_let(env, defs), body, view_deps),
             Ast::Apply(n, args) => {
                 let Some((body, e2)) = self.called(env, n, args) else {
                     // preserve specific generation errors (such as Java overrides) before
@@ -1066,20 +1206,20 @@ impl<'a> Gen<'a> {
                 };
                 self.nested(n, || {
                     self.rt.enter(n);
-                    let r = self.held_scoped(br, &e2, body);
+                    let r = self.held_scoped(br, &e2, body, view_deps);
                     self.rt.leave();
                     r
                 })
             }
             Ast::Prime(inner) => match inner.as_ref() {
                 Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => {
-                    self.held_assigned_var(br, v)
+                    self.held_assigned_var(br, v, view_deps)
                 }
                 _ => {
                     let mut b = br;
                     let was = b.primed;
                     b.primed = true;
-                    let mut out = self.held(b, env, inner)?;
+                    let mut out = self.held(b, env, inner, view_deps)?;
                     for (cx, _) in &mut out {
                         cx.primed = was;
                     }
@@ -1089,7 +1229,7 @@ impl<'a> Gen<'a> {
             Ast::Ident(n) => {
                 // a variable assigned earlier in this Init/Next/ENABLED walk carries its Held
                 if lookup(env, n).is_none() && self.is_var(n) && (br.init || br.primed) {
-                    return self.held_assigned_var(br, n);
+                    return self.held_assigned_var(br, n, view_deps);
                 }
                 if lookup(env, n).is_none() && self.is_var(n) {
                     return Err(format!(
@@ -1113,9 +1253,17 @@ impl<'a> Gen<'a> {
     /// Reads a variable assigned earlier in this same `Init`, `Next`, or `ENABLED` walk: a
     /// structured set as the object TLC shares between the variable, its aliases and later
     /// forks (`Held::Shared`), which a walk may enumerate only before another use of it
-    fn held_assigned_var(&self, mut br: Cx, v: &str) -> R<Vec<Walked<'a>>> {
+    fn held_assigned_var(
+        &self,
+        mut br: Cx,
+        v: &str,
+        view_deps: &mut BTreeSet<String>,
+    ) -> R<Vec<Walked<'a>>> {
         if !br.assigns.contains_key(v) {
             return Err(format!("{v} read before it is assigned"));
+        }
+        if let Some(d) = br.view_assigned_deps.as_ref().and_then(|m| m.get(v)) {
+            view_deps.extend(d.iter().cloned());
         }
         match br.assigned_sets.get(v).cloned() {
             Some(AssignedSet::Held(set)) => {
@@ -1156,7 +1304,13 @@ impl<'a> Gen<'a> {
     }
 
     /// `held` of `s_1 \X ... \X s_n`, evaluating each factor once left to right
-    fn held_product(&self, br: Cx, env: &Env<'a>, ps: &'a [Ast]) -> R<Vec<Walked<'a>>> {
+    fn held_product(
+        &self,
+        br: Cx,
+        env: &Env<'a>,
+        ps: &'a [Ast],
+        view_deps: &mut BTreeSet<String>,
+    ) -> R<Vec<Walked<'a>>> {
         let mut states: Vec<(Cx, Option<Vec<Held<'a>>>)> =
             vec![(br, Some(Vec::with_capacity(ps.len())))];
         for p in ps {
@@ -1166,7 +1320,7 @@ impl<'a> Gen<'a> {
                     next.push((cx, None));
                     continue;
                 };
-                for (cx2, h) in self.held(cx, env, p)? {
+                for (cx2, h) in self.held(cx, env, p, view_deps)? {
                     let Some(h) = h else {
                         next.push((cx2, None));
                         continue;
@@ -1191,13 +1345,19 @@ impl<'a> Gen<'a> {
     }
 
     /// `held` of an operator's body `s`, narrowing and restoring `fresh`
-    fn held_scoped(&self, mut br: Cx, env: &Env<'a>, s: &'a Ast) -> R<Vec<Walked<'a>>> {
+    fn held_scoped(
+        &self,
+        mut br: Cx,
+        env: &Env<'a>,
+        s: &'a Ast,
+        view_deps: &mut BTreeSet<String>,
+    ) -> R<Vec<Walked<'a>>> {
         if br.fresh.is_none() {
-            return self.held(br, env, s);
+            return self.held(br, env, s, view_deps);
         }
         let was = br.fresh.clone();
         br.fresh = self.narrowed(&was, s);
-        let mut out = self.held(br, env, s)?;
+        let mut out = self.held(br, env, s, view_deps)?;
         for (cx, _) in &mut out {
             cx.fresh = was.clone();
         }
@@ -1335,7 +1495,8 @@ impl<'a> Gen<'a> {
             Ast::Let(defs, body) => self.held_built(br, &self.bind_let(env, defs), body),
             Ast::Prime(inner) => match inner.as_ref() {
                 Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => {
-                    let mut ws = self.held_assigned_var(br, v)?;
+                    let mut unused = BTreeSet::new();
+                    let mut ws = self.held_assigned_var(br, v, &mut unused)?;
                     Ok(ws.pop().expect("held_assigned_var returns one branch"))
                 }
                 _ => {
@@ -1349,7 +1510,8 @@ impl<'a> Gen<'a> {
             Ast::Ident(v)
                 if lookup(env, v).is_none() && self.is_var(v) && (br.init || br.primed) =>
             {
-                let mut ws = self.held_assigned_var(br, v)?;
+                let mut unused = BTreeSet::new();
+                let mut ws = self.held_assigned_var(br, v, &mut unused)?;
                 Ok(ws.pop().expect("held_assigned_var returns one branch"))
             }
             _ => {
@@ -1372,6 +1534,7 @@ impl<'a> Gen<'a> {
         c: &'a Ast,
         a: &'a Ast,
         b: &'a Ast,
+        view_deps: &mut BTreeSet<String>,
     ) -> R<Vec<Walked<'a>>> {
         let mut b0 = br;
         let outer = std::mem::replace(&mut b0.used_prime, false);
@@ -1386,25 +1549,25 @@ impl<'a> Gen<'a> {
         match cv {
             V::C(CV::Bool(true)) => {
                 b0.used_prime |= outer;
-                self.held(b0, env, a)
+                self.held(b0, env, a, view_deps)
             }
             V::C(CV::Bool(false)) => {
                 b0.used_prime |= outer;
-                self.held(b0, env, b)
+                self.held(b0, env, b, view_deps)
             }
             _ => {
                 let mut out = Vec::new();
                 let used = b0.used_prime;
                 if let Some(mut x) = self.guard(b0.clone(), cv.clone())? {
                     x.used_prime = used || outer;
-                    out.extend(self.held(x, env, a)?);
+                    out.extend(self.held(x, env, a, view_deps)?);
                 }
                 let mut b1 = b0;
                 let ncv = self.not(&mut b1, cv)?;
                 b1.used_prime = used;
                 if let Some(mut y) = self.guard(b1, ncv)? {
                     y.used_prime = used || outer;
-                    out.extend(self.held(y, env, b)?);
+                    out.extend(self.held(y, env, b, view_deps)?);
                 }
                 Ok(out)
             }
@@ -1418,6 +1581,7 @@ impl<'a> Gen<'a> {
         env: &Env<'a>,
         arms: &'a [(Ast, Ast)],
         other: &'a Option<Box<Ast>>,
+        view_deps: &mut BTreeSet<String>,
     ) -> R<Vec<Walked<'a>>> {
         let mut out = Vec::new();
         let mut rest = Some(br);
@@ -1434,7 +1598,7 @@ impl<'a> Gen<'a> {
                 && !b.dead
             {
                 b.used_prime = used || outer;
-                out.extend(self.held(b, env, x)?);
+                out.extend(self.held(b, env, x, view_deps)?);
             }
             let ncv = self.not(&mut b0, cv)?;
             b0.used_prime = used;
@@ -1444,7 +1608,7 @@ impl<'a> Gen<'a> {
             });
         }
         match (rest, other) {
-            (Some(b), Some(o)) => out.extend(self.held(b, env, o)?),
+            (Some(b), Some(o)) => out.extend(self.held(b, env, o, view_deps)?),
             (Some(mut b), None) => {
                 let mark = (b.checks.len(), b.err_at.len());
                 self.fail_branch(
@@ -1561,7 +1725,7 @@ impl<'a> Gen<'a> {
                             Some(xs)
                         }
                         BuiltOrder::Normalized => {
-                            let dom = Self::tlc_sorted(self.domain_of(cx, &a)?);
+                            let dom = self.tlc_sorted(self.domain_of(cx, &a)?)?;
                             if dom.iter().all(|(_, g)| matches!(g, V::C(CV::Bool(true)))) {
                                 Some(dom)
                             } else {
@@ -1571,7 +1735,7 @@ impl<'a> Gen<'a> {
                         _ => None,
                     };
                     if let Some(mut out) = a_elems {
-                        let b_elems = Self::tlc_sorted(self.domain_of(cx, &b)?);
+                        let b_elems = self.tlc_sorted(self.domain_of(cx, &b)?)?;
                         if b_elems
                             .iter()
                             .all(|(_, g)| matches!(g, V::C(CV::Bool(true))))
@@ -1634,13 +1798,13 @@ impl<'a> Gen<'a> {
         let (dom, was_exact, was_normalized, unknown) = match sa.order() {
             BuiltOrder::Exact(xs) => (xs, true, false, false),
             BuiltOrder::Normalized => (
-                Self::tlc_sorted(self.domain_of(cx, &a)?),
+                self.tlc_sorted(self.domain_of(cx, &a)?)?,
                 false,
                 true,
                 false,
             ),
             BuiltOrder::Unknown => (
-                Self::tlc_sorted(self.domain_of(cx, &a)?),
+                self.tlc_sorted(self.domain_of(cx, &a)?)?,
                 false,
                 false,
                 true,
@@ -1820,7 +1984,7 @@ impl<'a> Gen<'a> {
                         SharedBuilt::new(BuiltOrder::Normalized),
                     ));
                 }
-                let ms = Self::tlc_sorted(self.domain_of(cx, &v)?);
+                let ms = self.tlc_sorted(self.domain_of(cx, &v)?)?;
                 let mut kept = Vec::new();
                 for (m, g) in ms {
                     let env2 = self.bound_to(env, bound, &m)?;
@@ -1845,7 +2009,7 @@ impl<'a> Gen<'a> {
                 let out_v = if matches!(v, V::Sparse(..) | V::H(..)) {
                     self.ev(cx, env, whole)?
                 } else {
-                    let ms = Self::tlc_sorted(self.domain_of(cx, &v)?);
+                    let ms = self.tlc_sorted(self.domain_of(cx, &v)?)?;
                     let mut kept = Vec::new();
                     for (m, g) in ms {
                         let env2 = self.bound_to(env, bound, &m)?;
@@ -1920,14 +2084,27 @@ impl<'a> Gen<'a> {
     /// Static TLC set-form classification, memoized across operator calls and pruning
     /// unreachable arms of constant conditions
     pub(crate) fn set_shape(&self, br: &Cx, env: &Env<'a>, s: &'a Ast) -> SetShape {
+        self.set_shape_with_deps(br, env, s).0
+    }
+
+    /// Like `set_shape`, also returning the `VIEW`-flat state variables whose `Normalized`
+    /// assumption contributed to the classification
+    fn set_shape_with_deps(
+        &self,
+        br: &Cx,
+        env: &Env<'a>,
+        s: &'a Ast,
+    ) -> (SetShape, BTreeSet<String>) {
         let mut ctx = FormCtx {
             br,
             memo: HashMap::new(),
             active: Vec::new(),
             assume_built_rec: None,
             tainted: false,
+            view_vars: BTreeSet::new(),
         };
-        self.shape_at(&mut ctx, env, &None, s, 0)
+        let shape = self.shape_at(&mut ctx, env, &None, s, 0);
+        (shape, ctx.view_vars)
     }
 
     /// Evaluates a syntactically constant boolean condition without side effects
@@ -1985,7 +2162,14 @@ impl<'a> Gen<'a> {
     }
 
     /// What `AssignedSet` each member of `rhs` has when `v \in rhs` assigns `v`
-    fn elem_assigned_set(&self, br: &Cx, env: &Env<'a>, rhs: &'a Ast, depth: u32) -> AssignedSet {
+    fn elem_assigned_set(
+        &self,
+        br: &Cx,
+        env: &Env<'a>,
+        rhs: &'a Ast,
+        depth: u32,
+        deps: &mut BTreeSet<String>,
+    ) -> AssignedSet {
         if depth > MAX_FORM_DEPTH {
             return AssignedSet::Opaque;
         }
@@ -1997,14 +2181,31 @@ impl<'a> Gen<'a> {
                 if xs.is_empty() {
                     return AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown));
                 }
-                let first = self.set_shape(br, env, &xs[0]);
-                if xs.iter().all(|x| self.set_shape(br, env, x) == first) {
+                let (first, first_deps) = self.set_shape_with_deps(br, env, &xs[0]);
+                let mut all_deps = first_deps;
+                let mut same = true;
+                for x in &xs[1..] {
+                    let (sh, xd) = self.set_shape_with_deps(br, env, x);
+                    if sh != first {
+                        same = false;
+                        break;
+                    }
+                    all_deps.extend(xd);
+                }
+                if same {
                     match first {
                         SetShape::BuiltFlat => {
+                            deps.extend(all_deps);
                             AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown))
                         }
-                        SetShape::LazyFlat => AssignedSet::LazyFlat,
-                        SetShape::Normalized => AssignedSet::Normalized,
+                        SetShape::LazyFlat => {
+                            deps.extend(all_deps);
+                            AssignedSet::LazyFlat
+                        }
+                        SetShape::Normalized => {
+                            deps.extend(all_deps);
+                            AssignedSet::Normalized
+                        }
                         _ => AssignedSet::Opaque,
                     }
                 } else {
@@ -2012,24 +2213,36 @@ impl<'a> Gen<'a> {
                 }
             }
             Ast::If(c, a, b) => match c.as_ref() {
-                Ast::Bool(true) => self.elem_assigned_set(br, env, a, d),
-                Ast::Bool(false) => self.elem_assigned_set(br, env, b, d),
+                Ast::Bool(true) => self.elem_assigned_set(br, env, a, d, deps),
+                Ast::Bool(false) => self.elem_assigned_set(br, env, b, d, deps),
                 _ => {
-                    let fa = self.elem_assigned_set(br, env, a, d);
-                    let fb = self.elem_assigned_set(br, env, b, d);
+                    let mut da = BTreeSet::new();
+                    let mut db = BTreeSet::new();
+                    let fa = self.elem_assigned_set(br, env, a, d, &mut da);
+                    let fb = self.elem_assigned_set(br, env, b, d, &mut db);
                     match (fa, fb) {
                         (AssignedSet::Built(_), AssignedSet::Built(_)) => {
+                            deps.extend(da);
+                            deps.extend(db);
                             AssignedSet::Built(SharedBuilt::new(BuiltOrder::Unknown))
                         }
-                        (AssignedSet::LazyFlat, AssignedSet::LazyFlat) => AssignedSet::LazyFlat,
+                        (AssignedSet::LazyFlat, AssignedSet::LazyFlat) => {
+                            deps.extend(da);
+                            deps.extend(db);
+                            AssignedSet::LazyFlat
+                        }
                         (AssignedSet::Normalized, AssignedSet::Normalized) => {
+                            deps.extend(da);
+                            deps.extend(db);
                             AssignedSet::Normalized
                         }
                         _ => AssignedSet::Opaque,
                     }
                 }
             },
-            Ast::Let(defs, body) => self.elem_assigned_set(br, &self.bind_let(env, defs), body, d),
+            Ast::Let(defs, body) => {
+                self.elem_assigned_set(br, &self.bind_let(env, defs), body, d, deps)
+            }
             _ if self.is_fingerprinted(br, env, rhs, 0) => AssignedSet::Normalized,
             _ => AssignedSet::Opaque,
         }
@@ -2233,7 +2446,7 @@ impl<'a> Gen<'a> {
             }
             Ast::Prime(inner) => match inner.as_ref() {
                 Ast::Ident(v) if self.is_var(v) && lookup(env, v).is_none() => {
-                    self.assigned_var_shape(ctx.br, v)
+                    self.assigned_var_shape(ctx, v)
                 }
                 _ => Opaque,
             },
@@ -2256,8 +2469,11 @@ impl<'a> Gen<'a> {
                     Some(_) => Opaque,
                     None if self.is_var(n) => {
                         if ctx.br.init || ctx.br.primed {
-                            self.assigned_var_shape(ctx.br, n)
+                            self.assigned_var_shape(ctx, n)
                         } else if !ctx.br.cdot_second && !self.has_view {
+                            Normalized
+                        } else if !ctx.br.cdot_second && self.view_flat_vars.borrow().contains(n) {
+                            ctx.view_vars.insert(n.to_string());
                             Normalized
                         } else {
                             Opaque
@@ -2329,14 +2545,17 @@ impl<'a> Gen<'a> {
     }
 
     /// Shape of a variable assigned earlier in this same `Init` / `Next` / `ENABLED` walk
-    fn assigned_var_shape(&self, br: &Cx, v: &str) -> SetShape {
-        match br.assigned_sets.get(v) {
+    fn assigned_var_shape(&self, ctx: &mut FormCtx<'_>, v: &str) -> SetShape {
+        if let Some(d) = ctx.br.view_assigned_deps.as_ref().and_then(|m| m.get(v)) {
+            ctx.view_vars.extend(d.iter().cloned());
+        }
+        match ctx.br.assigned_sets.get(v) {
             Some(AssignedSet::Built(_)) => SetShape::BuiltFlat,
             Some(AssignedSet::LazyFlat) => SetShape::LazyFlat,
             Some(AssignedSet::Normalized) => SetShape::Normalized,
             Some(AssignedSet::Held(_)) => SetShape::LazyWalk,
             Some(AssignedSet::Opaque) | None => {
-                if matches!(br.assigns.get(v), Some(V::C(c)) if !matches!(c, CV::Set(_) | CV::Sym(_)))
+                if matches!(ctx.br.assigns.get(v), Some(V::C(c)) if !matches!(c, CV::Set(_) | CV::Sym(_)))
                 {
                     SetShape::NotSet
                 } else {
@@ -2404,6 +2623,7 @@ impl<'a> Gen<'a> {
                         drift: vec![false; assumed.len()],
                     }),
                     tainted: false,
+                    view_vars: BTreeSet::new(),
                 };
                 let mut sub_fenv = None;
                 for (p, av) in ps.iter().zip(&assumed) {
@@ -2415,6 +2635,7 @@ impl<'a> Gen<'a> {
                 }
                 let drift = sub.assume_built_rec.map(|r| r.drift).unwrap_or_default();
                 if !drift.contains(&true) {
+                    ctx.view_vars.extend(sub.view_vars);
                     return BuiltFlat;
                 }
                 // each round assumes at least one more parameter Opaque, so this ends
