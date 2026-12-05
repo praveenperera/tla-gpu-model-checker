@@ -1767,6 +1767,24 @@ fn failure(
                 }
                 EvalError::Assumption(m) => error(2105, format!("{m}.")),
                 EvalError::Invariant(n) => error(2111, format!("Evaluating invariant {n} failed.")),
+                // TLC's EC.TLC_INVARIANT_VIOLATED_LEVEL and EC.TLC_LIVE_FORMULA_TAUTOLOGY
+                EvalError::InvariantLevel(n) => error(
+                    2146,
+                    format!(
+                        "The invariant {n} is not a state predicate (one with no primes or temporal operators)."
+                    ),
+                ),
+                EvalError::Tautology => error(
+                    2253,
+                    "Temporal formula is a tautology (its negation is unsatisfiable).".to_string(),
+                ),
+                // TLC's EvalException escapes the tableau as an unexpected exception
+                EvalError::Temporal { message, .. } => error(
+                    CODE_GENERAL,
+                    format!(
+                        "TLC threw an unexpected exception.\nThis was probably caused by an error in the spec or model.\nSee the User Output or TLC Console for clues to what happened.\nThe exception was a tlc2.tool.EvalException\n: {message}"
+                    ),
+                ),
                 EvalError::EncodingOverflow(OverflowSite::Invariant(n)) => error(
                     2111,
                     format!(

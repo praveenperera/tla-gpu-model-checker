@@ -53,6 +53,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         cdot,
         order,
         tables,
+        java_methods,
         ..
     } = front(args)?;
     let mut g = new_gen(
@@ -62,6 +63,7 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
         CfgValues {
             scoped: &scoped_values,
             tables,
+            java_methods,
         },
         cdot,
         order.clone(),
@@ -104,7 +106,11 @@ pub fn explain_error(args: &Args, input: &Path) -> Result<()> {
     let found = match site {
         Site::Next => {
             let next = match (&cfg.spec, &cfg.next) {
-                (Some(spec), _) => g.spec_parts(spec).map_err(|m| eyre!(m))?.1,
+                (Some(spec), _) => g
+                    .spec_parts(spec)
+                    .map_err(|m| eyre!(m))?
+                    .next
+                    .ok_or(eyre!("SPECIFICATION {spec} has no [][Next]_vars"))?,
                 (None, Some(n)) => &g.defs.get(n.as_str()).ok_or(eyre!("no NEXT {n}"))?.body,
                 (None, None) => bail!("the cfg names no NEXT"),
             };
