@@ -1,12 +1,14 @@
-//! Trimming the managed cache areas to the cap
+//! Trimming the managed areas of the cache's layout to the cap
 //!
-//! A session that wrote to the cache trims it when it ends, holding `cache.lock` exclusively
-//! ([`crate::cache::Cache`]), so no process of any version is using any entry: it first removes
-//! stale version directories (older `runtime/`, `bundled/`, `targets/`, legacy `target/`,
-//! other-build `code/*.wscode`) and abandoned partial files, then the least recently used
-//! managed entries across all areas until total managed size is at or below the cap. Downloaded
-//! `nvrtc/`, locks, `tmp/`, `spill/`, foreign files, live partial files, the active
-//! runtime/bundled version, and the entries the session used are never evicted
+//! A session that wrote to the cache trims the layout (`v1/`) when it ends, holding its
+//! `cache.lock` exclusively ([`crate::cache::Cache`]). Every process that opens the layout
+//! holds that lock shared, and no release without it opens the layout, so no process is using
+//! any entry: the trim first removes other versions' entries (older `runtime/`, `bundled/`,
+//! `targets/`, a `target/`, other-build `code/*.wscode`) and partial files their dead writers
+//! left, then the least recently used managed entries across all areas until total managed size
+//! is at or below the cap. Locks, `tmp/`, `spill/`, foreign files, the active runtime/bundled
+//! version, and the entries the session used are never evicted, and nothing outside the layout,
+//! such as `nvrtc/` or what releases before it wrote, is looked at
 
 use std::collections::BTreeSet;
 use std::io::ErrorKind;
@@ -65,16 +67,10 @@ fn walk(path: &Path, metrics: &mut EntryMetrics) {
     }
 }
 
-/// Trims the cache at `root` to `cap` bytes, keeping the entries under `protected`. The caller
-/// holds `cache.lock` exclusively, which no process using the cache can share
+/// Trims the layout at `root` to `cap` bytes, keeping the entries under `protected`. The caller
+/// holds the layout's `cache.lock` exclusively, which no process using it can share
 pub fn trim(root: &Path, cap: u64, protected: &BTreeSet<PathBuf>) -> Evicted {
-    trim_at(
-        root,
-        cap,
-        protected,
-        &ActiveVersions::current(),
-        SystemTime::now(),
-    )
+    trim_at(root, cap, protected, &ActiveVersions::current())
 }
 
 /// One child of a managed area's top-level directory, which counts toward the unified cap
@@ -84,22 +80,15 @@ pub struct ManagedEntry {
     pub top: &'static str,
     pub area: Area,
     pub retention: Retention,
-    /// True when this entry belongs to another `warpspec` version and was modified within
-    /// `PARTIAL_AGE`, indicating an older version without `cache.lock` may be active
-    pub other_version_recent: bool,
     pub path: PathBuf,
     pub metrics: EntryMetrics,
 }
 
-/// Every entry of a managed area under `root`: the one definition of managed bytes that
-/// `cache status`, trimming and `cache prune` all hold to the cap. Active `runtime/`/`bundled/`
-/// trees, live partial files and protected entries count here even though nothing removes
+/// Every entry of a managed area of the layout at `root`: the one definition of managed bytes
+/// that `cache status`, trimming and `cache prune` all hold to the cap. Active
+/// `runtime/`/`bundled/` trees and protected entries count here even though nothing removes
 /// them; symlinked area directories, locks and foreign files do not
-pub fn managed_entries(
-    root: &Path,
-    now: SystemTime,
-    versions: &ActiveVersions,
-) -> Vec<ManagedEntry> {
+pub fn managed_entries(root: &Path, versions: &ActiveVersions) -> Vec<ManagedEntry> {
     let mut out = Vec::new();
     for &top in cache::MANAGED_TOP_DIRS {
         let dir = root.join(top);
@@ -114,22 +103,12 @@ pub fn managed_entries(
         // marker is never dropped while its build artifacts remain
         if top == LEGACY_TARGET {
             if cache::is_legacy_target(root, &dir) {
-                let metrics = measure_entry(&dir);
-                let info = cache::classify_retention(
-                    top,
-                    LEGACY_TARGET,
-                    &dir,
-                    metrics.modified,
-                    now,
-                    versions,
-                );
                 out.push(ManagedEntry {
                     top,
                     area: Area::Build,
-                    retention: info.retention,
-                    other_version_recent: info.other_version_recent,
+                    retention: cache::classify_retention(top, LEGACY_TARGET, versions),
+                    metrics: measure_entry(&dir),
                     path: dir,
-                    metrics,
                 });
             }
             continue;
@@ -148,16 +127,12 @@ pub fn managed_entries(
             if !area.is_managed() {
                 continue;
             }
-            let metrics = measure_entry(&path);
-            let info =
-                cache::classify_retention(top, &name, &path, metrics.modified, now, versions);
             out.push(ManagedEntry {
                 top,
                 area,
-                retention: info.retention,
-                other_version_recent: info.other_version_recent,
+                retention: cache::classify_retention(top, &name, versions),
+                metrics: measure_entry(&path),
                 path,
-                metrics,
             });
         }
     }
@@ -171,13 +146,12 @@ pub fn total_bytes(entries: &[ManagedEntry]) -> u64 {
         .fold(0u64, |acc, e| acc.saturating_add(e.metrics.bytes))
 }
 
-/// Core trim with injectable `now` and `versions` for deterministic testing
+/// Core trim with injectable `versions` for deterministic testing
 pub(crate) fn trim_at(
     root: &Path,
     cap: u64,
     protected: &BTreeSet<PathBuf>,
     versions: &ActiveVersions,
-    now: SystemTime,
 ) -> Evicted {
     let mut out = Evicted::default();
 
@@ -186,24 +160,14 @@ pub(crate) fn trim_at(
         .map(|p| cache::entry_root(root, p).unwrap_or_else(|| p.clone()))
         .collect();
 
-    let entries = managed_entries(root, now, versions);
+    let entries = managed_entries(root, versions);
     let mut total_managed = total_bytes(&entries);
-    // an older warpspec release (which does not hold `cache.lock`) leaves recent entries of its
-    // own version or an active scratch directory in `tmp/`; when either is present, keep every
-    // recently modified managed entry too so a tight cap cannot delete its live model directory
-    let concurrent_legacy =
-        entries.iter().any(|e| e.other_version_recent) || has_recent_scratch(root, now);
     let removable = |e: &ManagedEntry| !protected_roots.contains(&e.path);
     let (mut stale, mut lru): (Vec<ManagedEntry>, Vec<ManagedEntry>) = (Vec::new(), Vec::new());
     for e in entries {
         match e.retention {
             Retention::StaleVersion if removable(&e) => stale.push(e),
-            Retention::Lru
-                if removable(&e)
-                    && (!concurrent_legacy || is_past_grace(e.metrics.modified, now)) =>
-            {
-                lru.push(e);
-            }
+            Retention::Lru if removable(&e) => lru.push(e),
             _ => {}
         }
     }
@@ -243,42 +207,6 @@ pub(crate) fn trim_at(
 enum Removal {
     Gone,
     Kept,
-}
-
-fn is_past_grace(modified: Option<SystemTime>, now: SystemTime) -> bool {
-    modified.is_some_and(|t| {
-        now.duration_since(t)
-            .is_ok_and(|age| age > cache::PARTIAL_AGE)
-    })
-}
-
-/// Whether `tmp/` holds a warpspec scratch directory modified within `PARTIAL_AGE` (a live check
-/// from an older version without `cache.lock` keeps its generator/runtime scratch dir here)
-fn has_recent_scratch(root: &Path, now: SystemTime) -> bool {
-    let tmp = root.join(cache::TMP);
-    if !std::fs::symlink_metadata(&tmp).is_ok_and(|m| m.is_dir()) {
-        return false;
-    }
-    let Ok(entries) = std::fs::read_dir(&tmp) else {
-        return false;
-    };
-    for child in entries.flatten() {
-        let Ok(ft) = child.file_type() else {
-            continue;
-        };
-        if FileKind::of(ft) != FileKind::Dir {
-            continue;
-        }
-        let name = child.file_name().to_string_lossy().into_owned();
-        if !cache::is_scratch_dir(&name) {
-            continue;
-        }
-        let metrics = measure_entry(&child.path());
-        if !is_past_grace(metrics.modified, now) {
-            return true;
-        }
-    }
-    false
 }
 
 /// Removes a regular file or real directory without following symlinks, treating `NotFound` as

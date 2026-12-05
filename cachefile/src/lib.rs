@@ -111,10 +111,24 @@ pub fn open_regular_under(root: &Path, rel: &Path) -> io::Result<File> {
     platform::open_regular_under(root, &comps)
 }
 
+/// What stands at a lock path beneath a cache root
+#[derive(Debug)]
+pub enum ExistingLock {
+    /// `root` or some component of the path does not exist, so there is no lock to honor
+    Absent,
+    /// The lock, a regular file opened for reading and writing
+    Opened(File),
+    /// A symlink, reparse point, non-directory or special file stands at the lock or at one
+    /// of its parent directories, so the path is not one warpspec manages and holds no lock;
+    /// nothing at or behind it was opened
+    Foreign,
+}
+
 /// Opens an existing lock file at `rel` beneath `root` with read/write access for non-blocking
-/// lock probing without creating it and without following any symlink beneath `root`; returns
-/// `Ok(None)` when `root` or any component of `rel` does not exist
-pub fn open_existing_lock_under(root: &Path, rel: &Path) -> io::Result<Option<File>> {
+/// lock probing, without creating it and without following any symlink or reparse point
+/// beneath `root`. A foreign path is told apart from an I/O failure ([`ExistingLock::Foreign`]),
+/// the same way on every platform, so a caller can skip it and still fail on a real error
+pub fn open_existing_lock_under(root: &Path, rel: &Path) -> io::Result<ExistingLock> {
     let comps = normal_components(rel, false)?;
     platform::open_existing_lock_under(root, &comps)
 }
@@ -185,6 +199,8 @@ fn normal_components(rel: &Path, allow_empty: bool) -> io::Result<Vec<&OsStr>> {
 #[cfg(unix)]
 mod platform {
     use std::ffi::{CString, OsStr};
+
+    use super::ExistingLock;
     use std::fs::File;
     use std::io::{self, ErrorKind};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
@@ -260,16 +276,73 @@ mod platform {
         Ok(file)
     }
 
+    /// What stands at `name` in `dir`, not following a symlink
+    enum Found {
+        Missing,
+        Dir,
+        File,
+        /// A symlink, FIFO, socket or device
+        Other,
+    }
+
+    fn found_at(dir: &OwnedFd, name: &OsStr) -> io::Result<Found> {
+        let c = to_cstring(name)?;
+        let mut st: libc::stat = unsafe { std::mem::zeroed() };
+        let rc = unsafe {
+            libc::fstatat(
+                dir.as_raw_fd(),
+                c.as_ptr(),
+                &mut st,
+                libc::AT_SYMLINK_NOFOLLOW,
+            )
+        };
+        if rc < 0 {
+            let err = io::Error::last_os_error();
+            return match err.kind() {
+                ErrorKind::NotFound => Ok(Found::Missing),
+                _ => Err(err),
+            };
+        }
+        Ok(match st.st_mode & libc::S_IFMT {
+            libc::S_IFDIR => Found::Dir,
+            libc::S_IFREG => Found::File,
+            _ => Found::Other,
+        })
+    }
+
     pub(super) fn open_existing_lock_under(
         root: &Path,
         comps: &[&OsStr],
-    ) -> io::Result<Option<File>> {
+    ) -> io::Result<ExistingLock> {
         let (leaf, parents) = comps.split_last().expect("non-empty components");
-        let dir = match walk_parents(root, parents) {
+        let mut dir = match open_root_dir(root) {
             Ok(d) => d,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExistingLock::Absent),
             Err(e) => return Err(e),
         };
+        // each component is looked at before it is opened, so a symlink or a file in the
+        // chain is foreign whichever errno this platform's `O_NOFOLLOW | O_DIRECTORY` gives
+        for comp in parents {
+            match found_at(&dir, comp)? {
+                Found::Missing => return Ok(ExistingLock::Absent),
+                Found::File | Found::Other => return Ok(ExistingLock::Foreign),
+                Found::Dir => {}
+            }
+            dir = match open_dir_component(&dir, comp) {
+                Ok(next) => next,
+                Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExistingLock::Absent),
+                // replaced by a symlink or a file since it was looked at
+                Err(_) if !matches!(found_at(&dir, comp)?, Found::Dir) => {
+                    return Ok(ExistingLock::Foreign);
+                }
+                Err(e) => return Err(e),
+            };
+        }
+        match found_at(&dir, leaf)? {
+            Found::Missing => return Ok(ExistingLock::Absent),
+            Found::Dir | Found::Other => return Ok(ExistingLock::Foreign),
+            Found::File => {}
+        }
         let c = to_cstring(leaf)?;
         let fd = unsafe {
             libc::openat(
@@ -280,19 +353,17 @@ mod platform {
         };
         if fd < 0 {
             let err = io::Error::last_os_error();
-            if err.kind() == ErrorKind::NotFound {
-                return Ok(None);
-            }
-            return Err(err);
+            return match found_at(&dir, leaf)? {
+                Found::Missing => Ok(ExistingLock::Absent),
+                Found::Dir | Found::Other => Ok(ExistingLock::Foreign),
+                Found::File => Err(err),
+            };
         }
         let file = File::from(unsafe { OwnedFd::from_raw_fd(fd) });
         if !file.metadata()?.is_file() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                "cache lock is not a regular file",
-            ));
+            return Ok(ExistingLock::Foreign);
         }
-        Ok(Some(file))
+        Ok(ExistingLock::Opened(file))
     }
 
     pub(super) fn remove_regular_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
@@ -356,6 +427,8 @@ mod platform {
 #[cfg(windows)]
 mod platform {
     use std::ffi::OsStr;
+
+    use super::ExistingLock;
     use std::fs::File;
     use std::io::{self, ErrorKind};
     use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
@@ -433,36 +506,79 @@ mod platform {
         Ok(file)
     }
 
+    /// What stands at `path`, not following a symlink or reparse point
+    enum Found {
+        Missing,
+        Dir,
+        File,
+        /// A symlink, junction or other reparse point, or a special file
+        Other,
+    }
+
+    fn found_at(path: &Path) -> io::Result<Found> {
+        match std::fs::symlink_metadata(path) {
+            Ok(m) if is_reparse(&m) => Ok(Found::Other),
+            Ok(m) if m.is_dir() => Ok(Found::Dir),
+            Ok(m) if m.is_file() => Ok(Found::File),
+            Ok(_) => Ok(Found::Other),
+            Err(e) if e.kind() == ErrorKind::NotFound => Ok(Found::Missing),
+            Err(e) => Err(e),
+        }
+    }
+
     pub(super) fn open_existing_lock_under(
         root: &Path,
         comps: &[&OsStr],
-    ) -> io::Result<Option<File>> {
+    ) -> io::Result<ExistingLock> {
         let (leaf, parents) = comps.split_last().expect("non-empty components");
-        let dir = match verify_chain(root, parents) {
-            Ok(d) => d,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+        match std::fs::metadata(root) {
+            Ok(m) if m.is_dir() => {}
+            Ok(_) => return Ok(ExistingLock::Foreign),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExistingLock::Absent),
             Err(e) => return Err(e),
-        };
-        let full = dir.join(leaf);
+        }
+        let mut cur = root.to_path_buf();
+        for comp in parents {
+            cur.push(comp);
+            match found_at(&cur)? {
+                Found::Missing => return Ok(ExistingLock::Absent),
+                Found::File | Found::Other => return Ok(ExistingLock::Foreign),
+                Found::Dir => {}
+            }
+        }
+        let full = cur.join(leaf);
+        match found_at(&full)? {
+            Found::Missing => return Ok(ExistingLock::Absent),
+            Found::Dir | Found::Other => return Ok(ExistingLock::Foreign),
+            Found::File => {}
+        }
         let mut options = std::fs::OpenOptions::new();
         options
             .access_mode(GENERIC_READ | GENERIC_WRITE)
             .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
         let file = match options.open(&full) {
             Ok(f) => f,
-            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(None),
+            Err(e) if e.kind() == ErrorKind::NotFound => return Ok(ExistingLock::Absent),
             Err(e) => return Err(e),
         };
         let meta = file.metadata()?;
         if is_reparse(&meta) || !meta.is_file() {
-            return Err(io::Error::new(
-                ErrorKind::InvalidInput,
-                format!("{} is not a regular file", full.display()),
-            ));
+            return Ok(ExistingLock::Foreign);
         }
-        verify_chain(root, parents)?;
-        confirm_contained(root, &full)?;
-        Ok(Some(file))
+        // re-check the chain and canonical containment after opening, so a directory swapped
+        // for a junction meanwhile is foreign rather than followed
+        let mut cur = root.to_path_buf();
+        for comp in parents {
+            cur.push(comp);
+            if !matches!(found_at(&cur)?, Found::Dir) {
+                return Ok(ExistingLock::Foreign);
+            }
+        }
+        let canon_root = std::fs::canonicalize(root)?;
+        if !std::fs::canonicalize(&full)?.starts_with(&canon_root) {
+            return Ok(ExistingLock::Foreign);
+        }
+        Ok(ExistingLock::Opened(file))
     }
 
     pub(super) fn remove_regular_under(root: &Path, comps: &[&OsStr]) -> io::Result<()> {
@@ -528,8 +644,8 @@ mod tests {
     use std::time::{Duration, SystemTime};
 
     use super::{
-        CacheDir, ensure_real_dir_under, open_existing_lock_under, open_regular_under,
-        remove_regular_under, touch_if_stale, verify_real_dir_under,
+        CacheDir, ExistingLock, ensure_real_dir_under, open_existing_lock_under,
+        open_regular_under, remove_regular_under, touch_if_stale, verify_real_dir_under,
     };
 
     fn age(path: &Path, ago: Duration) -> SystemTime {
@@ -616,7 +732,10 @@ mod tests {
         symlink(&actual, cache.join("inputs").join("leaf.json")).unwrap();
         assert!(open_regular_under(&cache, Path::new("inputs/leaf.json")).is_err());
         assert!(remove_regular_under(&cache, Path::new("inputs/leaf.json")).is_err());
-        assert!(open_existing_lock_under(&cache, Path::new("inputs/leaf.json")).is_err());
+        assert!(matches!(
+            open_existing_lock_under(&cache, Path::new("inputs/leaf.json")),
+            Ok(ExistingLock::Foreign)
+        ));
 
         // direct parent symlink: cache/ptx -> external/key
         symlink(external.join(key), cache.join("ptx")).unwrap();
@@ -638,23 +757,74 @@ mod tests {
     }
 
     #[test]
-    fn open_existing_lock_under_returns_none_when_absent_and_opens_when_present() {
+    fn an_existing_lock_is_absent_opened_or_foreign() {
         let t = tempfile::tempdir().unwrap();
-        assert!(
-            open_existing_lock_under(t.path(), Path::new("build.lock"))
-                .unwrap()
-                .is_none()
-        );
-        assert!(
-            open_existing_lock_under(t.path(), Path::new("code/write.lock"))
-                .unwrap()
-                .is_none()
-        );
+        let probe = |rel: &str| open_existing_lock_under(t.path(), Path::new(rel)).unwrap();
+        assert!(matches!(probe("build.lock"), ExistingLock::Absent));
+        assert!(matches!(probe("code/write.lock"), ExistingLock::Absent));
         std::fs::write(t.path().join("build.lock"), b"").unwrap();
-        assert!(
-            open_existing_lock_under(t.path(), Path::new("build.lock"))
+        assert!(matches!(probe("build.lock"), ExistingLock::Opened(_)));
+        std::fs::create_dir(t.path().join("code")).unwrap();
+        assert!(matches!(probe("code/write.lock"), ExistingLock::Absent));
+
+        // a directory where the lock should be, or a file where its parent should be
+        std::fs::create_dir(t.path().join("code/write.lock")).unwrap();
+        assert!(matches!(probe("code/write.lock"), ExistingLock::Foreign));
+        std::fs::write(t.path().join("models"), b"not a directory").unwrap();
+        assert!(matches!(probe("models/write.lock"), ExistingLock::Foreign));
+
+        // a missing root has no lock
+        let missing = t.path().join("missing");
+        assert!(matches!(
+            open_existing_lock_under(&missing, Path::new("build.lock")).unwrap(),
+            ExistingLock::Absent
+        ));
+    }
+
+    /// A symlinked area directory, a symlinked lock and a FIFO lock are foreign, never an I/O
+    /// error, and nothing behind them is opened or changed
+    #[cfg(unix)]
+    #[test]
+    fn a_symlinked_or_special_lock_path_is_foreign_and_untouched() {
+        use std::os::unix::fs::symlink;
+        let t = tempfile::tempdir().unwrap();
+        let external = t.path().join("external");
+        std::fs::create_dir(&external).unwrap();
+        std::fs::write(external.join("write.lock"), b"theirs").unwrap();
+        let old = age(&external.join("write.lock"), Duration::from_secs(86_400));
+        let cache = t.path().join("cache");
+        std::fs::create_dir(&cache).unwrap();
+        let probe = |rel: &str| open_existing_lock_under(&cache, Path::new(rel)).unwrap();
+
+        // `code/` itself a symlink to a directory, with or without a lock behind it
+        symlink(&external, cache.join("code")).unwrap();
+        assert!(matches!(probe("code/write.lock"), ExistingLock::Foreign));
+        assert!(matches!(probe("code/missing.lock"), ExistingLock::Foreign));
+        // a dangling symlinked area
+        symlink(t.path().join("nowhere"), cache.join("ptx")).unwrap();
+        assert!(matches!(probe("ptx/write.lock"), ExistingLock::Foreign));
+        // the lock a symlink to a regular file
+        symlink(external.join("write.lock"), cache.join("build.lock")).unwrap();
+        assert!(matches!(probe("build.lock"), ExistingLock::Foreign));
+        // the lock a FIFO
+        let fifo = cache.join("runtime-0123456789abcdef.lock");
+        let c = std::ffi::CString::new(fifo.as_os_str().as_encoded_bytes()).unwrap();
+        assert_eq!(unsafe { libc::mkfifo(c.as_ptr(), 0o600) }, 0);
+        assert!(matches!(
+            probe("runtime-0123456789abcdef.lock"),
+            ExistingLock::Foreign
+        ));
+
+        assert_eq!(
+            std::fs::read(external.join("write.lock")).unwrap(),
+            b"theirs"
+        );
+        assert_eq!(
+            std::fs::metadata(external.join("write.lock"))
                 .unwrap()
-                .is_some()
+                .modified()
+                .unwrap(),
+            old
         );
     }
 }

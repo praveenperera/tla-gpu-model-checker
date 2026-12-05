@@ -1,4 +1,6 @@
-//! The on-disk cache: `runtime/<hash>/` holds the embedded host sources, written when a runner
+//! The on-disk cache. Everything a check keeps lives in the lock-coordinated layout `v1/`
+//! ([`LAYOUT_DIR`]) under the cache directory, except the downloaded NVRTC, `nvrtc/`, which sits
+//! beside it. In the layout, `runtime/<hash>/` holds the embedded host sources, written when a runner
 //! is first built with rustc, `bundled/<hash>/` the generator's bundled modules, `models/<key>/`
 //! one generated model and its compiled runner, `inputs/<key>.json` what the generator wrote
 //! for one set of inputs, `digests/` the SHA-256 of the generator executable the input keys
@@ -9,13 +11,21 @@
 //! cuda-oxide's build directory, `nvrtc/` the NVRTC `warpspec install-nvrtc` downloads,
 //! `spill/` a search's spilled states and `tmp/` scratch space.
 //!
-//! All managed cache areas (`models/`, `inputs/`, `code/`, `targets/`, `target-oxide/`,
-//! `target/`, `runtime/`, `bundled/`, `ptx/`, `cuda/`, `digests/`) are kept within a unified
-//! budget (`DEFAULT_MAX` = 128 MiB, configurable via `WARPSPEC_CACHE_MAX` or `--cache-max`).
-//! A session that wrote to them trims them when it ends, only while no other process of any
-//! version holds the cache ([`Cache`], [`evict`]). Downloaded `nvrtc/`, lock files, scratch and
-//! spill directories, live partial files, entries the session used and foreign files are never
-//! evicted
+//! Every process that opens the layout holds its `cache.lock` shared, so `cache.lock` held
+//! exclusively proves that no process is using anything in it. Releases before the layout
+//! (0.2 and earlier) wrote the same areas directly under the cache directory, take no
+//! `cache.lock`, and read a warm tree without a lock or a timestamp update, so nothing can
+//! prove one of them is not reading an entry there. Those legacy entries are never trimmed
+//! or pruned; only `warpspec cache clean` removes them, when asked. No release before the
+//! layout opens anything under `v1/`, so a trim there never races one of them
+//!
+//! All managed cache areas of the layout (`models/`, `inputs/`, `code/`, `targets/`,
+//! `target-oxide/`, `target/`, `runtime/`, `bundled/`, `ptx/`, `cuda/`, `digests/`) are kept
+//! within a unified budget (`DEFAULT_MAX` = 128 MiB, configurable via `WARPSPEC_CACHE_MAX` or
+//! `--cache-max`). A session that wrote to them trims them when it ends, only while no other
+//! process holds the layout's `cache.lock` ([`Cache`], [`evict`]). Downloaded `nvrtc/`, lock
+//! files, scratch and spill directories, entries the session used, legacy entries and foreign
+//! files are never evicted
 
 pub mod evict;
 
@@ -29,7 +39,7 @@ use std::time::{Duration, SystemTime};
 
 use color_eyre::eyre::{Result, WrapErr, eyre};
 use sha2::{Digest, Sha256};
-use warpspec_cachefile::CacheDir;
+use warpspec_cachefile::{CacheDir, ExistingLock};
 
 use crate::generator::Generated;
 use crate::zero_rustc::code_cache::{self, CodeCache, CodeEntry};
@@ -41,8 +51,9 @@ pub const ENV_MAX: &str = "WARPSPEC_CACHE_MAX";
 /// Default total managed cache cap: 128 MiB
 pub const DEFAULT_MAX: u64 = 128 << 20;
 
-/// How old a `.partial-<pid>` or `.<pid>.tmp` file must be before a trim treats it
-/// as abandoned by a dead process
+/// How old a `.partial-<pid>` file in `code/` must be before a write tidying `code/` to
+/// `WARPSPEC_CODE_CACHE_MAX` treats it as abandoned, since that write holds the layout only
+/// shared. A trim or `cache prune` holds it exclusively, so every partial file it finds is dead
 pub const PARTIAL_AGE: Duration = Duration::from_secs(3600);
 
 /// Configured size cap for a cache area or the whole managed cache
@@ -191,15 +202,18 @@ enum Trim {
     Pending,
 }
 
-/// The cache root and the session one process holds on it
+/// The cache directory, its lock-coordinated layout and the session one process holds on it
 ///
-/// Every process that uses the cache, of any `warpspec` version, holds `cache.lock` shared,
-/// and none of them takes a finer lock an older version would honor, so the only proof that no
-/// other process is reading an entry is `cache.lock` held exclusively. Eviction therefore runs
-/// at the end of a session that wrote to the cache, once all its clones are dropped: it trades
-/// its shared hold for an exclusive one without waiting, and trims only when it gets it
+/// Every process that opens the layout holds its `cache.lock` shared, and none of them takes
+/// a finer lock that would tell a reader apart, so the only proof that no other process is
+/// reading an entry is `cache.lock` held exclusively. Eviction therefore runs at the end of a
+/// session that wrote to the cache, once all its clones are dropped: it trades its shared hold
+/// for an exclusive one without waiting, and trims only when it gets it
 #[derive(Clone, Debug)]
 pub struct Cache {
+    /// The cache directory, `--cache-dir` or its default, which holds `nvrtc/` and the layout
+    pub base: PathBuf,
+    /// The layout, `<base>/v1`, which holds every managed area, scratch and spill
     pub root: PathBuf,
     session: Arc<Session>,
 }
@@ -224,16 +238,12 @@ impl Drop for Session {
             return;
         };
         // a shared hold cannot become exclusive in place, so it is released first; any process
-        // that takes the cache in between, a check or `cache clean`, makes the exclusive try
-        // fail and the trim is left to a later session. Legacy locks (`build.lock`,
-        // `runtime-*.lock`, `code/write.lock`) are also taken non-blocking so a concurrent older
-        // `warpspec` release without `cache.lock` never has its build or runtime deleted under it
+        // that takes the layout in between, a check or `cache clean`, makes the exclusive try
+        // fail and the trim is left to a later session. No release without `cache.lock` opens
+        // the layout, so the exclusive hold covers every process that could read an entry
         if lock.unlock().is_err() || lock.try_lock().is_err() {
             return;
         }
-        let Ok(Some(_legacy)) = try_acquire_legacy_locks(&self.root) else {
-            return;
-        };
         let active = std::mem::take(self.active.get_mut().unwrap_or_else(|p| p.into_inner()));
         evict::trim(&self.root, cap, &active);
     }
@@ -256,8 +266,9 @@ pub struct KnownDigest {
 }
 
 impl Cache {
-    /// `--cache-dir`, else `$WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec` or the platform's
-    /// default (`default_root`), created when missing, with cache policy from the environment
+    /// The layout under `--cache-dir`, else `$WARPSPEC_CACHE_DIR`, `$XDG_CACHE_HOME/warpspec` or
+    /// the platform's default (`default_root`), created when missing, with cache policy from the
+    /// environment
     pub fn locate(flag: Option<&Path>) -> Result<Self> {
         Self::locate_with(flag, None, CacheUse::Reuse)
     }
@@ -269,9 +280,12 @@ impl Cache {
         use_: CacheUse,
     ) -> Result<Self> {
         let policy = CachePolicy::resolve(max).map_err(|e| eyre!("{e}"))?;
-        let root = Self::resolve(flag)?;
-        std::fs::create_dir_all(&root)
-            .wrap_err_with(|| format!("create cache directory {}", root.display()))?;
+        let base = Self::resolve(flag)?;
+        // a symlink or file standing in for the layout is foreign, never followed
+        warpspec_cachefile::ensure_real_dir_under(&base, Path::new(LAYOUT_DIR)).wrap_err_with(
+            || format!("create cache directory {}", base.join(LAYOUT_DIR).display()),
+        )?;
+        let root = base.join(LAYOUT_DIR);
         let path = root.join(IN_USE_LOCK);
         let lock = open_lock_file(&path)?;
         lock.lock_shared()
@@ -280,11 +294,18 @@ impl Cache {
             (CacheUse::Bypass, _) | (_, CacheLimit::Unlimited) => Trim::Never,
             (CacheUse::Reuse, CacheLimit::Bytes(_)) => Trim::Clean,
         };
-        Ok(Self::with_session(root, policy, Some(lock), trim))
+        Ok(Self::with_session(base, root, policy, Some(lock), trim))
     }
 
-    fn with_session(root: PathBuf, policy: CachePolicy, in_use: Option<File>, trim: Trim) -> Self {
+    fn with_session(
+        base: PathBuf,
+        root: PathBuf,
+        policy: CachePolicy,
+        in_use: Option<File>,
+        trim: Trim,
+    ) -> Self {
         Self {
+            base,
             session: Arc::new(Session {
                 root: root.clone(),
                 policy,
@@ -296,9 +317,16 @@ impl Cache {
         }
     }
 
+    /// A cache whose layout is `root` itself, holding no lock and never trimming
     #[cfg(test)]
     pub fn for_test(root: PathBuf) -> Self {
-        Self::with_session(root, CachePolicy::default_policy(), None, Trim::Never)
+        Self::with_session(
+            root.clone(),
+            root,
+            CachePolicy::default_policy(),
+            None,
+            Trim::Never,
+        )
     }
 
     /// The cache's size policy
@@ -338,8 +366,8 @@ impl Cache {
         CodeCache::of_session(self.clone())
     }
 
-    /// The absolute cache root `locate` uses, without creating it, for the commands that only
-    /// inspect or empty the cache
+    /// The absolute cache directory `locate` uses, the layout's parent, without creating it,
+    /// for the commands that only inspect or empty the cache
     pub fn resolve(flag: Option<&Path>) -> Result<PathBuf> {
         let var = |name| std::env::var_os(name).filter(|v| !v.is_empty());
         let root = match flag {
@@ -630,9 +658,13 @@ pub const TMP: &str = "tmp";
 pub const SPILL: &str = "spill";
 pub const DIGESTS: &str = "digests";
 pub const BUILD_LOCK: &str = "build.lock";
-/// Every process that locates the cache holds this shared, and `warpspec cache clean`, `prune`
+/// The lock-coordinated layout under the cache directory. Releases before it wrote the same
+/// areas directly under the cache directory and take no `cache.lock`, so they never open it
+pub const LAYOUT_DIR: &str = "v1";
+/// Every process that opens the layout holds this shared, and `warpspec cache clean`, `prune`
 /// and the trim at the end of a session hold it exclusively, so they never delete what a
-/// running check of any version is using
+/// running check is using. Unreleased builds before the layout held one directly under the
+/// cache directory, which `cache clean` takes too before it removes legacy entries
 pub const IN_USE_LOCK: &str = "cache.lock";
 /// The lock `nvrtc_install::lock` takes, inside `nvrtc/`
 pub const NVRTC_INSTALL_LOCK: &str = "install.lock";
@@ -657,7 +689,7 @@ pub const MANAGED_TOP_DIRS: &[&str] = &[
 ];
 
 /// Every top-level directory the cache writes, by the area it belongs to
-const LAYOUT: &[(&str, Area)] = &[
+const AREA_DIRS: &[(&str, Area)] = &[
     (MODELS, Area::Models),
     (INPUTS, Area::Models),
     (CODE, Area::Code),
@@ -726,7 +758,7 @@ impl Area {
 
     /// The area whose top-level directory is `name`, if any
     pub fn of_dir(name: &str) -> Option<Self> {
-        LAYOUT.iter().find(|(n, _)| *n == name).map(|(_, a)| *a)
+        AREA_DIRS.iter().find(|(n, _)| *n == name).map(|(_, a)| *a)
     }
 
     /// The area of `name`, a top-level file: a lock, or something warpspec does not write
@@ -744,7 +776,7 @@ impl Area {
 
     /// The top-level directories this area owns
     pub fn dirs(self) -> impl Iterator<Item = &'static str> {
-        LAYOUT
+        AREA_DIRS
             .iter()
             .filter(move |(_, a)| *a == self)
             .map(|(n, _)| *n)
@@ -807,12 +839,14 @@ impl ActiveVersions {
     }
 }
 
-/// How auto-eviction and `warpspec cache prune` treat an entry
+/// How auto-eviction and `warpspec cache prune` treat a managed entry of the layout, which they
+/// see only while holding its `cache.lock` exclusively, when no process is writing or reading
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Retention {
-    /// Never evicted or pruned (`nvrtc/`, `tmp/`, `spill/`, locks, foreign files, live partials)
+    /// Never evicted or pruned: a `code/` file of no build this binary can name
     NeverEvict,
-    /// Belongs to an older binary/ABI version or an abandoned dead writer; evicted first
+    /// Belongs to another binary or ABI version, or is a partial file a dead writer left;
+    /// evicted first
     StaleVersion,
     /// Active version's shared `runtime/<hash>/` or `bundled/<hash>/`; counted in managed size
     /// and kept while this version runs
@@ -870,87 +904,22 @@ pub fn child_area(top: &str, name: &str, kind: FileKind, path: &Path) -> Area {
     if ours { area } else { Area::Other }
 }
 
-/// Retention classification for an already-verified managed entry at `path`, along with whether
-/// the entry belongs to another `warpspec` version modified within [`PARTIAL_AGE`] (indicating a
-/// concurrent older binary without `cache.lock` may be active)
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct RetentionInfo {
-    pub retention: Retention,
-    pub other_version_recent: bool,
-}
-
-/// Classifies the retention of a verified managed entry (`top`/`name` at `path`) given its
-/// measured `modified` time (newest file in the entry)
-pub fn classify_retention(
-    top: &str,
-    name: &str,
-    path: &Path,
-    modified: Option<SystemTime>,
-    now: SystemTime,
-    versions: &ActiveVersions,
-) -> RetentionInfo {
-    let past_grace =
-        modified.is_some_and(|t| now.duration_since(t).is_ok_and(|age| age > PARTIAL_AGE));
-    let stale_partial = || RetentionInfo {
-        retention: if past_grace {
-            Retention::StaleVersion
-        } else {
-            Retention::NeverEvict
-        },
-        other_version_recent: false,
-    };
-    let other_version = || RetentionInfo {
-        retention: if past_grace {
-            Retention::StaleVersion
-        } else {
-            Retention::NeverEvict
-        },
-        other_version_recent: !past_grace,
-    };
+/// Classifies the retention of a verified managed entry `top`/`name` of the layout. A trim and
+/// `cache prune` hold the layout exclusively, so another version's entry or a partial file is
+/// in no process's use whatever its age
+pub fn classify_retention(top: &str, name: &str, versions: &ActiveVersions) -> Retention {
     match top {
-        INPUTS | DIGESTS if split_partial(name).1 => stale_partial(),
-        PTX | CUDA if is_kernel_tmp(name) => stale_partial(),
+        INPUTS | DIGESTS if split_partial(name).1 => Retention::StaleVersion,
+        PTX | CUDA if is_kernel_tmp(name) => Retention::StaleVersion,
         CODE => match code_cache::classify_entry(name, versions.code_build) {
-            Some(CodeEntry::Partial) => stale_partial(),
-            Some(CodeEntry::StaleBuild) => other_version(),
-            Some(CodeEntry::Current) => RetentionInfo {
-                retention: Retention::Lru,
-                other_version_recent: false,
-            },
-            None => RetentionInfo {
-                retention: Retention::NeverEvict,
-                other_version_recent: false,
-            },
+            Some(CodeEntry::Partial | CodeEntry::StaleBuild) => Retention::StaleVersion,
+            Some(CodeEntry::Current) => Retention::Lru,
+            None => Retention::NeverEvict,
         },
-        RUNTIME | BUNDLED => {
-            if name == versions.runtime_hash {
-                RetentionInfo {
-                    retention: Retention::ActiveVersion,
-                    other_version_recent: false,
-                }
-            } else {
-                other_version()
-            }
-        }
-        TARGETS => {
-            if name == versions.runtime_hash {
-                RetentionInfo {
-                    retention: Retention::Lru,
-                    other_version_recent: false,
-                }
-            } else {
-                other_version()
-            }
-        }
-        LEGACY_TARGET => other_version(),
-        MODELS if model_has_live_partial(path, now) => RetentionInfo {
-            retention: Retention::NeverEvict,
-            other_version_recent: false,
-        },
-        _ => RetentionInfo {
-            retention: Retention::Lru,
-            other_version_recent: false,
-        },
+        RUNTIME | BUNDLED if name == versions.runtime_hash => Retention::ActiveVersion,
+        RUNTIME | BUNDLED | LEGACY_TARGET => Retention::StaleVersion,
+        TARGETS if name != versions.runtime_hash => Retention::StaleVersion,
+        _ => Retention::Lru,
     }
 }
 
@@ -1437,44 +1406,6 @@ fn is_gpu_src_tree(dir: &Path) -> bool {
     })
 }
 
-/// Whether a verified `models/<key>/` directory holds an active partial file modified within
-/// [`PARTIAL_AGE`]
-fn model_has_live_partial(dir: &Path, now: SystemTime) -> bool {
-    let is_live = |p: &Path| {
-        std::fs::symlink_metadata(p)
-            .and_then(|m| m.modified())
-            .ok()
-            .is_none_or(|t| !now.duration_since(t).is_ok_and(|age| age > PARTIAL_AGE))
-    };
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return false;
-    };
-    for item in entries.flatten() {
-        let name = item.file_name().to_string_lossy().into_owned();
-        if (is_model_partial_file(&name)
-            || (is_metal_archive_file(&name) && name.contains(".partial-")))
-            && is_live(&item.path())
-        {
-            return true;
-        }
-        if name == "zero"
-            && let Ok(lowers) = std::fs::read_dir(item.path())
-        {
-            for lower in lowers.flatten() {
-                if let Ok(files) = std::fs::read_dir(lower.path()) {
-                    for f in files.flatten() {
-                        let fname = f.file_name().to_string_lossy().into_owned();
-                        if split_partial(&fname).1 && is_live(&f.path()) {
-                            return true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    false
-}
-
 /// Whether `name` is an `inputs/` cache file (`<64-hex>.json`, or its partial write)
 fn is_inputs_file(name: &str) -> bool {
     let (base, is_partial) = split_partial(name);
@@ -1682,16 +1613,18 @@ fn is_runtime_lock_name(name: &str) -> bool {
         .is_some_and(|h| is_hex(h, 16))
 }
 
-/// Tries to acquire exclusive non-blocking locks on every existing legacy lock file
-/// (`build.lock`, `runtime-<hash>.lock`, `code/write.lock`) that older `warpspec` versions
-/// without `cache.lock` coordinate through. Returns `Ok(None)` if any lock is held right now,
-/// or `Ok(Some(locks))` holding them until dropped
-pub(crate) fn try_acquire_legacy_locks(root: &Path) -> std::io::Result<Option<Vec<File>>> {
+/// Tries to take, exclusively and without waiting, every existing lock file releases before the
+/// layout coordinate through directly under the cache directory `base` (`build.lock`,
+/// `runtime-<hash>.lock`, `code/write.lock`). Returns `Ok(None)` if any is held right now, or
+/// `Ok(Some(locks))` holding them until dropped. A symlink, non-directory or special file at a
+/// lock or its parent, such as a symlinked `code/`, is foreign and holds no lock, so it is
+/// skipped without opening anything behind it
+fn try_acquire_legacy_locks(base: &Path) -> std::io::Result<Option<Vec<File>>> {
     let mut rels: Vec<PathBuf> = vec![
         PathBuf::from(BUILD_LOCK),
         Path::new(CODE).join(code_cache::LOCK),
     ];
-    if let Ok(entries) = std::fs::read_dir(root) {
+    if let Ok(entries) = std::fs::read_dir(base) {
         for item in entries.flatten() {
             if let Ok(ft) = item.file_type()
                 && FileKind::of(ft) == FileKind::File
@@ -1704,12 +1637,9 @@ pub(crate) fn try_acquire_legacy_locks(root: &Path) -> std::io::Result<Option<Ve
     }
     let mut held = Vec::new();
     for rel in rels {
-        let file = match warpspec_cachefile::open_existing_lock_under(root, &rel) {
-            Ok(Some(f)) => f,
-            Ok(None) => continue,
-            // a symlink or non-regular file standing in for a lock is foreign, not a lock
-            Err(e) if e.kind() == std::io::ErrorKind::InvalidInput => continue,
-            Err(e) => return Err(e),
+        let file = match warpspec_cachefile::open_existing_lock_under(base, &rel)? {
+            ExistingLock::Opened(f) => f,
+            ExistingLock::Absent | ExistingLock::Foreign => continue,
         };
         match file.try_lock() {
             Ok(()) => held.push(file),
@@ -1722,19 +1652,42 @@ pub(crate) fn try_acquire_legacy_locks(root: &Path) -> std::io::Result<Option<Ve
 
 /// Who may delete from the cache now
 pub enum Maintenance {
-    /// No process is using the cache, and none can start until this is dropped
+    /// No process that takes these locks is using what they cover, and none can start until
+    /// this is dropped
     Held(Vec<File>),
-    /// A process holds the cache's in-use lock or a legacy build/runtime/code lock, so nothing
-    /// may be deleted
+    /// A process holds one of the locks, so nothing they cover may be deleted
     Busy,
 }
 
-/// Takes the cache's in-use lock and any existing legacy locks (`build.lock`, `runtime-*.lock`,
-/// `code/write.lock`) exclusively without waiting, for deleting from the cache at `root`, which
-/// exists
-pub fn maintenance(root: &Path) -> std::io::Result<Maintenance> {
-    let path = root.join(IN_USE_LOCK);
-    if let Ok(meta) = std::fs::symlink_metadata(&path)
+/// Takes the layout's `cache.lock` at `layout` exclusively without waiting, for deleting from
+/// the layout, which exists as a real directory
+pub fn maintenance(layout: &Path) -> std::io::Result<Maintenance> {
+    match try_exclusive(&layout.join(IN_USE_LOCK))? {
+        Some(file) => Ok(Maintenance::Held(vec![file])),
+        None => Ok(Maintenance::Busy),
+    }
+}
+
+/// Takes, without waiting, every lock a process before the layout could hold on the cache
+/// directory `base`: the `cache.lock` unreleased builds held there and the existing legacy locks
+/// ([`try_acquire_legacy_locks`]), for `cache clean` deleting legacy entries. Releases 0.2 and
+/// earlier read a warm tree under no lock at all, which no lock can exclude, so only an explicit
+/// `cache clean` deletes legacy entries
+pub fn legacy_maintenance(base: &Path) -> std::io::Result<Maintenance> {
+    let Some(file) = try_exclusive(&base.join(IN_USE_LOCK))? else {
+        return Ok(Maintenance::Busy);
+    };
+    let Some(mut locks) = try_acquire_legacy_locks(base)? else {
+        return Ok(Maintenance::Busy);
+    };
+    locks.push(file);
+    Ok(Maintenance::Held(locks))
+}
+
+/// Opens (creating) the regular lock file at `path` and takes it exclusively without waiting,
+/// None while another process holds it
+fn try_exclusive(path: &Path) -> std::io::Result<Option<File>> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
         && !meta.is_file()
     {
         return Err(std::io::Error::new(
@@ -1746,17 +1699,12 @@ pub fn maintenance(root: &Path) -> std::io::Result<Maintenance> {
         .create(true)
         .truncate(false)
         .write(true)
-        .open(&path)?;
+        .open(path)?;
     match file.try_lock() {
-        Ok(()) => {}
-        Err(std::fs::TryLockError::WouldBlock) => return Ok(Maintenance::Busy),
-        Err(std::fs::TryLockError::Error(e)) => return Err(e),
+        Ok(()) => Ok(Some(file)),
+        Err(std::fs::TryLockError::WouldBlock) => Ok(None),
+        Err(std::fs::TryLockError::Error(e)) => Err(e),
     }
-    let Some(mut locks) = try_acquire_legacy_locks(root)? else {
-        return Ok(Maintenance::Busy);
-    };
-    locks.push(file);
-    Ok(Maintenance::Held(locks))
 }
 
 /// `~/.cache/warpspec`

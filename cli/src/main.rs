@@ -169,17 +169,22 @@ enum CacheCmd {
     /// downloaded NVRTC: models/ and inputs/ (generated models and runners), code/ (the
     /// native code Cranelift compiled for them), targets/,
     /// target-oxide/ and target/ (build directories), runtime/ and bundled/, ptx/ and cuda/
-    /// (GPU kernels), and tmp/, spill/ and digests/. Area flags pick only those areas, and
-    /// --all adds nvrtc/. Only entries named as warpspec names them are removed: lock files
-    /// and anything else in those directories are kept, and a missing cache directory is not
-    /// an error. Refuses, exiting 1, while any warpspec process is using the cache
+    /// (GPU kernels), and tmp/, spill/ and digests/, both in the cache's layout (v1/) and
+    /// where releases before it wrote them, directly in the cache directory. Area flags pick
+    /// only those areas, --legacy only what older releases wrote, and --all adds nvrtc/. Only
+    /// entries named as warpspec names them are removed: lock files and anything else in
+    /// those directories are kept, and a missing cache directory is not an error. Refuses,
+    /// exiting 1, while any warpspec process is using the cache, and keeps what older releases
+    /// wrote while one of them is building; releases 0.2 and earlier take no lock while they
+    /// read the cache, so stop them first
     Clean(CacheCleanArgs),
-    /// Remove managed cache entries (models/, code/, inputs/, ptx/, cuda/, digests/, build
-    /// directories, and stale runtime/bundled versions), stale versions then least recently used
-    /// first, until the rest fit --max-age, --max-bytes, or the configured cache cap
-    /// ($WARPSPEC_CACHE_MAX, default 128 MiB). Never touches nvrtc/, active runtime/bundled
-    /// trees, tmp/, spill/, locks or foreign files. Refuses, exiting 1, while any warpspec
-    /// process is using the cache
+    /// Remove managed entries of the cache's layout (models/, code/, inputs/, ptx/, cuda/,
+    /// digests/, build directories, and stale runtime/bundled versions under v1/), stale
+    /// versions then least recently used first, until the rest fit --max-age, --max-bytes, or
+    /// the configured cache cap ($WARPSPEC_CACHE_MAX, default 128 MiB). Never touches nvrtc/,
+    /// active runtime/bundled trees, tmp/, spill/, locks, foreign files, or what releases before
+    /// the layout wrote (`warpspec cache clean --legacy` removes that). Refuses, exiting 1, while
+    /// any warpspec process is using the cache
     #[command(group(ArgGroup::new("limit").args(["max_age", "max_bytes"])))]
     Prune(CachePruneArgs),
 }
@@ -216,8 +221,12 @@ struct CacheCleanArgs {
     /// Remove the NVRTC `warpspec install-nvrtc` or `check --install-nvrtc` downloaded (nvrtc/)
     #[arg(long)]
     nvrtc: bool,
+    /// Remove only what releases before the cache's layout (v1/) wrote directly in the cache
+    /// directory, of the areas picked or of every area but nvrtc/
+    #[arg(long, conflicts_with = "nvrtc")]
+    legacy: bool,
     /// Remove every area, NVRTC included
-    #[arg(long, conflicts_with_all = ["models", "code", "target", "nvrtc"])]
+    #[arg(long, conflicts_with_all = ["models", "code", "target", "nvrtc", "legacy"])]
     all: bool,
 }
 
@@ -775,9 +784,10 @@ fn cache_command(cmd: CacheCmd) -> ExitCode {
                 code: a.code,
                 target: a.target,
                 nvrtc: a.nvrtc,
+                legacy: a.legacy,
                 all: a.all,
             };
-            let c = match cache_cmd::clean(&root, &selection.areas()) {
+            let c = match cache_cmd::clean(&root, &selection.plan()) {
                 Ok(c) => c,
                 Err(e) => return unreadable(e),
             };
@@ -837,7 +847,7 @@ fn install_nvrtc(args: &InstallNvrtcArgs) -> ExitCode {
     };
     let arch = backend::gpu_arch(0);
     let version = |n: &warpspec_cuda::nvrtc::Nvrtc| format!("{}.{}", n.version.0, n.version.1);
-    let done = match nvrtc_install::install_command(&cache.root, arch.as_deref(), args.force) {
+    let done = match nvrtc_install::install_command(&cache.base, arch.as_deref(), args.force) {
         Ok(nvrtc_install::InstallOutcome::Installed(d)) => d,
         Ok(nvrtc_install::InstallOutcome::Usable(l)) => {
             let n = &l.nvrtc;

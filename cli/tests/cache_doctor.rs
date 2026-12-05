@@ -57,9 +57,25 @@ fn stderr(o: &Output) -> String {
     String::from_utf8_lossy(&o.stderr).into_owned()
 }
 
-/// A file of `bytes` bytes at `dir/rel`, last modified `days_ago` days before now
+/// Where a check keeps `rel` in the cache directory `dir`: `nvrtc/` and a stray `notes.txt`
+/// directly in it, everything else in its layout, `v1/`
+fn place(dir: &Path, rel: &str) -> PathBuf {
+    if rel.starts_with("nvrtc") || rel == "notes.txt" {
+        dir.join(rel)
+    } else {
+        dir.join("v1").join(rel)
+    }
+}
+
+/// A file of `bytes` bytes where a check keeps `rel` in `dir` ([`place`]), last modified
+/// `days_ago` days before now
 fn file(dir: &Path, rel: &str, bytes: usize, days_ago: u64) -> PathBuf {
-    let path = dir.join(rel);
+    file_at(&place(dir, rel), bytes, days_ago)
+}
+
+/// A file of `bytes` bytes at `path`, last modified `days_ago` days before now
+fn file_at(path: &Path, bytes: usize, days_ago: u64) -> PathBuf {
+    let path = path.to_path_buf();
     std::fs::create_dir_all(path.parent().unwrap()).unwrap();
     std::fs::write(&path, vec![b'x'; bytes]).unwrap();
     let when = SystemTime::now() - Duration::from_secs(days_ago * DAY);
@@ -208,7 +224,7 @@ fn removed_names(v: &Value) -> Vec<String> {
 #[test]
 fn prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries() {
     let t = populated();
-    let models = t.path().join("models");
+    let models = place(t.path(), "models");
     // managed prunable entries total 15924 bytes: stale target (8000), OLD (1024, 30d),
     // INPUT (100, 30d), MID (2000, 10d), ptx (300, 5d), NEW (4500, 1d). Under 5000, the stale
     // target goes first, then the oldest entries until ptx (300) + NEW (4500) = 4800 remain
@@ -236,21 +252,21 @@ fn prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries() {
     assert_eq!(v["remaining_count"], 2);
     assert_eq!(v["remaining_bytes"], 4800);
     assert!(models.join(OLD).exists() && models.join(MID).exists());
-    assert!(t.path().join(TARGET).exists() && t.path().join(INPUT).exists());
+    assert!(place(t.path(), TARGET).exists() && place(t.path(), INPUT).exists());
 
     let o = cache(&["cache", "prune", "--max-bytes", "5000"], t.path());
     ok(&o);
     assert!(stdout(&o).contains("removed 4 entries"), "{}", stdout(&o));
     assert!(!models.join(OLD).exists());
     assert!(!models.join(MID).exists());
-    assert!(!t.path().join(TARGET).exists());
-    assert!(!t.path().join(INPUT).exists());
+    assert!(!place(t.path(), TARGET).exists());
+    assert!(!place(t.path(), INPUT).exists());
     assert!(models.join(NEW).join("zero/abc/model.c").exists());
-    assert!(t.path().join("ptx/0123456789abcdef0123.ptx").exists());
+    assert!(place(t.path(), "ptx/0123456789abcdef0123.ptx").exists());
     // nvrtc, tmp, locks and foreign files are never pruned
-    assert!(t.path().join(NVRTC).exists());
-    assert!(t.path().join("tmp/gen-123-456-0/x").exists());
-    assert!(t.path().join("notes.txt").exists());
+    assert!(place(t.path(), NVRTC).exists());
+    assert!(place(t.path(), "tmp/gen-123-456-0/x").exists());
+    assert!(place(t.path(), "notes.txt").exists());
 
     // within the limit already: nothing to do
     let o = cache(&["cache", "prune", "--max-bytes", "1M", "--json"], t.path());
@@ -274,14 +290,14 @@ fn prune_by_age_evicts_managed_entries_unused_that_long() {
     assert!(removed.iter().any(|n| n.ends_with(".json")));
     assert_eq!(v["removed_count"], 3);
     assert_eq!(v["freed_bytes"], 3024 + 100);
-    let models = t.path().join("models");
+    let models = place(t.path(), "models");
     assert!(!models.join(OLD).exists() && !models.join(MID).exists());
-    assert!(!t.path().join(INPUT).exists());
+    assert!(!place(t.path(), INPUT).exists());
     assert!(models.join(NEW).exists());
-    assert!(t.path().join(TARGET).exists());
-    assert!(t.path().join("ptx/0123456789abcdef0123.ptx").exists());
+    assert!(place(t.path(), TARGET).exists());
+    assert!(place(t.path(), "ptx/0123456789abcdef0123.ptx").exists());
     // nvrtc is 20 days old and is never pruned
-    assert!(t.path().join(NVRTC).exists());
+    assert!(place(t.path(), NVRTC).exists());
 
     let o = bare(&["cache", "prune", "--max-age", "1", "--max-bytes", "1"])
         .output()
@@ -298,8 +314,8 @@ fn prune_refuses_an_age_that_overflows() {
         assert_eq!(o.status.code(), Some(1), "--max-age {days}");
         assert!(stderr(&o).contains("--max-age"), "{}", stderr(&o));
     }
-    assert!(t.path().join("models").join(NEW).exists());
-    assert!(t.path().join("models").join(OLD).exists());
+    assert!(place(t.path(), "models").join(NEW).exists());
+    assert!(place(t.path(), "models").join(OLD).exists());
 }
 
 #[test]
@@ -310,7 +326,7 @@ fn clean_keeps_nvrtc_locks_and_foreign_files_by_default() {
     ok(&o);
     let v = json(&o);
     for gone in ["models", "inputs", "targets", "ptx", "tmp"] {
-        assert!(!d.join(gone).exists(), "{gone} survived");
+        assert!(!place(d, gone).exists(), "{gone} survived");
     }
     for kept in [
         NVRTC,
@@ -318,7 +334,7 @@ fn clean_keeps_nvrtc_locks_and_foreign_files_by_default() {
         "runtime-0123456789abcdef.lock",
         "notes.txt",
     ] {
-        assert!(d.join(kept).exists(), "{kept} was removed");
+        assert!(place(d, kept).exists(), "{kept} was removed");
     }
     assert!(!v["areas"].as_array().unwrap().contains(&"nvrtc".into()));
     // three models, the record, the target, the kernel and the scratch directory
@@ -329,10 +345,10 @@ fn clean_keeps_nvrtc_locks_and_foreign_files_by_default() {
     let o = cache(&["cache", "clean", "--nvrtc"], d);
     ok(&o);
     assert!(stdout(&o).contains("removed 1 entries"), "{}", stdout(&o));
-    assert!(!d.join(NVRTC).exists());
+    assert!(!place(d, NVRTC).exists());
     // the install lock clean took stays, as every lock does
-    assert!(d.join("nvrtc/install.lock").exists());
-    assert!(d.join("notes.txt").exists());
+    assert!(place(d, "nvrtc/install.lock").exists());
+    assert!(place(d, "notes.txt").exists());
 }
 
 #[test]
@@ -342,17 +358,17 @@ fn clean_picks_areas_and_tolerates_a_missing_cache() {
     let o = cache(&["cache", "clean", "--models", "--json"], d);
     ok(&o);
     assert_eq!(json(&o)["areas"], serde_json::json!(["models"]));
-    assert!(!d.join("models").exists() && !d.join("inputs").exists());
-    assert!(d.join("targets").exists() && d.join("ptx").exists());
+    assert!(!place(d, "models").exists() && !place(d, "inputs").exists());
+    assert!(place(d, "targets").exists() && place(d, "ptx").exists());
 
     let o = cache(&["cache", "clean", "--target"], d);
     ok(&o);
-    assert!(!d.join("targets").exists() && d.join("ptx").exists());
+    assert!(!place(d, "targets").exists() && place(d, "ptx").exists());
 
     let o = cache(&["cache", "clean", "--all"], d);
     ok(&o);
-    assert!(!d.join(NVRTC).exists() && !d.join("ptx").exists());
-    assert!(d.join("build.lock").exists() && d.join("notes.txt").exists());
+    assert!(!place(d, NVRTC).exists() && !place(d, "ptx").exists());
+    assert!(place(d, "build.lock").exists() && place(d, "notes.txt").exists());
 
     let missing = d.join("nope");
     let o = cache(&["cache", "clean", "--json"], &missing);
@@ -394,10 +410,13 @@ fn clean_and_prune_delete_only_what_warpspec_wrote() {
     let v = json(&o);
     assert_eq!(v["removed_count"], 6, "{v}");
     for f in foreign {
-        assert!(d.join(f).exists(), "prune removed {f}");
+        assert!(place(d, f).exists(), "prune removed {f}");
     }
-    assert!(d.join(NVRTC).exists(), "prune removed nvrtc");
-    assert!(d.join("tmp/gen-123-456-0/x").exists(), "prune removed tmp");
+    assert!(place(d, NVRTC).exists(), "prune removed nvrtc");
+    assert!(
+        place(d, "tmp/gen-123-456-0/x").exists(),
+        "prune removed tmp"
+    );
 
     let o = cache(&["cache", "status", "--json"], d);
     ok(&o);
@@ -408,17 +427,17 @@ fn clean_and_prune_delete_only_what_warpspec_wrote() {
     let o = cache(&["cache", "clean", "--all", "--json"], d);
     ok(&o);
     for f in foreign {
-        assert!(d.join(f).exists(), "clean removed {f}");
+        assert!(place(d, f).exists(), "clean removed {f}");
     }
-    assert!(!d.join(INPUT).exists() && !d.join(TARGET).exists() && !d.join(NVRTC).exists());
+    assert!(!place(d, INPUT).exists() && !place(d, TARGET).exists() && !place(d, NVRTC).exists());
 
     // a target/ with a user's file stays foreign even if CACHEDIR.TAG and tla-gpu-host appear
     file(d, "target/CACHEDIR.TAG", 10, 1);
     file(d, "target/release/tla-gpu-host", 10, 1);
     let o = cache(&["cache", "clean", "--target"], d);
     ok(&o);
-    assert!(d.join("target/keep.txt").exists());
-    assert!(d.join("target/release/tla-gpu-host").exists());
+    assert!(place(d, "target/keep.txt").exists());
+    assert!(place(d, "target/release/tla-gpu-host").exists());
 
     // a pure legacy warpspec target/ (tagged, holding tla-gpu-host, no Cargo.toml or foreign
     // files) is removed atomically as one build unit
@@ -430,7 +449,7 @@ fn clean_and_prune_delete_only_what_warpspec_wrote() {
     let v = json(&o);
     assert_eq!(v["removed_count"], 1, "{v}");
     assert_eq!(v["freed_bytes"], 124, "{v}");
-    assert!(!legacy.path().join("target").exists());
+    assert!(!place(legacy.path(), "target").exists());
 }
 
 /// Holding the in-use lock as a running check does keeps clean and prune from deleting
@@ -439,7 +458,7 @@ fn clean_and_prune_delete_only_what_warpspec_wrote() {
 fn clean_and_prune_wait_for_processes_using_the_cache() {
     let t = populated();
     let d = t.path();
-    let in_use = File::create(d.join("cache.lock")).unwrap();
+    let in_use = File::create(place(d, "cache.lock")).unwrap();
     in_use.lock_shared().unwrap();
     for args in [
         &["cache", "prune", "--max-bytes", "0", "--json"][..],
@@ -455,7 +474,7 @@ fn clean_and_prune_wait_for_processes_using_the_cache() {
         assert_eq!(v["removed_count"], 0);
     }
     for kept in [OLD, MID, NEW] {
-        assert!(d.join("models").join(kept).exists());
+        assert!(place(d, "models").join(kept).exists());
     }
     // a dry run deletes nothing, so it needs no lock
     ok(&cache(
@@ -464,7 +483,7 @@ fn clean_and_prune_wait_for_processes_using_the_cache() {
     ));
     drop(in_use);
 
-    let install = File::create(d.join("nvrtc/install.lock")).unwrap();
+    let install = File::create(place(d, "nvrtc/install.lock")).unwrap();
     install.lock().unwrap();
     let o = cache(&["cache", "clean", "--all", "--json"], d);
     assert_eq!(o.status.code(), Some(1), "{}", stdout(&o));
@@ -473,21 +492,23 @@ fn clean_and_prune_wait_for_processes_using_the_cache() {
         v["refused"].as_str().unwrap().contains("NVRTC install"),
         "{v}"
     );
-    assert!(d.join(NVRTC).exists() && d.join("nvrtc/install.lock").exists());
+    assert!(place(d, NVRTC).exists() && place(d, "nvrtc/install.lock").exists());
     // the other areas were cleaned
-    assert!(!d.join("models").exists());
+    assert!(!place(d, "models").exists());
     drop(install);
 
     let o = cache(&["cache", "clean", "--nvrtc"], d);
     ok(&o);
-    assert!(!d.join(NVRTC).exists() && d.join("nvrtc/install.lock").exists());
+    assert!(!place(d, NVRTC).exists() && place(d, "nvrtc/install.lock").exists());
 }
 
-/// Holding a legacy lock (`build.lock`, `runtime-<hash>.lock`, `code/write.lock`) without
-/// `cache.lock` — as `warpspec` v0.2.1 does during a runner build or runtime install — keeps
-/// `cache prune` and `cache clean` from deleting anything until the lock is released
+/// Holding a legacy lock (`build.lock`, `runtime-<hash>.lock`, `code/write.lock`) directly in
+/// the cache directory, as a release before the layout (0.2.1) does during a runner build or
+/// runtime install, keeps `cache clean` from deleting what such releases wrote there until the
+/// lock is released. It says nothing about the layout, which no such release opens, so `cache
+/// prune` and the layout's half of `cache clean` go ahead
 #[test]
-fn clean_and_prune_respect_legacy_locks_without_cache_lock() {
+fn legacy_locks_keep_only_legacy_entries_from_clean() {
     for lock_rel in [
         "build.lock",
         "runtime-0123456789abcdef.lock",
@@ -495,40 +516,47 @@ fn clean_and_prune_respect_legacy_locks_without_cache_lock() {
     ] {
         let t = populated();
         let d = t.path();
-        if let Some(parent) = d.join(lock_rel).parent() {
-            std::fs::create_dir_all(parent).unwrap();
-        }
+        let legacy_model = file_at(&d.join(format!("models/{OLD}/model.rs")), 10, 30);
+        let legacy_target = file_at(&d.join(format!("{TARGET}/CACHEDIR.TAG")), 44, 30);
+        file_at(&d.join(format!("{TARGET}/release/tla-gpu-host")), 10, 30);
+        let lock_path = d.join(lock_rel);
+        std::fs::create_dir_all(lock_path.parent().unwrap()).unwrap();
         let held = File::options()
             .create(true)
             .truncate(false)
             .write(true)
-            .open(d.join(lock_rel))
+            .open(&lock_path)
             .unwrap();
         held.lock().unwrap();
-        for args in [
-            &["cache", "prune", "--max-bytes", "0", "--json"][..],
-            &["cache", "clean", "--all", "--json"][..],
-        ] {
-            let o = cache(args, d);
-            assert_eq!(
-                o.status.code(),
-                Some(1),
-                "{lock_rel} {args:?}: {}",
-                stdout(&o)
-            );
-            let v = json(&o);
-            assert!(
-                v["refused"].as_str().unwrap().contains("using the cache"),
-                "{lock_rel} {v}"
-            );
-            assert_eq!(v["removed_count"], 0, "{lock_rel} {v}");
-        }
-        assert!(d.join(TARGET).exists(), "{lock_rel}: target removed");
+
+        let o = cache(&["cache", "prune", "--max-bytes", "0", "--json"], d);
+        ok(&o);
+        let v = json(&o);
+        assert_eq!(v["refused"], Value::Null, "{lock_rel} {v}");
+        assert_eq!(v["removed_count"], 6, "{lock_rel} {v}");
+        assert!(!place(d, "models").join(OLD).exists(), "{lock_rel}");
+
+        let o = cache(&["cache", "clean", "--all", "--json"], d);
+        assert_eq!(o.status.code(), Some(1), "{lock_rel}: {}", stdout(&o));
+        let v = json(&o);
         assert!(
-            d.join("models").join(OLD).exists(),
-            "{lock_rel}: model removed"
+            v["refused"].as_str().unwrap().contains("older warpspec"),
+            "{lock_rel} {v}"
         );
+        assert!(!place(d, "tmp").exists(), "{lock_rel}: layout kept");
+        assert!(!d.join(NVRTC).exists(), "{lock_rel}: nvrtc kept");
+        assert!(legacy_model.exists(), "{lock_rel}: legacy model removed");
+        assert!(legacy_target.exists(), "{lock_rel}: legacy target removed");
+
         drop(held);
+        let v = json(&cache(&["cache", "clean", "--legacy", "--json"], d));
+        assert_eq!(v["refused"], Value::Null, "{lock_rel} {v}");
+        assert_eq!(v["removed_count"], 2, "{lock_rel} {v}");
+        assert!(
+            !legacy_model.exists() && !legacy_target.exists(),
+            "{lock_rel}"
+        );
+        assert!(lock_path.exists(), "{lock_rel}: the lock was removed");
     }
 }
 
@@ -557,13 +585,17 @@ fn foreign_files_inside_hex_named_cache_trees_are_other_and_never_deleted() {
     file(d, "targets/fedcba9876543210/release/tla-gpu-host", 64, 10);
     file(d, "models/0123456789abcdef0123/model.rs", 32, 10);
     file(d, "models/fedcba98765432101234/model.rs", 32, 10);
-    std::fs::create_dir_all(d.join("bundled/0123456789abcdef/gen/modules")).unwrap();
+    std::fs::create_dir_all(place(d, "bundled/0123456789abcdef/gen/modules")).unwrap();
     std::fs::write(
-        d.join("bundled/0123456789abcdef/.complete"),
+        place(d, "bundled/0123456789abcdef/.complete"),
         "0123456789abcdef",
     )
     .unwrap();
-    std::fs::write(d.join("bundled/0123456789abcdef/gen/modules/Bags.tla"), "").unwrap();
+    std::fs::write(
+        place(d, "bundled/0123456789abcdef/gen/modules/Bags.tla"),
+        "",
+    )
+    .unwrap();
     for w in witnesses {
         file(d, w, 24, 30);
     }
@@ -581,7 +613,7 @@ fn foreign_files_inside_hex_named_cache_trees_are_other_and_never_deleted() {
     let c = json(&cache(&["cache", "clean", "--all", "--json"], d));
     assert_eq!(c["removed_count"], 0, "{c}");
     for w in witnesses {
-        assert!(d.join(w).exists(), "foreign file deleted: {w}");
+        assert!(place(d, w).exists(), "foreign file deleted: {w}");
     }
 }
 
@@ -624,7 +656,7 @@ fn a_running_check_keeps_its_cache() {
         .spawn()
         .unwrap();
     // the check creates the cache and takes its lock before it runs the generator
-    let lock = cache_dir.join("cache.lock");
+    let lock = place(&cache_dir, "cache.lock");
     let start = std::time::Instant::now();
     while !lock.exists() {
         assert!(start.elapsed() < Duration::from_secs(30), "no cache.lock");
@@ -638,14 +670,14 @@ fn a_running_check_keeps_its_cache() {
     let out = check.wait_with_output().unwrap();
     assert_eq!(out.status.code(), Some(0), "{}", stdout(&out));
     ok(&cache(&["cache", "clean"], &cache_dir));
-    assert!(!cache_dir.join("models").exists());
+    assert!(!place(&cache_dir, "models").exists());
 }
 
 /// A --cache-dir that exists as a file is refused by every subcommand, as status refuses it
 #[test]
 fn a_cache_dir_that_is_a_file_is_refused() {
     let t = tempfile::tempdir().unwrap();
-    let f = file(t.path(), "plain-file", 3, 0);
+    let f = file_at(&t.path().join("plain-file"), 3, 0);
     for args in [
         &["cache", "status", "--json"][..],
         &["cache", "clean", "--json"][..],
@@ -841,7 +873,7 @@ fn doctor_fails_with_a_generator_that_is_not_tla_gpu_gen() {
 #[test]
 fn doctor_fails_with_a_cache_that_cannot_be_written() {
     let t = tempfile::tempdir().unwrap();
-    let plain = file(t.path(), "plain", 1, 0);
+    let plain = file_at(&t.path().join("plain"), 1, 0);
     let broken: Vec<PathBuf> = vec![plain, t.path().join("plain/below")];
     #[cfg(unix)]
     let broken = {

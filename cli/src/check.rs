@@ -782,7 +782,7 @@ pub(crate) fn prepare(
         });
     }
     let setup = GpuSetup {
-        cache_root: &cache.root,
+        cache_root: &cache.base,
         nvrtc: nvrtc_consent(
             opts,
             std::env::var("WARPSPEC_INSTALL_NVRTC").ok().as_deref(),

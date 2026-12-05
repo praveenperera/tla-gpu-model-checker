@@ -113,6 +113,9 @@ pub struct CacheCheck {
     pub exists: bool,
     pub writable: bool,
     pub bytes: u64,
+    /// Bytes releases before the cache's layout wrote directly in the cache directory, which
+    /// no trim or prune removes
+    pub legacy_bytes: u64,
     pub error: Option<String>,
 }
 
@@ -313,6 +316,7 @@ fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<Pa
                 exists: false,
                 writable: false,
                 bytes: 0,
+                legacy_bytes: 0,
                 error: Some(errors.join("; ")),
             };
             return (check, None);
@@ -333,10 +337,17 @@ fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<Pa
     };
     errors.extend(config_errors);
     let root = root.ok();
-    let bytes = root
-        .as_ref()
-        .and_then(|r| crate::cache_cmd::status(r).ok())
-        .map_or(0, |s| s.total_bytes);
+    let status = root.as_ref().and_then(|r| crate::cache_cmd::status(r).ok());
+    let bytes = status.as_ref().map_or(0, |s| s.total_bytes);
+    let legacy_bytes = status.as_ref().map_or(0, |s| s.legacy_bytes);
+    if legacy_bytes > 0 {
+        hints.push(format!(
+            "{} in {} was written by a warpspec release before the cache layout and is never \
+             trimmed: once no older warpspec is running, `warpspec cache clean --legacy` removes it",
+            human_bytes(legacy_bytes),
+            path.display()
+        ));
+    }
     let ok = writable && errors.is_empty();
     let check = CacheCheck {
         ok,
@@ -344,6 +355,7 @@ fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<Pa
         path: Some(shown(&path)),
         writable,
         bytes,
+        legacy_bytes,
         error: (!errors.is_empty()).then(|| errors.join("; ")),
     };
     (check, Some(path))

@@ -2,12 +2,16 @@
 //! through the layout `cache.rs` owns
 //!
 //! An entry is one child of an area's top-level directory (`models/<key>/`, `inputs/<key>.json`,
-//! `targets/<hash>/`, `nvrtc/<release>/`, ...) or a top-level file such as a lock. Only an entry
-//! named as warpspec names it belongs to an area (`cache::child_area`); anything else, such as
-//! a user's file under `models/`, a symlink, or a directory `--cache-dir` named by mistake, is
-//! `other`, which `clean` and `prune` never delete, as they never delete locks or `nvrtc/`
-//! (unless `--nvrtc` / `--all` is passed to `clean`). Both `clean` and `prune` take the cache's
-//! in-use lock exclusively first, and refuse while any check holds it.
+//! `targets/<hash>/`, `nvrtc/<release>/`, ...) or a top-level file such as a lock, either in the
+//! lock-coordinated layout `v1/` ([`Layout::Current`], with `nvrtc/` beside it) or directly
+//! under the cache directory, where releases before the layout wrote ([`Layout::Legacy`]). Only
+//! an entry named as warpspec names it belongs to an area (`cache::child_area`); anything else,
+//! such as a user's file under `models/`, a symlink, or a directory `--cache-dir` named by
+//! mistake, is `other`, which `clean` and `prune` never delete, as they never delete locks or
+//! `nvrtc/` (unless `--nvrtc` / `--all` is passed to `clean`). Both `clean` and `prune` take the
+//! layout's in-use lock exclusively first, and refuse while any check holds it. `prune` covers
+//! only the layout; `clean` also removes legacy entries once no lock an older process could hold
+//! is held, as releases 0.2 and earlier read warm trees under no lock at all.
 //!
 //! An entry's size is the apparent size of every file under it, without following symlinks,
 //! and its time is the newest modification time of a file under it. A check rewrites
@@ -73,10 +77,22 @@ fn shown(path: &Path) -> String {
     path.to_string_lossy().into_owned()
 }
 
+/// Which writers an entry of the cache belongs to
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Layout {
+    /// In the lock-coordinated layout `v1/`, `nvrtc/` beside it, or foreign
+    Current,
+    /// Written directly under the cache directory by a release before the layout, which takes
+    /// no `cache.lock`; never trimmed or pruned, removed only by `cache clean`
+    Legacy,
+}
+
 /// One entry of the cache
 #[derive(Clone, Debug)]
 pub struct Entry {
     pub area: Area,
+    pub layout: Layout,
     /// The top-level name it is under, or is
     pub top: String,
     pub path: PathBuf,
@@ -86,19 +102,62 @@ pub struct Entry {
     pub modified: Option<SystemTime>,
 }
 
-/// Every entry under `root`, sorted by path; none when `root` is missing
+/// Every entry under `root`, its layout's included, sorted by path; none when `root` is missing
 pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
     let Root::Dir(dir) = root else {
         return Ok(Vec::new());
     };
     let mut entries = Vec::new();
+    scan_level(dir, Level::Base, &mut entries)?;
+    entries.sort_by(|a, b| a.path.cmp(&b.path));
+    Ok(entries)
+}
+
+/// Which directory a scan is reading: the cache directory or its layout
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Level {
+    Base,
+    Layout,
+}
+
+impl Level {
+    /// The area whose top-level directory is `top` at this level: `nvrtc/` belongs beside the
+    /// layout, and the layout directory itself is no area's
+    fn area_of_dir(self, top: &str) -> Option<Area> {
+        match (self, top) {
+            (Self::Layout, cache::NVRTC) => None,
+            _ => Area::of_dir(top),
+        }
+    }
+
+    /// The layout an entry of `area` under the top-level name `top` belongs to
+    fn layout(self, top: &str, area: Area) -> Layout {
+        match self {
+            Self::Base if top != cache::NVRTC && area != Area::Other => Layout::Legacy,
+            Self::Base | Self::Layout => Layout::Current,
+        }
+    }
+}
+
+fn scan_level(dir: &Path, level: Level, entries: &mut Vec<Entry>) -> io::Result<()> {
     for item in std::fs::read_dir(dir)? {
         let item = item?;
         let top = item.file_name().to_string_lossy().into_owned();
         let path = item.path();
         // not followed: a symlink is one entry of its own
         let kind = FileKind::of(item.file_type()?);
-        match (kind, Area::of_dir(&top)) {
+        let push = |entries: &mut Vec<Entry>, area: Area, top: String, path: PathBuf| {
+            let layout = level.layout(&top, area);
+            entries.push(entry(area, layout, top, path));
+        };
+        match (kind, level.area_of_dir(&top)) {
+            // the layout is read as the cache directory is, and only as a real directory
+            (FileKind::Dir, _) if level == Level::Base && top == cache::LAYOUT_DIR => {
+                match scan_level(&path, Level::Layout, entries) {
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                    res => res?,
+                }
+            }
             // legacy `target/` is classified atomically as one build unit when it carries
             // warpspec ownership evidence, else kept whole as `other`
             (FileKind::Dir, Some(_)) if top == cache::LEGACY_TARGET => {
@@ -107,7 +166,7 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
                 } else {
                     Area::Other
                 };
-                entries.push(entry(area, top, path));
+                push(entries, area, top, path);
             }
             // an area directory holds one entry per child
             (FileKind::Dir, Some(_)) => {
@@ -130,27 +189,34 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
                     };
                     let child_path = child.path();
                     let area = cache::child_area(&top, &name, child_kind, &child_path);
-                    entries.push(entry(area, top.clone(), child_path));
+                    push(entries, area, top.clone(), child_path);
                 }
             }
-            (FileKind::Dir, None) => entries.push(entry(Area::Other, top, path)),
+            (FileKind::Dir, None) => push(entries, Area::Other, top, path),
             (FileKind::File, _) => {
                 let area = Area::of_file(&top);
-                entries.push(entry(area, top, path));
+                push(entries, area, top, path);
             }
-            (FileKind::Special, _) => {
-                entries.push(entry(Area::Other, top, path));
-            }
+            (FileKind::Special, _) => push(entries, Area::Other, top, path),
         }
     }
-    entries.sort_by(|a, b| a.path.cmp(&b.path));
-    Ok(entries)
+    Ok(())
 }
 
-fn entry(area: Area, top: String, path: PathBuf) -> Entry {
+/// The layout under the cache directory `dir` when it exists as a real directory, the only
+/// layout `prune` and the layout half of `clean` work in
+fn layout_dir(dir: &Path) -> Option<PathBuf> {
+    let layout = dir.join(cache::LAYOUT_DIR);
+    std::fs::symlink_metadata(&layout)
+        .is_ok_and(|m| m.is_dir())
+        .then_some(layout)
+}
+
+fn entry(area: Area, layout: Layout, top: String, path: PathBuf) -> Entry {
     let metrics = cache::evict::measure_entry(&path);
     Entry {
         area,
+        layout,
         top,
         path,
         bytes: metrics.bytes,
@@ -163,6 +229,7 @@ impl From<cache::evict::ManagedEntry> for Entry {
     fn from(e: cache::evict::ManagedEntry) -> Self {
         Self {
             area: e.area,
+            layout: Layout::Current,
             top: e.top.to_string(),
             path: e.path,
             bytes: e.metrics.bytes,
@@ -172,9 +239,9 @@ impl From<cache::evict::ManagedEntry> for Entry {
     }
 }
 
-/// Whether `e` is a generated model, `models/<key>/`
+/// Whether `e` is a generated model of the layout, `v1/models/<key>/`
 fn is_model(e: &Entry) -> bool {
-    e.area == Area::Models && e.top == cache::MODELS
+    e.layout == Layout::Current && e.area == Area::Models && e.top == cache::MODELS
 }
 
 /// A time as seconds since the epoch and in RFC 3339 UTC
@@ -293,12 +360,18 @@ pub struct AreaStatus {
 #[derive(Debug, Serialize)]
 pub struct Status {
     pub cache_dir: String,
+    /// The lock-coordinated layout, `<cache_dir>/v1`, which holds every managed area
+    pub layout_dir: String,
     pub exists: bool,
     pub total_bytes: u64,
-    /// Bytes across all managed (auto-evictable) areas
+    /// Bytes across all managed (auto-evictable) areas of the layout
     pub managed_bytes: u64,
     /// Bytes across non-evicted areas (`nvrtc/`, `tmp/`, `spill/`, locks, foreign files)
     pub non_evicted_bytes: u64,
+    /// Bytes releases before the layout wrote directly under the cache directory, which no
+    /// trim or prune removes, only `cache clean`; `total_bytes` is managed, non-evicted and
+    /// legacy bytes together
+    pub legacy_bytes: u64,
     /// Bytes of downloaded NVRTC (`nvrtc/`), which auto-eviction and `prune` never remove
     pub nvrtc_bytes: u64,
     pub total_files: u64,
@@ -316,7 +389,10 @@ pub struct Status {
     pub code_cap: Option<CapStatus>,
     pub oldest: Option<Stamp>,
     pub newest: Option<Stamp>,
+    /// The layout's areas, with `nvrtc/` and anything foreign under the cache directory
     pub areas: Vec<AreaStatus>,
+    /// The areas of what releases before the layout wrote, none of them managed
+    pub legacy_areas: Vec<AreaStatus>,
 }
 
 /// What the cache at `root` holds, derived from a single measured traversal so total,
@@ -324,11 +400,17 @@ pub struct Status {
 pub fn status(root: &Root) -> io::Result<Status> {
     let entries = scan(root)?;
     let mut by_area: BTreeMap<Area, (u64, u64, u64, BTreeSet<String>)> = BTreeMap::new();
+    let mut legacy_by_area: BTreeMap<Area, (u64, u64, u64, BTreeSet<String>)> = BTreeMap::new();
     let mut managed_bytes = 0u64;
     let mut non_evicted_bytes = 0u64;
+    let mut legacy_bytes = 0u64;
     let mut nvrtc_bytes = 0u64;
     for e in &entries {
-        let a = by_area.entry(e.area).or_default();
+        let table = match e.layout {
+            Layout::Current => &mut by_area,
+            Layout::Legacy => &mut legacy_by_area,
+        };
+        let a = table.entry(e.area).or_default();
         a.0 = a.0.saturating_add(e.bytes);
         a.1 = a.1.saturating_add(e.files);
         a.2 = a.2.saturating_add(1);
@@ -338,7 +420,9 @@ pub fn status(root: &Root) -> io::Result<Status> {
             e.top.clone()
         };
         a.3.insert(top);
-        if e.area.is_managed() {
+        if e.layout == Layout::Legacy {
+            legacy_bytes = legacy_bytes.saturating_add(e.bytes);
+        } else if e.area.is_managed() {
             managed_bytes = managed_bytes.saturating_add(e.bytes);
         } else {
             non_evicted_bytes = non_evicted_bytes.saturating_add(e.bytes);
@@ -363,14 +447,32 @@ pub fn status(root: &Root) -> io::Result<Status> {
         _ => None,
     };
     let times = entries.iter().filter_map(|e| e.modified);
+    let areas = |mut table: BTreeMap<Area, (u64, u64, u64, BTreeSet<String>)>, managed: bool| {
+        Area::ALL
+            .iter()
+            .filter_map(|a| {
+                let (bytes, files, entries, dirs) = table.remove(a)?;
+                Some(AreaStatus {
+                    name: a.name(),
+                    managed: managed && a.is_managed(),
+                    dirs: dirs.into_iter().collect(),
+                    bytes,
+                    files,
+                    entries,
+                })
+            })
+            .collect()
+    };
     Ok(Status {
         cache_dir: shown(root.path()),
+        layout_dir: shown(&root.path().join(cache::LAYOUT_DIR)),
         exists: root.exists(),
         total_bytes: entries
             .iter()
             .fold(0u64, |acc, e| acc.saturating_add(e.bytes)),
         managed_bytes,
         non_evicted_bytes,
+        legacy_bytes,
         nvrtc_bytes,
         total_files: entries
             .iter()
@@ -383,20 +485,8 @@ pub fn status(root: &Root) -> io::Result<Status> {
         code_cap,
         oldest: times.clone().min().map(Stamp::of),
         newest: times.max().map(Stamp::of),
-        areas: Area::ALL
-            .iter()
-            .filter_map(|a| {
-                let (bytes, files, entries, dirs) = by_area.remove(a)?;
-                Some(AreaStatus {
-                    name: a.name(),
-                    managed: a.is_managed(),
-                    dirs: dirs.into_iter().collect(),
-                    bytes,
-                    files,
-                    entries,
-                })
-            })
-            .collect(),
+        areas: areas(by_area, true),
+        legacy_areas: areas(legacy_by_area, false),
     })
 }
 
@@ -437,6 +527,14 @@ pub fn print_status(s: &Status) {
         human_bytes(s.non_evicted_bytes),
         human_bytes(s.nvrtc_bytes)
     );
+    if !s.legacy_areas.is_empty() {
+        println!(
+            "legacy: {} written by releases before {}, never trimmed or pruned; \
+             `warpspec cache clean --legacy` removes it",
+            human_bytes(s.legacy_bytes),
+            s.layout_dir
+        );
+    }
     let stamp = |t: &Option<Stamp>| t.as_ref().map_or("-", |t| t.utc.as_str()).to_string();
     println!("oldest entry: {}", stamp(&s.oldest));
     println!("newest entry: {}", stamp(&s.newest));
@@ -454,6 +552,15 @@ pub fn print_status(s: &Status) {
             a.dirs.join(", ")
         );
     }
+    for a in &s.legacy_areas {
+        println!(
+            "  {:<8} {:>10}  {:>6} entries ({}) [legacy]",
+            a.name,
+            human_bytes(a.bytes),
+            a.entries,
+            a.dirs.join(", ")
+        );
+    }
 }
 
 /// What `warpspec cache clean` removes
@@ -463,10 +570,34 @@ pub struct CleanSelection {
     pub code: bool,
     pub target: bool,
     pub nvrtc: bool,
+    /// Only what releases before the layout wrote
+    pub legacy: bool,
     pub all: bool,
 }
 
+/// The entries `warpspec cache clean` removes: those of `areas`, in both layouts or, with
+/// `legacy_only`, only what releases before the layout wrote
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CleanPlan {
+    pub areas: Vec<Area>,
+    pub legacy_only: bool,
+}
+
+impl CleanPlan {
+    fn selects(&self, e: &Entry) -> bool {
+        self.areas.contains(&e.area) && (!self.legacy_only || e.layout == Layout::Legacy)
+    }
+}
+
 impl CleanSelection {
+    /// The areas, and whether only legacy entries of them are removed
+    pub fn plan(self) -> CleanPlan {
+        CleanPlan {
+            areas: self.areas(),
+            legacy_only: self.legacy,
+        }
+    }
+
     /// With `--all`, every area warpspec writes; with any of `--models`, `--code`, `--target`
     /// and `--nvrtc`, only those; with none, every area but the downloaded NVRTC. Locks and
     /// `other` entries are in none
@@ -533,8 +664,10 @@ pub struct Clean {
     pub cache_dir: String,
     pub exists: bool,
     pub areas: Vec<&'static str>,
-    /// Why nothing, or not every area, was cleaned: a check using the cache, or an NVRTC
-    /// install in progress
+    /// Whether only what releases before the layout wrote was cleaned
+    pub legacy_only: bool,
+    /// Why nothing, or not every area, was cleaned: a check using the cache, an older
+    /// release's build or runtime install, or an NVRTC install in progress
     pub refused: Option<String>,
     pub removed: Vec<Removed>,
     pub removed_count: u64,
@@ -549,13 +682,20 @@ impl Clean {
 }
 
 const BUSY: &str = "a warpspec process is using the cache; run this again once it finishes";
+const LEGACY_BUSY: &str = "an older warpspec is building or installing in the cache, so what \
+     releases before the layout wrote was kept; run this again once it finishes";
 
-/// Removes the entries of `areas` from the cache at `root`, which may be missing
-pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
+/// Removes the entries `plan` selects from the cache at `root`, which may be missing
+///
+/// Legacy entries are removed only while every lock an older process could hold is free
+/// ([`cache::legacy_maintenance`]). Releases 0.2 and earlier read a warm tree under no lock,
+/// so stop them before cleaning what they wrote
+pub fn clean(root: &Root, plan: &CleanPlan) -> io::Result<Clean> {
     let mut out = Clean {
         cache_dir: shown(root.path()),
         exists: root.exists(),
-        areas: areas.iter().map(|a| a.name()).collect(),
+        areas: plan.areas.iter().map(|a| a.name()).collect(),
+        legacy_only: plan.legacy_only,
         refused: None,
         removed: Vec::new(),
         removed_count: 0,
@@ -565,34 +705,69 @@ pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
     let Root::Dir(dir) = root else {
         return Ok(out);
     };
-    let _held = match cache::maintenance(dir)? {
-        Maintenance::Held(f) => f,
-        Maintenance::Busy => {
-            out.refused = Some(BUSY.to_string());
-            return Ok(out);
+    // the layout's lock covers `nvrtc/` too, which checks in the layout load
+    let layout = layout_dir(dir);
+    let mut _held = Vec::new();
+    if !plan.legacy_only
+        && let Some(layout) = &layout
+    {
+        match cache::maintenance(layout)? {
+            Maintenance::Held(f) => _held.push(f),
+            Maintenance::Busy => {
+                out.refused = Some(BUSY.to_string());
+                return Ok(out);
+            }
         }
-    };
-    let mut areas = areas.to_vec();
+    }
+    let mut plan = plan.clone();
+    let entries: Vec<Entry> = scan(root)?
+        .into_iter()
+        .filter(|e| plan.selects(e))
+        .collect();
+    let mut legacy = entries.iter().any(|e| e.layout == Layout::Legacy);
+    if legacy {
+        match cache::legacy_maintenance(dir)? {
+            Maintenance::Held(f) => _held.push(f),
+            Maintenance::Busy => {
+                legacy = false;
+                out.refused = Some(LEGACY_BUSY.to_string());
+            }
+        }
+    }
     // an install renames into nvrtc/ under its own lock, which a process that did not
     // locate the cache could hold
     let mut _nvrtc = None;
-    if areas.contains(&Area::Nvrtc) {
+    if plan.areas.contains(&Area::Nvrtc) && !plan.legacy_only {
         match nvrtc_lock(dir)? {
             Some(Maintenance::Busy) => {
-                areas.retain(|a| *a != Area::Nvrtc);
+                plan.areas.retain(|a| *a != Area::Nvrtc);
                 out.refused = Some("an NVRTC install is in progress, so nvrtc/ was kept".into());
             }
             held => _nvrtc = held,
         }
     }
-    for e in scan(root)?.into_iter().filter(|e| areas.contains(&e.area)) {
-        remove(&e, &mut out.removed, &mut out.failed);
+    let removing = |e: &Entry| plan.selects(e) && (legacy || e.layout == Layout::Current);
+    for e in entries.iter().filter(|e| removing(e)) {
+        remove(e, &mut out.removed, &mut out.failed);
     }
     // the area directories go too once nothing else is left in them (never removing a symlink)
-    for top in areas.iter().flat_map(|a| a.dirs()) {
-        let top_path = dir.join(top);
-        if std::fs::symlink_metadata(&top_path).is_ok_and(|m| m.is_dir()) {
-            let _ = std::fs::remove_dir(&top_path);
+    let mut parents: Vec<(&Path, Level)> = Vec::new();
+    if let Some(layout) = layout.as_deref().filter(|_| !plan.legacy_only) {
+        parents.push((layout, Level::Layout));
+    }
+    if legacy || plan.areas.contains(&Area::Nvrtc) {
+        parents.push((dir, Level::Base));
+    }
+    for (parent, level) in parents {
+        for top in plan.areas.iter().flat_map(|a| a.dirs()) {
+            let ours = match level {
+                Level::Layout => top != cache::NVRTC,
+                Level::Base => (top == cache::NVRTC && !plan.legacy_only) || legacy,
+            };
+            let top_path = parent.join(top);
+            if ours && std::fs::symlink_metadata(&top_path).is_ok_and(|m| m.is_dir()) {
+                let _ = std::fs::remove_dir(&top_path);
+            }
         }
     }
     out.removed_count = out.removed.len() as u64;
@@ -706,8 +881,8 @@ pub struct Prune {
     pub removed: Vec<Removed>,
     pub removed_count: u64,
     pub freed_bytes: u64,
-    /// Managed entries left, the active `runtime/`/`bundled/` trees and live partial files
-    /// that prune never removes included
+    /// Managed entries left, the active `runtime/`/`bundled/` trees that prune never removes
+    /// included
     pub remaining_count: u64,
     /// Managed bytes left, as `cache status` reports `managed_bytes`
     pub remaining_bytes: u64,
@@ -720,11 +895,11 @@ impl Prune {
     }
 }
 
-/// Removes managed cache entries (`models/`, `code/`, `inputs/`, `ptx/`, `cuda/`, `digests/`,
-/// `targets/`, `target-oxide/`, legacy `target/`, stale `runtime/` and `bundled/`) from the
-/// cache at `root` until the rest fit `limit`, never touching `nvrtc/`, active
-/// `runtime/`/`bundled/`, `tmp/`, `spill/`, locks or foreign files; with `dry_run`, only says
-/// which
+/// Removes managed entries of the layout (`models/`, `code/`, `inputs/`, `ptx/`, `cuda/`,
+/// `digests/`, `targets/`, `target-oxide/`, a `target/`, stale `runtime/` and `bundled/`) from
+/// the cache at `root` until the rest fit `limit`, never touching `nvrtc/`, active
+/// `runtime/`/`bundled/`, `tmp/`, `spill/`, locks, foreign files or anything outside the layout,
+/// such as what releases before it wrote; with `dry_run`, only says which
 pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::Result<Prune> {
     let (max_age_days, max_bytes) = match limit {
         Limit::MaxAge(a) => (Some(a.days), None),
@@ -743,8 +918,12 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         remaining_bytes: 0,
         failed: Vec::new(),
     };
-    let _held = match root {
-        Root::Dir(dir) if !dry_run => match cache::maintenance(dir)? {
+    let layout = match root {
+        Root::Dir(dir) => layout_dir(dir),
+        Root::Missing(_) => None,
+    };
+    let _held = match &layout {
+        Some(layout) if !dry_run => match cache::maintenance(layout)? {
             Maintenance::Held(f) => Some(f),
             Maintenance::Busy => {
                 out.refused = Some(BUSY.to_string());
@@ -753,9 +932,9 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         },
         _ => None,
     };
-    let entries = match root {
-        Root::Dir(dir) => cache::evict::managed_entries(dir, now, &ActiveVersions::current()),
-        Root::Missing(_) => Vec::new(),
+    let entries = match &layout {
+        Some(layout) => cache::evict::managed_entries(layout, &ActiveVersions::current()),
+        None => Vec::new(),
     };
     // every managed entry counts toward the cap, as `cache status` and the trim after a check
     // count it, but only the prunable ones are ever removed
@@ -884,5 +1063,21 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(only.areas(), vec![Area::Nvrtc]);
+        // `--legacy` alone picks every area but nvrtc/, only where older releases wrote it
+        let legacy = CleanSelection {
+            legacy: true,
+            ..Default::default()
+        }
+        .plan();
+        assert!(legacy.legacy_only);
+        assert_eq!(legacy.areas, default);
+        let legacy_models = CleanSelection {
+            legacy: true,
+            models: true,
+            ..Default::default()
+        }
+        .plan();
+        assert_eq!(legacy_models.areas, vec![Area::Models]);
+        assert!(!CleanSelection::default().plan().legacy_only);
     }
 }
