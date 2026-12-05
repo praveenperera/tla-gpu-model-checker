@@ -150,23 +150,21 @@ warpspec upgrade --check    # only report whether a newer release exists
 warpspec upgrade --version v0.3.0
 ```
 
-`warpspec upgrade` downloads this platform's archive from the GitHub release, checks its SHA-256 against the release's `SHA256SUMS.txt` (or, for releases before 0.3, the archive's own `.sha256`), runs the new `warpspec --version`, and only then replaces `tla-gpu-gen` and `warpspec` where they are installed. Both new binaries are written beside the old ones before either is replaced, and if `warpspec` cannot be replaced, the old `tla-gpu-gen` is put back, so the two always come from the same release. A checksum mismatch, an archive the checksums do not list, or a `tla-gpu-gen` in the archive that is not a regular file stops it before anything is replaced. A tag must be `vMAJOR.MINOR.PATCH` with an optional `-PRERELEASE`.
+`warpspec upgrade` downloads this platform's archive from the GitHub release and checks its SHA-256 against the release's `SHA256SUMS.txt` (or, for releases before 0.3, the archive's own `.sha256`). It then runs the new `warpspec --version` and `tla-gpu-gen --version`, and only replaces the installed binaries if both report the release's version. A checksum mismatch, an archive the checksums do not list, or a `tla-gpu-gen` that fails to run or is not a regular file stops it before anything is replaced. A tag must be `vMAJOR.MINOR.PATCH` with an optional `-PRERELEASE`, and `--check --version TAG` fails unless that release is published.
+
+Both new binaries are written beside the old ones before either is replaced. If `warpspec` cannot be replaced, the old `tla-gpu-gen` is put back. Upgrades of one install directory take turns through a lock file there, `.warpspec-upgrade.lock`. An upgrade killed between its two renames can still leave `tla-gpu-gen` from the new release beside the old `warpspec`; running `warpspec upgrade` again installs both.
 
 It asks before replacing anything when run at a terminal; `--yes` (`-y`) skips the question. Without `--version` it does nothing when the installed version is already the latest release. `--version TAG` installs that release even if it is older.
 
-An install a package manager owns is left to it, and `upgrade` prints the command to run instead: `brew upgrade warpspec` for Homebrew, `npm install -g warpspec@latest` for npm, and `cargo install --locked --force ...` for `~/.cargo/bin`, which `--force` replaces anyway.
+An install a package manager owns is left to it, and `upgrade` prints the command to run instead: `brew upgrade warpspec` for Homebrew, `npm install -g warpspec@latest` for npm, and `cargo install --locked --force ...` for cargo. Cargo installs are found in `~/.cargo/bin` (or `$CARGO_HOME/bin`), `$CARGO_INSTALL_ROOT/bin`, and any `bin` directory whose parent holds cargo's install records for warpspec, as `cargo install --root` writes them. `--force` replaces a cargo install anyway.
 
-A release that no longer ships `tla-gpu-gen` leaves the old one beside `warpspec`. `--remove-legacy-gen` removes it, and at a terminal `upgrade` asks; `--yes` never removes it. Once `warpspec` is already at the latest release, `warpspec upgrade --remove-legacy-gen` removes it only after checking that release's archive ships no `tla-gpu-gen`.
+A release whose archive has no `tla-gpu-gen` is installed only if its `warpspec` reports that it has the generator built in; otherwise nothing is replaced. Such an upgrade leaves the old `tla-gpu-gen` beside `warpspec`. `--remove-legacy-gen` removes it, and at a terminal `upgrade` asks; `--yes` never removes it. Once `warpspec` is already at the latest release, `warpspec upgrade --remove-legacy-gen` removes it only after checking that release's archive in the same way.
 
-`WARPSPEC_UPGRADE_API` and `WARPSPEC_UPGRADE_DOWNLOAD` point the release lookup (`{api}/releases/latest`) and the downloads (`{download}/{tag}/{asset}`) at a mirror.
+`WARPSPEC_UPGRADE_API` and `WARPSPEC_UPGRADE_DOWNLOAD` point the release lookup (`{api}/releases/latest` and `{api}/releases/tags/{tag}`) and the downloads (`{download}/{tag}/{asset}`) at a mirror.
 
 ### Homebrew
 
-```bash
-brew install praveenperera/tap/warpspec
-```
-
-The formula installs the same release archives. `packaging/homebrew/render.sh vX.Y.Z SHA256SUMS.txt` writes it for a release from `packaging/homebrew/warpspec.rb.in`.
+`packaging/homebrew/warpspec.rb.in` is the formula template for the `praveenperera/tap` tap, and `packaging/homebrew/render.sh vX.Y.Z SHA256SUMS.txt` fills in a release's version and checksums. The tap is not published yet; it will be published with a release. A Homebrew install is upgraded with `brew upgrade warpspec`, never by `warpspec upgrade`.
 
 ## Exit codes
 

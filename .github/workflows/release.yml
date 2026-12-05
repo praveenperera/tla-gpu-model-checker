@@ -413,14 +413,15 @@ jobs:
           gh release download "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" --pattern 'warpspec-*.sha256' --dir "$dir"
           cat "$dir"/warpspec-*.sha256 > "$RUNNER_TEMP/SHA256SUMS.txt"
           cat "$RUNNER_TEMP/SHA256SUMS.txt"
-          # each target's archive exactly once, and nothing else
+          # each target's archive exactly once as "<sha256>  <name>", as warpspec upgrade reads it,
+          # and nothing else
           sums="$RUNNER_TEMP/SHA256SUMS.txt"
           test "$(grep -c . "$sums")" = 5
           for target in x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu aarch64-apple-darwin x86_64-apple-darwin x86_64-pc-windows-msvc; do
             ext=tar.gz
             if [ "$target" = x86_64-pc-windows-msvc ]; then ext=zip; fi
             archive="warpspec-$GITHUB_REF_NAME-$target.$ext"
-            found="$(awk -v f="$archive" '($2 == f || $2 == "*" f) && $1 ~ /^[0-9a-f]{64}$/' "$sums" | wc -l)"
+            found="$(awk -v f="$archive" 'NF == 2 && ($2 == f || $2 == "*" f) && $1 ~ /^[0-9a-f]{64}$/' "$sums" | wc -l)"
             if [ "$found" -ne 1 ]; then
               echo "SHA256SUMS.txt lists $archive $found times" >&2
               exit 1

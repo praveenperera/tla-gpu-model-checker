@@ -17,7 +17,16 @@ version=${tag#v}
 dir=$(cd "$(dirname "$0")" && pwd)
 
 # the version goes into Ruby strings, URLs and a sed replacement, so only a whole release
-# version passes: MAJOR.MINOR.PATCH with an optional -PRERELEASE of [0-9A-Za-z.-]
+# version passes: MAJOR.MINOR.PATCH with an optional -PRERELEASE of [0-9A-Za-z.-]. grep -x
+# matches line by line, so a tag with a newline is refused first
+nl='
+'
+case "$tag" in
+    *"$nl"*)
+        echo "render.sh: the tag holds a newline" >&2
+        exit 1
+        ;;
+esac
 if ! printf '%s\n' "$version" | grep -Eqx '(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)(-[0-9A-Za-z-]+(\.[0-9A-Za-z-]+)*)?'; then
     echo "render.sh: $tag is not a release tag such as v0.3.0 or v0.3.0-rc.1" >&2
     exit 1
@@ -36,8 +45,9 @@ formula=$(cat "$dir/warpspec.rb.in")
 formula=$(printf '%s\n' "$formula" | sed "s/@VERSION@/$version/g")
 for target in aarch64-apple-darwin x86_64-apple-darwin aarch64-unknown-linux-gnu x86_64-unknown-linux-gnu; do
     archive="warpspec-v$version-$target.tar.gz"
-    # sha256sum lines, "<hash>  <file>" or "<hash> *<file>" in binary mode
-    sha=$(awk -v f="$archive" '$2 == f || $2 == "*" f { print $1 }' "$sums")
+    # sha256sum lines, "<hash>  <file>" or "<hash> *<file>" in binary mode, and nothing more,
+    # as warpspec upgrade reads them
+    sha=$(awk -v f="$archive" 'NF == 2 && ($2 == f || $2 == "*" f) { print $1 }' "$sums")
     case "$sha" in
         "" | *[!0-9a-f]*) sha="" ;;
     esac

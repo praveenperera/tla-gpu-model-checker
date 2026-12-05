@@ -56,7 +56,37 @@ pub struct UpgradeArgs {
     /// the install stale. Homebrew and npm installs are never replaced
     #[arg(long)]
     force: bool,
+    /// Print whether this warpspec runs a tla-gpu-gen beside it or has the generator built in,
+    /// which an older warpspec reads before it lets an upgrade drop tla-gpu-gen
+    #[arg(long, hide = true)]
+    print_generator: bool,
 }
+
+/// Where a warpspec finds its generator
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum GeneratorKind {
+    /// It runs the tla-gpu-gen beside it, which its release ships
+    Companion,
+    /// The generator is built in, so tla-gpu-gen is no longer needed
+    Builtin,
+}
+
+impl GeneratorKind {
+    /// The line `upgrade --print-generator` prints, which a release without the flag never does
+    fn marker(self) -> &'static str {
+        match self {
+            Self::Companion => "generator: companion",
+            Self::Builtin => "generator: builtin",
+        }
+    }
+}
+
+/// This build's generator: it runs tla-gpu-gen, so an upgrade to a release that drops the
+/// generator is allowed only once that release's warpspec says it has one built in
+const THIS_GENERATOR: GeneratorKind = GeneratorKind::Companion;
+
+/// The name of the lock file in the install directory that serializes upgrades
+const LOCK_FILE: &str = ".warpspec-upgrade.lock";
 
 /// A release target this binary can be replaced from, as release.yml names its archives
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -324,18 +354,40 @@ impl Install {
             .parent()
             .ok_or_else(|| format!("{} has no directory", exe.display()))?
             .to_path_buf();
-        let owner = owner_of(&dir, cargo_bin().as_deref());
+        let owner = owner_of(&dir, &cargo_bins());
         Ok(Self { exe, dir, owner })
     }
 }
 
-/// cargo's bin directory: `$CARGO_HOME/bin`, else `~/.cargo/bin`
-fn cargo_bin() -> Option<PathBuf> {
-    let home = std::env::var_os("CARGO_HOME")
-        .filter(|v| !v.is_empty())
-        .map(PathBuf::from)
-        .or_else(|| home_dir().map(|h| h.join(".cargo")))?;
-    std::fs::canonicalize(home.join("bin")).ok()
+/// cargo's configured bin directories: `$CARGO_HOME/bin` (else `~/.cargo/bin`) and
+/// `$CARGO_INSTALL_ROOT/bin`, canonical
+fn cargo_bins() -> Vec<PathBuf> {
+    let var = |name| {
+        std::env::var_os(name)
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let home = var("CARGO_HOME").or_else(|| home_dir().map(|h| h.join(".cargo")));
+    [home, var("CARGO_INSTALL_ROOT")]
+        .into_iter()
+        .flatten()
+        .filter_map(|root| std::fs::canonicalize(root.join("bin")).ok())
+        .collect()
+}
+
+/// Whether `dir` is the `bin` of a cargo install root whose records list warpspec, as
+/// `cargo install --root` writes them
+fn cargo_records_list_warpspec(dir: &Path) -> bool {
+    if dir.file_name().is_none_or(|n| n != "bin") {
+        return false;
+    }
+    let Some(root) = dir.parent() else {
+        return false;
+    };
+    [".crates.toml", ".crates2.json"].iter().any(|record| {
+        std::fs::read_to_string(root.join(record))
+            .is_ok_and(|text| text.contains("\"warpspec\"") || text.contains("\"warpspec.exe\""))
+    })
 }
 
 fn home_dir() -> Option<PathBuf> {
@@ -345,14 +397,14 @@ fn home_dir() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Who owns a binary in `dir` (canonical), given cargo's canonical bin directory
-fn owner_of(dir: &Path, cargo_bin: Option<&Path>) -> Owner {
+/// Who owns a binary in `dir` (canonical), given cargo's canonical bin directories
+fn owner_of(dir: &Path, cargo_bins: &[PathBuf]) -> Owner {
     let names: Vec<_> = dir.components().map(|c| c.as_os_str()).collect();
     if names.iter().any(|n| *n == "Cellar") {
         Owner::Homebrew
     } else if names.iter().any(|n| *n == "node_modules") {
         Owner::Npm
-    } else if cargo_bin.is_some_and(|b| b == dir) {
+    } else if cargo_bins.iter().any(|b| b == dir) || cargo_records_list_warpspec(dir) {
         Owner::Cargo
     } else {
         Owner::Standalone
@@ -418,6 +470,31 @@ impl Source {
         let release: Release = serde_json::from_str(&text)
             .map_err(|e| format!("{url} is not a GitHub release: {e}"))?;
         Version::parse(&release.tag_name)
+    }
+
+    /// Fails unless GitHub has a published release with exactly this tag
+    fn require_release(&self, version: &Version, scratch: &Path) -> Result<(), String> {
+        #[derive(serde::Deserialize)]
+        struct Release {
+            tag_name: String,
+        }
+        let url = format!("{}/releases/tags/{}", self.api, version.tag());
+        let dest = scratch.join("release.json");
+        self.fetch(&url, &dest)
+            .map_err(|e| format!("no release {}: {e}", version.tag()))?;
+        let text =
+            std::fs::read_to_string(&dest).map_err(|e| format!("read {}: {e}", dest.display()))?;
+        let release: Release = serde_json::from_str(&text)
+            .map_err(|e| format!("{url} is not a GitHub release: {e}"))?;
+        if release.tag_name == version.tag() {
+            Ok(())
+        } else {
+            Err(format!(
+                "{url} names release {}, not {}",
+                release.tag_name,
+                version.tag()
+            ))
+        }
     }
 
     fn asset_url(&self, version: &Version, asset: &str) -> String {
@@ -502,6 +579,10 @@ pub fn run(args: &UpgradeArgs) -> ExitCode {
 }
 
 fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(), String> {
+    if args.print_generator {
+        println!("{}", THIS_GENERATOR.marker());
+        return Ok(());
+    }
     let installed = Version::parse(env!("CARGO_PKG_VERSION")).expect("the crate version parses");
     let install = Install::locate()?;
     let managed = install.owner.upgrade_command();
@@ -535,6 +616,9 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
     let state = status(&installed, &wanted);
 
     if args.check {
+        if args.tag.is_some() {
+            source.require_release(&wanted, scratch.path())?;
+        }
         match state {
             Status::UpToDate => println!("warpspec {installed} is up to date"),
             Status::Ahead => {
@@ -581,11 +665,13 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
     }
 
     let release = fetch_release(&source, &wanted, target, &scratch)?;
+    // one upgrade at a time per install, so two never interleave their renames
+    let _lock = lock_install(&install.dir)?;
     // both new binaries are written beside the old ones before either is replaced, and a
     // failure replacing warpspec puts the old generator back, so the pair never mixes releases
     let staged_gen = match &release.generator {
-        Some(new_gen) => Some(Staged::write(new_gen, &gen_dest)?),
-        None => None,
+        NewGenerator::Companion(new_gen) => Some(Staged::write(new_gen, &gen_dest)?),
+        NewGenerator::Builtin => None,
     };
     let staged_bin = Staged::write(&release.bin, &install.exe)?;
     install_pair(staged_gen, staged_bin)?;
@@ -595,9 +681,10 @@ fn upgrade(args: &UpgradeArgs, prompt: &mut impl download::Prompt) -> Result<(),
         install.dir.display()
     );
 
-    if release.generator.is_none() && gen_dest.is_file() {
+    let builtin = release.generator == NewGenerator::Builtin;
+    if builtin && gen_dest.is_file() {
         handle_legacy_gen(&gen_dest, args.remove_legacy_gen, prompt)?;
-    } else if args.remove_legacy_gen && release.generator.is_some() {
+    } else if args.remove_legacy_gen && !builtin {
         eprintln!(
             "warpspec: kept {}: {} still ships it and warpspec runs it",
             gen_dest.display(),
@@ -625,23 +712,47 @@ fn remove_legacy_gen_when_current(
         ));
     }
     let release = fetch_release(source, latest, target, scratch)?;
-    if release.generator.is_some() {
+    if release.generator != NewGenerator::Builtin {
         return Err(format!(
             "kept {}: {} still ships it and warpspec runs it",
             gen_dest.display(),
             latest.tag()
         ));
     }
+    let _lock = lock_install(gen_dest.parent().unwrap_or(Path::new(".")))?;
     std::fs::remove_file(gen_dest).map_err(|e| format!("remove {}: {e}", gen_dest.display()))?;
     eprintln!("warpspec: removed {}", gen_dest.display());
     Ok(())
 }
 
-/// A release archive's binaries, unpacked after its checksum matched
+/// Holds an exclusive lock on the install directory's upgrade lock file until dropped. The
+/// file stays: removing it would let a waiting upgrade and a new one each hold a lock
+fn lock_install(dir: &Path) -> Result<std::fs::File, String> {
+    let path = dir.join(LOCK_FILE);
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(&path)
+        .map_err(|e| format!("open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+/// Where the new release's warpspec gets its generator
+#[derive(Debug, PartialEq, Eq)]
+enum NewGenerator {
+    /// The archive's tla-gpu-gen, which ran and reported the release's version
+    Companion(PathBuf),
+    /// The archive has no tla-gpu-gen and its warpspec reported a built-in generator
+    Builtin,
+}
+
+/// A release archive's binaries, unpacked after its checksum matched, each run once
 struct Release {
     bin: PathBuf,
-    /// The release's tla-gpu-gen, or none when the release no longer ships one
-    generator: Option<PathBuf>,
+    generator: NewGenerator,
 }
 
 /// Downloads `version`'s archive for `target`, checks it against the release's checksums,
@@ -672,8 +783,19 @@ fn fetch_release(
     let exe = target.exe_suffix();
     let bin = archive_entry(&unpacked, &format!("{BIN}{exe}"), &archive)?
         .ok_or_else(|| format!("{archive} holds no {BIN}{exe}"))?;
-    let generator = archive_entry(&unpacked, &format!("{GEN}{exe}"), &archive)?;
-    check_runs(&bin, version)?;
+    check_runs(&bin, BIN, version)?;
+    let generator = match archive_entry(&unpacked, &format!("{GEN}{exe}"), &archive)? {
+        Some(path) => {
+            check_runs(&path, GEN, version)?;
+            NewGenerator::Companion(path)
+        }
+        None if reports_builtin_generator(&bin) => NewGenerator::Builtin,
+        None => {
+            return Err(format!(
+                "{archive} holds no {GEN}{exe}, but its warpspec still needs one; nothing was replaced"
+            ));
+        }
+    };
     Ok(Release { bin, generator })
 }
 
@@ -754,21 +876,34 @@ fn extract(archive: &Path, into: &Path) -> Result<(), String> {
     }
 }
 
-/// Runs the new binary's `--version` before it replaces anything, so a binary that cannot run
+/// Runs a new binary's `--version` before anything is replaced, so a binary that cannot run
 /// here, or is another version than the tag, never lands
-fn check_runs(bin: &Path, want: &Version) -> Result<(), String> {
+fn check_runs(bin: &Path, name: &str, want: &Version) -> Result<(), String> {
     make_executable(bin)?;
     let out = crate::proc::output(Command::new(bin).arg("--version"))
-        .map_err(|e| format!("run the new warpspec: {e}"))?;
+        .map_err(|e| format!("run the new {name}: {e}"))?;
     let text = String::from_utf8_lossy(&out.stdout);
-    let reported = text.trim().strip_prefix("warpspec ").map(Version::parse);
+    let reported = text
+        .trim()
+        .strip_prefix(name)
+        .and_then(|rest| rest.strip_prefix(' '))
+        .map(Version::parse);
     match reported {
         Some(Ok(v)) if out.status.success() && v == *want => Ok(()),
         _ => Err(format!(
-            "the downloaded warpspec reports {:?}, not warpspec {want}; nothing was replaced",
+            "the downloaded {name} reports {:?}, not {name} {want}; nothing was replaced",
             text.trim()
         )),
     }
+}
+
+/// Whether a new warpspec says its generator is built in. A warpspec from before the flag
+/// fails it, and so counts as needing tla-gpu-gen
+fn reports_builtin_generator(bin: &Path) -> bool {
+    crate::proc::output(Command::new(bin).args(["upgrade", "--print-generator"])).is_ok_and(|out| {
+        out.status.success()
+            && String::from_utf8_lossy(&out.stdout).trim() == GeneratorKind::Builtin.marker()
+    })
 }
 
 #[cfg(unix)]
@@ -802,12 +937,15 @@ impl Staged {
             path: sibling(dest, "upgrade"),
             dest: dest.to_path_buf(),
         };
-        std::fs::copy(new, &staged.path)
-            .map_err(|e| format!("write {}: {e}", staged.path.display()))?;
+        let write = || -> std::io::Result<()> {
+            let mut from = std::fs::File::open(new)?;
+            // a writable handle: Windows flushes a file only through one
+            let mut to = std::fs::File::create(&staged.path)?;
+            std::io::copy(&mut from, &mut to)?;
+            to.sync_all()
+        };
+        write().map_err(|e| format!("write {}: {e}", staged.path.display()))?;
         make_executable(&staged.path)?;
-        std::fs::File::open(&staged.path)
-            .and_then(|f| f.sync_all())
-            .map_err(|e| format!("sync {}: {e}", staged.path.display()))?;
         Ok(staged)
     }
 }
@@ -977,8 +1115,8 @@ mod tests {
 
     #[test]
     fn owner_follows_the_real_path() {
-        let cargo = Path::new("/home/u/.cargo/bin");
-        let owner = |d: &str| owner_of(Path::new(d), Some(cargo));
+        let cargo = [PathBuf::from("/home/u/.cargo/bin")];
+        let owner = |d: &str| owner_of(Path::new(d), &cargo);
         assert_eq!(
             owner("/opt/homebrew/Cellar/warpspec/0.2.1/bin"),
             Owner::Homebrew
@@ -1070,6 +1208,38 @@ mod tests {
         );
         assert!(archive_entry(t.path(), "tla-gpu-gen", "a.tar.gz").is_err());
         assert!(archive_entry(t.path(), "dir", "a.tar.gz").is_err());
+    }
+
+    /// A `cargo install --root DIR` install is recognized by the records beside DIR/bin
+    #[test]
+    fn cargo_records_mark_a_custom_root() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("tools");
+        std::fs::create_dir_all(root.join("bin")).unwrap();
+        assert_eq!(owner_of(&root.join("bin"), &[]), Owner::Standalone);
+        std::fs::write(
+            root.join(".crates.toml"),
+            "[v1]\n\"other 1.0.0\" = [\"other\"]\n",
+        )
+        .unwrap();
+        assert_eq!(owner_of(&root.join("bin"), &[]), Owner::Standalone);
+        std::fs::write(
+            root.join(".crates.toml"),
+            "[v1]\n\"warpspec 0.2.1\" = [\"tla-gpu-gen\", \"warpspec\"]\n",
+        )
+        .unwrap();
+        assert_eq!(owner_of(&root.join("bin"), &[]), Owner::Cargo);
+        assert_eq!(owner_of(&root, &[]), Owner::Standalone);
+    }
+
+    /// This build runs tla-gpu-gen, so it never tells an older warpspec it may drop it
+    #[test]
+    fn this_build_needs_its_companion() {
+        assert_eq!(THIS_GENERATOR, GeneratorKind::Companion);
+        assert_ne!(
+            GeneratorKind::Companion.marker(),
+            GeneratorKind::Builtin.marker()
+        );
     }
 
     #[test]

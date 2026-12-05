@@ -145,12 +145,47 @@ function crateVersions() {
  */
 const WORKSPACE_DEPS = /^[ \t]*\[workspace\.dependencies\][ \t]*(?:#.*)?$[\s\S]*?(?=^[ \t]*\[|(?![\s\S]))/m;
 
+/**
+ * Each path entry of [workspace.dependencies] in `text`: its name, the crate's manifest and
+ * the version requirement, undefined when the entry has none
+ */
+function workspacePins(/** @type {string} */ text) {
+  const table = text.match(WORKSPACE_DEPS)?.[0] ?? "";
+  const pins = [];
+  for (const [, name, body] of table.matchAll(/^[ \t]*([\w-]+)[ \t]*=[ \t]*\{([^}\n]*)\}/gm)) {
+    const dir = body.match(/(?:^|,)\s*path\s*=\s*"([^"]*)"/)?.[1];
+    if (dir === undefined) continue;
+    const version = body.match(/(?:^|,)\s*version\s*=\s*"([^"]*)"/)?.[1];
+    pins.push({ name, manifest: path.join(ROOT, dir, "Cargo.toml"), version });
+  }
+  return pins;
+}
+
+/**
+ * What a crate's pin must be: `=want` for a crate that inherits the workspace version, else
+ * its own spelled-out version, which a caret or exact pin may name
+ */
+function pinProblem(/** @type {{name: string, manifest: string, version?: string}} */ pin, /** @type {string} */ want) {
+  if (pin.version === undefined) return `Cargo.toml's [workspace.dependencies] gives ${pin.name} no version`;
+  const manifest = fs.readFileSync(pin.manifest, "utf8");
+  if (/^\s*version\.workspace\s*=\s*true\s*$/m.test(manifest)) {
+    return pin.version === `=${want}` ? undefined : `Cargo.toml pins ${pin.name} at ${pin.version}, not =${want}`;
+  }
+  const own = manifest.match(/^\s*version\s*=\s*"([^"]*)"/m)?.[1];
+  if (own === undefined) return `${pin.manifest} has no version`;
+  return pin.version === own || pin.version === `=${own}`
+    ? undefined
+    : `Cargo.toml pins ${pin.name} at ${pin.version}, but the crate is ${own}`;
+}
+
 /** Every mismatch between the crates, the packages and `want` */
 function versionProblems(/** @type {string} */ want) {
   const problems = [];
-  const pins = fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8").match(WORKSPACE_DEPS)?.[0] ?? "";
-  for (const [, name, pin] of pins.matchAll(/\n([\w-]+) = \{[^}\n]*version = "=([^"]*)"/g)) {
-    if (pin !== want) problems.push(`Cargo.toml pins ${name} at =${pin}`);
+  const pins = workspacePins(fs.readFileSync(path.join(ROOT, "Cargo.toml"), "utf8"));
+  if (pins.length === 0) problems.push("Cargo.toml's [workspace.dependencies] lists no crates");
+  for (const pin of pins) {
+    const problem = pinProblem(pin, want);
+    if (problem) problems.push(problem);
   }
   const crates = crateVersions();
   // cargo metadata --locked accepts a lockfile whose workspace entries are stale
@@ -202,7 +237,7 @@ function setVersion(/** @type {string | undefined} */ v) {
   // and the exact pins on the workspace's own crates, which `cargo package` needs
   const updated = text
     .replace(/(\[workspace\.package\][^[]*?\nversion\s*=\s*")[^"]*(")/, `$1${version}$2`)
-    .replace(WORKSPACE_DEPS, (table) => table.replace(/version = "=[^"]*"/g, `version = "=${version}"`));
+    .replace(WORKSPACE_DEPS, (table) => table.replace(/(version\s*=\s*")=[^"]*"/g, `$1=${version}"`));
   if (updated === text && !text.includes(`version = "${version}"`)) {
     die("found no version in Cargo.toml's [workspace.package]");
   }
