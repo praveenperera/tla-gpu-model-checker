@@ -14,7 +14,7 @@
 //! value, so each assignment becomes a test of `t`. `WF_v(A)` and `SF_v(A)` each take the state
 //! atom `ENABLED <<A>>_v` and the step atom `<<A>>_v`
 
-use crate::cv::{CV, R};
+use crate::cv::{CV, EVAL_ERROR, R};
 use crate::stage::{Bind, Cx, Env, Gen, Kind, V, lookup};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use warpspec_syntax::lower::Ast;
@@ -437,13 +437,34 @@ pub struct Live<'a> {
     pub inits: Vec<(String, usize)>,
     /// `[][A]_v` conjuncts checked on every step: the property's name and the atom
     pub actions: Vec<(String, usize)>,
-    /// temporal conjuncts: the property's name and the formula
-    pub temporal: Vec<(String, Tf)>,
+    /// temporal conjuncts, in cfg order
+    pub temporal: Vec<Temporal<'a>>,
     /// the SPECIFICATION's fairness conjuncts, lowered only when a temporal conjunct needs them
     pub fair_src: Vec<crate::act::Scoped<'a>>,
     /// SPECIFICATION conjuncts that constrain behaviors as fairness does but are not WF or SF,
     /// such as `<>[][A]_v`, conjoined into every check
     pub assume: Vec<Tf>,
+}
+
+/// A temporal PROPERTY conjunct
+pub struct Temporal<'a> {
+    /// The property's name
+    pub name: String,
+    pub f: Tf,
+    /// The conjunct as TLC's liveness setup translates it, and its scope
+    pub src: &'a Ast,
+    pub env: Env<'a>,
+}
+
+/// Why TLC's liveness setup stops before any state, or why the generator cannot tell whether
+/// it does
+#[derive(Debug, PartialEq, Eq)]
+pub enum SetupStop {
+    /// Evaluating a constant part of a temporal formula raises this TLC error, or gives a
+    /// value that is no Boolean
+    Raises(String),
+    /// The generator cannot evaluate a constant part TLC evaluates there
+    Unsupported(String),
 }
 
 /// A step atom's statements over `s` and `t`, its value, and its checks, each with the kind of
@@ -1070,6 +1091,231 @@ fn action<'a>(
     Ok((code(acc)?, oks))
 }
 
+/// The level of what TLC's liveness setup makes of a formula (`LiveExprNode.getLevel`)
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SetupLevel {
+    /// Evaluated once at setup; as what `sany_level` gives, at most a state predicate, which
+    /// `setup_leaf` evaluates only where its bound is constant too
+    Constant,
+    State,
+    Action,
+    Temporal,
+}
+
+/// Calls the setup walk expands within one another, past which it gives up
+const SETUP_DEPTH: u32 = 256;
+
+/// TLC's `Liveness.astToLive` over `a`, part of what `name` names: the level of what it makes of `a`,
+/// having evaluated each part of constant level it reaches. It translates the boolean and
+/// temporal connectives, a quantifier over a constant domain, the branch of an IF a constant
+/// guard picks, and the body of a call; anything else, and a connective whose translation is
+/// not temporal, it takes whole at its level
+fn setup_walk<'a>(
+    g: &Gen<'a>,
+    name: &str,
+    a: &'a Ast,
+    env: &Env<'a>,
+    depth: u32,
+) -> Result<SetupLevel, SetupStop> {
+    use SetupLevel::{Action, Constant, State, Temporal};
+    if depth > SETUP_DEPTH {
+        return Err(SetupStop::Unsupported(format!(
+            "{name}: its calls nest too deeply to evaluate its constant parts as TLC does"
+        )));
+    }
+    let walk = |x: &'a Ast, e: &Env<'a>| setup_walk(g, name, x, e, depth + 1);
+    let whole = |l: SetupLevel| match l {
+        Temporal => Ok(Temporal),
+        l => setup_leaf(g, name, a, env, l),
+    };
+    match a {
+        Ast::Let(defs, body) => walk(body, &g.bind_let(env, defs)),
+        Ast::And(xs) | Ast::Or(xs) => {
+            let mut l = Constant;
+            for x in xs {
+                l = l.max(walk(x, env)?);
+            }
+            whole(l)
+        }
+        Ast::Not(x) => whole(walk(x, env)?),
+        Ast::Bin("=>", p, q) => {
+            let l = walk(p, env)?;
+            whole(l.max(walk(q, env)?))
+        }
+        Ast::If(c, x, y) => {
+            if let Some(b) = setup_guard(g, c, env) {
+                return walk(if b { x } else { y }, env);
+            }
+            let l = walk(c, env)?;
+            let l = l.max(walk(x, env)?);
+            whole(l.max(walk(y, env)?))
+        }
+        Ast::Quant(_, bounds, body) => {
+            // a domain TLC cannot enumerate as a constant takes the quantifier whole
+            let Ok(all) = Live::instances(g, env, bounds) else {
+                return setup_leaf(g, name, a, env, sany_level(g, a, env));
+            };
+            let mut l = Constant;
+            for e in &all {
+                match walk(body, e) {
+                    Ok(k) => l = l.max(k),
+                    Err(SetupStop::Raises(m)) => return setup_dropped(g, name, a, env, m),
+                    Err(u) => return Err(u),
+                }
+            }
+            // over an empty domain TLC takes the quantifier as its constant value
+            if all.is_empty() {
+                Ok(Constant)
+            } else {
+                whole(l)
+            }
+        }
+        Ast::Temporal("[]" | "<>" | "~>", xs) => {
+            for x in xs {
+                walk(x, env)?;
+            }
+            Ok(Temporal)
+        }
+        // WF and SF translate to ENABLED and the step, evaluated on states
+        Ast::Temporal("<<>>_", _) => Ok(Action),
+        Ast::Temporal("ENABLED", _) => Ok(State),
+        Ast::Temporal(..) => Ok(Temporal),
+        Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) => Ok(Action),
+        Ast::Bin(op, ..) if *op == crate::act::CDOT => Ok(Action),
+        // a parameter stands for its argument, which TLC takes whole
+        Ast::Ident(n) | Ast::Apply(n, _)
+            if !matches!(lookup(env, n), Some(Bind::Lazy(..) | Bind::Val(_))) =>
+        {
+            match Live::unfold(g, a, env) {
+                Ok(Some((b, e))) => match walk(b, &e) {
+                    Ok(Temporal) => Ok(Temporal),
+                    Ok(l) => setup_leaf(g, name, a, env, l),
+                    // TLC drops an error translating a call's body and takes the call whole
+                    Err(SetupStop::Raises(m)) => setup_dropped(g, name, a, env, m),
+                    Err(u) => Err(u),
+                },
+                _ => setup_leaf(g, name, a, env, sany_level(g, a, env)),
+            }
+        }
+        _ => setup_leaf(g, name, a, env, sany_level(g, a, env)),
+    }
+}
+
+/// `a` taken whole after its translation raised `m`, which TLC drops: a temporal formula it
+/// then cannot handle stops it, and any other is taken at its level
+fn setup_dropped<'a>(
+    g: &Gen<'a>,
+    name: &str,
+    a: &'a Ast,
+    env: &Env<'a>,
+    m: String,
+) -> Result<SetupLevel, SetupStop> {
+    match sany_level(g, a, env) {
+        SetupLevel::Temporal => Err(SetupStop::Raises(m)),
+        l => setup_leaf(g, name, a, env, l),
+    }
+}
+
+/// SANY's level of `a`, with a state predicate taken as possibly constant
+fn sany_level<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> SetupLevel {
+    match Live::level(g, a, env) {
+        Level::State => SetupLevel::Constant,
+        Level::Action => SetupLevel::Action,
+        Level::Temporal => SetupLevel::Temporal,
+    }
+}
+
+/// `a` taken whole at level `l`: TLC evaluates it once where its level is constant and so is
+/// its bound (`getLevelBound`), and leaves it to the states otherwise
+fn setup_leaf<'a>(
+    g: &Gen<'a>,
+    name: &str,
+    a: &'a Ast,
+    env: &Env<'a>,
+    l: SetupLevel,
+) -> Result<SetupLevel, SetupStop> {
+    if l != SetupLevel::Constant || !bound_constant(g, a, env) {
+        return Ok(l.max(SetupLevel::State));
+    }
+    let mut cx = Cx::default();
+    let (v, runs) = g.rt.probe(|| g.ev(&mut cx, env, a));
+    let clean = cx.checks.is_empty() && cx.stmts.is_empty();
+    match v {
+        _ if runs => Err(SetupStop::Unsupported(format!(
+            "{name}: a constant part of it runs TLC's TLCGet, TLCSet, Print or PrintT"
+        ))),
+        Err(m) if m.starts_with(EVAL_ERROR) => Err(SetupStop::Raises(format!("{name}: {m}"))),
+        // a constant's guards fold away, so an error check that is simply false, such as
+        // `Assert(FALSE, msg)`'s, is one TLC raises evaluating it
+        _ if cx.checks.iter().any(|(c, k)| c == "false" && k.raises()) => Err(SetupStop::Raises(
+            format!("{name}: a constant part of it fails (a false Assert or an evaluation error)"),
+        )),
+        Ok(V::C(CV::Bool(_))) if clean => Ok(SetupLevel::Constant),
+        // TLC's TLC_EXPECTED_VALUE
+        Ok(V::C(c)) if clean => Err(SetupStop::Raises(format!(
+            "{name}: a constant part of it is {c}, where TLC expects a boolean"
+        ))),
+        Ok(v) => Err(SetupStop::Unsupported(format!(
+            "{name}: a constant part of it is not a constant boolean to the generator: {v:?}"
+        ))),
+        Err(m) => Err(SetupStop::Unsupported(format!("{name}: {m}"))),
+    }
+}
+
+/// The branch of an IF whose guard `c` TLC's liveness setup evaluates to a constant boolean
+fn setup_guard<'a>(g: &Gen<'a>, c: &'a Ast, env: &Env<'a>) -> Option<bool> {
+    if !bound_constant(g, c, env) {
+        return None;
+    }
+    let mut cx = Cx::default();
+    let (v, runs) = g.rt.probe(|| g.ev(&mut cx, env, c));
+    match v {
+        Ok(V::C(CV::Bool(b))) if !runs && cx.checks.is_empty() && cx.stmts.is_empty() => Some(b),
+        _ => None,
+    }
+}
+
+/// Whether TLC's bound on the level of `a` (`getLevelBound`) is constant: it reaches no
+/// variable, prime, UNCHANGED, ENABLED, composition, temporal operator, TLCGet or TLCSet,
+/// through the definitions it uses and every argument of its calls, whether or not the callee
+/// reads it
+fn bound_constant<'a>(g: &Gen<'a>, a: &'a Ast, env: &Env<'a>) -> bool {
+    fn go<'a>(
+        g: &Gen<'a>,
+        a: &'a Ast,
+        env: &Env<'a>,
+        seen: &mut HashMap<String, (bool, bool)>,
+        ops: &mut std::collections::HashSet<usize>,
+    ) -> bool {
+        match a {
+            Ast::Prime(_) | Ast::Unchanged(_) | Ast::BoxAction(..) | Ast::Temporal(..) => {
+                return false;
+            }
+            Ast::Bin(op, ..) if *op == crate::act::CDOT => return false,
+            Ast::Ident(n) | Ast::Apply(n, _) => {
+                let constant = match lookup(env, n) {
+                    Some(Bind::Val(_)) => true,
+                    // an operator reached again within itself adds nothing
+                    Some(Bind::Lazy(b, e) | Bind::Op(_, _, b, e)) => {
+                        let (b, e) = (*b, e.clone());
+                        !ops.insert(b as *const Ast as usize) || go(g, b, &e, seen, ops)
+                    }
+                    None if g.vars.contains(n) => false,
+                    None => !crate::reach(g.subst.get(n).map_or(n, String::as_str), g, seen).1,
+                };
+                if !constant {
+                    return false;
+                }
+            }
+            _ => {}
+        }
+        warpspec_syntax::lower::children(a)
+            .into_iter()
+            .all(|c| go(g, c, env, seen, ops))
+    }
+    go(g, a, env, &mut HashMap::new(), &mut Default::default())
+}
+
 fn code(v: V) -> R<String> {
     match v {
         V::C(CV::Bool(b)) => Ok(b.to_string()),
@@ -1284,7 +1530,11 @@ impl<'a> Live<'a> {
                 }
                 return Ok(());
             }
-            _ if level == Level::Temporal => {
+            // TLC unfolds a definition or a call at any level before it sorts the conjunct
+            // by level (SpecProcessor.processConfigProps), so an initial predicate or an
+            // action-level conjunct is named by the innermost definition, and an argument
+            // reached through a parameter keeps the name of the call it was passed to
+            _ => {
                 if let Some((b, e)) = Self::unfold(g, a, env)? {
                     let def = match a {
                         Ast::Ident(n) | Ast::Apply(n, _) if lookup(env, n).is_none() => n,
@@ -1293,7 +1543,6 @@ impl<'a> Live<'a> {
                     return self.conjunct(g, name, def, b, &e, top);
                 }
             }
-            _ => {}
         }
         match level {
             Level::State => {
@@ -1341,16 +1590,40 @@ impl<'a> Live<'a> {
                     p if Self::level(g, p, env) == Level::State => {
                         self.invs.push((name.to_string(), p, env.clone()));
                     }
-                    _ => {
-                        let f = self.tr(g, name, a, env)?;
-                        self.temporal.push((name.to_string(), f));
-                    }
+                    _ => self.temporal(g, name, a, env)?,
                 },
-                _ => {
-                    let f = self.tr(g, name, a, env)?;
-                    self.temporal.push((name.to_string(), f));
-                }
+                _ => self.temporal(g, name, a, env)?,
             },
+        }
+        Ok(())
+    }
+
+    /// Adds the temporal conjunct `a` of PROPERTY `name`
+    fn temporal(&mut self, g: &Gen<'a>, name: &str, a: &'a Ast, env: &Env<'a>) -> R<()> {
+        let f = self.tr(g, name, a, env)?;
+        self.temporal.push(Temporal {
+            name: name.to_string(),
+            f,
+            src: a,
+            env: env.clone(),
+        });
+        Ok(())
+    }
+
+    /// Evaluates what TLC evaluates as it sets up the liveness checks, before it computes any
+    /// state (`Liveness.processLiveness`, which runs only with a temporal PROPERTY conjunct to
+    /// check): it translates the SPECIFICATION's fairness conjuncts, then each temporal
+    /// conjunct, and evaluates every part of constant level it reaches once. An error there
+    /// stops TLC at startup, whatever the search would meet
+    pub fn setup(&self, g: &Gen<'a>) -> Result<(), SetupStop> {
+        if self.temporal.is_empty() {
+            return Ok(());
+        }
+        for (a, env) in &self.fair_src {
+            setup_walk(g, "the SPECIFICATION's fairness", a, env, 0)?;
+        }
+        for t in &self.temporal {
+            setup_walk(g, &format!("PROPERTY {}", t.name), t.src, &t.env, 0)?;
         }
         Ok(())
     }
@@ -1654,7 +1927,7 @@ impl<'a> Live<'a> {
 
         let assume: Vec<Tf> = self.assume.iter().map(|f| f.fold(&st_id, &sp_id)).collect();
         let mut checks_tf = Vec::new();
-        for (name, f) in &self.temporal {
+        for Temporal { name, f, .. } in &self.temporal {
             let f = f.fold(&st_id, &sp_id);
             for d in f.neg().disjuncts() {
                 let mut all = assume.clone();

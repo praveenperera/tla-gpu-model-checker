@@ -5378,10 +5378,12 @@ Prop == IF Assert(FALSE, \"boom\") THEN <>(x = 0) ELSE <>(x = 1)
         "--json",
     ]);
     let _ = std::fs::remove_dir_all(&dir);
-    assert_eq!(if_out.status.code(), Some(76), "{}", stdout(&if_out));
+    // the guard is constant, so TLC evaluates it as it sets up the liveness checks and stops
+    // there with exit 255, before any state
+    assert_eq!(if_out.status.code(), Some(255), "{}", stdout(&if_out));
     let if_v = json(&if_out);
     assert_eq!(if_v["result"], "error");
-    assert_eq!(if_v["error"]["kind"], "evaluation");
+    assert_eq!(if_v["error"]["kind"], "liveness_setup");
 }
 
 /// `--continue` against TLC's `-continue`, whose single-worker logs are in

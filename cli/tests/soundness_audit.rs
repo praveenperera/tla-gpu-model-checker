@@ -40,3 +40,9 @@ mod same_level;
 
 #[path = "soundness_audit/init_effects.rs"]
 mod init_effects;
+
+#[path = "soundness_audit/stop_counts.rs"]
+mod stop_counts;
+
+#[path = "soundness_audit/property_setup.rs"]
+mod property_setup;

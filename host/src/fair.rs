@@ -361,6 +361,11 @@ struct Firsts {
     gen_all: u64,
     gen_in: u64,
     distinct: u64,
+    /// The states left on the queue at `stopped`, the new one that fails an invariant aside,
+    /// as TLC never queues it
+    queue: u64,
+    /// Whether `stopped` is a new state that fails an invariant
+    stop_new: bool,
 }
 
 
@@ -376,6 +381,8 @@ struct FirstSink<'a, P: Spec> {
     cur_fps: HashSet<u64>,
     f: Firsts,
     checks: PrunedChecks,
+    /// Whether the last event was `generated`, for the successor the next event is about
+    building: bool,
 }
 
 impl<P: Spec> FirstSink<'_, P> {
@@ -416,10 +423,12 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
     fn generated(&mut self) {
         if !self.failed() {
             self.f.gen_all += 1;
+            self.building = true;
         }
     }
 
     fn emit(&mut self, t: &P::St) {
+        self.building = false;
         let counted = !self.failed();
         if counted {
             self.f.gen_in += 1;
@@ -433,6 +442,7 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
                 self.f.distinct += 1;
                 let c = P::invariants_hold(t);
                 if c != 0 {
+                    self.f.stop_new = true;
                     self.stop(SafetyStop::Invariant(c));
                 }
             }
@@ -444,10 +454,15 @@ impl<P: Spec> GenSink<P::St> for FirstSink<'_, P> {
     }
 
     fn overflow(&mut self) {
+        // TLC never generates the successor whose evaluation raised its error
+        if !self.failed() && std::mem::take(&mut self.building) {
+            self.f.gen_all -= 1;
+        }
         self.stop(SafetyStop::Overflow);
     }
 
     fn pruned(&mut self, code: u32) {
+        self.building = false;
         // TLC checks the [][A]_v conjuncts on the step to a pruned successor too, in the
         // order it generates them; the replay names what the recording saw
         if self.checks == PrunedChecks::Unchecked {
@@ -488,9 +503,10 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
             cur_fps: HashSet::new(),
             f: Firsts::default(),
             checks,
+            building: false,
         };
         let target = d + 1 == depth;
-        for s in &level {
+        for (i, s) in level.iter().enumerate() {
             sink.cur = *s;
             sink.cur_next.clear();
             sink.cur_fps.clear();
@@ -512,6 +528,9 @@ fn firsts<P: Spec>(depth: u64, checks: PrunedChecks, deadlock: bool) -> Firsts {
                 }
             }
             if target && sink.failed() {
+                if sink.f.stopped.is_some() {
+                    sink.f.queue = (level.len() - 1 - i) as u64 + sink.f.distinct - u64::from(sink.f.stop_new);
+                }
                 break;
             }
         }
@@ -625,6 +644,15 @@ pub fn run<P: Spec, D: Dev>(
         }
         out
     };
+    // TLC adds each kept initial state to the liveness graph, evaluating its tableau's atoms,
+    // as Init finds it, so an error there stops before the pruned states' failures: the
+    // generator keeps only the kept states before the first one TLC meets, as the CPU pass
+    // reads them (`liveness::explore`)
+    if let Some(InitFailure::Found(a)) = first {
+        check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
+        let at = found_at.expect("the state whose atom raised");
+        crate::liveness::init_atom_error::<P>(init, &at, a)?;
+    }
     if let Some(p) = crate::liveness::pruned_init_property::<P>(init_pruned) {
         check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
         if p.error.is_some() {
@@ -642,11 +670,7 @@ pub fn run<P: Spec, D: Dev>(
     }
     match first {
         None => check::<P>(err, inv_code(c[ctl::INV]))?,
-        Some(InitFailure::Found(a)) => {
-            check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
-            let at = found_at.expect("the state whose atom raised");
-            crate::liveness::init_atom_error::<P>(init, &at, a)?;
-        }
+        Some(InitFailure::Found(_)) => {}
         Some(InitFailure::Invariant(code)) => check::<P>(err | crate::fairstep::ERR_INVARIANT, code)?,
         Some(InitFailure::PropertyError(a)) => {
             check::<P>(err & !crate::fairstep::ERR_INVARIANT, 0)?;
@@ -669,6 +693,7 @@ pub fn run<P: Spec, D: Dev>(
         let hi = c[ctl::STATES];
         tot.depth += 1;
         tot.widest = tot.widest.max(hi - lo);
+        crate::progress::level(tot.depth, tot.gen_all, hi, hi - lo);
         let (gen_all0, gen_in0) = (tot.gen_all, tot.gen_in);
         dev.expand(lo, hi)?;
         c = dev.ctl()?;
@@ -692,6 +717,13 @@ pub fn run<P: Spec, D: Dev>(
             tot.gen_in = gen_in0 + f.gen_in;
             tot.distinct = hi + f.distinct;
             if let Some(stop) = f.stopped {
+                crate::progress::stopped(Some(crate::progress::Stop {
+                    start: (tot.depth, gen_all0, hi),
+                    depth: tot.depth + u64::from(f.distinct > 0),
+                    generated: tot.gen_all,
+                    distinct: tot.distinct,
+                    queue: f.queue,
+                }));
                 stop.check::<P>(err, inv_code(c[ctl::INV]))?;
             }
             match f.action {
@@ -1869,7 +1901,7 @@ pub mod gpu {
 mod tests {
     use super::*;
     use crate::generated::{
-        live_action_order, live_counter, live_counter_action, live_counter_init,
+        live_action_order, live_counter, live_counter_action, live_counter_init, live_init_prune_div,
         live_pure_order, live_unfair, live_ewd998_atd, live_review_enabled, live_review_mixed, live_strong,
         live_fair_walk, live_safety_order, live_safety_order_dead, live_source_atom, live_square_order,
         live_strong_only, live_term, live_eachdone, live_weak, pruned_seq_guard_elem,
@@ -1996,6 +2028,7 @@ mod tests {
                 gen_all: 1,
                 gen_in: 1,
                 distinct: 1,
+                stop_new: true,
                 ..Firsts::default()
             }
         );
@@ -2018,6 +2051,11 @@ mod tests {
         assert_eq!(
             stop(cross::<live_source_atom::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
             "checker error: error evaluating liveness atom Goal: state predicate 0"
+        );
+        // P's atom divides by zero on the kept x = 0 before the pruned x = 1 fails Inv
+        assert_eq!(
+            stop(cross::<live_init_prune_div::Params>(false, 1, 1 << 16, &CAPS, false, true, &live())),
+            "checker error: error evaluating liveness atom P: state predicate 0"
         );
     }
 

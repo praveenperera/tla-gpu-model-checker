@@ -1299,10 +1299,12 @@ fn lines(out: &mut Lines, report: &Report, inv: &Invocation, clock: &Clock, live
         }
     }
     let now = timestamp(clock.finished, ' ');
-    // TLC checks the ASSUMEs before it computes any state
+    // TLC checks the ASSUMEs, and sets up the liveness checks, before it computes any state
     let searched = !matches!(
         verdict,
-        Verdict::Stopped(_) | Verdict::Built | Verdict::Error(EvalError::Assumption(_))
+        Verdict::Stopped(_)
+            | Verdict::Built
+            | Verdict::Error(EvalError::Assumption(_) | EvalError::LivenessSetup(_))
     );
     let dfid = draft.mode == Mode::Dfid;
     // TLC stops inside Init on a PROPERTY an initial state breaks, as on such an INVARIANT,
@@ -1873,8 +1875,10 @@ fn failure(
                     2115,
                     "No next state actions defined to generate successor states from.".into(),
                 ),
-                // TLC raises these while it computes a state, as a general error
-                EvalError::EncodingOverflow(OverflowSite::Next { .. })
+                // TLC raises these while it computes a state, or sets up the liveness checks,
+                // as a general error
+                EvalError::LivenessSetup(_)
+                | EvalError::EncodingOverflow(OverflowSite::Next { .. })
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)

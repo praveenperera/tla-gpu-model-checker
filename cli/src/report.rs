@@ -257,6 +257,7 @@ impl Report {
                     EvalError::InitView => ("view_evaluation", None),
                     EvalError::NoNextAction => ("no_next_action", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
+                    EvalError::LivenessSetup(_) => ("liveness_setup", None),
                     EvalError::Int { at, error } => (
                         match error {
                             IntError::Overflow { .. } => "int_overflow",
@@ -962,6 +963,7 @@ pub fn describe(v: &Verdict) -> String {
             Raised::Error => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::LivenessSetup(m)) => format!("Error: {m}."),
         Verdict::Error(EvalError::NoNextAction) => "Error: No next state actions defined to generate successor states from.".to_string(),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
@@ -1003,6 +1005,9 @@ pub fn eval_hint(
         (EvalError::EncodingOverflow(_), _) => Some(overflow_hint(notes)),
         (EvalError::Invariant(_) | EvalError::InitInvariant(_), _) => Some(
             "TLC reports an error evaluating this invariant too, such as a failed Assert or a function applied outside its domain".to_string(),
+        ),
+        (EvalError::LivenessSetup(_), _) => Some(
+            "TLC evaluates each constant part of a temporal formula once before any state, and stops with this error too; fix the expression the PROPERTY or the fairness condition evaluates".to_string(),
         ),
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),

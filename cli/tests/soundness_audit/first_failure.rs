@@ -576,6 +576,50 @@ fn an_initial_tableau_atom_error_stops_where_tlcs_replay_of_init_does() {
     }
 }
 
+/// P's tableau atom divides by zero at the kept x = 0, before x = 1 fails Inv, with or without
+/// the CONSTRAINT that prunes x = 1
+const INIT_ORDER_DIV: &str = r"---- MODULE InitOrderDiv ----
+EXTENDS Integers, TLC
+VARIABLE x
+Init == x \in 0..1
+Next == UNCHANGED x
+Bad == 1 \div x = 1
+P == <>Bad
+Inv == x # 1
+Keep == x # 1
+====
+";
+
+/// TLC adds x = 0 to the liveness graph, whose tableau atom raises, before it checks the
+/// next initial state, so the run stops on the atom's error (TLC's exit 255, warpspec's 76)
+/// whether the CONSTRAINT prunes the x = 1 that fails Inv or keeps it: a pruned state's
+/// failed invariant never comes before an earlier kept state's tableau error. In memory and
+/// with the liveness graph spilled
+#[test]
+fn a_kept_initial_states_tableau_error_comes_before_a_later_pruned_failure() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let spill = dir.path().join("spill");
+    let spill = arg(&spill);
+    for b in BACKENDS {
+        for constraint in ["", "CONSTRAINT Keep\n"] {
+            for extra in [&[][..], &["--spill", spill, "--spill-ram", "0"]] {
+                let cfg = format!("INIT Init\nNEXT Next\nPROPERTY P\nINVARIANT Inv\n{constraint}");
+                let (code, v) = check(dir.path(), "InitOrderDiv", INIT_ORDER_DIV, &cfg, b, extra);
+                let at = format!("{constraint:?} {b} {extra:?}: {v}");
+                assert_eq!(code, Some(76), "{at}");
+                assert_eq!(v["error"]["kind"], "evaluation", "{at}");
+                assert!(v["violation"].is_null(), "{at}");
+                assert!(
+                    v["error"]["message"]
+                        .as_str()
+                        .is_some_and(|m| m.contains("P: ") && !m.contains("Inv")),
+                    "{at}"
+                );
+            }
+        }
+    }
+}
+
 /// `<>P \/ <>Q` negates to `[]~P /\ []~Q`: TLC's tableau node checks `~P` before `~Q`, so on
 /// `x = 0` where `P` holds, `~P` makes the node inconsistent without evaluating `Q`
 const TABLEAU_MASKED: &str = r#"---- MODULE TableauMasked ----

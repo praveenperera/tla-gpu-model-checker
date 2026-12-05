@@ -275,6 +275,9 @@ pub enum Rejected {
     /// Evaluating Init, or a check TLC makes as it computes the initial states, raises an error
     /// TLC raises too, such as a false Assert or a division by zero: TLC's exit 75
     Init(String),
+    /// Evaluating a constant part of a temporal PROPERTY or fairness condition, which TLC does
+    /// once as it sets up the liveness checks, raises an error: TLC's exit 255
+    LiveSetup(String),
 }
 
 impl Rejected {
@@ -285,6 +288,7 @@ impl Rejected {
             Self::Config(_) => 151,
             Self::TooBig { .. } => 255,
             Self::Init(_) => 75,
+            Self::LiveSetup(_) => 255,
         }
     }
 }
@@ -293,6 +297,8 @@ impl std::fmt::Display for Rejected {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Self::Spec(m) | Self::Config(m) | Self::Init(m) => f.write_str(m),
+            // the CLI tells it from a numeral too big by this start
+            Self::LiveSetup(m) => write!(f, "{LIVE_SETUP}: {m}"),
             // the CLI reads the numeral and where it was back from this text
             Self::TooBig { numeral, in_cfg } => {
                 let place = if *in_cfg { " in the cfg" } else { "" };
@@ -306,6 +312,10 @@ impl std::error::Error for Rejected {}
 
 /// TLC's words for a numeral outside its 32-bit integers
 pub const TOO_BIG: &str = "TLC can't handle a number this big";
+
+/// How `Rejected::LiveSetup` starts
+pub const LIVE_SETUP: &str =
+    "Evaluating the temporal properties as TLC sets up the liveness checks failed";
 
 /// `--tlc-ints`: the first numeral of `m`, or of a module nested in it, outside TLC's 32-bit
 /// integers; a numeral is never negative, as `-` is an operator
@@ -1966,6 +1976,9 @@ struct InitOrder<'g, 'a> {
 /// are judged here, in order, where needed and possible: their checks are constant, as Init
 /// is, but the search makes them
 ///
+/// The kept states' tableau atoms, which TLC evaluates as it adds each kept state to the
+/// liveness graph, are not judged here: the liveness pass evaluates them, and reports an error
+/// there before any pruned failure, since every kept state left in `init` comes first.
 /// A pruned state's PROPERTY failure stays in `init_pruned` only where it is TLC's first, as
 /// the liveness pass reports it before it checks any kept state. Where TLC stops at the first
 /// failure (`InitOrder::stop`), `init_pruned` and `init` keep only the states up to it, so
@@ -3168,6 +3181,18 @@ fn compile_staged(
         return Err(config_error(
             "The configuration file did not specify the next state predicate.",
         ));
+    }
+    // TLC sets up the liveness checks after it reads the cfg and before it computes the
+    // initial states, evaluating each constant part of a temporal formula once
+    // (`Liveness.processLiveness`), so an error there stops the run before any state
+    match live.setup(&g) {
+        Ok(()) => {}
+        Err(liveness::SetupStop::Raises(m)) => return Err(Rejected::LiveSetup(m).into()),
+        Err(liveness::SetupStop::Unsupported(m)) => bail!(
+            "unsupported: {m}; TLC evaluates it once as it sets up the liveness checks, so the \
+             check stops rather than leave an error there to the search (--skip-liveness \
+             checks safety only)"
+        ),
     }
     for (n, p, env) in std::mem::take(&mut live.invs) {
         notes.push(format!(
@@ -9213,6 +9238,60 @@ ASSUME (CHOOSE S \in {{<<0>>}, [{} -> Nat], [{1} -> {0, 1}]} : TRUE) = {<<>>}"#,
         );
         refuse_shared_outputs(&args(&path("io.json"))).expect("a path of its own passes");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// TLC evaluates each constant part of a temporal PROPERTY once as it sets up the liveness
+    /// checks (`Liveness.astToLive`), so a false constant Assert there is the run's error
+    /// (TLC exits 255 for each refused one), walking only the branch a constant IF guard
+    /// picks and each instance of a bounded quantifier; a true one, or one that reads a
+    /// variable, waits for the search
+    #[test]
+    fn liveness_setup_evaluates_the_constant_parts_tlc_does() {
+        let cases = [
+            (r#"<>[](x # 1 \/ Assert(FALSE, "a"))"#, true),
+            (r#"<>[](x # 1 \/ Assert(TRUE, "a"))"#, false),
+            (r#"<>[](x # 1 \/ Assert(x = 0, "a"))"#, false),
+            (r#"IF TRUE THEN <>(x = 0) ELSE <>Assert(FALSE, "b")"#, false),
+            (r#"IF FALSE THEN <>(x = 0) ELSE <>Assert(FALSE, "b")"#, true),
+            (r#"\A i \in {1} : <>(x = 0 \/ Assert(FALSE, "q"))"#, true),
+        ];
+        for (goal, raises) in cases {
+            let body = format!(
+                "EXTENDS Integers, TLC\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nGoal == {goal}"
+            );
+            let got = generate_with(
+                "livesetup",
+                &[("Main", &body)],
+                "INIT Init\nNEXT Next\nPROPERTY Goal\n",
+                &[],
+            );
+            match (got, raises) {
+                (Err(e), true) => assert!(
+                    matches!(e.downcast_ref::<super::Rejected>(), Some(super::Rejected::LiveSetup(m)) if m.starts_with("PROPERTY Goal")),
+                    "{goal}: {e:?}"
+                ),
+                (Ok(_), false) => {}
+                (got, _) => panic!("{goal}: {:?}", got.map(|_| ())),
+            }
+        }
+    }
+
+    /// TLC unfolds a PROPERTY's call before it sorts its conjuncts by level, so `Drop(x = 1,
+    /// x' = 0)` with `Drop(a, b) == a` is the state predicate `x = 1`, checked on the initial
+    /// states as `Drop`
+    #[test]
+    fn a_property_call_is_named_by_the_operator_called() {
+        let body = "EXTENDS Integers\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nDrop(a, b) == a\nProperty == Drop(x = 1, x' = 0)";
+        let (model, _) = generate_with(
+            "dropname",
+            &[("Main", body)],
+            "INIT Init\nNEXT Next\nPROPERTY Property\n",
+            &[],
+        )
+        .unwrap();
+        let names: Vec<&str> = model.live.inits.iter().map(|(n, _)| n.as_str()).collect();
+        assert_eq!(names, ["Drop"]);
+        assert!(model.live.checks.is_empty());
     }
 
     /// An integer Next steps below its Init values gets the `2^N - 1` values of room an

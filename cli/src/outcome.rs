@@ -153,6 +153,10 @@ pub enum EvalError {
     /// computes a state, `TLC can't handle a number this big`; TLC reads the cfg's numbers
     /// first, so `in_cfg` is TLC's general error rather than its message for a spec's
     NumberTooBig { numeral: String, in_cfg: bool },
+    /// Evaluating a constant part of a temporal PROPERTY or fairness condition raised an
+    /// error, which TLC raises once as it sets up the liveness checks, before any state (its
+    /// general error, exit 255)
+    LivenessSetup(String),
 }
 
 /// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
@@ -587,7 +591,7 @@ impl Verdict {
                 // TLC raises it as a general error while it computes a successor
                 OverflowAt::Next { .. } => 255,
             },
-            Self::Error(EvalError::NumberTooBig { .. }) => 255,
+            Self::Error(EvalError::NumberTooBig { .. } | EvalError::LivenessSetup(_)) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
                 raised: Raised::Error,
@@ -763,6 +767,9 @@ pub const GEN_CONFIG_REJECTED: i32 = 151;
 pub const GEN_TOO_BIG: i32 = 255;
 /// How the generator words that rejection (`Rejected::TooBig` in gen/src/main.rs)
 const TOO_BIG: &str = "TLC can't handle a number this big";
+/// How the generator's `Rejected::LiveSetup` starts (gen/src/main.rs `LIVE_SETUP`)
+const LIVE_SETUP: &str =
+    "Evaluating the temporal properties as TLC sets up the liveness checks failed";
 /// The generator's exit code for an Init whose evaluation raises an error, TLC's
 pub const GEN_INIT_ERROR: i32 = 75;
 
@@ -774,6 +781,9 @@ pub fn parse_generator_failure(stderr: &str, status: Option<i32>) -> Verdict {
         Some(GEN_SPEC_REJECTED) => return Stop::new(StopKind::Spec, msg).into(),
         Some(GEN_CONFIG_REJECTED) => return Stop::new(StopKind::Config, msg).into(),
         Some(GEN_TOO_BIG) => {
+            if msg.starts_with(LIVE_SETUP) {
+                return Verdict::Error(EvalError::LivenessSetup(msg));
+            }
             if let Some(rest) = msg.strip_prefix(TOO_BIG) {
                 let (in_cfg, numeral) = match rest.strip_prefix(" in the cfg: ") {
                     Some(n) => (true, n),
@@ -1147,7 +1157,8 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         | EvalError::InitView
         | EvalError::NoNextAction
         | EvalError::Int { .. }
-        | EvalError::NumberTooBig { .. } => false,
+        | EvalError::NumberTooBig { .. }
+        | EvalError::LivenessSetup(_) => false,
     }
 }
 

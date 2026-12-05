@@ -53,6 +53,10 @@
 - Prints and file writes in constant definitions and `ASSUME`s happen exactly once under the default backend, and an `ASSUME` that calls a Java operator warpspec cannot compute stops as unsupported (exit 1) instead of failing as false.
 - Spec text that spells a generated helper's name no longer breaks the build, and deeply nested expressions no longer overflow the JIT's stack.
 - A temporal `PROPERTY` that calls `Print`, `PrintT` or `TLCSet` is refused (exit 1) instead of being checked with its prints dropped.
+- A false `Assert` or an error in a constant part of a temporal `PROPERTY` stops the check before any state with exit 255, as TLC's liveness setup does, instead of being reported later as an invariant violation or a deadlock.
+- A search stopped by a violation, a deadlock or an evaluation error reports TLC's counts at the failure (states generated, distinct, left on the queue, and depth), not the counts at the start of its level, in memory, under `--compact` and `--spill`, in `check --json` and `warpspec tlc`.
+- An earlier initial state's liveness atom error now stops the check before a later initial state's invariant violation when a `CONSTRAINT` prunes that later state, as in TLC.
+- A `PROPERTY` that calls an operator resolving to a state predicate is named after that operator, as TLC names it.
 
 ## [0.2.1] - 2026-12-03
 

@@ -598,6 +598,181 @@ impl SafetyStop {
     }
 }
 
+/// The first failure a one-worker search meets in a level, with TLC's totals there
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct LevelStop {
+    pub stop: SafetyStop,
+    pub at: crate::progress::Stop,
+}
+
+impl LevelStop {
+    /// Whether this is the failure that `check` reports for a level with error bits `err` and
+    /// lowest failing invariant code `inv`: several workers may meet another one of the
+    /// level's failures first, which the run reports instead
+    fn reports<P: Spec>(&self, err: u64, inv: u32) -> bool {
+        match (Cause::of::<P>(err, inv), self.stop) {
+            (Ok(Some(Cause::Deadlock)), SafetyStop::Deadlock) | (Ok(Some(Cause::Overflow)), SafetyStop::Overflow) => true,
+            (Ok(Some(Cause::Invariant { code, .. })), SafetyStop::Invariant(c)) => code == c,
+            _ => false,
+        }
+    }
+}
+
+/// Leaves TLC's totals at the failure a level with error bits `err` and lowest failing
+/// invariant code `inv` stops on for the run's report of where it stopped (`stopped_bfs`),
+/// which `find` gives by expanding the level again on one worker in TLC's order. The totals
+/// are the level's when `find` gives none, or a failure the level does not report, so the
+/// last call for a level settles them. A model with TLC runtime operators keeps the level's:
+/// their effects already ran
+pub(crate) fn note_stop<P: Spec>(err: u64, inv: u32, find: impl FnOnce() -> Option<LevelStop>) {
+    if P::meta().runtime.is_some() || !matches!(Cause::of::<P>(err, inv), Ok(Some(_))) {
+        return;
+    }
+    crate::progress::stopped(find().filter(|s| s.reports::<P>(err, inv)).map(|s| s.at));
+}
+
+/// A level's expansion on one worker in TLC's order: where it stopped, or the next level
+pub(crate) enum LevelRun<St> {
+    Stopped(LevelStop),
+    /// The level's new states in the order TLC's queue holds them, when the run keeps them,
+    /// and the states it generated
+    Done { next: Vec<St>, generated: u64 },
+}
+
+/// The sink of a level's run in order, which notes its first failure and counts up to it
+struct OrderSink<'a, P: Spec> {
+    new: &'a dyn Fn(u64) -> bool,
+    met: std::collections::HashSet<u64>,
+    keep: bool,
+    next: Vec<P::St>,
+    generated: u64,
+    /// Whether the last event was `generated`, for the successor the next event is about
+    building: bool,
+    added: u64,
+    stop: Option<SafetyStop>,
+    /// Whether the failing state is a new one, which TLC adds before it checks it but never
+    /// queues
+    stop_added: bool,
+}
+
+impl<P: Spec> GenSink<P::St> for OrderSink<'_, P> {
+    fn generated(&mut self) {
+        if self.stop.is_none() {
+            self.generated += 1;
+            self.building = true;
+        }
+    }
+
+    fn emit(&mut self, t: &P::St) {
+        self.building = false;
+        if self.stop.is_some() {
+            return;
+        }
+        let fp = P::fingerprint(t);
+        if (self.new)(fp) && self.met.insert(fp) {
+            self.added += 1;
+            let c = P::invariants_hold(t);
+            if c != 0 {
+                self.stop = Some(SafetyStop::Invariant(c));
+                self.stop_added = true;
+            } else if self.keep {
+                self.next.push(*t);
+            }
+        }
+    }
+
+    fn overflow(&mut self) {
+        // TLC never generates the successor whose evaluation raised its error; a value past
+        // the layout's limit is the layout's, which a wider one settles
+        if self.stop.is_none() && std::mem::take(&mut self.building) {
+            self.generated -= 1;
+        }
+        self.stop.get_or_insert(SafetyStop::Overflow);
+    }
+
+    fn pruned(&mut self, code: u32) {
+        self.building = false;
+        if self.stop.is_some() {
+            return;
+        }
+        match PrunedFail::parse::<P>(code) {
+            PrunedFail::Invariant(c) => self.stop = Some(SafetyStop::Invariant(c)),
+            PrunedFail::Truncated => self.stop = Some(SafetyStop::Overflow),
+            // the liveness pass checks a PROPERTY's conjuncts
+            PrunedFail::Property { .. } => {}
+        }
+    }
+}
+
+/// Expands `level`, the `width` states of depth `start.0` in the order of TLC's queue, on one
+/// worker up to the first failure TLC meets there: a new successor or a successor the
+/// CONSTRAINT prunes that fails an invariant, a successor that leaves the encoding or raises
+/// TLC's error, or, with `deadlock`, a state with no successor. `start` is the depth and the
+/// search's generated and distinct counts as the level started, and `new(fp)` whether a kept
+/// successor's fingerprint was first found in this level. The level's new states are kept
+/// when `keep`. The model has no TLC runtime operator, so the run has no effect
+pub(crate) fn run_level<'s, P: Spec>(level: impl IntoIterator<Item = &'s P::St>, width: u64, start: (u64, u64, u64), new: &dyn Fn(u64) -> bool, keep: bool, deadlock: bool) -> LevelRun<P::St>
+where
+    P::St: 's,
+{
+    debug_assert!(P::meta().runtime.is_none());
+    let mut sink = OrderSink::<P> { new, met: Default::default(), keep, next: Vec::new(), generated: 0, building: false, added: 0, stop: None, stop_added: false };
+    for (i, s) in level.into_iter().enumerate() {
+        if P::successors(s, false, &mut sink) == 0 && deadlock && sink.stop.is_none() {
+            sink.stop = Some(SafetyStop::Deadlock);
+        }
+        if let Some(stop) = sink.stop {
+            let (depth, generated, distinct) = start;
+            let at = crate::progress::Stop {
+                start,
+                depth: depth + u64::from(sink.added > 0),
+                generated: generated + sink.generated,
+                distinct: distinct + sink.added,
+                queue: (width - 1 - i as u64) + sink.added - u64::from(sink.stop_added),
+            };
+            return LevelRun::Stopped(LevelStop { stop, at });
+        }
+    }
+    LevelRun::Done { next: sink.next, generated: sink.generated }
+}
+
+/// Distinct states past which `recount_stop` gives up: it holds each one's fingerprint and a
+/// level's states in memory, on one worker
+const RECOUNT_STATES: u64 = 1 << 22;
+
+/// The first failure a one-worker search from Init meets, with TLC's totals there, for a
+/// search that no longer holds the failing level's states (`--compact`, `--spill`). None when
+/// the search meets none past Init, Init's states fail, or it passes `RECOUNT_STATES`
+pub(crate) fn recount_stop<P: Spec>(deadlock: bool) -> Option<LevelStop> {
+    if P::meta().runtime.is_some() || init_pruned_inv::<P>() != 0 {
+        return None;
+    }
+    let mut seen = std::collections::HashSet::new();
+    let mut cur = Vec::new();
+    for s in P::init() {
+        if seen.insert(P::fingerprint(s)) {
+            if P::invariants_hold(s) != 0 {
+                return None;
+            }
+            cur.push(*s);
+        }
+    }
+    let (mut depth, mut generated) = (0, P::meta().init_generated);
+    while !cur.is_empty() && seen.len() as u64 <= RECOUNT_STATES {
+        depth += 1;
+        let start = (depth, generated, seen.len() as u64);
+        match run_level::<P>(&cur, cur.len() as u64, start, &|fp| !seen.contains(&fp), true, deadlock) {
+            LevelRun::Stopped(s) => return Some(s),
+            LevelRun::Done { next, generated: g } => {
+                generated += g;
+                seen.extend(next.iter().map(P::fingerprint));
+                cur = next;
+            }
+        }
+    }
+    None
+}
+
 /// `err` with its deadlock bit cleared unless the run checks deadlock: the kernels and the
 /// spilling search find deadlocks as the cfg says, and `--no-deadlock` drops them here
 pub(crate) fn mask_deadlock(err: u64, deadlock: bool) -> u64 {
@@ -1177,6 +1352,7 @@ models! {
     live_action_order => "../../model/gen/live_action_order.rs",
     live_pure_order => "../../model/gen/live_pure_order.rs",
     live_init_order => "../../model/gen/live_init_order.rs",
+    live_init_prune_div => "../../model/gen/live_init_prune_div.rs",
     live_safety_order => "../../model/gen/live_safety_order.rs",
     live_safety_order_dead => "../../model/gen/live_safety_order_dead.rs",
     live_fair_walk => "../../model/gen/live_fair_walk.rs",
@@ -1572,19 +1748,23 @@ struct Fresh<St> {
 /// Filters one level's candidates against `v` and adds the new ones to it; clears the
 /// level table's slots as it goes, so the next level starts from an empty one
 ///
-/// `before` states are in `v` already and the candidates come from level `depth`. `expanded`
+/// `tot.distinct` states are in `v` already and the candidates come from level `tot.depth`, 0
+/// for Init's. `expanded`
 /// holds the error bits and the lowest invariant code expanding the level set, a pruned state's
 /// failed invariant, a deadlock or a full level table among them, so the level weighs them
-/// with the filter's invariants as the plain search weighs one level's failures (`check`)
+/// with the filter's invariants as the plain search weighs one level's failures (`check`).
+/// The level's states are gone by then, so a failure past Init takes TLC's totals at it from
+/// a search from Init again (`recount_stop`), which reports deadlocks when `deadlock`
 fn filter_insert<P: Spec>(
     cands: &[Vec<(P::St, u64, usize)>],
     level: &FpTable,
     v: &CSet,
     threads: usize,
-    before: u64,
-    depth: u64,
+    tot: &Totals,
     expanded: (u64, u32),
+    deadlock: bool,
 ) -> Result<Vec<Vec<P::St>>> {
+    let (before, depth) = (tot.distinct, tot.depth);
     let fresh = par_over(
         cands,
         threads,
@@ -1614,6 +1794,9 @@ fn filter_insert<P: Spec>(
         .fold(expanded.0, |a, f| {
             a | f.err
         });
+    if depth > 0 {
+        note_stop::<P>(err, inv, || recount_stop::<P>(deadlock));
+    }
     check::<P>(err, inv)?;
 
     // the filter phase has ended, so these inserts race only with each other, and every key is
@@ -1658,10 +1841,9 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             // an initial state the CONSTRAINT prunes still has its invariants checked, as in TLC;
             // a full level table stops the run after the filter, which checks the initial states
             // the table kept, so a failed invariant among them still outranks it
-            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, 0, 0, {
-                let inv = init_pruned_inv::<P>();
-                (seed.err | if inv != 0 { ERR_INVARIANT } else { 0 }, inv)
-            })?;
+            let inv = init_pruned_inv::<P>();
+            let expanded = (seed.err | if inv != 0 { ERR_INVARIANT } else { 0 }, inv);
+            let cur = filter_insert::<P>(&seed.cand.0, &level, &v, threads, &tot, expanded, deadlock)?;
             init_error::<P>()?;
             tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
             (tot, cur)
@@ -1704,14 +1886,20 @@ fn cpu_compact_of<P: Spec>(inline: bool, threads: usize, slots: u64, nb: u64, ck
             cands.extend(s.cand.0);
         }
 
-        // a deadlock outranks whatever the filter could find in the level
+        // a deadlock outranks whatever the filter could find in the level; its totals are
+        // TLC's at the first failure, when that is the deadlock, and the level's new states
+        // are those the compact set lacks
         if err & ERR_DEADLOCK != 0 {
+            note_stop::<P>(err, 0, || match run_level::<P>(cur.iter().flatten(), width as u64, (tot.depth, tot.gen_all, tot.distinct), &|fp| !v.has(fp), false, deadlock) {
+                LevelRun::Stopped(s) => Some(s),
+                LevelRun::Done { .. } => None,
+            });
             check::<P>(err, 0)?;
         }
 
         // this level's states are expanded; free them before the filter allocates the next
         drop(std::mem::take(&mut cur));
-        cur = filter_insert::<P>(&cands, &level, &v, threads, tot.distinct, tot.depth, (err, inv))?;
+        cur = filter_insert::<P>(&cands, &level, &v, threads, &tot, (err, inv), deadlock)?;
         tot.distinct += cur.iter().map(|c| c.len() as u64).sum::<u64>();
     }
 
@@ -2553,7 +2741,19 @@ pub(crate) fn cpu_bfs_of<P: Spec>(inline: bool, threads: usize, sizing: &Sizing,
             }
         }
 
-        // a level's errors stop the run once all of it has run, whichever worker found them
+        // a level's errors stop the run once all of it has run, whichever worker found them,
+        // with TLC's totals at the failure: the level's new states are the next level's and
+        // the waiting ones the table lacks
+        if !seed {
+            note_stop::<P>(part.err, part.inv, || {
+                let mut new: std::collections::HashSet<u64> = part.next.iter().flatten().map(P::fingerprint).collect();
+                new.extend(table.lacks::<P>(&part.pending, threads).into_iter().map(P::fingerprint));
+                match run_level::<P>(cur.iter().flatten(), width, (tot.depth, tot.gen_all, tot.distinct), &|fp| new.contains(&fp), false, deadlock) {
+                    LevelRun::Stopped(s) => Some(s),
+                    LevelRun::Done { .. } => None,
+                }
+            });
+        }
         check::<P>(part.err, part.inv)?;
         if seed {
             init_error::<P>()?;
