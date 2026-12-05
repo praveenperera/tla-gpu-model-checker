@@ -665,3 +665,93 @@ fn an_interned_forall_with_effects_follows_tlcs_member_order() {
         );
     }
 }
+
+/// Ranging over a runtime sparse set whose members hold strings TLC interns out of text
+/// order (`"zz"` before `"aa"`) must enumerate in TLC's interning order, not packed-key
+/// order. On SparseMemberOrder (safety with VIEW), TLC exits 12 on `x = <<"zz", 0>>`;
+/// without VIEW (SparseMemberOrderNoView), both CPU backends and all safety storage modes
+/// exit 12 with `x = <<"zz", 0>>` first. On SparseViewHold (VIEW liveness), TLC keeps
+/// `x = <<"zz", 0>>` for `phase = 1` and exits 13 (4 generated, 2 distinct, depth 2) across
+/// exact, spilled, labeled, `--no-trace` and automatic CPU runs
+#[test]
+fn sparse_member_enumeration_follows_tlcs_string_order() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    for backend in BACKENDS {
+        for mode in safety_modes(dir.path()) {
+            let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+            let at = format!("SparseMemberOrderNoView {backend} {mode:?}");
+            let (code, v) = check_with(
+                "SparseMemberOrder",
+                "SparseMemberOrderNoView",
+                backend,
+                &mode,
+            );
+            assert_eq!(code, Some(12), "{at}: {v}");
+            assert_eq!(v["violation"]["property"], "PhaseZero", "{at}: {v}");
+            assert_eq!(
+                trace_of(&v, "x"),
+                [json!(["zz", 0]), json!(["zz", 0])],
+                "{at}: {v}"
+            );
+        }
+    }
+    // with VIEW V on safety: rustc exits 12 on Good with x = <<"zz", 0>>, JIT refuses VIEW
+    let (code, v) = check("SparseMemberOrder", "SparseMemberOrder", "rustc");
+    assert_eq!(code, Some(12), "SparseMemberOrder rustc: {v}");
+    assert_eq!(v["violation"]["property"], "Good", "{v}");
+    assert_eq!(
+        trace_of(&v, "x"),
+        [json!(["zz", 0]), json!(["zz", 0])],
+        "{v}"
+    );
+    let (code, v) = check("SparseMemberOrder", "SparseMemberOrder", "jit");
+    assert_eq!(code, Some(1), "SparseMemberOrder jit: {v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("VIEW")),
+        "{v}"
+    );
+    // VIEW liveness: exact, spill, labeled, --no-trace, and automatic CPU selection
+    for mode in view_modes(dir.path()) {
+        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+        let at = format!("SparseViewHold rustc {mode:?}");
+        let (code, v) = check_with("SparseViewHold", "SparseViewHold", "rustc", &mode);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "Good", "{at}: {v}");
+        assert_eq!(counts(&v), (2, 4, 2), "{at}: {v}");
+        if !mode.contains(&"--no-trace") {
+            assert_eq!(
+                lasso_of(&v, "x"),
+                (
+                    vec![json!(["zz", 0]), json!(["zz", 0])],
+                    json!("Stuttering")
+                ),
+                "{at}: {v}"
+            );
+        }
+    }
+    let tla = repo().join("specs/regress/SparseViewHold.tla");
+    let conf = repo().join("specs/regress/SparseViewHold.cfg");
+    let out = run(&[
+        "check",
+        arg(&tla),
+        arg(&conf),
+        "--cpu",
+        "--threads",
+        "1",
+        "--json",
+    ]);
+    let v = json(&out);
+    assert_eq!(out.status.code(), Some(13), "SparseViewHold auto: {v}");
+    assert_eq!(v["violation"]["property"], "Good", "{v}");
+    assert_eq!(counts(&v), (2, 4, 2), "{v}");
+    let (code, v) = check("SparseViewHold", "SparseViewHold", "jit");
+    assert_eq!(code, Some(1), "SparseViewHold jit: {v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("VIEW")),
+        "{v}"
+    );
+}

@@ -2429,17 +2429,30 @@ pub(crate) fn sort_stops(xs: &[CV], ord: &TlcOrder) -> bool {
         .any(|(is, js)| is.iter().any(|i| js.iter().any(|j| i != j)))
 }
 
+/// Positions of variant record `shapes` in TLC's order: fewer fields first, then field names
+/// sorted in TLC's interning order, or None where any needed field name's interning is unknown
+fn var_shape_order(shapes: &Univ, ord: &TlcOrder) -> Option<Vec<usize>> {
+    if sort_stops(&shapes.list, ord) {
+        return None;
+    }
+    let refs: Vec<&CV> = shapes.list.iter().collect();
+    ord.members(&refs)
+}
+
 /// Whether the values of packed type `t`, listed in value order as a sparse set lists them,
 /// are in TLC's order: every string, model value, field name and key in TLC's order of their
 /// text. Shapes whose order is not checked here answer false
 fn packs_in_tlc_order(t: &Ty, ord: &TlcOrder) -> bool {
-    let listed = |xs: Vec<CV>| {
-        ord.members(&xs.iter().collect::<Vec<_>>())
-            .is_some_and(|ix| ix.iter().enumerate().all(|(i, &j)| i == j))
+    let listed = |mut xs: Vec<CV>| {
+        xs.sort();
+        !sort_stops(&xs, ord)
+            && ord
+                .members(&xs.iter().collect::<Vec<_>>())
+                .is_some_and(|ix| ix.iter().enumerate().all(|(i, &j)| i == j))
     };
     match t {
         Ty::Int { .. } | Ty::Bool => true,
-        Ty::Enum(u) => listed(u.list.clone()),
+        Ty::Enum(u) | Ty::Set(u) => listed(u.list.clone()),
         Ty::Rec(fs) => {
             listed(fs.iter().map(|(n, _)| CV::Str(n.clone())).collect())
                 && fs.iter().all(|(_, t)| packs_in_tlc_order(t, ord))
@@ -2448,8 +2461,14 @@ fn packs_in_tlc_order(t: &Ty, ord: &TlcOrder) -> bool {
             listed(kv.iter().map(|(k, _)| k.clone()).collect())
                 && kv.iter().all(|(_, t)| packs_in_tlc_order(t, ord))
         }
+        Ty::Var { shapes, fields } => {
+            var_shape_order(shapes, ord)
+                .is_some_and(|ix| ix.iter().enumerate().all(|(i, &j)| i == j))
+                && listed(fields.iter().map(|(n, _)| CV::Str(n.clone())).collect())
+                && fields.iter().all(|(_, t)| packs_in_tlc_order(t, ord))
+        }
         Ty::Seq { elem, .. } => packs_in_tlc_order(elem, ord),
-        Ty::Set(_) | Ty::Sparse { .. } | Ty::Var { .. } | Ty::Map { .. } | Ty::Dyn => false,
+        Ty::Sparse { .. } | Ty::Map { .. } | Ty::Dyn => false,
     }
 }
 
@@ -10412,12 +10431,12 @@ impl<'a> Gen<'a> {
         self.domain_vals_of(cx, &s, search)
     }
 
-    /// The slots of `s` as (member, whether the slot holds one) when it is a sparse set, or a
-    /// set literal too wide for a bitset that becomes one
+    /// The slots of `s` as (member, whether the slot holds one), in TLC's value order, when it
+    /// is a sparse set or a set literal too wide for a bitset that becomes one
     pub fn sparse_members(&self, cx: &mut Cx, s: &V) -> R<Option<Vec<(V, V)>>> {
         let wide = self.wide_elems(cx, s)?;
         match wide.as_ref().unwrap_or(s) {
-            sp @ V::Sparse(..) => Ok(Some(self.sp_members(cx, sp)?)),
+            sp @ V::Sparse(..) => Ok(Some(self.sp_members_tlc(cx, sp)?)),
             _ => Ok(None),
         }
     }
@@ -10430,7 +10449,11 @@ impl<'a> Gen<'a> {
             if cx.live {
                 return Err("a liveness atom ranges over a sparse set".into());
             }
-            return self.sp_members(cx, s);
+            return if search {
+                self.sp_members_tlc(cx, s)
+            } else {
+                self.sp_members(cx, s)
+            };
         }
         let mut dom = self.domain_of(cx, s)?;
         if search {
@@ -11857,15 +11880,6 @@ impl<'a> Gen<'a> {
         let Some(elem) = elem else {
             unreachable!("a set with a runtime member has a candidate")
         };
-        // a sparse set lists its members in value order, which is TLC's only when its
-        // strings and field names are in TLC's order
-        if !dom.iter().all(|(x, _)| matches!(x, V::C(_))) && !packs_in_tlc_order(&elem, &self.order)
-        {
-            return Err(
-                "SetToSeq of a sparse set whose members' strings or field names TLC orders otherwise than by their text"
-                    .to_string(),
-            );
-        }
         let all = V::Tup(dom.iter().map(|(x, _)| x.clone()).collect());
         let (t, c) = self.as_packed(cx, &all, &elem)?;
         self.compact_seq(cx, &t, &c, &mut |_, k, _| Ok(dom[k - 1].1.clone()))

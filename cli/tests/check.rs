@@ -11975,13 +11975,6 @@ fn review_fixtures_exit_as_tlc_does() {
             .output()
             .expect("run warpspec");
         assert_eq!(out.status.code(), Some(code), "{spec}: {}", stdout(&out));
-        if spec == "SetToSeqSparse" {
-            assert!(
-                stdout(&out).contains("SetToSeq of a sparse set"),
-                "{}",
-                stdout(&out)
-            );
-        }
         if spec == "TextErrors" {
             assert_eq!(
                 std::fs::read_to_string(dir.path().join("ro.txt")).expect("ro.txt"),

@@ -1116,10 +1116,13 @@ fn explore<P: Spec>(
             // fair accepting component TLC's search completes first depends on its
             // fingerprint order, so every one is checked, not only the one selected here
             if P::meta().view {
-                check_view_component_replay::<P>(&g, &view, &r.comp_states, c.0)?;
-                check_view_stem_replay::<P>(&g, &view, &r.stems, &r.comp_states, c.0)?;
+                let max_returns = (P::meta().live.fair.len() + c.2.iter().filter(|acc| acc.len() < c.1.len()).count()).max(1);
+                let stem_entries = check_view_stem_replay::<P>(&g, &view, &r.stems, &r.comp_states, c.0)?;
+                check_view_component_replay::<P>(&g, &view, &r.comp_states, Some(&stem_entries), max_returns, c.0)?;
                 for comp in &r.accepting {
-                    check_view_component_replay::<P>(&g, &view, comp, c.0)?;
+                    if comp.as_slice() != r.comp_states.as_slice() {
+                        check_view_component_replay::<P>(&g, &view, comp, None, max_returns, c.0)?;
+                    }
                 }
                 if r.ambiguous_component {
                     bail!(
@@ -1177,43 +1180,112 @@ fn explore<P: Spec>(
     ))
 }
 
-/// Under VIEW, refuses an accepting component of two or more views when a first-of-view step
-/// between two of its views reaches a concrete state other than the view's representative that
-/// lacks a step to another view the representative reaches inside the component; TLC's concrete
-/// trace recovery fails with exit 1 whenever its edge order follows that path
-fn check_view_component_replay<P: Spec>(g: &Graph, view: &product::Graph, comp_states: &[u32], property: &str) -> Result<()> {
+/// Concrete `(node, state)` pairs a VIEW replay fixpoint explores before refusing
+const MAX_VIEW_REPLAY_STATES: usize = 65_536;
+
+/// Under VIEW, refuses an accepting component of two or more views when TLC's concrete
+/// first-of-view replay can fail along any cycle through the component's view edges (including
+/// multi-step aliased chains and closing steps) starting from `entry_seeds` (or from every
+/// view's representative when `entry_seeds` is None). Each cycle may return to its starting
+/// view at most `max_returns` times (once per fairness/acceptance obligation, at least once),
+/// stopping on the closing step so a replayable simple cycle (like Countdown under Parity) is
+/// not unrolled past its closing step
+fn check_view_component_replay<P: Spec>(
+    g: &Graph,
+    view: &product::Graph,
+    comp_states: &[u32],
+    entry_seeds: Option<&[(u32, P::St)]>,
+    max_returns: usize,
+    property: &str,
+) -> Result<()> {
     if comp_states.len() < 2 {
         return Ok(());
     }
     let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
+    let trap = || {
+        eyre!(
+            "liveness under the cfg's VIEW: {property} is violated in a component where TLC's concrete replay can fail on a view-colliding step"
+        )
+    };
+    let bound_err = || {
+        eyre!(
+            "liveness under the cfg's VIEW: {property} is violated in a component whose concrete replay explores over {MAX_VIEW_REPLAY_STATES} aliased states"
+        )
+    };
+
+    // non-stuttering component neighbors of each view, and whether every recorded edge to `t`
+    // reaches `t`'s own representative
+    let mut adj: Vec<Vec<(u32, bool)>> = Vec::with_capacity(comp_states.len());
+    let mut has_alias = false;
+    let mut raw: Vec<(u32, bool)> = Vec::new();
     for &s in comp_states {
-        let rep_s = g.state::<P>(s);
-        let mut checked_t = Vec::new();
+        raw.clear();
         for e in view.edges(s) {
             let t = view.dst[e];
-            if t == s || !in_comp(t) || view.reaches_own(e, t) || checked_t.contains(&t) {
-                continue;
+            if t != s && in_comp(t) {
+                raw.push((t, view.reaches_own(e, t)));
             }
-            checked_t.push(t);
-            let rep_t = g.state::<P>(t);
-            let Some((_, concrete_t)) = trace::first_of_view_step::<P>(&rep_s, &rep_t) else {
-                continue;
-            };
-            if concrete_t.as_ref() == rep_t.as_ref() {
-                continue;
+        }
+        raw.sort_unstable_by_key(|&(t, _)| t);
+        let mut neighbors = Vec::new();
+        let mut i = 0;
+        while i < raw.len() {
+            let t = raw[i].0;
+            let mut all_own = raw[i].1;
+            i += 1;
+            while i < raw.len() && raw[i].0 == t {
+                all_own &= raw[i].1;
+                i += 1;
             }
-            let mut checked_w = Vec::new();
-            for e2 in view.edges(t) {
-                let w = view.dst[e2];
-                if w == t || !in_comp(w) || checked_w.contains(&w) {
+            has_alias |= !all_own;
+            neighbors.push((t, all_own));
+        }
+        adj.push(neighbors);
+    }
+
+    let seeds: Vec<(u32, P::St)> = match entry_seeds {
+        Some(es) => es.iter().copied().filter(|&(s, _)| in_comp(s)).collect(),
+        None => comp_states.iter().map(|&s| (s, g.state::<P>(s))).collect(),
+    };
+    if !has_alias && seeds.iter().all(|&(s, c)| c.as_ref() == g.state::<P>(s).as_ref()) {
+        return Ok(());
+    }
+
+    let mut explored = 0usize;
+    let mut seen: HashMap<(u32, usize, u64), Vec<P::St>> = HashMap::new();
+    let mut work: Vec<(u32, P::St, usize)> = Vec::new();
+
+    for (start, c_start) in seeds {
+        seen.clear();
+        work.clear();
+        let fp0 = state_fp(c_start.as_ref());
+        seen.entry((start, 0, fp0)).or_default().push(c_start);
+        work.push((start, c_start, 0));
+
+        while let Some((s, c, returns)) = work.pop() {
+            let idx = comp_states.binary_search(&s).expect("work holds only component views");
+            let rep_s = g.state::<P>(s);
+            let is_rep = c.as_ref() == rep_s.as_ref();
+            for &(t, all_own) in &adj[idx] {
+                let rep_t = g.state::<P>(t);
+                let next_c = if is_rep && all_own {
+                    rep_t
+                } else {
+                    trace::first_of_view_step::<P>(&c, &rep_t).ok_or_else(trap)?.1
+                };
+                let next_returns = returns + usize::from(t == start);
+                if next_returns >= max_returns {
                     continue;
                 }
-                checked_w.push(w);
-                let rep_w = g.state::<P>(w);
-                if trace::first_of_view_step::<P>(&concrete_t, &rep_w).is_none() {
-                    bail!(
-                        "liveness under the cfg's VIEW: {property} is violated in a component where TLC's concrete replay can fail on a view-colliding step"
-                    );
+                let fp = state_fp(next_c.as_ref());
+                let bucket = seen.entry((t, next_returns, fp)).or_default();
+                if !bucket.iter().any(|x| x.as_ref() == next_c.as_ref()) {
+                    explored += 1;
+                    if explored > MAX_VIEW_REPLAY_STATES {
+                        return Err(bound_err());
+                    }
+                    bucket.push(next_c);
+                    work.push((t, next_c, next_returns));
                 }
             }
         }
@@ -1227,44 +1299,65 @@ fn check_view_component_replay<P: Spec>(g: &Graph, view: &product::Graph, comp_s
 /// the first successor in each next view, which need not be the state that view stands for.
 /// So every concrete state a shortest stem's replay can reach must step to the next view on
 /// that stem, and one that enters the component must step to each view its view steps to
-/// inside the component, as the cycle replayed from it may take any of them
-fn check_view_stem_replay<P: Spec>(g: &Graph, view: &product::Graph, stems: &product::Stems, comp_states: &[u32], property: &str) -> Result<()> {
+/// inside the component, as the cycle replayed from it may take any of them; returns every
+/// `(view, concrete_state)` pair reached at the component entries so
+/// `check_view_component_replay` can continue cycle replay from them to arbitrary depth
+fn check_view_stem_replay<P: Spec>(
+    g: &Graph,
+    view: &product::Graph,
+    stems: &product::Stems,
+    comp_states: &[u32],
+    property: &str,
+) -> Result<Vec<(u32, P::St)>> {
     let trap = || eyre!("liveness under the cfg's VIEW: {property} is violated, but TLC's concrete replay can fail on a view-colliding step of a shortest stem into its counterexample's component");
+    let bound_err = || eyre!("liveness under the cfg's VIEW: {property} is violated, but shortest-stem concrete replay explores over {MAX_VIEW_REPLAY_STATES} states");
     // the concrete states the replay can be at on each node, the node's state first
     let mut at: HashMap<u32, (u32, Vec<P::St>)> = HashMap::new();
     let mut work: Vec<(u32, P::St)> = Vec::new();
-    let reach = |at: &mut HashMap<u32, (u32, Vec<P::St>)>, work: &mut Vec<(u32, P::St)>, v: u32, s: u32, c: P::St| {
+    let mut explored = 0usize;
+    let mut reach = |at: &mut HashMap<u32, (u32, Vec<P::St>)>, work: &mut Vec<(u32, P::St)>, v: u32, s: u32, c: P::St| -> Result<()> {
         let (_, cs) = at.entry(v).or_insert_with(|| (s, Vec::new()));
         if !cs.iter().any(|x| x.as_ref() == c.as_ref()) {
+            explored += 1;
+            if explored > MAX_VIEW_REPLAY_STATES {
+                return Err(bound_err());
+            }
             cs.push(c);
             work.push((v, c));
         }
+        Ok(())
     };
     for &(v, s) in &stems.roots {
-        reach(&mut at, &mut work, v, s, g.state::<P>(s));
+        reach(&mut at, &mut work, v, s, g.state::<P>(s))?;
     }
     while let Some((v, c)) = work.pop() {
         let from = stems.edges.partition_point(|e| e.0 < v);
         for &(_, sv, w, t) in stems.edges[from..].iter().take_while(|e| e.0 == v) {
             // a step to the same view is a stuttering step of the stem, which TLC skips
             let next = if t == sv { c } else { trace::first_of_view_step::<P>(&c, &g.state::<P>(t)).ok_or_else(trap)?.1 };
-            reach(&mut at, &mut work, w, t, next);
+            reach(&mut at, &mut work, w, t, next)?;
         }
     }
     let in_comp = |t: u32| comp_states.binary_search(&t).is_ok();
+    let mut entries: Vec<(u32, P::St)> = Vec::new();
     for &v in &stems.targets {
         let Some((s, cs)) = at.get(&v) else { continue };
         let rep = g.state::<P>(*s);
-        for c in cs.iter().filter(|c| c.as_ref() != rep.as_ref()) {
-            for e in view.edges(*s) {
-                let t = view.dst[e];
-                if t != *s && in_comp(t) && trace::first_of_view_step::<P>(c, &g.state::<P>(t)).is_none() {
-                    return Err(trap());
+        for &c in cs {
+            if c.as_ref() != rep.as_ref() {
+                for e in view.edges(*s) {
+                    let t = view.dst[e];
+                    if t != *s && in_comp(t) && trace::first_of_view_step::<P>(&c, &g.state::<P>(t)).is_none() {
+                        return Err(trap());
+                    }
                 }
+            }
+            if !entries.iter().any(|&(es, ec)| es == *s && ec.as_ref() == c.as_ref()) {
+                entries.push((*s, c));
             }
         }
     }
-    Ok(())
+    Ok(entries)
 }
 
 /// Checks the invariants of states `from..`, unless `safety` is unset, and records their state

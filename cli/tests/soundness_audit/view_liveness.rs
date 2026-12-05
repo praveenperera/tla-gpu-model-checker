@@ -301,3 +301,59 @@ fn a_sibling_component_with_a_replay_trap_is_refused() {
         );
     }
 }
+
+/// Under VIEW, a cycle inside an accepting component can follow two or more consecutive
+/// aliased steps before failing concrete replay on a later step or closing step.
+/// DeepCycleReplay (2 aliased steps: `0 -> 2 -> 5 -> 6`, where `x = 6` cannot step back to
+/// view 0) and Deep3CycleReplay (3 aliased steps: `0 -> 2 -> 6 -> 7 -> 8`, where `x = 8`
+/// cannot step back to view 0) both exit 13 under TLC `-fp 0` and exit 1 under `-fp 3,4,6,8`.
+/// Both are refused across exact, spilled, labeled, and `--no-trace` modes on both backends.
+/// Conversely, OneViewComponent has a single replayable component under identity VIEW `V == x`
+/// and matches TLC's exit 13, counts `(3, 5, 2)`, and `-fp 0` cycle `0 -> 1 -> 0`
+#[test]
+fn deep_aliased_view_cycles_are_refused_and_replayable_single_component_matches_tlc() {
+    let dir = tempfile::tempdir().expect("a temp dir");
+    let mut all_modes = modes(dir.path());
+    all_modes.push(vec!["--no-trace".to_string()]);
+    for spec in ["DeepCycleReplay", "Deep3CycleReplay"] {
+        for backend in BACKENDS {
+            for mode in &all_modes {
+                let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+                let at = format!("{spec} {backend} {mode:?}");
+                let (code, v) = check(spec, spec, backend, &mode);
+                assert_eq!(code, Some(1), "{at}: {v}");
+                assert_ne!(v["result"], "violation", "{at}: {v}");
+                let message = v["error"]["message"].as_str().unwrap_or_default();
+                assert!(message.contains("VIEW"), "{at}: {v}");
+                if backend == "rustc" {
+                    assert!(message.contains("replay"), "{at}: {v}");
+                }
+            }
+        }
+    }
+    for mode in modes(dir.path()) {
+        let mode: Vec<&str> = mode.iter().map(String::as_str).collect();
+        let at = format!("OneViewComponent rustc {mode:?}");
+        let (code, v) = check("OneViewComponent", "OneViewComponent", "rustc", &mode);
+        assert_eq!(code, Some(13), "{at}: {v}");
+        assert_eq!(v["violation"]["property"], "P", "{at}: {v}");
+        assert_eq!(counts(&v), (3, 5, 2), "{at}: {v}");
+        let lasso = &v["lasso_trace"];
+        let xs: Vec<Value> = lasso["cycle"]
+            .as_array()
+            .unwrap_or_else(|| panic!("a cycle: {at}: {v}"))
+            .iter()
+            .map(|s| s["vars"]["x"].clone())
+            .collect();
+        assert_eq!(xs, [Value::from(0), Value::from(1)], "{at}: {v}");
+        assert_eq!(lasso["back_to"]["action"], "Return", "{at}: {v}");
+    }
+    let (code, v) = check("OneViewComponent", "OneViewComponent", "jit", &[]);
+    assert_eq!(code, Some(1), "OneViewComponent jit: {v}");
+    assert!(
+        v["error"]["message"]
+            .as_str()
+            .is_some_and(|m| m.contains("VIEW")),
+        "{v}"
+    );
+}

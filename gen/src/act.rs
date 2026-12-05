@@ -646,8 +646,9 @@ impl<'a> Gen<'a> {
     }
 
     /// `v' \in s` where `s` is a sparse set, whose members are known only at run time: one
-    /// branch per slot, in value order, each taken where its slot holds a member; None for any
-    /// other set. Kept out of `enumerate`, whose frame every nested call of an action stacks
+    /// branch per slot, in TLC's value order, each taken where its slot holds a member; None
+    /// for any other set. Kept out of `enumerate`, whose frame every nested call of an action
+    /// stacks
     #[inline(never)]
     fn pick_sparse(&self, b0: &mut Cx, v: &str, s: &V) -> R<Option<Vec<Cx>>> {
         let Some(members) = self.sparse_members(b0, s)? else {

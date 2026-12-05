@@ -8357,6 +8357,44 @@ ASSUME (SUBSET (1..13)) \in SUBSET {E \in SUBSET (1..21) : \A e \in E : e <= 13}
                 assert_eq!(low.code.contains(call), reverses, "{name} {d:?}");
             }
         }
+        // a sparse set whose strings TLC interns out of text order reorders via a reversible
+        // TLC-order key and lowers to both GPU dialects
+        let out = std::env::temp_dir().join("tla-gpu-gen-msl-SparseMemberOrderNoView.rs");
+        let args = Args::parse_from([
+            "tla-gpu-gen",
+            &format!("{dir}/SparseMemberOrder.tla"),
+            &format!("{dir}/SparseMemberOrderNoView.cfg"),
+            out.to_str().unwrap(),
+        ]);
+        let (model, report) = generate(&args).expect("SparseMemberOrderNoView");
+        let src = crate::emit::file(&model, &report);
+        assert!(src.contains("fn sp_build_"), "no sparse helper");
+        for d in [crate::Dialect::Msl, crate::Dialect::Cuda] {
+            let low = warpspec_lir::lower_model(&src, "SparseMemberOrderNoView", d)
+                .unwrap_or_else(|e| panic!("SparseMemberOrderNoView {d:?}: {}", e.reason));
+            assert!(
+                low.code.contains("sp_build_"),
+                "SparseMemberOrderNoView {d:?}"
+            );
+        }
+        // a sparse set whose element type holds nested sets cannot be keyed in TLC order and
+        // is refused cleanly when enumerated in successor order
+        let unkeyable_set = "\
+EXTENDS Naturals, FiniteSets
+VARIABLES x, s
+Init == x = <<{\"zz\"}, 0>> /\\ s = {<<{\"zz\"}, 0>>, <<{\"aa\"}, 0>>}
+Next == x' \\in s /\\ UNCHANGED s
+TypeOK == x \\in ((SUBSET {\"zz\", \"aa\"}) \\X (0..3000)) /\\ s \\subseteq ((SUBSET {\"zz\", \"aa\"}) \\X (0..3000)) /\\ Cardinality(s) <= 4
+";
+        let cfg = "INIT Init\nNEXT Next\nINVARIANT TypeOK\n";
+        let err = match compile_model("sparse-unkeyable-set", &[("Main", unkeyable_set)], cfg) {
+            Ok(_) => panic!("sparse set of nested sets must refuse ordered enumeration"),
+            Err(e) => format!("{e:#}"),
+        };
+        assert!(
+            err.contains("sparse set") && err.contains("TLC order"),
+            "{err}"
+        );
     }
 
     /// The layout descriptor Metal prints traces with maps a sparse set's order keys back to
