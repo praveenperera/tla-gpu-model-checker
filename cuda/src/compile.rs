@@ -8,8 +8,10 @@
 //! simulation's too
 
 use std::fmt;
+use std::fs::File;
+use std::io::Read;
 use std::path::Path;
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use sha2::{Digest, Sha256};
 
@@ -31,6 +33,7 @@ pub struct Kernels {
     ptx: Option<String>,
     key: String,
     cached: bool,
+    cache_written: bool,
     compile_s: f64,
     compiler: Compiler,
 }
@@ -87,6 +90,11 @@ impl Kernels {
     /// Whether they came from the cache
     pub fn cached(&self) -> bool {
         self.cached
+    }
+
+    /// Whether this compile actually wrote a new cache file on disk
+    pub fn cache_written(&self) -> bool {
+        self.cache_written
     }
 
     /// Seconds spent compiling, or reading the cache
@@ -222,6 +230,7 @@ pub fn compile_program(
             ptx,
             key,
             cached: true,
+            cache_written: false,
             compile_s: start.elapsed().as_secs_f64(),
             compiler: Compiler::Nvrtc(version.clone()),
         });
@@ -245,10 +254,10 @@ pub fn compile_program(
             NvrtcError::Compile { log } => CompileError::Compile { log },
             e => CompileError::Nvrtc(e),
         })?;
-    if let Some(dir) = cache {
-        // a cache that cannot be written costs the next check a compile, nothing more
-        let _ = write_cached(dir, &key, out.cubin.as_deref(), out.ptx.as_deref());
-    }
+    // a cache that cannot be written costs the next check a compile, nothing more
+    let cache_written = cache.is_some_and(|dir| {
+        write_cached(dir, &key, out.cubin.as_deref(), out.ptx.as_deref()).is_ok()
+    });
     Ok(Kernels {
         model: model.clone(),
         program,
@@ -257,6 +266,7 @@ pub fn compile_program(
         ptx: out.ptx,
         key,
         cached: false,
+        cache_written,
         compile_s: start.elapsed().as_secs_f64(),
         compiler: Compiler::Nvrtc(version),
     })
@@ -316,7 +326,7 @@ pub fn compile_direct_program(
             .map(|b| format!("{b:02x}"))
             .collect::<String>()
     };
-    let kernels = |ptx: String, cached: bool| Kernels {
+    let kernels = |ptx: String, cached: bool, cache_written: bool| Kernels {
         model: model.clone(),
         program,
         arch: arch.to_string(),
@@ -324,13 +334,14 @@ pub fn compile_direct_program(
         ptx: Some(ptx),
         key: key.clone(),
         cached,
+        cache_written,
         compile_s: start.elapsed().as_secs_f64(),
         compiler: Compiler::DirectPtx,
     };
     if let Some(dir) = cache
         && let Some((_, Some(ptx))) = read_cached(dir, &key)
     {
-        return Ok(kernels(ptx, true));
+        return Ok(kernels(ptx, true, false));
     }
     let lir = warpspec_ptx::lower_model(rs).map_err(CompileError::Direct)?;
     if lir.meta.words != model.meta.words as u64 {
@@ -347,11 +358,9 @@ pub fn compile_direct_program(
         Program::Simulate => warpspec_ptx::emit_simulation(&lir, target),
     }
     .map_err(CompileError::Direct)?;
-    if let Some(dir) = cache {
-        // a cache that cannot be written costs nothing: the PTX is in hand
-        let _ = write_cached(dir, &key, None, Some(&ptx));
-    }
-    Ok(kernels(ptx, false))
+    // a cache that cannot be written costs nothing: the PTX is in hand
+    let cache_written = cache.is_some_and(|dir| write_cached(dir, &key, None, Some(&ptx)).is_ok());
+    Ok(kernels(ptx, false, cache_written))
 }
 
 /// The direct PTX emitter's target for `arch`, or the blocker of an arch older than it
@@ -384,19 +393,68 @@ fn capability(arch: &str) -> Option<u32> {
     rest[..digits].parse().ok()
 }
 
+/// How old a cached kernel file's modification time may grow before a warm hit refreshes it
+const TOUCH_AFTER: Duration = Duration::from_secs(3600);
+
 type Cached = (Option<Vec<u8>>, Option<String>);
 
 /// The cached CUBIN and PTX under `key`, when there is at least one. An empty CUBIN, or PTX
 /// with no `.version` directive, as a full disk or another tool may leave, reads as absent,
-/// so the caller compiles again and renames a whole file over it
+/// so the caller compiles again and renames a whole file over it. Valid hits refresh stale
+/// modification times at most once per hour so LRU pruning keeps recently used kernels
 pub(crate) fn read_cached(dir: &Path, key: &str) -> Option<Cached> {
-    let cubin = std::fs::read(dir.join(format!("{key}.cubin")))
-        .ok()
-        .filter(|c| !c.is_empty());
-    let ptx = std::fs::read_to_string(dir.join(format!("{key}.ptx")))
-        .ok()
-        .filter(|p| p.lines().any(|l| l.trim_start().starts_with(".version")));
+    read_cached_with_prefix(dir, key, None)
+}
+
+/// Like [`read_cached`], requiring any cached PTX to start with `ptx_prefix` when given before
+/// accepting it or refreshing its modification time
+pub(crate) fn read_cached_with_prefix(
+    dir: &Path,
+    key: &str,
+    ptx_prefix: Option<&str>,
+) -> Option<Cached> {
+    let cubin = read_valid_bytes(&dir.join(format!("{key}.cubin")), |c| !c.is_empty());
+    let ptx = read_valid_string(&dir.join(format!("{key}.ptx")), |p| {
+        ptx_prefix.is_none_or(|prefix| p.starts_with(prefix))
+            && p.lines().any(|l| l.trim_start().starts_with(".version"))
+    });
     (cubin.is_some() || ptx.is_some()).then_some((cubin, ptx))
+}
+
+fn read_valid_bytes(path: &Path, valid: impl FnOnce(&[u8]) -> bool) -> Option<Vec<u8>> {
+    let mut file = File::open(path).ok()?;
+    let modified = file.metadata().and_then(|m| m.modified()).ok();
+    let mut bytes = Vec::new();
+    file.read_to_end(&mut bytes).ok()?;
+    if !valid(&bytes) {
+        return None;
+    }
+    touch_if_stale(path, modified);
+    Some(bytes)
+}
+
+fn read_valid_string(path: &Path, valid: impl FnOnce(&str) -> bool) -> Option<String> {
+    let mut file = File::open(path).ok()?;
+    let modified = file.metadata().and_then(|m| m.modified()).ok();
+    let mut text = String::new();
+    file.read_to_string(&mut text).ok()?;
+    if !valid(&text) {
+        return None;
+    }
+    touch_if_stale(path, modified);
+    Some(text)
+}
+
+fn touch_if_stale(path: &Path, modified: Option<SystemTime>) {
+    let stale = modified
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age > TOUCH_AFTER);
+    if stale {
+        let _ = File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(SystemTime::now()));
+    }
 }
 
 /// Stores what NVRTC made under `key`; each file goes in under a temporary name and is
@@ -519,16 +577,62 @@ mod tests {
         let dir = tempfile::tempdir().expect("a temporary directory");
         let first = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
         assert!(!first.cached);
+        assert!(first.cache_written());
         let path = dir.path().join(format!("{}.ptx", first.key));
         let whole = std::fs::read_to_string(&path).expect("the cached PTX");
         let again = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
         assert!(again.cached);
+        assert!(!again.cache_written());
         for broken in ["", "// written by warpspec-ptx\n.target sm_89\n"] {
             std::fs::write(&path, broken).expect("break the entry");
             let k = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
             assert!(!k.cached, "{broken:?} read as a cache hit");
+            assert!(k.cache_written());
             assert_eq!(k.ptx.as_deref(), Some(whole.as_str()));
             assert_eq!(std::fs::read_to_string(&path).expect("rewritten"), whole);
         }
+    }
+
+    /// A warm PTX cache hit refreshes a modification time older than an hour and leaves a
+    /// recent one untouched; a cache that cannot be written reports `cache_written() == false`
+    #[test]
+    fn ptx_cache_hits_refresh_stale_mtimes_hourly_and_report_actual_writes() {
+        let (model, rs) = wide_model();
+        let dir = tempfile::tempdir().expect("a temporary directory");
+        let first = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        assert!(first.cache_written());
+        let path = dir.path().join(format!("{}.ptx", first.key));
+
+        // fresh hit: mtime unchanged
+        let fresh_mtime = std::fs::metadata(&path).unwrap().modified().unwrap();
+        let warm_fresh = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        assert!(warm_fresh.cached() && !warm_fresh.cache_written());
+        assert_eq!(
+            std::fs::metadata(&path).unwrap().modified().unwrap(),
+            fresh_mtime
+        );
+
+        // stale (>1h) hit: mtime refreshed
+        let old = SystemTime::now() - Duration::from_secs(7200);
+        File::options()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_modified(old)
+            .unwrap();
+        let warm_stale = compile_direct(&model, rs, "sm_89", Some(dir.path())).expect("PTX");
+        assert!(warm_stale.cached() && !warm_stale.cache_written());
+        let after = std::fs::metadata(&path).unwrap().modified().unwrap();
+        assert!(
+            after > SystemTime::now() - Duration::from_secs(60),
+            "stale PTX hit did not refresh mtime"
+        );
+
+        // unwritable cache path (a regular file standing in for a directory): compile succeeds
+        // but reports `cache_written() == false`
+        let not_a_dir = dir.path().join("blocked");
+        std::fs::write(&not_a_dir, b"x").unwrap();
+        let uncached = compile_direct(&model, rs, "sm_89", Some(&not_a_dir)).expect("PTX");
+        assert!(!uncached.cached() && !uncached.cache_written());
     }
 }

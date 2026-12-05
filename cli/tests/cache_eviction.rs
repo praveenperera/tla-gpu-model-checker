@@ -172,7 +172,7 @@ fn write_time_eviction_covers_all_managed_areas_and_stale_versions_first() {
     );
     let stale_target = write_aged(&cache, "targets/0000000000000000/release/host", 8192, DAY);
     let legacy_tag = write_aged(&cache, "target/CACHEDIR.TAG", 64, DAY);
-    let legacy_bin = write_aged(&cache, "target/release/host", 8192, DAY);
+    let legacy_bin = write_aged(&cache, "target/release/tla-gpu-host", 8192, DAY);
     let stale_code = write_aged(
         &cache,
         &format!("code/0000000000000000-{}.wscode", "a".repeat(40)),
@@ -835,4 +835,480 @@ fn prune_counts_retained_active_runtime_toward_the_cap() {
 
     let after = status_json(&cache, Some("100"));
     assert_eq!(after["managed_bytes"], v["remaining_bytes"], "{after}");
+}
+
+/// An unrelated Cargo `target/` directory (standard `CACHEDIR.TAG` without warpspec's
+/// `tla-gpu-host`, or any `target/` beside a `Cargo.toml`) is treated as foreign and never
+/// deleted by checks, `cache prune`, or `cache clean --target`. A genuine legacy warpspec
+/// `target/` is accounted and pruned as one atomic unit so its tag can never be dropped alone
+#[test]
+fn foreign_cargo_target_is_never_deleted_and_legacy_target_is_atomic() {
+    let t = tempfile::tempdir().unwrap();
+    let tag_text = "Signature: 8a477f597d28d172789f06886806bc55\n";
+
+    // case 1: ordinary Cargo target/ without tla-gpu-host
+    let project = t.path().join("project");
+    std::fs::create_dir_all(project.join("target/release")).unwrap();
+    std::fs::write(project.join("target/CACHEDIR.TAG"), tag_text).unwrap();
+    let artifact = project.join("target/release/independent-artifact");
+    std::fs::write(&artifact, "ordinary Cargo project output\n").unwrap();
+    let tla = spec(t.path(), "ForeignTarget", 3);
+    let out = json(&run_ok(&mut check_cmd(&tla, &project)));
+    assert_eq!(counts(&out).0, 3);
+    assert!(artifact.exists(), "ordinary Cargo target/ was deleted");
+    let st = status_json(&project, None);
+    let other_bytes = st["non_evicted_bytes"].as_u64().unwrap();
+    assert!(other_bytes >= tag_text.len() as u64 + 30, "{st}");
+    run_ok(
+        bare(&[
+            "cache",
+            "prune",
+            "--max-bytes",
+            "0",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&project),
+    );
+    assert!(artifact.exists(), "prune deleted ordinary Cargo target/");
+    run_ok(bare(&["cache", "clean", "--target", "--json", "--cache-dir"]).arg(&project));
+    assert!(
+        artifact.exists(),
+        "clean --target deleted ordinary Cargo target/"
+    );
+
+    // case 2: Cargo workspace root (Cargo.toml present) even if target/ holds tla-gpu-host
+    let repo = t.path().join("repo");
+    std::fs::create_dir_all(repo.join("target/release")).unwrap();
+    std::fs::write(repo.join("Cargo.toml"), "[package]\nname = \"demo\"\n").unwrap();
+    std::fs::write(repo.join("target/CACHEDIR.TAG"), tag_text).unwrap();
+    let repo_host = repo.join("target/release/tla-gpu-host");
+    std::fs::write(&repo_host, "workspace build output\n").unwrap();
+    let out = json(&run_ok(&mut check_cmd(&tla, &repo)));
+    assert_eq!(counts(&out).0, 3);
+    assert!(repo_host.exists(), "Cargo workspace target/ was deleted");
+
+    // case 3: genuine legacy warpspec target/ is pruned atomically (tag never dropped alone)
+    let legacy = t.path().join("legacy");
+    let tag = write_aged(&legacy, "target/CACHEDIR.TAG", tag_text.len(), 30 * DAY);
+    std::fs::write(&tag, tag_text).unwrap();
+    set_age(&tag, 30 * DAY);
+    let host_bin = write_aged(&legacy, "target/release/tla-gpu-host", 80, DAY);
+    let before = status_json(&legacy, None);
+    assert_eq!(before["managed_bytes"], 80 + tag_text.len() as u64);
+    assert_eq!(before["non_evicted_bytes"], 0);
+    let pruned = json(&run_ok(
+        bare(&[
+            "cache",
+            "prune",
+            "--max-bytes",
+            "80",
+            "--json",
+            "--cache-dir",
+        ])
+        .arg(&legacy),
+    ));
+    assert_eq!(pruned["removed_count"], 1, "{pruned}");
+    assert_eq!(pruned["remaining_bytes"], 0, "{pruned}");
+    assert!(!tag.exists() && !host_bin.exists() && !legacy.join("target").exists());
+    let after = status_json(&legacy, None);
+    assert_eq!(after["managed_bytes"], 0, "{after}");
+    assert_eq!(after["non_evicted_bytes"], 0, "{after}");
+}
+
+/// A symlink at `cache/models` is never followed by `sweep_orphans`, `cache clean --code`,
+/// `cache prune`, or `warpspec gen`, leaving external lock-shaped files untouched
+#[cfg(unix)]
+#[test]
+fn symlinked_models_dir_never_deletes_external_lock_files() {
+    use std::os::unix::fs::symlink;
+
+    let t = tempfile::tempdir().unwrap();
+    let tla = spec(t.path(), "SymSweep", 3);
+    for (idx, mode) in ["clean_code", "prune", "gen"].into_iter().enumerate() {
+        let root = t.path().join(format!("cache-{idx}"));
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = t.path().join(format!("outside-{idx}"));
+        std::fs::create_dir_all(&outside).unwrap();
+        let witness = outside.join(format!("{}.lock", "a".repeat(20)));
+        std::fs::write(&witness, "outside lock\n").unwrap();
+        symlink(&outside, root.join("models")).unwrap();
+
+        match mode {
+            "clean_code" => {
+                let v = json(&run_ok(
+                    bare(&["cache", "clean", "--code", "--json", "--cache-dir"]).arg(&root),
+                ));
+                assert_eq!(v["removed_count"], 0, "{v}");
+            }
+            "prune" => {
+                let v = json(&run_ok(
+                    bare(&[
+                        "cache",
+                        "prune",
+                        "--max-bytes",
+                        "0",
+                        "--json",
+                        "--cache-dir",
+                    ])
+                    .arg(&root),
+                ));
+                assert_eq!(v["removed_count"], 0, "{v}");
+            }
+            "gen" => {
+                let out_rs = t.path().join(format!("out-{idx}.rs"));
+                let mut cmd = bare(&["gen", "--cache-dir"]);
+                cmd.arg(&root)
+                    .arg(&tla)
+                    .arg(tla.with_extension("cfg"))
+                    .arg(&out_rs)
+                    .env("WARPSPEC_GEN", generator());
+                run_ok(&mut cmd);
+            }
+            _ => unreachable!(),
+        }
+
+        assert!(
+            witness.exists(),
+            "{mode}: external lock file was deleted through symlinked models/"
+        );
+        assert!(
+            root.join("models").is_symlink(),
+            "{mode}: symlink at models/ was removed"
+        );
+    }
+}
+
+/// Holding `runtime-<hash>.lock` shared (as a running check of another warpspec version does)
+/// prevents write-time eviction from removing `bundled/<hash>/` or `runtime/<hash>/`, and a
+/// running check holds its own `runtime-<hash>.lock` shared while `tla-gpu-gen` runs
+#[cfg(unix)]
+#[test]
+fn runtime_use_lock_protects_bundled_modules_across_versions() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+
+    // part 1: another version's shared lock on runtime-0000000000000000.lock blocks eviction
+    let stale_bundled = write_aged(
+        &cache,
+        "bundled/0000000000000000/gen/modules/Bags.tla",
+        4096,
+        DAY,
+    );
+    let stale_runtime = write_aged(
+        &cache,
+        "runtime/0000000000000000/host/Cargo.toml",
+        4096,
+        DAY,
+    );
+    let shared_rt = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(cache.join("runtime-0000000000000000.lock"))
+        .unwrap();
+    shared_rt.lock_shared().unwrap();
+
+    let tla_a = spec(t.path(), "RtSharedA", 4);
+    let out = json(&run_ok(
+        check_cmd(&tla_a, &cache).args(["--cache-max", "0"]),
+    ));
+    assert_eq!(counts(&out).0, 4);
+    assert!(
+        stale_bundled.exists(),
+        "shared runtime lock did not protect stale bundled tree"
+    );
+    assert!(
+        stale_runtime.exists(),
+        "shared runtime lock did not protect stale runtime tree"
+    );
+
+    // once released, the next cold write evicts both stale trees
+    drop(shared_rt);
+    let tla_b = spec(t.path(), "RtSharedB", 5);
+    let out = json(&run_ok(
+        check_cmd(&tla_b, &cache).args(["--cache-max", "0"]),
+    ));
+    assert_eq!(counts(&out).0, 5);
+    assert!(!stale_bundled.exists(), "released bundled tree survived");
+    assert!(!stale_runtime.exists(), "released runtime tree survived");
+
+    // part 2: a running check holds its own runtime-<hash>.lock shared during generation
+    let marker = t.path().join("gen-marker");
+    let go = t.path().join("gen-go");
+    let gate = t.path().join("gate");
+    std::fs::write(
+        &gate,
+        format!(
+            "#!/bin/sh\nif [ \"$1\" = --version ]; then exec '{}' \"$@\"; fi\ntouch '{}'\nwhile [ ! -e '{}' ]; do sleep 0.02; done\nexec '{}' \"$@\"\n",
+            generator().display(),
+            marker.display(),
+            go.display(),
+            generator().display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&gate, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let tla_c = spec(t.path(), "RtHeld", 3);
+    let child = check_cmd(&tla_c, &cache)
+        .env("WARPSPEC_GEN", &gate)
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+
+    let start = std::time::Instant::now();
+    while !marker.exists() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(marker.exists(), "generator gate was not reached");
+
+    let active_hash = std::fs::read_dir(cache.join("bundled"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .next()
+        .expect("active bundled hash");
+    let lock_file = File::options()
+        .write(true)
+        .open(cache.join(format!("runtime-{active_hash}.lock")))
+        .unwrap();
+    let exclusive_blocked = matches!(lock_file.try_lock(), Err(std::fs::TryLockError::WouldBlock));
+    std::fs::write(&go, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "gated check failed: {}\n{}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert!(
+        exclusive_blocked,
+        "running check did not hold runtime-{active_hash}.lock shared while generator ran"
+    );
+}
+
+/// Early cache writes (`bundled/`, `digests/`, `inputs/`, `models/`) during a `--cpu-backend
+/// rustc` check must not evict the active runtime's `targets/<hash>/` before `runner::ensure`
+/// can reuse it, even when `targets/<hash>/` exceeds the default 128 MiB cap; explicit
+/// `--cpu-backend jit` and `cache prune` / `cache clean --target` still reclaim it
+#[test]
+fn rustc_check_protects_active_target_across_early_writes() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+
+    // discover the running binary's runtime hash via a quick warm check
+    let warm_dir = t.path().join("warm");
+    let tla_a = spec(t.path(), "TargetSeed", 3);
+    run_ok(check_cmd(&tla_a, &warm_dir).args(["--cache-max", "unlimited"]));
+    let active_hash = std::fs::read_dir(warm_dir.join("bundled"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .next()
+        .expect("active runtime hash");
+
+    // plant an active target dir > 128 MiB and an old model to prove eviction actually ran
+    let active_target = write_sparse_aged(
+        &cache,
+        &format!("targets/{active_hash}/witness"),
+        140 << 20,
+        DAY,
+    );
+    let old_model = write_aged(
+        &cache,
+        "models/11111111111111111111/model.rs",
+        16_384,
+        10 * DAY,
+    );
+
+    // run `--cpu-backend rustc` with no `cargo` on PATH: early writes (`bundled/`, `digests/`,
+    // `inputs/`, `models/`) all execute and trigger eviction, then `runner::ensure` stops with
+    // NoCargo before spawning rustc
+    let empty_bin = t.path().join("no-cargo");
+    std::fs::create_dir_all(&empty_bin).unwrap();
+    let tla_b = spec(t.path(), "TargetLater", 5);
+    let out = bare(&[
+        "check",
+        "--cpu",
+        "--cpu-backend",
+        "rustc",
+        "--json",
+        "--cache-dir",
+    ])
+    .arg(&cache)
+    .arg(&tla_b)
+    .env("WARPSPEC_GEN", generator())
+    .env("PATH", &empty_bin)
+    .output()
+    .unwrap();
+    assert_eq!(out.status.code(), Some(1), "stdout: {}", stdout(&out));
+    assert!(
+        !old_model.exists(),
+        "early write eviction should still have evicted old models"
+    );
+    assert!(
+        active_target.exists(),
+        "active targets/<hash>/ was evicted before runner::ensure"
+    );
+
+    // explicit `--cpu-backend jit` does not need rustc and reclaims the oversized target
+    let tla_c = spec(t.path(), "TargetJit", 4);
+    let out = json(&run_ok(&mut check_cmd(&tla_c, &cache)));
+    assert_eq!(counts(&out).0, 4);
+    assert!(
+        !active_target.exists(),
+        "JIT check should reclaim unused >128 MiB targets/<hash>/"
+    );
+}
+
+/// Warm direct-PTX cache hits refresh stale (>1h) mtimes so `cache prune` keeps recently used
+/// kernels ahead of older unused kernels
+#[test]
+fn ptx_warm_hit_refreshes_stale_mtime_for_lru_pruning() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "PtxLru", 3);
+
+    let build_cmd = || {
+        let mut cmd = bare(&["check", "--gpu", "--build-only", "--json", "--cache-dir"]);
+        cmd.arg(&cache)
+            .arg(&tla)
+            .env("WARPSPEC_GEN", generator())
+            .env("WARPSPEC_ARCH", "sm_120")
+            .env("WARPSPEC_CUDA_BACKEND", "ptx")
+            .env_remove("WARPSPEC_NO_GPU");
+        cmd
+    };
+
+    let first = json(&run_ok(&mut build_cmd()));
+    assert_eq!(first["result"], "built", "{first}");
+    assert_eq!(first["cache"]["hit"], false, "{first}");
+    let key = first["cache"]["key"].as_str().unwrap();
+    let kernel = cache.join("ptx").join(format!("{key}.ptx"));
+    assert!(kernel.is_file());
+
+    // age the cached PTX by 2 days, then hit it warmly
+    set_age(&kernel, 2 * DAY);
+    let aged_mtime = std::fs::metadata(&kernel).unwrap().modified().unwrap();
+    let second = json(&run_ok(&mut build_cmd()));
+    assert_eq!(second["result"], "built", "{second}");
+    assert_eq!(second["cache"]["hit"], true, "{second}");
+    let refreshed_mtime = std::fs::metadata(&kernel).unwrap().modified().unwrap();
+    assert!(
+        refreshed_mtime > aged_mtime,
+        "warm PTX hit left stale mtime unchanged"
+    );
+
+    // plant an unused kernel older than now (1 day ago) and prune by 1 byte below managed total
+    let unused = write_aged(&cache, "ptx/11111111111111111111.ptx", 64, DAY);
+    let cap = status_json(&cache, None)["managed_bytes"].as_u64().unwrap() - 1;
+    let pruned = json(&run_ok(
+        bare(&["cache", "prune", "--json", "--cache-dir"])
+            .arg(&cache)
+            .args(["--max-bytes", &cap.to_string()]),
+    ));
+    assert_eq!(pruned["removed_count"], 1, "{pruned}");
+    assert!(kernel.exists(), "recently used PTX kernel was pruned");
+    assert!(!unused.exists(), "older unused PTX kernel survived prune");
+}
+
+/// Speculative CPU generation running beside a pending GPU probe must not write cache records
+/// or run destructive eviction until the CPU path is actually selected
+#[cfg(unix)]
+#[test]
+fn speculative_generation_does_not_evict_while_gpu_probe_is_pending() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let tla = spec(t.path(), "SpecNoEvict", 3);
+
+    // prewarm bundled/<hash>/ so the check starts directly with a warm bundled tree
+    let out_rs = t.path().join("prewarm.rs");
+    run_ok(
+        bare(&["gen", "--cache-dir"])
+            .arg(&cache)
+            .arg(&tla)
+            .arg(tla.with_extension("cfg"))
+            .arg(&out_rs)
+            .env("WARPSPEC_GEN", generator()),
+    );
+    let stale = write_aged(&cache, "bundled/0000000000000000/old-file", 64, DAY);
+
+    // mock cargo-oxide + gated rustc that blocks the GPU probe until `probe-go` exists
+    let fake_bin = t.path().join("bin");
+    std::fs::create_dir_all(&fake_bin).unwrap();
+    let oxide = fake_bin.join("cargo-oxide");
+    std::fs::write(&oxide, "#!/bin/sh\nexit 1\n").unwrap();
+    std::fs::set_permissions(&oxide, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let marker = t.path().join("probe-marker");
+    let go = t.path().join("probe-go");
+    let rustc = fake_bin.join("rustc");
+    std::fs::write(
+        &rustc,
+        format!(
+            "#!/bin/sh\nif [ \"$2 $3\" = '--print sysroot' ]; then\n  touch '{}'\n  while [ ! -e '{}' ]; do sleep 0.02; done\n  exit 1\nfi\nexit 1\n",
+            marker.display(),
+            go.display()
+        ),
+    )
+    .unwrap();
+    std::fs::set_permissions(&rustc, std::fs::Permissions::from_mode(0o755)).unwrap();
+
+    let path_env = format!(
+        "{}:{}",
+        fake_bin.display(),
+        std::env::var("PATH").unwrap_or_default()
+    );
+    let mut child = bare(&[
+        "check",
+        "--cpu-backend",
+        "jit",
+        "--threads",
+        "2",
+        "--json",
+        "--cache-dir",
+    ])
+    .arg(&cache)
+    .arg(&tla)
+    .env("WARPSPEC_GEN", generator())
+    .env("WARPSPEC_ARCH", "sm_120")
+    .env("WARPSPEC_CUDA_BACKEND", "oxide")
+    .env("PATH", path_env)
+    .env_remove("WARPSPEC_NO_GPU")
+    .stdout(std::process::Stdio::piped())
+    .stderr(std::process::Stdio::piped())
+    .spawn()
+    .unwrap();
+
+    let start = std::time::Instant::now();
+    while !marker.exists() && start.elapsed() < Duration::from_secs(10) {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    assert!(marker.exists(), "GPU probe gate was not reached");
+    // give the speculative thread plenty of time to finish hashing and generating
+    std::thread::sleep(Duration::from_millis(250));
+    let stale_survived_probe = stale.exists();
+    let inputs_clean_during_probe = !cache.join("inputs").exists();
+    let still_running = child.try_wait().unwrap().is_none();
+
+    std::fs::write(&go, "").unwrap();
+    let out = child.wait_with_output().unwrap();
+    assert!(
+        out.status.success(),
+        "speculative check failed: {}\n{}",
+        stdout(&out),
+        String::from_utf8_lossy(&out.stderr)
+    );
+    assert_eq!(counts(&json(&out)).0, 3);
+    assert!(
+        still_running && stale_survived_probe && inputs_clean_during_probe,
+        "speculative generation mutated or evicted the cache while the GPU probe was pending"
+    );
+    assert!(
+        !stale.exists(),
+        "stale tree should be evicted once the CPU path is actually selected"
+    );
 }

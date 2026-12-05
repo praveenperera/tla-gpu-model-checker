@@ -12,10 +12,11 @@
 //! writes a buffer's contents directly, and only ever while no queued command can touch it
 
 use std::cell::Cell;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Duration, Instant, SystemTime};
 
 use eyre::{Result, bail, eyre};
 use objc2::rc::Retained;
@@ -156,6 +157,18 @@ const SAVE_NOW_S: f64 = 0.1;
 /// Numbers this process's temporary archive files, so two libraries never share one
 static WRITES: AtomicU64 = AtomicU64::new(0);
 
+/// Counts successful binary-archive writes in this process so callers can trigger write-time
+/// cache eviction only when an archive file was actually written, with no directory listing
+static SAVED_WRITES: AtomicU64 = AtomicU64::new(0);
+
+/// How old a cached binary archive's modification time may grow before a warm hit refreshes it
+const TOUCH_AFTER: Duration = Duration::from_secs(3600);
+
+/// How many binary-archive files this process has written into a pipeline cache
+pub fn archive_writes() -> u64 {
+    SAVED_WRITES.load(Ordering::Acquire)
+}
+
 impl Drop for Library {
     fn drop(&mut self) {
         if let Some(a) = &self.archive
@@ -215,6 +228,7 @@ impl Archive {
             d.setUrl(url);
             device.newBinaryArchiveWithDescriptor_error(&d).ok()
         };
+        let modified = std::fs::metadata(&path).and_then(|m| m.modified()).ok();
         let found = path
             .is_file()
             .then(|| {
@@ -224,9 +238,11 @@ impl Archive {
             })
             .flatten();
         let loaded = found.is_some();
-        // a file Metal refuses, truncated or from another driver the key missed, goes now, so
-        // any file there when this archive is written is another run's good one
-        if !loaded {
+        if loaded {
+            touch_if_stale(&path, modified);
+        } else {
+            // a file Metal refuses, truncated or from another driver the key missed, goes now, so
+            // any file there when this archive is written is another run's good one
             let _ = std::fs::remove_file(&path);
         }
         let raw = found.or_else(|| load(None))?;
@@ -257,10 +273,26 @@ impl Archive {
             std::fs::create_dir_all(dir).is_ok() && self.raw.serializeToURL_error(&url).is_ok();
         let size = |p: &Path| std::fs::metadata(p).map(|m| m.len()).ok();
         let fuller = written && size(&self.path) > size(&tmp);
-        let ok = written && (fuller || std::fs::rename(&tmp, &self.path).is_ok());
+        let wrote = written && !fuller && std::fs::rename(&tmp, &self.path).is_ok();
+        if wrote {
+            SAVED_WRITES.fetch_add(1, Ordering::Release);
+        }
+        let ok = written && (fuller || wrote);
         let _ = std::fs::remove_file(&tmp);
         self.status
             .set(if ok { Status::Saved } else { Status::ReadOnly });
+    }
+}
+
+fn touch_if_stale(path: &Path, modified: Option<SystemTime>) {
+    let stale = modified
+        .and_then(|m| SystemTime::now().duration_since(m).ok())
+        .is_some_and(|age| age > TOUCH_AFTER);
+    if stale {
+        let _ = File::options()
+            .write(true)
+            .open(path)
+            .and_then(|f| f.set_modified(SystemTime::now()));
     }
 }
 

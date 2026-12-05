@@ -1005,36 +1005,14 @@ pub fn cache_key(digest: &str) -> String {
     crate::cache::hash_parts([b"metal-pipelines".as_slice(), digest.as_bytes()])[..20].to_string()
 }
 
-/// Snapshot of the `.metalarchive` files in a model's pipeline cache directory so write-time
-/// eviction runs only when a compile actually wrote or updated an archive
-fn archive_stamp(dir: &Path) -> Option<(usize, Option<std::time::SystemTime>)> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut count = 0usize;
-    let mut newest: Option<std::time::SystemTime> = None;
-    for entry in entries.flatten() {
-        let path = entry.path();
-        if path.extension().is_some_and(|e| e == "metalarchive")
-            && let Ok(meta) = std::fs::symlink_metadata(&path)
-            && meta.is_file()
-        {
-            count += 1;
-            if let Ok(m) = meta.modified() {
-                newest = Some(newest.map_or(m, |old| old.max(m)));
-            }
-        }
-    }
-    Some((count, newest))
-}
-
 struct ArchiveEvictGuard<'a> {
     cache: &'a crate::cache::Cache,
-    dir: std::path::PathBuf,
-    before: Option<(usize, Option<std::time::SystemTime>)>,
+    before: u64,
 }
 
 impl Drop for ArchiveEvictGuard<'_> {
     fn drop(&mut self) {
-        if archive_stamp(&self.dir) != self.before {
+        if warpspec_metal::runtime::archive_writes() != self.before {
             self.cache.evict();
         }
     }
@@ -1061,10 +1039,9 @@ pub fn stage(
     // evicts it while its pipelines are written or read; a model that cannot be claimed is
     // searched without the pipeline cache
     let pipelines = pipelines.filter(|dir| cache.claim_model(dir).is_ok());
-    let _archive_guard = pipelines.as_ref().map(|dir| ArchiveEvictGuard {
+    let _archive_guard = pipelines.is_some().then(|| ArchiveEvictGuard {
         cache,
-        dir: dir.clone(),
-        before: archive_stamp(dir),
+        before: warpspec_metal::runtime::archive_writes(),
     });
     let (mut model, layout) = load(msl)?;
     model.pipeline_cache = pipelines;

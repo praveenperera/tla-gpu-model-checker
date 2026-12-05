@@ -1,13 +1,13 @@
 //! `warpspec doctor`: whether this machine can check specs, and what to fix when it cannot.
-//! A check needs `tla-gpu-gen` and a writable cache, so only those fail the doctor; the GPU,
-//! Cranelift and a Rust toolchain each only widen what a check can do
+//! A check needs `tla-gpu-gen`, a writable cache, and valid cache cap settings, so only those
+//! fail the doctor; the GPU, Cranelift and a Rust toolchain each only widen what a check can do
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use serde::Serialize;
 
-use crate::cache::Cache;
+use crate::cache::{Cache, CachePolicy};
 use crate::cache_cmd::{Root, human_bytes};
 
 #[derive(Debug, Serialize)]
@@ -99,6 +99,7 @@ pub struct Rust {
 
 #[derive(Debug, Serialize)]
 pub struct CacheCheck {
+    pub ok: bool,
     pub path: Option<String>,
     pub exists: bool,
     pub writable: bool,
@@ -126,7 +127,7 @@ pub fn run(cache_dir: Option<&Path>) -> Report {
         note: RUST_NOTE,
     };
     Report {
-        ok: generator.ok && cache.writable,
+        ok: generator.ok && cache.ok,
         warpspec,
         generator,
         cpu,
@@ -250,42 +251,65 @@ fn cpu(hints: &mut Vec<String>) -> Cpu {
 
 /// The cache's report, and its root when one resolves
 fn cache(flag: Option<&Path>, hints: &mut Vec<String>) -> (CacheCheck, Option<PathBuf>) {
+    let mut config_errors = Vec::new();
+    if let Err(e) = CachePolicy::resolve_total(None) {
+        hints.push(format!(
+            "invalid cache cap ({e}): set {} to a byte count (such as 128M, 2G, 0) or `unlimited`, or unset it",
+            crate::cache::ENV_MAX
+        ));
+        config_errors.push(e);
+    }
+    if let Err(e) = CachePolicy::resolve_code() {
+        hints.push(format!(
+            "invalid code cache cap ({e}): set {} to a byte count (such as 128M, 2G, 0) or `unlimited`, or unset it",
+            crate::zero_rustc::code_cache::ENV_MAX
+        ));
+        config_errors.push(e);
+    }
     let path = match Cache::resolve(flag) {
         Ok(r) => r,
         Err(e) => {
             hints.push("set WARPSPEC_CACHE_DIR or pass --cache-dir".to_string());
+            let mut errors = vec![format!("{e:#}")];
+            errors.extend(config_errors);
             let check = CacheCheck {
+                ok: false,
                 path: None,
                 exists: false,
                 writable: false,
                 bytes: 0,
-                error: Some(format!("{e:#}")),
+                error: Some(errors.join("; ")),
             };
             return (check, None);
         }
     };
     let root = Root::open(path.clone());
-    let (writable, error) = match root.as_ref().map_err(String::clone).and_then(writable) {
-        Ok(()) => (true, None),
+    let mut errors = Vec::new();
+    let writable = match root.as_ref().map_err(String::clone).and_then(writable) {
+        Ok(()) => true,
         Err(e) => {
             hints.push(format!(
                 "the cache directory {} is not writable: fix it, or point WARPSPEC_CACHE_DIR or --cache-dir at a writable directory",
                 path.display()
             ));
-            (false, Some(e))
+            errors.push(e);
+            false
         }
     };
+    errors.extend(config_errors);
     let root = root.ok();
     let bytes = root
         .as_ref()
         .and_then(|r| crate::cache_cmd::status(r).ok())
         .map_or(0, |s| s.total_bytes);
+    let ok = writable && errors.is_empty();
     let check = CacheCheck {
+        ok,
         exists: matches!(root, Some(Root::Dir(_))),
         path: Some(shown(&path)),
         writable,
         bytes,
-        error,
+        error: (!errors.is_empty()).then(|| errors.join("; ")),
     };
     (check, Some(path))
 }
@@ -528,21 +552,28 @@ pub fn print(r: &Report) {
 
     let cache = &r.cache;
     match &cache.path {
-        Some(p) => println!(
-            "[{}] cache: {} ({}, {})",
-            mark(cache.writable),
-            p,
-            if cache.writable {
-                "writable"
-            } else {
-                "not writable"
-            },
-            if cache.exists {
-                human_bytes(cache.bytes)
-            } else {
-                "not created yet".to_string()
+        Some(p) => {
+            println!(
+                "[{}] cache: {} ({}, {})",
+                mark(cache.ok),
+                p,
+                if cache.writable {
+                    "writable"
+                } else {
+                    "not writable"
+                },
+                if cache.exists {
+                    human_bytes(cache.bytes)
+                } else {
+                    "not created yet".to_string()
+                }
+            );
+            if let Some(e) = &cache.error
+                && cache.writable
+            {
+                println!("       {e}");
             }
-        ),
+        }
         None => println!(
             "[FAIL] cache: {}",
             cache.error.as_deref().unwrap_or("no cache directory")

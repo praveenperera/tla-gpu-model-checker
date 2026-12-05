@@ -148,6 +148,22 @@ pub fn managed_entries(
         if !dir_meta.is_dir() {
             continue;
         }
+        // a legacy shared cargo `target/` is classified and removed as one atomic unit so its
+        // marker is never dropped while its build artifacts remain
+        if top == LEGACY_TARGET {
+            if cache::is_legacy_target(root, &dir) {
+                let metrics = measure_entry(&dir);
+                out.push(ManagedEntry {
+                    top,
+                    area: Area::Build,
+                    retention: Retention::StaleVersion,
+                    name: top.to_string(),
+                    path: dir,
+                    metrics,
+                });
+            }
+            continue;
+        }
         let Ok(entries) = std::fs::read_dir(&dir) else {
             continue;
         };
@@ -162,7 +178,7 @@ pub fn managed_entries(
                 .and_then(|m| m.modified())
                 .ok();
             let (area, retention) =
-                cache::classify_child(top, &dir, &name, kind, modified_hint, now, versions);
+                cache::classify_child(top, &name, kind, modified_hint, now, versions);
             if !area.is_managed() {
                 continue;
             }
@@ -222,19 +238,12 @@ pub(crate) fn evict_at(
     let mut locks = AreaLocks::new(root.to_path_buf(), code_lock_held);
 
     // phase 1: remove stale version directories and abandoned partial files first
-    let mut removed_legacy = false;
     for c in stale {
         if locks.remove(&c) == Removal::Gone {
             total_managed = total_managed.saturating_sub(c.metrics.bytes);
             out.stale = out.stale.saturating_add(1);
             out.freed_bytes = out.freed_bytes.saturating_add(c.metrics.bytes);
-            if c.top == LEGACY_TARGET {
-                removed_legacy = true;
-            }
         }
-    }
-    if removed_legacy {
-        let _ = std::fs::remove_dir(root.join(LEGACY_TARGET));
     }
 
     // phase 2: remove least recently used managed entries until total <= cap
@@ -303,12 +312,14 @@ impl AreaLocks {
         }
     }
 
-    /// Takes (and keeps for the rest of the pass) the area lock that writers of `c` hold
+    /// Takes (and keeps for the rest of the pass) the area lock that writers and users of `c` hold
     fn area_held(&mut self, c: &ManagedEntry) -> bool {
         match c.area {
             Area::Build => self.try_build_shared(),
-            // a rustc build of any runtime version reads its host sources under `build.lock`
-            Area::Runtime => self.try_build_shared() && self.try_runtime_shared(&c.name),
+            // a running check of runtime `hash` holds `runtime-<hash>.lock` shared for the
+            // lifetime of its bundled modules and host tree, so eviction needs it exclusively;
+            // a rustc build from an older binary reads host sources under `build.lock`
+            Area::Runtime => self.try_build_shared() && self.try_runtime_exclusive(&c.name),
             Area::Code => self.try_code_shared(),
             Area::Models | Area::Kernels | Area::Digests => true,
             Area::Nvrtc | Area::Scratch | Area::Locks | Area::Other => false,
@@ -323,20 +334,20 @@ impl AreaLocks {
         slot.is_some()
     }
 
-    /// Takes `runtime-<hash>.lock` shared, creating it if missing: a writer of that runtime
-    /// creates and locks it before installing the tree, so checking only for an existing file
-    /// would let an install start between the check and the removal
-    fn try_runtime_shared(&mut self, hash: &str) -> bool {
+    /// Takes `runtime-<hash>.lock` exclusively without waiting, creating it if missing: every
+    /// consumer of `bundled/<hash>/` or `runtime/<hash>/` holds it shared, so eviction never
+    /// removes a runtime tree while a concurrent check of that version is reading it
+    fn try_runtime_exclusive(&mut self, hash: &str) -> bool {
         let path = self.root.join(cache::runtime_lock_name(hash));
         let slot = self
             .runtimes
             .entry(hash.to_string())
-            .or_insert_with(|| try_shared(&path));
+            .or_insert_with(|| try_exclusive(&path));
         slot.is_some()
     }
 
     /// Takes `code/write.lock` shared unless this caller already holds it, creating it if
-    /// missing for the same reason as [`Self::try_runtime_shared`]
+    /// missing for the same reason as [`Self::try_runtime_exclusive`]
     fn try_code_shared(&mut self) -> bool {
         if self.code_lock_held {
             return true;
@@ -365,6 +376,24 @@ fn try_shared(path: &Path) -> Option<File> {
         .open(path)
         .ok()?;
     file.try_lock_shared().ok()?;
+    Some(file)
+}
+
+/// Opens (creating) the lock file at `path` and takes it exclusively without waiting; None when
+/// any reader or writer holds it, or when `path` is not a regular file
+fn try_exclusive(path: &Path) -> Option<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return None;
+    }
+    let file = File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .ok()?;
+    file.try_lock().ok()?;
     Some(file)
 }
 

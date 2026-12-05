@@ -411,12 +411,25 @@ fn clean_and_prune_delete_only_what_warpspec_wrote() {
     }
     assert!(!d.join(INPUT).exists() && !d.join(TARGET).exists() && !d.join(NVRTC).exists());
 
-    // a cargo target directory, which cargo tags, is warpspec's old shared build directory
+    // a target/ with a user's file stays foreign even if CACHEDIR.TAG and tla-gpu-host appear
     file(d, "target/CACHEDIR.TAG", 10, 1);
-    file(d, "target/release/runner", 10, 1);
+    file(d, "target/release/tla-gpu-host", 10, 1);
     let o = cache(&["cache", "clean", "--target"], d);
     ok(&o);
-    assert!(!d.join("target/release").exists());
+    assert!(d.join("target/keep.txt").exists());
+    assert!(d.join("target/release/tla-gpu-host").exists());
+
+    // a pure legacy warpspec target/ (tagged, holding tla-gpu-host, no Cargo.toml or foreign
+    // files) is removed atomically as one build unit
+    let legacy = tempfile::tempdir().unwrap();
+    file(legacy.path(), "target/CACHEDIR.TAG", 44, 10);
+    file(legacy.path(), "target/release/tla-gpu-host", 80, 1);
+    let o = cache(&["cache", "clean", "--target", "--json"], legacy.path());
+    ok(&o);
+    let v = json(&o);
+    assert_eq!(v["removed_count"], 1, "{v}");
+    assert_eq!(v["freed_bytes"], 124, "{v}");
+    assert!(!legacy.path().join("target").exists());
 }
 
 /// Holding the in-use lock as a running check does keeps clean and prune from deleting
@@ -634,6 +647,7 @@ fn doctor_reports_a_ready_machine() {
     assert!(v["cpu"]["cores"].as_u64().unwrap() >= 1);
     assert_eq!(v["cpu"]["cranelift"]["ok"], true);
     assert!(v["cpu"]["cranelift"]["target"].is_string());
+    assert_eq!(v["cache"]["ok"], true);
     assert_eq!(v["cache"]["path"], t.path().to_str().unwrap());
     assert_eq!(v["cache"]["writable"], true);
     assert_eq!(v["cache"]["bytes"], POPULATED_BYTES);
@@ -742,7 +756,55 @@ fn doctor_fails_with_a_cache_that_cannot_be_written() {
             stdout(&o)
         );
         let v = json(&o);
+        assert_eq!(v["cache"]["ok"], false, "{v}");
         assert_eq!(v["cache"]["writable"], false, "{v}");
         assert!(v["cache"]["error"].is_string(), "{v}");
+    }
+}
+
+/// Invalid WARPSPEC_CACHE_MAX or WARPSPEC_CODE_CACHE_MAX stops checks, so doctor reports
+/// `ok: false` and exits 1 with a hint in both JSON and text output
+#[test]
+fn doctor_fails_with_invalid_cache_cap_env() {
+    let t = tempfile::tempdir().unwrap();
+    for (var, val) in [
+        ("WARPSPEC_CACHE_MAX", "bad"),
+        ("WARPSPEC_CODE_CACHE_MAX", "5Q"),
+    ] {
+        let o = bare(&["doctor", "--json", "--cache-dir"])
+            .arg(t.path())
+            .env("WARPSPEC_GEN", generator())
+            .env(var, val)
+            .output()
+            .unwrap();
+        assert_eq!(o.status.code(), Some(1), "{var}={val}: {}", stdout(&o));
+        let v = json(&o);
+        assert_eq!(v["ok"], false, "{v}");
+        assert_eq!(v["cache"]["ok"], false, "{v}");
+        assert_eq!(v["cache"]["writable"], true, "{v}");
+        assert!(
+            v["cache"]["error"].as_str().unwrap().contains(var),
+            "expected {var} in cache.error: {v}"
+        );
+        assert!(
+            v["hints"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|h| h.as_str().unwrap().contains(var)),
+            "expected {var} in hints: {v}"
+        );
+
+        let text_o = bare(&["doctor", "--cache-dir"])
+            .arg(t.path())
+            .env("WARPSPEC_GEN", generator())
+            .env(var, val)
+            .output()
+            .unwrap();
+        assert_eq!(text_o.status.code(), Some(1), "{var}={val}");
+        let text = stdout(&text_o);
+        assert!(text.contains("[FAIL] cache:"), "{text}");
+        assert!(text.contains(var), "{text}");
+        assert!(text.contains("not ready:"), "{text}");
     }
 }

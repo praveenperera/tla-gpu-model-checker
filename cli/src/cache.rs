@@ -250,6 +250,16 @@ impl Cache {
         }
     }
 
+    /// Removes `path`'s entry from this session's active set once it is no longer planned for use
+    pub fn unprotect(&self, path: &Path) {
+        if let Some(root) = entry_root(&self.root, path) {
+            self.active
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .remove(&root);
+        }
+    }
+
     /// Claims `model_dir` for this process before it is created, written or read: protects it
     /// from this process's eviction and holds its `models/<key>.lock` shared until the process
     /// exits, so no concurrent `warpspec` evicts it ([`model_lock`])
@@ -335,20 +345,31 @@ impl Cache {
     /// The generation recorded for the generator inputs `key` (`generator::input_key`).
     /// Warm hits touch the file at most once per hour and never run eviction
     pub fn recorded(&self, key: &str) -> Option<Generated> {
+        let (path, modified, parsed) = self.read_recorded(key)?;
+        touch_if_stale(&path, modified);
+        self.protect(&path);
+        Some(parsed)
+    }
+
+    /// Side-effect-free lookup of a recorded generation, for speculative runs that must not
+    /// touch mtimes or mutate session protection before being selected
+    pub fn recorded_readonly(&self, key: &str) -> Option<Generated> {
+        self.read_recorded(key).map(|(_, _, parsed)| parsed)
+    }
+
+    fn read_recorded(&self, key: &str) -> Option<(PathBuf, Option<SystemTime>, Generated)> {
         let path = self.inputs_file(key);
         let mut file = File::open(&path).ok()?;
         let modified = file.metadata().and_then(|m| m.modified()).ok();
         let mut text = Vec::new();
         file.read_to_end(&mut text).ok()?;
         let parsed: Generated = serde_json::from_slice(&text).ok()?;
-        touch_if_stale(&path, modified);
-        self.protect(&path);
-        Some(parsed)
+        Some((path, modified, parsed))
     }
 
-    /// Records `generated` as what the generator wrote for the inputs `key`, then runs bounded
-    /// write-time eviction
-    pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
+    /// Records `generated` as what the generator wrote for the inputs `key` without running
+    /// eviction, so a caller batching multiple cache writes can evict once afterwards
+    pub fn record_without_evict(&self, key: &str, generated: &Generated) -> Result<()> {
         let path = self.inputs_file(key);
         let dir = path.parent().expect("inputs/<key>.json has a parent");
         std::fs::create_dir_all(dir).wrap_err_with(|| format!("create {}", dir.display()))?;
@@ -358,6 +379,15 @@ impl Cache {
         std::fs::rename(&tmp, &path)
             .wrap_err_with(|| format!("rename {} to {}", tmp.display(), path.display()))?;
         self.protect(&path);
+        Ok(())
+    }
+
+    /// Records `generated` as what the generator wrote for the inputs `key`, then runs bounded
+    /// write-time eviction
+    #[cfg(test)]
+    #[allow(dead_code)]
+    pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
+        self.record_without_evict(key, generated)?;
         self.evict();
         Ok(())
     }
@@ -371,12 +401,18 @@ impl Cache {
     /// or, where this platform remembers none (`MEMO`), hashed now, so a lookup keyed on it
     /// still finds what earlier checks recorded
     pub fn known_exe_digest(&self, path: &Path) -> Option<String> {
-        self.known_digest(path, MEMO)
+        self.known_digest(path, MEMO, true)
     }
 
-    fn known_digest(&self, path: &Path, memo: bool) -> Option<String> {
+    /// Side-effect-free variant of [`Self::known_exe_digest`] for speculative runs: never
+    /// touches memo timestamps or mutates session protection
+    pub fn known_exe_digest_readonly(&self, path: &Path) -> Option<String> {
+        self.known_digest(path, MEMO, false)
+    }
+
+    fn known_digest(&self, path: &Path, memo: bool, touch: bool) -> Option<String> {
         if !memo {
-            return self.digest(path, false);
+            return self.compute_digest(path, false).map(|d| d.digest);
         }
         let id = file_identity(path)?;
         let memo_path = self.digest_memo(&id);
@@ -387,26 +423,28 @@ impl Cache {
         let (who, digest) = text.split_once('\n')?;
         let ok = who == id && digest.len() == 64;
         if ok {
-            touch_if_stale(&memo_path, modified);
-            self.protect(&memo_path);
+            if touch {
+                touch_if_stale(&memo_path, modified);
+                self.protect(&memo_path);
+            }
             Some(digest.to_string())
         } else {
             None
         }
     }
 
-    /// Lowercase hex SHA-256 of the executable at `path`, or `None` when it cannot be read or
-    /// is a script (`#!`), whose bytes say nothing about the program it runs. Hashing a
-    /// generator of several megabytes took longer than the rest of a warm check, so the digest
-    /// is remembered under `digests/` by the file's identity (`file_identity`), which any write
-    /// to the file changes
-    pub fn exe_digest(&self, path: &Path) -> Option<String> {
-        self.digest(path, MEMO)
+    /// Computes the executable's digest without writing to `digests/` or running eviction, so a
+    /// speculative run can return it in memory and publish only if selected
+    pub fn compute_exe_digest(&self, path: &Path) -> Option<ComputedDigest> {
+        self.compute_digest(path, MEMO)
     }
 
-    fn digest(&self, path: &Path, memo: bool) -> Option<String> {
-        if memo && let Some(d) = self.known_digest(path, true) {
-            return Some(d);
+    fn compute_digest(&self, path: &Path, memo: bool) -> Option<ComputedDigest> {
+        if memo && let Some(digest) = self.known_digest(path, true, false) {
+            return Some(ComputedDigest {
+                digest,
+                memo_id: None,
+            });
         }
         let id = memo.then(|| file_identity(path)).flatten();
         let bytes = std::fs::read(path).ok()?;
@@ -416,16 +454,45 @@ impl Cache {
         let digest = hash_bytes(&bytes);
         // the file may have changed while it was read, so the memo is kept only when its
         // identity is still the one read before
-        if let Some(id) = id
-            && file_identity(path).as_deref() == Some(id.as_str())
-        {
-            let memo_path = self.digest_memo(&id);
-            if write_atomic(&memo_path, format!("{id}\n{digest}").as_bytes()).is_ok() {
-                self.protect(&memo_path);
-                self.evict();
-            }
+        let memo_id = id.filter(|id| file_identity(path).as_deref() == Some(id.as_str()));
+        Some(ComputedDigest { digest, memo_id })
+    }
+
+    /// Writes a previously computed digest memo to `digests/` without running eviction,
+    /// returning true when a file was written
+    pub fn publish_exe_digest(&self, computed: &ComputedDigest) -> bool {
+        let Some(id) = &computed.memo_id else {
+            return false;
+        };
+        let memo_path = self.digest_memo(id);
+        if write_atomic(&memo_path, format!("{id}\n{}", computed.digest).as_bytes()).is_ok() {
+            self.protect(&memo_path);
+            true
+        } else {
+            false
         }
-        Some(digest)
+    }
+
+    /// Lowercase hex SHA-256 of the executable at `path`, or `None` when it cannot be read or
+    /// is a script (`#!`), whose bytes say nothing about the program it runs. Hashing a
+    /// generator of several megabytes took longer than the rest of a warm check, so the digest
+    /// is remembered under `digests/` by the file's identity (`file_identity`), which any write
+    /// to the file changes
+    #[cfg(test)]
+    pub fn exe_digest(&self, path: &Path) -> Option<String> {
+        self.digest(path, MEMO)
+    }
+
+    #[cfg(test)]
+    fn digest(&self, path: &Path, memo: bool) -> Option<String> {
+        if memo && let Some(d) = self.known_digest(path, true, true) {
+            return Some(d);
+        }
+        let computed = self.compute_digest(path, memo)?;
+        if self.publish_exe_digest(&computed) {
+            self.evict();
+        }
+        Some(computed.digest)
     }
 
     fn digest_memo(&self, id: &str) -> PathBuf {
@@ -455,18 +522,27 @@ impl Cache {
         Ok(Scratch(dir))
     }
 
-    /// Holds the lock for runtime `hash` until dropped, serializing writes and stale-tree
-    /// replacement for that runtime directory across processes
-    pub fn runtime_lock(&self, hash: &str) -> Result<File> {
+    /// Holds the shared use lock for runtime `hash` (`runtime-<hash>.lock`) until dropped, so
+    /// no concurrent warpspec of another version can evict `bundled/<hash>/` or `runtime/<hash>/`
+    /// while this process reads them
+    pub fn runtime_use_lock(&self, hash: &str) -> Result<File> {
         std::fs::create_dir_all(&self.root)
             .wrap_err_with(|| format!("create {}", self.root.display()))?;
         let path = self.root.join(runtime_lock_name(hash));
-        let file = File::options()
-            .create(true)
-            .truncate(false)
-            .write(true)
-            .open(&path)
-            .wrap_err_with(|| format!("open {}", path.display()))?;
+        let file = open_lock_file(&path)?;
+        file.lock_shared()
+            .wrap_err_with(|| format!("lock {}", path.display()))?;
+        Ok(file)
+    }
+
+    /// Holds the exclusive install lock for runtime `hash` (`runtime-<hash>.install.lock`) until
+    /// dropped, serializing concurrent repairs of `bundled/<hash>/` or `runtime/<hash>/` without
+    /// conflicting with long-lived shared readers on `runtime-<hash>.lock`
+    pub fn runtime_install_lock(&self, hash: &str) -> Result<File> {
+        std::fs::create_dir_all(&self.root)
+            .wrap_err_with(|| format!("create {}", self.root.display()))?;
+        let path = self.root.join(runtime_install_lock_name(hash));
+        let file = open_lock_file(&path)?;
         file.lock()
             .wrap_err_with(|| format!("lock {}", path.display()))?;
         Ok(file)
@@ -522,8 +598,35 @@ pub fn entry_root(root: &Path, path: &Path) -> Option<PathBuf> {
     }
 }
 
+/// An executable's SHA-256 digest and its memo identity, computed without writing to the
+/// cache so a speculative run can return it in memory and publish only if selected
+#[derive(Clone, Debug)]
+pub struct ComputedDigest {
+    pub digest: String,
+    memo_id: Option<String>,
+}
+
+/// Opens (creating) a lock file at `path`, refusing symlinks and non-regular files
+fn open_lock_file(path: &Path) -> Result<File> {
+    if let Ok(meta) = std::fs::symlink_metadata(path)
+        && !meta.is_file()
+    {
+        return Err(eyre!("{} is not a regular file", path.display()));
+    }
+    File::options()
+        .create(true)
+        .truncate(false)
+        .write(true)
+        .open(path)
+        .wrap_err_with(|| format!("open {}", path.display()))
+}
+
 pub fn runtime_lock_name(hash: &str) -> String {
     format!("{RUNTIME_LOCK_PREFIX}{hash}{LOCK_SUFFIX}")
+}
+
+pub fn runtime_install_lock_name(hash: &str) -> String {
+    format!("{RUNTIME_LOCK_PREFIX}{hash}.install{LOCK_SUFFIX}")
 }
 
 pub const MODELS: &str = "models";
@@ -650,7 +753,10 @@ impl Area {
         let runtime_lock = name
             .strip_prefix(RUNTIME_LOCK_PREFIX)
             .and_then(|n| n.strip_suffix(LOCK_SUFFIX))
-            .is_some_and(|h| is_hex(h, 16));
+            .is_some_and(|h| {
+                let h = h.strip_suffix(".install").unwrap_or(h);
+                is_hex(h, 16)
+            });
         if name == BUILD_LOCK || name == IN_USE_LOCK || name == EVICT_LOCK || runtime_lock {
             Self::Locks
         } else {
@@ -744,11 +850,11 @@ impl Retention {
     }
 }
 
-/// The area of `name`, a child of the top-level directory `top` (at `dir`): `top`'s own when
-/// its name and file kind are ones warpspec writes there, `Locks` for a lock, and `Other` for
-/// anything else (including symlinks, special files, or a user's file), so `clean`, `prune`
-/// and auto-eviction delete only what warpspec wrote
-pub fn child_area(top: &str, dir: &Path, name: &str, kind: FileKind) -> Area {
+/// The area of `name`, a child of the top-level directory `top`: `top`'s own when its name
+/// and file kind are ones warpspec writes there, `Locks` for a lock, and `Other` for anything
+/// else (including symlinks, special files, or a user's file), so `clean`, `prune` and
+/// auto-eviction delete only what warpspec wrote
+pub fn child_area(top: &str, name: &str, kind: FileKind) -> Area {
     if kind == FileKind::Special {
         return Area::Other;
     }
@@ -773,10 +879,9 @@ pub fn child_area(top: &str, dir: &Path, name: &str, kind: FileKind) -> Area {
         CODE => is_file && code_cache::is_cache_file(name),
         TARGETS | RUNTIME | BUNDLED => is_dir && is_hex(name, 16),
         OXIDE_TARGETS => is_dir && name.strip_prefix("sm_").is_some_and(is_digits),
-        // a cargo target directory, which cargo tags; an untagged `target/` is not ours
-        LEGACY_TARGET => {
-            std::fs::symlink_metadata(dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file())
-        }
+        // legacy `target/` is classified atomically as one tree by `is_legacy_target`, never
+        // child-by-child, so its marker cannot be separated from its build artifacts
+        LEGACY_TARGET => false,
         PTX | CUDA => is_file && is_kernel_file(name),
         NVRTC if is_file && name == NVRTC_INSTALL_LOCK => return Area::Locks,
         NVRTC => is_dir && is_nvrtc_dir(name),
@@ -796,14 +901,13 @@ pub fn child_area(top: &str, dir: &Path, name: &str, kind: FileKind) -> Area {
 /// Classifies one child of `top` into its [`Area`] and [`Retention`] policy
 pub fn classify_child(
     top: &str,
-    dir: &Path,
     name: &str,
     kind: FileKind,
     modified: Option<SystemTime>,
     now: SystemTime,
     versions: &ActiveVersions,
 ) -> (Area, Retention) {
-    let area = child_area(top, dir, name, kind);
+    let area = child_area(top, name, kind);
     if !area.is_managed() {
         return (area, Retention::NeverEvict);
     }
@@ -841,6 +945,129 @@ pub fn classify_child(
         _ => Retention::Lru,
     };
     (area, retention)
+}
+
+/// Whether `target_dir` (`<root>/target`) is provably warpspec's legacy shared runner build
+/// directory and contains no foreign top-level files or non-release build profiles.
+///
+/// Refuses any directory beside a `Cargo.toml` (a Rust project root), any symlink, any
+/// unexpected top-level entry (such as `debug/` or a user's file), and any Cargo `target/`
+/// that lacks warpspec's `tla-gpu-host` release artifacts
+pub fn is_legacy_target(root: &Path, target_dir: &Path) -> bool {
+    if !matches!(
+        std::fs::symlink_metadata(root.join("Cargo.toml")),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound
+    ) {
+        return false;
+    }
+    if !std::fs::symlink_metadata(target_dir).is_ok_and(|m| m.is_dir()) {
+        return false;
+    }
+    if !std::fs::symlink_metadata(target_dir.join("CACHEDIR.TAG")).is_ok_and(|m| m.is_file()) {
+        return false;
+    }
+    let Ok(entries) = std::fs::read_dir(target_dir) else {
+        return false;
+    };
+    let mut found_host = false;
+    for item in entries {
+        let Ok(item) = item else {
+            return false;
+        };
+        let Ok(ft) = item.file_type() else {
+            return false;
+        };
+        let kind = FileKind::of(ft);
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let path = item.path();
+        match (kind, name) {
+            (FileKind::File, "CACHEDIR.TAG" | ".rustc_info.json" | ".cargo-lock") => {}
+            (FileKind::Dir, "tmp") => {}
+            (FileKind::Dir, "release") => {
+                if has_host_artifact(&path) {
+                    found_host = true;
+                }
+            }
+            (FileKind::Dir, triple) if is_target_triple(triple) => {
+                if !is_legacy_triple_dir(&path, &mut found_host) {
+                    return false;
+                }
+            }
+            _ => return false,
+        }
+    }
+    found_host
+}
+
+fn is_target_triple(name: &str) -> bool {
+    name.contains('-')
+        && !name.starts_with('-')
+        && !name.ends_with('-')
+        && name
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+}
+
+fn is_legacy_triple_dir(dir: &Path, found_host: &mut bool) -> bool {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return false;
+    };
+    let mut saw_release = false;
+    for item in entries {
+        let Ok(item) = item else {
+            return false;
+        };
+        let Ok(ft) = item.file_type() else {
+            return false;
+        };
+        let kind = FileKind::of(ft);
+        let name = item.file_name();
+        let Some(name) = name.to_str() else {
+            return false;
+        };
+        let path = item.path();
+        match (kind, name) {
+            (FileKind::Dir, "release") => {
+                saw_release = true;
+                if has_host_artifact(&path) {
+                    *found_host = true;
+                }
+            }
+            (FileKind::Dir, "tmp") => {}
+            (FileKind::File, ".rustc_info.json" | ".cargo-lock") => {}
+            _ => return false,
+        }
+    }
+    saw_release
+}
+
+/// Whether `release_dir` holds warpspec's `tla-gpu-host` release binary, dep-info, or
+/// Cargo fingerprint directory
+fn has_host_artifact(release_dir: &Path) -> bool {
+    for file in ["tla-gpu-host", "tla-gpu-host.exe", "tla-gpu-host.d"] {
+        if std::fs::symlink_metadata(release_dir.join(file)).is_ok_and(|m| m.is_file()) {
+            return true;
+        }
+    }
+    let fp = release_dir.join(".fingerprint");
+    if std::fs::symlink_metadata(&fp).is_ok_and(|m| m.is_dir())
+        && let Ok(entries) = std::fs::read_dir(&fp)
+    {
+        for entry in entries.flatten() {
+            if entry.file_type().ok().map(FileKind::of) == Some(FileKind::Dir)
+                && entry
+                    .file_name()
+                    .to_str()
+                    .is_some_and(|n| n.starts_with("tla-gpu-host-"))
+            {
+                return true;
+            }
+        }
+    }
+    false
 }
 
 /// Splits `<base>.partial-<pid>` into `(base, true)`, or `(name, false)` otherwise
@@ -1075,14 +1302,14 @@ mod tests {
         let cache = Cache::for_test(dir.path().join("cache"));
         let exe = dir.path().join("tla-gpu-gen");
         std::fs::write(&exe, b"generator one").unwrap();
-        assert_eq!(cache.known_digest(&exe, true), None);
+        assert_eq!(cache.known_digest(&exe, true, true), None);
         let one = cache.digest(&exe, true).unwrap();
         assert_eq!(
             one,
             "a738335ecd000a6b220df198f739ba0da3a23e8124749c2384fd3d1ac6fcff31"
         );
         assert_eq!(
-            cache.known_digest(&exe, true).as_deref(),
+            cache.known_digest(&exe, true, true).as_deref(),
             Some(one.as_str())
         );
 
@@ -1091,7 +1318,7 @@ mod tests {
         // coarse clock may leave unchanged
         std::fs::write(&exe, b"generator two").unwrap();
         #[cfg(unix)]
-        assert_eq!(cache.known_digest(&exe, true), None);
+        assert_eq!(cache.known_digest(&exe, true, true), None);
         let two = "8b955764476ffd9487a715966495f11c70277882af5f7e61df78aca27bf7fd0d";
         #[cfg(unix)]
         assert_eq!(cache.digest(&exe, true).as_deref(), Some(two));
@@ -1099,7 +1326,7 @@ mod tests {
         // with no memo, as on Windows, the digest is hashed up front, so a lookup keyed on it
         // still hits, and nothing is remembered
         let bare = Cache::for_test(dir.path().join("bare"));
-        assert_eq!(bare.known_digest(&exe, false).as_deref(), Some(two));
+        assert_eq!(bare.known_digest(&exe, false, true).as_deref(), Some(two));
         assert_eq!(bare.digest(&exe, false).as_deref(), Some(two));
         assert!(!bare.root.join("digests").exists());
 

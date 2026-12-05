@@ -588,7 +588,7 @@ pub struct AfterCheck {
     pub spec: PathBuf,
     pub cfg: PathBuf,
     pub flags: GenFlags,
-    pub bundled: PathBuf,
+    pub bundled: crate::runtime::Bundled,
     pub cache: crate::cache::Cache,
 }
 
@@ -618,7 +618,8 @@ impl AfterCheck {
         for lib in absolute(&self.flags.lib_first) {
             cmd.arg("--lib-first").arg(lib);
         }
-        for lib in lib_dirs(&self.flags, &self.bundled) {
+        let bundled_dir = self.bundled.modules_dir();
+        for lib in lib_dirs(&self.flags, &bundled_dir) {
             cmd.arg("--lib").arg(lib);
         }
         let output = crate::proc::output(&mut cmd)

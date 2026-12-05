@@ -35,7 +35,19 @@ pub fn key_of(name: &str) -> Option<&str> {
 pub fn acquire_shared(model_dir: &Path) -> io::Result<File> {
     let path = path_for(model_dir);
     if let Some(parent) = path.parent() {
-        std::fs::create_dir_all(parent)?;
+        match std::fs::symlink_metadata(parent) {
+            Ok(m) if !m.is_dir() => {
+                return Err(io::Error::new(
+                    ErrorKind::InvalidInput,
+                    format!("{} is not a directory", parent.display()),
+                ));
+            }
+            Ok(_) => {}
+            Err(e) if e.kind() == ErrorKind::NotFound => {
+                std::fs::create_dir_all(parent)?;
+            }
+            Err(e) => return Err(e),
+        }
     }
     for _ in 0..ATTEMPTS {
         let file = open(&path)?;
@@ -62,9 +74,12 @@ pub struct Exclusive {
 
 impl Exclusive {
     /// Takes `model_dir`'s lock exclusively without waiting: None while any check holds it, or
-    /// when the lock path is not a regular file this can lock safely
+    /// when the models directory or lock path is a symlink or non-regular file
     pub fn try_acquire(model_dir: &Path) -> Option<Self> {
         let path = path_for(model_dir);
+        if !path.parent().is_some_and(is_real_dir) {
+            return None;
+        }
         let file = open(&path).ok()?;
         file.try_lock().ok()?;
         is_current(&file, &path).then_some(Self {
@@ -85,13 +100,23 @@ impl Exclusive {
     }
 }
 
-/// Removes lock files under `models/` whose model directory is gone and that no check holds
+/// Removes lock files under `models/` whose model directory is gone and that no check holds.
+/// Never follows a symlink standing in for `models/` or for a lock entry
 pub fn sweep_orphans(root: &Path) {
     let dir = root.join(MODELS);
+    if !is_real_dir(&dir) {
+        return;
+    }
     let Ok(entries) = std::fs::read_dir(&dir) else {
         return;
     };
     for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if ft.is_symlink() || !ft.is_file() {
+            continue;
+        }
         let name = entry.file_name();
         let Some(key) = name.to_str().and_then(key_of) else {
             continue;
@@ -102,11 +127,16 @@ pub fn sweep_orphans(root: &Path) {
         }
         if let Some(lock) = Exclusive::try_acquire(&model_dir) {
             // a check may have created the directory between the look above and the lock
-            if std::fs::symlink_metadata(&model_dir).is_err() {
+            if is_real_dir(&dir) && std::fs::symlink_metadata(&model_dir).is_err() {
                 lock.release_removed();
             }
         }
     }
+}
+
+/// Whether `path` is a real directory, never following a symlink
+fn is_real_dir(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir())
 }
 
 /// Opens the lock file at `path`, creating it, refusing anything but a regular file so a
@@ -201,5 +231,25 @@ mod tests {
         assert!(acquire_shared(&model_dir).is_err());
         assert!(Exclusive::try_acquire(&model_dir).is_none());
         assert_eq!(std::fs::read_to_string(&target).unwrap(), "x");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_symlink_at_models_dir_is_never_followed_by_sweep_or_locks() {
+        let t = tempfile::tempdir().unwrap();
+        let root = t.path().join("cache");
+        std::fs::create_dir_all(&root).unwrap();
+        let outside = t.path().join("outside");
+        std::fs::create_dir_all(&outside).unwrap();
+        let witness = outside.join(format!("{KEY}.lock"));
+        std::fs::write(&witness, "outside lock\n").unwrap();
+        std::os::unix::fs::symlink(&outside, root.join("models")).unwrap();
+
+        sweep_orphans(&root);
+        assert_eq!(std::fs::read_to_string(&witness).unwrap(), "outside lock\n");
+        let model_dir = root.join("models").join(KEY);
+        assert!(acquire_shared(&model_dir).is_err());
+        assert!(Exclusive::try_acquire(&model_dir).is_none());
+        assert_eq!(std::fs::read_to_string(&witness).unwrap(), "outside lock\n");
     }
 }

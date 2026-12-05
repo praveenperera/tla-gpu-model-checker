@@ -99,13 +99,36 @@ pub fn scan(root: &Root) -> io::Result<Vec<Entry>> {
         // not followed: a symlink is one entry of its own
         let kind = FileKind::of(item.file_type()?);
         match (kind, Area::of_dir(&top)) {
+            // legacy `target/` is classified atomically as one build unit when it carries
+            // warpspec ownership evidence, else kept whole as `other`
+            (FileKind::Dir, Some(_)) if top == cache::LEGACY_TARGET => {
+                let area = if cache::is_legacy_target(dir, &path) {
+                    Area::Build
+                } else {
+                    Area::Other
+                };
+                entries.push(entry(area, top, path));
+            }
             // an area directory holds one entry per child
             (FileKind::Dir, Some(_)) => {
-                for child in std::fs::read_dir(&path)? {
-                    let child = child?;
+                let children = match std::fs::read_dir(&path) {
+                    Ok(rd) => rd,
+                    Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                    Err(e) => return Err(e),
+                };
+                for child in children {
+                    let child = match child {
+                        Ok(c) => c,
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
                     let name = child.file_name().to_string_lossy().into_owned();
-                    let child_kind = FileKind::of(child.file_type()?);
-                    let area = cache::child_area(&top, &path, &name, child_kind);
+                    let child_kind = match child.file_type() {
+                        Ok(ft) => FileKind::of(ft),
+                        Err(e) if e.kind() == io::ErrorKind::NotFound => continue,
+                        Err(e) => return Err(e),
+                    };
+                    let area = cache::child_area(&top, &name, child_kind);
                     entries.push(entry(area, top.clone(), child.path()));
                 }
             }
@@ -295,10 +318,12 @@ pub struct Status {
     pub areas: Vec<AreaStatus>,
 }
 
-/// What the cache at `root` holds
+/// What the cache at `root` holds, derived from a single measured traversal so total,
+/// per-area, managed and non-evicted counters always agree within one response
 pub fn status(root: &Root) -> io::Result<Status> {
     let entries = scan(root)?;
     let mut by_area: BTreeMap<Area, (u64, u64, u64, BTreeSet<String>)> = BTreeMap::new();
+    let mut managed_bytes = 0u64;
     let mut non_evicted_bytes = 0u64;
     let mut nvrtc_bytes = 0u64;
     for e in &entries {
@@ -314,22 +339,15 @@ pub fn status(root: &Root) -> io::Result<Status> {
             e.top.clone()
         };
         a.3.insert(top);
-        if !e.area.is_managed() {
+        if e.area.is_managed() {
+            managed_bytes = managed_bytes.saturating_add(e.bytes);
+        } else {
             non_evicted_bytes = non_evicted_bytes.saturating_add(e.bytes);
             if e.area == Area::Nvrtc {
                 nvrtc_bytes = nvrtc_bytes.saturating_add(e.bytes);
             }
         }
     }
-    // the bytes write-time eviction and `prune` hold to the cap, by their own definition
-    let managed_bytes = match root {
-        Root::Dir(dir) => cache::evict::total_bytes(&cache::evict::managed_entries(
-            dir,
-            SystemTime::now(),
-            &ActiveVersions::current(),
-        )),
-        Root::Missing(_) => 0,
-    };
     let total_res = CachePolicy::resolve_total(None);
     let code_res = CachePolicy::resolve_code();
     let cap = CapStatus::from_result(total_res.clone());
@@ -571,8 +589,10 @@ pub fn clean(root: &Root, areas: &[Area]) -> io::Result<Clean> {
     for e in scan(root)?.into_iter().filter(|e| areas.contains(&e.area)) {
         remove(&e, &mut out.removed, &mut out.failed);
     }
-    // the locks of the models just removed, which no check holds under the in-use lock
-    cache::model_lock::sweep_orphans(dir);
+    // sweep orphan model locks only when models are actually in scope
+    if areas.contains(&Area::Models) {
+        cache::model_lock::sweep_orphans(dir);
+    }
     // the area directories go too once nothing else is left in them
     for top in areas.iter().flat_map(|a| a.dirs()) {
         let _ = std::fs::remove_dir(dir.join(top));
@@ -758,7 +778,6 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
         }),
     }
     let cutoff = |age: Duration| now.checked_sub(age).unwrap_or(UNIX_EPOCH);
-    let mut removed_legacy = false;
     for (_, e) in candidates {
         let evict = match limit {
             Limit::MaxAge(a) => e.modified.is_none_or(|m| m < cutoff(a.age)),
@@ -773,9 +792,6 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
             };
         if gone {
             total = total.saturating_sub(e.bytes);
-            if !dry_run && e.top == cache::LEGACY_TARGET {
-                removed_legacy = true;
-            }
         } else {
             out.remaining_count = out.remaining_count.saturating_add(1);
             out.remaining_bytes = out.remaining_bytes.saturating_add(e.bytes);
@@ -784,9 +800,6 @@ pub fn prune(root: &Root, limit: Limit, dry_run: bool, now: SystemTime) -> io::R
     if let Root::Dir(dir) = root
         && !dry_run
     {
-        if removed_legacy {
-            let _ = std::fs::remove_dir(dir.join(cache::LEGACY_TARGET));
-        }
         cache::model_lock::sweep_orphans(dir);
     }
     out.removed_count = out.removed.len() as u64;

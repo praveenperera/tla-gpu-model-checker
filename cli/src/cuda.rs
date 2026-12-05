@@ -514,20 +514,28 @@ fn compile_ptx(
     });
     match compiled {
         Ok(Ok(Ok((kernels, live)))) => {
+            // protect and evict for any file actually written before returning a liveness
+            // refusal or compile error, so a search PTX write still enforces the cache cap
+            if let Some(dir) = &cache_dir {
+                cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
+            }
+            let live_written = match &live {
+                Some(Ok(Ok(l))) => {
+                    if let Some(dir) = &cache_dir {
+                        cache.protect(&dir.join(format!("{}.ptx", l.key)));
+                    }
+                    l.cache_written
+                }
+                _ => false,
+            };
+            if cache_dir.is_some() && (kernels.cache_written() || live_written) {
+                cache.evict();
+            }
             // the liveness kernels go with the search's, refused as one
             let live = match live.transpose()?.transpose() {
                 Ok(live) => live,
                 Err(refused) => return Ok(Err(refused)),
             };
-            if let Some(dir) = &cache_dir {
-                cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
-                if let Some(l) = &live {
-                    cache.protect(&dir.join(format!("{}.ptx", l.key)));
-                }
-                if !kernels.cached() || live.as_ref().is_some_and(|l| !l.cached) {
-                    cache.evict();
-                }
-            }
             Ok(Ok(Compiled {
                 kernels,
                 live,
@@ -615,7 +623,7 @@ fn compile_nvrtc(
     if let Some(dir) = &cache_dir {
         cache.protect(&dir.join(format!("{}.cubin", kernels.key())));
         cache.protect(&dir.join(format!("{}.ptx", kernels.key())));
-        if !kernels.cached() {
+        if kernels.cache_written() {
             cache.evict();
         }
     }

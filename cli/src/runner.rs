@@ -257,15 +257,21 @@ pub fn ensure(plan: &BuildPlan) -> Result<Runner, BuildError> {
     }
     let start = Instant::now();
     let model = plan.model_dir.join("model.rs");
+    let _shared;
     let (host_dir, features) = match plan.gpu {
-        // the shared tree is written the first time a runner is built from it
-        None => (
-            crate::runtime::shared(plan.cache)
-                .map_err(|e| io("write the runtime sources", e))?
-                .host_dir(),
-            "sweep,lean",
-        ),
-        Some(tc) => (gpu_build::tree(plan, tc, &model)?.host_dir(), "gpu,sweep"),
+        // the shared tree is written the first time a runner is built from it, and its
+        // shared runtime lock stays held through the build
+        None => {
+            let tree = crate::runtime::shared(plan.cache)
+                .map_err(|e| io("write the runtime sources", e))?;
+            let dir = tree.host_dir();
+            _shared = Some(tree);
+            (dir, "sweep,lean")
+        }
+        Some(tc) => {
+            _shared = None;
+            (gpu_build::tree(plan, tc, &model)?.host_dir(), "gpu,sweep")
+        }
     };
 
     let list = plan.model_dir.join("models.rs");

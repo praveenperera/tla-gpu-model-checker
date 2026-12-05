@@ -703,6 +703,15 @@ pub(crate) fn prepare(
     let gen_bin = generator::locate()?;
     let cache = Cache::locate_with(opts.cache_dir.as_deref(), opts.cache_max)
         .map_err(|e| usage(format!("{e:#}")))?;
+    // protect the active runtime's rustc build target before early cache writes (`bundled/`,
+    // `digests/`, `inputs/`, `models/`) whenever this check may compile a rustc runner, so
+    // incremental builds reuse compiled dependencies instead of evicting them right before
+    // `runner::ensure`; released once a non-rustc backend (JIT / direct GPU) takes the check
+    let planned_target = (!opts.no_cache && opts.cpu_backend != CpuBackendChoice::Jit)
+        .then(|| cache.target_dir(runtime::hash()));
+    if let Some(target) = &planned_target {
+        cache.protect(target);
+    }
     let bundled =
         runtime::bundled(&cache).map_err(|e| Stop::new(StopKind::Build, format!("{e:#}")))?;
     *after = Some(AfterCheck {
@@ -710,7 +719,7 @@ pub(crate) fn prepare(
         spec: inputs.spec.clone(),
         cfg: inputs.cfg.clone(),
         flags: opts.generator.clone(),
-        bundled: bundled.modules_dir(),
+        bundled: bundled.clone(),
         cache: cache.clone(),
     });
 
@@ -724,7 +733,7 @@ pub(crate) fn prepare(
         gen_bin,
         inputs: inputs.clone(),
         flags: opts.generator.clone(),
-        modules: bundled.modules_dir(),
+        bundled,
         cache: cache.clone(),
         no_cache: opts.no_cache,
     };
@@ -790,9 +799,16 @@ pub(crate) fn prepare(
     // a CPU check lowers the model for the zero-rustc backend unless rustc is asked for
     let zero = matches!(backend, Backend::Cpu) && opts.cpu_backend.wants_lowering();
     // the CPU's generation beside the probe is this check's when the probe fell back to it
-    // and it skipped nothing; otherwise this check's own run prints and writes, once. A GPU
-    // check drops it, which stops its generator rather than waiting out its run
-    let generation = match speculative.filter(|_| zero).and_then(Speculative::finish) {
+    // and it skipped nothing; its deferred cache writes publish only now that the CPU path is
+    // selected. Otherwise this check's own run prints and writes, once. A GPU check drops the
+    // speculative thread without touching the cache
+    let generation = match speculative
+        .filter(|_| zero)
+        .and_then(Speculative::finish)
+        .and_then(|outcome| match outcome {
+            Ok(g) => adopt_speculative(g, &plan, &backend, zero).map(Ok),
+            Err(f) => Some(Err(f)),
+        }) {
         Some(g) => g,
         None => generate_for(&plan, &backend, zero, Run::Check),
     };
@@ -801,6 +817,7 @@ pub(crate) fn prepare(
         generated,
         model_src,
         inputs_hit,
+        pending: _,
     } = match generation {
         Ok(g) => g,
         // TLC prints what came before the ASSUME it stops on
@@ -889,7 +906,12 @@ pub(crate) fn prepare(
     let (backend, metal_found) = match crate::metal::stage(
         opts, &files.msl, &model_src, pipelines, report, backend, &cache,
     )? {
-        crate::metal::Stage::Done(v) => return Ok(Prep::Done(v)),
+        crate::metal::Stage::Done(v) => {
+            if let Some(target) = &planned_target {
+                cache.unprotect(target);
+            }
+            return Ok(Prep::Done(v));
+        }
         crate::metal::Stage::Then(b) => (b, None),
         crate::metal::Stage::Trace(f) => (Backend::Cpu, Some(f)),
     };
@@ -898,7 +920,12 @@ pub(crate) fn prepare(
     // a GPU's failure stands through the CPU rerun that traces it, whichever GPU found it
     let (backend, cuda_found) =
         match crate::cuda::stage(opts, &files.cu, &model_src, report, backend, &cache)? {
-            crate::cuda::Stage::Done(v) => return Ok(Prep::Done(v)),
+            crate::cuda::Stage::Done(v) => {
+                if let Some(target) = &planned_target {
+                    cache.unprotect(target);
+                }
+                return Ok(Prep::Done(v));
+            }
             crate::cuda::Stage::Then(b, f) => (b, f.or(metal_found)),
         };
 
@@ -922,6 +949,13 @@ pub(crate) fn prepare(
         } else {
             cache.model_dir(&key)
         };
+        if !opts.no_cache
+            && let Backend::Gpu(tc) = &backend
+            && tc.oxide().is_some()
+        {
+            cache.protect(&cache.oxide_target_dir(&tc.arch));
+        }
+        let mut wrote_model = false;
         if !opts.no_cache {
             // the model's lock comes before its directory, so no other check evicts it
             // while it is written or used
@@ -934,6 +968,7 @@ pub(crate) fn prepare(
                 .and_then(|()| store_model(&model_dir, &model_src, &inputs));
             match stored {
                 Ok(wrote) => {
+                    wrote_model = wrote;
                     if wrote {
                         cache.evict();
                     }
@@ -968,7 +1003,17 @@ pub(crate) fn prepare(
                 }
             };
             match stage {
-                ZeroStage::Run(p) => break (p, key, model_dir),
+                ZeroStage::Run(p) => {
+                    // rustc will not run for this check; release the planned target protection
+                    // and enforce the cap if this run wrote new cache entries while it was held
+                    if let Some(target) = &planned_target {
+                        cache.unprotect(target);
+                        if !p.cached || wrote_model || !inputs_hit {
+                            cache.evict();
+                        }
+                    }
+                    break (p, key, model_dir);
+                }
                 ZeroStage::Rustc(why) => why_rustc = why,
             }
         }
@@ -1045,14 +1090,14 @@ pub(crate) fn prepare(
 }
 
 /// What generating the model reads, owned so that the CPU's generation can run on a thread
-/// beside the GPU probe
+/// beside the GPU probe while keeping the bundled modules' shared runtime lock alive
 #[derive(Clone)]
 struct GenPlan {
     gen_bin: PathBuf,
     inputs: Inputs,
     flags: GenFlags,
-    /// The bundled modules, the generator's last `--lib`
-    modules: PathBuf,
+    /// The bundled modules and their shared runtime lock, the generator's last `--lib`
+    bundled: runtime::Bundled,
     cache: Cache,
     no_cache: bool,
 }
@@ -1067,6 +1112,17 @@ struct GenFiles {
     eligible: PathBuf,
 }
 
+/// Cache writes and hits a speculative generation defers until the CPU path is selected
+#[derive(Default)]
+struct PendingPublish {
+    /// Executable digest computed in memory, to be written under `digests/` once selected
+    digest: Option<cache::ComputedDigest>,
+    /// Input record key to publish under `inputs/` once selected
+    input_record: Option<String>,
+    /// Recorded input key that hit read-only during speculative lookup, to claim/touch once selected
+    recorded_hit: Option<String>,
+}
+
 /// A model generated for a backend, by the generator or recorded from an earlier check
 struct Generation {
     files: GenFiles,
@@ -1076,6 +1132,7 @@ struct Generation {
     model_src: PathBuf,
     /// A recorded generation stood in for the generator
     inputs_hit: bool,
+    pending: PendingPublish,
 }
 
 /// The CPU's generation running beside the GPU probe. Dropped unused, it kills the generator
@@ -1117,6 +1174,61 @@ impl Drop for Speculative {
     }
 }
 
+/// Publishes the deferred cache writes of an accepted speculative generation on the selected
+/// CPU path, or re-verifies and claims a speculative `inputs/` hit under its model lock
+fn adopt_speculative(
+    mut g: Generation,
+    plan: &GenPlan,
+    backend: &Backend,
+    zero: bool,
+) -> Option<Generation> {
+    if g.inputs_hit {
+        let hit_key = g.pending.recorded_hit.take()?;
+        let dir = plan.cache.model_dir(&runner::cache_key(
+            &recorded_arch(backend, &g.generated)?,
+            &g.generated.digest,
+            &runtime::shared_host_dir(&plan.cache),
+        ));
+        // claim the model before reusing it; if another process evicted it while the GPU probe
+        // was pending, discard the speculative hit and regenerate cleanly
+        plan.cache.claim_model(&dir).ok()?;
+        let model = dir.join("model.rs");
+        let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);
+        let usable = model.is_file()
+            && (!zero
+                || g.generated.gpu_blockers.as_ref().is_some_and(|b| {
+                    !b.is_empty() || g.generated.lowered.as_deref().is_some_and(lowered)
+                }));
+        if !usable {
+            return None;
+        }
+        // refresh/protect the recorded input now that this warm hit is selected
+        let _ = plan.cache.recorded(&hit_key);
+        return Some(g);
+    }
+    publish_generation_cache(&plan.cache, &g.generated, &mut g.pending);
+    Some(g)
+}
+
+/// Writes any deferred digest memo and input record to `cache`, running write-time eviction
+/// at most once if either actually wrote a file
+fn publish_generation_cache(cache: &Cache, generated: &Generated, pending: &mut PendingPublish) {
+    let mut wrote = false;
+    if let Some(computed) = pending.digest.take()
+        && cache.publish_exe_digest(&computed)
+    {
+        wrote = true;
+    }
+    if let Some(input_key) = pending.input_record.take()
+        && cache.record_without_evict(&input_key, generated).is_ok()
+    {
+        wrote = true;
+    }
+    if wrote {
+        cache.evict();
+    }
+}
+
 /// The model for `backend`, lowered for the zero-rustc backend when `zero`: a recorded
 /// generation whose model is still cached stands in for the generator when the inputs are
 /// unchanged; otherwise the generator writes into scratch space and the cache is keyed on
@@ -1128,7 +1240,9 @@ fn generate_for(
     zero: bool,
     run: Run,
 ) -> Result<Generation, generator::Failed> {
+    let speculative = matches!(run, Run::Speculative(_));
     let cache = &plan.cache;
+    let modules = plan.bundled.modules_dir();
     let scratch = cache.scratch("gen").map_err(|e| {
         generator::Failed::from(Verdict::from(Stop::new(StopKind::Usage, format!("{e:#}"))))
     })?;
@@ -1153,7 +1267,7 @@ fn generate_for(
             &plan.inputs.spec,
             &plan.inputs.cfg,
             &plan.flags,
-            &plan.modules,
+            &modules,
             zero.then_some(Lowering::Lir),
         )
     };
@@ -1162,28 +1276,40 @@ fn generate_for(
         .then(input_key)
         .flatten();
     // the generator's digest names the record: remembered (or hashed now where the platform
-    // remembers none), or, the first time this cache meets the generator, hashed on a thread
-    // while the generator runs, since nothing can be recorded under a digest not yet known
-    let known_digest = before
-        .as_ref()
-        .and_then(|_| cache.known_exe_digest(&plan.gen_bin));
+    // remembers none), or, the first time this cache meets the generator, hashed in memory on
+    // a thread while the generator runs so speculative runs never write to the cache or wait
+    // on `evict.lock`
+    let known_digest = before.as_ref().and_then(|_| {
+        if speculative {
+            cache.known_exe_digest_readonly(&plan.gen_bin)
+        } else {
+            cache.known_exe_digest(&plan.gen_bin)
+        }
+    });
     let digest_task = (before.is_some() && known_digest.is_none()).then(|| {
         let (cache, bin) = (cache.clone(), plan.gen_bin.clone());
-        std::thread::spawn(move || cache.exe_digest(&bin))
+        std::thread::spawn(move || cache.compute_exe_digest(&bin))
     });
     let recorded = before
         .as_ref()
         .zip(known_digest.as_deref())
-        .and_then(|(k, d)| cache.recorded(&k.key(d)))
-        .and_then(|g| {
+        .and_then(|(k, d)| {
+            let full_key = k.key(d);
+            let g = if speculative {
+                cache.recorded_readonly(&full_key)?
+            } else {
+                cache.recorded(&full_key)?
+            };
             let dir = cache.model_dir(&runner::cache_key(
                 &recorded_arch(backend, &g)?,
                 &g.digest,
                 &runtime::shared_host_dir(cache),
             ));
-            // held before the model is looked at, so no other check evicts it between this
-            // look and the check's use of it
-            cache.claim_model(&dir).ok()?;
+            if !speculative {
+                // held before the model is looked at, so no other check evicts it between this
+                // look and the check's use of it
+                cache.claim_model(&dir).ok()?;
+            }
             let model = dir.join("model.rs");
             // a lowering the record says succeeded must be in the model's directory
             let lowered = |hash: &str| zero_rustc::ModelFiles::cached(&dir, hash).holds(hash);
@@ -1192,14 +1318,19 @@ fn generate_for(
                     || g.gpu_blockers.as_ref().is_some_and(|b| {
                         !b.is_empty() || g.lowered.as_deref().is_some_and(lowered)
                     }));
-            usable.then_some((g, model))
+            usable.then_some((g, model, full_key))
         });
-    if let Some((generated, model_src)) = recorded {
+    if let Some((generated, model_src, full_key)) = recorded {
         return Ok(Generation {
             files,
             generated,
             model_src,
             inputs_hit: true,
+            pending: PendingPublish {
+                digest: None,
+                input_record: None,
+                recorded_hit: speculative.then_some(full_key),
+            },
         });
     }
     let (effects, cancel) = match run {
@@ -1220,7 +1351,7 @@ fn generate_for(
         lowering,
         &plan.flags,
         &effects,
-        &plan.modules,
+        &modules,
         cancel,
     )?;
     // the record only saves the next check the generator run, so failing to write it fails
@@ -1228,18 +1359,30 @@ fn generate_for(
     // key must still match afterwards
     // a generation that read the environment or a file, printed or wrote one must run again
     // on the next check, as TLC does all of that each time it starts
-    if let Some(k) = &before
-        && generated.effects.is_empty()
-        && let Some(digest) = known_digest.or_else(|| digest_task?.join().ok().flatten())
-        && input_key().as_ref() == Some(k)
-    {
-        let _ = cache.record(&k.key(&digest), &generated);
+    let computed_digest = digest_task.and_then(|t| t.join().ok().flatten());
+    let digest = known_digest
+        .as_deref()
+        .or_else(|| computed_digest.as_ref().map(|d| d.digest.as_str()));
+    let input_record = before
+        .as_ref()
+        .filter(|_| generated.effects.is_empty())
+        .zip(digest)
+        .filter(|(k, _)| input_key().as_ref() == Some(*k))
+        .map(|(k, d)| k.key(d));
+    let mut pending = PendingPublish {
+        digest: computed_digest,
+        input_record,
+        recorded_hit: None,
+    };
+    if !speculative {
+        publish_generation_cache(cache, &generated, &mut pending);
     }
     Ok(Generation {
         model_src: files.out.clone(),
         files,
         generated,
         inputs_hit: false,
+        pending,
     })
 }
 
@@ -1287,6 +1430,7 @@ fn lower_for_cpu(
     let effects = EffectMode::Skip {
         replay: first.io_record.clone(),
     };
+    let modules = plan.bundled.modules_dir();
     let g = generator::generate(
         &plan.gen_bin,
         &plan.inputs.spec,
@@ -1296,7 +1440,7 @@ fn lower_for_cpu(
         Some((Lowering::Lir, &files.lir)),
         &plan.flags,
         &effects,
-        &plan.modules,
+        &modules,
         None,
     )
     .map_err(|f| {
