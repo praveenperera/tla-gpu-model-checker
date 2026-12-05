@@ -926,6 +926,24 @@ fn custom_cargo_roots_are_cargos() {
     );
     assert_eq!(std::fs::read(&exe).unwrap(), before);
 
+    // invoking the same symlinked bin/ by bare name through PATH must also detect Cargo
+    let path_env = match std::env::var_os("PATH") {
+        Some(existing) => std::env::join_paths(
+            std::iter::once(linked.join("bin")).chain(std::env::split_paths(&existing)),
+        )
+        .unwrap(),
+        None => std::env::join_paths([linked.join("bin")]).unwrap(),
+    };
+    let out = upgrade_cmd(&server, Path::new("warpspec"), t.path(), &["--yes"])
+        .env("PATH", &path_env)
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(stderr.contains("managed by cargo"), "{}", text(&out));
+    assert!(stderr.contains(&want), "{}", text(&out));
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
+
     // CARGO_INSTALL_ROOT with no records yet
     let root = t.path().join("env-root");
     let exe = install(&root.join("bin"));
@@ -945,6 +963,55 @@ fn custom_cargo_roots_are_cargos() {
         std::fs::read_to_string(&exe).unwrap(),
         fake_binary("warpspec", "99.0.0")
     );
+}
+
+/// A hoisted npm workspace install names the workspace member depending on warpspec, or gives
+/// `--workspace=<member>` guidance when multiple members depend on it
+#[cfg(unix)]
+#[test]
+fn hoisted_npm_workspace_upgrade_names_member() {
+    let server = Server::start();
+    let t = tmp();
+    let ws = t.path().join("workspace");
+    let exe = install(&ws.join("node_modules/@warpspec/linux-x64-gnu"));
+    let before = std::fs::read(&exe).unwrap();
+    std::fs::create_dir_all(ws.join("packages/tool")).unwrap();
+    std::fs::write(
+        ws.join("package.json"),
+        r#"{"private":true,"workspaces":["packages/*"]}"#,
+    )
+    .unwrap();
+    std::fs::write(
+        ws.join("packages/tool/package.json"),
+        r#"{"name":"tool","version":"1.0.0","dependencies":{"warpspec":"0.2.1"}}"#,
+    )
+    .unwrap();
+
+    let out = upgrade(&server, &exe, t.path(), &["--version", "v0.1.0"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("npm install --workspace=tool warpspec@0.1.0"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
+
+    std::fs::create_dir_all(ws.join("packages/other")).unwrap();
+    std::fs::write(
+        ws.join("packages/other/package.json"),
+        r#"{"name":"other","version":"1.0.0","dependencies":{"warpspec":"0.2.1"}}"#,
+    )
+    .unwrap();
+    let out = upgrade(&server, &exe, t.path(), &["--version", "v0.1.0"]);
+    assert_eq!(out.status.code(), Some(1), "{}", text(&out));
+    let stderr = String::from_utf8_lossy(&out.stderr);
+    assert!(
+        stderr.contains("npm install --workspace=<member> warpspec@0.1.0 (members: other, tool)"),
+        "{}",
+        text(&out)
+    );
+    assert_eq!(std::fs::read(&exe).unwrap(), before);
 }
 
 /// A release must bring a generator that runs, unless its warpspec has one built in; either

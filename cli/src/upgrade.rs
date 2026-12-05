@@ -329,8 +329,25 @@ enum NpmScope {
         project: PathBuf,
         manifest: Manifest,
     },
+    /// A hoisted dependency in an npm workspace root's node_modules
+    Workspace {
+        root: PathBuf,
+        target: WorkspaceTarget,
+    },
     /// npx's cache, which `npx warpspec@latest` refreshes
     Npx,
+}
+
+/// Which workspace member(s) declare warpspec when it is hoisted to the workspace root
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum WorkspaceTarget {
+    /// Exactly one workspace member declares warpspec in its package.json
+    Member(String),
+    /// Multiple members (or root plus members) declare warpspec, or none could be matched
+    Ambiguous {
+        includes_root: bool,
+        members: Vec<String>,
+    },
 }
 
 /// Whether a local npm install's directory has a package.json that records it
@@ -398,6 +415,32 @@ impl Owner {
                     shell_quote(project)
                 )
             }
+            Self::Npm(NpmScope::Workspace { root, target }) => match target {
+                WorkspaceTarget::Member(member) => format!(
+                    "cd {} && npm install --workspace={} {npm_spec}",
+                    shell_quote(root),
+                    shell_quote(Path::new(member))
+                ),
+                WorkspaceTarget::Ambiguous {
+                    includes_root,
+                    members,
+                } => {
+                    let base = format!(
+                        "cd {} && npm install --workspace=<member> {npm_spec}",
+                        shell_quote(root)
+                    );
+                    if members.is_empty() {
+                        base
+                    } else if *includes_root {
+                        format!(
+                            "{base} (workspace root and members: {})",
+                            members.join(", ")
+                        )
+                    } else {
+                        format!("{base} (members: {})", members.join(", "))
+                    }
+                }
+            },
             Self::Npm(NpmScope::Npx) => format!("npx {npm_spec}"),
         }
     }
@@ -461,7 +504,7 @@ impl Install {
         let env = Env::current();
         let place = Place {
             dir: dir.clone(),
-            invoked: invoked_dirs(&invoked),
+            invoked: invoked_dirs(&invoked, &exe),
         };
         let owner = owner_of(&place, &env);
         Ok(Self { exe, dir, owner })
@@ -469,19 +512,95 @@ impl Install {
 }
 
 /// The directories this binary was started from before symlinks were resolved: the one
-/// `current_exe` names (already resolved on Linux) and argv[0]'s, when it names a path. A
-/// cargo root reached through a linked bin/ keeps its records beside the link
-fn invoked_dirs(current: &Path) -> Vec<PathBuf> {
-    let argv0 = std::env::args_os()
-        .next()
-        .map(PathBuf::from)
-        .filter(|p| p.components().count() > 1);
-    let argv0 = argv0.and_then(|p| std::path::absolute(p).ok());
+/// `current_exe` names (already resolved on Linux) and argv[0]'s, whether it names a path or
+/// a bare command found on PATH. A cargo root reached through a linked bin/ keeps its records
+/// beside the link
+fn invoked_dirs(current: &Path, canonical_exe: &Path) -> Vec<PathBuf> {
+    let argv0 = std::env::args_os().next().and_then(|raw| {
+        resolve_argv0(
+            Path::new(&raw),
+            canonical_exe,
+            std::env::var_os("PATH").as_deref(),
+            std::env::var_os("PATHEXT").as_deref(),
+        )
+    });
     [Some(current.to_path_buf()), argv0]
         .into_iter()
         .flatten()
         .filter_map(|p| p.parent().map(Path::to_path_buf))
         .collect()
+}
+
+/// Resolves `argv0` without following symlinks on its parent directory, returning the path only
+/// when it resolves to `canonical_exe`
+fn resolve_argv0(
+    argv0: &Path,
+    canonical_exe: &Path,
+    path_env: Option<&std::ffi::OsStr>,
+    pathext_env: Option<&std::ffi::OsStr>,
+) -> Option<PathBuf> {
+    let matches_exe =
+        |cand: &Path| std::fs::canonicalize(cand).ok().as_deref() == Some(canonical_exe);
+    if argv0.components().count() > 1 {
+        let abs = std::path::absolute(argv0).ok()?;
+        return matches_exe(&abs).then_some(abs);
+    }
+    if !matches!(
+        argv0.components().next(),
+        Some(std::path::Component::Normal(_))
+    ) {
+        return None;
+    }
+    let path_env = path_env?;
+    for dir in std::env::split_paths(path_env) {
+        for cand in path_candidates(&dir, argv0, pathext_env) {
+            if is_executable_file(&cand) && matches_exe(&cand) {
+                return std::path::absolute(&cand).ok();
+            }
+        }
+    }
+    None
+}
+
+/// Candidate paths for a bare command name in one PATH directory
+fn path_candidates(dir: &Path, name: &Path, pathext_env: Option<&std::ffi::OsStr>) -> Vec<PathBuf> {
+    #[cfg(not(windows))]
+    {
+        let _ = pathext_env;
+        vec![dir.join(name)]
+    }
+    #[cfg(windows)]
+    {
+        let mut out = Vec::new();
+        out.push(dir.join(name));
+        let default = std::ffi::OsStr::new(".COM;.EXE;.BAT;.CMD");
+        let raw = pathext_env.filter(|v| !v.is_empty()).unwrap_or(default);
+        let raw_text = raw.to_string_lossy();
+        for ext in raw_text.split(';').filter(|e| !e.is_empty()) {
+            let mut file = name.as_os_str().to_os_string();
+            file.push(ext);
+            out.push(dir.join(file));
+        }
+        out
+    }
+}
+
+fn is_executable_file(path: &Path) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    if !meta.is_file() {
+        return false;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        meta.permissions().mode() & 0o111 != 0
+    }
+    #[cfg(not(unix))]
+    {
+        true
+    }
 }
 
 /// Where the installed binary is: its canonical directory, and the directories it was invoked
@@ -645,7 +764,14 @@ fn npm_scope(parent: PathBuf, names: &[&std::ffi::OsStr]) -> NpmScope {
     if names.iter().any(|n| *n == "_npx") {
         return NpmScope::Npx;
     }
-    if parent.join("package.json").is_file() {
+    let manifest_path = parent.join("package.json");
+    if manifest_path.is_file() {
+        if let Some(target) = npm_workspace_target(&parent, &manifest_path) {
+            return NpmScope::Workspace {
+                root: parent,
+                target,
+            };
+        }
         return NpmScope::Local {
             project: parent,
             manifest: Manifest::PackageJson,
@@ -671,6 +797,222 @@ fn npm_scope(parent: PathBuf, names: &[&std::ffi::OsStr]) -> NpmScope {
             manifest: Manifest::Absent,
         },
     }
+}
+
+/// Identifies the workspace member(s) depending on warpspec when `manifest_path` defines npm
+/// workspaces; returns None when the project is not a workspace root or only the root itself
+/// depends on warpspec
+fn npm_workspace_target(root: &Path, manifest_path: &Path) -> Option<WorkspaceTarget> {
+    let text = std::fs::read_to_string(manifest_path).ok()?;
+    let pkg: serde_json::Value = serde_json::from_str(&text).ok()?;
+    let patterns = workspace_patterns(&pkg)?;
+    if patterns.is_empty() {
+        return None;
+    }
+    let root_depends = package_depends_on_warpspec(&pkg);
+    let members = find_warpspec_workspace_members(root, &patterns);
+    match (root_depends, members.as_slice()) {
+        (true, []) => None,
+        (false, [only]) => Some(WorkspaceTarget::Member(only.clone())),
+        (includes_root, _) => Some(WorkspaceTarget::Ambiguous {
+            includes_root,
+            members,
+        }),
+    }
+}
+
+fn workspace_patterns(pkg: &serde_json::Value) -> Option<Vec<String>> {
+    let list = match pkg.get("workspaces")? {
+        serde_json::Value::Array(arr) => arr,
+        serde_json::Value::Object(map) => map.get("packages")?.as_array()?,
+        _ => return None,
+    };
+    Some(
+        list.iter()
+            .filter_map(|v| v.as_str().map(str::to_owned))
+            .collect(),
+    )
+}
+
+fn package_depends_on_warpspec(pkg: &serde_json::Value) -> bool {
+    ["dependencies", "devDependencies", "optionalDependencies"]
+        .iter()
+        .any(|section| {
+            pkg.get(*section)
+                .and_then(serde_json::Value::as_object)
+                .is_some_and(|deps| deps.contains_key(BIN))
+        })
+}
+
+fn find_warpspec_workspace_members(root: &Path, patterns: &[String]) -> Vec<String> {
+    let mut positives = Vec::new();
+    let mut negatives = Vec::new();
+    for raw in patterns {
+        if let Some(rest) = raw.strip_prefix('!') {
+            let segs = normalize_pattern(rest);
+            if !segs.is_empty() {
+                negatives.push(segs);
+            }
+        } else {
+            let segs = normalize_pattern(raw);
+            if !segs.is_empty() {
+                positives.push(segs);
+            }
+        }
+    }
+
+    let mut dirs = BTreeSet::new();
+    for pat in &positives {
+        collect_matching_dirs(root, root, pat, &mut dirs);
+    }
+
+    let mut selectors = BTreeSet::new();
+    for dir in dirs {
+        let Ok(rel) = dir.strip_prefix(root) else {
+            continue;
+        };
+        let rel_segs: Vec<String> = rel
+            .components()
+            .filter_map(|c| match c {
+                std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+                _ => None,
+            })
+            .collect();
+        let rel_refs: Vec<&str> = rel_segs.iter().map(String::as_str).collect();
+        if negatives.iter().any(|neg| segments_match(neg, &rel_refs)) {
+            continue;
+        }
+        let Ok(text) = std::fs::read_to_string(dir.join("package.json")) else {
+            continue;
+        };
+        let Ok(pkg) = serde_json::from_str::<serde_json::Value>(&text) else {
+            continue;
+        };
+        if package_depends_on_warpspec(&pkg) {
+            let selector = pkg
+                .get("name")
+                .and_then(serde_json::Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .unwrap_or_else(|| rel_refs.join("/"));
+            selectors.insert(selector);
+        }
+    }
+    selectors.into_iter().collect()
+}
+
+fn normalize_pattern(raw: &str) -> Vec<&str> {
+    let mut trimmed = raw.trim();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    trimmed
+        .trim_end_matches('/')
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .collect()
+}
+
+fn collect_matching_dirs(
+    root: &Path,
+    current: &Path,
+    segments: &[&str],
+    out: &mut BTreeSet<PathBuf>,
+) {
+    let Some((&head, tail)) = segments.split_first() else {
+        if current != root && current.join("package.json").is_file() {
+            out.insert(current.to_path_buf());
+        }
+        return;
+    };
+    if head == "**" {
+        collect_matching_dirs(root, current, tail, out);
+        let Ok(entries) = std::fs::read_dir(current) else {
+            return;
+        };
+        for entry in entries.flatten() {
+            let Ok(ft) = entry.file_type() else {
+                continue;
+            };
+            if !ft.is_dir() {
+                continue;
+            }
+            let name = entry.file_name();
+            if name == "node_modules" || name == ".git" {
+                continue;
+            }
+            collect_matching_dirs(root, &entry.path(), segments, out);
+        }
+        return;
+    }
+    if !head.contains('*') && !head.contains('?') {
+        if head == ".." || head == "node_modules" || head == ".git" {
+            return;
+        }
+        let next = current.join(head);
+        if next.is_dir() {
+            collect_matching_dirs(root, &next, tail, out);
+        }
+        return;
+    }
+    let Ok(entries) = std::fs::read_dir(current) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let Ok(ft) = entry.file_type() else {
+            continue;
+        };
+        if !ft.is_dir() {
+            continue;
+        }
+        let name = entry.file_name();
+        if name == "node_modules" || name == ".git" {
+            continue;
+        }
+        if wildcard_match(head, &name.to_string_lossy()) {
+            collect_matching_dirs(root, &entry.path(), tail, out);
+        }
+    }
+}
+
+fn segments_match(pattern: &[&str], path: &[&str]) -> bool {
+    match (pattern.split_first(), path.split_first()) {
+        (None, None) => true,
+        (Some((&"**", pat_tail)), _) => {
+            segments_match(pat_tail, path)
+                || (!path.is_empty() && segments_match(pattern, &path[1..]))
+        }
+        (Some((&pat_head, pat_tail)), Some((&path_head, path_tail))) => {
+            wildcard_match(pat_head, path_head) && segments_match(pat_tail, path_tail)
+        }
+        _ => false,
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let p: Vec<char> = pattern.chars().collect();
+    let t: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0, 0);
+    let mut star: Option<(usize, usize)> = None;
+    while ti < t.len() {
+        if pi < p.len() && (p[pi] == '?' || p[pi] == t[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < p.len() && p[pi] == '*' {
+            star = Some((pi, ti));
+            pi += 1;
+        } else if let Some((star_pi, star_ti)) = star {
+            pi = star_pi + 1;
+            ti = star_ti + 1;
+            star = Some((star_pi, ti));
+        } else {
+            return false;
+        }
+    }
+    while pi < p.len() && p[pi] == '*' {
+        pi += 1;
+    }
+    pi == p.len()
 }
 
 /// Where a release's metadata and assets come from
@@ -1347,18 +1689,73 @@ struct Swapped {
     backup: Option<PathBuf>,
 }
 
+/// How moving a staged binary into place failed
+#[derive(Debug)]
+struct SwapError {
+    message: String,
+    /// Whether the original binary is still at its destination (or did not exist)
+    intact: bool,
+}
+
+/// Moves `dest` to `backup_path` before renaming `staged` into `dest`, as Windows requires for
+/// a running executable. If the second rename fails, tries to move the backup back and reports
+/// both errors and the backup path when restoration fails too
+#[cfg(any(not(unix), test))]
+fn swap_via_backup_with<F>(
+    staged: &Path,
+    dest: &Path,
+    backup_path: PathBuf,
+    mut rename: F,
+) -> Result<Option<PathBuf>, SwapError>
+where
+    F: FnMut(&Path, &Path) -> std::io::Result<()>,
+{
+    let backup = if dest.exists() {
+        rename(dest, &backup_path).map_err(|e| SwapError {
+            message: format!("move {} aside: {e}", dest.display()),
+            intact: true,
+        })?;
+        Some(backup_path)
+    } else {
+        None
+    };
+    if let Err(e) = rename(staged, dest) {
+        if let Some(b) = &backup
+            && let Err(restore_err) = rename(b, dest)
+        {
+            return Err(SwapError {
+                message: format!(
+                    "replace {}: {e}; also failed to restore {} from {}: {restore_err}",
+                    dest.display(),
+                    dest.display(),
+                    b.display()
+                ),
+                intact: false,
+            });
+        }
+        return Err(SwapError {
+            message: format!("replace {}: {e}", dest.display()),
+            intact: true,
+        });
+    }
+    Ok(backup)
+}
+
 impl Swapped {
     /// Unix renames over `dest` atomically; the old file stays reachable through a hard link
     /// (or a copy where links fail) so a rollback can put it back
     #[cfg(unix)]
-    fn install(staged: &Staged) -> Result<Self, String> {
+    fn install(staged: &Staged) -> Result<Self, SwapError> {
         let dest = &staged.dest;
         let backup = if dest.is_file() {
             let backup = Spare::Previous.path(dest);
             let _ = std::fs::remove_file(&backup);
             std::fs::hard_link(dest, &backup)
                 .or_else(|_| std::fs::copy(dest, &backup).map(|_| ()))
-                .map_err(|e| format!("keep a copy of {}: {e}", dest.display()))?;
+                .map_err(|e| SwapError {
+                    message: format!("keep a copy of {}: {e}", dest.display()),
+                    intact: true,
+                })?;
             Some(backup)
         } else {
             None
@@ -1367,7 +1764,10 @@ impl Swapped {
             if let Some(b) = &backup {
                 let _ = std::fs::remove_file(b);
             }
-            return Err(format!("replace {}: {e}", dest.display()));
+            return Err(SwapError {
+                message: format!("replace {}: {e}", dest.display()),
+                intact: true,
+            });
         }
         Ok(Self {
             dest: dest.clone(),
@@ -1379,22 +1779,14 @@ impl Swapped {
     /// file moves to this upgrade's own spare name (removed by the next upgrade if it is still
     /// running at commit) and the new one takes its name
     #[cfg(not(unix))]
-    fn install(staged: &Staged) -> Result<Self, String> {
+    fn install(staged: &Staged) -> Result<Self, SwapError> {
         let dest = &staged.dest;
-        let old = Spare::Previous.path(dest);
-        let backup = if dest.exists() {
-            std::fs::rename(dest, &old)
-                .map_err(|e| format!("move {} aside: {e}", dest.display()))?;
-            Some(old)
-        } else {
-            None
-        };
-        if let Err(e) = std::fs::rename(&staged.path, dest) {
-            if let Some(b) = &backup {
-                let _ = std::fs::rename(b, dest);
-            }
-            return Err(format!("replace {}: {e}", dest.display()));
-        }
+        let backup = swap_via_backup_with(
+            &staged.path,
+            dest,
+            Spare::Previous.path(dest),
+            std::fs::rename,
+        )?;
         Ok(Self {
             dest: dest.clone(),
             backup,
@@ -1412,7 +1804,10 @@ impl Swapped {
             }
             None => std::fs::remove_file(&self.dest),
         };
-        restored.map_err(|e| format!("restore {}: {e}", self.dest.display()))
+        restored.map_err(|e| match &self.backup {
+            Some(b) => format!("restore {} from {}: {e}", self.dest.display(), b.display()),
+            None => format!("remove {}: {e}", self.dest.display()),
+        })
     }
 
     /// Drops the old binary; on Windows a running one stays as its spare until the next upgrade
@@ -1423,12 +1818,27 @@ impl Swapped {
     }
 }
 
+fn format_pair_failure(bin_err: SwapError, gen_rollback: Result<(), String>) -> String {
+    match gen_rollback {
+        Ok(()) if bin_err.intact => format!("{}; nothing was replaced", bin_err.message),
+        Ok(()) => bin_err.message,
+        Err(r) => format!(
+            "{}; {r}, so tla-gpu-gen is from the new release",
+            bin_err.message
+        ),
+    }
+}
+
 /// Moves the staged generator, then warpspec, into place; when warpspec fails, the generator
 /// is rolled back, so both old binaries stay. A process killed between the two renames leaves
 /// the new generator beside the old warpspec, which repeating the same command (with the same
 /// `--version TAG`, if it named one) completes
 fn install_pair(generator: Option<Staged>, bin: Staged) -> Result<(), String> {
-    let gen_swap = generator.as_ref().map(Swapped::install).transpose()?;
+    let gen_swap = generator
+        .as_ref()
+        .map(Swapped::install)
+        .transpose()
+        .map_err(|e| e.message)?;
     match Swapped::install(&bin) {
         Ok(bin_swap) => {
             bin_swap.commit();
@@ -1437,10 +1847,10 @@ fn install_pair(generator: Option<Staged>, bin: Staged) -> Result<(), String> {
             }
             Ok(())
         }
-        Err(e) => match gen_swap.map(Swapped::rollback).transpose() {
-            Ok(_) => Err(format!("{e}; nothing was replaced")),
-            Err(r) => Err(format!("{e}; {r}, so tla-gpu-gen is from the new release")),
-        },
+        Err(e) => {
+            let rollback = gen_swap.map(Swapped::rollback).transpose().map(|_| ());
+            Err(format_pair_failure(e, rollback))
+        }
     }
 }
 
@@ -1932,5 +2342,250 @@ mod tests {
         assert!(t.triple().contains('-'));
         assert_eq!(Target::WindowsX64.archive_ext(), "zip");
         assert_eq!(Target::MacArm64.archive_ext(), "tar.gz");
+    }
+
+    /// A bare argv[0] resolves through PATH without following symlinks on its parent directory,
+    /// so Cargo records beside a symlinked bin/ are still found
+    #[cfg(unix)]
+    #[test]
+    fn argv0_resolves_through_path_without_following_bin_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let t = tempfile::tempdir().unwrap();
+        let shared = t.path().join("shared/bin");
+        let root = t.path().join("root");
+        let decoy = t.path().join("decoy/bin");
+        std::fs::create_dir_all(&shared).unwrap();
+        std::fs::create_dir_all(&root).unwrap();
+        std::fs::create_dir_all(&decoy).unwrap();
+        std::os::unix::fs::symlink(&shared, root.join("bin")).unwrap();
+
+        let real_exe = shared.join("warpspec");
+        std::fs::write(&real_exe, "#!/bin/sh\n").unwrap();
+        std::fs::set_permissions(&real_exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let canonical = std::fs::canonicalize(&real_exe).unwrap();
+
+        // non-executable decoy earlier on PATH must be skipped
+        let decoy_exe = decoy.join("warpspec");
+        std::fs::write(&decoy_exe, "not executable").unwrap();
+        std::fs::set_permissions(&decoy_exe, std::fs::Permissions::from_mode(0o644)).unwrap();
+
+        let path_env = std::env::join_paths([&decoy, &root.join("bin")]).unwrap();
+        let resolved = resolve_argv0(Path::new("warpspec"), &canonical, Some(&path_env), None)
+            .expect("PATH entry should resolve to the running executable");
+        assert_eq!(resolved, root.join("bin/warpspec"));
+
+        std::fs::write(
+            root.join(".crates.toml"),
+            "[v1]\n\"warpspec 0.2.1\" = [\"warpspec\"]\n",
+        )
+        .unwrap();
+        let place = Place {
+            dir: canonical.parent().unwrap().to_path_buf(),
+            invoked: vec![resolved.parent().unwrap().to_path_buf()],
+        };
+        assert_eq!(
+            owner_of(&place, &env_with(Vec::new())),
+            Owner::Cargo { root }
+        );
+    }
+
+    /// Hoisted npm workspace installs name the workspace member depending on warpspec or give
+    /// workspace-aware guidance when multiple or no members match
+    #[test]
+    fn npm_workspace_targets_member_or_flags_ambiguity() {
+        let env = env_with(Vec::new());
+        let v = Version::parse("v0.3.0").unwrap();
+
+        let t = tempfile::tempdir().unwrap();
+        let ws = t.path().join("mono");
+        let bin_dir = ws.join("node_modules/@warpspec/linux-x64-gnu");
+        std::fs::create_dir_all(&bin_dir).unwrap();
+        std::fs::create_dir_all(ws.join("packages/tool")).unwrap();
+        std::fs::create_dir_all(ws.join("packages/ignored")).unwrap();
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/*","!packages/ignored"]}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/tool/package.json"),
+            r#"{"name":"@acme/tool","version":"1.0.0","dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/ignored/package.json"),
+            r#"{"name":"ignored","version":"1.0.0","dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+
+        let owner = owner_of(&at(&bin_dir), &env);
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Member("@acme/tool".to_owned()),
+            })
+        );
+        assert_eq!(
+            owner.upgrade_command(Wanted::Tag(&v)),
+            format!(
+                "cd {} && npm install --workspace=@acme/tool warpspec@0.3.0",
+                shell_quote(&ws)
+            )
+        );
+
+        // adding a second member depending on warpspec makes the target ambiguous
+        std::fs::create_dir_all(ws.join("packages/other")).unwrap();
+        std::fs::write(
+            ws.join("packages/other/package.json"),
+            r#"{"name":"other","version":"1.0.0","devDependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        let owner = owner_of(&at(&bin_dir), &env);
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Ambiguous {
+                    includes_root: false,
+                    members: vec!["@acme/tool".to_owned(), "other".to_owned()],
+                },
+            })
+        );
+        assert_eq!(
+            owner.upgrade_command(Wanted::Tag(&v)),
+            format!(
+                "cd {} && npm install --workspace=<member> warpspec@0.3.0 (members: @acme/tool, other)",
+                shell_quote(&ws)
+            )
+        );
+
+        // root also depending on warpspec notes both root and members
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/*","!packages/ignored"],"dependencies":{"warpspec":"0.2.1"}}"#,
+        )
+        .unwrap();
+        let owner = owner_of(&at(&bin_dir), &env);
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Ambiguous {
+                    includes_root: true,
+                    members: vec!["@acme/tool".to_owned(), "other".to_owned()],
+                },
+            })
+        );
+        assert!(
+            owner
+                .upgrade_command(Wanted::Latest)
+                .contains("workspace root and members: @acme/tool, other")
+        );
+
+        // when only the root depends on warpspec, a plain root install is exact
+        std::fs::write(
+            ws.join("packages/tool/package.json"),
+            r#"{"name":"@acme/tool","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        std::fs::write(
+            ws.join("packages/other/package.json"),
+            r#"{"name":"other","version":"1.0.0"}"#,
+        )
+        .unwrap();
+        assert_eq!(
+            owner_of(&at(&bin_dir), &env),
+            Owner::Npm(NpmScope::Local {
+                project: ws.clone(),
+                manifest: Manifest::PackageJson,
+            })
+        );
+
+        // workspace root with no direct warpspec dependency anywhere still instructs --workspace
+        std::fs::write(
+            ws.join("package.json"),
+            r#"{"private":true,"workspaces":["packages/*","!packages/ignored"]}"#,
+        )
+        .unwrap();
+        let owner = owner_of(&at(&bin_dir), &env);
+        assert_eq!(
+            owner,
+            Owner::Npm(NpmScope::Workspace {
+                root: ws.clone(),
+                target: WorkspaceTarget::Ambiguous {
+                    includes_root: false,
+                    members: Vec::new(),
+                },
+            })
+        );
+        assert_eq!(
+            owner.upgrade_command(Wanted::Tag(&v)),
+            format!(
+                "cd {} && npm install --workspace=<member> warpspec@0.3.0",
+                shell_quote(&ws)
+            )
+        );
+    }
+
+    /// Windows move-aside swap reports both the swap error and any restore error with the exact
+    /// backup path, and never claims nothing was replaced when restoration failed
+    #[test]
+    fn windows_swap_reports_restore_failure_and_backup_path() {
+        let t = tempfile::tempdir().unwrap();
+        let dest = t.path().join("warpspec.exe");
+        let staged = t.path().join(".warpspec.exe.upgrade-99");
+        let backup = t.path().join(".warpspec.exe.previous-99");
+        std::fs::write(&dest, "old").unwrap();
+
+        // second rename fails, restore succeeds -> intact
+        let mut step = 0;
+        let err = swap_via_backup_with(&staged, &dest, backup.clone(), |_, _| {
+            step += 1;
+            match step {
+                1 => Ok(()),
+                2 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "swap denied",
+                )),
+                3 => Ok(()),
+                _ => unreachable!(),
+            }
+        })
+        .unwrap_err();
+        assert!(err.intact);
+        assert!(err.message.contains("swap denied"), "{}", err.message);
+        let msg = format_pair_failure(err, Ok(()));
+        assert!(msg.contains("nothing was replaced"), "{msg}");
+
+        // second rename fails, restore ALSO fails -> not intact, names backup path and both errors
+        let mut step = 0;
+        let err = swap_via_backup_with(&staged, &dest, backup.clone(), |_, _| {
+            step += 1;
+            match step {
+                1 => Ok(()),
+                2 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "swap denied",
+                )),
+                3 => Err(std::io::Error::new(
+                    std::io::ErrorKind::PermissionDenied,
+                    "restore denied",
+                )),
+                _ => unreachable!(),
+            }
+        })
+        .unwrap_err();
+        assert!(!err.intact);
+        assert!(err.message.contains("swap denied"), "{}", err.message);
+        assert!(err.message.contains("restore denied"), "{}", err.message);
+        assert!(
+            err.message.contains(&backup.display().to_string()),
+            "{}",
+            err.message
+        );
+        let msg = format_pair_failure(err, Ok(()));
+        assert!(!msg.contains("nothing was replaced"), "{msg}");
     }
 }
