@@ -34,7 +34,7 @@ use serde_json::{Value, json};
 
 use super::{ERR_DEADLOCK, ERR_ENCODING, ERR_INVARIANT};
 use crate::check_err;
-use crate::generated::{Cause, GenArgs, GenSink, PrunedFail, SPEC_ERRORS, Spec, Stopped, first_failure};
+use crate::generated::{Cause, GenArgs, GenSink, PrunedFail, Raised, SPEC_ERRORS, Spec, Stopped, first_failure};
 use crate::liveness::{self, BehaviorViolation};
 use crate::trace::{self, PropertyKind, Target};
 
@@ -138,6 +138,9 @@ impl<St: Copy> Expansion<St> {
 }
 
 impl<St: Copy> GenSink<St> for Expansion<St> {
+    // it counts the successors, whatever their order
+    const PLACED: bool = false;
+
     fn generated(&mut self) {
         self.generated += 1;
     }
@@ -187,24 +190,6 @@ enum Fault<St> {
     Atom(Report),
 }
 
-/// The error a `[][A]_v` conjunct raised on a step, which TLC tells apart by its exit code
-#[derive(Clone, Copy)]
-enum Raised {
-    Assert,
-    Error,
-}
-
-impl Raised {
-    /// The error TLC raises for the model's fault, or `None` for one the encoding failed
-    fn of(f: Option<crate::generated::Fault>) -> Option<Self> {
-        match f? {
-            crate::generated::Fault::Assert => Some(Self::Assert),
-            crate::generated::Fault::Eval => Some(Self::Error),
-            crate::generated::Fault::Overflow => None,
-        }
-    }
-}
-
 /// A behavior that stopped the run: what failed it, its states up to the failing one, and
 /// where its trace ends. For an invariant or a `[][A]_v` conjunct the last state is the
 /// successor that failed it, for a temporal check the behavior's last, and otherwise the state
@@ -239,6 +224,14 @@ struct Tally {
 }
 
 impl Tally {
+    /// Counts a behavior that completed after `steps` steps
+    fn done(&mut self, steps: u64) {
+        self.completed += 1;
+        self.steps += steps;
+        self.max_depth = self.max_depth.max(steps);
+    }
+
+    /// Adds the totals of other behaviors
     fn add(&mut self, o: &Tally) {
         self.completed += o.completed;
         self.steps += o.steps;
@@ -466,11 +459,7 @@ fn run_walks<P: Spec>(plan: Plan<'_>, threads: NonZeroUsize) -> (Tally, Option<F
                         let mut out = BlockOut { block: b, tally: Tally::default(), failure: None };
                         for id in b * size..((b + 1) * size).min(plan.traces) {
                             match walk::<P>(plan, id, b, &stop, &mut out.tally, &mut path, &mut ex) {
-                                Walk::Done { steps } => {
-                                    out.tally.completed += 1;
-                                    out.tally.steps += steps;
-                                    out.tally.max_depth = out.tally.max_depth.max(steps);
-                                }
+                                Walk::Done { steps } => out.tally.done(steps),
                                 Walk::Failed(f) => {
                                     stop.fetch_min(b, Ordering::Relaxed);
                                     out.failure = Some(f);
@@ -518,7 +507,7 @@ fn replay<P: Spec>(plan: Plan<'_>, id: u64) -> Result<(Tally, Option<Failure<P::
     let mut ex = Expansion::new::<P>();
     Ok(match walk::<P>(plan, id, 0, &AtomicU64::new(u64::MAX), &mut tally, &mut path, &mut ex) {
         Walk::Done { steps } => {
-            (tally.completed, tally.steps, tally.max_depth) = (1, steps, steps);
+            tally.done(steps);
             (tally, None)
         }
         Walk::Failed(f) => (tally, Some(f)),
@@ -738,7 +727,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
         _ => None,
     };
     let trace = match target.filter(|_| traced) {
-        Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render::<P>(&p, inv, trace::PrunedChecks::Checked)) {
+        Some(t) => match failure_path::<P>(t, states, end, regs).and_then(|p| trace::render_simulation::<P>(&p, inv, trace::PrunedChecks::Checked)) {
             Ok(r) => Some(r),
             Err(e) => {
                 eprintln!("no counterexample trace: {e}");
@@ -749,7 +738,7 @@ fn stopped<P: Spec>(err: u64, code: u32, states: Vec<P::St>, end: End, regs: &[B
     };
 
     // TLC's simulator stops on an initial state's error with a code of its own, 255
-    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false })
+    Report::new(Stopped { cause, other: err & !SPEC_ERRORS, trace, fault, summary: Some(summary), initial: false, rebuild: None })
 }
 
 // the tests run compiled-in generated models, which a sweep build leaves out

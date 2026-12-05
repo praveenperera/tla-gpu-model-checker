@@ -8,7 +8,7 @@ use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
     Diagnostics, EvalError, Failure, Found, IntError, OverflowAt, OverflowSite, Raised, SimRun,
-    Stats, StoppedBfs, Verdict,
+    Stats, Verdict,
 };
 use crate::postcondition::PostconditionReport;
 use crate::runner::Simulate;
@@ -41,6 +41,26 @@ pub enum Mode {
 }
 
 impl Mode {
+    /// The mode of a check with these options: `--simulate`, else `--dfid`, else a full search
+    pub fn of(simulate: bool, dfid: bool) -> Self {
+        match (simulate, dfid) {
+            (true, _) => Self::Simulate,
+            (false, true) => Self::Dfid,
+            (false, false) => Self::Exhaustive,
+        }
+    }
+
+    /// Whether TLC checks its postconditions once a run in this mode ends: the cfg's
+    /// POSTCONDITIONs and `_POSSIBLE` predicates, `-postCondition` and `-dumpTrace`. Its
+    /// depth-first search (`DFIDModelChecker`) never calls `checkPostCondition`, so a false
+    /// one, or one naming an operator its module lacks, still completes there
+    pub fn checks_postconditions(self) -> bool {
+        match self {
+            Self::Exhaustive | Self::Simulate => true,
+            Self::Dfid => false,
+        }
+    }
+
     fn name(self) -> &'static str {
         match self {
             Self::Exhaustive => "exhaustive",
@@ -85,6 +105,44 @@ pub struct Timings {
     pub total_s: f64,
 }
 
+/// A counterexample state whose VIEW fails to evaluate under `-view`, where TLC stops
+/// printing the trace with that error
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ViewError {
+    /// The state's place in the trace, from 0, after at least one state that prints
+    pub state: std::num::NonZeroUsize,
+    /// TLC's error
+    pub message: String,
+}
+
+/// The error TLC raises as it prints a counterexample, rebuilding its last step from the
+/// state before it action by action: TLC keeps its verdict, prints the states before that
+/// step, then stops with the error, before its postconditions and `-dumpTrace` files
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Rebuild {
+    pub raised: crate::outcome::Raised,
+    /// TLC's error, or how warpspec describes it where it does not know TLC's text
+    pub message: String,
+}
+
+impl Rebuild {
+    /// The failure the runner names, described in warpspec's words until TLC's are known
+    pub fn of(raised: crate::outcome::Raised) -> Self {
+        let message = match raised {
+            crate::outcome::Raised::Assert => {
+                "The first argument of Assert evaluated to FALSE rebuilding the trace's last step."
+            }
+            crate::outcome::Raised::Error => {
+                "Evaluating the action of the trace's last step failed rebuilding that step."
+            }
+        };
+        Self {
+            raised,
+            message: message.to_string(),
+        }
+    }
+}
+
 /// Everything known about a check before its verdict
 #[derive(Debug)]
 pub struct Draft {
@@ -117,12 +175,21 @@ pub struct Draft {
     pub lasso_trace: Option<Value>,
     /// TLC-formatted counterexample trace text for human output
     pub trace_text: Option<String>,
+    /// The last state of `trace_text` prints with no newline after it, as TLC's `-view`
+    /// prints a VIEW value that is no tuple of the variables, so TLC prints the next line, or
+    /// closes the message, right after it
+    pub trace_bare_end: bool,
+    /// Where `-view` stops printing `trace_text`: the first state whose VIEW fails to
+    /// evaluate, as TLC stops printing there with that error
+    pub view_error: Option<ViewError>,
+    /// The error TLC raises printing the counterexample, after the states before its last
+    pub rebuild: Option<Rebuild>,
     /// The check ran with `--continue`, so the JSON report lists every failure
     pub continue_search: bool,
     /// What a `--dfid` search counted before a failure stopped it, which TLC reports
     pub stopped_dfid: Option<Stats>,
     /// Where a breadth-first search was when a failure stopped it, which TLC reports
-    pub stopped_bfs: Option<StoppedBfs>,
+    pub stopped_bfs: Option<crate::outcome::StopTotals>,
     /// What `--coverage` and `--dump-dot` reported
     pub diagnostics: Diagnostics,
     /// The cfg's ALIAS, which the traces are printed through
@@ -175,6 +242,9 @@ impl Draft {
             trace: None,
             lasso_trace: None,
             trace_text: None,
+            trace_bare_end: false,
+            view_error: None,
+            rebuild: None,
             continue_search: false,
             stopped_dfid: None,
             stopped_bfs: None,
@@ -215,8 +285,12 @@ impl Report {
                 json!({ "kind": "temporal", "property": property, "lasso": lasso }),
                 Value::Null,
             ),
-            Verdict::PostconditionFailed { postcondition, .. } => (
-                json!({ "kind": "postcondition", "property": postcondition }),
+            Verdict::PostconditionFailed {
+                kind,
+                postcondition,
+                ..
+            } => (
+                json!({ "kind": kind.name(), "property": postcondition }),
                 Value::Null,
             ),
             Verdict::Error(e) => {
@@ -248,6 +322,7 @@ impl Report {
                         ..
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
+                    EvalError::InitPossible { .. } => ("possible_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::Int { at, error } => (
@@ -511,7 +586,7 @@ impl Report {
                     println!("hint: {h}");
                 }
             }
-            Verdict::Violations { found, stats } => {
+            Verdict::Violations { found, stats, .. } => {
                 for f in found.all() {
                     match &f.trace_text {
                         Some(t) => println!("{t}\n"),
@@ -695,7 +770,7 @@ fn found_line(f: &Found) -> String {
             "A successor overflows the state encoding, or an action fails to evaluate, in"
                 .to_string()
         }
-        Failure::Next { action, raised } => {
+        Failure::Next { action, raised, .. } => {
             let with = action
                 .as_ref()
                 .map(|a| format!(" with action {a}"))
@@ -943,7 +1018,7 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
-        Verdict::Error(EvalError::Next { action, raised }) => {
+        Verdict::Error(EvalError::Next { action, raised, .. }) => {
             let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
             match raised {
                 Raised::Assert => format!("Error: The first argument of Assert evaluated to FALSE computing a successor{with}."),
@@ -955,6 +1030,9 @@ pub fn describe(v: &Verdict) -> String {
             Raised::Error => format!("Error: Evaluating action property {property} failed."),
         },
         Verdict::Error(EvalError::Init(m)) => format!("Error: {m}."),
+        Verdict::Error(EvalError::InitPossible { predicate, message }) => {
+            format!("Error: Evaluating _POSSIBLE {predicate} on an initial state failed: {message}.")
+        }
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: Some(a), .. })) => format!("Error: Encoding overflow computing a successor with action {a}: a value fell outside the state encoding, or evaluating the action or the cfg's VIEW failed."),
         Verdict::Error(EvalError::Int { at: OverflowAt::Invariant { name, initial: false }, error }) => format!("Error: Evaluating invariant {name} failed.\n{}", error.message()),
         Verdict::Error(EvalError::Int { error, .. }) => format!("Error: {}", error.message()),
@@ -1001,6 +1079,9 @@ pub fn eval_hint(
         ),
         (EvalError::Init(_), _) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),
+        ),
+        (EvalError::InitPossible { .. }, _) => Some(
+            "TLC evaluates the _POSSIBLE predicates on each initial state and stops computing them with this error too, before anything its search would find; fix the predicate".to_string(),
         ),
         (
             EvalError::Next {

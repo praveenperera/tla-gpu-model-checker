@@ -7597,7 +7597,9 @@ fn simulate_follows_tlcs_simulator_at_its_edges() {
     let text = stdout(&error(false));
     assert!(!text.contains("Deadlock"), "{text}");
     assert!(
-        text.contains("Error: Evaluating action Next failed computing a successor of state 1."),
+        text.contains(
+            "Error: Evaluating the CONSTRAINT failed on the successor of state 1 that action Next built."
+        ),
         "{text}"
     );
 
@@ -7928,7 +7930,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
     write(
         "Effects.tla",
         "---- MODULE Effects ----\nEXTENDS Naturals, TLC, Json\nVARIABLE x\n\
-         ASSUME PrintT(<<\"seed\", TLCGet(\"config\").seed>>)\n\
+         ASSUME PrintT(<<\"mode\", TLCGet(\"config\").mode>>)\n\
          ASSUME JsonSerialize(\"out.json\", <<1, 2>>)\n\
          ASSUME JsonDeserialize(\"out.json\") = <<1, 2>>\n\
          Init == x = 0\nNext == x' = (x + 1) % 4\n\
@@ -7956,7 +7958,7 @@ fn assume_effects_run_on_every_check_and_a_reached_write_stops_the_search() {
         assert_eq!(v["cache"]["inputs_hit"], false, "{v}");
         assert_eq!(
             v["prints"],
-            serde_json::json!(["<<\"seed\", \"0\">>"]),
+            serde_json::json!(["<<\"mode\", \"bfs\">>"]),
             "{v}"
         );
         assert_eq!(
@@ -8349,12 +8351,12 @@ fn dump_dot_and_coverage_match_tlc() {
         },
         Case {
             // Big's step to the state that fails Small is written before Div fails to
-            // evaluate, as TLC tries Big first. Div's error in Small's level may come first
-            // in TLC's order (`MultiOverflowInv`), which no layout settles, so the run stops
-            // on it (75) rather than report the violation
+            // evaluate, as TLC tries Big first, and one-worker TLC stops there, so the
+            // labeled search reports Small (TLC 2026.11.28 exits 12) where the plain search,
+            // which keeps no order in the level, stops on Div's error (75)
             args: &["cli/tests/specs/DivStep.tla"],
             oracle: "divstep",
-            exit: 75,
+            exit: 12,
             coverage: None,
             pruned: 0,
         },
@@ -8653,7 +8655,7 @@ fn dump_dot_and_coverage_match_tlc() {
         "--coverage",
         "--json",
     ]);
-    assert_eq!(out.status.code(), Some(75), "{}", stdout(&out));
+    assert_eq!(out.status.code(), Some(12), "{}", stdout(&out));
     let v = json(&out);
     assert_eq!(v["coverage_constraint_pruned"], 0);
 
@@ -11276,9 +11278,10 @@ mod runtime_builtins {
 
 /// `--dump-dot` and `--coverage` under every CPU backend: the zero-rustc backend runs the
 /// labeled search through the model ABI, so each writes the dump and counts rustc does and
-/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, and
-/// each places a successor that fails to evaluate where `successors` met it and labels each
-/// copy of a successor with the action that built it
+/// reaches the plain search's verdict, with deadlock checked and under `--no-deadlock`, or
+/// TLC's where the plain search ranks a level's failures and stops on one TLC never meets,
+/// and each places a successor that fails to evaluate where `successors` met it and labels
+/// each copy of a successor with the action that built it
 #[test]
 fn dump_dot_and_coverage_agree_across_cpu_backends() {
     let cases: [(&str, &[&str], &str, i32); 8] = [
@@ -11287,9 +11290,10 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
         ("cli/tests/specs/MultiLabel.tla", &[], "ok", 0),
         // a state whose successors the CONSTRAINT all pruned is ranked
         ("cli/tests/specs/OnlyPruned.tla", &[], "ok", 0),
-        // the dump keeps Big's step, built before Div fails to evaluate, and Div's error in
-        // Small's level stops the run
-        ("cli/tests/specs/DivStep.tla", &[], "error", 75),
+        // the dump keeps Big's step, built before Div fails to evaluate, and stops the run
+        // there, as one-worker TLC does (exit 12), where Div's error in Small's level stops
+        // the plain search (75)
+        ("cli/tests/specs/DivStep.tla", &[], "error", 12),
         ("specs/regress/TraceDeadlock.tla", &[], "deadlock", 11),
         (
             "specs/regress/TraceDeadlock.tla",
@@ -11336,7 +11340,12 @@ fn dump_dot_and_coverage_agree_across_cpu_backends() {
             let at = format!("{spec} {flags:?} {backend}");
             assert_eq!(v["cpu_backend"], backend, "{at}: {v}");
             assert_eq!(out.status.code(), Some(code), "{at}: {v}");
-            assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            if plain["exit_code"] == code {
+                assert_eq!(verdict(&v), verdict(&plain), "{at}");
+            } else {
+                assert_eq!(v["violation"]["property"], "Small", "{at}: {v}");
+                assert_eq!(v["trace"][1]["vars"]["x"], 2, "{at}: {v}");
+            }
             let text = std::fs::read_to_string(&dot).expect("the dump");
             seen.push((backend, text, coverage_rows(&v)));
         }
@@ -11629,7 +11638,7 @@ fn trace_validation_reads_the_diameter() {
 }
 
 /// What a POSTCONDITION reads of the run beyond its counts, each as TLC 2026.12.01 prints it
-/// for the same command line (TLC's own `install` and `fingerprint` aside)
+/// for the same command line
 #[test]
 fn postconditions_read_the_run_s_settings_and_counterexample() {
     let printed = |spec: &str, cfg: &str, extra: &[&str]| {
@@ -11642,35 +11651,44 @@ fn postconditions_read_the_run_s_settings_and_counterexample() {
     };
 
     // TLCGet("config") is the run's: -simulate num=4 -depth 7 -seed 42 on one worker
-    let (code, p, v) = printed(
-        "Post",
-        "PostConfig",
-        &[
-            "--simulate",
-            "--traces",
-            "4",
-            "--depth",
-            "7",
-            "--seed",
-            "42",
-            "--threads",
-            "1",
-        ],
-    );
+    let sim = [
+        "--simulate",
+        "--traces",
+        "4",
+        "--depth",
+        "7",
+        "--seed",
+        "42",
+        "--threads",
+        "1",
+    ];
+    let (code, p, v) = printed("Post", "PostSimFields", &sim);
     assert_eq!(code, Some(0), "{v}");
     assert_eq!(
-        p[0],
-        "[aril |-> \"0\", deadlock |-> FALSE, depth |-> 7, install |-> \"\", mode |-> \"simulate\", sched |-> \"random\", seed |-> \"42\", traces |-> 4, worker |-> 1]",
+        p[0], "<<\"simulate\", 4, 7, \"0\", \"random\", \"42\", 1, FALSE>>",
         "{v}"
     );
-    let (_, p, v) = printed("Post", "PostConfig", &["--threads", "2"]);
-    let bfs = p[0].as_str().expect("a line");
+    // the whole record holds where TLC is installed, which warpspec does not know
+    let (code, _, v) = printed("Post", "PostConfig", &sim);
+    assert_eq!(code, Some(1), "{v}");
     assert!(
-        bfs.contains("mode |-> \"bfs\"")
-            && bfs.contains("worker |-> 2")
-            && bfs.contains("deadlock |-> FALSE"),
+        v.to_string().contains(
+            "TLCGet(\\\"config\\\").install: TLC reports the directory its own installation runs from"
+        ),
         "{v}"
     );
+    // a search's record holds the seed and the fingerprint polynomial, which TLC picks at
+    // random without -seed and -fp, so it is refused, while its other fields read
+    let (code, _, v) = printed("Post", "PostConfig", &["--threads", "2"]);
+    assert_eq!(code, Some(1), "{v}");
+    assert!(
+        v.to_string()
+            .contains("TLC picks its seed at random unless the command line gives one"),
+        "{v}"
+    );
+    let (code, p, v) = printed("Post", "PostConfigFields", &["--threads", "2"]);
+    assert_eq!(code, Some(0), "{v}");
+    assert_eq!(p[0], "<<\"bfs\", 2, FALSE>>", "{v}");
 
     // a lasso's CounterExample has the step closing its cycle, back to a state or stuttering
     let sim = ["--simulate", "--traces", "2", "--depth", "6", "--seed", "1"];
