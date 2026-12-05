@@ -198,7 +198,7 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
     // a later branch of Init that raises stops TLC once the states before it are checked,
     // after the violations they report
     let init_error = match P::meta().init_error {
-        Some(InitStop::Eval(m)) => Some(m),
+        Some(InitStop::Eval(m) | InitStop::Constraint(m)) => Some(m),
         Some(InitStop::View) | None => None,
     };
     let mut cur: Vec<Vec<P::St>> = if init_error.is_some() { Vec::new() } else { vec![seed.next] };

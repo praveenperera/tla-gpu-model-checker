@@ -843,9 +843,14 @@ pub const FAULT_ASSERT: u32 = 3;
     writeln!(o, "/// Whether TLC stops with an error evaluating the VIEW of the initial state after the last of\n/// `INIT`, once `INIT` is checked\npub const INIT_ERROR: bool = {};", m.init_error == Some(InitStop::View)).unwrap();
     let init_eval = match &m.init_error {
         Some(InitStop::Eval(why)) => why.as_str(),
-        Some(InitStop::View) | None => "",
+        Some(InitStop::View | InitStop::Constraint(_)) | None => "",
+    };
+    let init_constraint = match &m.init_error {
+        Some(InitStop::Constraint(why)) => why.as_str(),
+        Some(InitStop::View | InitStop::Eval(_)) | None => "",
     };
     writeln!(o, "/// TLC's error the branch of Init after the last of `INIT` raises, once `INIT` is checked, or\n/// empty where none does\npub const INIT_EVAL_ERROR: &str = {init_eval:?};").unwrap();
+    writeln!(o, "/// TLC's error evaluating a CONSTRAINT on the initial state after the last of `INIT`, once\n/// `INIT` is checked, or empty where none does\npub const INIT_CONSTRAINT_ERROR: &str = {init_constraint:?};").unwrap();
     writeln!(o, "/// Whether the cfg's VIEW fingerprints the states, so one fingerprint can stand for several\npub const VIEW: bool = {};\n", m.view.is_some()).unwrap();
     let init_pruned: Vec<String> = m
         .init_pruned

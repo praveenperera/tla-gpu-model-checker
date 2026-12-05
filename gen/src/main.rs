@@ -359,6 +359,15 @@ const BRANCH_COUNT_NOTE: &str =
 
 const INIT_FAILED: &str = "Evaluating Init failed: ";
 
+/// Records prints collected in `start` into `builtins` before returning an early Init error
+fn flush_init_prints(builtins: &const_eval::Builtins, start: &[rt::Start]) {
+    for x in start {
+        if let rt::StartKind::Print(parts) = &x.what {
+            builtins.record_print(parts.join("  "));
+        }
+    }
+}
+
 /// TLC's error evaluating Init, for `why`
 fn init_eval_error(why: &str) -> color_eyre::Report {
     Rejected::Init(format!("{INIT_FAILED}{why}")).into()
@@ -371,6 +380,10 @@ pub enum InitStop {
     View,
     /// The next branch of Init raises TLC's error, worded as the run reports it
     Eval(String),
+    /// Evaluating a CONSTRAINT on the next initial state raises TLC's error, worded as the run
+    /// reports it; unlike an Init branch error, TLC's `-dfid` and `-simulate` check earlier
+    /// initial states before stopping on it
+    Constraint(String),
 }
 
 /// A cfg that names what the spec does not define, or that does not parse
@@ -537,11 +550,6 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
         }
         if bundled::is_builtin_text(&file.name, &file.text) {
             uses.builtin_text.insert(file.name.to_string());
-        } else {
-            let differs = bundled::java_differs(&file.name, &file.text);
-            if !differs.is_empty() {
-                uses.java_differs.insert(file.name.to_string(), differs);
-            }
         }
         let lowered = warpspec_syntax::lower::lower_selecting(&file.module, &selections);
         // TLC reads every numeral of the modules it loads before it computes a state
@@ -576,6 +584,20 @@ fn check_spec(args: &Args, uses: &mut Uses) -> Result<Sources> {
             }
         }
         sources.add(&file.name, lowered)?;
+    }
+    // Check every loaded Java-backed module (top-level and nested, local and built-in) against
+    // its full resolved transitive import closure so a changed EXTENDS/INSTANCE or modified
+    // imported helper cannot silently diverge from TLC's Java override
+    let standard: HashSet<&str> = STANDARD.iter().copied().collect();
+    for name in sources.modules.keys() {
+        let differs =
+            bundled::java_differs_in(name, &sources.modules, &standard, &uses.builtin_text);
+        if !differs.is_empty() {
+            uses.java_differs.insert(name.clone(), differs);
+        }
+    }
+    for name in uses.java_differs.keys() {
+        uses.builtin_text.remove(name);
     }
     Ok(sources)
 }
@@ -1560,6 +1582,7 @@ fn check_assumes<'a>(g: &Gen<'a>, modules: &'a [Module]) -> Result<()> {
 /// value it has then; one it cannot compute is computed at its use instead
 fn startup_pass(g: &Gen) {
     g.builtins.set_startup(true);
+    alias::eval_startup(g);
     for n in &g.startup {
         let _ = g.ev(&mut Cx::default(), &None, &Ast::Ident(n.clone()));
     }
@@ -1586,7 +1609,7 @@ pub(crate) fn replay_startup<'a>(
     g.builtins.set_replay(const_eval::Replay::Startup);
     // the check passed its ASSUMEs, so only what they did outside the spec matters here
     let _ = check_assumes(g, modules);
-    if let Some(m) = g.builtins.set_replay(const_eval::Replay::Live) {
+    if let Some(m) = g.builtins.set_replay(const_eval::Replay::AfterCheck) {
         bail!("{m}");
     }
     Ok(g.builtins.io_mark())
@@ -1597,6 +1620,7 @@ const ACTS: &[&str] = &[
     "Print",
     "PrintT",
     "RandomElement",
+    "JavaTime",
     "JsonSerialize",
     "ndJsonSerialize",
     "CSVWrite",
@@ -2736,6 +2760,7 @@ fn new_gen<'a>(
         seeds,
         sparse: Default::default(),
         startup: Vec::new(),
+        startup_shapes: Default::default(),
         tlc_ints: false,
     }
 }
@@ -3309,6 +3334,7 @@ fn compile_staged(
                 bail!("Init raises a check that may fail: {c}");
             };
             if init.is_empty() && init_pruned.is_empty() {
+                flush_init_prints(&g.builtins, &start);
                 return Err(init_eval_error(why));
             }
             // TLC checks each initial state as Init finds it, so the run checks the states
@@ -3359,22 +3385,23 @@ fn compile_staged(
                 break;
             }
         }
+        start.append(&mut cx.effects.take_start());
         if let Some(why) = raised {
             if init.is_empty() && init_pruned.is_empty() {
+                flush_init_prints(&g.builtins, &start);
                 return Err(init_eval_error(&why));
             }
             // as an Init branch that raises after the first initial states
             notes.push(
                 "a CONSTRAINT raises TLC's error on an initial state after the first, so the run checks those and then stops on it, as TLC does".to_string(),
             );
-            init_error = Some(InitStop::Eval(format!("{INIT_FAILED}{why}")));
+            init_error = Some(InitStop::Constraint(format!("{INIT_FAILED}{why}")));
             cut = Some(i);
             break;
         }
         if let Some((c, _)) = cx.checks.first() {
             bail!("a CONSTRAINT on an initial state raises a check that may fail: {c}");
         }
-        start.append(&mut cx.effects.take_start());
         for (n, _) in &lay.vars {
             if !matches!(b.assigns.get(n), Some(V::C(_))) {
                 bail!("Init leaves {n} unassigned or not constant")

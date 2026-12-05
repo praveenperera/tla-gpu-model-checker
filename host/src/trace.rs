@@ -247,6 +247,8 @@ pub enum InvariantEnd {
     Kept { depth: usize, fp: u64 },
     /// A pruned successor of state `parent` at depth `parent_depth`
     Pruned { parent_depth: usize, parent: usize },
+    /// The initial state at index `j` of `SpecMeta::init_pruned`
+    PrunedInit(usize),
 }
 
 /// What stopped the run, which the trace leads to
@@ -604,17 +606,20 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
     // the registers each expanded state was expanded with, by level, for naming the slots
     let mut regs: Vec<Vec<BTreeMap<i64, i64>>> = Vec::new();
     let mut first = Vec::new();
+    let mut first_fps = Vec::new();
     let mut failing = Vec::new();
     // TLCGet("level") evaluates as the search did: at each level's depth, on every worker
     crate::rt::set_thread_level(None);
     crate::rt::set_level(0);
     for s in P::init() {
-        if seen.insert(P::fingerprint(s)) {
+        let fp = P::fingerprint(s);
+        if seen.insert(fp) {
             // an initial state ends a trace for each invariant it fails, as `--continue` notes
             // every one there
             let i = first.len();
             P::invariant_failures(s, &mut |code| failing.push((code, i)));
 
+            first_fps.push((fp, i));
             first.push((*s, usize::MAX));
         }
     }
@@ -628,6 +633,17 @@ pub fn reconstruct_all<P: Spec>(targets: &[Target], checks: PrunedChecks, thread
         }
 
         hit(&mut ends, 0, &failing);
+        for (t, end) in targets.iter().zip(ends.iter_mut()) {
+            match (*end, t) {
+                (None, Target::InvariantAt { end: InvariantEnd::Kept { depth: 0, fp }, .. }) => {
+                    *end = first_fps.iter().find(|(f, _)| f == fp).map(|&(_, i)| End::Kept(0, i));
+                }
+                (None, Target::InvariantAt { end: InvariantEnd::PrunedInit(j), .. }) => {
+                    *end = Some(End::PrunedInit(*j));
+                }
+                _ => {}
+            }
+        }
         // TLC checks Init's pruned states with the rest, so a kept one failing the same way
         // makes as short a trace
         for want in open_pruned(&ends) {
@@ -793,6 +809,33 @@ pub fn overflow_fault<P: Spec>(threads: usize, checks: PrunedChecks) -> Option<F
         }
         level = next;
         d += 1;
+    }
+    None
+}
+
+/// The first initial state that fails an invariant in TLC's Init order, when any does: TLC
+/// checks each distinct initial state as Init finds it (skipping duplicate fingerprints under
+/// VIEW or SYMMETRY) and stops at the first that fails any invariant, whereas parallel and GPU
+/// searches fold level 0 by lowest invariant code
+pub fn init_first<P: Spec>(checks: PrunedChecks) -> Option<(u32, InvariantEnd)> {
+    let mut seen = FpSet::default();
+    crate::rt::set_thread_level(None);
+    crate::rt::set_level(0);
+    for s in P::init() {
+        let fp = P::fingerprint(s);
+        if seen.insert(fp) {
+            let code = P::invariants_hold(s);
+            if code != 0 {
+                return Some((code, InvariantEnd::Kept { depth: 0, fp }));
+            }
+        }
+    }
+    if checks == PrunedChecks::Checked {
+        for (j, &c) in P::meta().init_pruned.iter().enumerate() {
+            if let crate::generated::PrunedFail::Invariant(code) = crate::generated::PrunedFail::parse::<P>(c) {
+                return Some((code, InvariantEnd::PrunedInit(j)));
+            }
+        }
     }
     None
 }

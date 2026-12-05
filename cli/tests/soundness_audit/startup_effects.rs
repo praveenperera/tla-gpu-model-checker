@@ -191,3 +191,62 @@ fn a_failed_build_only_makes_no_prints_or_writes() {
         assert_eq!(rows(dir.path(), "BF1.csv"), 0, "{b}");
     }
 }
+
+/// An effectful startup definition that constructs a record with non-sorted fields must keep
+/// its constructor field order when referenced in an ALIAS, printing the startup message once:
+/// TLC prints `info = [z |-> 1, a |-> 2]` in both states of the trace (exit 12)
+#[test]
+fn an_alias_keeps_record_field_order_from_a_cached_startup_definition() {
+    let tla = "---- MODULE AO1 ----\nEXTENDS Naturals, TLC\nVARIABLE x\nR == IF PrintT(\"startup\") THEN [z |-> 1, a |-> 2] ELSE [z |-> 3, a |-> 4]\nInit == x = 0\nNext == x' = x + 1\nInv == x = 0\nShow == [info |-> R, x |-> x]\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nALIAS Show\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "AO1", tla, cfg);
+        let (code, v) = check_in(dir.path(), "AO1", b, &[]);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["prints"], serde_json::json!(["\"startup\""]), "{b}: {v}");
+        let trace = v["trace"].as_array().expect("a trace");
+        assert_eq!(trace.len(), 2, "{b}: {v}");
+        for (i, step) in trace.iter().enumerate() {
+            assert_eq!(
+                step["tla"]["info"], "[z |-> 1, a |-> 2]",
+                "{b} state {i}: {v}"
+            );
+            assert_eq!(step["tla"]["x"], i.to_string(), "{b} state {i}: {v}");
+        }
+    }
+}
+
+/// `Before` reads `graph.dot` once at startup before `--dump-dot graph.dot` writes the state
+/// graph, while `POSTCONDITION`'s own `CSVRecords("graph.dot")` reads the live file after the
+/// search finishes: TLC exits 10 (`Post` false)
+#[test]
+fn a_postcondition_reads_live_dump_file_after_startup_snapshot() {
+    let tla = "---- MODULE DR1 ----\nEXTENDS Naturals, TLC, CSV\nVARIABLE x\nBefore == CSVRecords(\"graph.dot\")\nInit == x = 0\nNext == x < 500 /\\ x' = x + 1\nInv == x \\in 0..500\nPost == TLCGet(\"distinct\") = 501 /\\ CSVRecords(\"graph.dot\") = Before\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "DR1", tla, cfg);
+        std::fs::write(dir.path().join("graph.dot"), "").unwrap();
+        let (code, v) = check_in(dir.path(), "DR1", b, &["--dump-dot", "graph.dot"]);
+        assert_eq!(code, Some(10), "{b}: {v}");
+        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Post", "{b}: {v}");
+    }
+}
+
+/// `Started == JavaTime` is a constant-level definition that TLC evaluates once at startup
+/// before `ASSUME` sleeps and writes the later timestamp, so `Post` is false (exit 10)
+#[test]
+fn a_startup_clock_definition_evaluates_before_assumes() {
+    let tla = "---- MODULE SC1 ----\nEXTENDS Naturals, Sequences, TLC, CSV, IOUtils\nVARIABLE x\nStarted == JavaTime\nASSUME IOExec(<<\"/bin/sh\", \"-c\", \"sleep 2; date +%s > time.csv\">>).exitValue = 0\nInit == x = 0\nNext == x < 2 /\\ x' = x + 1\nPost == TLCGet(\"distinct\") = 3 /\\ Started >= atoi(CSVRead(<<\"n\">>, \",\", \"time.csv\")[1].n)\n====\n";
+    let cfg = "INIT Init\nNEXT Next\nPOSTCONDITION Post\nCHECK_DEADLOCK FALSE\n";
+    for b in BACKENDS {
+        let dir = tempdir().unwrap();
+        write_spec(dir.path(), "SC1", tla, cfg);
+        let (code, v) = check_in(dir.path(), "SC1", b, &[]);
+        assert_eq!(code, Some(10), "{b}: {v}");
+        assert_eq!(v["violation"]["kind"], "postcondition", "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Post", "{b}: {v}");
+    }
+}

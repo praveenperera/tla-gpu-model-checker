@@ -362,3 +362,77 @@ fn local_copies_of_java_modules_keep_tlcs_operators() {
         assert_eq!(counts(&v), (1, 2, 1), "{backend}: {v}");
     }
 }
+
+/// A Java-backed module whose `EXTENDS`/`INSTANCE` imports change (such as `Functions.tla`
+/// importing `ReviewFolds` instead of `Folds`), whose imported dependency (`Folds.tla`) is
+/// locally modified, or a local `SequencesExt.tla` overriding `@Evaluation` Java operators
+/// (`ReplaceFirstSubSeq`, `ReplaceAllSubSeqs`) must be refused with exit 1 instead of
+/// silently evaluating a different TLA+ definition from TLC's Java override
+#[test]
+fn java_module_with_changed_imports_or_modified_dependency_is_refused() {
+    let functions = std::fs::read_to_string(
+        crate::harness::repo().join("third_party/CommunityModules/modules/Functions.tla"),
+    )
+    .expect("CommunityModules' Functions");
+    let rewired = functions.replacen(
+        "EXTENDS Integers, Folds",
+        "EXTENDS Integers, ReviewFolds",
+        1,
+    );
+    assert_ne!(rewired, functions);
+    let review_folds = "---- MODULE ReviewFolds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n";
+    let fake_folds =
+        "---- MODULE Folds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n";
+    let fold_spec = "---- MODULE Counter ----\nEXTENDS Integers, Functions\nVARIABLE x\nInit == x = 0\nNext == UNCHANGED x\nInv == x = 0 /\\ FoldFunction(+, 0, <<1, 2>>) = 0\n====\n";
+    let seq_first_spec = "---- MODULE Counter ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == ReplaceFirstSubSeq(\"b\", \"a\", \"a\") = \"a\"\n====\n";
+    let seq_all_spec = "---- MODULE Counter ----\nEXTENDS SequencesExt\nVARIABLE x\nInit == x = 0\nNext == x' = x\nInv == ReplaceAllSubSeqs(\"b\", \"a\", \"a\") = \"a\"\n====\n";
+    let seq_first_mod = "---- MODULE SequencesExt ----\nReplaceFirstSubSeq(r, s, t) == t\n====\n";
+    let seq_all_mod = "---- MODULE SequencesExt ----\nReplaceAllSubSeqs(r, s, t) == t\n====\n";
+
+    for backend in BACKENDS {
+        // changed EXTENDS in local Functions.tla
+        let dir = tempfile::tempdir().unwrap();
+        std::fs::write(dir.path().join("Functions.tla"), &rewired).unwrap();
+        std::fs::write(dir.path().join("ReviewFolds.tla"), review_folds).unwrap();
+        let (code, v) = check(dir.path(), fold_spec, backend);
+        assert_eq!(code, Some(1), "rewired Functions on {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Functions!FoldFunction is implemented by TLC in Java")),
+            "{backend}: {v}"
+        );
+
+        // bundled Functions.tla with modified local Folds.tla
+        let (code, v) = beside("Folds", fake_folds, fold_spec, backend);
+        assert_eq!(code, Some(1), "modified Folds on {backend}: {v}");
+        assert_eq!(v["error"]["kind"], "generation", "{backend}: {v}");
+        assert!(
+            v["error"]["message"]
+                .as_str()
+                .is_some_and(|m| m.contains("Functions!FoldFunction is implemented by TLC in Java")),
+            "{backend}: {v}"
+        );
+
+        // SequencesExt @Evaluation Java overrides
+        for (mod_text, spec, op) in [
+            (
+                seq_first_mod,
+                seq_first_spec,
+                "SequencesExt!ReplaceFirstSubSeq",
+            ),
+            (seq_all_mod, seq_all_spec, "SequencesExt!ReplaceAllSubSeqs"),
+        ] {
+            let (code, v) = beside("SequencesExt", mod_text, spec, backend);
+            assert_eq!(code, Some(1), "{op} on {backend}: {v}");
+            assert_eq!(v["error"]["kind"], "generation", "{op} on {backend}: {v}");
+            assert!(
+                v["error"]["message"]
+                    .as_str()
+                    .is_some_and(|m| m.contains(&format!("{op} is implemented by TLC in Java"))),
+                "{op} on {backend}: {v}"
+            );
+        }
+    }
+}

@@ -162,6 +162,8 @@ enum Failure<St> {
     Deadlock(Vec<St>),
     /// Expanding the path's last state left the state encoding or raised an error
     Encoding(Vec<St>),
+    /// Init stopped after checking earlier initial states (a CONSTRAINT or VIEW error)
+    InitStop(Report),
 }
 
 struct Search<P: Spec> {
@@ -382,6 +384,10 @@ impl<P: Spec> Search<P> {
             }
         }
 
+        if let Err(e) = crate::generated::init_error::<P>() {
+            return Err(Failure::InitStop(e));
+        }
+
         if roots.is_empty() {
             return Ok((true, 0));
         }
@@ -425,6 +431,7 @@ pub fn run<P: Spec>(inline: bool, max_depth: u32, trace: bool, deadlock: bool) -
     };
     match run {
         Ok((complete, iterations)) => Ok(counted(complete, Some(iterations))),
+        Err(Failure::InitStop(e)) => Err(e),
         // TLC counts the states its depth-first search found before the failure too
         Err(f) => Err(stop::<P>(f, trace, counted(false, None))),
     }
@@ -484,6 +491,7 @@ fn stop<P: Spec>(f: Failure<P::St>, trace: bool, counted: Value) -> Report {
             Ok((c, t)) => (c, t, Vec::new(), End::PrunedInit(j)),
             Err(e) => return e,
         },
+        Failure::InitStop(e) => return e,
     };
     let inv = match cause {
         Cause::Invariant { failure, .. } => Some(failure),

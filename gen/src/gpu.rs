@@ -138,7 +138,8 @@ pub(crate) fn view(model: &Model, src: Option<&Source>, target: Target) -> Optio
 /// The blocker for a GPU target when a branch of Init raises TLC's error after the initial
 /// states before it, which the GPU searches do not stop at; none otherwise
 pub(crate) fn init_raises(model: &Model) -> Option<Blocker> {
-    let Some(crate::InitStop::Eval(why)) = &model.init_error else {
+    let Some(crate::InitStop::Eval(why) | crate::InitStop::Constraint(why)) = &model.init_error
+    else {
         return None;
     };
     Some(

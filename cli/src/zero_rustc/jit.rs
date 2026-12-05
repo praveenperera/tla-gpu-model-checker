@@ -541,6 +541,7 @@ fn install_ready(ready: Ready) -> Result<()> {
             std::ptr::null()
         },
         overflow_site: Some(overflow_site),
+        init_constraint_error: leak_str(&image_meta.init_constraint_error),
     }));
     // a checkpoint is the generated model's, whichever backend compiled it
     let code = ModelCode::Generated(src.as_bytes());

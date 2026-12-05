@@ -291,7 +291,13 @@ impl Io {
     /// What was printed and written after `mark`, the rest kept as it is
     pub fn since(mut self, mark: IoMark) -> Self {
         self.printed.drain(..mark.printed.min(self.printed.len()));
-        self.writes.drain(..mark.writes.min(self.writes.len()));
+        let dropped = mark.writes.min(self.writes.len());
+        self.writes.drain(..dropped);
+        // keep FLUSHED's write index aligned with the truncated `writes` vec
+        FLUSHED.with(|f| {
+            let (done, _) = &mut *f.borrow_mut();
+            *done = done.saturating_sub(dropped);
+        });
         self
     }
 
@@ -484,6 +490,9 @@ pub struct Builtins {
     time_reads: RefCell<BTreeMap<String, usize>>,
     /// Whether this evaluation reproduces the check's startup or computes afresh
     replay: Cell<Replay>,
+    /// How many startup writes were recorded during `Replay::Startup` and are already on disk
+    /// from the check's generation, so `Replay::AfterCheck` does not overlay or re-flush them
+    startup_writes: Cell<usize>,
     /// The first read or process a startup replay found no record of, which it did not
     /// perform live
     missed: RefCell<Option<String>>,
@@ -499,6 +508,10 @@ pub enum Replay {
     /// and ran each process once, before its search, so every one comes from the
     /// `--io-replay` record and one missing from it stops the evaluation
     Startup,
+    /// After startup replay has finished in an after-check evaluation (`POSTCONDITION`, `ALIAS`,
+    /// `--explain-error`): reads live disk, clock, and processes instead of the stale startup
+    /// `--io-replay` snapshot, overlaying only writes made after startup replay ended
+    AfterCheck,
 }
 
 /// A process a round started, after which a file holds what the disk held then plus the
@@ -716,7 +729,16 @@ impl Builtins {
     /// first read or process the record did not hold
     pub fn set_replay(&self, replay: Replay) -> Option<String> {
         self.replay.set(replay);
+        if replay == Replay::AfterCheck {
+            self.startup_writes.set(self.io.borrow().writes.len());
+        }
         self.missed.borrow_mut().take()
+    }
+
+    /// Records a line printed before Init stopped with an error, so [`failed_io`] keeps it
+    pub fn record_print(&self, line: String) {
+        self.effect(Effect::Prints);
+        self.io.borrow_mut().printed.push(line);
     }
 
     /// Notes that a startup replay met `what`, which the record does not hold, and gives
@@ -741,9 +763,13 @@ impl Builtins {
             *n
         };
         let key = format!("{frame}#{n}");
-        let known = (self.config.replay.as_ref())
-            .and_then(|r| r.times.get(&key).copied())
-            .or_else(|| TIMES.with(|t| t.borrow().get(&key).copied()));
+        let known = if self.replay.get() == Replay::AfterCheck {
+            None
+        } else {
+            (self.config.replay.as_ref())
+                .and_then(|r| r.times.get(&key).copied())
+                .or_else(|| TIMES.with(|t| t.borrow().get(&key).copied()))
+        };
         let secs = match known {
             Some(t) => t,
             None if self.replay.get() == Replay::Startup => {
@@ -756,7 +782,9 @@ impl Builtins {
                     .unwrap_or(0);
                 // TLC keeps the low 31 bits of a 32-bit int
                 let t = (secs as u32 & 0x7fff_ffff) as i64;
-                TIMES.with(|m| m.borrow_mut().insert(key.clone(), t));
+                if self.replay.get() != Replay::AfterCheck {
+                    TIMES.with(|m| m.borrow_mut().insert(key.clone(), t));
+                }
                 t
             }
         };
@@ -1516,6 +1544,9 @@ impl Builtins {
     /// round of this generation found it, or as the disk answers now: after the same process
     /// the answer is the same, though a later process may have changed the disk since
     fn probe(&self, kind: &str, p: &Path, live: impl FnOnce() -> Probe) -> Probe {
+        if self.replay.get() == Replay::AfterCheck {
+            return live();
+        }
         let count = self.last_run.get().map_or(0, |l| l.count);
         let key = format!("{count}:{kind}:{}", p.display());
         let found = (self.config.replay.as_ref())
@@ -1626,6 +1657,9 @@ impl Builtins {
     /// started: what an earlier run over the same inputs saw, when this run replays it, or
     /// else the disk
     fn base(&self, p: &Path) -> FileWas {
+        if self.replay.get() == Replay::AfterCheck {
+            return on_disk_now(p);
+        }
         // the key names the process the read follows, as each may change the file, and 0
         // before the first
         let count = self.last_run.get().map_or(0, |l| l.count);
@@ -1649,7 +1683,11 @@ impl Builtins {
     /// What file `p` holds as this round's writes and processes leave it
     fn view(&self, p: &Path) -> FileWas {
         let base = self.base(p);
-        let from = self.last_run.get().map_or(0, |l| l.writes);
+        let from = self
+            .last_run
+            .get()
+            .map_or(0, |l| l.writes)
+            .max(self.startup_writes.get());
         let io = self.io.borrow();
         let writes: Vec<&Write> = io.writes[from..].iter().filter(|w| w.path == p).collect();
         let full = writes.iter().rposition(|w| !w.append);
@@ -1992,12 +2030,16 @@ impl Builtins {
         let key = format!("{call}#{n}");
         self.volatile();
         self.effect(Effect::Runs(argv.join(" ")));
-        let known = (self
-            .config
-            .replay
-            .as_ref()
-            .and_then(|r| r.ran.get(&key).cloned()))
-        .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()));
+        let known = if self.replay.get() == Replay::AfterCheck {
+            None
+        } else {
+            (self
+                .config
+                .replay
+                .as_ref()
+                .and_then(|r| r.ran.get(&key).cloned()))
+            .or_else(|| RAN.with(|r| r.borrow().get(&key).cloned()))
+        };
         let ran = match known {
             Some(r) => r,
             None if self.replay.get() == Replay::Startup => {
@@ -2013,7 +2055,9 @@ impl Builtins {
             None => {
                 self.flush_writes()?;
                 let r = self.run_process(op, &argv, &vars)?;
-                RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
+                if self.replay.get() != Replay::AfterCheck {
+                    RAN.with(|m| m.borrow_mut().insert(key.clone(), r.clone()));
+                }
                 r
             }
         };
@@ -2063,8 +2107,9 @@ impl Builtins {
         let io = self.io.borrow();
         FLUSHED.with(|f| {
             let (done, before) = &mut *f.borrow_mut();
-            if *done < io.writes.len() {
-                apply_writes(&io.writes[*done..], before)?;
+            let start = (*done).max(self.startup_writes.get());
+            if start < io.writes.len() {
+                apply_writes(&io.writes[start..], before)?;
                 *done = io.writes.len();
             }
             Ok(())

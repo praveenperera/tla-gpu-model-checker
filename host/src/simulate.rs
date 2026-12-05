@@ -561,18 +561,27 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         })
     };
 
-    // TLC checks every initial state before it walks from any, so a failing one stops the run
-    // whatever the seed, the CONSTRAINT's pruned ones included
+    // TLC checks initial states one by one in Init order (skipping duplicate fingerprints)
+    // before it walks from any, so the first failing one stops the run whatever the seed,
+    // the CONSTRAINT's pruned ones included
     crate::rt::set_thread_level(Some(0));
-    let (mut code, mut bad) = P::init().iter().fold((0, None), |(code, bad), s| {
-        let c = P::invariants_hold(s);
-        if c != 0 && first_failure(code, c) != code { (c, Some((vec![*s], End::Kept))) } else { (code, bad) }
-    });
-    for (j, &p) in P::meta().init_pruned.iter().enumerate() {
-        if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(p)
-            && first_failure(code, c) != code
-        {
-            (code, bad) = (c, Some((Vec::new(), End::PrunedInit(j))));
+    let mut seen_init = std::collections::HashSet::new();
+    let (mut code, mut bad) = (0u32, None);
+    for s in P::init() {
+        if seen_init.insert(P::fingerprint(s)) {
+            let c = P::invariants_hold(s);
+            if c != 0 {
+                (code, bad) = (c, Some((vec![*s], End::Kept)));
+                break;
+            }
+        }
+    }
+    if bad.is_none() {
+        for (j, &p) in P::meta().init_pruned.iter().enumerate() {
+            if let PrunedFail::Invariant(c) = PrunedFail::parse::<P>(p) {
+                (code, bad) = (c, Some((Vec::new(), End::PrunedInit(j))));
+                break;
+            }
         }
     }
     if let Some((states, end)) = bad {
@@ -605,6 +614,9 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
             return finish::<P>(f, traced, summary(&Tally::default(), None));
         }
     }
+
+    // a CONSTRAINT or VIEW error on a later initial state stops once earlier ones are checked
+    crate::generated::init_error::<P>()?;
 
     // TLC stops on an Init no state satisfies, and a pass over no behavior would claim too much
     if P::init().is_empty() {

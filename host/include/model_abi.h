@@ -29,7 +29,7 @@
 #include <stddef.h>
 #include <stdint.h>
 
-#define WS_ABI_VERSION 10u
+#define WS_ABI_VERSION 11u
 
 /* successors events, in the order Next generates the successors */
 #define WS_SUCC_KEPT 0u        /* generated, kept by the CONSTRAINT; `state` points at it */
@@ -244,6 +244,9 @@ typedef struct {
        short, UINT64_MAX - 2 for a branch count past MULT_MAX, else an entry of the
        generator's site table, from 1), or 0 when the model cannot name one */
     uint64_t (*overflow_site)(void *ctx, const uint64_t *state);
+    /* version 11: TLC's error evaluating a CONSTRAINT on the initial state after the last state
+       init emits, which stops the run once those states are checked; empty (len 0) when none does */
+    ws_str init_constraint_error;
 } ws_model_vtable;
 
 #endif

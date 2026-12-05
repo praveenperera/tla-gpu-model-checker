@@ -64,13 +64,13 @@ use crate::generated::{Fault, GenSink, InitStop, LiveCheck, LiveMeta, ModelCode,
 use crate::trace;
 
 /// The version of the table layout this runner reads, and a model it builds declares
-pub const ABI_VERSION: u32 = 10;
+pub const ABI_VERSION: u32 = 11;
 /// The oldest table layout this runner reads: version 1 is version 2 without `overflow_slot`,
 /// version 3 is version 2's layout, version 4 is version 3 with `runtime`, version 5 is
 /// version 4 with `pruned`, version 6 is version 5 with `invariant_failed`, version 7 is version
 /// 6 with `intern`, version 8 is version 7 with `overflow_fault`, `action_fault` and
-/// `init_error`, version 9 is version 8 with `successors_batch`, and version 10 is version 9
-/// with `overflow_site`
+/// `init_error`, version 9 is version 8 with `successors_batch`, version 10 is version 9
+/// with `overflow_site`, and version 11 is version 10 with `init_constraint_error`
 pub const MIN_ABI_VERSION: u32 = 1;
 /// The symbol a model library exports
 pub const ENTRY_SYMBOL: &str = "warpspec_model_vtable";
@@ -325,6 +325,9 @@ pub struct ModelVTable {
     /// `MULT_MAX`, and else an entry of the generator's `site:` table, from 1; or 0 when the
     /// model cannot name one
     pub overflow_site: Option<unsafe extern "C" fn(ctx: *mut c_void, state: *const u64) -> u64>,
+    /// Version 11: TLC's error evaluating a CONSTRAINT on the initial state after the last state
+    /// `init` emits, which stops the run once those states are checked, or empty when none does
+    pub init_constraint_error: StrRef,
 }
 
 /// Where `ModelIntern::export` writes the arena's snapshot, in one or more pieces
@@ -664,6 +667,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         7 => std::mem::offset_of!(ModelVTable, overflow_fault),
         8 => std::mem::offset_of!(ModelVTable, successors_batch),
         9 => std::mem::offset_of!(ModelVTable, overflow_site),
+        10 => std::mem::offset_of!(ModelVTable, init_constraint_error),
         _ => size_of::<ModelVTable>(),
     };
     let mut table = std::mem::MaybeUninit::<ModelVTable>::zeroed();
@@ -691,6 +695,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
     let action_fault = vt.action_fault;
     // SAFETY: the caller's contract; an older table's zeroed field reads as no error
     let init_error = unsafe { text(vt.init_error, "init_error")? };
+    let init_constraint_error = unsafe { text(vt.init_constraint_error, "init_constraint_error")? };
     let overflow_site = vt.overflow_site;
     let fingerprint = match (vt.fingerprint, vt.canonicalize) {
         (Some(f), _) => Fingerprint::Model(f),
@@ -758,7 +763,7 @@ unsafe fn parse(vt: *const ModelVTable, lib: Option<libloading::Library>, code: 
         init_generated: m.init_generated,
         // the generator leaves a VIEW model off the model library, so only a branch of Init
         // that raises stops it
-        init_error: InitStop::of(false, init_error),
+        init_error: InitStop::of(false, init_error, init_constraint_error),
         view: m.has_view,
         invariant_names,
         inv_eval_error: INV_EVAL_ERROR,
@@ -1982,7 +1987,7 @@ mod tests {
                 action_fault: Some(Self::action_fault),
                 init_error: str_ref(match P::meta().init_error {
                     Some(InitStop::Eval(m)) => m,
-                    Some(InitStop::View) | None => "",
+                    Some(InitStop::View | InitStop::Constraint(_)) | None => "",
                 }),
                 runtime: std::ptr::null(),
                 pruned: if m.pruned_checks {
@@ -1999,6 +2004,10 @@ mod tests {
                 intern: std::ptr::null(),
                 successors_batch: None,
                 overflow_site: Some(Self::overflow_site),
+                init_constraint_error: str_ref(match P::meta().init_error {
+                    Some(InitStop::Constraint(m)) => m,
+                    Some(InitStop::View | InitStop::Eval(_)) | None => "",
+                }),
             }))
         }
     }

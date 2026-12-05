@@ -533,16 +533,24 @@ pub enum InitStop {
     /// The next branch of Init raises TLC's error, worded as the run reports it (starting
     /// [`INIT_EVAL_ERROR`])
     Eval(&'static str),
+    /// Evaluating a CONSTRAINT on the next initial state raises TLC's error, worded as the run
+    /// reports it (starting [`INIT_EVAL_ERROR`]); unlike `Eval`, TLC's `-dfid` and `-simulate`
+    /// check earlier initial states before stopping on it
+    Constraint(&'static str),
 }
 
 impl InitStop {
-    /// What a generated module's `INIT_ERROR` and `INIT_EVAL_ERROR` say, the latter empty
-    /// where Init raises no error after its states
-    pub const fn of(view: bool, eval: &'static str) -> Option<Self> {
-        match (view, eval.is_empty()) {
-            (true, _) => Some(Self::View),
-            (false, false) => Some(Self::Eval(eval)),
-            (false, true) => None,
+    /// What a generated module's `INIT_ERROR`, `INIT_EVAL_ERROR` and `INIT_CONSTRAINT_ERROR`
+    /// say, the latter two empty where Init raises no error after its states
+    pub const fn of(view: bool, eval: &'static str, constraint: &'static str) -> Option<Self> {
+        if view {
+            Some(Self::View)
+        } else if !eval.is_empty() {
+            Some(Self::Eval(eval))
+        } else if !constraint.is_empty() {
+            Some(Self::Constraint(constraint))
+        } else {
+            None
         }
     }
 }
@@ -554,16 +562,18 @@ pub(crate) fn init_error<P: Spec>() -> Result<()> {
     match P::meta().init_error {
         None => Ok(()),
         Some(InitStop::View) => bail!("checker error: {INIT_VIEW_ERROR}"),
-        Some(InitStop::Eval(m)) => bail!("checker error: {m}"),
+        Some(InitStop::Eval(m) | InitStop::Constraint(m)) => bail!("checker error: {m}"),
     }
 }
 
 /// [`init_error`] for a search that computes all of Init before it checks any state, as
-/// TLC's `-dfid` and `-simulate` do, so a branch of Init that raises stops it first
+/// TLC's `-dfid` and `-simulate` do, so a branch of Init that raises stops it first; a
+/// CONSTRAINT or VIEW error on a later initial state still lets earlier initial states be
+/// checked first
 pub(crate) fn init_eval_error<P: Spec>() -> Result<()> {
     match P::meta().init_error {
         Some(InitStop::Eval(m)) => bail!("checker error: {m}"),
-        Some(InitStop::View) | None => Ok(()),
+        Some(InitStop::View | InitStop::Constraint(_)) | None => Ok(()),
     }
 }
 
@@ -660,10 +670,20 @@ pub(crate) fn traced<P: Spec>(
         stop.initial = fails_initially::<P>(threads, code);
     }
     let mut trace_target = None;
+    // TLC checks initial states one by one in Init order and stops at the first that fails any
+    // invariant, whereas parallel and GPU searches fold level 0 by lowest invariant code
+    if matches!(stop.cause, Cause::Invariant { .. })
+        && let Some((code, end)) = exploring_again::<P, _>(threads, |_| trace::init_first::<P>(checks))
+    {
+        let failure = InvFailure::parse::<P>(code)?;
+        stop.cause = Cause::Invariant { code, failure };
+        stop.initial = matches!(failure, InvFailure::EvalError(_));
+        trace_target = Some(trace::Target::InvariantAt { code, end });
+    }
     // an overflow beside a failed invariant is settled with a wider layout, which may hold
     // the successor that left the encoding; an error TLC raises fails in every layout, so the
     // first of the two TLC meets in the level is its verdict
-    if matches!(stop.cause, Cause::Invariant { .. }) && stop.other & ERR_ENCODING != 0 {
+    if trace_target.is_none() && matches!(stop.cause, Cause::Invariant { .. }) && stop.other & ERR_ENCODING != 0 {
         match exploring_again::<P, _>(threads, |threads| trace::level_first::<P>(threads, checks)) {
             Some(trace::LevelFirst::Invariant { code, end }) => {
                 stop.cause = Cause::Invariant { code, failure: InvFailure::parse::<P>(code)? };
@@ -751,10 +771,11 @@ macro_rules! init_stop_of {
     ($name:ident) => {{
         #[allow(dead_code)]
         const INIT_EVAL_ERROR: &str = "";
+        const INIT_CONSTRAINT_ERROR: &str = "";
         {
             #[allow(unused_imports)]
             use $name::*;
-            $crate::generated::InitStop::of($name::INIT_ERROR, INIT_EVAL_ERROR)
+            $crate::generated::InitStop::of($name::INIT_ERROR, INIT_EVAL_ERROR, INIT_CONSTRAINT_ERROR)
         }
     }};
 }

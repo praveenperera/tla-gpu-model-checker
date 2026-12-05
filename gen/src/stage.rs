@@ -636,6 +636,9 @@ pub struct Gen<'a> {
     /// (`startup_defs`), in module order: a use reads the value computed then, so an
     /// invariant, constraint or action never inlines one and prints again for each state
     pub startup: Vec<String>,
+    /// The shaped values (preserving record field order) captured for `startup` definitions
+    /// when evaluated once at startup, reused by `ALIAS` without re-evaluating their bodies
+    pub(crate) startup_shapes: RefCell<HashMap<String, crate::alias::Shaped>>,
     /// `--tlc-ints`: an integer overflow TLC raises in an action is its error wherever it is
     /// reached, so one no guard precedes is checked as the model runs instead of stopping
     /// generation

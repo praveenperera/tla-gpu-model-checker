@@ -1,11 +1,11 @@
 //! The operators of the built-in modules (`warpspec_modules`) that TLC implements in Java with
 //! a meaning their TLA+ definitions do not have
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 
 use warpspec_modules::source;
-use warpspec_syntax::lower::{Ast, Def, Module};
+use warpspec_syntax::lower::{Ast, Decl, Def, Module};
 
 /// The name a refused operator's body is rewritten to call; it is not an identifier, so no
 /// module can define or write it
@@ -161,6 +161,8 @@ const JAVA_DEFINED: &[(&str, &[&str])] = &[
             "IsPrefix",
             "RemoveFirst",
             "RemoveFirstMatch",
+            "ReplaceAllSubSeqs",
+            "ReplaceFirstSubSeq",
             "SelectInSeq",
             "SelectInSubSeq",
             "SelectLastInSeq",
@@ -169,14 +171,95 @@ const JAVA_DEFINED: &[(&str, &[&str])] = &[
             "Suffixes",
         ],
     ),
+    ("TLCExt", &["TLCNoOp"]),
     ("TransitiveClosure", &["Warshall"]),
     ("AnySet", &["ANY"]),
 ];
 
+/// Collects every identifier and applied operator name referenced inside `a`
+fn collect_refs<'a>(a: &'a Ast, out: &mut HashSet<&'a str>) {
+    match a {
+        Ast::Ident(x) | Ast::Apply(x, _) => {
+            out.insert(x);
+        }
+        _ => {}
+    }
+    for c in warpspec_syntax::lower::children(a) {
+        collect_refs(c, out);
+    }
+}
+
+/// Whether lowered module `local` preserves the built-in module `name`'s imports, declarations,
+/// and definitions without shadowing any name the built-in definitions reference; a copy that
+/// only reformats or adds unreferenced helper definitions still matches
+fn module_matches_builtin(name: &str, local: &Module) -> bool {
+    // `Bags` exists in both `warpspec_modules` (with `EXTENDS TLC`) and SANY's standard library
+    [source(name), warpspec_syntax::standard_source(name)]
+        .into_iter()
+        .flatten()
+        .any(|b| {
+            warpspec_syntax::lower::parse_module(name, b)
+                .ok()
+                .is_some_and(|builtin| module_matches(&builtin, local))
+        })
+}
+
+fn module_matches(builtin: &Module, local: &Module) -> bool {
+    if local.extends != builtin.extends
+        || local.instances != builtin.instances
+        || local.constants != builtin.constants
+        || local.constant_arity != builtin.constant_arity
+        || local.variables != builtin.variables
+    {
+        return false;
+    }
+    let builtin_names: HashSet<&str> = builtin.defs.iter().map(|d| d.name.as_str()).collect();
+    if !builtin.defs.iter().all(|d| {
+        local.defs.iter().filter(|l| l.name == d.name).count()
+            == builtin.defs.iter().filter(|b| b.name == d.name).count()
+            && local.defs.iter().any(|l| **l == **d)
+    }) {
+        return false;
+    }
+    // an extra definition must not shadow any operator the built-in definitions or instances call
+    let mut refs = HashSet::new();
+    for d in &builtin.defs {
+        collect_refs(&d.body, &mut refs);
+    }
+    for inst in &builtin.instances {
+        for (_, sub) in &inst.subs {
+            collect_refs(sub, &mut refs);
+        }
+    }
+    if local
+        .defs
+        .iter()
+        .any(|l| !builtin_names.contains(l.name.as_str()) && refs.contains(l.name.as_str()))
+    {
+        return false;
+    }
+    // every built-in declaration stays, and any added declaration is only a non-variable symbol
+    // for an extra definition (not an extra INSTANCE or shadowing symbol)
+    if !builtin.decls.iter().all(|d| local.decls.contains(d)) {
+        return false;
+    }
+    local.decls.iter().all(|d| {
+        builtin.decls.contains(d)
+            || matches!(
+                d,
+                Decl::Sym {
+                    name,
+                    var: false,
+                    ..
+                } if !builtin_names.contains(name.as_str()) && !refs.contains(name.as_str())
+            )
+    })
+}
+
 /// The operators of `JAVA_DEFINED` that module `name` read from `src` defines with a meaning
-/// that may not be the Java's: all it defines, unless every definition of the built-in text
-/// is in `src` as written there, so a copy that only reformats or adds to it keeps them. A
-/// module with no built-in text has no definition the Java is known to match
+/// that may not be the Java's, checking `name` in isolation (see [`java_differs_in`] for full
+/// transitive import closure checking)
+#[cfg_attr(not(test), allow(dead_code))]
 pub fn java_differs(name: &str, src: &str) -> Vec<&'static str> {
     let Some((_, ops)) = JAVA_DEFINED.iter().find(|(m, _)| *m == name) else {
         return Vec::new();
@@ -185,15 +268,53 @@ pub fn java_differs(name: &str, src: &str) -> Vec<&'static str> {
         // the loader reports the copy's own error
         return Vec::new();
     };
-    let same = source(name)
-        .and_then(|b| warpspec_syntax::lower::parse_module(name, b).ok())
-        .is_some_and(|builtin| {
-            builtin
-                .defs
-                .iter()
-                .all(|d| local.defs.iter().any(|l| **l == **d))
-        });
-    if same {
+    if module_matches_builtin(name, &local) {
+        return Vec::new();
+    }
+    ops.iter()
+        .copied()
+        .filter(|op| local.defs.iter().any(|d| d.name == *op))
+        .collect()
+}
+
+/// The operators of `JAVA_DEFINED` that loaded module `name` defines whose TLA+ evaluation
+/// may diverge from TLC's Java override because `name` itself or any module in its resolved
+/// transitive `EXTENDS` / `INSTANCE` dependency closure differs from the built-in module text
+pub fn java_differs_in(
+    name: &str,
+    modules: &HashMap<String, Result<Module, String>>,
+    standard: &HashSet<&str>,
+    builtin_text: &HashSet<String>,
+) -> Vec<&'static str> {
+    let Some((_, ops)) = JAVA_DEFINED.iter().find(|(m, _)| *m == name) else {
+        return Vec::new();
+    };
+    let Some(Ok(local)) = modules.get(name) else {
+        return Vec::new();
+    };
+    let mut visited = HashSet::new();
+    let mut queue = vec![name.to_string()];
+    let mut closure_ok = true;
+    while let Some(cur) = queue.pop() {
+        if !visited.insert(cur.clone()) || standard.contains(cur.as_str()) {
+            continue;
+        }
+        let Some(Ok(m)) = modules.get(&cur) else {
+            closure_ok = false;
+            break;
+        };
+        if !builtin_text.contains(&cur) && !module_matches_builtin(&cur, m) {
+            closure_ok = false;
+            break;
+        }
+        for e in &m.extends {
+            queue.push(e.clone());
+        }
+        for inst in &m.instances {
+            queue.push(inst.module.clone());
+        }
+    }
+    if closure_ok {
         return Vec::new();
     }
     ops.iter()
@@ -547,6 +668,41 @@ mod tests {
             "{differs:?}"
         );
         assert!(java_differs("Naturals", "---- MODULE Naturals ----\n====").is_empty());
+    }
+
+    #[test]
+    fn changed_imports_and_modified_imported_helpers_are_refused() {
+        let functions = source("Functions").expect("Functions is bundled");
+        let rewired = functions.replacen(
+            "EXTENDS Integers, Folds",
+            "EXTENDS Integers, ReviewFolds",
+            1,
+        );
+        assert_ne!(rewired, functions);
+        let differs = java_differs("Functions", &rewired);
+        assert!(differs.contains(&"FoldFunction"), "{differs:?}");
+
+        let folds = warpspec_syntax::lower::parse_module(
+            "Folds",
+            "---- MODULE Folds ----\nMapThenFoldSet(op(_,_), base, f(_), choose(_), S) == base\n====\n",
+        )
+        .unwrap();
+        let funcs_mod = warpspec_syntax::lower::parse_module("Functions", functions).unwrap();
+        let modules = HashMap::from([
+            ("Functions".to_string(), Ok(funcs_mod)),
+            ("Folds".to_string(), Ok(folds)),
+        ]);
+        let standard = HashSet::from(["Integers"]);
+        let builtin_text = HashSet::from(["Functions".to_string()]);
+        let differs = java_differs_in("Functions", &modules, &standard, &builtin_text);
+        assert!(differs.contains(&"FoldFunction"), "{differs:?}");
+
+        let seq_mod = "---- MODULE SequencesExt ----\nReplaceFirstSubSeq(r, s, t) == t\nReplaceAllSubSeqs(r, s, t) == t\n====\n";
+        let differs = java_differs("SequencesExt", seq_mod);
+        assert!(
+            differs.contains(&"ReplaceFirstSubSeq") && differs.contains(&"ReplaceAllSubSeqs"),
+            "{differs:?}"
+        );
     }
 
     #[test]

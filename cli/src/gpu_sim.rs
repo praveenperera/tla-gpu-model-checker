@@ -6,7 +6,7 @@
 
 use serde_json::{Value, json};
 use warpspec_lir::gpu::{Blocker, Kind, Location, SubjectKind};
-use warpspec_lir::meta::{Liveness, ModelMeta, PrunedFail, Stop as KernelStop, first_failure};
+use warpspec_lir::meta::{Liveness, ModelMeta, PrunedFail, Stop as KernelStop};
 
 use crate::check::CheckOptions;
 use crate::runner::Simulate;
@@ -183,27 +183,26 @@ pub fn oxide_blocker() -> Blocker {
 /// state the CONSTRAINT prunes counts too, after the kept ones on a tie, as the CPU runner
 /// ranks them (host/src/simulate.rs)
 pub fn init_failure(codes: &[u32], meta: &ModelMeta) -> Option<Ended> {
-    let kept = codes
-        .iter()
-        .enumerate()
-        .filter(|&(_, &c)| c != 0)
-        .min_by_key(|&(i, &c)| (c, i))
-        .map(|(i, &code)| (InitAt::Kept(i), code));
-    let pruned = meta.pruned.codes().into_iter().flat_map(|p| {
-        p.init
-            .iter()
-            .enumerate()
-            .filter(|&(_, &c)| c != 0)
-            .filter_map(move |(j, &c)| match p.parse(c) {
-                PrunedFail::Invariant(c) => Some((InitAt::Pruned(j), c)),
-                PrunedFail::Property | PrunedFail::Truncated => None,
-            })
-    });
-    pruned
-        .fold(kept, |best, (at, c)| match best {
-            Some((_, b)) if first_failure(b, c) == b => best,
-            _ => Some((at, c)),
+    if let Some((i, &code)) = codes.iter().enumerate().find(|&(_, &c)| c != 0) {
+        return Some(Ended::Init {
+            at: InitAt::Kept(i),
+            code,
+        });
+    }
+    meta.pruned
+        .codes()
+        .into_iter()
+        .flat_map(|p| {
+            p.init
+                .iter()
+                .enumerate()
+                .filter(|&(_, &c)| c != 0)
+                .filter_map(move |(j, &c)| match p.parse(c) {
+                    PrunedFail::Invariant(c) => Some((InitAt::Pruned(j), c)),
+                    PrunedFail::Property | PrunedFail::Truncated => None,
+                })
         })
+        .next()
         .map(|(at, code)| Ended::Init { at, code })
 }
 
@@ -350,18 +349,18 @@ mod tests {
     }
 
     #[test]
-    fn init_failure_is_the_first_state_with_the_lowest_code() {
+    fn init_failure_is_the_first_failing_state_in_init_order() {
         let m = meta();
         assert_eq!(init_failure(&[0, 0], &m), None);
         assert_eq!(
             init_failure(&[0, 2, 1, 1], &m),
             Some(Ended::Init {
-                at: InitAt::Kept(2),
-                code: 1
+                at: InitAt::Kept(1),
+                code: 2
             })
         );
-        // a pruned initial state fails too, but a kept one wins a tie; a property's code and a
-        // sequence cut short are no invariant's
+        // a pruned initial state fails too when no kept initial state fails; a property's code and
+        // a sequence cut short are no invariant's
         let pruned = |init: Vec<u32>| ModelMeta {
             pruned: warpspec_lir::meta::Pruned::Checked(warpspec_lir::meta::PrunedCodes {
                 init,
@@ -389,8 +388,8 @@ mod tests {
         assert_eq!(
             init_failure(&[0, 2], &pruned(vec![0, 1])),
             Some(Ended::Init {
-                at: InitAt::Pruned(1),
-                code: 1
+                at: InitAt::Kept(1),
+                code: 2
             })
         );
     }
