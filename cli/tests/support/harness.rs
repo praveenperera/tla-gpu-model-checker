@@ -140,14 +140,25 @@ pub fn plant_cache_file(path: &Path, bytes: usize) {
         out
     };
     let content = match rel {
-        ["inputs", _] => pad(b"{}", b' '),
+        ["inputs", _] => {
+            let record = format!(
+                "{{\"warpspec_cache\":\"warpspec-inputs-v1\",\"generated\":{{\"digest\":\"{}\",\"notes\":[],\"summary\":null}}}}",
+                "0".repeat(64)
+            );
+            pad(record.as_bytes(), b' ')
+        }
         ["digests", _] => {
             let key = name.split(".partial-").next().unwrap();
-            format!("{key}{}\n{}", "0".repeat(64 - key.len()), "d".repeat(64)).into_bytes()
+            format!(
+                "warpspec-digest-v1\n{key}{}\n{}\n",
+                "0".repeat(64 - key.len()),
+                "d".repeat(64)
+            )
+            .into_bytes()
         }
         ["code", _] if name != "write.lock" => pad(b"WSCODE\0\n", b'a'),
-        ["ptx" | "cuda", _] if name.contains(".cubin") => pad(b"\x7fELF", b'a'),
-        ["ptx" | "cuda", _] => pad(b"//\n.version 8.0\n", b' '),
+        ["ptx" | "cuda", _] if name.contains(".cubin") => pad(b"WSCUBIN1\x7fELF", b'a'),
+        ["ptx" | "cuda", _] => pad(b"// warpspec-ptx-v1\n.version 8.0\n", b' '),
         _ => vec![b'a'; bytes],
     };
     std::fs::write(path, content).unwrap();

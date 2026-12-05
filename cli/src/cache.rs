@@ -475,13 +475,14 @@ impl Cache {
     }
 
     /// The generation recorded for the generator inputs `key` (`generator::input_key`), read
-    /// without side effects: [`Self::adopt`] refreshes the record once the run is selected
+    /// without side effects: [`Self::adopt`] refreshes the record once the run is selected.
+    /// Uses [`parse_inputs_record`], the single parser [`FileFormat::Inputs`] also checks, so a
+    /// foreign JSON file at that path is neither treated as a hit nor replaced
     pub fn recorded(&self, key: &str) -> Option<(Generated, CacheHit)> {
         let rel = Path::new(INPUTS).join(format!("{key}.json"));
         let mut file = warpspec_cachefile::open_regular_under(&self.root, &rel).ok()?;
-        let mut text = Vec::new();
-        file.read_to_end(&mut text).ok()?;
-        let parsed: Generated = serde_json::from_slice(&text).ok()?;
+        let text = read_small(&mut file, MAX_INPUTS_BYTES)?;
+        let parsed = parse_inputs_record(&text)?;
         Some((
             parsed,
             CacheHit {
@@ -491,20 +492,17 @@ impl Cache {
         ))
     }
 
-    /// Records `generated` as what the generator wrote for the inputs `key`, keeping a foreign
-    /// file at that name ([`FileFormat::Inputs`]) and failing instead
+    /// Records `generated` as what the generator wrote for the inputs `key` inside a versioned
+    /// warpspec envelope (`warpspec-inputs-v1`), keeping a foreign file at that name
+    /// ([`FileFormat::Inputs`]) and failing instead
     pub fn record(&self, key: &str, generated: &Generated) -> Result<()> {
         let name = format!("{key}.json");
         let rel = Path::new(INPUTS).join(&name);
         let path = self.root.join(&rel);
         let owns = FileFormat::Inputs.replace(&name);
-        warpspec_cachefile::write_atomic_under(
-            &self.root,
-            &rel,
-            &serde_json::to_vec(generated)?,
-            Replace::Owned(&owns),
-        )
-        .wrap_err_with(|| format!("write {}", path.display()))?;
+        let bytes = encode_inputs_record(generated)?;
+        warpspec_cachefile::write_atomic_under(&self.root, &rel, &bytes, Replace::Owned(&owns))
+            .wrap_err_with(|| format!("write {}", path.display()))?;
         self.protect(&path);
         self.note_write();
         Ok(())
@@ -526,13 +524,14 @@ impl Cache {
             });
         }
         let id = file_identity(path)?;
-        let rel = Path::new(DIGESTS).join(&id[..32]);
+        let base = &id[..32];
+        let rel = Path::new(DIGESTS).join(base);
         let mut file = warpspec_cachefile::open_regular_under(&self.root, &rel).ok()?;
-        let mut text = String::new();
-        file.read_to_string(&mut text).ok()?;
-        let (who, digest) = text.split_once('\n')?;
-        (who == id && digest.len() == 64).then(|| KnownDigest {
-            digest: digest.to_string(),
+        let bytes = read_small(&mut file, MAX_DIGEST_BYTES)?;
+        let text = std::str::from_utf8(&bytes).ok()?;
+        let rec = parse_digest_record(base, text)?;
+        (rec.id == id).then(|| KnownDigest {
+            digest: rec.digest,
             memo: Some(CacheHit {
                 path: self.root.join(rel),
                 file,
@@ -559,19 +558,22 @@ impl Cache {
         Some(ComputedDigest { digest, memo_id })
     }
 
-    /// Writes a previously computed digest memo to `digests/`, returning true when a file was
-    /// written; a foreign file at that name ([`FileFormat::Digest`]) is kept and nothing written
+    /// Writes a previously computed digest memo to `digests/` with [`DIGEST_HEADER`], returning
+    /// true when a file was written; a foreign file at that name ([`FileFormat::Digest`]) is
+    /// kept and nothing written
     pub fn publish_exe_digest(&self, computed: &ComputedDigest) -> bool {
         let Some(id) = &computed.memo_id else {
             return false;
         };
-        let rel = Path::new(DIGESTS).join(&id[..32]);
+        let base = &id[..32];
+        let rel = Path::new(DIGESTS).join(base);
         let memo_path = self.root.join(&rel);
-        let owns = FileFormat::Digest.replace(&id[..32]);
+        let owns = FileFormat::Digest.replace(base);
+        let body = format!("{DIGEST_HEADER}{id}\n{}\n", computed.digest);
         if warpspec_cachefile::write_atomic_under(
             &self.root,
             &rel,
-            format!("{id}\n{}", computed.digest).as_bytes(),
+            body.as_bytes(),
             Replace::Owned(&owns),
         )
         .is_ok()
@@ -1146,8 +1148,26 @@ fn child_area_of(
         TARGETS => {
             is_dir && is_hex(name, 16) && is_cargo_host_target(path, stamped.then_some(name))
         }
-        RUNTIME => is_dir && is_hex(name, 16) && is_runtime_tree(name, path),
-        BUNDLED => is_dir && is_hex(name, 16) && is_bundled_tree(name, path),
+        RUNTIME => {
+            is_dir
+                && is_hex(name, 16)
+                && crate::runtime::is_owned_tree(
+                    crate::runtime::TreeKind::Runtime,
+                    name,
+                    path,
+                    provenance,
+                )
+        }
+        BUNDLED => {
+            is_dir
+                && is_hex(name, 16)
+                && crate::runtime::is_owned_tree(
+                    crate::runtime::TreeKind::Bundled,
+                    name,
+                    path,
+                    provenance,
+                )
+        }
         OXIDE_TARGETS => {
             is_dir
                 && name.strip_prefix("sm_").is_some_and(is_digits)
@@ -1647,23 +1667,8 @@ fn is_empty_dir(dir: &Path) -> bool {
     std::fs::read_dir(dir).is_ok_and(|mut entries| entries.next().is_none())
 }
 
-/// Reads `.complete` directly under `dir` (never following a symlink) and checks that it equals
-/// `expected_hash`
-fn has_complete_marker(dir: &Path, expected_hash: &str) -> bool {
-    let Ok(mut file) = warpspec_cachefile::open_regular_under(dir, Path::new(".complete")) else {
-        return false;
-    };
-    let Ok(meta) = file.metadata() else {
-        return false;
-    };
-    if meta.len() > 64 {
-        return false;
-    }
-    let mut text = String::new();
-    file.read_to_string(&mut text).is_ok() && text.trim() == expected_hash
-}
-
-/// Whether `dir` holds only real directories and `.rs` regular files
+/// Whether `dir` holds only real directories and `.rs` regular files (used only for pre-`v1/`
+/// legacy 0.2 `runtime/<other_hash>/` trees whose manifest did not exist yet)
 fn only_rs_files(dir: &Path) -> bool {
     each_child(dir, |kind, name, path| match kind {
         FileKind::Dir => only_rs_files(path),
@@ -1672,23 +1677,14 @@ fn only_rs_files(dir: &Path) -> bool {
     })
 }
 
-/// Whether `dir` is `gen/` holding only `modules/` with warpspec's known bundled `.tla` modules;
-/// when `match_embedded` is true, every module's bytes must also match this binary's embedded copy
-fn is_bundled_gen_dir(dir: &Path, require_module: bool, match_embedded: bool) -> bool {
+/// Whether `dir` is `gen/` holding only `modules/` with warpspec's known bundled `.tla` modules
+fn is_bundled_gen_dir(dir: &Path, require_module: bool) -> bool {
     let mut has_module = false;
     let ok = each_child(dir, |kind, name, path| {
         kind == FileKind::Dir
             && name == "modules"
-            && each_child(path, |kind, name, file_path| {
-                if kind == FileKind::File
-                    && let Some(expected) = crate::runtime::bundled_module_contents(name)
-                {
-                    if match_embedded
-                        && !read_small_path(file_path, expected.len() as u64)
-                            .is_some_and(|b| b == expected.as_bytes())
-                    {
-                        return false;
-                    }
+            && each_child(path, |kind, name, _| {
+                if kind == FileKind::File && crate::runtime::is_bundled_module(name) {
                     has_module = true;
                     true
                 } else {
@@ -1699,11 +1695,9 @@ fn is_bundled_gen_dir(dir: &Path, require_module: bool, match_embedded: bool) ->
     ok && (!require_module || has_module)
 }
 
-/// Whether `dir` is provably a `runtime/<hash>/` embedded source tree warpspec wrote
-fn is_runtime_tree(hash: &str, dir: &Path) -> bool {
-    if !has_complete_marker(dir, hash) {
-        return false;
-    }
+/// Structural check for a pre-`v1/` legacy 0.2 `runtime/<other_hash>/` tree whose `.complete`
+/// predates `warpspec-tree-v1` manifests
+pub(crate) fn is_legacy_02_runtime_tree(dir: &Path) -> bool {
     let mut has_host_manifest = false;
     let owned = each_child(dir, |kind, name, path| match (kind, name) {
         (FileKind::File, ".complete") => true,
@@ -1722,25 +1716,21 @@ fn is_runtime_tree(hash: &str, dir: &Path) -> bool {
             _ => false,
         }),
         (FileKind::Dir, "model") => only_rs_files(path),
-        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false, false),
+        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false),
         _ => false,
     });
     owned && has_host_manifest
 }
 
-/// Whether `dir` is provably a `bundled/<hash>/` module tree warpspec wrote; for the active
-/// runtime hash, edited bundled modules are treated as foreign (`Area::Other`)
-fn is_bundled_tree(hash: &str, dir: &Path) -> bool {
-    if !has_complete_marker(dir, hash) {
-        return false;
-    }
-    let match_embedded = hash == crate::runtime::hash();
+/// Structural check for a pre-`v1/` legacy 0.2 `bundled/<other_hash>/` tree whose `.complete`
+/// predates `warpspec-tree-v1` manifests
+pub(crate) fn is_legacy_02_bundled_tree(dir: &Path) -> bool {
     let mut has_gen = false;
     let owned = each_child(dir, |kind, name, path| match (kind, name) {
         (FileKind::File, ".complete") => true,
         (FileKind::Dir, "gen") => {
             has_gen = true;
-            is_bundled_gen_dir(path, true, match_embedded)
+            is_bundled_gen_dir(path, true)
         }
         _ => false,
     });
@@ -1777,7 +1767,7 @@ fn is_model_dir(dir: &Path, stamp: Option<&str>) -> bool {
         }
         (FileKind::Dir, "gpu-src") => {
             has_any = true;
-            is_gpu_src_tree(path)
+            crate::runtime::is_owned_gpu_src_tree(path, stamp.is_some())
         }
         (FileKind::Dir, "ptx-out") => {
             has_any = true;
@@ -1846,33 +1836,6 @@ fn is_zero_file(name: &str) -> bool {
             | "model.o"
             | "model.obj"
     )
-}
-
-/// `models/<key>/gpu-src/` written by `gpu_build::tree`
-pub(crate) fn is_gpu_src_tree(dir: &Path) -> bool {
-    each_child(dir, |kind, name, path| match (kind, name) {
-        (FileKind::Dir, "host") => each_child(path, |kind, name, path| match (kind, name) {
-            (FileKind::File, "Cargo.toml" | "Cargo.lock") => true,
-            (FileKind::Dir, "src") => only_rs_files(path),
-            _ => false,
-        }),
-        (FileKind::Dir, "intern") => each_child(path, |kind, name, path| match (kind, name) {
-            (FileKind::File, "Cargo.toml") => true,
-            (FileKind::Dir, "benches" | "src") => only_rs_files(path),
-            _ => false,
-        }),
-        (FileKind::Dir, "model") => only_rs_files(path),
-        (FileKind::Dir, "kernels") => each_child(path, |kind, name, path| match (kind, name) {
-            (FileKind::File, "Cargo.toml" | "Cargo.lock" | "rust-toolchain.toml") => true,
-            (FileKind::Dir, "src") => only_rs_files(path),
-            (FileKind::Dir, "ptx") => each_child(path, |kind, name, _| {
-                kind == FileKind::File && name.ends_with(".ptx")
-            }),
-            _ => false,
-        }),
-        (FileKind::Dir, "gen") => is_bundled_gen_dir(path, false, false),
-        _ => false,
-    })
 }
 
 /// Whether `name` is an `inputs/` cache file (`<64-hex>.json`, or its partial write)
@@ -2003,16 +1966,78 @@ fn nvrtc_lib_dir_ok(dir: &Path, x64_parent: bool) -> bool {
     true
 }
 
+/// Version tag stamped into every `v1/inputs/<key>.json` record warpspec writes
+pub const INPUTS_FORMAT: &str = "warpspec-inputs-v1";
+
+/// Exact leading bytes of every `v1/inputs/<key>.json` file serialized by [`encode_inputs_record`]
+const INPUTS_HEAD: &[u8] = br#"{"warpspec_cache":"warpspec-inputs-v1","generated":{"#;
+
+/// Maximum byte size of a cached `inputs/<key>.json` record
+const MAX_INPUTS_BYTES: u64 = 64 << 20;
+
+/// Header line stamped onto every `v1/digests/<id[..32]>` memo warpspec writes
+pub const DIGEST_HEADER: &str = "warpspec-digest-v1\n";
+
+/// Maximum byte size of a cached `digests/<id[..32]>` memo (`header + 64 + \n + 64 + \n`)
+const MAX_DIGEST_BYTES: u64 = DIGEST_HEADER.len() as u64 + 130;
+
+#[derive(serde::Serialize)]
+struct InputsEnvelopeRef<'a> {
+    warpspec_cache: &'static str,
+    generated: &'a Generated,
+}
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputsEnvelope {
+    warpspec_cache: String,
+    generated: Generated,
+}
+
+fn encode_inputs_record(generated: &Generated) -> serde_json::Result<Vec<u8>> {
+    serde_json::to_vec(&InputsEnvelopeRef {
+        warpspec_cache: INPUTS_FORMAT,
+        generated,
+    })
+}
+
+/// Single typed parser for `v1/inputs/<key>.json`, shared by [`Cache::recorded`] and
+/// [`FileFormat::Inputs`]: rejects foreign JSON objects and malformed records alike
+fn parse_inputs_record(bytes: &[u8]) -> Option<Generated> {
+    let env: InputsEnvelope = serde_json::from_slice(bytes).ok()?;
+    (env.warpspec_cache == INPUTS_FORMAT && is_hex(&env.generated.digest, 64))
+        .then_some(env.generated)
+}
+
+/// Parsed warpspec executable digest memo from `v1/digests/<base>`
+struct DigestRecord {
+    id: String,
+    digest: String,
+}
+
+/// Single typed parser for `v1/digests/<base>`, shared by [`Cache::known_digest`] and
+/// [`FileFormat::Digest`]
+fn parse_digest_record(base: &str, text: &str) -> Option<DigestRecord> {
+    let rest = text.strip_prefix(DIGEST_HEADER)?;
+    let rest = rest.strip_suffix('\n').unwrap_or(rest);
+    let (id, digest) = rest.split_once('\n')?;
+    (is_hex(id, 64) && id.starts_with(base) && is_hex(digest, 64)).then(|| DigestRecord {
+        id: id.to_string(),
+        digest: digest.to_string(),
+    })
+}
+
 /// The format of a file entry warpspec writes in a managed area of the layout: the one rule that
 /// proves such a file is its own. Maintenance (`cache status`, `clean`, `prune` and the trim)
 /// counts and removes only a file in it, and a writer replaces only one ([`Self::replace`]),
-/// so a file another tool left at a cache-shaped name is neither destroyed nor deleted
+/// so a file another tool left at a cache-shaped name — even valid JSON, PTX or ELF — is neither
+/// overwritten nor deleted
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FileFormat {
-    /// `inputs/<key>.json`: the JSON object [`Cache::record`] writes
+    /// `inputs/<key>.json`: versioned `warpspec-inputs-v1` envelope [`Cache::record`] writes
     Inputs,
-    /// `digests/<id[..32]>`: `<id>\n<digest>`, both 64 hex digits, as
-    /// [`Cache::publish_exe_digest`] writes
+    /// `digests/<id[..32]>`: `warpspec-digest-v1\n<id>\n<digest>\n` [`Cache::publish_exe_digest`]
+    /// writes
     Digest,
     /// `code/*.wscode`: starts with the `.wscode` magic
     Code,
@@ -2068,14 +2093,6 @@ fn read_small(file: &mut File, limit: u64) -> Option<Vec<u8>> {
     (bytes.len() as u64 <= limit).then_some(bytes)
 }
 
-/// The whole regular file `path`, opened without following a symlink, when it is at most
-/// `limit` bytes
-fn read_small_path(path: &Path, limit: u64) -> Option<Vec<u8>> {
-    let (dir, name) = (path.parent()?, path.file_name()?);
-    let mut file = warpspec_cachefile::open_regular_under(dir, Path::new(name)).ok()?;
-    read_small(&mut file, limit)
-}
-
 /// Whether a file a writer may have stopped in the middle of, `partial`, starts as `full` does:
 /// empty, or `head`'s first bytes, where a finished file must start with all of `head`
 fn starts_as(bytes: &[u8], head: &[u8], partial: bool) -> bool {
@@ -2087,32 +2104,47 @@ fn starts_as(bytes: &[u8], head: &[u8], partial: bool) -> bool {
     }
 }
 
-/// [`FileFormat::Inputs`]
+/// [`FileFormat::Inputs`]: complete files must parse through [`parse_inputs_record`]; partial
+/// writes must begin with [`INPUTS_HEAD`]
 fn owns_inputs(file: &mut File, partial: bool) -> bool {
     if partial {
-        return read_head(file, 1).is_some_and(|b| starts_as(&b, b"{", true));
+        return read_head(file, INPUTS_HEAD.len() as u64)
+            .is_some_and(|b| starts_as(&b, INPUTS_HEAD, true));
     }
-    read_small(file, 64 << 20).is_some_and(|b| {
-        serde_json::from_slice::<serde_json::Map<String, serde_json::Value>>(&b).is_ok()
-    })
+    read_small(file, MAX_INPUTS_BYTES).is_some_and(|b| parse_inputs_record(&b).is_some())
 }
 
-/// [`FileFormat::Digest`] of `digests/<base>`
+/// [`FileFormat::Digest`] of `digests/<base>`: complete files must parse through
+/// [`parse_digest_record`]; partial writes must begin with [`DIGEST_HEADER`] followed by a valid
+/// prefix of `<id>\n<digest>\n`
 fn owns_digest(base: &str, file: &mut File, partial: bool) -> bool {
-    let Some(bytes) = read_small(file, 129) else {
+    let Some(bytes) = read_small(file, MAX_DIGEST_BYTES) else {
         return false;
     };
     let Ok(text) = std::str::from_utf8(&bytes) else {
         return false;
     };
-    match text.split_once('\n') {
+    if !partial {
+        return parse_digest_record(base, text).is_some();
+    }
+    if text.len() <= DIGEST_HEADER.len() {
+        return DIGEST_HEADER.starts_with(text);
+    }
+    let Some(rest) = text.strip_prefix(DIGEST_HEADER) else {
+        return false;
+    };
+    let rest = rest.strip_suffix('\n').unwrap_or(rest);
+    match rest.split_once('\n') {
         Some((id, digest)) => {
             is_hex(id, 64)
                 && id.starts_with(base)
-                && (is_hex(digest, 64)
-                    || (partial && digest.len() < 64 && is_hex(digest, digest.len())))
+                && digest.len() <= 64
+                && is_hex(digest, digest.len())
         }
-        None => partial && text.len() <= 64 && is_hex(text, text.len()),
+        None => {
+            let n = rest.len().min(base.len());
+            rest.len() <= 64 && rest[..n] == base[..n] && is_hex(rest, rest.len())
+        }
     }
 }
 
@@ -2153,7 +2185,7 @@ pub(crate) fn is_model_key(name: &str) -> bool {
     is_hex(name, 20)
 }
 
-fn is_hex(s: &str, len: usize) -> bool {
+pub(crate) fn is_hex(s: &str, len: usize) -> bool {
     s.len() == len
         && s.bytes()
             .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b))
@@ -2409,7 +2441,7 @@ impl Drop for Scratch {
 }
 
 /// Lowercase hex SHA-256 of `bytes`
-fn hash_bytes(bytes: &[u8]) -> String {
+pub(crate) fn hash_bytes(bytes: &[u8]) -> String {
     Sha256::digest(bytes)
         .iter()
         .map(|b| format!("{b:02x}"))

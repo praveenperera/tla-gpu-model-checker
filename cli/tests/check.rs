@@ -2558,7 +2558,7 @@ fn nvrtc_builds_kernels_ahead_without_a_gpu() {
         kernels
     );
     let cubin = std::fs::read(kernels.join(format!("{key}.cubin"))).expect("the CUBIN");
-    assert_eq!(&cubin[..4], b"\x7fELF");
+    assert_eq!(&cubin[..12], b"WSCUBIN1\x7fELF");
     let ptx = std::fs::read_to_string(kernels.join(format!("{key}.ptx"))).expect("the PTX");
     for k in [
         "ws_seed",

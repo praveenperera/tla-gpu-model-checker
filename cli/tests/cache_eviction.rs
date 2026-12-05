@@ -166,32 +166,62 @@ fn plant_oxide_target(cache: &Path, arch: &str, lib_bytes: usize, ago: Duration)
     )
 }
 
+/// Lowercase hex SHA-256 of `bytes`
+fn sha256_hex(bytes: &[u8]) -> String {
+    use sha2::{Digest, Sha256};
+    Sha256::digest(bytes)
+        .iter()
+        .map(|b| format!("{b:02x}"))
+        .collect()
+}
+
+/// Writes `.complete` for a planted `runtime/` or `bundled/` tree: a `warpspec-tree-v1`
+/// manifest inside `v1/`, or plain `hash` for legacy pre-`v1/` fixtures
+fn write_tree_complete(
+    cache: &Path,
+    kind: &str,
+    hash: &str,
+    file_rel: &str,
+    file_path: &Path,
+    ago: Duration,
+) {
+    let marker = cache.join(format!("{kind}/{hash}/.complete"));
+    let text = if cache.file_name().is_some_and(|n| n == "v1") {
+        let bytes = std::fs::read(file_path).unwrap();
+        format!(
+            "warpspec-tree-v1\n{kind} {hash}\n{} {} {file_rel}\n",
+            sha256_hex(&bytes),
+            bytes.len()
+        )
+    } else {
+        hash.to_string()
+    };
+    std::fs::write(&marker, text).unwrap();
+    set_age(&marker, ago);
+}
+
 /// Plants a valid warpspec `runtime/<hash>/` source tree with mtime `ago`
 fn plant_runtime(cache: &Path, hash: &str, manifest_bytes: usize, ago: Duration) -> PathBuf {
-    let marker = cache.join(format!("runtime/{hash}/.complete"));
-    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    std::fs::write(&marker, hash).unwrap();
-    set_age(&marker, ago);
-    write_aged(
+    let manifest = write_aged(
         cache,
         &format!("runtime/{hash}/host/Cargo.toml"),
         manifest_bytes,
         ago,
-    )
+    );
+    write_tree_complete(cache, "runtime", hash, "host/Cargo.toml", &manifest, ago);
+    manifest
 }
 
 /// Plants a valid warpspec `bundled/<hash>/` module tree with mtime `ago`
 fn plant_bundled(cache: &Path, hash: &str, bags_bytes: usize, ago: Duration) -> PathBuf {
-    let marker = cache.join(format!("bundled/{hash}/.complete"));
-    std::fs::create_dir_all(marker.parent().unwrap()).unwrap();
-    std::fs::write(&marker, hash).unwrap();
-    set_age(&marker, ago);
-    write_aged(
+    let bags = write_aged(
         cache,
         &format!("bundled/{hash}/gen/modules/Bags.tla"),
         bags_bytes,
         ago,
-    )
+    );
+    write_tree_complete(cache, "bundled", hash, "gen/modules/Bags.tla", &bags, ago);
+    bags
 }
 
 #[test]
@@ -777,13 +807,42 @@ fn cache_prune_uses_configured_cap_and_covers_all_managed_areas() {
     );
 }
 
+/// Recursively copies `src` directory to `dst`
+fn copy_dir_all(src: &Path, dst: &Path) {
+    std::fs::create_dir_all(dst).unwrap();
+    for entry in std::fs::read_dir(src).unwrap() {
+        let entry = entry.unwrap();
+        let target = dst.join(entry.file_name());
+        if entry.file_type().unwrap().is_dir() {
+            copy_dir_all(&entry.path(), &target);
+        } else {
+            std::fs::copy(entry.path(), target).unwrap();
+        }
+    }
+}
+
+/// Recursively sums file sizes under `path`
+fn dir_bytes(path: &Path) -> u64 {
+    let mut total = 0u64;
+    for entry in std::fs::read_dir(path).unwrap() {
+        let entry = entry.unwrap();
+        let meta = entry.metadata().unwrap();
+        if meta.is_dir() {
+            total += dir_bytes(&entry.path());
+        } else {
+            total += meta.len();
+        }
+    }
+    total
+}
+
 /// `cache prune` holds the same managed bytes to the cap as `cache status` and write-time
-/// eviction: an active `runtime/<hash>/` it never removes still counts, so a removable model
-/// that puts the total over the cap goes, and the bytes left match `cache status`
+/// eviction: an active `bundled/<hash>/` tree it never removes still counts, so a removable
+/// model that puts the total over the cap goes, and the bytes left match `cache status`
 #[test]
 fn prune_counts_retained_active_runtime_toward_the_cap() {
     let t = tempfile::tempdir().unwrap();
-    // a warm check names the running binary's runtime hash
+    // a warm check populates the running binary's genuine embedded bundled/<hash>/ tree
     let warm = t.path().join("warm");
     let tla = spec(t.path(), "PruneHash", 3);
     run_ok(check_cmd(&tla, &warm).args(["--cache-max", "unlimited"]));
@@ -794,31 +853,35 @@ fn prune_counts_retained_active_runtime_toward_the_cap() {
     assert_eq!(hashes.len(), 1, "{hashes:?}");
 
     let cache = t.path().join("cache");
-
     let v1 = layout(&cache);
-    // .complete is 16 bytes + Cargo.toml is 84 bytes = 100 bytes total, and the model 50 bytes
-    // with its 36-byte stamp
-    let retained = plant_runtime(&v1, &hashes[0], 84, DAY);
+    let retained = v1.join("bundled").join(&hashes[0]);
+    copy_dir_all(&layout(&warm).join("bundled").join(&hashes[0]), &retained);
+    let retained_bytes = dir_bytes(&retained);
+    assert!(retained_bytes > 0);
     let model = write_aged(
         &v1,
         &format!("models/{}/model.rs", "1".repeat(20)),
         50,
         HOUR,
     );
-    assert_eq!(status_json(&cache, Some("100"))["managed_bytes"], 186);
+    let cap_str = retained_bytes.to_string();
+    assert_eq!(
+        status_json(&cache, Some(&cap_str))["managed_bytes"],
+        retained_bytes + 86
+    );
 
     let mut cmd = bare(&["cache", "prune", "--json", "--cache-dir"]);
-    cmd.arg(&cache).env("WARPSPEC_CACHE_MAX", "100");
+    cmd.arg(&cache).env("WARPSPEC_CACHE_MAX", &cap_str);
     let v = json(&run_ok(&mut cmd));
-    assert_eq!(v["max_bytes"], 100, "{v}");
+    assert_eq!(v["max_bytes"], retained_bytes, "{v}");
     assert_eq!(v["removed_count"], 1, "{v}");
     assert_eq!(v["freed_bytes"], 86, "{v}");
     assert_eq!(v["remaining_count"], 1, "{v}");
-    assert_eq!(v["remaining_bytes"], 100, "{v}");
+    assert_eq!(v["remaining_bytes"], retained_bytes, "{v}");
     assert!(!model.exists(), "prune kept a removable model over the cap");
-    assert!(retained.exists(), "prune removed the active runtime");
+    assert!(retained.exists(), "prune removed the active bundled tree");
 
-    let after = status_json(&cache, Some("100"));
+    let after = status_json(&cache, Some(&cap_str));
     assert_eq!(after["managed_bytes"], v["remaining_bytes"], "{after}");
 }
 
@@ -2814,4 +2877,304 @@ fn warm_hit_keeps_source_txt_inode_and_respects_hourly_touch_throttle() {
         before_ino,
         "stale warm hit replaced source.txt inode instead of touching in place"
     );
+}
+
+/// Regression for PR #149 r10 P0/P1 (`repro-foreign-json`): a foreign JSON object at the exact
+/// `v1/inputs/<hash>.json` key (and foreign partial JSON, foreign un-headed digest, foreign
+/// valid PTX, foreign raw ELF cubin) is never overwritten by `check`, never counted as managed
+/// by `cache status`, and never deleted by `cache prune --max-bytes 0`, `cache clean --all`,
+/// or `check --cache-max 0` auto-eviction
+#[test]
+fn foreign_json_and_unheaded_files_across_areas_survive_check_prune_clean_and_eviction() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "ForeignJson", 4);
+
+    // 1. Populate v1/inputs/<hash>.json (and digests/ on Unix, code/ everywhere)
+    let first = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&first).0, 4, "{first}");
+    let input_file = only_file(&v1.join("inputs"));
+    #[cfg(unix)]
+    let exact_digest = {
+        let f = only_file(&v1.join("digests"));
+        let stem = f.file_name().unwrap().to_str().unwrap().to_string();
+        if stem != "b".repeat(32) {
+            let text = format!("{stem}{}\n{}\n", "0".repeat(32), "1".repeat(64));
+            std::fs::write(&f, &text).unwrap();
+            Some((f, text))
+        } else {
+            None
+        }
+    };
+
+    // 2. Replace v1/inputs/<hash>.json with unrelated valid JSON, plus plant lookalike foreign
+    //    files in every other file-entry area (partial JSON, two-hash digest without header,
+    //    valid PTX without warpspec header, raw ELF cubin without WSCUBIN1 magic)
+    let foreign_json = "{\"owner\":\"foreign tool\",\"work\":\"keep this record\"}\n";
+    let foreign_partial_json = v1.join(format!("inputs/{}.json.partial-99", "a".repeat(64)));
+    let foreign_digest = v1.join(format!("digests/{}", "b".repeat(32)));
+    let foreign_digest_text = format!("{}\n{}\n", "b".repeat(64), "c".repeat(64));
+    let foreign_ptx = v1.join(format!("ptx/{}.ptx", "d".repeat(20)));
+    let foreign_ptx_text = ".version 8.0\n.target sm_89\n// foreign PTX\n";
+    let foreign_cubin = v1.join(format!("cuda/{}.cubin", "e".repeat(20)));
+    let foreign_cubin_bytes: Vec<u8> = b"\x7fELF\x02\x01\x01\x00foreign-cubin".to_vec();
+
+    std::fs::write(&input_file, foreign_json).unwrap();
+    std::fs::write(&foreign_partial_json, foreign_json).unwrap();
+    std::fs::create_dir_all(foreign_digest.parent().unwrap()).unwrap();
+    std::fs::write(&foreign_digest, &foreign_digest_text).unwrap();
+    std::fs::create_dir_all(foreign_ptx.parent().unwrap()).unwrap();
+    std::fs::write(&foreign_ptx, foreign_ptx_text).unwrap();
+    std::fs::create_dir_all(foreign_cubin.parent().unwrap()).unwrap();
+    std::fs::write(&foreign_cubin, &foreign_cubin_bytes).unwrap();
+
+    let assert_all_intact = |when: &str| {
+        assert_eq!(
+            std::fs::read_to_string(&input_file).unwrap(),
+            foreign_json,
+            "{when} altered foreign JSON at inputs key"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign_partial_json).unwrap(),
+            foreign_json,
+            "{when} altered foreign partial JSON"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign_digest).unwrap(),
+            foreign_digest_text,
+            "{when} altered foreign unheaded digest"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&foreign_ptx).unwrap(),
+            foreign_ptx_text,
+            "{when} altered foreign unheaded PTX"
+        );
+        assert_eq!(
+            std::fs::read(&foreign_cubin).unwrap(),
+            foreign_cubin_bytes,
+            "{when} altered foreign raw ELF cubin"
+        );
+        #[cfg(unix)]
+        if let Some((f, text)) = &exact_digest {
+            assert_eq!(
+                std::fs::read_to_string(f).unwrap(),
+                *text,
+                "{when} altered foreign unheaded digest at exact key"
+            );
+        }
+    };
+
+    // 3. Re-running `check` must treat foreign JSON as a miss and refuse to overwrite it
+    let second = json(&run_ok(&mut check_cmd(&tla, &cache)));
+    assert_eq!(counts(&second).0, 4, "{second}");
+    assert_eq!(second["cache"]["inputs_hit"], false, "{second}");
+    assert_all_intact("second check");
+
+    // 4. `cache status` must classify all foreign files under `other`, never managed
+    let status = status_json(&cache, None);
+    let other_entries = status["areas"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|a| a["name"] == "other")
+        .and_then(|a| a["entries"].as_u64())
+        .unwrap_or(0);
+    #[cfg(unix)]
+    let expected_foreign = 5 + u64::from(exact_digest.is_some());
+    #[cfg(not(unix))]
+    let expected_foreign = 5u64;
+    assert_eq!(other_entries, expected_foreign, "{status}");
+
+    // 5. `cache prune --max-bytes 0` must NOT delete any foreign file
+    let pruned = cache_json(&cache, &["cache", "prune", "--max-bytes", "0"]);
+    assert!(!lists(&pruned, &input_file), "{pruned}");
+    assert!(!lists(&pruned, &foreign_partial_json), "{pruned}");
+    assert!(!lists(&pruned, &foreign_digest), "{pruned}");
+    assert!(!lists(&pruned, &foreign_ptx), "{pruned}");
+    assert!(!lists(&pruned, &foreign_cubin), "{pruned}");
+    assert_all_intact("cache prune --max-bytes 0");
+
+    // 6. Auto-eviction (`check --cache-max 0`) must NOT delete or overwrite any foreign file
+    let evicted = json(&run_ok(check_cmd(&tla, &cache).args(["--cache-max", "0"])));
+    assert_eq!(counts(&evicted).0, 4, "{evicted}");
+    assert_eq!(evicted["cache"]["inputs_hit"], false, "{evicted}");
+    assert_all_intact("check --cache-max 0");
+
+    // 7. `cache clean --all` must NOT delete any foreign file
+    let cleaned = cache_json(&cache, &["cache", "clean", "--all"]);
+    assert!(!lists(&cleaned, &input_file), "{cleaned}");
+    assert_all_intact("cache clean --all");
+    let final_status = status_json(&cache, None);
+    assert_eq!(final_status["managed_bytes"], 0, "{final_status}");
+}
+
+/// Regression for PR #149 r10 P0/P1 (`repro-runtime-clean`): adding an unexpected user file
+/// (such as `host/src/experiment.rs`) or editing an embedded file in place inside an active or
+/// stale `v1/runtime/<hash>/` or `v1/bundled/<hash>/` (or `v1/models/<key>/gpu-src/` or
+/// `v1/targets/<hash>/`) makes `doctor`, `cache status`, `cache prune`, `cache clean`, and
+/// auto-eviction agree: the tree is refused as foreign (`other`) and never deleted
+#[test]
+fn unexpected_user_files_in_runtime_bundled_models_and_targets_survive_clean_prune_and_eviction() {
+    let t = tempfile::tempdir().unwrap();
+    let cache = t.path().join("cache");
+    let v1 = layout(&cache);
+    let tla = spec(t.path(), "RuntimeClean", 4);
+
+    // 1. Populate genuine v1/runtime/<active_hash>/, v1/bundled/<active_hash>/,
+    //    v1/targets/<active_hash>/, and v1/models/<key>/ via a rustc check
+    let built = rustc_check(&tla, &cache);
+    assert_eq!(counts(&built).0, 4, "{built}");
+    let active_runtime = only_file(&v1.join("runtime"));
+    let active_bundled = only_file(&v1.join("bundled"));
+    let active_target = only_file(&v1.join("targets"));
+    let active_model = only_file(&v1.join("models"));
+
+    // 2. Plant unexpected user-authored files inside every managed tree kind:
+    //    - active runtime/host/src/experiment.rs (exact repro-runtime-clean.sh)
+    //    - active bundled/gen/modules/Experiment.tla
+    //    - stale runtime/<old_hash>/host/src/experiment.rs (with valid warpspec-tree-v1 manifest)
+    //    - stale bundled/<old_hash>/gen/modules/Experiment.tla (with valid manifest)
+    //    - stale runtime/<old_hash_2>/ with same-length in-place edit to host/Cargo.toml
+    //    - models/<key>/gpu-src/host/src/experiment.rs
+    //    - targets/<active_hash>/experiment.rs
+    let rt_exp = active_runtime.join("host/src/experiment.rs");
+    let rt_exp_text = "// user-authored experiment\npub fn keep_this() {}\n";
+    std::fs::write(&rt_exp, rt_exp_text).unwrap();
+
+    let bundled_exp = active_bundled.join("gen/modules/Experiment.tla");
+    let bundled_exp_text = "---- MODULE Experiment ----\n====\n";
+    std::fs::write(&bundled_exp, bundled_exp_text).unwrap();
+
+    let stale_rt_hash = "0000000000000001";
+    plant_runtime(&v1, stale_rt_hash, 64, 10 * DAY);
+    let stale_rt_exp = v1.join(format!("runtime/{stale_rt_hash}/host/src/experiment.rs"));
+    std::fs::create_dir_all(stale_rt_exp.parent().unwrap()).unwrap();
+    std::fs::write(&stale_rt_exp, "pub fn keep_stale_runtime() {}\n").unwrap();
+
+    let stale_rt_edited_hash = "0000000000000002";
+    let stale_rt_cargo = plant_runtime(&v1, stale_rt_edited_hash, 64, 10 * DAY);
+    let mut edited_cargo = std::fs::read(&stale_rt_cargo).unwrap();
+    edited_cargo[0] ^= 0x01;
+    std::fs::write(&stale_rt_cargo, &edited_cargo).unwrap();
+
+    let stale_bundled_hash = "0000000000000003";
+    plant_bundled(&v1, stale_bundled_hash, 64, 10 * DAY);
+    let stale_bundled_exp = v1.join(format!(
+        "bundled/{stale_bundled_hash}/gen/modules/Experiment.tla"
+    ));
+    std::fs::write(&stale_bundled_exp, "---- MODULE StaleExp ----\n====\n").unwrap();
+
+    let gpu_src_exp = active_model.join("gpu-src/host/src/experiment.rs");
+    std::fs::create_dir_all(gpu_src_exp.parent().unwrap()).unwrap();
+    std::fs::write(&gpu_src_exp, "pub fn keep_gpu_src() {}\n").unwrap();
+
+    let target_exp = active_target.join("experiment.rs");
+    std::fs::write(&target_exp, "pub fn keep_target() {}\n").unwrap();
+
+    // 3. `doctor` must fail naming both refused embedded trees (bundled and runtime)
+    let doc_out = bare(&["doctor", "--json", "--cache-dir"])
+        .arg(&cache)
+        .env("WARPSPEC_GEN", generator())
+        .output()
+        .unwrap();
+    assert_eq!(doc_out.status.code(), Some(1), "{}", stdout(&doc_out));
+    let doc = json(&doc_out);
+    assert_eq!(doc["ok"], false, "{doc}");
+    assert_eq!(doc["cache"]["ok"], false, "{doc}");
+    let doc_err = doc["cache"]["error"].as_str().unwrap_or_default();
+    assert!(doc_err.contains("experiment.rs"), "{doc}");
+    assert!(doc_err.contains("Experiment.tla"), "{doc}");
+
+    // 4. `cache status` must NOT report any of these trees as managed (`runtime`, `models`,
+    //    `build` must not include them)
+    let status = status_json(&cache, None);
+    let area_by_name = |name: &str| {
+        status["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|a| a["name"] == name)
+            .cloned()
+    };
+    assert!(
+        area_by_name("runtime").is_none(),
+        "contaminated runtime/bundled trees were still classified as runtime: {status}"
+    );
+    assert!(
+        area_by_name("build").is_none(),
+        "contaminated target dir was still classified as build: {status}"
+    );
+    let other = area_by_name("other").expect("contaminated trees must be in other");
+    assert_eq!(other["managed"], false, "{status}");
+    assert!(
+        other["entries"].as_u64().unwrap() >= 7,
+        "expected all 7 contaminated trees in other: {status}"
+    );
+
+    let assert_all_preserved = |when: &str| {
+        assert_eq!(
+            std::fs::read_to_string(&rt_exp).unwrap(),
+            rt_exp_text,
+            "{when} deleted active runtime experiment.rs"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&bundled_exp).unwrap(),
+            bundled_exp_text,
+            "{when} deleted active bundled Experiment.tla"
+        );
+        assert!(
+            stale_rt_exp.is_file(),
+            "{when} deleted stale runtime experiment.rs"
+        );
+        assert_eq!(
+            std::fs::read(&stale_rt_cargo).unwrap(),
+            edited_cargo,
+            "{when} deleted stale runtime edited Cargo.toml"
+        );
+        assert!(
+            stale_bundled_exp.is_file(),
+            "{when} deleted stale bundled Experiment.tla"
+        );
+        assert!(
+            gpu_src_exp.is_file(),
+            "{when} deleted models/<key>/gpu-src/host/src/experiment.rs"
+        );
+        assert!(
+            target_exp.is_file(),
+            "{when} deleted targets/<hash>/experiment.rs"
+        );
+    };
+
+    // 5. `cache prune --max-bytes 0` must preserve EVERY contaminated tree untouched
+    let pruned = cache_json(&cache, &["cache", "prune", "--max-bytes", "0"]);
+    assert!(!lists(&pruned, &active_runtime), "{pruned}");
+    assert!(!lists(&pruned, &active_bundled), "{pruned}");
+    assert!(!lists(&pruned, &active_target), "{pruned}");
+    assert!(!lists(&pruned, &active_model), "{pruned}");
+    assert_all_preserved("cache prune --max-bytes 0");
+
+    // 6. `cache clean` AND `cache clean --all` must preserve EVERY contaminated tree untouched
+    let cleaned = cache_json(&cache, &["cache", "clean"]);
+    assert!(!lists(&cleaned, &active_runtime), "{cleaned}");
+    assert!(!lists(&cleaned, &active_bundled), "{cleaned}");
+    assert!(!lists(&cleaned, &active_target), "{cleaned}");
+    assert!(!lists(&cleaned, &active_model), "{cleaned}");
+    assert_all_preserved("cache clean");
+
+    let cleaned_all = cache_json(&cache, &["cache", "clean", "--all"]);
+    assert!(!lists(&cleaned_all, &active_runtime), "{cleaned_all}");
+    assert_all_preserved("cache clean --all");
+
+    // 7. Restore bundled/ so `check --cache-max 0` can run and trigger auto-eviction:
+    //    auto-eviction must STILL preserve the contaminated active & stale runtime/target/model trees
+    std::fs::remove_file(&bundled_exp).unwrap();
+    let evicted = json(&run_ok(check_cmd(&tla, &cache).args(["--cache-max", "0"])));
+    assert_eq!(counts(&evicted).0, 4, "{evicted}");
+    assert_eq!(std::fs::read_to_string(&rt_exp).unwrap(), rt_exp_text);
+    assert!(stale_rt_exp.is_file());
+    assert_eq!(std::fs::read(&stale_rt_cargo).unwrap(), edited_cargo);
+    assert!(stale_bundled_exp.is_file());
+    assert!(gpu_src_exp.is_file());
+    assert!(target_exp.is_file());
 }

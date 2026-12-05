@@ -98,7 +98,7 @@ fn populated() -> tempfile::TempDir {
     file(d, &format!("models/{MID}/model.rs"), 2000, 10);
     file(d, &format!("models/{NEW}/model.rs"), 4000, 1);
     file(d, &format!("models/{NEW}/zero/abc/model.c"), 500, 1);
-    file(d, INPUT, 100, 30);
+    file(d, INPUT, INPUT_BYTES as usize, 30);
     let target_marker = place(d, &format!("{TARGET}/.warpspec-target"));
     std::fs::create_dir_all(target_marker.parent().unwrap()).unwrap();
     std::fs::write(&target_marker, "warpspec-host-target\n0123456789abcdef\n").unwrap();
@@ -126,6 +126,8 @@ fn populated() -> tempfile::TempDir {
 const MODEL_STAMP: u64 = 36;
 /// The `.warpspec-scratch` stamp of `tmp/gen-123-456-0/`
 const SCRATCH_STAMP: u64 = 31;
+/// Size of the planted `v1/inputs/<key>.json` record (fits the `warpspec-inputs-v1` envelope)
+const INPUT_BYTES: u64 = 200;
 
 const POPULATED_BYTES: u64 = 1000
     + 24
@@ -133,7 +135,7 @@ const POPULATED_BYTES: u64 = 1000
     + 4000
     + 500
     + 3 * MODEL_STAMP
-    + 100
+    + INPUT_BYTES
     + 8000
     + 300
     + 7000
@@ -203,7 +205,7 @@ fn status_reports_a_populated_cache_by_area() {
     assert_eq!(models["managed"], true);
     assert_eq!(
         models["bytes"],
-        1000 + 24 + 2000 + 4000 + 500 + 3 * MODEL_STAMP + 100
+        1000 + 24 + 2000 + 4000 + 500 + 3 * MODEL_STAMP + INPUT_BYTES
     );
     assert_eq!(models["entries"], 4);
     assert_eq!(models["dirs"], serde_json::json!(["inputs", "models"]));
@@ -285,7 +287,10 @@ fn prune_by_bytes_evicts_stale_and_least_recently_used_managed_entries() {
     assert!(removed.contains(&OLD.to_string()));
     assert!(removed.contains(&MID.to_string()));
     assert!(removed.iter().any(|n| n.ends_with(".json")));
-    assert_eq!(v["freed_bytes"], 8000 + 1024 + 100 + 2000 + 2 * MODEL_STAMP);
+    assert_eq!(
+        v["freed_bytes"],
+        8000 + 1024 + INPUT_BYTES + 2000 + 2 * MODEL_STAMP
+    );
     assert_eq!(v["remaining_count"], 2);
     assert_eq!(v["remaining_bytes"], 4800 + MODEL_STAMP);
     assert!(models.join(OLD).exists() && models.join(MID).exists());
@@ -326,7 +331,7 @@ fn prune_by_age_evicts_managed_entries_unused_that_long() {
     assert!(removed.contains(&MID.to_string()));
     assert!(removed.iter().any(|n| n.ends_with(".json")));
     assert_eq!(v["removed_count"], 3);
-    assert_eq!(v["freed_bytes"], 3024 + 2 * MODEL_STAMP + 100);
+    assert_eq!(v["freed_bytes"], 3024 + 2 * MODEL_STAMP + INPUT_BYTES);
     let models = place(t.path(), "models");
     assert!(!models.join(OLD).exists() && !models.join(MID).exists());
     assert!(!place(t.path(), INPUT).exists());
@@ -1255,5 +1260,48 @@ fn doctor_fails_a_cache_whose_bundled_tree_every_check_refuses() {
         (code, &v["cache"]["ok"]),
         (Some(0), &Value::Bool(true)),
         "{v}"
+    );
+}
+
+/// Regression for PR #149 r10 P0/P1: whenever `doctor` refuses an embedded tree (same-length
+/// in-place edit in `bundled/<hash>/`, or an extra `.rs` file in `runtime/<hash>/`), `cache
+/// status` reports it as `other` (never managed `runtime`) and `cache clean` preserves it
+#[test]
+fn doctor_and_cache_maintenance_agree_on_edited_bundled_and_extra_runtime_files() {
+    let t = tempfile::tempdir().unwrap();
+    let cache_dir = t.path().join("cache");
+    ok(&check_counter(t.path(), &cache_dir));
+
+    let bundled: Vec<PathBuf> = std::fs::read_dir(cache_dir.join("v1/bundled"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .collect();
+    assert_eq!(bundled.len(), 1, "{bundled:?}");
+    let tree = &bundled[0];
+    let bags = tree.join("gen/modules/Bags.tla");
+    let orig = std::fs::read(&bags).unwrap();
+    // same-length 1-byte edit to Bags.tla
+    let mut edited = orig.clone();
+    edited[0] ^= 0x01;
+    std::fs::write(&bags, &edited).unwrap();
+
+    let (code, doc) = doctor_cache(&cache_dir);
+    assert_eq!(code, Some(1), "{doc}");
+    assert_eq!(doc["cache"]["ok"], false, "{doc}");
+
+    let st = json(&cache(&["cache", "status", "--json"], &cache_dir));
+    assert!(
+        st["areas"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .all(|a| a["name"] != "runtime"),
+        "edited bundled tree still classified as runtime: {st}"
+    );
+    let cl = json(&cache(&["cache", "clean", "--json"], &cache_dir));
+    assert_eq!(
+        std::fs::read(&bags).unwrap(),
+        edited,
+        "cache clean deleted same-length edited bundled tree: {cl}"
     );
 }
