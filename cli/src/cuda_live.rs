@@ -242,6 +242,18 @@ pub fn run(
             // the same failure the safety search's kernels stop on, so the GPU can trace it
             ran.stop = Some(stop);
         }
+        // TLC follows a temporal atom's error on an initial state with a second pass over
+        // Init, with every check forced, which decides its report: the CPU replays it
+        Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Initial => {
+            return Ok(Live::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "the CUDA liveness pass found an error evaluating {} on an initial state, after which TLC checks Init again, which only the CPU replays",
+                    e.atom
+                ),
+                SKIP,
+            )));
+        }
         Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {

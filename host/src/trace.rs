@@ -1334,13 +1334,25 @@ pub fn render_step_failure<P: Spec>(head: &str, path: &Path<P::St>) -> Result<Re
 /// The initial state `item` (kept or pruned) that falsifies the state-predicate conjunct of
 /// PROPERTY `property`, as TLC prints it inside its message, and its one-state trace
 pub fn render_initial_property<P: Spec>(property: &str, item: crate::init_order::Item) -> Result<Rendered> {
+    render_initial::<P>(&format!("Property {property}"), item)
+}
+
+/// The one-state counterexample of an initial state, kept or pruned, that fails the invariant
+/// `name`, as TLC prints it where it reports that failure beside another error
+pub fn render_initial_invariant<P: Spec>(name: &str, item: crate::init_order::Item) -> Result<Rendered> {
+    render_initial::<P>(&format!("Invariant {name}"), item)
+}
+
+/// The one-state counterexample of an initial state, kept or pruned, that `what` (`Property P`
+/// or `Invariant I`) says it violates
+fn render_initial<P: Spec>(what: &str, item: crate::init_order::Item) -> Result<Rendered> {
     crate::progress::pause();
     let shown = match item {
         crate::init_order::Item::Kept(i) => Shown::Kept(&P::init()[i]),
         crate::init_order::Item::Pruned(j) => Shown::Init(j),
     };
     let text = format!(
-        "Error: Property {property} is violated by the initial state:\n{}\n\n",
+        "Error: {what} is violated by the initial state:\n{}\n\n",
         shown.text::<P>()?
     );
     let step = step_json::<P>(&shown, 1, "Initial predicate", None)?;

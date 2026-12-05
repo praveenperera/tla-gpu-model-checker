@@ -291,6 +291,11 @@ pub fn run(mut opts: CheckOptions) -> Report {
     let postconditions = cfg
         .as_deref()
         .is_some_and(|c| !crate::postcondition::configured(c).is_empty());
+    // TLC's simulator checks each state Init emits and picks a behavior's first state among
+    // them, repeats included, where its search keeps one state of each fingerprint
+    if opts.simulate.is_some() {
+        opts.generator.init = crate::generator::InitStates::Emitted;
+    }
     let hide_trace = opts.no_trace;
     if opts.no_trace
         && (opts.generator.ints == Ints::Tlc || (postconditions && !opts.continue_search))

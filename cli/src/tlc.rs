@@ -23,8 +23,8 @@ use crate::cpu_backend::{self, CpuBackendChoice};
 use crate::generator::{GenFlags, Ints};
 use crate::java::ModulePath;
 use crate::outcome::{
-    self, EvalError, Found, IntError, OverflowAt, OverflowSite, Raised, Stop, StopKind, StoppedBfs,
-    Verdict,
+    self, EvalError, Found, InitReported, IntError, OverflowAt, OverflowSite, Raised, Stop,
+    StopKind, StoppedBfs, Verdict,
 };
 use crate::progress;
 use crate::report::{self, Draft, Mode, Report};
@@ -1786,6 +1786,38 @@ fn failure(
                 "The following behavior constitutes a counter-example:\n".into(),
             ));
         }
+        // TLC prints the atom's error as it fails to add the initial state to its liveness
+        // graph, then the false check its second pass over Init met, with the state
+        Verdict::Error(EvalError::InitTemporal { reported, .. }) => {
+            let text = report::describe(v);
+            let text = text.split_once(';').map_or(text.as_str(), |(atom, _)| atom);
+            out.push(error(
+                CODE_GENERAL,
+                format!(
+                    "{}.",
+                    text.strip_prefix("Error: ")
+                        .unwrap_or(text)
+                        .trim_end_matches('.')
+                ),
+            ));
+            let vars = initial.or(match steps.as_slice() {
+                [Step::State { vars, .. }] => Some(vars.as_str()),
+                _ => None,
+            });
+            let state = vars.map_or(".".to_string(), |vars| format!(":\n{vars}\n"));
+            match reported {
+                Some(InitReported::Invariant(n)) => out.push(error(
+                    2107,
+                    format!("Invariant {n} is violated by the initial state{state}"),
+                )),
+                Some(InitReported::Property(n)) => out.push(error(
+                    2108,
+                    format!("Property {n} is violated by the initial state{state}"),
+                )),
+                None => {}
+            }
+            return;
+        }
         Verdict::Error(e) => {
             // TLC's EC.TLC_MODULE_OVERFLOW: on its own while it computes a successor, else
             // framed inside the error it raises there, the invariant's on a state the search
@@ -1883,7 +1915,8 @@ fn failure(
                 | EvalError::Next { .. }
                 | EvalError::Init(_)
                 | EvalError::InitInvariant(_)
-                | EvalError::InitView => {
+                | EvalError::InitView
+                | EvalError::InitTemporal { .. } => {
                     let text = report::describe(v);
                     let text = text.strip_prefix("Error: ").unwrap_or(&text).to_string();
                     error(CODE_GENERAL, text)

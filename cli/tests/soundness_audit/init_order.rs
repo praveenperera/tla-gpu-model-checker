@@ -401,9 +401,13 @@ Q == (x = 0) /\\ []<>(x = 0)
 ";
     for b in BACKENDS {
         for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
+            // TLC exits 255 for a temporal atom's error on an initial state
             let (code, v) = check(dir.path(), "UnseenAtomError", unseen, cfg, b, extra);
-            assert_eq!(code, Some(76), "{b} {extra:?}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{b} {extra:?}: {v}");
+            assert_eq!(code, Some(255), "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "temporal_evaluation",
+                "{b} {extra:?}: {v}"
+            );
             assert_eq!(
                 v["error"]["invariant"], "P: state predicate 0",
                 "{b} {extra:?}: {v}"
@@ -813,10 +817,11 @@ Safe == x # 2
     }
 }
 
-/// P0-5 (r5): a temporal state atom evaluation error on an earlier initial state (`x = 0`)
-/// is reported as an evaluation error instead of being hidden by a later initial state's
-/// (`x = 1`) invariant violation (`TemporalBeforeSafety`), while a pruned `x = 0` is skipped
-/// and an earlier invariant violation without a temporal error still reports the invariant
+/// P0-5 (r5), P1-2 (r6): a temporal state atom's error on an earlier initial state (`x = 0`)
+/// is not hidden by a later initial state's (`x = 1`) invariant violation
+/// (`TemporalBeforeSafety`): TLC prints the error, checks Init again, reports `Inv` on `x = 1`
+/// and exits 255 with 2 generated, 2 distinct and 2 queued. A pruned `x = 0` is skipped, and an
+/// earlier invariant violation without a temporal error still reports the invariant
 #[test]
 fn initial_temporal_atom_error_beats_later_initial_invariant_violation() {
     let dir = tempfile::tempdir().expect("temp dir");
@@ -836,10 +841,19 @@ P == <>(1 \\div x = 1)
     for b in BACKENDS {
         for extra in [&[][..], &["--spill", arg(&spill), "--spill-ram", "0"][..]] {
             let (code, v) = check(dir.path(), "TemporalBeforeSafety", tla, cfg, b, extra);
-            assert_eq!(code, Some(76), "{b} {extra:?}: {v}");
+            assert_eq!(code, Some(255), "{b} {extra:?}: {v}");
             assert_eq!(v["result"], "error", "{b} {extra:?}: {v}");
-            assert_eq!(v["error"]["kind"], "evaluation", "{b} {extra:?}: {v}");
-            assert!(v["violation"].is_null(), "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["error"]["kind"], "temporal_evaluation",
+                "{b} {extra:?}: {v}"
+            );
+            assert_eq!(v["violation"]["property"], "Inv", "{b} {extra:?}: {v}");
+            assert_eq!(xs(&v), vec![1], "{b} {extra:?}: {v}");
+            assert_eq!(
+                v["runner"]["stopped_bfs"],
+                serde_json::json!({"depth": 1, "generated": 2, "distinct": 2, "queue": 2, "init": null}),
+                "{b} {extra:?}: {v}"
+            );
         }
     }
 
@@ -967,5 +981,218 @@ B == x # 0
             ),
             "{b} tlc -tool:\n{tool_text}"
         );
+    }
+}
+
+/// `warpspec tlc -workers 1` on `spec` and `conf` with the CPU `backend`: its exit code and
+/// stdout
+fn tlc(spec: &Path, conf: &Path, backend: &str, extra: &[&str]) -> (Option<i32>, String) {
+    let mut args = vec!["tlc", "-workers", "1"];
+    args.extend_from_slice(extra);
+    args.extend_from_slice(&["-config", arg(conf), arg(spec)]);
+    let out = Command::new(env!("CARGO_BIN_EXE_warpspec"))
+        .args(&args)
+        .env("WARPSPEC_CACHE_DIR", cache_dir())
+        .env("WARPSPEC_GEN", generator())
+        .env("WARPSPEC_NO_GPU", "1")
+        .env("WARPSPEC_CPU_BACKEND", backend)
+        .current_dir(repo())
+        .output()
+        .expect("run warpspec tlc");
+    (out.status.code(), stdout(&out))
+}
+
+const SIM_ONE: [&str; 7] = [
+    "--simulate",
+    "--num-traces",
+    "1",
+    "--depth",
+    "1",
+    "--seed",
+    "1",
+];
+
+/// P0-1 (r6): simulation samples Init's states with their multiplicity, as TLC's simulator
+/// does, so `x = 0`, emitted twice by `SimDuplicate`'s Init, runs Inv twice: the first run
+/// passes (`<<"inv", 0>>`), the second sees the register it wrote (`<<"inv", 1>>`) and fails.
+/// TLC (2026.12.01, `-simulate num=1 -depth 1`) exits 12 with the trace `x = 0`
+#[test]
+fn simulation_keeps_duplicate_initial_states() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE SimDuplicate ----
+EXTENDS Naturals, TLC
+VARIABLE x
+ASSUME TLCSet(1, 0)
+Init == (x = 0) \\/ (x \\in {0, 1})
+Next == x' = 1
+Inv == IF x = 0 THEN
+          LET n == TLCGet(1) IN TLCSet(1, n + 1) /\\ PrintT(<<\"inv\", n>>) /\\ n = 0
+       ELSE TRUE
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "SimDuplicate", tla, cfg, b, &SIM_ONE);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "Inv", "{b}: {v}");
+        assert_eq!(xs(&v), vec![0], "{b}: {v}");
+        assert_eq!(
+            prints(&v),
+            vec!["<<\"inv\", 0>>", "<<\"inv\", 1>>"],
+            "{b}: {v}"
+        );
+        assert_eq!(v["simulation"]["states_generated"], 3, "{b}: {v}");
+    }
+}
+
+/// P1-1 (r6): simulation checks every initial state's invariants before any initial
+/// property, as TLC's simulator does, so `SimChecks` fails invariant I on `x = 1` rather than
+/// property P on `x = 0`. TLC (2026.12.01) exits 12 on I with the trace `x = 1`
+#[test]
+fn simulation_checks_initial_invariants_before_properties() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE SimChecks ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in 0..1
+Next == x' = (x + 1) % 2
+I == x = 0
+P == (x # 0) /\\ []<>(x = 1)
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT I\nPROPERTY P\n";
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "SimChecks", tla, cfg, b, &SIM_ONE);
+        assert_eq!(code, Some(12), "{b}: {v}");
+        assert_eq!(v["violation"]["property"], "I", "{b}: {v}");
+        assert_eq!(xs(&v), vec![1], "{b}: {v}");
+    }
+}
+
+/// P1-2 (r6): a temporal atom's error on an initial state does not end the Init walk. TLC
+/// prints it and checks Init again with every check forced, so in `SameStateLive` the error
+/// on `x = 0` is followed by Static's violation on that state (exit 255, 1 generated, 1
+/// distinct), and in `TemporalAndInitError` the replay's error in P on `x = 1` sets the exit
+/// to 75 (2 generated, 2 distinct). Confirmed with TLC 2026.12.01
+#[test]
+fn an_initial_temporal_atom_error_replays_init() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let same = "---- MODULE SameStateLive ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == x \\in 0..2
+Next == x' = (x + 1) % 3
+Static == x = 2
+Temporal == <>((1 \\div x) = 1)
+====
+";
+    let same_cfg = "INIT Init\nNEXT Next\nPROPERTY Static\nPROPERTY Temporal\n";
+    let both = "---- MODULE TemporalAndInitError ----
+EXTENDS Naturals
+VARIABLE x
+Init == x \\in 0..2
+Next == x' = (x + 1) % 3
+P == IF x = 1 THEN (1 \\div (x - 1)) = 1 ELSE TRUE
+Q == <>(IF x = 0 THEN (1 \\div x) = 1 ELSE TRUE)
+====
+";
+    let both_cfg = "INIT Init\nNEXT Next\nPROPERTIES P Q\nCHECK_DEADLOCK FALSE\n";
+    let stopped = |n: u64| serde_json::json!({"depth": 1, "generated": n, "distinct": n, "queue": n, "init": null});
+    for b in BACKENDS {
+        let (code, v) = check(dir.path(), "SameStateLive", same, same_cfg, b, &[]);
+        assert_eq!(code, Some(255), "same {b}: {v}");
+        assert_eq!(v["error"]["kind"], "temporal_evaluation", "same {b}: {v}");
+        assert_eq!(v["violation"]["kind"], "initial", "same {b}: {v}");
+        assert_eq!(v["violation"]["property"], "Static", "same {b}: {v}");
+        assert_eq!(xs(&v), vec![0], "same {b}: {v}");
+        assert_eq!(v["runner"]["stopped_bfs"], stopped(1), "same {b}: {v}");
+
+        let (code, v) = check(dir.path(), "TemporalAndInitError", both, both_cfg, b, &[]);
+        assert_eq!(code, Some(75), "both {b}: {v}");
+        assert_eq!(v["error"]["kind"], "evaluation", "both {b}: {v}");
+        assert_eq!(v["runner"]["stopped_bfs"], stopped(2), "both {b}: {v}");
+
+        let (spec, conf) = write_spec(dir.path(), "SameStateLive", same, same_cfg);
+        let (code, text) = tlc(&spec, &conf, b, &[]);
+        assert_eq!(code, Some(255), "same tlc {b}:\n{text}");
+        assert!(
+            text.contains(
+                "Error: Evaluating the temporal property's state predicate Temporal: state predicate 1 failed on an initial state.\nError: Property Static is violated by the initial state:\nx = 0\n"
+            ),
+            "same tlc {b}:\n{text}"
+        );
+        assert!(
+            text.contains("1 states generated, 1 distinct states found, 1 states left on queue."),
+            "same tlc {b}:\n{text}"
+        );
+
+        let (spec, conf) = write_spec(dir.path(), "TemporalAndInitError", both, both_cfg);
+        let (code, text) = tlc(&spec, &conf, b, &[]);
+        assert_eq!(code, Some(75), "both tlc {b}:\n{text}");
+        assert!(
+            text.contains("2 states generated, 2 distinct states found, 2 states left on queue."),
+            "both tlc {b}:\n{text}"
+        );
+    }
+}
+
+/// P1-4 (r6): under SYMMETRY, the default liveness check of the unreduced graph traces the
+/// initial state that violates P (`p = a`), as TLC does (exit 13)
+#[test]
+fn symmetry_liveness_traces_initial_property_violation() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE LivenessTrace ----
+EXTENDS Naturals, TLC
+CONSTANTS a, b
+VARIABLE p
+Init == p \\in {a, b}
+Next == UNCHANGED p
+Sym == Permutations({a, b})
+P == (p = b) /\\ []<>(p = b)
+====
+";
+    let cfg = "CONSTANTS a = a\n          b = b\nINIT Init\nNEXT Next\nSYMMETRY Sym\nPROPERTY P\nCHECK_DEADLOCK FALSE\n";
+    let spill_dir = tempfile::tempdir().expect("spill dir");
+    let spill = arg(spill_dir.path());
+    for b in BACKENDS {
+        // the liveness pass keeps its own graph, so it takes --spill but refuses --compact
+        for extra in [&[][..], &["--spill", spill]] {
+            let (code, v) = check(dir.path(), "LivenessTrace", tla, cfg, b, extra);
+            assert_eq!(code, Some(13), "{b} {extra:?}: {v}");
+            assert_eq!(v["violation"]["property"], "P", "{b} {extra:?}: {v}");
+            let trace = v["trace"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a trace: {v}"));
+            assert_eq!(trace.len(), 1, "{b} {extra:?}: {v}");
+            assert_eq!(trace[0]["vars"]["p"], "a", "{b} {extra:?}: {v}");
+        }
+    }
+}
+
+/// P2-1 (r6): under `--continue`, a fixed table that fills during Init stops the run: Init
+/// prints the state that did not fit (`<<"init", 4>>`), but no invariant runs on it and Init
+/// generates no later state
+#[test]
+fn a_full_table_in_init_under_continue_stops() {
+    let dir = tempfile::tempdir().expect("temp dir");
+    let tla = "---- MODULE ContinueFull ----
+EXTENDS Naturals, TLC
+VARIABLE x
+Init == \\E a \\in 0..10 : PrintT(<<\"init\", a>>) /\\ x = a
+Next == x' = (x + 1) % 11
+Inv == PrintT(<<\"inv\", x>>) /\\ x \\in 0..10
+====
+";
+    let cfg = "INIT Init\nNEXT Next\nINVARIANT Inv\n";
+    let mut want: Vec<String> = (0..4)
+        .flat_map(|x| [format!("<<\"init\", {x}>>"), format!("<<\"inv\", {x}>>")])
+        .collect();
+    want.push("<<\"init\", 4>>".to_string());
+    for b in BACKENDS {
+        let extra = ["--continue", "--slots", "4"];
+        let (code, v) = check(dir.path(), "ContinueFull", tla, cfg, b, &extra);
+        assert_eq!(code, Some(1), "{b}: {v}");
+        assert_eq!(v["error"]["kind"], "capacity", "{b}: {v}");
+        assert_eq!(prints(&v), want, "{b}: {v}");
     }
 }

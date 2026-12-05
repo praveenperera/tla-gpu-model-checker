@@ -483,12 +483,13 @@ fn init_order_and_initial_properties_match_tlc() {
     );
 
     // UnseenAtomError: P's erroring temporal atom does not falsely trip Q's true init predicate,
-    // and TLC evaluates it once Init is checked (exit 76)
+    // and its error on the initial state hands off to the CPU, which checks Init again as TLC
+    // does before exiting 255
     assert_eq!(
         run_fixture("unseen_atom_error").verdict,
         Verdict::AtomError(AtomError {
             atom: "P: state predicate 0".into(),
-            phase: AtomPhase::Search,
+            phase: AtomPhase::Initial,
         })
     );
 
@@ -593,13 +594,14 @@ fn init_order_and_initial_properties_match_tlc() {
     );
 
     // TemporalBeforeSafety: temporal state atom divides by zero at x = 0 while invariant Inv
-    // fails at x = 1; CUDA liveness reports the earlier temporal atom error rather than Inv
+    // fails at x = 1; CUDA liveness stops on the earlier temporal atom error rather than Inv and
+    // hands it to the CPU, which checks Init again and reports Inv as TLC does (exit 255)
     let temporal_before = run_fixture("temporal_before_safety");
     assert_eq!(
         temporal_before.verdict,
         Verdict::AtomError(AtomError {
             atom: "P: state predicate 0".into(),
-            phase: AtomPhase::Search,
+            phase: AtomPhase::Initial,
         })
     );
 }

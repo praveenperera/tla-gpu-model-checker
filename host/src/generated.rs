@@ -526,11 +526,17 @@ pub(crate) fn check<P: Spec>(err: u64, inv: u32) -> Result<()> {
 /// [`check`] for a failure found by Init's ordered walk, preserving the failing initial state
 /// so trace rendering decodes it directly even when Init halted after writing registers
 pub(crate) fn check_init<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>) -> Result<()> {
+    check_init_with::<P>(stop, None)
+}
+
+/// [`check_init`] for a failure TLC counted `cutoff` at, or, without one, what the walk that
+/// stopped there counted ([`crate::init_order::Stop::cutoff`])
+pub(crate) fn check_init_with<P: Spec>(stop: crate::init_order::Stop<crate::init_order::Safety>, cutoff: Option<crate::init_order::Cutoff>) -> Result<()> {
     match Cause::of::<P>(stop.fail.err, stop.fail.inv)? {
         Some(cause) => {
             // TLC reports its totals after an error inside Init, but none after a false
             // invariant there
-            let cutoff = (!matches!(cause, Cause::Invariant { failure: InvFailure::Violated(_), .. })).then(|| stop.cutoff::<P>());
+            let cutoff = (!matches!(cause, Cause::Invariant { failure: InvFailure::Violated(_), .. })).then(|| cutoff.unwrap_or_else(|| stop.cutoff::<P>()));
             let beside = if matches!(cause, Cause::Invariant { .. }) { stop.fail.err & ERR_ENCODING } else { 0 };
             Err(Report::new(Stopped {
                 cause,
@@ -1527,6 +1533,36 @@ impl<'a, P: Spec> LevelSink<'a, P> {
     }
 }
 
+impl<P: Spec> LevelSink<'_, P> {
+    /// A successor the full level table has no slot for. A model [`full_stops`] names stops
+    /// there. Any other checks it here, where the filter never sees it: a state seen before
+    /// passed, so one that fails is new and fails as TLC finds it, and a later state's failure
+    /// in the level cannot replace it
+    fn unfit(&mut self, s: &P::St) {
+        if full_stops::<P>(self.err) {
+            return;
+        }
+        match P::invariants_hold(s) {
+            0 => {}
+            c => {
+                self.err |= ERR_INVARIANT;
+                self.inv = first_failure(self.inv, c);
+            }
+        }
+    }
+}
+
+/// Whether a full table, which `err` records, stops a sink's later checks: for a model with
+/// runtime operators, whose later prints and register writes would run out of TLC's order,
+/// and for one whose fingerprint stands for several states (SYMMETRY, VIEW), where a state
+/// with no slot may be a copy of one dropped earlier, which TLC never checks. Any other
+/// model's level goes on, checking each successor, since a state whose fingerprint was seen is
+/// that same state and passed, so its first failure is the one a table with room finds
+fn full_stops<P: Spec>(err: u64) -> bool {
+    let meta = P::meta();
+    err & ERR_TABLE_FULL != 0 && (meta.runtime.is_some() || meta.symmetry || meta.view)
+}
+
 impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
     fn generated(&mut self) {
         self.gen_all += 1;
@@ -1537,6 +1573,7 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
         // a full table fails each insert only after MAX_PROBE probes, and the level stops (or,
         // spilling, runs again in parts) either way
         if self.err & ERR_TABLE_FULL != 0 {
+            self.unfit(s);
             return;
         }
 
@@ -1544,19 +1581,22 @@ impl<P: Spec> GenSink<P::St> for LevelSink<'_, P> {
         match self.table.insert_within::<P>(fp, self.probes) {
             (0, _) => {}
             (1, slot) => self.cand.push((*s, fp, slot)),
-            _ => self.err |= ERR_TABLE_FULL,
+            _ => {
+                self.err |= ERR_TABLE_FULL;
+                self.unfit(s);
+            }
         }
     }
 
     fn overflow(&mut self) {
-        if self.err & ERR_TABLE_FULL != 0 {
+        if full_stops::<P>(self.err) {
             return;
         }
         self.err |= ERR_ENCODING;
     }
 
     fn pruned(&mut self, code: u32) {
-        if self.err & ERR_TABLE_FULL != 0 {
+        if full_stops::<P>(self.err) {
             return;
         }
         PrunedFail::parse::<P>(code).fold_safety(&mut self.err, &mut self.inv);
@@ -1922,7 +1962,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
     /// [`CpuSink::admit`] for a state `how` says was or was not checked
     #[inline(always)]
     fn admit_as(&mut self, s: &P::St, how: Admit) {
-        if halted::<P>() || self.err & ERR_TABLE_FULL != 0 {
+        if halted::<P>() || full_stops::<P>(self.err) {
             return;
         }
         let fp = P::fingerprint(s);
@@ -1957,9 +1997,18 @@ impl<'a, P: Spec> CpuSink<'a, P> {
                         }
                     },
                     OnFull::Wait => self.wait(s, how),
-                    // a full fixed table leaves this state unchecked, so stop here rather than
-                    // letting later effects run or a later pruned failure replace it
-                    OnFull::Stop => self.fail(ERR_TABLE_FULL),
+                    // a full fixed table has no slot for this state, which TLC would check now: a
+                    // model [`full_stops`] names stops here rather than letting later effects run
+                    // or checking a copy of a dropped state, and any other checks it and goes on
+                    OnFull::Stop => {
+                        self.fail(ERR_TABLE_FULL);
+                        if !full_stops::<P>(self.err) && how == Admit::Check {
+                            match P::invariants_hold(s) {
+                                0 => {}
+                                c => self.fail_invariant(c),
+                            }
+                        }
+                    }
                 },
             }
             return;
@@ -2010,7 +2059,7 @@ impl<'a, P: Spec> CpuSink<'a, P> {
     /// Records an invariant failing with `code`, on a kept successor or a pruned one alike;
     /// once a search that keeps TLC's order has halted, no later failure counts
     fn fail_invariant(&mut self, code: u32) {
-        if halted::<P>() || self.err & ERR_TABLE_FULL != 0 {
+        if halted::<P>() || full_stops::<P>(self.err) {
             return;
         }
         self.fail(ERR_INVARIANT);
@@ -2029,7 +2078,7 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
     }
 
     fn overflow(&mut self) {
-        if self.err & ERR_TABLE_FULL != 0 {
+        if full_stops::<P>(self.err) {
             return;
         }
         self.fail(ERR_ENCODING);
@@ -2038,7 +2087,7 @@ impl<P: Spec> GenSink<P::St> for CpuSink<'_, P> {
     // a pruned successor's failure stops a search that keeps TLC's order where Next generates
     // it, as a kept one's does, so no later action prints or fails
     fn pruned(&mut self, code: u32) {
-        if halted::<P>() || self.err & ERR_TABLE_FULL != 0 {
+        if halted::<P>() || full_stops::<P>(self.err) {
             return;
         }
         match PrunedFail::parse::<P>(code) {
@@ -2112,8 +2161,9 @@ struct Level<'a, V> {
 }
 
 /// Runs `work` on the states of `level.chunks[from..]` across `threads` workers inserting into
-/// `table`. Once the states they add reach `trip`, or an insert finds no room, the workers stop
-/// at the end of their chunks. Returns the workers' sinks and the first chunk left; every chunk
+/// `table`. Once the states they add reach `trip`, an insert finds no room, or a full table
+/// stops a model with runtime operators ([`full_stops`]), the workers stop at the end of their
+/// chunks. Returns the workers' sinks and the first chunk left; every chunk
 /// before it ran in full
 fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: Option<Room>, level: Level<'_, V>, from: usize, threads: usize, trip: u64, work: impl Fn(&mut CpuSink<'t, P>, &P::St) + Sync) -> (Vec<CpuSink<'t, P>>, usize) {
     let Level { segs, chunks } = level;
@@ -2128,7 +2178,7 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: 
             let Some(&(g, a)) = chunks.get(k) else { break };
             let seg = segs[g].as_ref();
             for s in &seg[a..(a + CHUNK).min(seg.len())] {
-                if halted::<P>() || sink.err & ERR_TABLE_FULL != 0 {
+                if halted::<P>() || full_stops::<P>(sink.err) {
                     break;
                 }
                 work(&mut sink, s);
@@ -2139,7 +2189,7 @@ fn expand_from<'t, P: Spec, V: AsRef<[P::St]> + Sync>(table: &'t FpTable, room: 
             if added.fetch_add(d, Ordering::Relaxed) + d >= trip
                 || !sink.pending.is_empty()
                 || halted::<P>()
-                || sink.err & ERR_TABLE_FULL != 0
+                || full_stops::<P>(sink.err)
             {
                 stop.store(true, Ordering::Relaxed);
             }

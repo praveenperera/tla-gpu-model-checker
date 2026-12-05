@@ -7,8 +7,8 @@ use serde_json::{Value, json};
 use crate::alias::AliasReport;
 use crate::eligibility::Ineligible;
 use crate::outcome::{
-    Diagnostics, EvalError, Failure, Found, IntError, OverflowAt, OverflowSite, Raised, SimRun,
-    Stats, StoppedBfs, Verdict,
+    Diagnostics, EvalError, Failure, Found, InitReported, IntError, OverflowAt, OverflowSite,
+    Raised, SimRun, Stats, StoppedBfs, Verdict,
 };
 use crate::postcondition::PostconditionReport;
 use crate::runner::Simulate;
@@ -249,6 +249,9 @@ impl Report {
                     } => ("action_property_evaluation", None),
                     EvalError::Init(_) => ("init_evaluation", None),
                     EvalError::InitView => ("view_evaluation", None),
+                    EvalError::InitTemporal { atom, .. } => {
+                        ("temporal_evaluation", Some(atom.clone()))
+                    }
                     EvalError::NumberTooBig { .. } => ("number_too_big", None),
                     EvalError::Int { at, error } => (
                         match error {
@@ -278,6 +281,18 @@ impl Report {
                     }
                     _ => {}
                 }
+                // the false check TLC reported with its state beside the atom's error
+                let violation = match e {
+                    EvalError::InitTemporal {
+                        reported: Some(InitReported::Invariant(n)),
+                        ..
+                    } => json!({ "property": n }),
+                    EvalError::InitTemporal {
+                        reported: Some(InitReported::Property(n)),
+                        ..
+                    } => json!({ "kind": "initial", "property": n }),
+                    _ => Value::Null,
+                };
                 if let EvalError::NumberTooBig { numeral, in_cfg } = e {
                     error["numeral"] = json!(numeral);
                     error["site"] = json!(if *in_cfg { "cfg" } else { "spec" });
@@ -292,7 +307,7 @@ impl Report {
                         OverflowAt::Invariant { .. } => "invariant",
                     });
                 }
-                (Value::Null, error)
+                (violation, error)
             }
             Verdict::Stopped(s) => (
                 Value::Null,
@@ -943,6 +958,14 @@ pub fn describe(v: &Verdict) -> String {
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Invariant(n))) => format!("Error: Encoding overflow while evaluating invariant {n}."),
         Verdict::Error(EvalError::EncodingOverflow(OverflowSite::Next { action: None, .. })) => "Error: Encoding overflow: a successor holds a value outside the state encoding, or evaluating an action or the cfg's VIEW failed.".to_string(),
         Verdict::Error(EvalError::InitView) => "Error: Evaluating the cfg's VIEW on an initial state failed.".to_string(),
+        Verdict::Error(EvalError::InitTemporal { atom, reported }) => {
+            let then = match reported {
+                Some(InitReported::Invariant(n)) => format!("; checking Init again, invariant {n} is violated by an initial state"),
+                Some(InitReported::Property(n)) => format!("; checking Init again, property {n} is violated by an initial state"),
+                None => String::new(),
+            };
+            format!("Error: Evaluating the temporal property's state predicate {atom} failed on an initial state{then}.")
+        }
         Verdict::Error(EvalError::Next { action, raised }) => {
             let with = action.as_ref().map(|a| format!(" with action {a}")).unwrap_or_default();
             match raised {
@@ -998,6 +1021,9 @@ pub fn eval_hint(
         ),
         (EvalError::InitView, _) => Some(
             "TLC stops with this error too, such as a function the view applies outside its domain".to_string(),
+        ),
+        (EvalError::InitTemporal { .. }, _) => Some(
+            "TLC raises this error too as it adds the initial state to its liveness graph, such as a division by zero or a function applied outside its domain".to_string(),
         ),
         (EvalError::Init(_), _) => Some(
             "TLC stops computing the initial states with this error too; fix the expression Init evaluates".to_string(),

@@ -1027,7 +1027,8 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
     };
     // walk kept and pruned initial states in Init's generation order (`init_at`), checking
     // invariants, initial-state PROPERTY predicates, and temporal state atoms on each state
-    // as TLC does
+    // as TLC does. A temporal atom's error (`AtomPhase::Initial`) goes to the CPU, which
+    // replays the second pass over Init TLC makes after it
     let mut seen_ids = HashSet::with_capacity(n_init as usize);
     let mut kept_seen: u64 = 0;
     let pruned = meta.pruned.codes();
@@ -1065,7 +1066,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                 }
                 if inv != 0 {
                     if state_err != 0 && !is_init_pred(state_err) {
-                        return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Search)));
+                        return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Initial)));
                     }
                     apply_cutoff(tot, cut, kept_seen);
                     return Ok(Some(Verdict::Stopped(Stop::in_init(
@@ -1080,7 +1081,7 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                         InitPropCheck::Holds => {}
                         InitPropCheck::Violated(k) => {
                             if state_err != 0 && !is_init_pred(state_err) {
-                                return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Search)));
+                                return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Initial)));
                             }
                             apply_cutoff(tot, cut, kept_seen);
                             return Ok(Some(Verdict::PropertyViolated {
@@ -1094,12 +1095,12 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
                                 apply_cutoff(tot, cut, kept_seen);
                                 return Ok(Some(atom(0, u64::from(e), AtomPhase::Init(cut))));
                             }
-                            return Ok(Some(atom(0, u64::from(e), AtomPhase::Search)));
+                            return Ok(Some(atom(0, u64::from(e), AtomPhase::Initial)));
                         }
                     }
                 }
                 if state_err != 0 {
-                    return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Search)));
+                    return Ok(Some(atom(0, u64::from(state_err), AtomPhase::Initial)));
                 }
             }
             InitItem::Pruned(j) => {
@@ -1151,8 +1152,9 @@ fn record<D: Device>(run: &mut Run<D>, tot: &mut Totals, deadlock: bool) -> R<Op
         .map(|id| init_err[2 * id])
         .find(|&e| e != 0)
     {
-        // an ordinary temporal atom, which TLC evaluates once Init is checked
-        return Ok(Some(atom(0, u64::from(e), AtomPhase::Search)));
+        // an ordinary temporal atom on an initial state, whose error TLC follows with a second
+        // pass over Init the CPU replays
+        return Ok(Some(atom(0, u64::from(e), AtomPhase::Initial)));
     }
 
     let (mut lo, mut hi) = (0u64, c[R_STATES]);

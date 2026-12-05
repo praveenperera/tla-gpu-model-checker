@@ -20,9 +20,8 @@ use serde_json::{Value, json};
 
 use crate::fairstep::{At, Desc, Flags, LiveModel, Need, PrunedCodes, Rec, Sweep, Tally, ctl};
 use crate::generated::{
-    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, check_init, mask_deadlock, summary,
+    Fault, GenSink, LiveCheck, PrunedFail, Spec, check, mask_deadlock, summary,
 };
-use crate::init_order::{Live, Stop};
 use crate::trace::PrunedChecks;
 use crate::{ERR_ENCODING, Totals};
 
@@ -546,32 +545,18 @@ pub fn run<P: Spec, D: Dev>(
     // TLC checks each initial state as Init generates it, kept or pruned, its invariants and
     // then each PROPERTY's state-predicate conjuncts, and stops at the first that fails or
     // fails to evaluate; the host has them, so it checks them here
-    if let Some(stop) = crate::init_order::first_live_failure::<P>(checks, crate::init_order::Candidates::Distinct) {
-        match stop.fail {
-            Live::Safety(f) => check_init::<P>(Stop { at: stop.at, item: stop.item, fail: f })?,
-            Live::Error(code) => return Err(stop.property_error::<P>(code).into()),
-            Live::TemporalError(code) => {
-                crate::generated::init_error::<P>()?;
-                atom_error::<P>(0, u64::from(code), false)?;
-            }
-            Live::Property(k) => {
-                let name = P::meta().live.init[k].0;
-                // the counts TLC has when it stops inside Init, not all of Init's
-                let cut = stop.cutoff::<P>();
-                let at_stop = Totals { gen_all: cut.generated, distinct: cut.distinct, depth: 1, ..Totals::default() };
-                let mut out = report(&at_stop, violation("initial", name), 0, None);
-                if decode {
-                    match crate::trace::render_initial_property::<P>(name, stop.item) {
-                        Ok(r) => {
-                            eprint!("{}", r.text);
-                            out["trace"] = r.json;
-                        }
-                        Err(e) => eprintln!("no counterexample trace: {e}"),
-                    }
-                }
-                return Ok(out);
-            }
-        }
+    let end = crate::init_order::live_init::<P>(checks, crate::init_order::Candidates::Distinct);
+    let mut text = None;
+    let out = crate::liveness::init_end::<P>(end, decode.then_some(&mut text), |cut, status| {
+        // the counts TLC has when it stops inside Init, not all of Init's
+        let at_stop = Totals { gen_all: cut.generated, distinct: cut.distinct, depth: 1, ..Totals::default() };
+        report(&at_stop, status, 0, None)
+    })?;
+    if let Some(text) = text {
+        eprint!("{text}");
+    }
+    if let Some(out) = out {
+        return Ok(out);
     }
     // Init's walk found no failure, which the device's checks of the kept states agree with
     check::<P>(mask_deadlock(c[ctl::ERR], deadlock), inv_code(c[ctl::INV]))?;

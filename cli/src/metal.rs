@@ -512,6 +512,18 @@ fn live(
             ran.stopped_bfs = stop.init.map(crate::outcome::StoppedBfs::of_init_cutoff);
             ran.stop = Some(stop);
         }
+        // TLC follows a temporal atom's error on an initial state with a second pass over
+        // Init, with every check forced, which decides its report: the CPU replays it
+        live::Verdict::AtomError(e) if e.phase == warpspec_lir::meta::AtomPhase::Initial => {
+            return Ok(Searched::Cpu(Blocker::new(
+                Kind::Liveness,
+                format!(
+                    "the Metal liveness pass found an error evaluating {} on an initial state, after which TLC checks Init again, which only the CPU replays",
+                    e.atom
+                ),
+                "rerun with --skip-liveness to check safety only on the GPU",
+            )));
+        }
         live::Verdict::AtomError(e) => {
             ran.stderr = format!("Error: {}", crate::outcome::liveness_atom_error(&e));
             if let warpspec_lir::meta::AtomPhase::Init(cut) = e.phase {

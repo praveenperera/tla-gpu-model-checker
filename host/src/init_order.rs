@@ -81,8 +81,16 @@ impl<F> Stop<F> {
     /// The error evaluating the PROPERTY's initial predicate whose atom `live_state` names by
     /// its 1-based `code` raised on this state, with what TLC had counted when it stopped
     pub fn property_error<P: Spec>(&self, code: u32) -> PropertyError {
+        PropertyError::at::<P>(code, self.cutoff::<P>())
+    }
+}
+
+impl PropertyError {
+    /// The error evaluating the state atom `live_state` names by its 1-based `code` raised on
+    /// an initial state, TLC having counted `cutoff` when it stopped
+    pub fn at<P: Spec>(code: u32, cutoff: Cutoff) -> Self {
         let atom = code.checked_sub(1).and_then(|a| P::meta().live.atom_names.get(a as usize)).copied().unwrap_or("?");
-        PropertyError { atom, cutoff: self.cutoff::<P>() }
+        Self { atom, cutoff }
     }
 }
 
@@ -133,9 +141,8 @@ pub struct Safety {
     pub inv: u32,
 }
 
-/// How an initial state fails what a run with a liveness pass checks on it: TLC checks its
-/// invariants, each PROPERTY's state-predicate conjuncts, and on kept states the temporal
-/// state atoms
+/// How an initial state fails the checks a run with a liveness pass makes on it once its
+/// temporal atoms are evaluated: its invariants, then each PROPERTY's state-predicate conjuncts
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Live {
     Safety(Safety),
@@ -144,9 +151,42 @@ pub enum Live {
     /// Evaluating a PROPERTY's initial-state conjunct failed: the code `live_state` gives,
     /// 1 + its atom
     Error(u32),
-    /// Evaluating an ordinary temporal state atom failed on a kept initial state: the code
-    /// `live_state` gives, 1 + its atom
-    TemporalError(u32),
+}
+
+/// How TLC's pass over Init with a liveness pass stops at an initial state: on a kept state
+/// new to its fingerprint set, it evaluates the temporal atoms its liveness graph needs first,
+/// then on any state it has not checked its invariants and PROPERTY conjuncts
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveFail {
+    /// A check failed or raised
+    Check(Live),
+    /// Evaluating an ordinary temporal state atom raised: the code `live_state` gives,
+    /// 1 + its atom
+    Temporal(u32),
+}
+
+/// How a run with a liveness pass ends inside Init, as TLC's passes over it decide.
+///
+/// TLC checks each initial state as Init generates it ([`LiveFail`]) and stops at the first
+/// failure. When that is a temporal atom's error, TLC prints it and computes Init again with
+/// every state checked, its fingerprint set kept, so the temporal atoms are evaluated only on
+/// kept states the first pass never reached: that second pass decides what TLC reports with
+/// the atom's error, and the counts it stops with
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LiveInit {
+    /// Every state passes
+    Passed,
+    /// A check fails or raises on this state, before any temporal atom raised
+    Failed(Stop<Live>),
+    /// A temporal atom raised on the kept state at `atom`'s place
+    Raised {
+        /// The state, with the atom's `live_state` code
+        atom: Stop<u32>,
+        /// Where TLC's second pass stopped, if it did, and what it had counted there or at its end
+        replay: Option<Stop<LiveFail>>,
+        /// What TLC had counted when the second pass stopped or ended
+        cutoff: Cutoff,
+    },
 }
 
 /// The safety failure, if any, a pruned initial state's code gives
@@ -238,18 +278,18 @@ pub fn stop_first<P: Spec>(checks: PrunedChecks) -> Result<()> {
     }
 }
 
-/// [`check_safety`] with initial-state PROPERTY conjuncts checked after each state's
-/// invariants, with effects enabled, for simulation's live check of every initial state
-pub fn check_sim_live<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Live>> {
+/// The first initial state, in Init's order, whose PROPERTY state-predicate conjuncts fail or
+/// raise, with no effects: simulation checks them once TLC's scan of every initial state's
+/// invariants found none failing ([`check_safety`]), as TLC's simulator scans the invariants
+/// alone. Checks the kept states `candidates` names, and pruned ones when the search `checks`
+/// them
+pub fn first_property_failure<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Live>> {
     let live = &P::meta().live;
+    if live.init.is_empty() {
+        return None;
+    }
     let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
     let kept = |s: &P::St| {
-        if let Some(f) = kept_safety::<P>(s) {
-            return Some(Live::Safety(f));
-        }
-        if live.init.is_empty() {
-            return None;
-        }
         bits.fill(0);
         let e = P::live_state(s, true, &mut bits);
         match check_init_props(live.init, &bits, e) {
@@ -262,72 +302,121 @@ pub fn check_sim_live<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> 
         PrunedFail::Property { k, error: None } => Some(Live::Property(k)),
         // the conjunct's atom, as `live_state` names one that fails
         PrunedFail::Property { k, error: Some(_) } => Some(Live::Error(live.init[k].1 + 1)),
-        PrunedFail::Invariant(_) | PrunedFail::Truncated => pruned_safety::<P>(code).map(Live::Safety),
-    };
-    walk::<P, _>(checks, candidates, kept, pruned)
-}
-
-/// [`first_failure`] for a run with a liveness pass, which checks each initial state's
-/// invariants, PROPERTIES' state-predicate conjuncts, and (on kept states) temporal state
-/// atoms in Init's order, as TLC does, and stops at the first failure or evaluation error
-pub fn first_live_failure<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> Option<Stop<Live>> {
-    let meta = P::meta();
-    let live = &meta.live;
-    let mut bits = vec![0u64; crate::fair::words(live.state_atoms)];
-    let is_init_pred = |code: u32| live.init.iter().any(|&(_, a)| a + 1 == code);
-    let inv_err_mask = meta.inv_eval_error | meta.inv_overflow;
-    let kept = |s: &P::St| {
-        if let Some(f) = kept_safety::<P>(s) {
-            if f.err != ERR_INVARIANT || f.inv & inv_err_mask != 0 {
-                return Some(Live::Safety(f));
-            }
-            if live.state_atoms > 0 {
-                bits.fill(0);
-                let te = P::live_state(s, false, &mut bits);
-                if te != 0 {
-                    return Some(Live::TemporalError(te));
-                }
-            }
-            return Some(Live::Safety(f));
-        }
-        if live.state_atoms == 0 {
-            return None;
-        }
-        bits.fill(0);
-        let e = P::live_state(s, true, &mut bits);
-        if !live.init.is_empty() {
-            match check_init_props(live.init, &bits, e) {
-                InitPropCheck::Holds => {}
-                InitPropCheck::Violated(k) => {
-                    if e != 0 && !is_init_pred(e) {
-                        return Some(Live::TemporalError(e));
-                    }
-                    if e != 0 {
-                        bits.fill(0);
-                        let te = P::live_state(s, false, &mut bits);
-                        if te != 0 {
-                            return Some(Live::TemporalError(te));
-                        }
-                    }
-                    return Some(Live::Property(k));
-                }
-                InitPropCheck::Error(code) => {
-                    return Some(if is_init_pred(code) { Live::Error(code) } else { Live::TemporalError(code) });
-                }
-            }
-        }
-        if e != 0 {
-            return Some(Live::TemporalError(e));
-        }
-        None
-    };
-    let pruned = |code: u32| match PrunedFail::parse::<P>(code) {
-        PrunedFail::Property { k, error: None } => Some(Live::Property(k)),
-        // the conjunct's atom, as `live_state` names one that fails
-        PrunedFail::Property { k, error: Some(_) } => Some(Live::Error(live.init[k].1 + 1)),
-        PrunedFail::Invariant(_) | PrunedFail::Truncated => pruned_safety::<P>(code).map(Live::Safety),
+        // the scan of the invariants before met these
+        PrunedFail::Invariant(_) | PrunedFail::Truncated => None,
     };
     muted(|| walk::<P, _>(checks, candidates, kept, pruned))
+}
+
+/// How a run with a liveness pass ends inside Init ([`LiveInit`]), checking Init's states in
+/// TLC's order with no effects: kept states as `candidates` names in the first pass, and
+/// pruned ones when the search `checks` them
+pub fn live_init<P: Spec>(checks: PrunedChecks, candidates: Candidates) -> LiveInit {
+    let mut eval = LiveEval::<P>::new();
+    let first = muted(|| walk::<P, _>(checks, candidates, |s| eval.first(s), LiveEval::<P>::pruned));
+    let Some(stop) = first else {
+        return LiveInit::Passed;
+    };
+    let atom = match stop.fail {
+        LiveFail::Check(fail) => return LiveInit::Failed(Stop { at: stop.at, item: stop.item, fail }),
+        LiveFail::Temporal(code) => Stop { at: stop.at, item: stop.item, fail: code },
+    };
+    // the second pass: TLC's fingerprint set holds each kept state of the first pass, and
+    // every state is checked, whatever its fingerprint
+    let init = P::init();
+    let mut set = HashSet::with_capacity(init.len());
+    for (_, item) in items::<P>() {
+        if let Item::Kept(i) = item {
+            set.insert(P::fingerprint(&init[i]));
+        }
+        if item == atom.item {
+            break;
+        }
+    }
+    let replay = muted(|| {
+        walk::<P, _>(
+            checks,
+            Candidates::Every,
+            |s| {
+                if set.insert(P::fingerprint(s))
+                    && let Some(code) = eval.temporal(s)
+                {
+                    return Some(LiveFail::Temporal(code));
+                }
+                eval.checks(s).map(LiveFail::Check)
+            },
+            LiveEval::<P>::pruned,
+        )
+    });
+    let cutoff = Cutoff {
+        generated: replay.map_or(P::meta().init_generated, |r| (u64::from(r.at) + 1).min(P::meta().init_generated)),
+        distinct: set.len() as u64,
+    };
+    LiveInit::Raised { atom, replay, cutoff }
+}
+
+/// What a run with a liveness pass evaluates on an initial state, with the buffer the state
+/// atoms fill
+struct LiveEval<P: Spec> {
+    bits: Vec<u64>,
+    _p: std::marker::PhantomData<P>,
+}
+
+impl<P: Spec> LiveEval<P> {
+    fn new() -> Self {
+        Self { bits: vec![0u64; crate::fair::words(P::meta().live.state_atoms)], _p: std::marker::PhantomData }
+    }
+
+    /// The first pass on a kept state new to TLC's set: its temporal atoms, then its checks
+    fn first(&mut self, s: &P::St) -> Option<LiveFail> {
+        match self.temporal(s) {
+            Some(code) => Some(LiveFail::Temporal(code)),
+            None => self.checks(s).map(LiveFail::Check),
+        }
+    }
+
+    /// The `live_state` code of the first ordinary temporal atom that raises on `s`, which
+    /// leaves out the atoms only initial-state conjuncts read
+    fn temporal(&mut self, s: &P::St) -> Option<u32> {
+        if P::meta().live.state_atoms == 0 {
+            return None;
+        }
+        self.bits.fill(0);
+        match P::live_state(s, false, &mut self.bits) {
+            0 => None,
+            code => Some(code),
+        }
+    }
+
+    /// The invariants, then each PROPERTY's state-predicate conjuncts
+    fn checks(&mut self, s: &P::St) -> Option<Live> {
+        if let Some(f) = kept_safety::<P>(s) {
+            return Some(Live::Safety(f));
+        }
+        let live = &P::meta().live;
+        if live.init.is_empty() {
+            return None;
+        }
+        self.bits.fill(0);
+        let e = P::live_state(s, true, &mut self.bits);
+        match check_init_props(live.init, &self.bits, e) {
+            InitPropCheck::Holds => None,
+            InitPropCheck::Violated(k) => Some(Live::Property(k)),
+            InitPropCheck::Error(code) => Some(Live::Error(code)),
+        }
+    }
+
+    /// A pruned state's failure, as the model recorded it; TLC evaluates no temporal atom on it
+    fn pruned(code: u32) -> Option<LiveFail> {
+        let live = &P::meta().live;
+        let fail = match PrunedFail::parse::<P>(code) {
+            PrunedFail::Property { k, error: None } => Live::Property(k),
+            // the conjunct's atom, as `live_state` names one that fails
+            PrunedFail::Property { k, error: Some(_) } => Live::Error(live.init[k].1 + 1),
+            PrunedFail::Invariant(_) | PrunedFail::Truncated => Live::Safety(pruned_safety::<P>(code)?),
+        };
+        Some(LiveFail::Check(fail))
+    }
 }
 
 /// `f` with every effect muted, as a search that did Init's effects already checks again

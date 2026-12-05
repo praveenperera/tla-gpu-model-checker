@@ -576,7 +576,14 @@ fn regression_interpreter_bounds_recursion() {
             "{\n".repeat(depth),
             "};\n".repeat(depth)
         );
-        let m = lower(&src).expect("lowers");
+        // the lowering recurses once a block too, and runs on a stack with room for it
+        let big = std::thread::Builder::new().stack_size(256 << 20);
+        let m = std::thread::scope(|s| {
+            big.spawn_scoped(s, || lower(&src).expect("lowers"))
+                .unwrap()
+                .join()
+                .unwrap()
+        });
         let it = Interp::new(&m).unwrap();
         let small = std::thread::Builder::new().stack_size(512 << 10);
         std::thread::scope(|s| {
@@ -590,7 +597,18 @@ fn regression_interpreter_bounds_recursion() {
         })
     };
     assert_eq!(nest(4), Ok(Value::Bool(true)));
-    assert_eq!(nest(64), Err(warpspec_lir::interp::Error::OutOfFuel));
+    // an optimized build's frames are small enough to return from 64 levels, and an
+    // unoptimized one's stop at the budget; either way the thread does not overflow
+    let bounded = nest(64);
+    assert!(
+        matches!(
+            bounded,
+            Ok(Value::Bool(true)) | Err(warpspec_lir::interp::Error::OutOfFuel)
+        ),
+        "{bounded:?}"
+    );
+    // far past the budget in any build, so the budget, not the thread's end, stops it
+    assert_eq!(nest(8192), Err(warpspec_lir::interp::Error::OutOfFuel));
 }
 
 /// A write through a shared reference changed the caller's value; Rust refuses it, so the

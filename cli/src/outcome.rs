@@ -144,6 +144,13 @@ pub enum EvalError {
     ActionProperty { property: String, raised: Raised },
     /// Evaluating the cfg's VIEW on an initial state failed (TLC's exit 75)
     InitView,
+    /// Evaluating a temporal PROPERTY's state predicate, the named atom, on an initial state
+    /// raised an error. TLC prints it and computes Init again with every check forced, which
+    /// may report a false check with its state, and exits for the atom's error (TLC's exit 255)
+    InitTemporal {
+        atom: String,
+        reported: Option<InitReported>,
+    },
     /// Computing the initial states raised an error TLC raises there too, such as
     /// `Tail(<<>>)` or a false Assert in Init, before any initial state (TLC's exit 75)
     Init(String),
@@ -153,6 +160,16 @@ pub enum EvalError {
     /// computes a state, `TLC can't handle a number this big`; TLC reads the cfg's numbers
     /// first, so `in_cfg` is TLC's general error rather than its message for a spec's
     NumberTooBig { numeral: String, in_cfg: bool },
+}
+
+/// A false check TLC reports, with the initial state that fails it, beside an error that
+/// decides its exit ([`EvalError::InitTemporal`])
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum InitReported {
+    /// The named invariant
+    Invariant(String),
+    /// The named PROPERTY's initial-state conjunct
+    Property(String),
 }
 
 /// One of TLC's errors in its 32-bit integer arithmetic, each with TLC's message
@@ -578,7 +595,7 @@ impl Verdict {
                 // TLC raises it as a general error while it computes a successor
                 OverflowAt::Next { .. } => 255,
             },
-            Self::Error(EvalError::NumberTooBig { .. }) => 255,
+            Self::Error(EvalError::NumberTooBig { .. } | EvalError::InitTemporal { .. }) => 255,
             // TLC's generic error exit, for any other error evaluating a [][A]_v conjunct
             Self::Error(EvalError::ActionProperty {
                 raised: Raised::Error,
@@ -975,6 +992,20 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
                 property: prop,
                 stats: stats.map(Box::new),
             },
+            // a temporal atom raised on an initial state, and TLC's second pass over Init
+            // reported a false check with its state or none
+            "init_atom_error" => Verdict::Error(EvalError::InitTemporal {
+                atom: v
+                    .get("atom")
+                    .and_then(Value::as_str)
+                    .unwrap_or("?")
+                    .to_string(),
+                reported: match v.get("kind").and_then(Value::as_str) {
+                    Some("invariant") => Some(InitReported::Invariant(prop)),
+                    Some("initial") => Some(InitReported::Property(prop)),
+                    _ => None,
+                },
+            }),
             // evaluating a [][A]_v conjunct raised an error, which TLC stops on with the
             // behavior up to the step
             "property_error" => Verdict::Error(EvalError::ActionProperty {
@@ -993,6 +1024,10 @@ pub fn parse_runner(success: bool, stdout: &str, stderr: &str) -> RunnerOutcome 
         // depth the level of the step that failed, where the behavior ends
         let steps = trace.as_ref().and_then(Value::as_array).map_or(0, Vec::len) as u64;
         let stopped_bfs = match (&verdict, stats_of(v)) {
+            // TLC's totals inside Init, as the runner counted them there
+            (Verdict::Error(EvalError::InitTemporal { .. }), _) => {
+                v.get("stopped_bfs").and_then(StoppedBfs::of)
+            }
             (Verdict::Error(_), Some(s)) => Some(StoppedBfs {
                 depth: s.depth.max(steps),
                 generated: s.generated,
@@ -1140,6 +1175,7 @@ fn traces_error(raw: Option<&Value>, e: &EvalError) -> bool {
         EvalError::Assumption(_)
         | EvalError::Init(_)
         | EvalError::InitView
+        | EvalError::InitTemporal { .. }
         | EvalError::Int { .. }
         | EvalError::NumberTooBig { .. } => false,
     }
@@ -1423,7 +1459,7 @@ enum CheckerError {
 pub fn liveness_atom_error(e: &warpspec_lir::meta::AtomError) -> String {
     let on = match e.phase {
         warpspec_lir::meta::AtomPhase::Init(_) => tla_gpu_host::generated::INIT_SUFFIX,
-        warpspec_lir::meta::AtomPhase::Search => "",
+        warpspec_lir::meta::AtomPhase::Initial | warpspec_lir::meta::AtomPhase::Search => "",
     };
     format!(
         "checker error: error evaluating liveness atom {}{on}",

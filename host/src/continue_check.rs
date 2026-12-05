@@ -137,7 +137,14 @@ impl<P: Spec> GenSink<P::St> for Sink<'_, P> {
                 // a failing state is explored on, as TLC's -continue explores it
                 self.next.push(*s);
             }
-            _ => self.full = true,
+            // a full table stops the run on capacity: a model with runtime operators halts
+            // here, so no later state of the level prints or writes a register
+            _ => {
+                self.full = true;
+                if P::meta().runtime.is_some() {
+                    crate::rt::halt();
+                }
+            }
         }
     }
 
@@ -166,6 +173,9 @@ enum InitEnd {
     Fatal(u32),
     /// Every state is generated and checked, then a later branch of Init raises this error
     Raised(&'static str),
+    /// The fixed table had no slot for the state at this place in Init's order, so the run
+    /// stops there on capacity, with nothing after it generated, printed or written
+    Full(u32),
 }
 
 /// Where a kind of failure goes in the report, which is also its weight for the exit code:
@@ -209,6 +219,10 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
             Item::Kept(i) => {
                 seed.at = (0, u64::from(at));
                 seed.emit(&P::init()[i]);
+                if seed.full {
+                    end = InitEnd::Full(at);
+                    break;
+                }
                 seed.init_fatal
             }
             Item::Pruned(j) => match PrunedFail::parse::<P>(P::meta().init_pruned[j]) {
@@ -233,22 +247,22 @@ pub fn run<P: Spec>(inline: bool, threads: usize, slots: u64, t: TraceArgs, dead
         end = InitEnd::Raised(m);
     }
     match end {
-        InitEnd::Fatal(_) if P::meta().runtime.is_some() => crate::rt::halt(),
-        InitEnd::Fatal(_) => {}
+        InitEnd::Fatal(_) | InitEnd::Full(_) if P::meta().runtime.is_some() => crate::rt::halt(),
+        InitEnd::Fatal(_) | InitEnd::Full(_) => {}
         InitEnd::Done | InitEnd::Raised(_) => {
             crate::rt::start_rest();
             crate::rt::started();
         }
     }
 
-    if seed.full {
+    if let InitEnd::Full(_) = end {
         check_err(ERR_TABLE_FULL)?;
     }
 
     // Init's states the CONSTRAINT rejects still count as generated, as in TLC; an error that
     // stopped Init leaves those after it ungenerated
     tot.gen_all += match end {
-        InitEnd::Fatal(at) => (u64::from(at) + 1).min(P::meta().init_generated),
+        InitEnd::Fatal(at) | InitEnd::Full(at) => (u64::from(at) + 1).min(P::meta().init_generated),
         InitEnd::Done | InitEnd::Raised(_) => P::meta().init_generated,
     };
     tot.gen_in += seed.gen_in;

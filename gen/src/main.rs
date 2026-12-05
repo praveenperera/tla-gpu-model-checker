@@ -97,6 +97,11 @@ struct Args {
     /// check (`warpspec conform`) can match any state Init allows
     #[arg(long)]
     all_init: bool,
+    /// Keep every state Init emits, in Init's order: a state two branches emit twice, and each
+    /// state of a VIEW, as TLC's simulator checks each emission's invariants and picks a
+    /// behavior's first state among them (`warpspec check --simulate`)
+    #[arg(long, conflicts_with = "all_init")]
+    emitted_init: bool,
     /// Also lower the model to MSL for the Metal backend: writes this .metal file and its
     /// metadata beside it as .json, unless the lowering refuses the model, which
     /// --gpu-eligibility then says why
@@ -3202,8 +3207,8 @@ fn compile_staged(
     // gives each kept state, pruned failure and Init effect its place in Init's order
     let mut emitted: u64 = 0;
     // Init's branches can repeat a state, and Init is a set of states: kept once, in the
-    // order first reached, so the search finds the same levels and a simulation picks each
-    // initial state as often as any other
+    // order first reached, so the search finds the same levels. TLC's simulator keeps each
+    // emission instead, checks each, and picks among them, so `--emitted-init` keeps them all
     let mut seen = HashSet::new();
     let lay = g.layout.as_ref().unwrap();
     // the packed views of the initial states kept so far, and whether TLC stops on the view
@@ -3398,8 +3403,11 @@ fn compile_staged(
         }
         // TLC fingerprints an initial state the CONSTRAINT keeps, so it evaluates the view
         // there, and keeps only the first state found with each view; `--all-init` keeps
-        // them all, as a log may start in any of them
-        if let (Some((n, body, _)), Some(vc), false) = (view_def, &view, args.all_init) {
+        // them all, as a log may start in any of them, and so does `--emitted-init`, as TLC's
+        // simulator never fingerprints its initial states
+        if let (Some((n, body, _)), Some(vc), false) =
+            (view_def, &view, args.all_init || args.emitted_init)
+        {
             let mut cx = Cx {
                 init: true,
                 assigns: b.assigns.clone(),
@@ -3445,7 +3453,7 @@ fn compile_staged(
             };
             g.pack_const(l, v, &mut words).map_err(e)?;
         }
-        if seen.insert(words.clone()) {
+        if seen.insert(words.clone()) || args.emitted_init {
             if !init_pruned.is_empty() {
                 kept_after_pruned_fail = true;
             }

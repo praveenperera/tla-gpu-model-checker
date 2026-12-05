@@ -569,21 +569,9 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
         crate::init_order::Item::Kept(i) => (vec![P::init()[i]], End::Kept),
         crate::init_order::Item::Pruned(j) => (Vec::new(), End::PrunedInit(j)),
     };
-    if props && !live.init.is_empty() {
-        if let Some(stop) = crate::init_order::check_sim_live::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
-            let (states, end) = item_end(stop.item);
-            let fault = match stop.fail {
-                crate::init_order::Live::Safety(f) => Fault::Safety { err: f.err, code: f.inv },
-                crate::init_order::Live::Error(code) | crate::init_order::Live::TemporalError(code) => {
-                    liveness::atom_error::<P>(0, code, false)?;
-                    unreachable!("nonzero atom error always bails")
-                }
-                crate::init_order::Live::Property(k) => Fault::Property(PropertyKind::Initial, k),
-            };
-            let f = Failure { trace_id: 0, fault, states, end, regs: Vec::new() };
-            return finish::<P>(f, traced, summary(&Tally::default(), None));
-        }
-    } else if let Some(stop) = crate::init_order::check_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+    // TLC's simulator scans every initial state's invariants first, its effects running; the
+    // PROPERTIES' initial-state conjuncts are checked on them only once that scan passes
+    if let Some(stop) = crate::init_order::check_safety::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
         let (states, end) = item_end(stop.item);
         let f = Failure {
             trace_id: 0,
@@ -592,6 +580,19 @@ pub fn run<P: Spec>(args: &GenArgs, threads: usize, sim: &SimArgs) -> Result<Val
             end,
             regs: Vec::new(),
         };
+        return finish::<P>(f, traced, summary(&Tally::default(), None));
+    }
+    if props && let Some(stop) = crate::init_order::first_property_failure::<P>(trace::PrunedChecks::Checked, crate::init_order::Candidates::Every) {
+        let (states, end) = item_end(stop.item);
+        let fault = match stop.fail {
+            crate::init_order::Live::Safety(f) => Fault::Safety { err: f.err, code: f.inv },
+            crate::init_order::Live::Error(code) => {
+                liveness::atom_error::<P>(0, code, false)?;
+                unreachable!("nonzero atom error always bails")
+            }
+            crate::init_order::Live::Property(k) => Fault::Property(PropertyKind::Initial, k),
+        };
+        let f = Failure { trace_id: 0, fault, states, end, regs: Vec::new() };
         return finish::<P>(f, traced, summary(&Tally::default(), None));
     }
 

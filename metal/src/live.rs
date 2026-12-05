@@ -968,7 +968,8 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     let init_bits = unsafe { run.sbits.slice::<u64>(n_init * sw) };
     // walk kept and pruned initial states in Init's generation order (`init_at`), checking
     // invariants, initial-state PROPERTY predicates, and temporal state atoms on each state
-    // as TLC does
+    // as TLC does. A temporal atom's error (`AtomPhase::Initial`) goes to the CPU, which
+    // replays the second pass over Init TLC makes after it
     let mut seen_ids = HashSet::with_capacity(n_init);
     let mut kept_seen: u64 = 0;
     let pruned = meta.pruned.codes();
@@ -1006,7 +1007,7 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                 }
                 if inv != 0 {
                     if state_err != 0 && !is_init_pred(state_err) {
-                        return Ok(Some(atom(0, state_err, AtomPhase::Search)));
+                        return Ok(Some(atom(0, state_err, AtomPhase::Initial)));
                     }
                     apply_cutoff(tot, cut, kept_seen);
                     return Ok(Some(Verdict::Stopped(Stop::in_init(
@@ -1021,7 +1022,7 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                         InitPropCheck::Holds => {}
                         InitPropCheck::Violated(idx) => {
                             if state_err != 0 && !is_init_pred(state_err) {
-                                return Ok(Some(atom(0, state_err, AtomPhase::Search)));
+                                return Ok(Some(atom(0, state_err, AtomPhase::Initial)));
                             }
                             apply_cutoff(tot, cut, kept_seen);
                             return Ok(Some(Verdict::PropertyViolated {
@@ -1035,12 +1036,12 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
                                 apply_cutoff(tot, cut, kept_seen);
                                 return Ok(Some(atom(0, e, AtomPhase::Init(cut))));
                             }
-                            return Ok(Some(atom(0, e, AtomPhase::Search)));
+                            return Ok(Some(atom(0, e, AtomPhase::Initial)));
                         }
                     }
                 }
                 if state_err != 0 {
-                    return Ok(Some(atom(0, state_err, AtomPhase::Search)));
+                    return Ok(Some(atom(0, state_err, AtomPhase::Initial)));
                 }
             }
             InitItem::Pruned(j) => {
@@ -1088,9 +1089,10 @@ fn record(run: &mut Run, tot: &mut Totals) -> Result<Option<Verdict>> {
     if let Some(v) = stop(&c)? {
         return Ok(Some(v));
     }
-    // an ordinary temporal atom, which TLC evaluates once Init is checked
+    // an ordinary temporal atom on an initial state, whose error TLC follows with a second
+    // pass over Init the CPU replays
     if let Some(e) = (0..n_init).map(|id| init_err[2 * id]).find(|&e| e != 0) {
-        return Ok(Some(atom(0, e, AtomPhase::Search)));
+        return Ok(Some(atom(0, e, AtomPhase::Initial)));
     }
 
     let (mut lo, mut hi) = (0u32, c[R_STATES]);

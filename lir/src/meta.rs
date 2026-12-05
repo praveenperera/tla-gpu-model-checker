@@ -339,7 +339,11 @@ pub enum AtomPhase {
     /// A PROPERTY's initial predicate on an initial state, which TLC evaluates as it computes
     /// Init, so the error stops it there (exit 75), with TLC's counts at that point
     Init(InitCutoff),
-    /// Any other atom, which TLC evaluates once Init is checked (exit 76)
+    /// An ordinary temporal atom on a kept initial state, which TLC evaluates as it adds the
+    /// state to its liveness graph: TLC then computes Init again with every check forced, and
+    /// that second pass decides its report, which the CPU's search replays
+    Initial,
+    /// Any other atom, which TLC evaluates in its search (exit 76)
     Search,
 }
 
